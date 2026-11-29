@@ -1,5 +1,6 @@
 import json
 import os
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -223,3 +224,39 @@ def test_reads_a_payload_that_is_a_url_and_leaves_other_strings_alone() -> None:
 
 def test_replaces_a_url_under_a_sensitive_key_whole() -> None:
     assert redact({"token": "https://h.example/?sig=a"}) == {"token": REDACTED_PLACEHOLDER}
+
+
+class _Link:
+    """An object JSON cannot represent, written as its ``str()``."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def __str__(self) -> str:
+        return self.url
+
+
+def test_redacts_the_string_form_of_an_object_json_cannot_represent() -> None:
+    url = "https://h.example/x?token=SECRET&page=2"
+    as_object, _ = redact_and_truncate({"link": _Link(url), "links": [_Link(url)]})
+    as_string, _ = redact_and_truncate({"link": url, "links": [url]})
+    assert as_object == as_string
+    assert as_object == (
+        '{"link": "https://h.example/x?token=[REDACTED]&page=2", '
+        '"links": ["https://h.example/x?token=[REDACTED]&page=2"]}'
+    )
+    root, _ = redact_and_truncate(_Link("https://deploy:pw@git.example.com/r"))
+    assert root == '"https://deploy:[REDACTED]@git.example.com/r"'
+
+
+def test_leaves_the_string_form_of_other_objects_as_it_is() -> None:
+    value = {
+        "price": Decimal("1.50"),
+        "note": _Link("see https://h.example/?token=abc"),
+        "next": _Link("https://h.example/x?token=[REDACTED]"),
+    }
+    out, _ = redact_and_truncate(value)
+    assert out == (
+        '{"price": "1.50", "note": "see https://h.example/?token=abc", "next": "https://h.example/x?token=[REDACTED]"}'
+    )
+    assert redact_and_truncate(json.loads(out))[0] == out

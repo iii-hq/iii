@@ -275,3 +275,52 @@ func TestIsSensitiveURLParam(t *testing.T) {
 		}
 	}
 }
+
+// Values that become a URL string or an object only when encoding/json serializes them.
+type marshalerLink string
+
+func (l marshalerLink) MarshalJSON() ([]byte, error) { return json.Marshal(string(l)) }
+
+type textMarshalerLink struct{ url string }
+
+func (l textMarshalerLink) MarshalText() ([]byte, error) { return []byte(l.url), nil }
+
+// encoding/json never calls String, so a fmt.Stringer is written as its fields.
+type stringerOnlyLink struct{ url string }
+
+func (l stringerOnlyLink) String() string { return l.url }
+
+type marshalerCreds struct{}
+
+func (marshalerCreds) MarshalJSON() ([]byte, error) {
+	return []byte(`{"password":"hunter2","remote":"https://deploy:pw@git.example.com/r"}`), nil
+}
+
+// RedactAndTruncate serializes first and redacts the JSON it gets, and Redact serializes
+// every value that is not a plain map, slice or scalar before redacting it, so what a
+// json.Marshaler or encoding.TextMarshaler writes is redacted like a plain string.
+func TestRedactSeesWhatMarshalersWrite(t *testing.T) {
+	url := "https://h.example/x?token=SECRET&page=2"
+	redactedURL := "https://h.example/x?token=[REDACTED]&page=2"
+	v := map[string]any{
+		"json":     marshalerLink(url),
+		"text":     textMarshalerLink{url},
+		"list":     []any{textMarshalerLink{url}},
+		"creds":    marshalerCreds{},
+		"stringer": stringerOnlyLink{url},
+	}
+	want := `{"creds":{"password":"[REDACTED]","remote":"https://deploy:[REDACTED]@git.example.com/r"},` +
+		`"json":"` + redactedURL + `","list":["` + redactedURL + `"],"stringer":{},"text":"` + redactedURL + `"}`
+	if got, _ := RedactAndTruncate(v, 0); got != want {
+		t.Errorf("RedactAndTruncate =\n%s\nwant\n%s", got, want)
+	}
+	if got, err := marshalJSON(Redact(v)); err != nil || string(got) != want {
+		t.Errorf("Redact =\n%s (%v)\nwant\n%s", got, err, want)
+	}
+	if got, _ := RedactAndTruncate(textMarshalerLink{url}, 0); got != `"`+redactedURL+`"` {
+		t.Errorf("root TextMarshaler: %s", got)
+	}
+	if got, _ := RedactAndTruncate(want, 0); got != `"`+strings.ReplaceAll(want, `"`, `\"`)+`"` {
+		t.Errorf("idempotent: %s", got)
+	}
+}

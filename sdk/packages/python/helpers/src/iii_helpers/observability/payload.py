@@ -239,10 +239,22 @@ def redact(value: Any) -> Any:
     return value
 
 
+def _serialized_fallback(value: Any) -> str:
+    """What ``json.dumps`` writes for a value it cannot serialize: its ``str()``.
+
+    That string is made after ``redact`` ran, so it goes through the URL rule here; any
+    other string comes back unchanged.
+    """
+    return _redact_url(str(value))
+
+
 def redact_and_truncate(
     value: Any, max_bytes: Optional[int] = None
 ) -> tuple[str, bool]:
     """Redact then serialize to JSON, optionally capped at ``max_bytes``.
+
+    A value JSON cannot represent is written as its ``str()``, which is redacted too, so
+    an object whose string form is a URL loses its credentials like the string would.
 
     Args:
         value: Value to redact and serialize.
@@ -250,7 +262,7 @@ def redact_and_truncate(
     """
     redacted = redact(value)
     try:
-        serialized = json.dumps(redacted, default=str, ensure_ascii=False)
+        serialized = json.dumps(redacted, default=_serialized_fallback, ensure_ascii=False)
     except (TypeError, ValueError):
         serialized = "null"
 

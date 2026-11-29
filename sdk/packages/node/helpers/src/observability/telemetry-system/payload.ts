@@ -232,7 +232,21 @@ export function redact(value: unknown): unknown {
 }
 
 /**
- * Redact then serialize to JSON, optionally capped at `maxBytes`.
+ * `JSON.stringify` replacer that applies the rule again to what serialization
+ * makes of the value `redact` returned. A `toJSON` method (an object may carry
+ * its own, which `redact` copies without calling) returns a value `redact`
+ * never saw, such as a URL string or an object with a `password` key. What
+ * `redact` already handled comes back unchanged.
+ */
+function redactSerialized(key: string, value: unknown): unknown {
+  if (key !== '' && isSensitiveKey(key)) return REDACTED_PLACEHOLDER
+  return typeof value === 'string' ? redactUrl(value) : value
+}
+
+/**
+ * Redact then serialize to JSON, optionally capped at `maxBytes`. The
+ * serialized result is redacted too, so a value that becomes a URL string or
+ * an object only when it is serialized (`toJSON`) is covered.
  *
  * @param value - The value to redact and serialize.
  * @param maxBytes - Maximum serialized size in bytes; null leaves it uncapped.
@@ -244,7 +258,7 @@ export function redactAndTruncate(
   const redacted = redact(value)
   let serialized: string
   try {
-    serialized = JSON.stringify(redacted) ?? 'null'
+    serialized = JSON.stringify(redacted, redactSerialized) ?? 'null'
   } catch {
     serialized = 'null'
   }

@@ -118,6 +118,37 @@ describe('redact: credentials in URL values', () => {
   it('replaces a URL under a sensitive key whole', () => {
     expect(redact({ token: 'https://h.example/?sig=a' })).toEqual({ token: REDACTED_PLACEHOLDER })
   })
+
+  it('redacts what a toJSON method returns at serialization', () => {
+    const url = 'https://h.example/x?token=SECRET&page=2'
+    const redactedUrl = 'https://h.example/x?token=[REDACTED]&page=2'
+    // The same as the plain string would give, nested or at the root.
+    expect(redactAndTruncate({ link: { toJSON: () => url } }).json).toBe(redactAndTruncate({ link: url }).json)
+    expect(redactAndTruncate({ link: { toJSON: () => url } }).json).toBe(`{"link":"${redactedUrl}"}`)
+    expect(redactAndTruncate({ toJSON: () => url }).json).toBe(`"${redactedUrl}"`)
+    expect(redactAndTruncate([{ toJSON: () => url }]).json).toBe(`["${redactedUrl}"]`)
+    // An object it returns goes through the key rule too.
+    expect(
+      redactAndTruncate({
+        creds: { toJSON: () => ({ password: 'hunter2', remote: 'https://deploy:pw@git.example.com/r' }) },
+      }).json,
+    ).toBe('{"creds":{"password":"[REDACTED]","remote":"https://deploy:[REDACTED]@git.example.com/r"}}')
+  })
+
+  it('leaves serialized values that need no redaction as they are', () => {
+    const value = {
+      note: 'see https://h.example/?token=abc',
+      next: 'https://h.example/x?token=[REDACTED]&page=2',
+      n: 1,
+      at: { toJSON: () => '2026-11-28T12:00:00.000Z' },
+      list: ['a', null, true],
+    }
+    const { json } = redactAndTruncate(value)
+    expect(json).toBe(
+      '{"note":"see https://h.example/?token=abc","next":"https://h.example/x?token=[REDACTED]&page=2","n":1,"at":"2026-11-28T12:00:00.000Z","list":["a",null,true]}',
+    )
+    expect(redactAndTruncate(JSON.parse(json)).json).toBe(json)
+  })
 })
 
 describe('redactAndTruncate', () => {
