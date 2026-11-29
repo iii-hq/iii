@@ -24,6 +24,7 @@ fn build_messages() -> Vec<(&'static str, Message)> {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             },
         ),
         (
@@ -69,6 +70,7 @@ fn build_messages() -> Vec<(&'static str, Message)> {
                     code: "timeout".to_string(),
                     message: "Function execution timed out after 30s".to_string(),
                     stacktrace: None,
+                    details: None,
                 }),
                 traceparent: None,
                 baggage: None,

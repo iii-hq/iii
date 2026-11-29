@@ -240,6 +240,10 @@ pub enum Message {
         /// do. Boxed like `Observe.source`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         observe: Option<Box<ObserveDescriptor>>,
+        /// What the function declares that it touches (Earned Effects,
+        /// prototype). Absent: the function is unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effects: Option<Value>,
     },
     UnregisterFunction {
         id: String,
@@ -851,6 +855,11 @@ pub struct Caller {
     /// wire is not decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ParentCaller>,
+    /// The invocation that entered through the engine, and under which the
+    /// handler runs (Earned Effects, prototype). The engine uses it to find
+    /// the limits of the chain, also when the call comes from a local call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_invocation_id: Option<String>,
 }
 
 /// [`Caller::parent`]: a caller without a parent of its own.
@@ -1462,6 +1471,9 @@ pub struct ErrorBody {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stacktrace: Option<String>,
+    /// A structured description of the error, for the caller's code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 impl ErrorBody {
@@ -1470,6 +1482,7 @@ impl ErrorBody {
             code: code.into(),
             message: message.into(),
             stacktrace: None,
+            details: None,
         }
     }
 }
@@ -2034,6 +2047,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         });
         assert_no_new_keys(&Message::InvocationResult {
             invocation_id: uuid::Uuid::new_v4(),

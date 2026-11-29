@@ -8,6 +8,7 @@ pub mod bin_resolve;
 pub mod builtins;
 pub mod config;
 pub(crate) mod deprecation;
+pub mod effects;
 pub mod engine;
 pub mod event_formats;
 pub mod function;

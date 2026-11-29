@@ -73,6 +73,7 @@ pub async fn invoke(
             code,
             message,
             stacktrace,
+            ..
         }) => {
             let err_obj = serde_json::json!({
                 "code": code,

@@ -216,6 +216,7 @@ mod tests {
                 worker_name: Some("checkout".into()),
                 ..ParentCaller::default()
             }),
+            routed_invocation_id: None,
         };
         let ctx =
             InvocationCtx::from_connection(worker_id, workers, Some(Box::new(asserted)), Some(2));

@@ -1736,6 +1736,7 @@ async fn local_calls_keep_the_remote_error_shape_and_timeout() {
                 code: "OUT_OF_STOCK".into(),
                 message: "none left".into(),
                 stacktrace: None,
+                details: None,
             })
         }),
         json!([]),
@@ -1936,6 +1937,7 @@ async fn auto_functions_report_only_matching_local_calls() {
                 code: "CARD_DECLINED".into(),
                 message: "declined".into(),
                 stacktrace: None,
+                details: None,
             })
         } else {
             Ok(json!({ "ok": true }))
@@ -2017,6 +2019,7 @@ async fn a_view_without_fires_on_fires_as_its_legacy_on_says() {
                     code: "CARD_DECLINED".into(),
                     message: "declined".into(),
                     stacktrace: None,
+                    details: None,
                 })
             } else {
                 Ok(json!({ "ok": true }))
@@ -2075,6 +2078,7 @@ async fn an_empty_capture_reports_ids_status_and_timing_only() {
                     code: "DECLINED".into(),
                     message: "declined".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
             Ok::<_, Error>(json!({ "ok": true }))
@@ -2259,6 +2263,7 @@ impl AddedHook for Recorder {
                 code: code.to_string(),
                 message: "refused".into(),
                 stacktrace: None,
+                details: None,
             });
             failed?;
         }
@@ -4561,6 +4566,7 @@ async fn a_routed_error_lists_what_the_match_hook_matched() {
                 code: "CARD_DECLINED".into(),
                 message: "card declined by issuer".into(),
                 stacktrace: None,
+                details: None,
             })
         }),
         json!([
@@ -4741,6 +4747,7 @@ async fn a_deliver_hook_answers_routed_calls_and_iii_delivers_nothing() {
                         code: "OBSERVER_NOT_ACTIVE".into(),
                         message: "subscriber removed".into(),
                         stacktrace: None,
+                        details: None,
                     });
                 };
                 Ok(json!({ "acked_by": subscriber.id(), "matches": subscriber.matches(&call) }))

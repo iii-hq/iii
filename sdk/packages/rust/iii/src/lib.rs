@@ -1,6 +1,7 @@
 pub mod channels;
 pub mod context;
 mod dispatch;
+pub mod effects;
 pub mod engine;
 pub mod error;
 /// The shared generator of seeded random filters and documents, for the
@@ -52,6 +53,7 @@ pub mod errors {
 // forbid. Hence the `internal` grouping is a no-op for Rust.
 
 pub use context::{InvocationCtx, current_invocation, scope};
+pub use effects::{Effects, Resource};
 pub use error::{Error, InvocationError};
 pub use hooks::{AddedHook, Call, DeliverHook, Keys, Match, RemovedHook};
 pub use iii::TelemetryOptions;
@@ -107,6 +109,9 @@ pub struct InitOptions {
     /// this connection's metadata. Auxiliary connections should use
     /// [`WorkerIdentityMode::Explicit`].
     pub identity: WorkerIdentityMode,
+    /// The tier of this worker (Earned Effects, prototype). Resolution order
+    /// in managed mode: `tier` > env `III_TIER` > none.
+    pub tier: Option<String>,
 }
 
 /// Register the worker with a iii instance, returns a connected worker client.
@@ -171,9 +176,14 @@ pub fn register_worker(address: &str, options: InitOptions) -> IIIClient {
         otel,
         namespace,
         identity,
+        tier,
     } = options;
 
-    let iii = IIIClient::with_identity(address, metadata.unwrap_or_default(), identity);
+    let mut metadata = metadata.unwrap_or_default();
+    if tier.is_some() {
+        metadata.tier = tier;
+    }
+    let iii = IIIClient::with_identity(address, metadata, identity);
 
     match identity {
         WorkerIdentityMode::Managed => {

@@ -291,6 +291,7 @@ impl StreamAdapter for BridgeAdapter {
                                 code: "DESERIALIZATION_ERROR".to_string(),
                                 message: format!("Failed to deserialize stream message: {}", e),
                                 stacktrace: None,
+                                details: None,
                             })
                         }
                     }

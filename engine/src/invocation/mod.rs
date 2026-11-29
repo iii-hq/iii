@@ -146,6 +146,7 @@ impl InvocationHandler {
                 code: "invocation_stopped".into(),
                 message: "Invocation stopped".into(),
                 stacktrace: None,
+                details: None,
             })));
         }
     }
@@ -458,6 +459,7 @@ impl InvocationHandler {
                         code: "invocation_stopped".into(),
                         message: "Invocation stopped".into(),
                         stacktrace: None,
+                        details: None,
                     }));
                 }
                 invocations.insert(invocation_id);

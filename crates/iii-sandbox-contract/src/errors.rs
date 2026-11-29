@@ -1,6 +1,6 @@
 //! S-code error contract for the sandbox subsystem.
 //!
-//! Wire shape: `ErrorBody { code: "invocation_failed", message: error_payload(..).to_string() }`.
+//! Wire shape: `ErrorBody { code: "invocation_failed", message: error_payload(..).to_string(), details: None }`.
 //! Every code has one `<a id="Sxxx"></a>` anchor in `docs/next/creating-workers/sandboxes.mdx`,
 //! which `DOCS_BASE` links to.
 

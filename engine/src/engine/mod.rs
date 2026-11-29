@@ -489,6 +489,9 @@ pub struct Engine {
     /// [`Engine::registration_namespace_grace`], where the `III_NAMESPACE_GRACE_MS`
     /// env var takes precedence and an unset lock falls back to the 5s default.
     registration_namespace_grace_ms: Arc<std::sync::OnceLock<u64>>,
+    /// Earned Effects (prototype): the tiers, what each function registered,
+    /// and the chains in progress.
+    pub effects: Arc<crate::effects::EffectsState>,
 }
 
 fn resolve_registration_id(worker: &WorkerConnection, id: &str) -> String {
@@ -548,6 +551,7 @@ impl Engine {
             namespace_grace_tasks: Arc::new(DashMap::new()),
             active_scope,
             registration_namespace_grace_ms: Arc::new(std::sync::OnceLock::new()),
+            effects: Arc::new(crate::effects::EffectsState::from_env()),
         }
     }
 
@@ -958,6 +962,7 @@ impl Engine {
             code: "function_not_found".into(),
             message,
             stacktrace: None,
+            details: None,
         })
     }
 
@@ -994,6 +999,62 @@ impl Engine {
                 }
 
                 let session = worker.session.clone();
+
+                // Earned Effects (prototype): the test of a routed call against
+                // the tiers of its chain. A function the engine hosts itself has
+                // no owner here, and it is not tested yet.
+                let mut invocation_id = invocation_id;
+                let mut _chain_guard = None;
+                let namespace_of_function: &str = resolved_namespace;
+                if self.effects.enabled()
+                    && self
+                        .function_owners
+                        .contains_key(&(namespace_of_function.to_string(), function_id.to_string()))
+                {
+                    let id = invocation_id.get_or_insert_with(Uuid::new_v4).to_string();
+                    let worker_id = worker.id.to_string();
+                    let worker_name = self
+                        .worker_registry
+                        .get_worker_name(&worker.id)
+                        .unwrap_or_else(|| worker_id.clone());
+                    let worker_tier = self.effects.worker_tier(&worker_id);
+                    let declared = self.effects.declared(namespace_of_function, function_id);
+                    // The invocation the call was made under, as the SDK says it. A new
+                    // SDK names the invocation that entered through the engine, so a
+                    // call made inside a local call still finds its chain.
+                    let origin = caller.as_deref().and_then(|caller| {
+                        caller
+                            .routed_invocation_id
+                            .clone()
+                            .or_else(|| caller.invocation_id.clone())
+                    });
+                    let call = crate::effects::RoutedCall {
+                        invocation_id: &id,
+                        function_id,
+                        effects: declared.as_ref(),
+                        payload: &body,
+                        worker: &worker_name,
+                        worker_tier: worker_tier.as_deref(),
+                        origin: origin.as_deref(),
+                    };
+                    let lookup = |id: &str| self.effects.declared(namespace_of_function, id);
+                    if let Err(refusal) = self.effects.route(call, &lookup) {
+                        tracing::warn!(
+                            function_id = %function_id,
+                            worker = %worker_name,
+                            code = refusal.code,
+                            details = %refusal.details,
+                            "effects: call refused"
+                        );
+                        return Ok(Err(ErrorBody {
+                            code: refusal.code.into(),
+                            message: refusal.message,
+                            stacktrace: None,
+                            details: Some(refusal.details),
+                        }));
+                    }
+                    _chain_guard = Some(crate::effects::ChainGuard::new(self.effects.clone(), id));
+                }
 
                 // `worker_*` is stamped from this connection (D9); the rest of
                 // the caller is what its SDK asserted. A connection without
@@ -1162,6 +1223,7 @@ impl Engine {
                                             code: "invocation_error".into(),
                                             message: err.to_string(),
                                             stacktrace: None,
+                                            details: None,
                                         }),
                                         traceparent: response_traceparent,
                                         baggage: response_baggage,
@@ -2169,6 +2231,7 @@ impl Engine {
                 private,
                 observable,
                 observe,
+                effects,
             } => {
                 tracing::debug!(
                     worker_id = %worker.id,
@@ -2403,6 +2466,20 @@ impl Engine {
                 // Before the function lands in the registry: the observers
                 // that registration activates must see these options.
                 self.observers.set_options(&namespace, &reg_id, options);
+                // Earned Effects (prototype): the engine keeps what the function
+                // declared. A function that sent no `effects` is unknown.
+                let declared = effects.as_ref().and_then(|value| {
+                    serde_json::from_value::<crate::effects::Effects>(value.clone())
+                        .inspect_err(|error| {
+                            tracing::warn!(
+                                function_id = %reg_id,
+                                %error,
+                                "effects: the registration has an invalid `effects` field; the function is unknown"
+                            )
+                        })
+                        .ok()
+                });
+                self.effects.set_declared(&namespace, &reg_id, declared);
 
                 if let Some(invocation) = invocation {
                     let Some(http_module) = self
@@ -2751,6 +2828,7 @@ impl Engine {
                         )
                     }),
                 stacktrace: None,
+                details: None,
             })
     }
 
@@ -2792,6 +2870,7 @@ impl Engine {
                 code: "invocation_error".into(),
                 message: err.to_string(),
                 stacktrace: None,
+                details: None,
             }),
         })
     }
@@ -3799,6 +3878,7 @@ impl EngineTrait for Engine {
             code: "serialization_error".into(),
             message: e.to_string(),
             stacktrace: None,
+            details: None,
         })?;
         self.call_value_with_metadata_ns(namespace, function_id, input, metadata.map(Arc::new))
             .await
@@ -4105,6 +4185,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         engine
@@ -4211,6 +4292,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -4281,6 +4363,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         engine
@@ -4366,6 +4449,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         engine
@@ -4721,6 +4805,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -4762,6 +4847,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -4849,6 +4935,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             };
             engine
                 .dispatch_msg(&worker, &reserved)
@@ -4874,6 +4961,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             };
             engine
                 .dispatch_msg(&worker, &queue_provider)
@@ -4904,6 +4992,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .dispatch_msg(&dflt, &allowed)
@@ -4946,6 +5035,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         // A WS worker resolved to `default` cannot shadow the router.
@@ -5053,6 +5143,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             };
             engine.router_msg(&worker, &shadow).await.unwrap();
             let Message::RegistrationRejected {
@@ -5149,6 +5240,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine.router_msg(&worker, &early).await.unwrap();
         let key = (
@@ -5222,6 +5314,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -5319,6 +5412,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -5429,6 +5523,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -5498,6 +5593,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -5601,6 +5697,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -6099,6 +6196,7 @@ mod tests {
                     code: "boom".to_string(),
                     message: "handler failed".to_string(),
                     stacktrace: None,
+                    details: None,
                 })
             }),
         );
@@ -6313,6 +6411,7 @@ mod tests {
                     code: "call_failed".to_string(),
                     message: "call handler failed".to_string(),
                     stacktrace: None,
+                    details: None,
                 })
             }),
         );
@@ -6366,6 +6465,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         engine
@@ -6495,6 +6595,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &msg)
@@ -6547,6 +6648,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             };
             engine
                 .router_msg(&worker, &msg)
@@ -6875,6 +6977,7 @@ mod tests {
                 code: "timeout".to_string(),
                 message: "Function timed out".to_string(),
                 stacktrace: None,
+                details: None,
             }),
             traceparent: None,
             baggage: None,
@@ -6936,6 +7039,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &msg)
@@ -6992,6 +7096,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&old_worker, &register_msg)
@@ -7097,6 +7202,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         let (tx_old, _rx_old) = mpsc::channel::<Outbound>(8);
@@ -7236,6 +7342,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -7330,6 +7437,7 @@ mod tests {
                         private: false,
                         observable: true,
                         observe: None,
+                        effects: None,
                     },
                 )
                 .await
@@ -7361,6 +7469,7 @@ mod tests {
                             private: false,
                             observable: true,
                             observe: None,
+                            effects: None,
                         },
                     )
                     .await
@@ -7428,6 +7537,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -7486,6 +7596,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -7561,6 +7672,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -7725,6 +7837,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             };
             engine
                 .router_msg(&old_worker, &reg_fn)
@@ -7816,6 +7929,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -7844,6 +7958,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -7944,6 +8059,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         let (tx_a, _rx_a) = mpsc::channel::<Outbound>(8);
@@ -8222,6 +8338,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         }
     }
 
@@ -8881,6 +8998,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -9258,6 +9376,7 @@ mod tests {
             private: false,
             observable,
             observe: None,
+            effects: None,
         };
         let answer = |function_id: &str, output: &str| Message::InvocationResult {
             invocation_id: uuid::Uuid::new_v4(),

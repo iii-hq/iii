@@ -215,6 +215,7 @@ mod tests {
                             message: format!("configuration '{CONFIG_ID}' not found"),
                             code: "NOT_FOUND".to_string(),
                             stacktrace: None,
+                            details: None,
                         }),
                     }
                 }

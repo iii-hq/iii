@@ -812,6 +812,10 @@ pub struct WorkerMetadata {
     /// `III_NAMESPACE` when no explicit namespace is present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// The tier of this worker (Earned Effects, prototype): a name from the
+    /// tier definitions. Managed clients read `III_TIER` when it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
 }
 
 impl Default for WorkerMetadata {
@@ -851,6 +855,7 @@ impl Default for WorkerMetadata {
                 .ok()
                 .filter(|s| !s.is_empty()),
             namespace: None,
+            tier: None,
         }
     }
 }
@@ -882,6 +887,11 @@ fn apply_managed_identity_from_env(metadata: &mut WorkerMetadata) {
         metadata.namespace = std::env::var("III_NAMESPACE")
             .ok()
             .filter(|namespace| !namespace.trim().is_empty());
+    }
+    if metadata.tier.is_none() {
+        metadata.tier = std::env::var("III_TIER")
+            .ok()
+            .filter(|tier| !tier.trim().is_empty());
     }
 }
 
@@ -1858,6 +1868,16 @@ impl RegisterFunction {
         self
     }
 
+    /// What the function touches (Earned Effects, prototype). It is the
+    /// total: what the function touches itself, and through the functions
+    /// it calls. Without it, the function is unknown to the engine, and a
+    /// caller under a tier reaches it only when the tier accepts it in
+    /// `unknown`.
+    pub fn effects(mut self, effects: crate::effects::Effects) -> Self {
+        self.message.effects = Some(effects);
+        self
+    }
+
     /// `false`: nobody may observe the function (`NOT_OBSERVABLE`), for one
     /// whose payloads carry credentials. Default `true`.
     pub fn observable(mut self, observable: bool) -> Self {
@@ -2182,6 +2202,7 @@ impl IIIClient {
                     function_id: Some(cur.function_id.clone()),
                     invocation_id: Some(cur.invocation_id.clone()),
                     parent: cur.caller.as_ref().and_then(parent_of),
+                    routed_invocation_id: cur.routed_invocation_id.clone(),
                 })),
                 (cur.observe_depth > 0).then_some(cur.observe_depth),
             ),
@@ -3087,6 +3108,7 @@ impl IIIClient {
                     code: "payload_too_large".to_string(),
                     message: error_message.clone(),
                     stacktrace: None,
+                    details: None,
                 }),
                 traceparent: None,
                 baggage: None,
@@ -3102,6 +3124,7 @@ impl IIIClient {
             code: "payload_too_large".to_string(),
             message: error_message,
             stacktrace: None,
+            details: None,
         })
     }
 
@@ -3944,6 +3967,7 @@ impl IIIClient {
                     code: error.code,
                     message: error.message,
                     stacktrace: error.stacktrace,
+                    details: error.details,
                 }),
                 None => Ok(result.unwrap_or(Value::Null)),
             };
@@ -3998,6 +4022,7 @@ impl IIIClient {
                     code,
                     message,
                     stacktrace: None,
+                    details: None,
                 };
                 let result = self.send_message(Message::InvocationResult {
                     invocation_id,
@@ -4019,17 +4044,20 @@ impl IIIClient {
 
         // The current invocation, for calls made by the handler and its
         // deliver hook.
+        let delivered_id = invocation_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
         let ctx = InvocationCtx {
             function_id: function_id.clone(),
-            invocation_id: invocation_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            invocation_id: delivered_id.clone(),
             caller: caller.map(|caller| *caller),
             activation,
             observe_depth: observe_depth.unwrap_or(0),
             metadata: metadata.clone(),
             traceparent: None,
             baggage: None,
+            // The engine delivered this invocation: the routed id is its own id.
+            routed_invocation_id: Some(delivered_id),
         };
         // An `observe.v2` engine evaluates the call's observers itself, and
         // reads from the answer how the function's hooks delivered it.
@@ -4303,6 +4331,7 @@ impl IIIClient {
                     "Serialized JSON envelope is {size} bytes; limit is {MAX_JSON_MESSAGE_BYTES} bytes. Use channels for larger payloads: https://iii.dev/docs/creating-workers/channels#payload-size"
                 ),
                 stacktrace: None,
+                details: None,
             });
         }
         Ok(

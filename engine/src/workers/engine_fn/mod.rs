@@ -418,6 +418,10 @@ pub struct RegisterWorkerInput {
     /// of failing the registration.
     #[serde(default, deserialize_with = "crate::protocol::deserialize_features")]
     pub features: Vec<String>,
+    /// The tier of this worker (Earned Effects, prototype): a name from the
+    /// tier definitions. Absent: the worker has no tier.
+    #[serde(default)]
+    pub tier: Option<String>,
 }
 
 // ── Worker ──────────────────────────────────────────────────────────────
@@ -534,6 +538,7 @@ impl EngineFunctionsWorker {
             code: "NOT_FOUND".into(),
             message,
             stacktrace: None,
+            details: None,
         }
     }
 
@@ -646,6 +651,7 @@ impl EngineFunctionsWorker {
                             candidates.join(", ")
                         ),
                         stacktrace: None,
+                        details: None,
                     }),
                 }
             }
@@ -669,6 +675,7 @@ impl EngineFunctionsWorker {
             code: "NOT_FOUND".into(),
             message,
             stacktrace: None,
+            details: None,
         }
     }
 
@@ -1067,6 +1074,10 @@ impl EngineFunctionsWorker {
             crate::workers::telemetry::collector::track_cli_command(command);
         }
 
+        self.engine
+            .effects
+            .set_worker_tier(&worker_id.to_string(), input.tier.clone());
+
         self.engine.worker_registry.update_worker_metadata(
             &worker_id,
             runtime,
@@ -1327,6 +1338,7 @@ impl EngineFunctionsWorker {
                     code: "INVALID_ARGUMENTS".into(),
                     message: "pass either `function_id` or `function_ids`, not both".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
             (None, None) => {
@@ -1334,6 +1346,7 @@ impl EngineFunctionsWorker {
                     code: "INVALID_ARGUMENTS".into(),
                     message: "missing field `function_id` (or `function_ids` for a batch)".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
             // Single id: keep the historical flat shape and error codes.
@@ -1354,6 +1367,7 @@ impl EngineFunctionsWorker {
                             "Function '{function_id}' is not visible to this session."
                         ),
                         stacktrace: None,
+                        details: None,
                     });
                 }
                 return match self.build_function_detail(&namespace, &function_id).await {
@@ -1379,6 +1393,7 @@ impl EngineFunctionsWorker {
                 code: "INVALID_ARGUMENTS".into(),
                 message: "`function_ids` must be a non-empty array of function ids".into(),
                 stacktrace: None,
+                details: None,
             });
         }
         if ids.len() > FUNCTION_INFO_BATCH_MAX {
@@ -1386,6 +1401,7 @@ impl EngineFunctionsWorker {
                 code: "INVALID_ARGUMENTS".into(),
                 message: format!("too many function_ids (max {FUNCTION_INFO_BATCH_MAX})"),
                 stacktrace: None,
+                details: None,
             });
         }
 
@@ -1498,6 +1514,7 @@ impl EngineFunctionsWorker {
                     crate::protocol::DEFAULT_NAMESPACE
                 ),
                 stacktrace: None,
+                details: None,
             });
         }
 
@@ -1990,6 +2007,7 @@ mod tests {
             isolation: None,
             namespace: None,
             features: Vec::new(),
+            tier: None,
         };
         module.register_worker_metadata(input).await;
     }
@@ -2014,6 +2032,7 @@ mod tests {
             isolation: Some("libkrun".to_string()),
             namespace: None,
             features: Vec::new(),
+            tier: None,
         };
 
         module.register_worker_metadata(input).await;
@@ -2132,6 +2151,7 @@ mod tests {
             isolation: None,
             namespace,
             features: Vec::new(),
+            tier: None,
         }
     }
 
@@ -2205,6 +2225,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -2255,6 +2276,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -2333,6 +2355,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -3429,6 +3452,7 @@ mod tests {
                 isolation: None,
                 namespace: None,
                 features: Vec::new(),
+                tier: None,
             })
             .await;
         assert!(matches!(

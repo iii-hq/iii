@@ -48,6 +48,9 @@ pub struct InvocationCtx {
     pub traceparent: Option<String>,
     /// W3C baggage of the invocation.
     pub baggage: Option<String>,
+    /// The invocation that entered through the engine, and under which this
+    /// handler runs. A local call inherits it from its caller.
+    pub routed_invocation_id: Option<String>,
 }
 
 /// The current invocation plus what the SDK tracks per task.
@@ -133,6 +136,7 @@ mod tests {
             metadata: None,
             traceparent: None,
             baggage: None,
+            routed_invocation_id: None,
         }
     }
 

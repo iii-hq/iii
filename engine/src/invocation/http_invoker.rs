@@ -159,6 +159,7 @@ impl HttpInvoker {
                 code,
                 message,
                 stacktrace: None,
+                details: None,
             };
         }
 
@@ -166,6 +167,7 @@ impl HttpInvoker {
             code: "http_error".into(),
             message: format!("HTTP {}", status),
             stacktrace: None,
+            details: None,
         }
     }
 
@@ -177,6 +179,7 @@ impl HttpInvoker {
                 code: "timestamp_error".into(),
                 message: err.to_string(),
                 stacktrace: None,
+                details: None,
             })?
             .as_secs();
 
@@ -184,6 +187,7 @@ impl HttpInvoker {
             code: "serialization_error".into(),
             message: err.to_string(),
             stacktrace: None,
+            details: None,
         })?;
 
         Ok((timestamp, body))
@@ -197,6 +201,7 @@ impl HttpInvoker {
                 code: "url_validation_failed".into(),
                 message: e.to_string(),
                 stacktrace: None,
+                details: None,
             })
     }
 
@@ -238,6 +243,7 @@ impl HttpInvoker {
             code: "http_request_failed".into(),
             message: format_reqwest_error(&err),
             stacktrace: None,
+            details: None,
         })?;
 
         let status = response.status();
@@ -245,6 +251,7 @@ impl HttpInvoker {
             code: "http_response_failed".into(),
             message: format_reqwest_error(&err),
             stacktrace: None,
+            details: None,
         })?;
 
         if status.is_success() {
@@ -258,6 +265,7 @@ impl HttpInvoker {
                 code: "invalid_response".into(),
                 message: err.to_string(),
                 stacktrace: None,
+                details: None,
             })?;
             return Ok(Some(result));
         }

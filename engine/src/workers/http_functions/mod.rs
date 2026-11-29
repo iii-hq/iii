@@ -130,6 +130,7 @@ impl HttpFunctionsWorker {
                 code: "url_validation_failed".into(),
                 message: e.to_string(),
                 stacktrace: None,
+                details: None,
             })?;
 
         let auth = config.auth.as_ref().map(resolve_auth_ref).transpose()?;

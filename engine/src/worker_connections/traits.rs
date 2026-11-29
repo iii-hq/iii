@@ -103,6 +103,7 @@ impl WorkerConnection {
                     code: "invocation_stopped".into(),
                     message: "Invocation stopped".into(),
                     stacktrace: None,
+                    details: None,
                 })
             };
             if self
@@ -124,6 +125,7 @@ impl WorkerConnection {
                         code: "channel_send_failed".into(),
                         message: err.to_string(),
                         stacktrace: None,
+                        details: None,
                     }),
                 },
             };
@@ -142,6 +144,7 @@ impl WorkerConnection {
                     code: "channel_send_failed".into(),
                     message: "channel closed".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
             if let Some(id) = invocation_id {

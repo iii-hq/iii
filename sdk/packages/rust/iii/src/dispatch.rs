@@ -200,6 +200,7 @@ pub(crate) async fn execute(
                         code,
                         message,
                         stacktrace,
+                        ..
                     } => (
                         code.clone(),
                         message.clone(),
@@ -246,6 +247,7 @@ pub(crate) fn error_body(error: Error, stacktrace: Option<String>) -> ErrorBody 
             code,
             message,
             stacktrace,
+            details,
         } => ErrorBody {
             code,
             message,
@@ -253,12 +255,15 @@ pub(crate) fn error_body(error: Error, stacktrace: Option<String>) -> ErrorBody 
             // respect `stacktrace: None` instead of backfilling the dispatch
             // loop's backtrace, which points at the SDK, not the error site.
             stacktrace,
+            // A refusal of an inner call keeps its details up the chain.
+            details,
         },
         other => ErrorBody {
             code: "invocation_failed".to_string(),
             message: other.to_string(),
             stacktrace: stacktrace
                 .or_else(|| Some(std::backtrace::Backtrace::force_capture().to_string())),
+            details: None,
         },
     }
 }
@@ -272,6 +277,7 @@ pub(crate) fn deliver_error_body(error: Error) -> ErrorBody {
             code: TIMEOUT.to_string(),
             message: Error::Timeout.to_string(),
             stacktrace: None,
+            details: None,
         },
         other => error_body(other, None),
     }
@@ -588,6 +594,8 @@ impl IIIClient {
             metadata,
             traceparent: None,
             baggage: None,
+            // A local call runs under the routed invocation of its caller.
+            routed_invocation_id: parent.and_then(|p| p.routed_invocation_id.clone()),
         })
     }
 
@@ -669,6 +677,7 @@ impl IIIClient {
             code: body.code,
             message: body.message,
             stacktrace: body.stacktrace,
+            details: body.details,
         })
     }
 

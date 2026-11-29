@@ -652,6 +652,7 @@ mod tests {
                         code: "test_error".to_string(),
                         message: "something failed".to_string(),
                         stacktrace: None,
+                        details: None,
                     })
                 })
             }),

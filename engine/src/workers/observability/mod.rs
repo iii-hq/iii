@@ -535,6 +535,7 @@ fn memory_exporter_not_enabled_error<T>() -> FunctionResult<T, ErrorBody> {
         message: "In-memory span storage is not available. Set exporter: memory or both in config."
             .to_string(),
         stacktrace: None,
+        details: None,
     })
 }
 
@@ -3255,6 +3256,7 @@ impl ObservabilityWorker {
                             code: "time_value_overflow".to_string(),
                             message: "start_time value too large".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
@@ -3266,6 +3268,7 @@ impl ObservabilityWorker {
                             code: "time_value_overflow".to_string(),
                             message: "end_time value too large".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
@@ -3297,6 +3300,7 @@ impl ObservabilityWorker {
                                 code: "time_value_overflow".to_string(),
                                 message: "start_time value too large".to_string(),
                                 stacktrace: None,
+                                details: None,
                             });
                         }
                     };
@@ -3308,6 +3312,7 @@ impl ObservabilityWorker {
                                 code: "time_value_overflow".to_string(),
                                 message: "end_time value too large".to_string(),
                                 stacktrace: None,
+                                details: None,
                             });
                         }
                     };
@@ -3321,6 +3326,7 @@ impl ObservabilityWorker {
                                 code: "time_value_overflow".to_string(),
                                 message: "aggregate_interval value too large".to_string(),
                                 stacktrace: None,
+                                details: None,
                             });
                         }
                     };
@@ -3747,6 +3753,7 @@ impl ObservabilityWorker {
                         code: "time_value_overflow".to_string(),
                         message: "end_time value too large".to_string(),
                         stacktrace: None,
+                        details: None,
                     });
                 }
             }
@@ -3763,6 +3770,7 @@ impl ObservabilityWorker {
                         code: "time_value_overflow".to_string(),
                         message: "start_time value too large".to_string(),
                         stacktrace: None,
+                        details: None,
                     });
                 }
             }

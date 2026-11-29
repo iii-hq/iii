@@ -229,6 +229,7 @@ async fn run_service_worker(ws_url: String) {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             })
             .expect("serialize RegisterFunction")
             .into(),

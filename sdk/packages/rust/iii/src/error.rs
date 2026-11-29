@@ -16,6 +16,8 @@ pub enum Error {
         code: String,
         message: String,
         stacktrace: Option<String>,
+        /// A structured description of the error, when the engine sent one.
+        details: Option<serde_json::Value>,
     },
     #[error("handler error: {0}")]
     Handler(String),
@@ -98,6 +100,7 @@ impl Error {
                 code,
                 message,
                 stacktrace,
+                ..
             } => Some(InvocationError {
                 code: code.clone(),
                 message: message.clone(),
@@ -119,6 +122,7 @@ mod invocation_error_tests {
             code: "FORBIDDEN".into(),
             message: "nope".into(),
             stacktrace: Some("trace".into()),
+            details: None,
         };
         let inv = err.invocation_error().expect("remote -> invocation");
         assert_eq!(inv.code, "FORBIDDEN");

@@ -288,6 +288,9 @@ pub enum Message {
             skip_serializing_if = "is_true"
         )]
         observable: bool,
+        /// What the function declares that it touches. Absent: unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effects: Option<Value>,
     },
     UnregisterFunction {
         id: String,
@@ -964,6 +967,11 @@ pub struct Caller {
     /// The caller of that handler, one level only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ParentCaller>,
+    /// The invocation that entered through the engine, and under which the
+    /// handler runs (Earned Effects, prototype). The engine uses it to find
+    /// the limits of the chain, also when the call comes from a local call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_invocation_id: Option<String>,
 }
 
 /// [`Caller::parent`]: a caller without a parent of its own.
@@ -1102,6 +1110,9 @@ pub struct RegisterFunctionMessage {
     /// See [`RegisterFunction::observable`](crate::RegisterFunction::observable).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub observable: bool,
+    /// See [`RegisterFunction::effects`](crate::RegisterFunction::effects).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<crate::effects::Effects>,
 }
 
 impl RegisterFunctionMessage {
@@ -1116,6 +1127,7 @@ impl RegisterFunctionMessage {
             args_format: None,
             private: false,
             observable: true,
+            effects: None,
         }
     }
     pub fn with_description(mut self, description: String) -> Self {
@@ -1133,6 +1145,10 @@ impl RegisterFunctionMessage {
             args_format: self.args_format.clone(),
             private: self.private,
             observable: self.observable,
+            effects: self
+                .effects
+                .as_ref()
+                .and_then(|effects| serde_json::to_value(effects).ok()),
         }
     }
 
@@ -1163,6 +1179,9 @@ pub struct ErrorBody {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stacktrace: Option<String>,
+    /// A structured description of the error, for the caller's code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 impl ErrorBody {
@@ -1172,6 +1191,7 @@ impl ErrorBody {
             code: code.into(),
             message: message.into(),
             stacktrace: None,
+            details: None,
         }
     }
 }
@@ -1194,6 +1214,7 @@ mod tests {
             args_format: None,
             private: false,
             observable: true,
+            effects: None,
         };
 
         let message = msg.to_message();
@@ -1236,6 +1257,7 @@ mod tests {
             args_format: None,
             private: false,
             observable: true,
+            effects: None,
         };
 
         let serialized = serde_json::to_value(msg.to_message()).unwrap();

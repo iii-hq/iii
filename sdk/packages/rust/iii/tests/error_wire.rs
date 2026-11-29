@@ -32,6 +32,7 @@ async fn remote_error_passes_code_through_without_backfilled_stacktrace() {
                 code: "W105".to_string(),
                 message: "{\"code\":\"W105\",\"type\":\"WorkerOpError\"}".to_string(),
                 stacktrace: None,
+                details: None,
             })
         }),
     );

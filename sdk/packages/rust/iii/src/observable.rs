@@ -93,6 +93,7 @@ impl From<ObserveRejection> for Error {
             code: rejection.code,
             message: rejection.message,
             stacktrace: None,
+            details: None,
         }
     }
 }
@@ -102,6 +103,7 @@ pub(crate) fn coded_error(code: &str, message: impl Into<String>) -> Error {
         code: code.to_string(),
         message: message.into(),
         stacktrace: None,
+        details: None,
     }
 }
 
@@ -1936,6 +1938,7 @@ mod tests {
             code: "FORBIDDEN".into(),
             message: "nope".into(),
             stacktrace: None,
+            details: None,
         };
         let rejection = ObserveRejection::from(failed_call);
         assert_eq!(rejection.code, observe_codes::OBSERVE_REJECTED);
