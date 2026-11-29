@@ -127,6 +127,11 @@ describe('redact: credentials in URL values', () => {
     expect(redactAndTruncate({ link: { toJSON: () => url } }).json).toBe(`{"link":"${redactedUrl}"}`)
     expect(redactAndTruncate({ toJSON: () => url }).json).toBe(`"${redactedUrl}"`)
     expect(redactAndTruncate([{ toJSON: () => url }]).json).toBe(`["${redactedUrl}"]`)
+    // A boxed string serializes as its text, whether toJSON returns it or it is in the payload.
+    expect(redactAndTruncate({ link: { toJSON: () => new String(url) } }).json).toBe(`{"link":"${redactedUrl}"}`)
+    expect(redactAndTruncate({ link: new String(url) }).json).toBe(`{"link":"${redactedUrl}"}`)
+    expect(redactAndTruncate(new String(url)).json).toBe(`"${redactedUrl}"`)
+    expect(redact(new String(url))).toBe(redactedUrl)
     // An object it returns goes through the key rule too.
     expect(
       redactAndTruncate({

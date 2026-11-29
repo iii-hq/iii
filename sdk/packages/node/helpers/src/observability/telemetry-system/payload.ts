@@ -220,6 +220,8 @@ function redactUrl(text: string): string {
 export function redact(value: unknown): unknown {
   if (value === null || value === undefined) return value
   if (typeof value === 'string') return redactUrl(value)
+  // A boxed string (`new String(…)`) serializes as its text, not as an object.
+  if (value instanceof String) return redactUrl(value.valueOf())
   if (Array.isArray(value)) return value.map(redact)
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {}
@@ -236,11 +238,15 @@ export function redact(value: unknown): unknown {
  * makes of the value `redact` returned. A `toJSON` method (an object may carry
  * its own, which `redact` copies without calling) returns a value `redact`
  * never saw, such as a URL string or an object with a `password` key. What
- * `redact` already handled comes back unchanged.
+ * `redact` already handled comes back unchanged. A boxed string returned by
+ * `toJSON` reaches the replacer before `JSON.stringify` unboxes it, so it is
+ * read as its text here.
  */
 function redactSerialized(key: string, value: unknown): unknown {
   if (key !== '' && isSensitiveKey(key)) return REDACTED_PLACEHOLDER
-  return typeof value === 'string' ? redactUrl(value) : value
+  if (typeof value === 'string') return redactUrl(value)
+  if (value instanceof String) return redactUrl(value.valueOf())
+  return value
 }
 
 /**
