@@ -132,6 +132,33 @@ describe('redact: credentials in URL values', () => {
     expect(redactAndTruncate({ link: new String(url) }).json).toBe(`{"link":"${redactedUrl}"}`)
     expect(redactAndTruncate(new String(url)).json).toBe(`"${redactedUrl}"`)
     expect(redact(new String(url))).toBe(redactedUrl)
+    // A boxed string's own valueOf or toString neither breaks nor changes it.
+    const shadowed = new String(url)
+    Object.defineProperty(shadowed, 'valueOf', { value: null })
+    Object.defineProperty(shadowed, 'toString', { value: () => 'https://h.example/y?token=OTHER' })
+    expect(redactAndTruncate({ link: shadowed }).json).toBe(`{"link":"${redactedUrl}"}`)
+    expect(redactAndTruncate({ link: { toJSON: () => shadowed } }).json).toBe(`{"link":"${redactedUrl}"}`)
+    expect(redact(shadowed)).toBe(redactedUrl)
+    // A boxed string with its own toJSON is serialized through it, as JSON.stringify does.
+    const withToJSON = new String('plain')
+    Object.defineProperty(withToJSON, 'toJSON', { value: () => url })
+    expect(redactAndTruncate({ link: withToJSON }).json).toBe(`{"link":"${redactedUrl}"}`)
+    const returnsItself = new String(url)
+    Object.defineProperty(returnsItself, 'toJSON', {
+      value(this: string) {
+        return this
+      },
+    })
+    expect(redactAndTruncate({ link: returnsItself }).json).toBe(`{"link":"${redactedUrl}"}`)
+    const throws = new String(url)
+    Object.defineProperty(throws, 'toJSON', {
+      value: () => {
+        throw new Error('no')
+      },
+    })
+    expect(redactAndTruncate({ link: throws }).json).toBe('null')
+    // Something that only inherits from String.prototype is not a string.
+    expect(() => redactAndTruncate({ x: Object.create(String.prototype) })).not.toThrow()
     // An object it returns goes through the key rule too.
     expect(
       redactAndTruncate({

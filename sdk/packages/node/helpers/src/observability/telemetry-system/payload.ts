@@ -209,6 +209,30 @@ function redactUrl(text: string): string {
 }
 
 /**
+ * The text of a boxed string (`new String(…)`), read from its internal value,
+ * so an own `valueOf` or `toString` can neither change nor break it. Null for
+ * anything else, including an object that only inherits from
+ * `String.prototype`. Never throws.
+ */
+function boxedStringText(value: unknown): string | null {
+  if (!(value instanceof String)) return null
+  try {
+    return String.prototype.toString.call(value)
+  } catch {
+    return null
+  }
+}
+
+/** True when `value` has a `toJSON` method, which `JSON.stringify` calls first. Never throws. */
+function hasToJSON(value: object): boolean {
+  try {
+    return typeof (value as { toJSON?: unknown }).toJSON === 'function'
+  } catch {
+    return false
+  }
+}
+
+/**
  * Recursively redact values of sensitive keys, and the credentials in string
  * values that are URLs: the password of the userinfo (the whole userinfo when
  * it has no password) and the values of query and fragment parameters with a
@@ -220,8 +244,14 @@ function redactUrl(text: string): string {
 export function redact(value: unknown): unknown {
   if (value === null || value === undefined) return value
   if (typeof value === 'string') return redactUrl(value)
-  // A boxed string (`new String(…)`) serializes as its text, not as an object.
-  if (value instanceof String) return redactUrl(value.valueOf())
+  if (value instanceof String) {
+    // A boxed string (`new String(…)`) serializes as its text, not as an
+    // object. One with a toJSON method is kept as it is: serialization calls
+    // it, and the replacer redacts what it returns.
+    if (hasToJSON(value)) return value
+    const text = boxedStringText(value)
+    if (text !== null) return redactUrl(text)
+  }
   if (Array.isArray(value)) return value.map(redact)
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {}
@@ -245,8 +275,10 @@ export function redact(value: unknown): unknown {
 function redactSerialized(key: string, value: unknown): unknown {
   if (key !== '' && isSensitiveKey(key)) return REDACTED_PLACEHOLDER
   if (typeof value === 'string') return redactUrl(value)
-  if (value instanceof String) return redactUrl(value.valueOf())
-  return value
+  // The replacer runs after toJSON, so a boxed string here is unboxed next:
+  // return its redacted text, which is then written as it is.
+  const text = boxedStringText(value)
+  return text === null ? value : redactUrl(text)
 }
 
 /**
