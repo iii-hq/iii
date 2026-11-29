@@ -235,6 +235,10 @@ func TestRedactURLCredentials(t *testing.T) {
 		"see https://h.example/?token=abc": "see https://h.example/?token=abc",
 		"ana@example.com":                  "ana@example.com",
 		"a?token=b":                        "a?token=b",
+		"mailto:ana@example.com":           "mailto:ana@example.com",
+		"urn:isbn:0451450523":              "urn:isbn:0451450523",
+		" ":                                " ",
+		"<":                                "<",
 		"":                                 "",
 	} {
 		if got := Redact(in); got != want {
@@ -245,5 +249,29 @@ func TestRedactURLCredentials(t *testing.T) {
 	out := redactedMap(t, map[string]any{"https://h.example/?token=abc": 1, "token": "https://h.example/?sig=a"})
 	if out["https://h.example/?token=abc"] != float64(1) || out["token"] != RedactedPlaceholder {
 		t.Errorf("keys are not URLs; a sensitive key replaces a URL whole: %v", out)
+	}
+}
+
+func TestIsSensitiveURLParam(t *testing.T) {
+	for _, name := range []string{
+		"token", "TOKEN", "idToken", "PWD", "Pass", "auth", "access_key", "secret_access_key",
+		"Key-Pair-Id",
+		// Percent-decoded to be classified.
+		"to%6Ben", "Key%2dPair%2dId", "%70wd", "to%ken",
+	} {
+		if !isSensitiveURLParam(name) {
+			t.Errorf("%q must be redacted", name)
+		}
+	}
+	for _, name := range []string{
+		"max_tokens", "passage", "author", "authority", "pass_count", "key", "code", "jwt",
+		"p%61ge", "sig%zz", "%", "%7",
+		// Case is folded for ASCII only: the Kelvin sign is not a 'k'.
+		"\u212aey-Pair-Id", "%E2%84%AAey-Pair-Id",
+		"",
+	} {
+		if isSensitiveURLParam(name) {
+			t.Errorf("%q must stay visible", name)
+		}
 	}
 }

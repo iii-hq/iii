@@ -10,15 +10,17 @@ const RedactedPlaceholder = telemetry.RedactedPlaceholder
 // [RedactedPlaceholder] (Node redact). A key is sensitive when it contains api_key,
 // apikey, api-key, password, secret, credential, authorization, auth_token,
 // access_token, refresh_token, bearer, private_key or client_secret (any case), or is
-// "token" or ends with "_token" or "-token". A string value that is a URL (it starts
-// with scheme://, // or /) loses its credentials too: the password of its userinfo (the
-// whole userinfo when it has no password, as a token used as the user name) and the
-// value of every query parameter whose name, stripped to ASCII letters and digits and
-// lowercased, ends in token or contains password, passwd, secret, credential,
-// authorization, apikey, privatekey, bearer, cookie, signature, accesstoken,
-// refreshtoken or authtoken (the engine's key rule), or is sig, policy, key-pair-id,
-// awsaccesskeyid or another signed-URL parameter (any case), become
-// [RedactedPlaceholder], so a presigned URL is recorded without its signature. A
+// "token" or ends with "_token" or "-token". A string value that is a URL (past leading
+// ASCII whitespace and one '<', it starts with a chain of schemes and :// as in https://
+// or jdbc:postgresql://, with // or with /) loses its credentials too: the password of
+// its userinfo (the whole userinfo when it has no password, as a token used as the user
+// name) and the value of every query or fragment parameter whose name, percent-decoded,
+// stripped to ASCII letters and digits and lowercased, ends in token or contains
+// password, passwd, secret, credential, authorization, apikey, privatekey, bearer,
+// cookie, signature, accesstoken, refreshtoken, authtoken or accesskey (the engine's key
+// rule), or is sig, policy, key-pair-id, awsaccesskeyid, pwd, pass, auth or another
+// signed-URL parameter (in any ASCII case), become [RedactedPlaceholder], so a presigned
+// URL or an OAuth redirect is recorded without its credential. A
 // map[string]any or []any is copied recursively and nil and other scalars are returned
 // as they are; any other value (a struct, a typed map, json.RawMessage) is serialized
 // and returned as a redacted json.RawMessage.

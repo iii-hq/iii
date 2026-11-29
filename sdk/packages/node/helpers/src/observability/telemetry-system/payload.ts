@@ -45,7 +45,7 @@ function isSensitiveKey(key: string): boolean {
 
 /**
  * The engine's key rule (engine/src/workers/observability/redaction.rs), which
- * every SDK applies to query parameter names: a name stripped to ASCII letters
+ * every SDK applies to URL parameter names: a name stripped to ASCII letters
  * and digits and lowercased is sensitive when it ends in `token` or contains
  * one of these. Object keys keep the rule of `isSensitiveKey`.
  */
@@ -63,13 +63,15 @@ const URL_PARAM_FRAGMENTS = [
   'accesstoken',
   'refreshtoken',
   'authtoken',
+  'accesskey',
 ]
 
 /**
- * Query parameters that carry a credential in a signed URL (S3 and R2
- * SigV2/SigV4, GCS, Azure SAS, CloudFront, the storage worker's local
- * provider) that the rule above misses or may miss, lowercased. The engine and
- * every SDK carry the same list.
+ * URL parameter names that carry a credential, lowercased and matched whole:
+ * those of signed URLs (S3 and R2 SigV2/SigV4, GCS, Azure SAS, CloudFront, the
+ * storage worker's local provider) and short password and auth names (`pwd`,
+ * `pass`, Firebase's `auth`), which as fragments would also catch `passage` or
+ * `author`. The engine and every SDK carry the same list.
  */
 const SENSITIVE_URL_PARAMS = new Set([
   'token',
@@ -83,65 +85,91 @@ const SENSITIVE_URL_PARAMS = new Set([
   'x-amz-security-token',
   'x-goog-signature',
   'x-goog-credential',
+  'pwd',
+  'pass',
+  'auth',
 ])
 
-function isSensitiveUrlParam(name: string): boolean {
+/** `text` with every `%XX` escape decoded to one char per byte; a `%` that starts none is kept. */
+function percentDecoded(text: string): string {
+  return text.replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+}
+
+/**
+ * Whether the value of the URL parameter `name` is a credential: its name,
+ * percent-decoded (`to%6Ben` is `token`), is sensitive under the engine's key
+ * rule or one of `SENSITIVE_URL_PARAMS`. Case is folded for ASCII letters only,
+ * so the Kelvin sign (U+212A) never stands for a `k`.
+ */
+function isSensitiveUrlParam(rawName: string): boolean {
+  const name = rawName.includes('%') ? percentDecoded(rawName) : rawName
   const normalized = name.replace(/[^A-Za-z0-9]/g, '').toLowerCase()
   return (
     normalized.endsWith('token') ||
     URL_PARAM_FRAGMENTS.some((fragment) => normalized.includes(fragment)) ||
-    SENSITIVE_URL_PARAMS.has(name.toLowerCase())
+    SENSITIVE_URL_PARAMS.has(name.replace(/[A-Z]/g, (letter) => letter.toLowerCase()))
   )
 }
 
-const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i
+/** A chain of schemes (`https`, `jdbc:postgresql`) and `://`. No `i` flag: case is ASCII only. */
+const URL_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*(?::[A-Za-z][A-Za-z0-9+.-]*)*:\/\//
+
+/** ASCII whitespace that may come before or after a URL in a string value. */
+const URL_SPACE = ' \t\n\f\r'
 
 /**
- * Replaces the credentials in `text` with the placeholder when it is a URL:
- * one that starts with `scheme://` or `//` (both with an authority) or with a
- * single `/` (a path, without one). The password of its userinfo goes,
- * or the whole userinfo when it has no `:` (a token used as the user name);
- * the authority runs to the first `/`, `?` or `#`, the userinfo to the last
- * `@` in it. So does the value of every query parameter whose name is
- * sensitive (the query runs from the first `?` to the next `#`). Everything
- * else is kept as it is; empty and already redacted values are skipped.
+ * Where the URL in `text` starts and ends: past leading ASCII whitespace and
+ * one `<`, and before trailing ASCII whitespace or, after a `<`, the last `>`.
+ */
+function urlBounds(text: string): [number, number] {
+  let start = 0
+  while (start < text.length && URL_SPACE.includes(text[start])) start++
+  let end = text.length
+  while (end > start && URL_SPACE.includes(text[end - 1])) end--
+  if (text[start] === '<') {
+    start++
+    const close = text.lastIndexOf('>', end - 1)
+    if (close >= start) end = close
+  }
+  return [start, end]
+}
+
+/**
+ * Replaces the credentials in `text` with the placeholder when it is a URL.
+ * Past leading ASCII whitespace and one `<` (kept, like trailing whitespace
+ * and the closing `>`), a URL starts with a chain of schemes and `://` or with
+ * `//` (both with an authority), or with a single `/` (a path, without one).
+ * The password of its userinfo goes, or the whole userinfo when it has no `:`
+ * (a token used as the user name); the authority runs to the first `/`, `?`
+ * or `#`, the userinfo to the last `@` in it. So does the value of every
+ * query or fragment parameter whose name is sensitive: the query runs from the
+ * first `?` before the first `#` to that `#` in `&`-separated pairs, and the
+ * fragment, after the first `#`, is read as `name=value` pairs separated by
+ * `&`, `?` or `#` (`#access_token=…`, `#/reset?token=…`,
+ * `#/callback#access_token=…`). Everything else is kept as it is; empty and
+ * already redacted values are skipped.
  */
 function redactUrl(text: string): string {
+  const [urlStart, urlEnd] = urlBounds(text)
+  const url = text.slice(urlStart, urlEnd)
   let authorityStart = -1
-  if (text.startsWith('//')) {
+  if (url.startsWith('//')) {
     authorityStart = 2
-  } else if (!text.startsWith('/')) {
-    const scheme = URL_SCHEME.exec(text)
+  } else if (!url.startsWith('/')) {
+    const scheme = URL_SCHEME.exec(url)
     if (scheme === null) return text
     authorityStart = scheme[0].length
   }
   const secrets: Array<[number, number]> = []
   const secret = (start: number, end: number) => {
-    const value = text.slice(start, end)
-    if (value !== '' && value !== REDACTED_PLACEHOLDER) secrets.push([start, end])
-  }
-  if (authorityStart !== -1) {
-    let authorityEnd = text.length
-    for (let i = authorityStart; i < text.length; i++) {
-      const char = text[i]
-      if (char === '/' || char === '?' || char === '#') {
-        authorityEnd = i
-        break
-      }
-    }
-    const at = text.lastIndexOf('@', authorityEnd - 1)
-    if (at >= authorityStart) {
-      const colon = text.indexOf(':', authorityStart)
-      if (colon !== -1 && colon < at) secret(colon + 1, at)
-      else secret(authorityStart, at)
+    const value = url.slice(start, end)
+    if (value !== '' && value !== REDACTED_PLACEHOLDER) {
+      secrets.push([urlStart + start, urlStart + end])
     }
   }
-  const question = text.indexOf('?')
-  if (question !== -1) {
-    const hash = text.indexOf('#', question + 1)
-    const queryEnd = hash === -1 ? text.length : hash
-    let paramStart = question + 1
-    for (const param of text.slice(question + 1, queryEnd).split('&')) {
+  const params = (start: number, end: number, separators: RegExp) => {
+    let paramStart = start
+    for (const param of url.slice(start, end).split(separators)) {
       const equals = param.indexOf('=')
       if (equals !== -1 && isSensitiveUrlParam(param.slice(0, equals))) {
         secret(paramStart + equals + 1, paramStart + param.length)
@@ -149,6 +177,27 @@ function redactUrl(text: string): string {
       paramStart += param.length + 1
     }
   }
+  if (authorityStart !== -1) {
+    let authorityEnd = url.length
+    for (let i = authorityStart; i < url.length; i++) {
+      const char = url[i]
+      if (char === '/' || char === '?' || char === '#') {
+        authorityEnd = i
+        break
+      }
+    }
+    const at = url.lastIndexOf('@', authorityEnd - 1)
+    if (at >= authorityStart) {
+      const colon = url.indexOf(':', authorityStart)
+      if (colon !== -1 && colon < at) secret(colon + 1, at)
+      else secret(authorityStart, at)
+    }
+  }
+  const hash = url.indexOf('#')
+  const queryEnd = hash === -1 ? url.length : hash
+  const question = url.indexOf('?')
+  if (question !== -1 && question < queryEnd) params(question + 1, queryEnd, /&/)
+  if (hash !== -1) params(hash + 1, url.length, /[&?#]/)
   if (secrets.length === 0) return text
   let out = ''
   let copied = 0
@@ -162,8 +211,8 @@ function redactUrl(text: string): string {
 /**
  * Recursively redact values of sensitive keys, and the credentials in string
  * values that are URLs: the password of the userinfo (the whole userinfo when
- * it has no password) and the values of query parameters with a sensitive
- * name, such as the signature of a presigned URL.
+ * it has no password) and the values of query and fragment parameters with a
+ * sensitive name, such as the signature of a presigned URL.
  * Returns a new value.
  *
  * @param value - The value to recursively redact.

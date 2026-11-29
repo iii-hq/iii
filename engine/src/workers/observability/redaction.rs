@@ -20,11 +20,11 @@
 //!   at any depth is replaced, and so is every credential inside a string
 //!   value that is a URL: the password of its userinfo (the whole userinfo
 //!   when it has no password, as a token used as the user name) and the value
-//!   of each query parameter with a sensitive name, such as the signature of a
-//!   presigned URL. The text is rewritten in place instead of parsed and
-//!   re-serialized, so key order and formatting survive and a truncated
-//!   payload is still redacted. A text that is not JSON is replaced as a whole
-//!   (fail closed).
+//!   of each query or fragment parameter with a sensitive name, such as the
+//!   signature of a presigned URL or the `access_token` of an OAuth redirect.
+//!   The text is rewritten in place instead of parsed and re-serialized, so
+//!   key order and formatting survive and a truncated payload is still
+//!   redacted. A text that is not JSON is replaced as a whole (fail closed).
 //!
 //! The SDKs run the same URL rule; the shared vectors in
 //! `sdk/fixtures/redaction` keep them in step.
@@ -58,6 +58,7 @@ const SENSITIVE_FRAGMENTS: &[&str] = &[
     "accesstoken",
     "refreshtoken",
     "authtoken",
+    "accesskey",
 ];
 
 /// Bit per lowercase letter that starts a [`SENSITIVE_FRAGMENTS`] entry, so
@@ -73,12 +74,14 @@ const FRAGMENT_FIRST_LETTERS: u32 = {
     mask
 };
 
-/// Query parameters that carry a credential in a signed URL (S3 and R2
-/// SigV2/SigV4, GCS, Azure SAS, CloudFront, the storage worker's local
-/// provider), lowercased and matched in any case. [`is_sensitive_key`]
-/// already catches most of them (`X-Amz-Signature`, `token`) but not `sig`,
-/// `policy`, `key-pair-id` or `awsaccesskeyid`. Every SDK carries the same
-/// list and, for query parameter names, the same key rule.
+/// URL parameter names that carry a credential, lowercased and matched whole
+/// in any ASCII case: those of signed URLs (S3 and R2 SigV2/SigV4, GCS, Azure
+/// SAS, CloudFront, the storage worker's local provider) and short password
+/// and auth names (`pwd`, `pass`, Firebase's `auth`). [`is_sensitive_key`]
+/// already catches some of them (`X-Amz-Signature`, `token`) but not `sig`,
+/// `policy`, `key-pair-id`, `awsaccesskeyid`, `pwd`, `pass` or `auth`, which
+/// as fragments would also catch `passage` or `author`. Every SDK carries the
+/// same list and, for URL parameter names, the same key rule.
 const SENSITIVE_URL_PARAMS: &[&str] = &[
     "token",
     "sig",
@@ -91,6 +94,9 @@ const SENSITIVE_URL_PARAMS: &[&str] = &[
     "x-amz-security-token",
     "x-goog-signature",
     "x-goog-credential",
+    "pwd",
+    "pass",
+    "auth",
 ];
 
 /// Longest normalized key kept on the stack; longer keys go to the heap.
@@ -107,13 +113,21 @@ const STACK_KEY_BYTES: usize = 64;
 /// It runs for every attribute of every span and every key of every payload,
 /// so the key is normalized on the stack rather than allocated.
 pub(crate) fn is_sensitive_key(key: &str) -> bool {
+    is_sensitive_key_bytes(key.as_bytes())
+}
+
+/// [`is_sensitive_key`] for a key that may not be UTF-8, such as a
+/// percent-decoded URL parameter name: bytes outside ASCII are dropped like
+/// any other character that is not a letter or digit.
+fn is_sensitive_key_bytes(key: &[u8]) -> bool {
     let mut buf = [0u8; STACK_KEY_BYTES];
     let mut len = 0;
-    for byte in key.bytes() {
+    for &byte in key {
         if byte.is_ascii_alphanumeric() {
             if len == buf.len() {
                 let normalized: Vec<u8> = key
-                    .bytes()
+                    .iter()
+                    .copied()
                     .filter(u8::is_ascii_alphanumeric)
                     .map(|byte| byte.to_ascii_lowercase())
                     .collect();
@@ -140,13 +154,41 @@ fn is_sensitive_normalized(key: &[u8]) -> bool {
         })
 }
 
-/// Whether the value of the query parameter `name` must not leave the engine:
-/// its name is a sensitive key or one of [`SENSITIVE_URL_PARAMS`].
+/// Whether the value of the URL parameter `name` must not leave the engine:
+/// its name, percent-decoded (`to%6Ben` is `token`), is a sensitive key or
+/// one of [`SENSITIVE_URL_PARAMS`]. Case is folded for ASCII letters only, so
+/// a look-alike such as the Kelvin sign (U+212A) never stands for a `k`.
 fn is_sensitive_url_param(name: &str) -> bool {
-    is_sensitive_key(name)
+    let name: Cow<'_, [u8]> = if name.contains('%') {
+        Cow::Owned(percent_decoded(name.as_bytes()))
+    } else {
+        Cow::Borrowed(name.as_bytes())
+    };
+    is_sensitive_key_bytes(&name)
         || SENSITIVE_URL_PARAMS
             .iter()
-            .any(|param| name.eq_ignore_ascii_case(param))
+            .any(|param| name.eq_ignore_ascii_case(param.as_bytes()))
+}
+
+/// `text` with every `%XX` escape decoded to its byte; a `%` that does not
+/// start one is kept as it is.
+fn percent_decoded(text: &[u8]) -> Vec<u8> {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == b'%'
+            && let Some(&[high, low]) = text.get(i + 1..i + 3)
+            && let (Some(high), Some(low)) = (hex(high), hex(low))
+        {
+            out.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            out.push(text[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// How a string value reads as a URL ([`url_shape`]).
@@ -158,25 +200,60 @@ enum UrlShape {
     Authority(usize),
 }
 
-/// How `bytes` reads as a URL, or `None` when it is not one: `scheme://` (a
-/// letter, then letters, digits, `+`, `-` or `.`) or `//` start an authority,
-/// a single `/` starts a path. It runs on every string value of every
-/// payload, and anything that does not start like a URL is turned away after
-/// a few bytes.
+/// Where the URL in a string value starts and ends: past leading ASCII
+/// whitespace and one `<`, and before trailing ASCII whitespace or, after a
+/// `<`, the last `>`. What lies outside is kept as it is.
+fn url_bounds(bytes: &[u8]) -> (usize, usize) {
+    let mut start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let mut end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |last| last + 1);
+    if bytes.get(start) == Some(&b'<') {
+        start += 1;
+        if let Some(close) = bytes[start..end].iter().rposition(|&byte| byte == b'>') {
+            end = start + close;
+        }
+    }
+    (start, end)
+}
+
+/// How `bytes` (a URL, without what [`url_bounds`] leaves out) reads as a
+/// URL, or `None` when it is not one. A chain of schemes followed by `://`
+/// (`https://`, `jdbc:postgresql://`; a scheme is a letter, then letters,
+/// digits, `+`, `-` or `.`) or `//` starts an authority; a single `/` starts
+/// a path. It runs on every string value of every payload, and anything that
+/// does not start like a URL is turned away after a few bytes.
 fn url_shape(bytes: &[u8]) -> Option<UrlShape> {
     match bytes.first()? {
         b'/' if bytes.get(1) == Some(&b'/') => Some(UrlShape::Authority(2)),
         b'/' => Some(UrlShape::Path),
         first if first.is_ascii_alphabetic() => {
-            let scheme_end = bytes
-                .iter()
-                .position(|byte| {
-                    !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-                })
-                .unwrap_or(bytes.len());
-            bytes[scheme_end..]
-                .starts_with(b"://")
-                .then_some(UrlShape::Authority(scheme_end + 3))
+            let mut scheme_start = 0;
+            loop {
+                let scheme_end = scheme_start
+                    + 1
+                    + bytes[scheme_start + 1..]
+                        .iter()
+                        .take_while(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
+                        })
+                        .count();
+                if bytes[scheme_end..].starts_with(b"://") {
+                    return Some(UrlShape::Authority(scheme_end + 3));
+                }
+                if bytes.get(scheme_end) != Some(&b':')
+                    || !bytes
+                        .get(scheme_end + 1)
+                        .is_some_and(u8::is_ascii_alphabetic)
+                {
+                    return None;
+                }
+                scheme_start = scheme_end + 1;
+            }
         }
         _ => None,
     }
@@ -196,7 +273,8 @@ fn authority_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// `@` was cut off (`https://deploy:hunter2`), which cannot be told apart
 /// from a host.
 fn authority_cut_short(text: &str) -> bool {
-    let bytes = text.as_bytes();
+    let (url_start, url_end) = url_bounds(text.as_bytes());
+    let bytes = &text.as_bytes()[url_start..url_end];
     matches!(
         url_shape(bytes),
         Some(UrlShape::Authority(start))
@@ -205,26 +283,34 @@ fn authority_cut_short(text: &str) -> bool {
 }
 
 /// Calls `found` with the byte range of each credential in `text` when it is
-/// a URL ([`url_shape`]), in order: the password of its userinfo, or the
-/// whole userinfo when it has no `:` (a token used as the user name, as in a
-/// clone URL), and the value of every query parameter whose name is sensitive
+/// a URL ([`url_bounds`], [`url_shape`]), in order: the password of its
+/// userinfo, or the whole userinfo when it has no `:` (a token used as the
+/// user name, as in a clone URL), then the value of every query parameter
+/// and every fragment parameter whose name is sensitive
 /// ([`is_sensitive_url_param`]). Empty values and values already
 /// [`REDACTED`] are skipped, so a redacted URL yields nothing.
 ///
 /// The authority (after `scheme://` or `//`; a path that starts with a single
 /// `/` has none) runs to the first `/`, `?` or `#` and its userinfo to the
-/// last `@` in it. The query runs from the first `?` to the next `#`, in
-/// `&`-separated `name=value` pairs. Every range starts and ends next to an
-/// ASCII delimiter or at the end of `text`, so it falls on char boundaries.
+/// last `@` in it. The query runs from the first `?` before the first `#` to
+/// that `#`, in `&`-separated `name=value` pairs. The fragment, after the
+/// first `#`, is read as `name=value` pairs separated by `&`, `?` or `#`,
+/// which covers OAuth implicit-flow redirects (`#access_token=…`), hash
+/// routes with a query (`#/reset?token=…`) and both at once
+/// (`#/callback#access_token=…`); anchors and routes without `=` hold no
+/// pair. Every range starts and ends next to an ASCII delimiter or at an
+/// ASCII bound, so it falls on char boundaries.
 fn url_secrets(text: &str, mut found: impl FnMut(usize, usize)) {
-    let bytes = text.as_bytes();
+    let (url_start, url_end) = url_bounds(text.as_bytes());
+    let url = &text[url_start..url_end];
+    let bytes = url.as_bytes();
     let Some(shape) = url_shape(bytes) else {
         return;
     };
     let mut secret = |start: usize, end: usize| {
-        let value = &text[start..end];
+        let value = &url[start..end];
         if !value.is_empty() && value != REDACTED {
-            found(start, end);
+            found(url_start + start, url_start + end);
         }
     };
     if let UrlShape::Authority(start) = shape {
@@ -239,14 +325,27 @@ fn url_secrets(text: &str, mut found: impl FnMut(usize, usize)) {
             }
         }
     }
-    let Some(question) = text.find('?') else {
-        return;
-    };
-    let query_end = text[question + 1..]
-        .find('#')
-        .map_or(text.len(), |offset| question + 1 + offset);
-    let mut param_start = question + 1;
-    for param in text[question + 1..query_end].split('&') {
+    let hash = url.find('#');
+    let query_end = hash.unwrap_or(url.len());
+    if let Some(question) = url[..query_end].find('?') {
+        sensitive_params(url, question + 1, query_end, &['&'], &mut secret);
+    }
+    if let Some(hash) = hash {
+        sensitive_params(url, hash + 1, url.len(), &['&', '?', '#'], &mut secret);
+    }
+}
+
+/// Calls `secret` with the range of the value of each `name=value` pair in
+/// `url[start..end]`, split on `separators`, whose name is sensitive.
+fn sensitive_params(
+    url: &str,
+    start: usize,
+    end: usize,
+    separators: &[char],
+    secret: &mut impl FnMut(usize, usize),
+) {
+    let mut param_start = start;
+    for param in url[start..end].split(separators) {
         if let Some((name, _)) = param.split_once('=')
             && is_sensitive_url_param(name)
         {
@@ -432,10 +531,11 @@ fn redactions(json: &str) -> Option<Vec<Edit>> {
 /// opening quote is at `start`, when it is a URL ([`url_secrets`]).
 ///
 /// Text without escapes reads the same decoded, so each credential is
-/// replaced where it stands. Any character may be escaped, `?`, `@` and `/`
-/// included (`\u003f`, `\u0040`, `\/`), so text with escapes is decoded
-/// first and read decoded. When it holds a credential the whole string is
-/// written back re-encoded; otherwise it keeps its encoding byte for byte.
+/// replaced where it stands. Any character may be escaped, `?`, `#`, `@` and
+/// `/` included (`\u003f`, `\u0023`, `\u0040`, `\/`), so text with
+/// escapes is decoded first and read decoded. When it holds a credential the
+/// whole string is written back re-encoded; otherwise it keeps its encoding
+/// byte for byte.
 /// If its escapes do not decode (`\q`, a lone surrogate) and it may hold a
 /// URL credential ([`may_hold_url_credential`]), the string is replaced whole
 /// (fail closed).
@@ -505,23 +605,25 @@ fn redact_url_value(json: &str, start: usize, string: ScannedString, edits: &mut
 }
 
 /// Whether the escaped text of a string may decode to a URL that holds a
-/// credential: it starts with a letter, `/` or an escape, and it holds a `?`
-/// or an `@`, plain or escaped (`\u003f`, `\u0040`), or it was cut short
-/// (`closed` is false), which may have cut it inside an authority.
+/// credential: it starts with a letter, `/`, a space, `<` or an escape (which
+/// may stand for any of them, or for leading whitespace such as `\n`), and
+/// it holds a `?`, `#` or `@`, plain or escaped (`\u003f`, `\u0023`,
+/// `\u0040`), or it was cut short (`closed` is false), which may have cut it
+/// inside an authority.
 fn may_hold_url_credential(escaped: &str, closed: bool) -> bool {
     let bytes = escaped.as_bytes();
     if !matches!(
         bytes.first(),
-        Some(b'/' | b'\\' | b'a'..=b'z' | b'A'..=b'Z')
+        Some(b'/' | b'\\' | b' ' | b'<' | b'a'..=b'z' | b'A'..=b'Z')
     ) {
         return false;
     }
     !closed
-        || escaped.contains(['?', '@'])
+        || escaped.contains(['?', '#', '@'])
         || escaped.match_indices("\\u00").any(|(at, _)| {
             bytes
                 .get(at + 4..at + 6)
-                .is_some_and(|hex| hex.eq_ignore_ascii_case(b"3f") || hex == b"40")
+                .is_some_and(|hex| hex.eq_ignore_ascii_case(b"3f") || hex == b"23" || hex == b"40")
         })
 }
 
@@ -784,6 +886,19 @@ mod tests {
     }
 
     #[test]
+    fn access_keys_are_sensitive() {
+        for key in [
+            "access_key",
+            "accessKey",
+            "AccessKeyId",
+            "aws_secret_access_key",
+            "AWS_ACCESS_KEY_ID",
+        ] {
+            assert!(is_sensitive_key(key), "{key} must be redacted");
+        }
+    }
+
+    #[test]
     fn token_counts_and_ordinary_keys_stay_visible() {
         for key in [
             "max_tokens",
@@ -1020,6 +1135,17 @@ mod tests {
             "X-Goog-Credential",
             "Key-Pair-Id",
             "SIG",
+            "PWD",
+            "Pass",
+            "AUTH",
+            "access_key",
+            "secret_access_key",
+            // Percent-decoded to be classified.
+            "to%6Ben",
+            "to%6ben",
+            "Key%2DPair%2DId",
+            "%70wd",
+            "to%ken",
         ]) {
             assert!(is_sensitive_url_param(name), "{name} must be redacted");
         }
@@ -1039,6 +1165,20 @@ mod tests {
             "page",
             "sort",
             "max_tokens",
+            "passage",
+            "author",
+            "authority",
+            "pass_count",
+            "key",
+            "code",
+            "jwt",
+            "p%61ge",
+            "sig%zz",
+            "%",
+            "%7",
+            // Case is folded for ASCII only: the Kelvin sign is not a `k`.
+            "\u{212a}ey-Pair-Id",
+            "%E2%84%AAey-Pair-Id",
             "",
         ] {
             assert!(!is_sensitive_url_param(name), "{name} must stay visible");
@@ -1177,6 +1317,19 @@ mod tests {
                 cut(r#"{"url":"https:\/\/deploy:hun\u00"#),
                 cut(r#"{"url":"[REDACTED]""#),
             ),
+            // After leading whitespace or a `<`, plain or escaped.
+            (
+                cut(r#"{"url":" https://deploy:hunter2"#),
+                cut(r#"{"url":"[REDACTED]""#),
+            ),
+            (
+                cut(r#"{"url":"\nhttps://deploy:hun"#),
+                cut(r#"{"url":"[REDACTED]""#),
+            ),
+            (
+                cut(r#"{"url":"\u003chttps://deploy:hun"#),
+                cut(r#"{"url":"[REDACTED]""#),
+            ),
         ];
         for (payload, expected) in cases {
             let redacted = redact_payload_json(&payload);
@@ -1241,6 +1394,31 @@ mod tests {
             (
                 r#"{"url":"\u0068ttps://h.example/?sig=abc"}"#.to_string(),
                 Some(r#"{"url":"https://h.example/?sig=[REDACTED]"}"#.to_string()),
+            ),
+            (
+                r#"{"url":"https://app.example/cb\u0023access_token=abc"}"#.to_string(),
+                Some(r#"{"url":"https://app.example/cb#access_token=[REDACTED]"}"#.to_string()),
+            ),
+            (
+                r#"{"url":"https:\/\/app.example\/cb#access_token=abc"}"#.to_string(),
+                Some(r#"{"url":"https://app.example/cb#access_token=[REDACTED]"}"#.to_string()),
+            ),
+            // Leading whitespace and `<`, escaped, are kept re-encoded.
+            (
+                r#"{"url":"\u0020https://deploy:pw@h.example/"}"#.to_string(),
+                Some(r#"{"url":" https://deploy:[REDACTED]@h.example/"}"#.to_string()),
+            ),
+            (
+                r#"{"url":"\thttps://h.example/?token=abc\r\n"}"#.to_string(),
+                Some(r#"{"url":"\thttps://h.example/?token=[REDACTED]\r\n"}"#.to_string()),
+            ),
+            (
+                r#"{"url":"\u003chttps://deploy:pw@h.example/\u003e"}"#.to_string(),
+                Some(r#"{"url":"<https://deploy:[REDACTED]@h.example/>"}"#.to_string()),
+            ),
+            (
+                r#"{"url":"\u003chttps://h.example/?token=abc\u003e"}"#.to_string(),
+                Some(r#"{"url":"<https://h.example/?token=[REDACTED]>"}"#.to_string()),
             ),
             // An escape that does not decode, where a URL credential may
             // hide: the string goes whole.

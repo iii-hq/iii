@@ -182,28 +182,35 @@ the engine applies its own rule to every span, including spans from older SDKs.
   truncated payload is still redacted. A payload the engine cannot read as JSON is replaced as a
   whole.
 - In a captured payload, a string value that is a URL keeps everything but its credentials. A URL
-  starts with `scheme://`, `//` or `/`; the password of its userinfo (`https://user:[REDACTED]@host`), or
-  the whole userinfo when it has no password (`https://[REDACTED]@github.com/…`, where a token is
-  the user name), and the value of every query parameter with a sensitive name become
-  `[REDACTED]`, so the `Location` of a redirect to a presigned URL, or an upload URL in a response
-  body, is stored without its signature. The placeholder is not percent-encoded. A string with
-  JSON escapes is decoded before it is read (an escape may hide a `?`, `@` or `/`) and written back
-  re-encoded only when it held a credential; one whose escapes do not decode is replaced as a whole
-  if it may hold one. A URL that a truncated payload cut inside its authority is replaced as a
-  whole, since the `@` of a userinfo may be what was cut off.
+  starts, past leading ASCII whitespace and one `<`, with a chain of schemes and `://`
+  (`https://`, `jdbc:postgresql://`), with `//` or with `/`. The password of its userinfo
+  (`https://user:[REDACTED]@host`), or the whole userinfo when it has no password
+  (`https://[REDACTED]@github.com/…`, where a token is the user name), and the value of every query
+  or fragment parameter with a sensitive name become `[REDACTED]`, so the `Location` of a redirect
+  to a presigned URL, an upload URL in a response body or an OAuth redirect
+  (`#access_token=…`) is stored without its credential. The fragment is read as `name=value` pairs
+  split on `&`, `?` or `#`; anchors and hash routes without `=` are kept. The placeholder is not
+  percent-encoded. A string with JSON escapes is decoded before it is read (an escape may hide a
+  `?`, `#`, `@`, `/` or leading whitespace) and written back re-encoded only when it held a
+  credential; one whose escapes do not decode is replaced as a whole if it may hold one. A URL that
+  a truncated payload cut inside its authority is replaced as a whole, since the `@` of a userinfo
+  may be what was cut off.
 
 A key is sensitive when, lowercased and with every character that is not a letter or digit removed,
 it ends in `token` or contains `password`, `passwd`, `secret`, `credential`, `authorization`,
-`apikey`, `privatekey`, `bearer`, `cookie`, `signature`, `accesstoken`, `refreshtoken` or
-`authtoken`. So `Cookie`, `set-cookie`, `http.request.header.set-cookie`, `idToken`, `X-CSRF-Token`
-and `x-hub-signature-256` are redacted, while counts such as `max_tokens` or `token_count` are kept.
+`apikey`, `privatekey`, `bearer`, `cookie`, `signature`, `accesstoken`, `refreshtoken`,
+`authtoken` or `accesskey`. So `Cookie`, `set-cookie`, `http.request.header.set-cookie`, `idToken`,
+`X-CSRF-Token`, `x-hub-signature-256` and `aws_secret_access_key` are redacted, while counts such as
+`max_tokens` or `token_count` are kept.
 
-A query parameter name is sensitive when it is a sensitive key or, in any case, one of the names
-signed URLs carry their credential in: `token`, `sig` (Azure SAS), `signature`, `policy` and
-`key-pair-id` (CloudFront), `awsaccesskeyid`, `x-amz-signature`, `x-amz-credential` and
-`x-amz-security-token` (S3, R2), `x-goog-signature` and `x-goog-credential` (GCS). So
-`?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=…&X-Amz-Signature=…` keeps its algorithm, date
-and expiry but loses its credential and signature, and `?page=2&sort=name` is left alone. The SDKs
+A query or fragment parameter name is sensitive when, percent-decoded (`to%6Ben` is `token`), it
+is a sensitive key or, in any ASCII case, one of the names signed URLs carry their credential in:
+`token`, `sig` (Azure SAS), `signature`, `policy` and `key-pair-id` (CloudFront), `awsaccesskeyid`,
+`x-amz-signature`, `x-amz-credential` and `x-amz-security-token` (S3, R2), `x-goog-signature` and
+`x-goog-credential` (GCS), or `pwd`, `pass` and `auth` (Firebase), matched whole so `passage` and
+`author` are kept. So `?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=…&X-Amz-Signature=…`
+keeps its algorithm, date and expiry but loses its credential and signature, and
+`?page=2&sort=name` is left alone. The name is kept as written; only the value is replaced. The SDKs
 apply the same URL rule before they export; the shared vectors in `sdk/fixtures/redaction` keep
 them in step.
 
