@@ -1,9 +1,8 @@
 ---
 title: "Upgrading VM workers from 0.26.x"
 description:
-  "VM workers are explicit: scripts.build is iii call sandbox::build and scripts.run is iii call
-  sandbox::start. Compose rewrites 0.26 files on the next run, builds each VM image locally, and
-  keeps the old data disks."
+  "Make VM workers explicit in 0.27: scripts.build calls sandbox::build and scripts.run calls
+  sandbox::start. Compose rewrites 0.26 files and keeps VM data."
 owner: "devrel"
 type: "how-to"
 ---
