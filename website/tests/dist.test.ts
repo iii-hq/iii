@@ -71,7 +71,7 @@ test("the KVS route map covers exactly the extensionless marketing pages", () =>
   assert.deepEqual(desiredRoutes(topLevel), [
     { Key: "/a", Value: "/a.html" },
     { Key: "/benchmarks", Value: "/benchmarks.html" },
-    // The docs home; pages under /docs/ keep Mintlify's extensionless shape (docs/next/install.html for /docs/next/install)
+    // The docs home; pages under /docs/ keep Mintlify's extensionless URLs (docs/next/install.html serves /docs/next/install; the edge function adds the .html)
     { Key: "/docs", Value: "/docs.html" },
     { Key: "/manifesto", Value: "/manifesto.html" },
     { Key: "/privacy-policy", Value: "/privacy-policy.html" },

@@ -1,4 +1,5 @@
-// Generates the pretty-URL → .html route map that deploy-website.yml syncs into
+// Generates the pretty-URL → .html route map (plus the docs.json redirects, see
+// docsRedirectRoutes) that deploy-website.yml syncs into
 // the CloudFront KeyValueStore. The map is derived from the set of top-level
 // *.html files in the built dist/, minus the ones that are not pages: index.html
 // (the apex default root object, served without a rewrite), 404.html (the
@@ -42,6 +43,33 @@ export function desiredRoutes(htmlFiles: string[]): KvsEntry[] {
     .sort((a, b) => a.Key.localeCompare(b.Key))
 }
 
+// docs.json redirects (Mintlify's format, paths relative to /docs) as KVS
+// entries the redirects function reads under /docs: an exact source maps to
+// 'redirect:<destination>', and a source ending in '/:name*' becomes a
+// '<prefix>/*' key whose destination keeps the rest of the path where its own
+// ':name*' was. Anything else (other parameters, external destinations) is
+// rejected so a redirect never silently stops working.
+export function docsRedirectRoutes(redirects: { source: string; destination: string }[]): KvsEntry[] {
+  const wildcard = /\/:[A-Za-z]+\*$/
+  return redirects
+    .map(({ source, destination }) => {
+      const wild = wildcard.test(source)
+      const from = wild ? source.replace(wildcard, "/*") : source
+      const to = destination.replace(/:[A-Za-z]+\*/, "*")
+      if (
+        /:/.test(from) ||
+        /^https?:/.test(destination) ||
+        /:/.test(to) ||
+        !from.startsWith("/") ||
+        !to.startsWith("/")
+      ) {
+        throw new Error(`docs.json redirect not supported at the edge: ${source} -> ${destination}`)
+      }
+      return { Key: `/docs${from}`, Value: `redirect:/docs${to}` }
+    })
+    .sort((a, b) => a.Key.localeCompare(b.Key))
+}
+
 // Diff desired against the store's current contents into a single batch update:
 // Puts for new or changed values, Deletes for keys no longer backed by a file.
 export function diff(desired: KvsEntry[], current: KvsEntry[]): KvsOps {
@@ -61,7 +89,11 @@ function listFiles(dir: string): string[] {
 
 function main(): void {
   const distDir = resolve(dirname(fileURLToPath(import.meta.url)), "../dist")
-  const desired = desiredRoutes(listFiles(distDir))
+  const docsJson = resolve(dirname(fileURLToPath(import.meta.url)), "../../docs/docs.json")
+  const { redirects = [] } = JSON.parse(readFileSync(docsJson, "utf8")) as {
+    redirects?: { source: string; destination: string }[]
+  }
+  const desired = [...desiredRoutes(listFiles(distDir)), ...docsRedirectRoutes(redirects)]
 
   const currentFlagIdx = process.argv.indexOf("--current")
   if (currentFlagIdx === -1) {

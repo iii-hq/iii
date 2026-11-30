@@ -156,6 +156,42 @@ async function handler(event) {
     }
   }
 
+  // Docs (/docs, /docs/*): the static Next.js export, one <page>.html per page
+  // (/docs/next/install → /docs/next/install.html). docs.json redirects live
+  // in the KVS as 'redirect:<destination>' values, synced with the routes; a
+  // '<prefix>/*' key redirects that prefix and everything under it, with the
+  // rest of the path put where the destination's '*' is.
+  if (uri === '/docs' || uri.indexOf('/docs/') === 0) {
+    if (uri.length > 1 && uri.charAt(uri.length - 1) === '/') {
+      return redirect('https://' + redirectHost + uri.replace(/\/+$/, '') + serializeQuerystring(request.querystring))
+    }
+    var docsLast = uri.substring(uri.lastIndexOf('/') + 1)
+    if (docsLast.indexOf('.') !== -1) return request
+    var target = null
+    try {
+      target = await routes.get(uri)
+    } catch (err) {}
+    if (target === null) {
+      for (var at = uri.length; at > '/docs'.length; at = uri.lastIndexOf('/', at - 1)) {
+        try {
+          var wild = await routes.get(uri.substring(0, at) + '/*')
+          target = wild.replace('*', uri.substring(at).replace(/^\//, ''))
+          break
+        } catch (err) {}
+      }
+    }
+    if (target !== null && target.indexOf('redirect:') === 0) {
+      return redirect(
+        'https://' +
+          redirectHost +
+          target.substring('redirect:'.length).replace(/\/+$/, '') +
+          serializeQuerystring(request.querystring),
+      )
+    }
+    request.uri = target !== null ? target : uri + '.html'
+    return request
+  }
+
   // Extensionless top-level paths resolve to a pretty page via the KVS route
   // map (e.g. /privacy-policy → /privacy-policy.html), or return a real 404.
   // Previously the map was hardcoded here, so a new page needed a `terraform

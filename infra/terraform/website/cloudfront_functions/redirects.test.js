@@ -71,22 +71,61 @@ function isNotFound(result) {
   return result && typeof result === 'object' && result.statusCode === 404
 }
 
-// In production /docs and /docs/* are routed to the docs-nlb origin via a
-// separate CloudFront behavior with no function_association, so this handler
-// never runs for those paths. The unit assertions below describe the
-// function's in-isolation behavior — they no longer rewrite to /index.html
-// because the SPA fallback was replaced with a real 404 (was: soft-404
-// homepage clone, see notFound() in redirects.js).
-test('/docs → function returns 404 in isolation (production routes via docs behavior)', async () => {
-  const result = await handler(buildEvent('/docs', 'iii.dev'))
-  assert.ok(!isRedirect(result))
-  assert.ok(isNotFound(result))
+// Docs are served from S3 by the default behavior: /docs/<page> → /docs/<page>.html,
+// and the docs.json redirects come from the KVS ('redirect:' values, '<prefix>/*'
+// keys for ':slug*' sources), as scripts/routes-kvs.ts writes them.
+const docsHandler = makeHandler({
+  '/docs': '/docs.html',
+  '/docs/using-iii/console': 'redirect:/docs/using-iii/ade',
+  '/docs/next/api-reference/*': 'redirect:/docs/next/reference/*',
+  '/docs/tutorials/reactive-crud/*': 'redirect:/docs/tutorials/linkly/overview',
 })
 
-test('/docs/quickstart → function returns 404 in isolation (production routes via docs behavior)', async () => {
-  const result = await handler(buildEvent('/docs/quickstart', 'iii.dev'))
-  assert.ok(!isRedirect(result))
-  assert.ok(isNotFound(result))
+function rewrittenUri(result) {
+  assert.ok(!isRedirect(result) && !isNotFound(result))
+  return result.uri
+}
+
+test('/docs → /docs.html', async () => {
+  assert.equal(rewrittenUri(await docsHandler(buildEvent('/docs', 'iii.dev'))), '/docs.html')
+})
+
+test('/docs/<page> → /docs/<page>.html, at any depth and in any version', async () => {
+  for (const uri of ['/docs/quickstart', '/docs/next/using-iii/workers', '/docs/0-26-0/reference/sdk/node']) {
+    assert.equal(rewrittenUri(await docsHandler(buildEvent(uri, 'iii.dev'))), `${uri}.html`)
+  }
+})
+
+test('docs files with an extension pass through (Markdown twins, search index, media)', async () => {
+  for (const uri of ['/docs/next/install.md', '/docs/_search/latest.json', '/docs/llms.txt', '/docs/_media/a.png']) {
+    assert.equal(rewrittenUri(await docsHandler(buildEvent(uri, 'iii.dev'))), uri)
+  }
+})
+
+test('/docs/ and /docs/<page>/ → 301 to the path without the slash, query kept', async () => {
+  const a = await docsHandler(buildEvent('/docs/', 'iii.dev'))
+  assert.equal(locationOf(a), 'https://iii.dev/docs')
+  const b = await docsHandler(buildEvent('/docs/next/install/', 'iii.dev', { q: { value: '1' } }))
+  assert.equal(locationOf(b), 'https://iii.dev/docs/next/install?q=1')
+})
+
+test('a docs.json redirect → 301 to its destination', async () => {
+  const result = await docsHandler(buildEvent('/docs/using-iii/console', 'iii.dev'))
+  assert.equal(locationOf(result), 'https://iii.dev/docs/using-iii/ade')
+})
+
+test('a :slug* redirect keeps the rest of the path, including none', async () => {
+  const deep = await docsHandler(buildEvent('/docs/next/api-reference/sdk/node', 'iii.dev'))
+  assert.equal(locationOf(deep), 'https://iii.dev/docs/next/reference/sdk/node')
+  const root = await docsHandler(buildEvent('/docs/next/api-reference', 'iii.dev'))
+  assert.equal(locationOf(root), 'https://iii.dev/docs/next/reference')
+  const fixed = await docsHandler(buildEvent('/docs/tutorials/reactive-crud/step-2', 'iii.dev'))
+  assert.equal(locationOf(fixed), 'https://iii.dev/docs/tutorials/linkly/overview')
+})
+
+test('a page next to a wildcard redirect is not caught by it', async () => {
+  const result = await docsHandler(buildEvent('/docs/next/api-references', 'iii.dev'))
+  assert.equal(rewrittenUri(result), '/docs/next/api-references.html')
 })
 
 test('/docsfoo → 404 (not under /docs/, not a known pretty URL)', async () => {
