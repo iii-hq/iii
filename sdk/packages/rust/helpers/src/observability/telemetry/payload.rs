@@ -1,5 +1,6 @@
 //! Payload redaction + truncation for invocation event capture.
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 
 use serde::{
@@ -50,7 +51,254 @@ fn is_sensitive_key(key: &str) -> bool {
         || lower.ends_with("-token")
 }
 
-/// Recursively redact values of sensitive keys. Returns a new `Value`.
+/// The engine's key rule (`engine/src/workers/observability/redaction.rs`),
+/// which every SDK applies to URL parameter names: a name stripped to ASCII
+/// letters and digits and lowercased is sensitive when it ends in `token` or
+/// contains one of these. Object keys keep the rule of `is_sensitive_key`.
+const URL_PARAM_FRAGMENTS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "credential",
+    "authorization",
+    "apikey",
+    "privatekey",
+    "bearer",
+    "cookie",
+    "signature",
+    "accesstoken",
+    "refreshtoken",
+    "authtoken",
+    "accesskey",
+];
+
+/// URL parameter names that carry a credential, lowercased and matched whole:
+/// those of signed URLs (S3 and R2 SigV2/SigV4, GCS, Azure SAS, CloudFront,
+/// the storage worker's local provider) and short password and auth names
+/// (`pwd`, `pass`, Firebase's `auth`), which as fragments would also catch
+/// `passage` or `author`. The engine and every SDK carry the same list.
+const SENSITIVE_URL_PARAMS: &[&str] = &[
+    "token",
+    "sig",
+    "signature",
+    "policy",
+    "key-pair-id",
+    "awsaccesskeyid",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "x-goog-signature",
+    "x-goog-credential",
+    "pwd",
+    "pass",
+    "auth",
+];
+
+/// Whether the value of the URL parameter `name` is a credential: its name,
+/// percent-decoded (`to%6Ben` is `token`), is sensitive under the engine's
+/// key rule or one of [`SENSITIVE_URL_PARAMS`]. Case is folded for ASCII
+/// letters only, so the Kelvin sign (U+212A) never stands for a `k`.
+fn is_sensitive_url_param(name: &str) -> bool {
+    let name: Cow<'_, [u8]> = if name.contains('%') {
+        Cow::Owned(percent_decoded(name.as_bytes()))
+    } else {
+        Cow::Borrowed(name.as_bytes())
+    };
+    let normalized: String = name
+        .iter()
+        .filter(|byte| byte.is_ascii_alphanumeric())
+        .map(|byte| char::from(byte.to_ascii_lowercase()))
+        .collect();
+    normalized.ends_with("token")
+        || URL_PARAM_FRAGMENTS
+            .iter()
+            .any(|fragment| normalized.contains(fragment))
+        || SENSITIVE_URL_PARAMS
+            .iter()
+            .any(|param| name.eq_ignore_ascii_case(param.as_bytes()))
+}
+
+/// `text` with every `%XX` escape decoded to its byte; a `%` that does not
+/// start one is kept as it is.
+fn percent_decoded(text: &[u8]) -> Vec<u8> {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let escape = match text.get(i + 1..i + 3) {
+            Some(&[high, low]) if text[i] == b'%' => hex(high).zip(hex(low)),
+            _ => None,
+        };
+        match escape {
+            Some((high, low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            None => {
+                out.push(text[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Where the URL in `bytes` starts and ends: past leading ASCII whitespace
+/// and one `<`, and before trailing ASCII whitespace or, after a `<`, the
+/// last `>`.
+fn url_bounds(bytes: &[u8]) -> (usize, usize) {
+    let mut start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let mut end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |last| last + 1);
+    if bytes.get(start) == Some(&b'<') {
+        start += 1;
+        if let Some(close) = bytes[start..end].iter().rposition(|&byte| byte == b'>') {
+            end = start + close;
+        }
+    }
+    (start, end)
+}
+
+/// How a string value reads as a URL ([`url_shape`]).
+#[derive(Clone, Copy)]
+enum UrlShape {
+    /// A path (`/a/b?c`): it may have a query, but no authority.
+    Path,
+    /// `scheme://…` or `//…`: its authority starts at this offset.
+    Authority(usize),
+}
+
+/// How `bytes` (a URL, without what [`url_bounds`] leaves out) reads as a
+/// URL, or `None` when it is not one. A chain of schemes followed by `://`
+/// (`https://`, `jdbc:postgresql://`) or `//` starts an authority; a single
+/// `/` starts a path.
+fn url_shape(bytes: &[u8]) -> Option<UrlShape> {
+    match bytes.first()? {
+        b'/' if bytes.get(1) == Some(&b'/') => Some(UrlShape::Authority(2)),
+        b'/' => Some(UrlShape::Path),
+        first if first.is_ascii_alphabetic() => {
+            let mut scheme_start = 0;
+            loop {
+                let scheme_end = scheme_start
+                    + 1
+                    + bytes[scheme_start + 1..]
+                        .iter()
+                        .take_while(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
+                        })
+                        .count();
+                if bytes[scheme_end..].starts_with(b"://") {
+                    return Some(UrlShape::Authority(scheme_end + 3));
+                }
+                if bytes.get(scheme_end) != Some(&b':')
+                    || !bytes
+                        .get(scheme_end + 1)
+                        .is_some_and(u8::is_ascii_alphabetic)
+                {
+                    return None;
+                }
+                scheme_start = scheme_end + 1;
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Calls `secret` with the range of the value of each `name=value` pair in
+/// `url[start..end]`, split on `separators`, whose name is sensitive.
+fn sensitive_params(
+    url: &str,
+    start: usize,
+    end: usize,
+    separators: &[char],
+    secret: &mut impl FnMut(usize, usize),
+) {
+    let mut param_start = start;
+    for param in url[start..end].split(separators) {
+        // Nested rather than a let chain: the crate's MSRV is 1.85.
+        if let Some((name, _)) = param.split_once('=') {
+            if is_sensitive_url_param(name) {
+                secret(param_start + name.len() + 1, param_start + param.len());
+            }
+        }
+        param_start += param.len() + 1;
+    }
+}
+
+/// Replaces the credentials in `text` with the placeholder when it is a URL.
+/// Past leading ASCII whitespace and one `<` (kept, like trailing whitespace
+/// and the closing `>`), a URL starts with a chain of schemes and `://` or
+/// with `//` (both with an authority), or with a single `/` (a path, without
+/// one). The password of its userinfo goes, or the whole userinfo when it has
+/// no `:` (a token used as the user name); the authority runs to the first
+/// `/`, `?` or `#`, the userinfo to the last `@` in it. So does the value of
+/// every query or fragment parameter whose name is sensitive: the query runs
+/// from the first `?` before the first `#` to that `#` in `&`-separated
+/// pairs, and the fragment, after the first `#`, is read as `name=value`
+/// pairs separated by `&`, `?` or `#` (`#access_token=…`, `#/reset?token=…`,
+/// `#/callback#access_token=…`). Everything else is kept as it is; empty and
+/// already redacted values are skipped.
+fn redact_url(text: &str) -> Cow<'_, str> {
+    let (url_start, url_end) = url_bounds(text.as_bytes());
+    let url = &text[url_start..url_end];
+    let bytes = url.as_bytes();
+    let Some(shape) = url_shape(bytes) else {
+        return Cow::Borrowed(text);
+    };
+    let mut secrets = Vec::new();
+    let mut secret = |start: usize, end: usize| {
+        let value = &url[start..end];
+        if !value.is_empty() && value != REDACTED_PLACEHOLDER {
+            secrets.push((url_start + start, url_start + end));
+        }
+    };
+    if let UrlShape::Authority(start) = shape {
+        let end = bytes[start..]
+            .iter()
+            .position(|byte| matches!(byte, b'/' | b'?' | b'#'))
+            .map_or(bytes.len(), |offset| start + offset);
+        if let Some(at) = bytes[start..end].iter().rposition(|&byte| byte == b'@') {
+            match bytes[start..start + at]
+                .iter()
+                .position(|&byte| byte == b':')
+            {
+                Some(colon) => secret(start + colon + 1, start + at),
+                None => secret(start, start + at),
+            }
+        }
+    }
+    let hash = url.find('#');
+    let query_end = hash.unwrap_or(url.len());
+    if let Some(question) = url[..query_end].find('?') {
+        sensitive_params(url, question + 1, query_end, &['&'], &mut secret);
+    }
+    if let Some(hash) = hash {
+        sensitive_params(url, hash + 1, url.len(), &['&', '?', '#'], &mut secret);
+    }
+    if secrets.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, end) in secrets {
+        out.push_str(&text[copied..start]);
+        out.push_str(REDACTED_PLACEHOLDER);
+        copied = end;
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
+}
+
+/// Recursively redact values of sensitive keys, and the credentials in string
+/// values that are URLs: the password of the userinfo (the whole userinfo when
+/// it has no password) and the values of query and fragment parameters with a
+/// sensitive name, such as the signature of a presigned URL.
+/// Returns a new `Value`.
 #[must_use]
 pub fn redact(value: &Value) -> Value {
     match value {
@@ -66,6 +314,7 @@ pub fn redact(value: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.iter().map(redact).collect()),
+        Value::String(text) => Value::String(redact_url(text).into_owned()),
         _ => value.clone(),
     }
 }
@@ -94,6 +343,7 @@ impl Serialize for Redacted<'_> {
                 }
                 output.end()
             }
+            Value::String(text) => serializer.serialize_str(&redact_url(text)),
             value => value.serialize(serializer),
         }
     }
@@ -265,6 +515,109 @@ mod tests {
         assert_eq!(out["id_token"], json!("[REDACTED]"));
         assert_eq!(out["notification"], json!("ping"));
         assert_eq!(out["function_id"], json!("do_thing"));
+    }
+
+    #[test]
+    fn redacts_url_credentials_in_string_values() {
+        let input = json!({
+            "status_code": 302,
+            "headers": {
+                "location": "https://acct.r2.cloudflarestorage.com/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AK%2F20261126&X-Amz-Signature=abc",
+            },
+            "body": { "upload": { "url": "http://localhost:49200/v1/objects/upload?token=eyJ.a.b" } },
+            "next": "https://registry.example.com/workers?page=2&sort=name",
+        });
+        let expected = json!({
+            "status_code": 302,
+            "headers": {
+                "location": "https://acct.r2.cloudflarestorage.com/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=[REDACTED]&X-Amz-Signature=[REDACTED]",
+            },
+            "body": { "upload": { "url": "http://localhost:49200/v1/objects/upload?token=[REDACTED]" } },
+            "next": "https://registry.example.com/workers?page=2&sort=name",
+        });
+        assert_eq!(redact(&input), expected);
+        // The serializer used by redact_and_truncate applies the same rule.
+        let (out, _) = redact_and_truncate(&input, None);
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), expected);
+        assert_eq!(redact(&expected), expected);
+    }
+
+    #[test]
+    fn url_param_names() {
+        for name in [
+            "token",
+            "TOKEN",
+            "idToken",
+            "PWD",
+            "Pass",
+            "auth",
+            "access_key",
+            "secret_access_key",
+            "Key-Pair-Id",
+            "to%6Ben",
+            "Key%2dPair%2dId",
+            "%70wd",
+            "to%ken",
+        ] {
+            assert!(is_sensitive_url_param(name), "{name} must be redacted");
+        }
+        for name in [
+            "max_tokens",
+            "passage",
+            "author",
+            "authority",
+            "pass_count",
+            "key",
+            "code",
+            "jwt",
+            "p%61ge",
+            "sig%zz",
+            "%",
+            "%7",
+            // Case is folded for ASCII only: the Kelvin sign is not a `k`.
+            "\u{212a}ey-Pair-Id",
+            "%E2%84%AAey-Pair-Id",
+            "",
+        ] {
+            assert!(!is_sensitive_url_param(name), "{name} must stay visible");
+        }
+    }
+
+    #[test]
+    fn url_rule_reads_only_urls() {
+        assert_eq!(
+            redact_url("/v1/objects/download?token=abc"),
+            "/v1/objects/download?token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url("https://u:pw@h.example/"),
+            "https://u:[REDACTED]@h.example/"
+        );
+        assert_eq!(
+            redact_url("https://ghp_x@github.com/o/r.git"),
+            "https://[REDACTED]@github.com/o/r.git"
+        );
+        for text in [
+            "see https://h.example/?token=abc",
+            "ana@example.com",
+            "a?token=b",
+            "https://h.example/?page=2",
+            "mailto:ana@example.com",
+            "urn:isbn:0451450523",
+            "https://docs.example/guide#section-2",
+            "https://app.example/#/settings",
+            " ",
+            "<",
+            "",
+        ] {
+            assert!(matches!(redact_url(text), Cow::Borrowed(_)), "{text}");
+        }
+        let input =
+            json!({ "https://h.example/?token=abc": 1, "token": "https://h.example/?sig=a" });
+        assert_eq!(
+            redact(&input),
+            json!({ "https://h.example/?token=abc": 1, "token": "[REDACTED]" })
+        );
     }
 
     #[test]
