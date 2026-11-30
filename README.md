@@ -1,10 +1,12 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/favicon-white.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/favicon-black.svg" />
-  <img alt="iii" src="docs/assets/favicon-black.svg" width="80" height="80" />
-</picture>
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/favicon-white.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/favicon-black.svg" />
+    <img alt="iii" src="docs/assets/favicon-black.svg" width="80" height="80" />
+  </picture>
+</h1>
 
 **More application. Less infrastructure.**
 
