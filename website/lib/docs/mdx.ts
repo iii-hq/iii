@@ -78,11 +78,14 @@ export const updateId = (label: string) =>
 function rehypeToc() {
   return (tree: Node, file: Node) => {
     const toc: TocEntry[] = []
-    // <Visibility> only chooses an audience, so its children count as top level (the changelog sits inside one)
+    // <Visibility> only chooses an audience, so its children count as top level (the changelog sits inside one).
+    // `for="agents"` renders nothing on the page, so its headings have no target and stay out of the TOC.
     const topLevel = (nodes: Node[]): Node[] =>
-      nodes.flatMap((n) =>
-        n.type === 'mdxJsxFlowElement' && n.name === 'Visibility' ? topLevel(n.children ?? []) : [n],
-      )
+      nodes.flatMap((n) => {
+        if (n.type !== 'mdxJsxFlowElement' || n.name !== 'Visibility') return [n]
+        const audience = n.attributes?.find((a: Node) => a.name === 'for')?.value
+        return audience === 'agents' ? [] : topLevel(n.children ?? [])
+      })
     for (const node of topLevel(tree.children)) {
       if (node.type === 'element' && (node.tagName === 'h2' || node.tagName === 'h3') && node.properties?.id) {
         toc.push({ id: String(node.properties.id), text: hastToString(node), depth: node.tagName === 'h2' ? 2 : 3 })

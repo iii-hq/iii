@@ -67,6 +67,7 @@ function PageLinks({
         onClick={async () => {
           try {
             const res = await fetch(mdPath(url))
+            if (!res.ok) return
             await navigator.clipboard.writeText(await res.text())
             setCopied(true)
             setTimeout(() => setCopied(false), 1600)

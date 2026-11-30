@@ -17,7 +17,7 @@ export type AskRequest = {
 
 export const MAX_QUESTION_CHARS = 2000
 export const MAX_HISTORY_TURNS = 10
-/** One history turn: room for a long previous answer, not for a pasted book. */
+/** One history turn: room for a long previous answer, not for a pasted book. Longer assistant turns are dropped. */
 export const MAX_TURN_CHARS = 20_000
 /** The whole body, before it is parsed. */
 export const MAX_BODY_BYTES = 256 * 1024
@@ -98,7 +98,12 @@ export function validateAsk(input: unknown): Parsed<AskRequest> {
       if (typeof t !== 'object' || t === null) return fail('each history turn must be an object')
       if (t.role !== 'user' && t.role !== 'assistant') return fail('history role must be "user" or "assistant"')
       if (typeof t.content !== 'string') return fail('history content must be a string')
-      if (t.content.length > MAX_TURN_CHARS) return fail(`history content must be at most ${MAX_TURN_CHARS} characters`)
+      if (t.content.length > MAX_TURN_CHARS) {
+        // A long answer the worker wrote itself: dropped from the context, not a reason to refuse the follow-up (it
+        // cannot be shortened, its signature covers the whole text). A user turn that long was never sent by the panel.
+        if (t.role === 'assistant') continue
+        return fail(`history content must be at most ${MAX_TURN_CHARS} characters`)
+      }
       if (t.content.trim() === '') continue
       if (t.sig !== undefined && (typeof t.sig !== 'string' || t.sig.length > 128))
         return fail('history sig must be a string')

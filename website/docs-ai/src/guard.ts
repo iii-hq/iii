@@ -23,8 +23,12 @@ export const REFUSALS = {
 
 export type Verdict = 'answer' | keyof typeof REFUSALS
 
-/** The model's reply, decided: first the verdict, then the text to show (the answer, or the fixed refusal). */
-export type GuardedAnswer = { verdict: Verdict; text: AsyncIterable<string> }
+/**
+ * The model's reply, decided: first the verdict, then the text to show (the answer, or the fixed refusal).
+ * `dispose` stops the model's stream whether or not `text` was read (a reader who left before the first delta);
+ * it is idempotent, and a no-op once the stream ended.
+ */
+export type GuardedAnswer = { verdict: Verdict; text: AsyncIterable<string>; dispose: () => Promise<void> }
 
 /** How much of the reply is read before deciding: enough to hold either marker, with leading whitespace. */
 const PEEK_CHARS = 32
@@ -53,9 +57,16 @@ export async function guardAnswer(deltas: AsyncIterable<string>): Promise<Guarde
     : start.startsWith(NOT_COVERED_MARKER)
       ? 'not_covered'
       : undefined
-  if (refusal) {
+  let disposed = false
+  const dispose = async () => {
+    if (disposed || ended) return
+    disposed = true
     await iterator.return?.()
-    return { verdict: refusal, text: once(REFUSALS[refusal]) }
+  }
+
+  if (refusal) {
+    await dispose()
+    return { verdict: refusal, text: once(REFUSALS[refusal]), dispose: noop }
   }
 
   async function* rest(): AsyncIterable<string> {
@@ -63,13 +74,17 @@ export async function guardAnswer(deltas: AsyncIterable<string>): Promise<Guarde
       if (head) yield head
       if (ended) return
       for (let next = await iterator.next(); !next.done; next = await iterator.next()) yield next.value
+      ended = true
     } finally {
       // The consumer stopped early (the reader left): stop the model's stream too, so it stops generating and billing
-      if (!ended) await iterator.return?.()
+      await dispose()
     }
   }
-  return { verdict: 'answer', text: rest() }
+  return { verdict: 'answer', text: rest(), dispose }
 }
+
+/** A guarded answer that holds no model stream (a fixed refusal) has nothing to stop. */
+export const noop = async () => undefined
 
 async function* once(text: string): AsyncIterable<string> {
   yield text

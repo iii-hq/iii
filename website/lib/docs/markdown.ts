@@ -36,11 +36,23 @@ function remarkAgentView() {
   }
 }
 
+/** Every destination remarkResolveLinks resolves (links, images, reference definitions, JSX href/src), made absolute */
 function remarkAbsoluteLinks() {
+  const absolute = (url: string) => (url.startsWith('/') && !url.startsWith('//') ? `${SITE_ORIGIN}${url}` : url)
   return (tree: Node) => {
     visit(tree, (node: Node) => {
-      if ((node.type === 'link' || node.type === 'image') && typeof node.url === 'string' && node.url.startsWith('/')) {
-        node.url = `${SITE_ORIGIN}${node.url}`
+      if (
+        (node.type === 'link' || node.type === 'image' || node.type === 'definition') &&
+        typeof node.url === 'string'
+      ) {
+        node.url = absolute(node.url)
+      }
+      if ((node.type === 'mdxJsxFlowElement' || node.type === 'mdxJsxTextElement') && node.attributes) {
+        for (const attr of node.attributes) {
+          if ((attr.name === 'href' || attr.name === 'src') && typeof attr.value === 'string') {
+            attr.value = absolute(attr.value)
+          }
+        }
       }
     })
   }
@@ -87,14 +99,20 @@ export function pageMarkdown(page: DocPage): PageMarkdown {
     .use(remarkAgentView)
     .use(remarkResolveLinks, { pagePath: page.path })
     .use(remarkAbsoluteLinks)
-  const tree = processor.runSync(processor.parse(normalizeSource(content))) as Node
+  const parsed = processor.parse(normalizeSource(content)) as Node
+  // Heading ids as rehype-slug gives them on the rendered page: one slugger over every heading in document order
+  // (nested in components and blockquotes, and in either audience's <Visibility>), before anything is removed.
+  const slugger = new GithubSlugger()
+  visit(parsed, 'heading', (node: Node) => {
+    node.data = { ...node.data, anchor: slugger.slug(mdastToString(node)) }
+  })
+  const tree = processor.runSync(parsed) as Node
 
   const { title, description } = page.frontmatter
   const head = `# ${title}\n\n${description ? `> ${String(description).replace(/\s+/g, ' ').trim()}\n\n` : ''}`
   const markdown = head + stringifier.stringify(tree)
 
-  // Split at h2/h3 with the same slugs rehype-slug gives the rendered headings.
-  const slugger = new GithubSlugger()
+  // Split at root-level h2/h3, keeping the ids given above.
   const sections: Section[] = []
   let current: { anchor: string | null; heading: string | null; depth: number; nodes: Node[] } = {
     anchor: null,
@@ -115,11 +133,10 @@ export function pageMarkdown(page: DocPage): PageMarkdown {
   }
   for (const node of tree.children) {
     if (node.type === 'heading') {
-      const text = mdastToString(node)
-      const anchor = slugger.slug(text)
       if (node.depth === 2 || node.depth === 3) {
         flush()
-        current = { anchor, heading: text, depth: node.depth, nodes: [] }
+        const text = mdastToString(node)
+        current = { anchor: node.data?.anchor ?? null, heading: text, depth: node.depth, nodes: [] }
         continue
       }
     }

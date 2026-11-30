@@ -59,6 +59,9 @@ const TYPE_ALIASES: Record<string, Kind> = { error: 'danger', caution: 'warning'
 
 /** `<Callout type="warning">` */
 export function Callout({ type = 'note', ...p }: CalloutProps & { type?: string }) {
-  const kind = (type in KINDS ? type : (TYPE_ALIASES[type] ?? 'note')) as Kind
+  // Own keys only: type="constructor" must fall back to a note, not pick up Object.prototype
+  const kind = (
+    Object.hasOwn(KINDS, type) ? type : Object.hasOwn(TYPE_ALIASES, type) ? TYPE_ALIASES[type] : 'note'
+  ) as Kind
   return <Box kind={kind} {...p} />
 }

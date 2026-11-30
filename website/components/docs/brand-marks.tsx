@@ -64,12 +64,18 @@ const ALIASES: Record<string, keyof typeof MARKS | 'terminal'> = {
   shell: 'terminal',
 }
 
+/** The mark for a tab title, by own keys only (a title like "constructor" must not match Object.prototype). */
+function markKey(title: string) {
+  const t = title.trim().toLowerCase()
+  return Object.hasOwn(ALIASES, t) ? ALIASES[t] : undefined
+}
+
 export function hasBrandMark(title: string) {
-  return title.trim().toLowerCase() in ALIASES
+  return markKey(title) !== undefined
 }
 
 export function BrandMark({ title, className, mono }: { title: string; className?: string; mono?: boolean }) {
-  const key = ALIASES[title.trim().toLowerCase()]
+  const key = markKey(title)
   if (!key) return null
   if (key === 'terminal') {
     return (
@@ -85,7 +91,8 @@ export function BrandMark({ title, className, mono }: { title: string; className
       </svg>
     )
   }
-  const mark = MARKS[key]
+  if (!Object.hasOwn(MARKS, key)) return null
+  const mark = MARKS[key as keyof typeof MARKS]
   return (
     <svg
       viewBox="0 0 24 24"

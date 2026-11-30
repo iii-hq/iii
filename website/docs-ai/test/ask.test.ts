@@ -5,10 +5,11 @@ import { describe, expect, it } from 'vitest'
 
 import { type AskDeps, createAskHandler } from '../src/ask'
 import { HistorySigner } from '../src/guard'
-import type { HttpRequest, ResponseStream } from '../src/http'
+import { clientKey, type HttpRequest, type ResponseStream } from '../src/http'
 import { IndexStore } from '../src/index-store'
 import { AnswerError, type AnswerInput, type AnswerModel } from '../src/model'
 import { SYSTEM_PROMPT } from '../src/prompt'
+import { MAX_BODY_BYTES } from '../src/request'
 import { type AskEvent, decodeEvents, encodeEvent } from '../src/sse'
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures')
@@ -61,6 +62,7 @@ const config: AskDeps['config'] = {
   rateLimitPerMinute: 10,
   dailyLimitPerClient: 0,
   dailyLimitTotal: 0,
+  trustedProxyHops: 1,
   minScore: 0,
 }
 
@@ -252,13 +254,67 @@ describe('docs::ask, rejected requests', () => {
     expect(result?.headers['access-control-allow-origin']).toBe('http://localhost:3100')
   })
 
-  it('returns 429 past the per-client limit', async () => {
+  it('returns 429 past the per-client limit, whatever the caller puts in X-Forwarded-For', async () => {
     const h = handler(fakeModel(['x']), { rateLimitPerMinute: 2 })
-    const from = { 'x-forwarded-for': '203.0.113.7, 10.0.0.1' }
-    expect((await h(request(ask, from)))?.status_code).toBe(200)
-    expect((await h(request(ask, from)))?.status_code).toBe(200)
-    expect((await h(request(ask, from)))?.status_code).toBe(429)
+    // The CDN appends the address it saw (203.0.113.7); the entries before it are the caller's own
+    const from = (spoof: string) => ({ 'x-forwarded-for': `${spoof}, 203.0.113.7` })
+    expect((await h(request(ask, from('1.1.1.1'))))?.status_code).toBe(200)
+    expect((await h(request(ask, from('2.2.2.2'))))?.status_code).toBe(200)
+    expect((await h(request(ask, from('3.3.3.3'))))?.status_code).toBe(429)
     expect((await h(request(ask, { 'x-forwarded-for': '198.51.100.1' })))?.status_code).toBe(200)
+  })
+
+  it('reads the client address the trusted proxies wrote', () => {
+    const req = (xff: string): HttpRequest => ({ headers: { 'x-forwarded-for': xff } })
+    expect(clientKey(req('6.6.6.6, 203.0.113.7'))).toBe('203.0.113.7')
+    expect(clientKey(req('6.6.6.6, 203.0.113.7, 10.0.0.1'), 2)).toBe('203.0.113.7')
+    expect(clientKey(req('203.0.113.7'), 2)).toBe('203.0.113.7')
+    expect(clientKey(req('6.6.6.6, 203.0.113.7'), 0)).toBe('6.6.6.6')
+    expect(clientKey({ headers: { 'x-real-ip': '192.0.2.1' } })).toBe('192.0.2.1')
+  })
+
+  it('rejects an oversized raw body without reading past the limit', async () => {
+    let read = 0
+    let cancelled = false
+    const big = new Uint8Array(64 * 1024)
+    const req: HttpRequest = {
+      ...request(ask),
+      body: undefined,
+      request_body: {
+        text: async () => {
+          throw new Error('text() must not be used when the stream can be iterated')
+        },
+        async *[Symbol.asyncIterator]() {
+          for (let i = 0; i < 1000; i++) {
+            read += big.byteLength
+            yield big
+          }
+        },
+        cancel: async () => {
+          cancelled = true
+        },
+      },
+    }
+    const result = await handler(fakeModel(['ok']))(req)
+    expect(result?.status_code).toBe(400)
+    expect(read).toBeLessThanOrEqual(MAX_BODY_BYTES + big.byteLength)
+    expect(cancelled).toBe(true)
+  })
+
+  it('reads the raw request body chunk by chunk', async () => {
+    const bytes = new TextEncoder().encode(JSON.stringify(ask))
+    const req: HttpRequest = {
+      ...request(ask),
+      body: undefined,
+      request_body: {
+        text: async () => '',
+        async *[Symbol.asyncIterator]() {
+          yield bytes.slice(0, 10)
+          yield bytes.slice(10)
+        },
+      },
+    }
+    expect((await handler(fakeModel(['ok']))(req))?.status_code).toBe(200)
   })
 
   it('reads the raw request body when the http worker left body empty', async () => {

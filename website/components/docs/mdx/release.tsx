@@ -51,10 +51,24 @@ export function Release({
     if (!el || !content) return
     const first = document.querySelector('.docs-release') === el
     setLatest(first)
-    const hash = decodeURIComponent(window.location.hash.slice(1))
-    const targeted = Boolean(hash) && (hash === id || Boolean(el.querySelector(`[id="${CSS.escape(hash)}"]`)))
+    // The URL fragment points at this release or a heading inside it
+    const targeted = () => {
+      let hash = ''
+      try {
+        hash = decodeURIComponent(window.location.hash.slice(1))
+      } catch {
+        return false // a malformed fragment (`#%`) matches nothing
+      }
+      return Boolean(hash) && (hash === id || Boolean(el.querySelector(`[id="${CSS.escape(hash)}"]`)))
+    }
     if (content.scrollHeight <= FOLD + 160) setState('short')
-    else setState(first || targeted ? 'open' : 'folded')
+    else setState(first || targeted() ? 'open' : 'folded')
+    // Following a link to a heading in a folded release later on unfolds it
+    const onHash = () => {
+      if (targeted()) setState((s) => (s === 'folded' ? 'open' : s))
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
   }, [id])
 
   const open = (anchor?: string) => {

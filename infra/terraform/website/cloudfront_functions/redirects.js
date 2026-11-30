@@ -175,7 +175,11 @@ async function handler(event) {
       for (var at = uri.length; at > '/docs'.length; at = uri.lastIndexOf('/', at - 1)) {
         try {
           var wild = await routes.get(uri.substring(0, at) + '/*')
-          target = wild.replace('*', uri.substring(at).replace(/^\//, ''))
+          var rest = uri.substring(at).replace(/^\//, '')
+          // A callback, so '$&' and the like in the path stay literal text
+          target = wild.replace('*', function () {
+            return rest
+          })
           break
         } catch (err) {}
       }

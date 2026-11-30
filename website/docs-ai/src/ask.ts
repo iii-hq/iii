@@ -3,7 +3,7 @@
 // returns it as one JSON response when streaming is off or unavailable).
 
 import type { Config } from './config'
-import { type GuardedAnswer, guardAnswer, type HistorySigner, REFUSALS, type Verdict } from './guard'
+import { type GuardedAnswer, guardAnswer, type HistorySigner, noop, REFUSALS, type Verdict } from './guard'
 import {
   type Cors,
   clientKey,
@@ -13,6 +13,7 @@ import {
   type HttpResponse,
   header,
   json,
+  type RequestBodyStream,
   type ResponseStream,
   rateLimiter,
 } from './http'
@@ -33,6 +34,7 @@ export type AskDeps = {
     | 'rateLimitPerMinute'
     | 'dailyLimitPerClient'
     | 'dailyLimitTotal'
+    | 'trustedProxyHops'
     | 'minScore'
   >
   /** The retriever of a docs version; throws {@link UnknownVersionError} for one with no index. */
@@ -59,7 +61,7 @@ export function createAskHandler(deps: AskDeps) {
     if (!parsed.ok) return json(400, { error: parsed.error }, cors)
     const ask = parsed.value
 
-    const key = clientKey(req)
+    const key = clientKey(req, deps.config.trustedProxyHops)
     if (!take(key)) return json(429, { error: 'too many questions, try again in a minute' }, cors)
     if (!takeDaily(key)) return json(429, { error: 'the daily question limit is reached, try again tomorrow' }, cors)
 
@@ -104,6 +106,7 @@ function fixed(verdict: keyof typeof REFUSALS): GuardedAnswer {
     text: (async function* () {
       yield REFUSALS[verdict]
     })(),
+    dispose: noop,
   }
 }
 
@@ -128,10 +131,45 @@ export function retrievalQuery(ask: AskRequest): string {
 async function readBody(req: HttpRequest) {
   const { body, request_body } = req
   if ((body === undefined || body === null || body === '') && request_body) {
-    const text = await withTimeout(request_body.text(), BODY_READ_TIMEOUT_MS).catch(() => undefined)
-    if (text !== undefined && Buffer.byteLength(text) <= MAX_BODY_BYTES) return parseBody(text)
+    const read = await withTimeout(readCapped(request_body, MAX_BODY_BYTES), BODY_READ_TIMEOUT_MS).catch(() => {
+      // Too slow (or failed): stop reading. The capped read holds at most MAX_BODY_BYTES meanwhile.
+      request_body.cancel?.().catch(() => undefined)
+      return undefined
+    })
+    if (read === TOO_LARGE) return parseBody(Buffer.alloc(MAX_BODY_BYTES + 1))
+    if (read !== undefined && Buffer.byteLength(read) <= MAX_BODY_BYTES) return parseBody(read)
   }
   return parseBody(body)
+}
+
+const TOO_LARGE = Symbol('too large')
+
+/**
+ * The body as text, read chunk by chunk and given up (the stream cancelled) as soon as it passes `limit` bytes, so
+ * an oversized body is never held in memory. A stream that cannot be iterated is read with `text()` (and checked
+ * after).
+ */
+export async function readCapped(stream: RequestBodyStream, limit: number): Promise<string | typeof TOO_LARGE> {
+  const iterate = stream[Symbol.asyncIterator]
+  if (!iterate) return stream.text()
+  const iterator = iterate.call(stream)
+  const chunks: Buffer[] = []
+  let size = 0
+  try {
+    for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
+      size += next.value.byteLength
+      if (size > limit) {
+        await iterator.return?.()
+        await stream.cancel?.().catch(() => undefined)
+        return TOO_LARGE
+      }
+      chunks.push(Buffer.from(next.value))
+    }
+  } catch (err) {
+    await stream.cancel?.().catch(() => undefined)
+    throw err
+  }
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -177,7 +215,20 @@ export async function streamAnswer(
     if ((err as { code?: unknown } | null)?.code === 'STREAM_CLOSED') return
     if (!(err instanceof AnswerError)) console.error('[docs-ai] answering failed:', err)
     await send({ type: 'error', message: publicMessage(err) }).catch(() => undefined)
+  } finally {
+    // However it ended (a write failed before the first delta, the reader left mid-answer), stop the model's stream
+    await release(guarded)
   }
+}
+
+/** Stops the model's stream behind a guarded answer, if it is still open. Never throws. */
+async function release(guarded: Promise<GuardedAnswer>) {
+  await guarded
+    .then(
+      (g) => g.dispose(),
+      () => undefined,
+    )
+    .catch(() => undefined)
 }
 
 /** The whole answer as one JSON response. */
@@ -195,6 +246,8 @@ export async function bufferedAnswer(
   } catch (err) {
     if (!(err instanceof AnswerError)) console.error('[docs-ai] answering failed:', err)
     return json(err instanceof AnswerError ? 502 : 500, { error: publicMessage(err) }, cors)
+  } finally {
+    await release(guarded)
   }
 }
 

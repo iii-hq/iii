@@ -103,8 +103,23 @@ export function remarkResolveLinks(options: { pagePath: string }) {
  * `<https://…>` autolinks become `[https://…](https://…)`.
  */
 export function normalizeSource(content: string) {
+  // CommonMark fences: an opening run of 3+ backticks or tildes; the block closes only at a run of the same
+  // character, at least as long, with nothing but whitespace after it (or at the end of the document).
+  let fence: { char: string; length: number } | null = null
   return content
-    .split(/(^```[\s\S]*?^```)/m)
-    .map((chunk, i) => (i % 2 ? chunk : chunk.replace(/<(https?:\/\/[^>\s]+)>/g, '[$1]($1)')))
-    .join('')
+    .split('\n')
+    .map((line) => {
+      const run = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+      if (fence) {
+        if (run && run[1][0] === fence.char && run[1].length >= fence.length && !run[2].trim()) fence = null
+        return line
+      }
+      // A backtick fence's info string may not contain backticks
+      if (run && !(run[1][0] === '`' && run[2].includes('`'))) {
+        fence = { char: run[1][0], length: run[1].length }
+        return line
+      }
+      return line.replace(/<(https?:\/\/[^>\s]+)>/g, '[$1]($1)')
+    })
+    .join('\n')
 }

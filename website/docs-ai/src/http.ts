@@ -9,8 +9,15 @@ export type ResponseStream = {
   abort(reason?: string | Error): Promise<void>
 }
 
-/** The raw request body (an `InputStream` of iii-sdk), declared structurally. */
-export type RequestBodyStream = { text(): Promise<string> }
+/**
+ * The raw request body (an `InputStream` of iii-sdk), declared structurally. It is read chunk by chunk when it can
+ * be (so an oversized body is cut off, not buffered), and with `text()` otherwise.
+ */
+export type RequestBodyStream = {
+  text(): Promise<string>
+  [Symbol.asyncIterator]?(): AsyncIterator<Uint8Array>
+  cancel?(): Promise<void>
+}
 
 /** What the http worker passes to an `http::on-request` route's target. */
 export type HttpRequest = {
@@ -67,9 +74,18 @@ export function json(status_code: number, body: unknown, cors: Cors): HttpRespon
   }
 }
 
-/** The client address: the first `x-forwarded-for` hop (the CDN's view of the client), then `x-real-ip`. */
-export function clientKey(req: HttpRequest): string {
-  const forwarded = header(req, 'x-forwarded-for')?.split(',')[0]?.trim()
+/**
+ * The client address, for the per-client limits. A caller can put anything in `x-forwarded-for`, and each proxy
+ * appends the address it saw, so only the entries the trusted proxies wrote count: the one `trustedHops` places
+ * from the right is the client as the outermost trusted proxy (the CDN) saw it. With fewer entries than that, the
+ * leftmost; with `trustedHops` 0, the leftmost (only behind a proxy that replaces the header). Then `x-real-ip`.
+ */
+export function clientKey(req: HttpRequest, trustedHops = 1): string {
+  const hops = (header(req, 'x-forwarded-for') ?? '')
+    .split(',')
+    .map((h) => h.trim())
+    .filter(Boolean)
+  const forwarded = trustedHops <= 0 ? hops[0] : hops[Math.max(0, hops.length - trustedHops)]
   return forwarded || header(req, 'x-real-ip')?.trim() || 'unknown'
 }
 

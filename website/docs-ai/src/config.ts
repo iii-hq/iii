@@ -48,6 +48,12 @@ export type Config = {
   dailyLimitPerClient: number
   dailyLimitTotal: number
   /**
+   * How many proxies in front of the http worker append to `X-Forwarded-For` (CloudFront: 1). The client address is
+   * the entry that many places from the right, the one the outermost trusted proxy wrote; the entries left of it
+   * are whatever the caller sent. 0 trusts the leftmost entry (only behind a proxy that replaces the header).
+   */
+  trustedProxyHops: number
+  /**
    * Relevance pre-gate: a question whose best docs match scores below this never reaches the model. Calibrated on
    * the docs index: on-topic questions score 20+; "what is the capital of France" or "tell me a joke" score under 6.
    */
@@ -61,6 +67,23 @@ function int(value: string | undefined, fallback: number): number {
   const n = Number(value)
   if (!Number.isFinite(n) || n < 0) throw new Error(`expected a non-negative number, got "${value}"`)
   return Math.floor(n)
+}
+
+/** A non-negative number, fractions kept. */
+function num(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === '') return fallback
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) throw new Error(`expected a non-negative number, got "${value}"`)
+  return n
+}
+
+/** Runs a parser and names the variable in its error, so a bad value stops the worker with a clear message. */
+function setting<T>(name: string, parse: () => T): T {
+  try {
+    return parse()
+  } catch (err) {
+    throw new Error(`${name}: ${(err as Error).message}`)
+  }
 }
 
 function bool(value: string | undefined, fallback: boolean): boolean {
@@ -111,7 +134,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     rateLimitPerMinute: int(env.DOCS_AI_RATE_LIMIT_PER_MINUTE, 10),
     dailyLimitPerClient: int(env.DOCS_AI_DAILY_LIMIT_PER_CLIENT, 100),
     dailyLimitTotal: int(env.DOCS_AI_DAILY_LIMIT_TOTAL, 5000),
-    minScore: Number(env.DOCS_AI_MIN_SCORE ?? 8),
+    trustedProxyHops: int(env.DOCS_AI_TRUSTED_PROXY_HOPS, 1),
+    minScore: setting('DOCS_AI_MIN_SCORE', () => num(env.DOCS_AI_MIN_SCORE, 8)),
     historySecret: env.DOCS_AI_HISTORY_SECRET?.trim() || undefined,
   }
 }

@@ -12,14 +12,18 @@ export const MIN_THINKING_MS = 1200
  * With reduced motion it shows everything at once. Returns the visible prefix and whether it has caught up.
  */
 export function useSmoothText(target: string, holdUntil: number, frozen = false) {
-  const [shown, setShown] = useState(0)
-  const shownRef = useRef(0)
+  // Frozen (a stopped or finished answer shown again): all of it at once, no replay
+  const [shown, setShown] = useState(frozen ? target.length : 0)
+  const shownRef = useRef(frozen ? target.length : 0)
   const targetRef = useRef(target)
   targetRef.current = target
 
   useEffect(() => {
-    // Stopped by the reader: keep what is on screen, write no more
-    if (frozen) return
+    if (frozen) {
+      shownRef.current = target.length
+      setShown(target.length)
+      return
+    }
     if (typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       shownRef.current = target.length
       setShown(target.length)
@@ -137,6 +141,9 @@ export function ResizeHandle() {
   const [dragging, setDragging] = useState(false)
   const [share, setShare] = useState<number | null>(null)
   useEffect(() => setShare(storedShare() ?? defaultShare()), [])
+  // Ends a drag however it ends: release, a cancelled pointer (a touch taken over by the browser), or unmount
+  const endDrag = useRef<(() => void) | null>(null)
+  useEffect(() => () => endDrag.current?.(), [])
 
   const set = (next: number) => {
     const clamped = clampShare(next)
@@ -159,19 +166,24 @@ export function ResizeHandle() {
       tabIndex={0}
       onPointerDown={(e) => {
         e.preventDefault()
+        endDrag.current?.()
         const startX = e.clientX
         const startW = e.currentTarget.parentElement?.getBoundingClientRect().width ?? DEFAULT_PX
         setDragging(true)
         document.documentElement.setAttribute('data-ask-resizing', '')
         const move = (ev: PointerEvent) => set((startW + (startX - ev.clientX)) / window.innerWidth)
-        const up = () => {
+        const end = () => {
+          endDrag.current = null
           setDragging(false)
           document.documentElement.removeAttribute('data-ask-resizing')
           window.removeEventListener('pointermove', move)
-          window.removeEventListener('pointerup', up)
+          window.removeEventListener('pointerup', end)
+          window.removeEventListener('pointercancel', end)
         }
+        endDrag.current = end
         window.addEventListener('pointermove', move)
-        window.addEventListener('pointerup', up)
+        window.addEventListener('pointerup', end)
+        window.addEventListener('pointercancel', end)
       }}
       onDoubleClick={() => set(defaultShare())}
       onKeyDown={(e) => {

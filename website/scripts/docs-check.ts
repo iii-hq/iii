@@ -37,7 +37,11 @@ const known = new Set<string>(DOCS_COMPONENTS)
 const redirectSources = getRedirects().map(
   (r) => new RegExp(`^/docs${r.source.replace(/:\w+\*/g, ".*").replace(/:\w+/g, "[^/]+")}$`),
 )
-const mediaExists = (url: string) => fs.existsSync(path.join(DOCS_DIR, url.replace(/^\/docs\//, "")))
+// A file, not a folder: a source directory has no page at its URL (pages are checked through pageUrls)
+const mediaExists = (url: string) => {
+  const file = path.join(DOCS_DIR, url.replace(/^\/docs\//, ""))
+  return fs.existsSync(file) && fs.statSync(file).isFile()
+}
 const pageUrls = new Set(getPages().map((p) => p.url))
 
 // biome-ignore lint/suspicious/noExplicitAny: mdast nodes
@@ -86,7 +90,7 @@ for (const page of pages) {
       report(page, line, `<${node.name}> is not a docs component. Use one of: ${[...known].join(", ")}`)
     }
     const hrefs: string[] = []
-    if (node.type === "link" && typeof node.url === "string") hrefs.push(node.url)
+    if ((node.type === "link" || node.type === "definition") && typeof node.url === "string") hrefs.push(node.url)
     if (node.type === "mdxJsxFlowElement" || node.type === "mdxJsxTextElement") {
       for (const a of node.attributes ?? []) if (a.name === "href" && typeof a.value === "string") hrefs.push(a.value)
     }
@@ -112,24 +116,31 @@ for (const version of getVersions()) {
   for (const tab of version.tabs) walk(tab.items)
 }
 const raw = JSON.parse(fs.readFileSync(path.join(DOCS_DIR, "docs.json"), "utf8"))
-const rawPaths: string[] = []
-const collect = (x: unknown) => {
-  if (typeof x === "string") rawPaths.push(x)
-  else if (Array.isArray(x)) x.forEach(collect)
+// Each listed path with whether its version is checked strictly (Next, Latest) or is a frozen archive
+const rawPaths: { path: string; strict: boolean }[] = []
+const collect = (x: unknown, isStrict: boolean) => {
+  if (typeof x === "string") rawPaths.push({ path: x, strict: isStrict })
+  else if (Array.isArray(x)) for (const y of x) collect(y, isStrict)
   else if (x && typeof x === "object") {
     const o = x as Record<string, unknown>
-    if (o.pages) collect(o.pages)
-    if (o.groups) collect(o.groups)
-    if (o.tabs) collect(o.tabs)
+    if (o.pages) collect(o.pages, isStrict)
+    if (o.groups) collect(o.groups, isStrict)
+    if (o.tabs) collect(o.tabs, isStrict)
   }
 }
 for (const v of raw.navigation.versions) {
-  if (!all && v.tag !== "Next" && v.tag !== "Latest") continue
-  collect(v.tabs)
+  const isStrict = v.tag === "Next" || v.tag === "Latest"
+  if (!all && !isStrict) continue
+  collect(v.tabs, isStrict)
 }
 for (const p of rawPaths) {
-  if (!getPageByPath(p))
-    report("docs/docs.json", undefined, `navigation lists "${p}" but docs/${p}.mdx does not exist`, "error")
+  if (!getPageByPath(p.path))
+    report(
+      "docs/docs.json",
+      undefined,
+      `navigation lists "${p.path}" but docs/${p.path}.mdx does not exist`,
+      p.strict ? "error" : "warning",
+    )
 }
 for (const page of pages) {
   if (!inNav.has(page.path) && !page.path.startsWith("changelog")) {

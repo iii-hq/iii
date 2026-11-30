@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
+import { pathToFileURL } from "node:url"
 import remarkMdx from "remark-mdx"
 import remarkParse from "remark-parse"
 import { unified } from "unified"
@@ -9,7 +11,7 @@ import { DOCS_COMPONENTS, mdPath } from "../lib/docs/constants"
 import { pageMarkdown } from "../lib/docs/markdown"
 import { equivalentUrl, getVersion, getVersions, locate } from "../lib/docs/nav"
 import { normalizeSource, remarkCodeMeta, remarkResolveLinks } from "../lib/docs/remark"
-import { getPageByPath, getPageBySlug, pathToUrl, versionOfPath } from "../lib/docs/source"
+import { DOCS_DIR, type DocPage, getPageByPath, getPageBySlug, pathToUrl, versionOfPath } from "../lib/docs/source"
 
 // biome-ignore lint/suspicious/noExplicitAny: mdast
 const run = (md: string, plugin: any, options?: unknown): any => {
@@ -108,4 +110,82 @@ test("Markdown twins: title, description, absolute links, and section anchors th
   assert.doesNotMatch(markdown, /\{\/\*/, "writer comments leaked into the twin")
   assert.ok(sections.some((s) => s.anchor === "register-a-function"))
   for (const s of sections) assert.doesNotMatch(s.text, /NameType/, "table cells run together")
+})
+
+test("normalizeSource follows CommonMark fences: tildes, longer runs, and only a matching fence closes", () => {
+  const tilde = normalizeSource("~~~text\n<https://keep.me>\n~~~\n<https://link.me>\n")
+  assert.match(tilde, /^~~~text\n<https:\/\/keep\.me>\n~~~\n\[https:\/\/link\.me\]/)
+  const four = normalizeSource("````md\n```\n<https://keep.me>\n```\n````\n<https://link.me>\n")
+  assert.match(four, /<https:\/\/keep\.me>/)
+  assert.match(four, /\[https:\/\/link\.me\]/)
+  const mixed = normalizeSource("```\n~~~\n<https://keep.me>\n```\n")
+  assert.match(mixed, /<https:\/\/keep\.me>/)
+})
+
+/** A throwaway page under docs/next, removed after the test */
+function withTempPage(body: string, fn: (page: DocPage) => Promise<void> | void) {
+  const file = path.join(DOCS_DIR, "next", `__test-${process.pid}.mdx`)
+  fs.writeFileSync(file, `---\ntitle: "T"\ndescription: "D"\n---\n\n${body}`)
+  const page: DocPage = {
+    path: `next/__test-${process.pid}`,
+    file,
+    url: `/docs/next/__test-${process.pid}`,
+    slug: ["next", `__test-${process.pid}`],
+    version: "next",
+    frontmatter: { title: "T", description: "D" },
+  }
+  return Promise.resolve(fn(page)).finally(() => fs.rmSync(file, { force: true }))
+}
+
+test("Markdown twins make reference definitions and JSX hrefs absolute", () =>
+  withTempPage(
+    'See [Install][install].\n\n[install]: ./install\n\n<Card title="x" href="./quickstart" />\n',
+    (page) => {
+      const { markdown } = pageMarkdown(page)
+      assert.match(markdown, /\[install\]: https:\/\/iii\.dev\/docs\/next\/install/)
+      assert.match(markdown, /href="https:\/\/iii\.dev\/docs\/next\/quickstart"/)
+    },
+  ))
+
+test("section anchors match the rendered ids, nested headings counted; agents-only headings stay out of the TOC", () =>
+  withTempPage(
+    '> ## Setup\n\n## Setup\n\nRoot setup.\n\n<Visibility for="agents">\n\n## Agent notes\n\n</Visibility>\n\n<Visibility for="humans">\n\n## People notes\n\n</Visibility>\n',
+    async (page) => {
+      // mdx.ts is server-only: compile in a child process with the react-server condition
+      const mdx = pathToFileURL(path.join(import.meta.dirname, "../lib/docs/mdx.ts")).href
+      const res = spawnSync(
+        process.execPath,
+        [
+          "--conditions=react-server",
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "-e",
+          `const { compilePage } = await import(${JSON.stringify(mdx)}); const { toc } = await compilePage(${JSON.stringify(page)}); console.log(JSON.stringify(toc.map((t) => t.id)))`,
+        ],
+        { encoding: "utf8" },
+      )
+      assert.equal(res.status, 0, res.stderr)
+      const ids: string[] = JSON.parse(res.stdout.trim().split("\n").pop() ?? "[]")
+      assert.ok(ids.includes("setup-1"), `rendered ids: ${ids}`)
+      assert.ok(!ids.includes("agent-notes"))
+      assert.ok(ids.includes("people-notes"))
+      const { sections } = pageMarkdown(page)
+      assert.ok(sections.some((s) => s.heading === "Setup" && s.anchor === "setup-1"))
+    },
+  ))
+
+test("docs:new refuses a path outside docs/next and writes nothing", () => {
+  const before = fs.readFileSync(path.join(DOCS_DIR, "docs.json"), "utf8")
+  const res = spawnSync(
+    process.execPath,
+    ["--import", "tsx", path.join(import.meta.dirname, "docs-new.ts"), "../__escape-probe"],
+    {
+      encoding: "utf8",
+    },
+  )
+  assert.notEqual(res.status, 0)
+  assert.match(res.stderr, /not a path inside docs\/next/)
+  assert.equal(fs.existsSync(path.join(DOCS_DIR, "__escape-probe.mdx")), false)
+  assert.equal(fs.readFileSync(path.join(DOCS_DIR, "docs.json"), "utf8"), before)
 })

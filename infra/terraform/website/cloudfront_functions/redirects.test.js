@@ -123,6 +123,11 @@ test('a :slug* redirect keeps the rest of the path, including none', async () =>
   assert.equal(locationOf(fixed), 'https://iii.dev/docs/tutorials/linkly/overview')
 })
 
+test('a :slug* suffix with replacement patterns stays literal', async () => {
+  const result = await docsHandler(buildEvent('/docs/next/api-reference/$&', 'iii.dev'))
+  assert.equal(locationOf(result), 'https://iii.dev/docs/next/reference/$&')
+})
+
 test('a page next to a wildcard redirect is not caught by it', async () => {
   const result = await docsHandler(buildEvent('/docs/next/api-references', 'iii.dev'))
   assert.equal(rewrittenUri(result), '/docs/next/api-references.html')

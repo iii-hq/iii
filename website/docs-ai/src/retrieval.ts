@@ -46,6 +46,8 @@ const STOP_WORDS = [
 const BOOST = { title: 3, section: 2, text: 1 }
 /** Score multiplier for a chunk of the page the reader is on. */
 export const PAGE_BOOST = 1.5
+/** Sections of the reader's page always sent with a question scoped to it. */
+export const PAGE_RESERVE = 3
 /**
  * Score multipliers by kind of page. Generated API reference pages repeat every
  * type name dozens of times, and changelogs repeat old APIs: both outrank the
@@ -110,7 +112,7 @@ export class Retriever {
     })
 
     const best = results.hits.reduce((max, hit) => Math.max(max, hit.score), 0)
-    let ranked = results.hits
+    const ranked = results.hits
       .map((hit) => {
         const chunk = this.byId.get(hit.id) as Chunk
         return { chunk, score: hit.score * kindWeight(chunk.url) * (onPage(chunk) ? PAGE_BOOST : 1) }
@@ -118,8 +120,16 @@ export class Retriever {
       .sort((a, b) => b.score - a.score)
       .map((r) => r.chunk)
 
-    // Nothing matched ("what does this page say?"): the reader's page is the best context there is.
-    if (ranked.length === 0 && page !== undefined) ranked = this.index.chunks.filter(onPage)
+    // A question about the reader's page ("summarize this page") gets that page in its context whatever else
+    // matches: its best-matching sections first, then its other sections in page order, PAGE_RESERVE of them, ahead
+    // of the other hits (the panel sends `page` only when the reader scoped the question to it).
+    if (page !== undefined) {
+      const reserved = [...ranked.filter(onPage), ...this.index.chunks.filter(onPage)]
+        .filter((chunk, i, all) => all.indexOf(chunk) === i)
+        .slice(0, PAGE_RESERVE)
+      const rest = ranked.filter((chunk) => !reserved.includes(chunk))
+      return { chunks: fitBudget([...reserved, ...rest], options.maxChunks, options.tokenBudget), best }
+    }
 
     return { chunks: fitBudget(ranked, options.maxChunks, options.tokenBudget), best }
   }

@@ -82,6 +82,8 @@ export function DocsProvider({ children }: { children: ReactNode }) {
 
   const choose = useCallback((title: string) => {
     const key = tabKey(title)
+    // Only languages are a preference; an ordinary tab ("CLI", "With LLM") must not push one out
+    if (!LANGUAGES.some((l) => l.key === key)) return
     setPreferred((prev) => {
       const next = [key, ...prev.filter((k) => k !== key)].slice(0, 8)
       try {

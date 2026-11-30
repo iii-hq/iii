@@ -116,6 +116,8 @@ export function SearchDialog() {
 
   useEffect(() => {
     const q = term.trim()
+    // A new query is a new row list: start again at its first row
+    setActive(0)
     if (!q) {
       setGroups([])
       return
@@ -149,7 +151,10 @@ export function SearchDialog() {
         setGroups([...byPage.values()].slice(0, 8))
         setActive(0)
       })
-      .catch(() => setGroups([]))
+      .catch(() => {
+        // A search the reader has moved on from must not clear the newer one's results
+        if (!cancelled) setGroups([])
+      })
       .finally(() => !cancelled && setLoading(false))
     return () => {
       cancelled = true

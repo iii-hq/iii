@@ -26,10 +26,10 @@ browser ◀──── text/event-stream: sources, delta…, done ────�
    projects on the machine). The SDK must be built once: `pnpm turbo run build --filter=iii-sdk`.
 
    ```bash
-   cd website/docs-ai/dev && iii compose --up
+   cd dev && iii compose --up    # from website/docs-ai (step 1)
    ```
 
-3. **Start this worker** (reads `.env`):
+3. **Start this worker** (reads `.env`), from another terminal at the repository root:
 
    ```bash
    pnpm --filter iii-docs-ai dev
@@ -59,8 +59,9 @@ The assistant answers questions about iii from the docs, and nothing else. In or
 | Layer | What it stops | Where |
 | --- | --- | --- |
 | Origin, size and shape checks | other sites calling it, oversized or malformed bodies | `http.ts`, `request.ts` |
-| Rate and daily limits | abuse and runaway spend: 10/min and 100/day per client, 5000/day in total (all set in `.env`) | `http.ts` |
-| Relevance pre-gate | a question nothing in the docs matches ("capital of France", "tell me a joke") never reaches a model | `ask.ts` (`DOCS_AI_MIN_SCORE`) |
+| Rate and daily limits | abuse and runaway spend: 10/min and 100/day per client, 5000/day in total (all set in `.env`). The client is the `X-Forwarded-For` entry the trusted proxy wrote (`DOCS_AI_TRUSTED_PROXY_HOPS`), not one the caller can set. The 5000/day total is the hard ceiling on spend | `http.ts` |
+| Relevance pre-gate | a question nothing in the docs matches ("capital of France", "tell me a joke") never reaches a model. A question scoped to the reader's page (`page` set) skips this gate, since its context is that page, so the gate is not a spend guard on its own: the daily limits are | `ask.ts` (`DOCS_AI_MIN_SCORE`) |
+| Body size | the request body is read chunk by chunk and dropped past 256 KiB, never buffered whole | `ask.ts` (`readCapped`) |
 | Grounding | the model sees only the matched docs sections and must answer from them, citing each claim | `prompt.ts` |
 | Verdict markers | off-topic, jailbreak and "not in the docs" questions: the model opens with a marker and the worker replaces the whole reply with a fixed message, so no model-written text reaches the reader on a refusal | `guard.ts` |
 | Signed history | forged "assistant said ..." turns: every answer is HMAC-signed, unsigned assistant turns are dropped | `guard.ts` |
@@ -68,8 +69,9 @@ The assistant answers questions about iii from the docs, and nothing else. In or
 | Safe rendering | the panel escapes all HTML in answers and only links to `/docs`, iii.dev and the iii GitHub org | `website/components/docs/ask-panel.tsx` |
 
 The key stays on the server: the browser only knows the endpoint URL. Set `DOCS_AI_HISTORY_SECRET` in production so
-signatures survive restarts, and run it behind the CDN so `x-forwarded-for` (used for per-client limits) is set by the
-CDN, not the caller.
+signatures survive restarts. Run it behind the CDN, and set `DOCS_AI_TRUSTED_PROXY_HOPS` to the number of proxies
+that append to `X-Forwarded-For` before the http worker (CloudFront alone: `1`; CloudFront then an ingress that
+appends too: `2`), so the per-client limits key on the address the CDN saw.
 
 ## API
 
@@ -130,10 +132,11 @@ sends `*`).
 | `DOCS_AI_CONTEXT_TOKENS`        | `6000`                                    | Approximate token budget for the excerpts of one question                                          |
 | `DOCS_AI_MAX_CHUNKS`            | `8`                                       | Most excerpts per question                                                                         |
 | `DOCS_AI_STREAM`                | `true`                                    | Stream SSE; `false` answers with one JSON response                                                 |
-| `DOCS_AI_RATE_LIMIT_PER_MINUTE` | `10`                                      | Questions per client IP (first `X-Forwarded-For` hop) per minute, per instance; `0` turns it off   |
+| `DOCS_AI_RATE_LIMIT_PER_MINUTE` | `10`                                      | Questions per client IP (see `DOCS_AI_TRUSTED_PROXY_HOPS`) per minute, per instance; `0` turns it off |
 | `DOCS_AI_DAILY_LIMIT_PER_CLIENT`| `100`                                     | Questions per client IP per UTC day; `0` turns it off                                              |
 | `DOCS_AI_DAILY_LIMIT_TOTAL`     | `5000`                                    | Questions for everyone together per UTC day: a ceiling on spend; `0` turns it off                  |
-| `DOCS_AI_MIN_SCORE`             | `8`                                       | Relevance pre-gate: best BM25 match below this is refused without a model call                     |
+| `DOCS_AI_TRUSTED_PROXY_HOPS`    | `1`                                       | Proxies that append to `X-Forwarded-For`: the client is the entry this many from the right; `0` trusts the leftmost |
+| `DOCS_AI_MIN_SCORE`             | `8`                                       | Relevance pre-gate: best BM25 match below this is refused without a model call (page-scoped questions skip it); must be a number ≥ 0 |
 | `DOCS_AI_HISTORY_SECRET`        | random per start                          | HMAC key that signs answers sent back as history; set it in production                             |
 
 In production, set `DOCS_AI_INDEX_BASE=https://iii.dev/docs/_ai` so a docs deploy reaches the worker
@@ -145,7 +148,8 @@ within `DOCS_AI_INDEX_TTL_MS`.
   cached. Title matches weigh 3x, section headings 2x, body 1x; English stemming and a short stop-word
   list. Chunks of the reader's `page` get 1.5x; generated API reference pages 0.6x and changelog or
   upgrade pages 0.5x, so a guide answers a "how do I" question first. The search query is the question plus the reader's
-  previous question, so follow-ups stay on topic. The top chunks are cut to `DOCS_AI_MAX_CHUNKS` and
+  previous question, so follow-ups stay on topic. A question scoped to the reader's page always gets up to 3
+  sections of that page first, whatever else matches. The top chunks are cut to `DOCS_AI_MAX_CHUNKS` and
   `DOCS_AI_CONTEXT_TOKENS`.
 - **Prompt** (`src/prompt.ts`): a fixed system prompt (cached with `cache_control`) with the iii
   conventions; the excerpts, version, page and language go in the last user message.

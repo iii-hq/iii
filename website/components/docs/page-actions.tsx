@@ -30,6 +30,8 @@ export function PageActions({ url, title, editUrl }: Props) {
   const copy = async () => {
     try {
       const res = await fetch(mdUrl)
+      // A 404 or 503 page is not the page's Markdown: copy nothing rather than an error body
+      if (!res.ok) return
       await navigator.clipboard.writeText(await res.text())
       setCopied(true)
       setTimeout(() => setCopied(false), 1600)

@@ -46,7 +46,14 @@ const title =
     .replace(/-/g, " ")
     .replace(/^\w/, (c) => c.toUpperCase())
 const description = flag("description") ?? "TODO: one sentence on what the reader gets from this page."
-const file = path.join(DOCS_DIR, "next", `${rel}.mdx`)
+
+// The page must stay inside docs/next: no `..`, `.` or empty segments, and the resolved file under that folder
+const nextDir = path.resolve(DOCS_DIR, "next")
+const file = path.resolve(nextDir, `${rel}.mdx`)
+if (rel.split("/").some((s) => s === "" || s === "." || s === "..") || !file.startsWith(nextDir + path.sep)) {
+  console.error(`"${rel}" is not a path inside docs/next`)
+  process.exit(1)
+}
 
 if (fs.existsSync(file)) {
   console.error(`docs/next/${rel}.mdx already exists`)
@@ -59,7 +66,7 @@ const BODY: Record<(typeof PAGE_TYPES)[number], string> = {
 
 ## Before you start
 
-- A running iii project ([Quickstart](../quickstart))
+- A running iii project ([Quickstart](/next/quickstart))
 
 ## Steps
 
@@ -78,7 +85,7 @@ How the reader confirms the result.
 
 ## Next
 
-- [Related page](../using-iii/functions)
+- [Related page](/next/using-iii/functions)
 `,
   tutorial: `{/* Tutorial: a guided lesson that ends with something working. Every step runs. */}
 
@@ -140,19 +147,6 @@ flowchart LR
 `,
 }
 
-fs.mkdirSync(path.dirname(file), { recursive: true })
-fs.writeFileSync(
-  file,
-  `---
-title: "${title.replace(/"/g, '\\"')}"
-description: "${description.replace(/"/g, '\\"')}"
-owner: "devrel"
-type: "${type}"
----
-
-${BODY[type]}`,
-)
-
 // Add to the Next navigation: after --after, else after the last sibling in the same folder, else the first group
 const configPath = path.join(DOCS_DIR, "docs.json")
 const config = JSON.parse(fs.readFileSync(configPath, "utf8"))
@@ -175,14 +169,39 @@ const place = (pages: (string | Group)[], groupName: string): boolean => {
   return pages.some((p) => typeof p !== "string" && place(p.pages, `${groupName} › ${p.group}`))
 }
 for (const tab of nextVersion.tabs) {
-  const groups: Group[] = tab.groups ?? [{ group: tab.tab, pages: tab.pages }]
+  const groups: Group[] = tab.groups ?? [{ group: tab.tab, pages: tab.pages ?? [] }]
   if (groups.some((g) => place(g.pages, `${tab.tab} › ${g.group}`))) break
 }
 if (!placed) {
-  const first = nextVersion.tabs[0].groups[0]
-  first.pages.push(entry)
-  placed = `${nextVersion.tabs[0].tab} › ${first.group}`
+  // The first Next tab, whether it has groups or only pages
+  const tab = nextVersion?.tabs?.[0]
+  const first: Group | undefined = tab?.groups?.[0]
+  if (first && Array.isArray(first.pages)) {
+    first.pages.push(entry)
+    placed = `${tab.tab} › ${first.group}`
+  } else if (tab && Array.isArray(tab.pages)) {
+    tab.pages.push(entry)
+    placed = tab.tab
+  } else {
+    console.error("docs.json: the first Next tab has neither groups nor pages, so the page has nowhere to go")
+    process.exit(1)
+  }
 }
+
+// Written only once it has a place in the navigation. JSON strings are valid YAML double-quoted scalars, so
+// quotes, backslashes and newlines in the title or description stay as typed.
+fs.mkdirSync(path.dirname(file), { recursive: true })
+fs.writeFileSync(
+  file,
+  `---
+title: ${JSON.stringify(title)}
+description: ${JSON.stringify(description)}
+owner: "devrel"
+type: "${type}"
+---
+
+${BODY[type]}`,
+)
 // Same formatting pin_docs.py writes, so the diff is one line
 fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`)
 

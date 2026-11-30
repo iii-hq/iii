@@ -6,6 +6,9 @@ import type { Config } from './config'
 import { AnswerError, type AnswerInput, type AnswerModel } from './model'
 import { SYSTEM_PROMPT } from './prompt'
 
+/** The longest SSE line accepted from the provider (a delta event is well under 1 KiB). */
+export const MAX_SSE_LINE_CHARS = 1024 * 1024
+
 type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string }
 
 export class OpenAICompatibleAnswerModel implements AnswerModel {
@@ -63,21 +66,32 @@ export class OpenAICompatibleAnswerModel implements AnswerModel {
     // Server-Sent Events: `data: {json}` lines, ended by `data: [DONE]`.
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
-    let buffer = ''
+    // The text after the last newline, still waiting for its end. Bounded: a provider that sends bytes without a
+    // newline would otherwise grow it until the worker runs out of memory.
+    let pending = ''
     try {
       for (;;) {
         const { done, value } = await reader.read()
         if (done) return
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() ?? ''
-        for (const line of lines) {
-          const data = line.startsWith('data:') ? line.slice(5).trim() : ''
-          if (!data) continue
-          if (data === '[DONE]') return
-          const text = (JSON.parse(data) as { choices?: { delta?: { content?: string } }[] }).choices?.[0]?.delta
-            ?.content
-          if (text) yield text
+        const chunk = decoder.decode(value, { stream: true })
+        const lastNewline = chunk.lastIndexOf('\n')
+        if (lastNewline === -1) {
+          pending += chunk
+        } else {
+          const lines = (pending + chunk.slice(0, lastNewline)).split('\n')
+          pending = chunk.slice(lastNewline + 1)
+          for (const line of lines) {
+            const data = line.startsWith('data:') ? line.slice(5).trim() : ''
+            if (!data) continue
+            if (data === '[DONE]') return
+            const text = (JSON.parse(data) as { choices?: { delta?: { content?: string } }[] }).choices?.[0]?.delta
+              ?.content
+            if (text) yield text
+          }
+        }
+        if (pending.length > MAX_SSE_LINE_CHARS) {
+          console.error(`[docs-ai] provider sent a line over ${MAX_SSE_LINE_CHARS} characters`)
+          throw new AnswerError('The assistant could not answer this question.')
         }
       }
     } finally {

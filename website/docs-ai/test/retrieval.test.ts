@@ -49,6 +49,16 @@ describe('Retriever', () => {
     expect(chunks.map((c) => c.id)).toEqual(['cron', 'cron-expression'])
   })
 
+  it("keeps the reader's page in the context when other pages match better", async () => {
+    const r = await store.get('next')
+    const chunks = await r.retrieve('http worker queue streaming', {
+      ...opts,
+      page: '/docs/next/creating-workers/cron',
+    })
+    expect(chunks.slice(0, 2).map((c) => c.id)).toEqual(['cron', 'cron-expression'])
+    expect(chunks.some((c) => !c.url.startsWith('/docs/next/creating-workers/cron'))).toBe(true)
+  })
+
   it('returns at most maxChunks', async () => {
     const r = await store.get('next')
     expect(await r.retrieve('function worker http cron queue', { ...opts, maxChunks: 3 })).toHaveLength(3)

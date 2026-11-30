@@ -5,7 +5,7 @@ import { ArrowUp, X } from 'lucide-react'
 import { Marked } from 'marked'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { IconChatGpt, IconClaude } from '@/components/icons/assistants'
 import {
   IconArrowRightCircle,
@@ -58,6 +58,22 @@ type Message = {
  */
 const SAFE_LINK = /^(\/(?!\/)|#|https:\/\/iii\.dev(\/|$)|https:\/\/github\.com\/iii-hq(\/|$))/
 
+/**
+ * A link the answer may keep: a site path, a fragment, iii.dev or the iii GitHub org. Checked on the resolved URL too,
+ * so `/\\example.org` (which browsers read as `//example.org`) or a control character can't point somewhere else.
+ */
+function safeHref(href: string) {
+  if (!SAFE_LINK.test(href)) return false
+  for (const c of href) if (c === '\\' || c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f) return false
+  try {
+    const url = new URL(href, 'https://iii.dev')
+    if (url.origin === 'https://iii.dev') return true
+    return url.origin === 'https://github.com' && /^\/iii-hq(\/|$)/.test(url.pathname)
+  } catch {
+    return false
+  }
+}
+
 const escapeHtml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 
@@ -71,7 +87,7 @@ const md = new Marked({
     },
     link({ href, tokens }) {
       const text = this.parser.parseInline(tokens)
-      if (!SAFE_LINK.test(href)) return text
+      if (!safeHref(href)) return text
       const external = href.startsWith('https://github.com/')
       return `<a href="${escapeHtml(href)}"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}>${text}</a>`
     },
@@ -83,21 +99,29 @@ const md = new Marked({
 
 function renderAnswer(content: string, sources: Source[] = []) {
   const html = md.parse(content, { async: false }) as string
-  // [1] → a numbered link to that source (outside code)
+  // [1] → a numbered link to that source: in text only, never inside a tag's attributes, code, or another link
+  let skip = 0
   return html
-    .split(/(<pre[\s\S]*?<\/pre>|<code>[\s\S]*?<\/code>)/)
-    .map((chunk, i) =>
-      i % 2
-        ? chunk
-        : chunk.replace(/\[(\d{1,2})\]/g, (m, n) => {
-            const s = sources[Number(n) - 1]
-            return s
-              ? `<a href="${escapeHtml(s.url)}" class="docs-cite" title="${escapeHtml(s.section ? `${s.title} › ${s.section}` : s.title)}">${n}</a>`
-              : m
-          }),
-    )
+    .split(/(<[^>]*>)/)
+    .map((part, i) => {
+      if (i % 2) {
+        if (/^<(pre|code|a)[\s>]/.test(part)) skip += 1
+        else if (/^<\/(pre|code|a)>/.test(part)) skip = Math.max(0, skip - 1)
+        return part
+      }
+      if (skip) return part
+      return part.replace(/\[(\d{1,2})\]/g, (m, n) => {
+        const s = sources[Number(n) - 1]
+        return s
+          ? `<a href="${escapeHtml(s.url)}" class="docs-cite" title="${escapeHtml(s.section ? `${s.title} › ${s.section}` : s.title)}">${n}</a>`
+          : m
+      })
+    })
     .join('')
 }
+
+/** Longest answer sent back as history; the worker rejects longer turns. */
+const MAX_HISTORY_CHARS = 20_000
 
 /**
  * A partial answer (being written, or stopped): an inline code span that is still open is closed, so a half-written
@@ -169,6 +193,8 @@ export function AskPanel() {
       .slice(-8)
       // Refusals carry no context worth sending; an answer goes back with the signature the server gave it
       .filter((m) => m.role === 'user' || (m.verdict ?? 'answer') === 'answer')
+      // An answer too long for the worker's history check is left out rather than failing the follow-up
+      .filter((m) => m.role === 'user' || m.content.length <= MAX_HISTORY_CHARS)
       .map((m) => ({ role: m.role, content: m.content, ...(m.sig ? { sig: m.sig } : {}) }))
     const userMsg: Message = { id: nextId.current++, role: 'user', content: q }
     const reply: Message = {
@@ -223,8 +249,10 @@ export function AskPanel() {
             if (!data) continue
             const msg = JSON.parse(data)
             if (msg.type === 'sources') update(reply.id, { sources: msg.sources })
-            else if (msg.type === 'delta') update(reply.id, (m) => ({ content: m.content + msg.text }))
-            else if (msg.type === 'done') update(reply.id, { sig: msg.sig, verdict: msg.verdict })
+            // Once stopped, the answer keeps what was on screen: no more text, and no signature (it signs the full text)
+            else if (msg.type === 'delta') update(reply.id, (m) => (m.stopped ? {} : { content: m.content + msg.text }))
+            else if (msg.type === 'done')
+              update(reply.id, (m) => (m.stopped ? { verdict: msg.verdict } : { sig: msg.sig, verdict: msg.verdict }))
             else if (msg.type === 'error') throw new Error(msg.message)
           }
         }
@@ -242,11 +270,19 @@ export function AskPanel() {
     }
   }
 
+  // What each answer has on screen, so a stopped answer keeps exactly that (also after the panel closes and reopens)
+  const shown = useRef(new Map<number, string>())
+  const onShown = useCallback((id: number, text: string) => shown.current.set(id, text), [])
+
   function stop() {
     abort.current?.abort()
     setRevealing(false)
     setMessages((all) =>
-      all.map((m, i) => (i === all.length - 1 && m.role === 'assistant' ? { ...m, stopped: true } : m)),
+      all.map((m, i) =>
+        i === all.length - 1 && m.role === 'assistant' && !m.stopped
+          ? { ...m, stopped: true, sig: undefined, content: shown.current.get(m.id) ?? '' }
+          : m,
+      ),
     )
   }
 
@@ -344,6 +380,7 @@ export function AskPanel() {
                       pathname={pathname}
                       pageTitle={pageTitle.current}
                       onWriting={setRevealing}
+                      onShown={onShown}
                     />
                   ),
                 )}
@@ -446,15 +483,23 @@ function Answer({
   pathname,
   pageTitle,
   onWriting,
+  onShown,
 }: {
   m: Message
   pathname: string
   pageTitle: string
   onWriting?: (writing: boolean) => void
+  onShown?: (id: number, text: string) => void
 }) {
   const [copied, setCopied] = useState(false)
   const holdUntil = (m.startedAt ?? 0) + MIN_THINKING_MS
-  const { text, caughtUp } = useSmoothText(m.content, holdUntil, m.stopped)
+  // An answer that had already finished when this mounted (the panel was closed and reopened) shows in full at once
+  const [settledAtMount] = useState(() => m.status !== 'streaming')
+  const { text, caughtUp } = useSmoothText(m.content, holdUntil, m.stopped || settledAtMount)
+
+  useEffect(() => {
+    onShown?.(m.id, text)
+  }, [onShown, m.id, text])
   const writing = !m.stopped && (m.status === 'streaming' || !caughtUp)
   // Generating, with nothing on screen yet: the search/read/write status, held at least MIN_THINKING_MS
   const thinking = writing && text.length === 0 && m.status !== 'error'
