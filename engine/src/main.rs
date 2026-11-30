@@ -188,7 +188,7 @@ enum Commands {
     /// so a running daemon needs no restart. `III_REGISTRY_TOKEN`, set on the
     /// process that runs Compose (the `iii compose` daemon, or `iii compose
     /// build`), wins over the saved token for the default registry.
-    Registry(iii_compose::registry_cli::RegistryCli),
+    Registry(iii_registry::cli::RegistryCli),
 
     /// List iii processes on this machine: engines, compose daemons and
     /// workers, with the compose project each belongs to
@@ -258,9 +258,9 @@ fn cli_usage_command_path(cli: &Cli) -> String {
             None => "compose".to_string(),
         },
         Some(Commands::Registry(args)) => match &args.command {
-            iii_compose::registry_cli::RegistrySubcommand::Login(_) => "registry login",
-            iii_compose::registry_cli::RegistrySubcommand::Logout(_) => "registry logout",
-            iii_compose::registry_cli::RegistrySubcommand::Whoami(_) => "registry whoami",
+            iii_registry::cli::RegistrySubcommand::Login(_) => "registry login",
+            iii_registry::cli::RegistrySubcommand::Logout(_) => "registry logout",
+            iii_registry::cli::RegistrySubcommand::Whoami(_) => "registry whoami",
         }
         .to_string(),
         Some(Commands::GenDocs { .. }) => "gen-cli-docs".to_string(),
@@ -571,8 +571,8 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
             std::process::exit(exit_code);
         }
         Some(Commands::Registry(args)) => {
-            iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
-            let exit_code = iii_compose::registry_cli::run(args.clone()).await;
+            iii_registry::set_host_version(env!("CARGO_PKG_VERSION"));
+            let exit_code = iii_registry::cli::run(args.clone()).await;
             std::process::exit(exit_code);
         }
         Some(Commands::Ps { json }) => cli::ps::ps(*json),

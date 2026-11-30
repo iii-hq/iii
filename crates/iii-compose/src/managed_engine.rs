@@ -224,7 +224,7 @@ struct EngineLifeline {
 }
 
 /// The command that starts the managed engine. It inherits Compose's environment, except a
-/// registry credential ([`crate::credentials::CREDENTIAL_ENV`]): Compose installs packages
+/// registry credential ([`iii_registry::credentials::CREDENTIAL_ENV`]): Compose installs packages
 /// itself, and the engine has no use for the token.
 fn engine_command(
     executable: &Path,
@@ -237,7 +237,7 @@ fn engine_command(
         .arg(config_path)
         .env(ENGINE_LIFELINE_STDIN_ENV, "1")
         .stdin(Stdio::piped());
-    for name in crate::credentials::CREDENTIAL_ENV {
+    for name in iii_registry::credentials::CREDENTIAL_ENV {
         command.env_remove(name);
     }
     #[cfg(target_os = "linux")]
@@ -970,7 +970,7 @@ mod tests {
             .filter(|(_, value)| value.is_none())
             .map(|(name, _)| name.to_string_lossy().into_owned())
             .collect();
-        for name in crate::credentials::CREDENTIAL_ENV {
+        for name in iii_registry::credentials::CREDENTIAL_ENV {
             assert!(removed.iter().any(|removed| removed == name), "{name}");
         }
     }

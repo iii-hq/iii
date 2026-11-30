@@ -21,46 +21,37 @@ use sha2::{Digest, Sha256};
 use crate::{
     error::{ComposeError, Result},
     lockfile::PreparedLock,
-    registry_http::{RegistryAuth, SendError},
+};
+use iii_registry::{
+    ArtifactKind,
+    artifact::{FetchProgress, ResolveRequest},
+    credentials::Credentials,
+    http::RegistryAuth,
 };
 
+#[cfg(test)]
+use iii_registry::artifact::CI_HEADER;
+
 /// Registry used when a `package://` reference names no host.
-pub const DEFAULT_REGISTRY: &str = "https://api.workers.iii.dev";
+pub use iii_registry::DEFAULT_REGISTRY;
 
 /// A bundle archive carries its manifest at the root; the start command lives
 /// there rather than in the compose file.
 pub const BUNDLE_MANIFEST: &str = "iii.worker.yaml";
 
-/// Registry resolution is small and idempotent. A short transport outage or
-/// overloaded server should not roll back an otherwise healthy project.
-const RESOLVE_ATTEMPTS: usize = 3;
-/// Three attempts keep the whole operation near the original one-minute
+/// [`iii_registry::artifact::RESOLVE_ATTEMPTS`] attempts keep the whole operation near the original one-minute
 /// budget, instead of multiplying that budget for every retry.
 const RESOLVE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
-const RESOLVE_RETRY_DELAY: Duration = Duration::from_millis(250);
 
-/// Downloads get their own budget: an artefact is megabytes over a link we do
-/// not control.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// A download whose connection fails or breaks off mid-body (a CDN reset reads
 /// as "error decoding response body"), or that gets a 5xx, starts over: one
 /// such break no longer fails a whole `up`.
 const DOWNLOAD_ATTEMPTS: usize = 3;
 const DOWNLOAD_RETRY_DELAY: Duration = Duration::from_millis(500);
-/// A body that sends nothing for this long counts as broken off: a stalled CDN
-/// connection otherwise sat about 30 s before it reset. Even a slow link
-/// delivers some bytes every fraction of a second.
-const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one attempt waits for the response headers: a server that took
 /// the connection and answers nothing is tried again, not waited out for the
-/// whole [`DOWNLOAD_TIMEOUT`] three times.
+/// whole [`iii_registry::artifact::DOWNLOAD_TIMEOUT`] three times.
 const DOWNLOAD_HEADERS_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
-/// Marks an artefact fetch made on a CI runner, so the registry counts it as a
-/// CI download (`ci_count`) rather than as a person installing the worker. A
-/// header, not a `/resolve` field: a frozen install replays the URLs recorded
-/// in the lock without resolving, and a URL that carried the flag into a lock
-/// would mark a developer's later install as CI.
-const CI_HEADER: &str = "x-iii-ci";
 const INTEGRITY_FILE: &str = ".iii-compose-integrity.json";
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1484,17 +1475,34 @@ pub(crate) fn registry_endpoint(registry: &str) -> String {
 /// included: without them Compose cannot tell which token belongs to which registry. The error
 /// says where the problem is, whether the variable gets around it, and how to fix it.
 fn registry_auth(container: &str, registry: &str, endpoint: &str) -> Result<RegistryAuth> {
-    RegistryAuth::new(&crate::credentials::current(), registry, endpoint).map_err(|error| {
+    RegistryAuth::new(&current_credentials(), registry, endpoint).map_err(|error| {
         ComposeError::RegistryCredentialsInvalid {
             container: container.to_string(),
-            message: crate::registry_http::credentials_failure(
+            message: iii_registry::http::credentials_failure(
                 &error,
                 registry,
-                crate::registry_http::Reader::Compose,
+                iii_registry::http::Reader::Compose,
             )
             .sentence(),
         }
     })
+}
+
+// A unit test's own credentials. Without one a test has none: it never reads the
+// developer's `III_REGISTRY_TOKEN` or `~/.iii/credentials.toml`.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_CREDENTIALS: Credentials;
+}
+
+/// The credentials of the registry operation about to start, read now.
+fn current_credentials() -> Credentials {
+    #[cfg(test)]
+    return TEST_CREDENTIALS
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| Credentials::none());
+    #[cfg(not(test))]
+    Credentials::load()
 }
 
 tokio::task_local! {
@@ -1979,23 +1987,20 @@ async fn resolve_response(
     candidates: &[&str],
 ) -> Result<ValidatedResolution> {
     let auth = registry_auth(container, registry, endpoint)?;
-    let client = crate::registry_http::client_builder()
+    let client = iii_registry::http::client_builder()
         .timeout(RESOLVE_ATTEMPT_TIMEOUT)
         .build()
         .map_err(|err| registry_error(container, endpoint, &err.to_string()))?;
 
-    let resolve_url = format!("{endpoint}/resolve");
     let mut index = 0;
     let response = loop {
-        let mut request = serde_json::json!({
-            "worker": name,
-            "version": version_range,
-            "target": candidates[index],
-        });
-        if let Some(version) = crate::host_version() {
-            request["iii_version"] = version.into();
-        }
-        let response = send_resolve_request(&client, &resolve_url, &request, &auth)
+        let request = ResolveRequest {
+            kind: ArtifactKind::Worker,
+            name,
+            version: version_range,
+            target: candidates[index],
+        };
+        let response = iii_registry::artifact::resolve(&client, endpoint, &request, &auth)
             .await
             .map_err(|err| registry_error(container, endpoint, &err.to_string()))?;
         if response.status().is_success() {
@@ -2068,37 +2073,6 @@ fn refused_platform(body: &str) -> Option<Vec<String>> {
             .map(str::to_string)
             .collect(),
     )
-}
-
-async fn send_resolve_request(
-    client: &reqwest::Client,
-    endpoint: &str,
-    request: &serde_json::Value,
-    auth: &RegistryAuth,
-) -> std::result::Result<reqwest::Response, SendError> {
-    let send =
-        || crate::registry_http::send(client, reqwest::Method::POST, endpoint, Some(request), auth);
-    for attempt in 1..RESOLVE_ATTEMPTS {
-        let result = send().await;
-        let should_retry = match &result {
-            Err(SendError::Http(_)) => true,
-            Err(SendError::Redirect(_)) => false,
-            Ok(response) => {
-                let status = response.status();
-                status.is_server_error()
-                    || status == reqwest::StatusCode::REQUEST_TIMEOUT
-                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            }
-        };
-
-        if !should_retry {
-            return result;
-        }
-
-        tokio::time::sleep(RESOLVE_RETRY_DELAY * attempt as u32).await;
-    }
-
-    send().await
 }
 
 /// Whether a value from the registry may be used to build a path.
@@ -2431,7 +2405,11 @@ async fn download_and_extract(
         .map_err(|err| download_error(container, &artifact.url, &err.to_string()))?;
 
     let mut attempt = 1;
-    let (bytes, digest, downloaded) = loop {
+    let iii_registry::artifact::Fetched {
+        bytes,
+        sha256: digest,
+        downloaded,
+    } = loop {
         match fetch_artifact(&client, container, &artifact.url, &auth).await {
             Ok(fetched) => break fetched,
             Err(failure) if failure.retry && attempt < DOWNLOAD_ATTEMPTS => {
@@ -2460,7 +2438,7 @@ async fn download_and_extract(
         crate::report::download_failed(container);
         return Err(ComposeError::PackageDigestMismatch {
             container: container.to_string(),
-            url: crate::registry_http::display_url(&artifact.url),
+            url: iii_registry::http::display_url(&artifact.url),
             expected: artifact.sha256.clone(),
             actual: digest,
         });
@@ -2476,114 +2454,28 @@ async fn download_and_extract(
     .await
 }
 
-/// The client artefact fetches go through: the same `iii/<version>` user agent
-/// as `/resolve`, and [`CI_HEADER`] on every request when `ci`. It follows no
-/// redirect itself: [`crate::registry_http::send`] does, deciding at each hop
-/// whether the token may go along.
+/// The client artefact fetches go through: see [`iii_registry::artifact::download_client`].
 fn artifact_client(ci: bool) -> reqwest::Result<reqwest::Client> {
-    let mut builder = crate::registry_http::client_builder().timeout(DOWNLOAD_TIMEOUT);
-    if ci {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(CI_HEADER, reqwest::header::HeaderValue::from_static("true"));
-        builder = builder.default_headers(headers);
-    }
-    builder.build()
+    iii_registry::artifact::download_client(ci)
 }
 
-/// Why one artefact fetch failed, and whether fetching it again may help.
-#[derive(Debug)]
-struct FetchFailure {
-    retry: bool,
-    message: String,
-    /// The registry itself answered `401`, with this body.
-    registry_unauthorized: Option<String>,
-    /// The answer was `404`.
-    not_found: bool,
-}
-
-impl FetchFailure {
-    fn new(retry: bool, message: impl Into<String>) -> Self {
-        Self {
-            retry,
-            message: message.into(),
-            registry_unauthorized: None,
-            not_found: false,
-        }
-    }
-}
-
-/// One GET of an artefact, hashed as it arrives: the bytes, their digest and
-/// their count. The error says whether fetching it again may help: a
-/// connection that failed, broke off or stalled, or a 5xx, may; any other
-/// status, or an attempt that ran out the whole [`DOWNLOAD_TIMEOUT`] on a link
-/// that slow, will not.
+/// One GET of an artefact for `container`, its progress reported as it arrives: see
+/// [`iii_registry::artifact::fetch`].
 async fn fetch_artifact(
     client: &reqwest::Client,
     container: &str,
     url: &str,
     auth: &RegistryAuth,
-) -> std::result::Result<(Vec<u8>, String, u64), FetchFailure> {
-    let mut response = tokio::time::timeout(
-        DOWNLOAD_HEADERS_TIMEOUT,
-        crate::registry_http::send(client, reqwest::Method::GET, url, None, auth),
-    )
+) -> std::result::Result<iii_registry::artifact::Fetched, iii_registry::artifact::FetchFailure> {
+    iii_registry::artifact::fetch(client, url, auth, DOWNLOAD_HEADERS_TIMEOUT, |progress| {
+        match progress {
+            FetchProgress::Started(length) => crate::report::download_started(container, length),
+            FetchProgress::Received(downloaded) => {
+                crate::report::download_progress(container, downloaded)
+            }
+        }
+    })
     .await
-    .map_err(|_| {
-        FetchFailure::new(
-            true,
-            format!("no response for {}s", DOWNLOAD_HEADERS_TIMEOUT.as_secs()),
-        )
-    })?
-    .map_err(|err| {
-        let retry = matches!(err, SendError::Http(_)) && !err.is_timeout();
-        FetchFailure::new(retry, err.to_string())
-    })?;
-    if let Err(err) = response.error_for_status_ref() {
-        let status = response.status();
-        // Never the URL: past the registry's redirect it is a presigned one, signature and all.
-        let mut message = err.without_url().to_string();
-        if url::Url::parse(url).is_ok_and(|first| first.origin() != response.url().origin()) {
-            message.push_str(" from the location it was redirected to");
-        }
-        let mut failure = FetchFailure::new(status.is_server_error(), message);
-        failure.not_found = status == reqwest::StatusCode::NOT_FOUND;
-        if status == reqwest::StatusCode::UNAUTHORIZED && auth.is_registry(response.url()) {
-            failure.registry_unauthorized = Some(response.text().await.unwrap_or_default());
-        }
-        return Err(failure);
-    }
-    if response.status().is_redirection() {
-        return Err(FetchFailure::new(
-            false,
-            format!("HTTP {} without a usable Location", response.status()),
-        ));
-    }
-    crate::report::download_started(container, response.content_length());
-
-    let capacity = response
-        .content_length()
-        .and_then(|length| usize::try_from(length).ok())
-        .unwrap_or_default()
-        .min(8 * 1024 * 1024);
-    let mut bytes = Vec::with_capacity(capacity);
-    let mut hasher = Sha256::new();
-    let mut downloaded = 0_u64;
-    while let Some(chunk) = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, response.chunk())
-        .await
-        .map_err(|_| {
-            FetchFailure::new(
-                true,
-                format!("no data for {}s", DOWNLOAD_STALL_TIMEOUT.as_secs()),
-            )
-        })?
-        .map_err(|err| FetchFailure::new(!err.is_timeout(), err.without_url().to_string()))?
-    {
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        hasher.update(&chunk);
-        bytes.extend_from_slice(&chunk);
-        crate::report::download_progress(container, downloaded);
-    }
-    Ok((bytes, hex::encode(hasher.finalize()), downloaded))
 }
 
 /// Checks between chunks of one large archive entry, not only between files.
@@ -2862,16 +2754,16 @@ fn is_executable(path: &Path, _: &std::fs::Metadata) -> bool {
 /// from where, why, what that stops, and how to replace it. `body` is the registry's answer,
 /// whose code says why.
 fn auth_failed(container: &str, registry: &str, auth: &RegistryAuth, body: &str) -> ComposeError {
-    let (code, detail) = crate::registry_http::auth_refusal(body, auth);
+    let (code, detail) = iii_registry::http::auth_refusal(body, auth);
     ComposeError::RegistryAuthFailed {
         container: container.to_string(),
         registry: registry.to_string(),
-        message: crate::registry_http::auth_failure(
+        message: iii_registry::http::auth_failure(
             &code,
             detail.as_deref(),
             registry,
             auth.sent(),
-            crate::registry_http::Reader::Compose,
+            iii_registry::http::Reader::Compose,
         )
         .sentence(),
         code,
@@ -2883,7 +2775,8 @@ fn auth_failed(container: &str, registry: &str, auth: &RegistryAuth, body: &str)
 fn push_private_hint(message: &mut String, name: &str, registry: &str, auth: &RegistryAuth) {
     if name.starts_with('@') {
         message.push(' ');
-        message.push_str(&crate::registry_http::private_worker_hint(
+        message.push_str(&iii_registry::http::private_artifact_hint(
+            ArtifactKind::Worker,
             name,
             registry,
             auth.sent(),
@@ -2902,7 +2795,7 @@ fn registry_error(container: &str, registry: &str, message: &str) -> ComposeErro
 fn download_error(container: &str, url: &str, message: &str) -> ComposeError {
     ComposeError::PackageDownloadFailed {
         container: container.to_string(),
-        url: crate::registry_http::display_url(url),
+        url: iii_registry::http::display_url(url),
         message: message.to_string(),
     }
 }

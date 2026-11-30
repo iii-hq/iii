@@ -96,18 +96,18 @@ pub(crate) fn is_reserved_env(name: &str) -> bool {
     }
 }
 
-/// Whether `name` carries a registry credential ([`crate::credentials::CREDENTIAL_ENV`]) under
+/// Whether `name` carries a registry credential ([`iii_registry::credentials::CREDENTIAL_ENV`]) under
 /// the host OS's rules.
 pub(crate) fn is_credential_env(name: &str) -> bool {
     #[cfg(windows)]
     {
-        crate::credentials::CREDENTIAL_ENV
+        iii_registry::credentials::CREDENTIAL_ENV
             .iter()
             .any(|key| windows_env_key_eq(name, key))
     }
     #[cfg(not(windows))]
     {
-        crate::credentials::CREDENTIAL_ENV.contains(&name)
+        iii_registry::credentials::CREDENTIAL_ENV.contains(&name)
     }
 }
 
@@ -202,7 +202,7 @@ pub(crate) fn inherited_utf8_environment(
 /// `env_file`/`environment`, then the reserved contract. A user value can never
 /// win over a reserved key: those are rejected before the plan is built. The
 /// machine environment never supplies a registry credential
-/// ([`crate::credentials::CREDENTIAL_ENV`]); only the container's own values can.
+/// ([`iii_registry::credentials::CREDENTIAL_ENV`]); only the container's own values can.
 pub fn spawn_plan(ctx: &SpawnCtx<'_>) -> SpawnPlan {
     // Plans also carry environment values into VMs, whose protocol uses UTF-8.
     // Ignore non-Unicode entries instead of panicking as std::env::vars would.
@@ -484,7 +484,7 @@ mod tests {
         let user_env = BTreeMap::new();
         let context = ctx(&start, None, &user_env);
         let mut machine = env_of(&[
-            (crate::credentials::TOKEN_ENV, "wdt_machineSecret"),
+            (iii_registry::credentials::TOKEN_ENV, "wdt_machineSecret"),
             ("PATH", "/host/bin"),
         ]);
         #[cfg(windows)]
@@ -520,15 +520,18 @@ mod tests {
     #[test]
     fn a_container_may_declare_a_registry_token_of_its_own() {
         let start = StartSpec::Shell("cargo run".to_string());
-        let user_env = env_of(&[(crate::credentials::TOKEN_ENV, "wdt_declared")]);
+        let user_env = env_of(&[(iii_registry::credentials::TOKEN_ENV, "wdt_declared")]);
         let context = ctx(&start, None, &user_env);
         let plan = spawn_plan_with_env(
             &context,
-            env_of(&[(crate::credentials::TOKEN_ENV, "wdt_machineSecret")]),
+            env_of(&[(iii_registry::credentials::TOKEN_ENV, "wdt_machineSecret")]),
         );
-        assert_eq!(plan.env[crate::credentials::TOKEN_ENV], "wdt_declared");
         assert_eq!(
-            guest_env(&context)[crate::credentials::TOKEN_ENV],
+            plan.env[iii_registry::credentials::TOKEN_ENV],
+            "wdt_declared"
+        );
+        assert_eq!(
+            guest_env(&context)[iii_registry::credentials::TOKEN_ENV],
             "wdt_declared"
         );
     }

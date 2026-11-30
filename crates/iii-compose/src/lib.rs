@@ -23,7 +23,6 @@ pub mod ci;
 pub mod cli;
 pub mod config;
 pub mod configuration;
-pub mod credentials;
 pub mod daemon;
 pub mod dag;
 mod dependencies;
@@ -46,8 +45,6 @@ pub mod process_title;
 pub mod project;
 pub mod ps;
 pub mod registry;
-pub mod registry_cli;
-mod registry_http;
 pub mod remote;
 pub mod report;
 mod restart;
@@ -184,7 +181,9 @@ static HOST_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// Records the version of the binary hosting Compose. A managed engine runs
 /// this same binary, so startup shows this version beside the engine.
 pub fn set_host_version(version: impl Into<String>) {
-    let _ = HOST_VERSION.set(version.into());
+    let version = version.into();
+    iii_registry::set_host_version(version.clone());
+    let _ = HOST_VERSION.set(version);
 }
 
 pub(crate) fn host_version() -> Option<&'static str> {

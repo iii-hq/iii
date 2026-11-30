@@ -40,7 +40,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::registry::DEFAULT_REGISTRY;
+use crate::DEFAULT_REGISTRY;
 
 /// The environment variable holding a token for [`DEFAULT_REGISTRY`].
 pub const TOKEN_ENV: &str = "III_REGISTRY_TOKEN";
@@ -468,11 +468,11 @@ fn symbolic_mode(mode: u32) -> String {
 }
 
 /// The shell commands a fix suggests, ready to copy: the path quoted for this platform's shell.
-pub(crate) mod commands {
+pub mod commands {
     use std::path::Path;
 
     /// `path`, quoted only when the shell needs it.
-    pub(crate) fn quote(path: &Path) -> String {
+    pub fn quote(path: &Path) -> String {
         let text = path.display().to_string();
         #[cfg(windows)]
         {
@@ -503,14 +503,14 @@ pub(crate) mod commands {
         quote(Path::new(&name))
     }
 
-    pub(crate) fn move_aside(path: &Path) -> String {
+    pub fn move_aside(path: &Path) -> String {
         #[cfg(windows)]
         return format!("move {} {}", quote(path), backup(path));
         #[cfg(not(windows))]
         format!("mv {} {}", quote(path), backup(path))
     }
 
-    pub(crate) fn remove(path: &Path) -> String {
+    pub fn remove(path: &Path) -> String {
         #[cfg(windows)]
         return format!("del {}", quote(path));
         #[cfg(not(windows))]
@@ -518,7 +518,7 @@ pub(crate) mod commands {
     }
 
     /// Opens `path` at `line`; on Windows, Notepad has no line argument.
-    pub(crate) fn edit(path: &Path, line: usize) -> String {
+    pub fn edit(path: &Path, line: usize) -> String {
         #[cfg(windows)]
         {
             let _ = line;
@@ -528,7 +528,7 @@ pub(crate) mod commands {
         format!("nano +{line} {}", quote(path))
     }
 
-    pub(crate) fn reclaim(path: &Path) -> String {
+    pub fn reclaim(path: &Path) -> String {
         #[cfg(windows)]
         return format!("icacls {} /setowner %USERNAME%", quote(path));
         #[cfg(not(windows))]
@@ -538,7 +538,7 @@ pub(crate) mod commands {
         )
     }
 
-    pub(crate) fn reclaim_directory(path: &Path) -> String {
+    pub fn reclaim_directory(path: &Path) -> String {
         #[cfg(windows)]
         return format!("icacls {} /setowner %USERNAME%", quote(path));
         #[cfg(not(windows))]
@@ -548,21 +548,21 @@ pub(crate) mod commands {
         )
     }
 
-    pub(crate) fn owner_only(path: &Path) -> String {
+    pub fn owner_only(path: &Path) -> String {
         #[cfg(windows)]
         return format!("icacls {} /grant %USERNAME%:F", quote(path));
         #[cfg(not(windows))]
         format!("chmod 600 {}", quote(path))
     }
 
-    pub(crate) fn owner_access(path: &Path) -> String {
+    pub fn owner_access(path: &Path) -> String {
         #[cfg(windows)]
         return format!("icacls {} /grant %USERNAME%:F", quote(path));
         #[cfg(not(windows))]
         format!("chmod u+rwx {}", quote(path))
     }
 
-    pub(crate) fn inspect(quoted: &str) -> String {
+    pub fn inspect(quoted: &str) -> String {
         #[cfg(windows)]
         return format!("dir {quoted}");
         #[cfg(not(windows))]
@@ -871,8 +871,9 @@ impl Credentials {
 
     /// Test seam: the environment token bound to `default_origin` instead of
     /// [`DEFAULT_REGISTRY`], and `saved` instead of a file.
-    #[cfg(test)]
-    pub(crate) fn for_tests(
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_tests(
         default_origin: &str,
         environment: Option<&str>,
         saved: &[(&str, &str)],
@@ -965,23 +966,6 @@ pub fn environment_token() -> Option<String> {
 
 fn environment_text(value: Option<std::ffi::OsString>) -> Option<String> {
     value.map(|value| value.to_string_lossy().into_owned())
-}
-
-// A unit test's own credentials. Without one a test has none: it never reads the
-// developer's `III_REGISTRY_TOKEN` or `~/.iii/credentials.toml`.
-#[cfg(test)]
-tokio::task_local! {
-    pub(crate) static TEST_CREDENTIALS: Credentials;
-}
-
-/// The credentials of the registry operation about to start, read now.
-pub(crate) fn current() -> Credentials {
-    #[cfg(test)]
-    return TEST_CREDENTIALS
-        .try_with(Clone::clone)
-        .unwrap_or_else(|_| Credentials::none());
-    #[cfg(not(test))]
-    Credentials::load()
 }
 
 /// `credentials.toml`: one token per registry origin.

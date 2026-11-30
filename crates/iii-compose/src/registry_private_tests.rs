@@ -6,7 +6,7 @@
 //! [`TEST_CREDENTIALS`]; without one a test has none.
 
 use super::*;
-use crate::credentials::{Credentials, TEST_CREDENTIALS};
+use iii_registry::credentials::Credentials;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers};
 
 // As long as the tokens the registry issues, so that messages show their 8-character prefix.
@@ -724,7 +724,7 @@ async fn a_broken_credentials_file_stops_the_operation_and_says_how_to_fix_it() 
         "[registries.\"https://api.workers.iii.dev\"]\ntoken = wdt_oopsSecret\n",
     )
     .unwrap();
-    let store = crate::credentials::CredentialStore::at(&path);
+    let store = iii_registry::credentials::CredentialStore::at(&path);
     let shown = path.display().to_string();
 
     // A private worker and a public one alike.
@@ -752,11 +752,11 @@ async fn a_broken_credentials_file_stops_the_operation_and_says_how_to_fix_it() 
                 .to_string(),
             format!(
                 "Fix line 2 of the file: `{}`.",
-                crate::credentials::commands::edit(&path, 2)
+                iii_registry::credentials::commands::edit(&path, 2)
             ),
             format!(
                 "`{} && iii registry login`",
-                crate::credentials::commands::move_aside(&path)
+                iii_registry::credentials::commands::move_aside(&path)
             ),
             "drops the tokens saved for every other registry".to_string(),
         ] {

@@ -1686,6 +1686,7 @@ dependencies = [
  "iii-compose",
  "iii-filter",
  "iii-helpers",
+ "iii-registry",
  "iii-sandbox-contract",
  "iii-sdk",
  "indexmap",
@@ -1756,6 +1757,7 @@ dependencies = [
  "fslock",
  "futures",
  "hex",
+ "iii-registry",
  "iii-sandbox-contract",
  "iii-sdk",
  "indexmap",
@@ -1775,7 +1777,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite 0.28.0",
- "toml",
  "url",
  "uuid",
  "vt100",
@@ -1832,6 +1833,29 @@ name = "iii-observability"
 version = "0.27.0"
 dependencies = [
  "iii-helpers",
+]
+
+[[package]]
+name = "iii-registry"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "colored",
+ "console 0.15.11",
+ "dirs",
+ "hex",
+ "nix 0.31.3",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml",
+ "url",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]

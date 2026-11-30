@@ -19,12 +19,12 @@ use colored::Colorize;
 use serde::Deserialize;
 
 use crate::{
+    DEFAULT_REGISTRY,
     credentials::{
         CredentialStore, Credentials, CredentialsError, Recovery, RegistryOrigin, RegistryToken,
         Removed, TOKEN_ENV, Tightened, TokenSource,
     },
-    registry::DEFAULT_REGISTRY,
-    registry_http::{self, Explained, Reader, RegistryAuth, WHERE_COMPOSE_RUNS},
+    http::{self, Explained, Reader, RegistryAuth, WHERE_COMPOSE_RUNS},
 };
 
 /// How long one `/tokens/self` request may take.
@@ -135,7 +135,7 @@ pub enum TokenAccess {
 /// Why a token could not be checked. The messages name the token by its prefix and where it
 /// came from, never the token itself; [`IdentityError::fix`] says what to do.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum IdentityError {
+pub enum IdentityError {
     /// The registry refused the token (`401`): `code` says why.
     #[error("{}", .explained.what)]
     Refused { code: String, explained: Explained },
@@ -205,25 +205,25 @@ impl IdentityError {
 /// Asks `origin` who `token` belongs to. The token goes to that origin only, never past a
 /// redirect to another one, and only that origin's answer counts: a redirect elsewhere is an
 /// error. `reader` says which command asks, for the messages.
-pub(crate) async fn token_identity(
+pub async fn token_identity(
     origin: &RegistryOrigin,
     token: &RegistryToken,
     source: TokenSource,
     reader: Reader,
 ) -> Result<TokenIdentity, IdentityError> {
     let registry = origin.as_str().to_string();
-    let described = registry_http::token_from(token, &source, reader);
+    let described = http::token_from(token, &source, reader);
     let unreachable = |message: String| IdentityError::Unreachable {
         registry: registry.clone(),
         token: described.clone(),
         message,
     };
     let auth = RegistryAuth::with_token(origin, token.clone(), source.clone());
-    let client = registry_http::client_builder()
+    let client = http::client_builder()
         .timeout(IDENTITY_TIMEOUT)
         .build()
         .map_err(|error| unreachable(error.to_string()))?;
-    let response = registry_http::send(
+    let response = http::send(
         &client,
         reqwest::Method::GET,
         &format!("{registry}/tokens/self"),
@@ -243,9 +243,9 @@ pub(crate) async fn token_identity(
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
         let body = response.text().await.unwrap_or_default();
-        let (code, detail) = registry_http::auth_refusal(&body, &auth);
+        let (code, detail) = http::auth_refusal(&body, &auth);
         return Err(IdentityError::Refused {
-            explained: registry_http::auth_failure(
+            explained: http::auth_failure(
                 &code,
                 detail.as_deref(),
                 &registry,
@@ -275,7 +275,7 @@ pub(crate) async fn token_identity(
 
 /// What `login` did.
 #[derive(Debug)]
-pub(crate) struct LoggedIn {
+pub struct LoggedIn {
     pub origin: RegistryOrigin,
     pub identity: TokenIdentity,
     pub path: std::path::PathBuf,
@@ -291,7 +291,7 @@ pub(crate) struct LoggedIn {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum LoginError {
+pub enum LoginError {
     #[error(transparent)]
     Credentials(#[from] CredentialsError),
     #[error(transparent)]
@@ -322,7 +322,7 @@ impl LoginError {
 /// A credentials file that cannot be read stops it before the token is sent anywhere: it is
 /// never overwritten, as that would drop the tokens of other registries it may hold. Nor is a
 /// symbolic link, which a save would replace rather than update.
-pub(crate) async fn login(
+pub async fn login(
     registry: &str,
     token: RegistryToken,
     store: &CredentialStore,
@@ -330,9 +330,7 @@ pub(crate) async fn login(
 ) -> Result<LoggedIn, LoginError> {
     let origin = registry_origin(registry)?;
     if !origin.allows_tokens() {
-        return Err(LoginError::Insecure(registry_http::insecure(
-            &origin, "login",
-        )));
+        return Err(LoginError::Insecure(http::insecure(&origin, "login")));
     }
     store.check_writable()?;
     let identity = token_identity(&origin, &token, TokenSource::Given, Reader::Login).await?;
@@ -349,22 +347,20 @@ pub(crate) async fn login(
 }
 
 /// Removes the token `store` holds for `registry`. A file that cannot be read is left as it is.
-pub(crate) fn logout(registry: &str, store: &CredentialStore) -> Result<Removed, LoginError> {
+pub fn logout(registry: &str, store: &CredentialStore) -> Result<Removed, LoginError> {
     let origin = registry_origin(registry)?;
     Ok(store.remove(&origin)?)
 }
 
 /// Who the token this shell selects for `registry` belongs to, and where it came from. Compose
 /// uses the same token only when its own environment selects it too.
-pub(crate) async fn whoami(
+pub async fn whoami(
     registry: &str,
     credentials: &Credentials,
 ) -> Result<Option<(TokenIdentity, TokenSource)>, LoginError> {
     let origin = registry_origin(registry)?;
     if !origin.allows_tokens() {
-        return Err(LoginError::Insecure(registry_http::insecure(
-            &origin, "whoami",
-        )));
+        return Err(LoginError::Insecure(http::insecure(&origin, "whoami")));
     }
     let Some((token, source)) = credentials.token_for(&origin)? else {
         return Ok(None);
@@ -410,7 +406,7 @@ async fn run_login(args: LoginCli) -> i32 {
         Ok(origin) => origin,
         Err(code) => return code,
     };
-    let command = registry_http::registry_command("login", origin.as_str());
+    let command = http::registry_command("login", origin.as_str());
     let store = match CredentialStore::default_location() {
         Ok(store) => store,
         Err(error) => {
@@ -421,7 +417,7 @@ async fn run_login(args: LoginCli) -> i32 {
         }
     };
     if !origin.allows_tokens() {
-        let explained = registry_http::insecure(&origin, "login");
+        let explained = http::insecure(&origin, "login");
         return fail(&explained.what, Some(explained.fix));
     }
     // Before the token is asked for: a file login would refuse to rewrite makes typing it moot.
@@ -488,7 +484,7 @@ fn run_logout(target: RegistryTarget) -> i32 {
         Ok(origin) => origin,
         Err(code) => return code,
     };
-    let command = registry_http::registry_command("logout", origin.as_str());
+    let command = http::registry_command("logout", origin.as_str());
     let store = match CredentialStore::default_location() {
         Ok(store) => store,
         Err(error) => return fail(&error.to_string(), error.fix(Recovery::SignOut(&command))),
@@ -568,7 +564,7 @@ async fn run_whoami(target: RegistryTarget) -> i32 {
         Ok(origin) => origin,
         Err(code) => return code,
     };
-    let command = registry_http::registry_command("whoami", origin.as_str());
+    let command = http::registry_command("whoami", origin.as_str());
     let credentials = Credentials::load();
     match whoami(&target.registry, &credentials).await {
         Ok(Some((identity, source))) => {
@@ -592,8 +588,7 @@ async fn run_whoami(target: RegistryTarget) -> i32 {
             fail(&explained.what, Some(explained.fix))
         }
         Err(LoginError::Credentials(error)) => {
-            let explained =
-                registry_http::credentials_failure(&error, origin.as_str(), Reader::Whoami);
+            let explained = http::credentials_failure(&error, origin.as_str(), Reader::Whoami);
             fail(&explained.what, Some(explained.fix))
         }
         Err(error) => fail(
@@ -635,7 +630,7 @@ fn no_token(origin: &RegistryOrigin, file: Option<&std::path::Path>) -> Explaine
         Some(path) => format!("{} does not exist", path.display()),
         None => "there is no home directory to keep a credentials file in".to_string(),
     };
-    let login = registry_http::registry_command("login", origin.as_str());
+    let login = http::registry_command("login", origin.as_str());
     let fix = if default {
         format!(
             "Run `{login}`, or set {TOKEN_ENV}. `iii registry whoami` reads {TOKEN_ENV} from \
@@ -1410,8 +1405,7 @@ mod tests {
         let LoginError::Credentials(error) = error else {
             panic!("{error:?}")
         };
-        let explained =
-            registry_http::credentials_failure(&error, DEFAULT_REGISTRY, Reader::Whoami);
+        let explained = http::credentials_failure(&error, DEFAULT_REGISTRY, Reader::Whoami);
         assert!(
             explained.what.starts_with(&format!(
                 "{} is not valid TOML: syntax error at line 1, column 15.",

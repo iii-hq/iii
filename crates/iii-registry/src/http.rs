@@ -19,19 +19,19 @@ use reqwest::{
 };
 
 use crate::{
+    ArtifactKind, DEFAULT_REGISTRY,
     credentials::{
         Credentials, CredentialsError, Recovery, RegistryOrigin, RegistryToken, TOKEN_ENV,
         TokenSource,
     },
-    registry::DEFAULT_REGISTRY,
 };
 
 /// The most redirects one request follows, as reqwest's own default policy.
-pub(crate) const MAX_REDIRECTS: usize = 10;
+pub const MAX_REDIRECTS: usize = 10;
 
 /// The token one registry may receive, and the only origin it may be sent to.
 #[derive(Debug, Default)]
-pub(crate) struct RegistryAuth {
+pub struct RegistryAuth {
     /// Where the registry is reached: the only origin a request carries the token to.
     endpoint: Option<RegistryOrigin>,
     token: Option<(RegistryToken, TokenSource)>,
@@ -39,8 +39,9 @@ pub(crate) struct RegistryAuth {
 
 impl RegistryAuth {
     /// The token `credentials` hold for `registry`, sent only to `registry` itself.
-    #[cfg(test)]
-    pub(crate) fn for_registry(credentials: &Credentials, registry: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn for_registry(credentials: &Credentials, registry: &str) -> Self {
         Self::new(credentials, registry, registry).unwrap()
     }
 
@@ -50,7 +51,7 @@ impl RegistryAuth {
     /// through a local mock server, which is where the token then has to go. An error when the
     /// source that decides the token for `registry` cannot be used: see
     /// [`Credentials::token_for`].
-    pub(crate) fn new(
+    pub fn new(
         credentials: &Credentials,
         registry: &str,
         endpoint: &str,
@@ -68,7 +69,7 @@ impl RegistryAuth {
     }
 
     /// `token`, sent only to `endpoint`: a token being checked before it is saved.
-    pub(crate) fn with_token(
+    pub fn with_token(
         endpoint: &RegistryOrigin,
         token: RegistryToken,
         source: TokenSource,
@@ -80,31 +81,31 @@ impl RegistryAuth {
     }
 
     /// The token requests to the registry carry, and where it came from.
-    pub(crate) fn sent(&self) -> Option<(&RegistryToken, &TokenSource)> {
+    pub fn sent(&self) -> Option<(&RegistryToken, &TokenSource)> {
         self.token.as_ref().map(|(token, source)| (token, source))
     }
 
     /// The token a request to `url` carries: only to the registry's own origin, and only over a
     /// transport a token may use.
-    pub(crate) fn token_for(&self, url: &url::Url) -> Option<&RegistryToken> {
+    pub fn token_for(&self, url: &url::Url) -> Option<&RegistryToken> {
         let (token, _) = self.token.as_ref()?;
         (self.is_registry(url) && self.endpoint.as_ref()?.allows_tokens()).then_some(token)
     }
 
     /// Whether `url` is on the registry's own origin, so its answer is the registry's.
-    pub(crate) fn is_registry(&self, url: &url::Url) -> bool {
+    pub fn is_registry(&self, url: &url::Url) -> bool {
         self.endpoint.is_some() && RegistryOrigin::of(url).as_ref() == self.endpoint.as_ref()
     }
 
     /// Whether `text` holds the token.
-    pub(crate) fn echoes_token(&self, text: &str) -> bool {
+    pub fn echoes_token(&self, text: &str) -> bool {
         self.token
             .as_ref()
             .is_some_and(|(token, _)| text.contains(token.expose_secret()))
     }
 
     /// `text` with the token, should it hold it, shown only by its prefix.
-    pub(crate) fn scrub(&self, text: &str) -> String {
+    pub fn scrub(&self, text: &str) -> String {
         match &self.token {
             Some((token, _)) => text.replace(token.expose_secret(), &token.redacted()),
             None => text.to_string(),
@@ -114,7 +115,7 @@ impl RegistryAuth {
     /// `text` from a registry answer, made safe for an error message: the token, should the
     /// answer echo it, shows only its prefix; control characters become `?`; and it is cut at
     /// [`MAX_UNTRUSTED_TEXT`] characters.
-    pub(crate) fn untrusted(&self, text: &str) -> String {
+    pub fn untrusted(&self, text: &str) -> String {
         let text = self.scrub(text);
         let mut safe: String = text
             .chars()
@@ -135,7 +136,7 @@ const MAX_UNTRUSTED_TEXT: usize = 300;
 /// `{error: {code, message, …}}`; the other endpoints `{error, code}`. `unauthorized` when it
 /// names no code, or one that is not a plain identifier or echoes the token. The message is
 /// untrusted text for an error: see [`RegistryAuth::untrusted`].
-pub(crate) fn auth_refusal(body: &str, auth: &RegistryAuth) -> (String, Option<String>) {
+pub fn auth_refusal(body: &str, auth: &RegistryAuth) -> (String, Option<String>) {
     let parsed = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
     let text = |value: Option<&serde_json::Value>| {
         value
@@ -174,7 +175,7 @@ fn is_default_registry(registry: &str) -> bool {
 }
 
 /// `iii registry <subcommand>` for `registry`: `--registry` only when it is not the default.
-pub(crate) fn registry_command(subcommand: &str, registry: &str) -> String {
+pub fn registry_command(subcommand: &str, registry: &str) -> String {
     if is_default_registry(registry) {
         format!("iii registry {subcommand}")
     } else {
@@ -188,7 +189,7 @@ pub(crate) fn registry_command(subcommand: &str, registry: &str) -> String {
 /// Who reads a message about a token. It decides where `III_REGISTRY_TOKEN` is read, what the
 /// failure stops, and how to fix it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reader {
+pub enum Reader {
     /// A Compose operation, in the Compose process (the `iii compose` daemon, or
     /// `iii compose build`): its own environment and file.
     Compose,
@@ -201,13 +202,13 @@ pub(crate) enum Reader {
 /// A failure explained: what happened, from which source and with which consequence, then how
 /// to fix it. Compose joins the two into one message; the CLI prints `fix` as its hint.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Explained {
+pub struct Explained {
     pub what: String,
     pub fix: String,
 }
 
 impl Explained {
-    pub(crate) fn sentence(&self) -> String {
+    pub fn sentence(&self) -> String {
         format!("{} {}", self.what, self.fix)
     }
 }
@@ -216,13 +217,13 @@ impl Explained {
 /// (`iii compose`, with or without `--up`) for the `compose::*` functions and `iii compose build`
 /// itself for a build. Never the engine: the daemon may run beside an engine started on its own,
 /// and the engine it starts with `--up` does not even inherit the variable.
-pub(crate) const WHERE_COMPOSE_RUNS: &str = "where Compose runs (on the `iii compose` daemon \
+pub const WHERE_COMPOSE_RUNS: &str = "where Compose runs (on the `iii compose` daemon \
                                              process, then restarted, or in the shell that runs \
                                              `iii compose build`)";
 
 /// "the token wdt_AbCd… from III_REGISTRY_TOKEN": the token by its prefix and where it came from,
 /// never the token.
-pub(crate) fn token_from(token: &RegistryToken, source: &TokenSource, reader: Reader) -> String {
+pub fn token_from(token: &RegistryToken, source: &TokenSource, reader: Reader) -> String {
     let token = token.redacted();
     match (source, reader) {
         (TokenSource::Environment, Reader::Compose) => {
@@ -263,7 +264,7 @@ fn no_token_fix(registry: &str) -> String {
 /// Why the registry refused a token (`code` is its `401` code; `detail` its own words, already
 /// made safe), which token and from where, what that stops, and how to replace it. Never the
 /// token itself, only its prefix.
-pub(crate) fn auth_failure(
+pub fn auth_failure(
     code: &str,
     detail: Option<&str>,
     registry: &str,
@@ -343,23 +344,26 @@ fn capitalize_first(text: &str) -> String {
     }
 }
 
-/// What a not-found answer for scoped `name` may mean. Worded as a condition: the registry
-/// answers a worker the token cannot see exactly as one that does not exist.
-pub(crate) fn private_worker_hint(
+/// What a not-found answer for scoped `name`, an artifact of `kind`, may mean. Worded as a
+/// condition: the registry answers an artifact the token cannot see exactly as one that does not
+/// exist.
+pub fn private_artifact_hint(
+    kind: ArtifactKind,
     name: &str,
     registry: &str,
     sent: Option<(&RegistryToken, &TokenSource)>,
 ) -> String {
     let origin = origin_text(registry);
+    let noun = kind.noun();
     if RegistryOrigin::parse(registry).is_ok_and(|origin| !origin.allows_tokens()) {
         return format!(
-            "If '{name}' is a private worker, it cannot come from {origin}: iii sends a token \
+            "If '{name}' is a private {noun}, it cannot come from {origin}: iii sends a token \
              only over https, or over plain http to localhost, 127.0.0.1 and ::1."
         );
     }
     let Some((token, source)) = sent else {
         return format!(
-            "If '{name}' is a private worker, Compose needs a token with access to it, and \
+            "If '{name}' is a private {noun}, Compose needs a token with access to it, and \
              none was sent. {}",
             no_token_fix(registry)
         );
@@ -373,8 +377,8 @@ pub(crate) fn private_worker_hint(
         _ => String::new(),
     };
     format!(
-        "If '{name}' is a private worker, {} has no access to it: the registry answers alike \
-         for a worker that does not exist and for one the token cannot see. `{whoami}` lists \
+        "If '{name}' is a private {noun}, {} has no access to it: the registry answers alike \
+         for a {noun} that does not exist and for one the token cannot see. `{whoami}` lists \
          the workers a token reaches{whoami_reads}; an owner or admin of {scope} can give the \
          token access to it, or create one that has.",
         token_from(token, source, Reader::Compose)
@@ -384,11 +388,7 @@ pub(crate) fn private_worker_hint(
 /// Why a token cannot be chosen for `registry`: `III_REGISTRY_TOKEN` or `credentials.toml` is
 /// unusable. Says what is wrong and where, that it stops every request to the registry, public
 /// workers included, whether `III_REGISTRY_TOKEN` gets around it, and how to fix it.
-pub(crate) fn credentials_failure(
-    error: &CredentialsError,
-    registry: &str,
-    reader: Reader,
-) -> Explained {
+pub fn credentials_failure(error: &CredentialsError, registry: &str, reader: Reader) -> Explained {
     let origin = origin_text(registry);
     if let CredentialsError::InvalidEnvironmentToken { reason } = error {
         let (at, there) = match reader {
@@ -430,7 +430,7 @@ pub(crate) fn credentials_failure(
 }
 
 /// `origin` is plain http to a host that is not loopback: no token goes there.
-pub(crate) fn insecure(origin: &RegistryOrigin, subcommand: &str) -> Explained {
+pub fn insecure(origin: &RegistryOrigin, subcommand: &str) -> Explained {
     let secure = origin.as_str().replacen("http://", "https://", 1);
     Explained {
         what: format!(
@@ -449,14 +449,14 @@ pub(crate) fn insecure(origin: &RegistryOrigin, subcommand: &str) -> Explained {
 /// [`SendError::Redirect`] describes a hop by its origin, or not at all once it left the first
 /// URL's origin.
 #[derive(Debug)]
-pub(crate) enum SendError {
+pub enum SendError {
     Http(reqwest::Error),
     Redirect(String),
 }
 
 /// `url` for a message: its origin and path, never its user, query or fragment. A presigned URL
 /// carries its signature in the query, and a URL from a lock may carry anything.
-pub(crate) fn display_url(url: &str) -> String {
+pub fn display_url(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") && parsed.has_host() => {
             format!("{}{}", parsed.origin().ascii_serialization(), parsed.path())
@@ -487,7 +487,7 @@ fn describe_hop(url: &url::Url, first: &url::Url) -> String {
 }
 
 impl SendError {
-    pub(crate) fn is_timeout(&self) -> bool {
+    pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Http(error) if error.is_timeout())
     }
 }
@@ -503,7 +503,7 @@ impl std::fmt::Display for SendError {
 
 /// The client every registry request goes through: redirects are followed by [`send`], never by
 /// reqwest.
-pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+pub fn client_builder() -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     match crate::host_version() {
         Some(version) => builder.user_agent(format!("iii/{version}")),
@@ -517,7 +517,7 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
 ///
 /// As browsers and reqwest do, `303` (and `301`/`302` after a `POST`) continue as a `GET` without
 /// the body; `307` and `308` repeat the method and body.
-pub(crate) async fn send(
+pub async fn send(
     client: &reqwest::Client,
     method: Method,
     url: &str,
@@ -941,7 +941,8 @@ mod tests {
     #[test]
     fn a_private_worker_hint_names_the_token_and_how_to_check_it() {
         let token = RegistryToken::new(LONG_TOKEN).unwrap();
-        let hint = private_worker_hint(
+        let hint = private_artifact_hint(
+            ArtifactKind::Worker,
             "@acme/ade",
             DEFAULT_REGISTRY,
             Some((&token, &TokenSource::Environment)),
@@ -954,7 +955,12 @@ mod tests {
              so set the same value there); an owner or admin of @acme can give the token access \
              to it, or create one that has."
         );
-        let insecure = private_worker_hint("@acme/ade", "http://registry.example", None);
+        let insecure = private_artifact_hint(
+            ArtifactKind::Worker,
+            "@acme/ade",
+            "http://registry.example",
+            None,
+        );
         assert!(
             insecure.contains("cannot come from http://registry.example"),
             "{insecure}"
