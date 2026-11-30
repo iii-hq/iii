@@ -7,6 +7,7 @@ packages:
   - engine/src/workers/observability/ui
   - docs
   - website
+  - website/docs-ai
 
 overrides:
   esbuild: ^0.28.1

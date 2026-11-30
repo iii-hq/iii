@@ -1,0 +1,76 @@
+{
+  "version": "next",
+  "label": "Next",
+  "chunks": [
+    {
+      "id": "workers",
+      "url": "/docs/next/using-iii/workers",
+      "title": "Workers",
+      "section": null,
+      "text": "A worker is a process that connects to the iii engine over WebSocket and registers functions. Any process that uses an iii SDK and calls `registerWorker()` is a worker."
+    },
+    {
+      "id": "workers-register",
+      "url": "/docs/next/using-iii/workers#register-a-function",
+      "title": "Workers",
+      "section": "Register a function",
+      "text": "Register a function with `registerFunction`. Function ids use the `::` separator.\n\n```typescript\nworker.registerFunction('orders::validate', async (order) => ({ ok: true }))\n```"
+    },
+    {
+      "id": "workers-shutdown",
+      "url": "/docs/next/using-iii/workers#shut-down",
+      "title": "Workers",
+      "section": "Shut down",
+      "text": "Call `shutdown()` to close the connection to the engine and stop the worker cleanly."
+    },
+    {
+      "id": "http",
+      "url": "/docs/next/creating-workers/http",
+      "title": "HTTP",
+      "section": null,
+      "text": "The http worker turns your functions into REST routes exposed as HTTP endpoints."
+    },
+    {
+      "id": "http-routes",
+      "url": "/docs/next/creating-workers/http#create-endpoints",
+      "title": "HTTP",
+      "section": "Create endpoints",
+      "text": "An observer of `http::on-request` with `method` and `path` args is a route. The path has a leading slash, for example `/orders/:id`.\n\n```typescript\nworker.observe({ function_id: 'http::on-request', args: { method: 'GET', path: '/orders/:id' } }, 'orders::get')\n```"
+    },
+    {
+      "id": "cron",
+      "url": "/docs/next/creating-workers/cron",
+      "title": "Cron",
+      "section": null,
+      "text": "Run a function on a schedule: observe `cron::on-tick` with an `expression` arg, a 7-field cron expression."
+    },
+    {
+      "id": "cron-expression",
+      "url": "/docs/next/creating-workers/cron#expression",
+      "title": "Cron",
+      "section": "Expression",
+      "text": "The `expression` has seven fields: second, minute, hour, day of month, month, day of week and year."
+    },
+    {
+      "id": "queues",
+      "url": "/docs/next/creating-workers/queues",
+      "title": "Queues",
+      "section": null,
+      "text": "Queue subscriptions are observers of `queue::on-message`. Messages are retried with backoff and land in a dead letter queue after the last attempt."
+    },
+    {
+      "id": "streaming",
+      "url": "/docs/next/creating-workers/streaming",
+      "title": "Streaming",
+      "section": "Send messages",
+      "text": "An `OutputStream` carries bytes and messages. A route that the HTTP worker calls sends the status and the headers of its `response` as messages, and the body as bytes."
+    },
+    {
+      "id": "observers-filters",
+      "url": "/docs/next/using-iii/observers#filters",
+      "title": "Observers",
+      "section": "Filters",
+      "text": "Filters select calls with explicit operators such as `$gte` and `$exists`. A request that the filters reject gets a 422 and the target does not run."
+    }
+  ]
+}

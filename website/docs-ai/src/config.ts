@@ -1,0 +1,117 @@
+// Settings read from the environment once, at start. Every value has a default
+// that works for local development next to the website.
+
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+/** The package root (`website/docs-ai`), whatever the working directory. */
+export const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+export const DEFAULT_ALLOWED_ORIGINS = ['http://localhost:3100', 'https://iii.dev']
+/** The default model per provider. Anthropic: the current Opus. Other providers have no default: name one. */
+export const DEFAULT_MODEL = 'claude-opus-5-5'
+
+export type Provider = 'anthropic' | 'openai'
+
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export type Config = {
+  /** Engine WebSocket URL. */
+  engineUrl: string
+  /** Who answers: Anthropic (Claude, the default) or any OpenAI-compatible chat completions API. */
+  provider: Provider
+  /** Model id for the provider. */
+  model: string
+  /** OpenAI-compatible provider: base URL (…/v1) and key. Unused for Anthropic, whose key is ANTHROPIC_API_KEY. */
+  openai: { baseUrl: string; apiKey: string }
+  /** Output-token cap per answer (thinking included). */
+  maxTokens: number
+  /** `output_config.effort`: chat answers from given excerpts do well at `low`. */
+  effort: Effort
+  /** Send `fallbacks: "default"` so a declined request is re-run on Anthropic's recommended model. */
+  fallbacks: boolean
+  /** Origins that get `Access-Control-Allow-Origin` echoed back; `*` allows any. */
+  allowedOrigins: string[]
+  /** A directory path or an http(s) base URL that holds `<version>.json`. */
+  indexBase: string
+  /** How long a loaded index stays cached before it is fetched again. */
+  indexTtlMs: number
+  /** Approximate token budget for the excerpts sent with each question. */
+  contextTokens: number
+  /** Most excerpts sent with each question. */
+  maxChunks: number
+  /** Stream answers as Server-Sent Events (when the http worker gives a response stream). */
+  stream: boolean
+  /** Questions per client IP per minute (0 turns the limit off). */
+  rateLimitPerMinute: number
+  /** Questions per client IP per day, and for everyone together per day: a ceiling on spend (0 turns one off). */
+  dailyLimitPerClient: number
+  dailyLimitTotal: number
+  /**
+   * Relevance pre-gate: a question whose best docs match scores below this never reaches the model. Calibrated on
+   * the docs index: on-topic questions score 20+; "what is the capital of France" or "tell me a joke" score under 6.
+   */
+  minScore: number
+  /** HMAC key that signs answers the browser sends back as history. Random per start when unset. */
+  historySecret?: string
+}
+
+function int(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === '') return fallback
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) throw new Error(`expected a non-negative number, got "${value}"`)
+  return Math.floor(n)
+}
+
+function bool(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined || value.trim() === '') return fallback
+  return !['0', 'false', 'off', 'no'].includes(value.trim().toLowerCase())
+}
+
+function list(value: string | undefined, fallback: string[]): string[] {
+  if (value === undefined || value.trim() === '') return fallback
+  return value
+    .split(',')
+    .map((s) => s.trim().replace(/\/$/, ''))
+    .filter(Boolean)
+}
+
+const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const effort = (env.DOCS_AI_EFFORT ?? 'low') as Effort
+  if (!EFFORTS.includes(effort)) throw new Error(`DOCS_AI_EFFORT must be one of ${EFFORTS.join(', ')}`)
+
+  const rawBase = env.DOCS_AI_INDEX_BASE?.trim() || '../public/docs/_ai'
+  const indexBase = /^https?:\/\//.test(rawBase) ? rawBase.replace(/\/$/, '') : path.resolve(PACKAGE_ROOT, rawBase)
+
+  const provider = (env.DOCS_AI_PROVIDER?.trim() || 'anthropic') as Provider
+  if (provider !== 'anthropic' && provider !== 'openai')
+    throw new Error('DOCS_AI_PROVIDER must be "anthropic" or "openai"')
+  const model = env.DOCS_AI_MODEL?.trim() || (provider === 'anthropic' ? DEFAULT_MODEL : '')
+  if (!model) throw new Error('DOCS_AI_MODEL is required for DOCS_AI_PROVIDER=openai')
+
+  return {
+    engineUrl: env.III_URL ?? 'ws://localhost:49134',
+    provider,
+    model,
+    openai: {
+      baseUrl: (env.DOCS_AI_OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1').replace(/\/$/, ''),
+      apiKey: env.DOCS_AI_OPENAI_API_KEY?.trim() ?? '',
+    },
+    maxTokens: int(env.DOCS_AI_MAX_TOKENS, 6000),
+    effort,
+    fallbacks: bool(env.DOCS_AI_FALLBACKS, true),
+    allowedOrigins: list(env.DOCS_AI_ALLOWED_ORIGINS, DEFAULT_ALLOWED_ORIGINS),
+    indexBase,
+    indexTtlMs: int(env.DOCS_AI_INDEX_TTL_MS, 10 * 60_000),
+    contextTokens: int(env.DOCS_AI_CONTEXT_TOKENS, 6000),
+    maxChunks: int(env.DOCS_AI_MAX_CHUNKS, 8),
+    stream: bool(env.DOCS_AI_STREAM, true),
+    rateLimitPerMinute: int(env.DOCS_AI_RATE_LIMIT_PER_MINUTE, 10),
+    dailyLimitPerClient: int(env.DOCS_AI_DAILY_LIMIT_PER_CLIENT, 100),
+    dailyLimitTotal: int(env.DOCS_AI_DAILY_LIMIT_TOTAL, 5000),
+    minScore: Number(env.DOCS_AI_MIN_SCORE ?? 8),
+    historySecret: env.DOCS_AI_HISTORY_SECRET?.trim() || undefined,
+  }
+}

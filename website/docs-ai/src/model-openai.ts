@@ -1,0 +1,88 @@
+// A second provider: any OpenAI-compatible chat completions API (OpenAI, OpenRouter, Groq, Together, Mistral,
+// Gemini's OpenAI endpoint, a local Ollama or vLLM). Same AnswerModel contract as Claude, same system prompt and
+// excerpts, so the guards in guard.ts apply unchanged. No tools are ever sent: the model can only write text.
+
+import type { Config } from './config'
+import { AnswerError, type AnswerInput, type AnswerModel } from './model'
+import { SYSTEM_PROMPT } from './prompt'
+
+type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string }
+
+export class OpenAICompatibleAnswerModel implements AnswerModel {
+  constructor(
+    private readonly config: Pick<Config, 'model' | 'maxTokens' | 'openai'>,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {
+    if (!config.openai.apiKey && !/^https?:\/\/(localhost|127\.0\.0\.1)/.test(config.openai.baseUrl)) {
+      console.warn('[docs-ai] DOCS_AI_OPENAI_API_KEY is not set: the provider will reject requests')
+    }
+  }
+
+  async *answer({ messages, signal }: AnswerInput): AsyncIterable<string> {
+    const chat: ChatMessage[] = [
+      { role: 'system', content: SYSTEM_PROMPT },
+      ...messages.map((m) => ({
+        role: m.role,
+        content:
+          typeof m.content === 'string'
+            ? m.content
+            : m.content.map((block) => (block.type === 'text' ? block.text : '')).join(''),
+      })),
+    ]
+
+    let res: Response
+    try {
+      res = await this.fetchImpl(`${this.config.openai.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(this.config.openai.apiKey ? { authorization: `Bearer ${this.config.openai.apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model: this.config.model,
+          stream: true,
+          max_tokens: this.config.maxTokens,
+          messages: chat,
+        }),
+        signal,
+      })
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return
+      console.error('[docs-ai] provider unreachable:', (err as Error).message)
+      throw new AnswerError('The assistant is not available right now. Try again in a minute.')
+    }
+
+    if (!res.ok || !res.body) {
+      const detail = await res.text().catch(() => '')
+      console.error(`[docs-ai] provider error ${res.status}:`, detail.slice(0, 500))
+      if (res.status === 429) throw new AnswerError('The assistant is busy right now. Try again in a minute.')
+      if (res.status === 401 || res.status === 403) throw new AnswerError('The assistant is not available right now.')
+      throw new AnswerError('The assistant could not answer this question.')
+    }
+
+    // Server-Sent Events: `data: {json}` lines, ended by `data: [DONE]`.
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) return
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() ?? ''
+        for (const line of lines) {
+          const data = line.startsWith('data:') ? line.slice(5).trim() : ''
+          if (!data) continue
+          if (data === '[DONE]') return
+          const text = (JSON.parse(data) as { choices?: { delta?: { content?: string } }[] }).choices?.[0]?.delta
+            ?.content
+          if (text) yield text
+        }
+      }
+    } finally {
+      // The consumer stopped early (the reader left, or a refusal marker cut the reply): stop the generation.
+      await reader.cancel().catch(() => undefined)
+    }
+  }
+}

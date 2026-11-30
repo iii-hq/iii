@@ -53,3 +53,6 @@ next-env.d.ts
 # generated before every build/dev by scripts/generate-contributors.ts
 /content/contributors/data.json
 /public/data/contributors.json
+
+# generated before every build/dev by scripts/generate-docs-data.ts (docs media, .md twins, search and AI indexes)
+/public/docs/

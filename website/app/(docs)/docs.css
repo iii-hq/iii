@@ -1,0 +1,768 @@
+/*
+ * Docs reading styles. Tokens, fonts, Shiki and motion come from the site's globals.css; this file adds the
+ * documentation measure: 16px Inter on a 72ch column, tighter than the blog because docs are scanned, with
+ * Geist Mono for code and every block (callout, code, table, field) on one 12px radius and hairline border.
+ */
+
+/*
+ * Type. Inter with its display alternates (open digits, single-storey a, straight-sided quotes) and optical tracking:
+ * the bigger the text, the tighter the letters (title -0.032em, h2 -0.024em, h3 -0.018em, body -0.006em), with the
+ * leading opening up as the size comes down. Body copy sits one step below the foreground so headings and code
+ * carry the page.
+ */
+.docs-title,
+.docs-lead,
+.docs-prose {
+  font-feature-settings: "cv11", "ss01", "ss03", "cv05";
+  text-rendering: optimizeLegibility;
+}
+.docs-title {
+  color: var(--foreground);
+  font-size: clamp(30px, 3.4vw, 38px);
+  font-weight: 600;
+  line-height: 1.12;
+  letter-spacing: -0.032em;
+  text-wrap: balance;
+}
+.docs-lead {
+  color: var(--muted-foreground);
+  font-size: 17.5px;
+  line-height: 1.6;
+  letter-spacing: -0.011em;
+  text-wrap: pretty;
+}
+
+.docs-prose {
+  font-size: 16px;
+  line-height: 1.75;
+  letter-spacing: -0.006em;
+  color: color-mix(in oklch, var(--foreground) 80%, var(--background));
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+.docs-prose > :first-child {
+  margin-top: 0;
+}
+.docs-prose :is(p, ul, ol) {
+  margin: 0 0 1.25em;
+}
+.docs-prose :is(h2, h3, h4) {
+  position: relative;
+  color: var(--foreground);
+  font-weight: 600;
+  text-wrap: balance;
+  scroll-margin-top: 88px;
+}
+.docs-prose h2 {
+  margin: 2.75em 0 0.7em;
+  font-size: 1.5em;
+  line-height: 1.3;
+  letter-spacing: -0.024em;
+}
+.docs-prose h3 {
+  margin: 2.1em 0 0.55em;
+  font-size: 1.1875em;
+  line-height: 1.4;
+  letter-spacing: -0.018em;
+}
+.docs-prose h4 {
+  margin: 1.75em 0 0.5em;
+  font-size: 1em;
+  line-height: 1.5;
+  letter-spacing: -0.011em;
+}
+.docs-prose :is(h2, h3, h4) + :is(p, ul, ol) {
+  margin-top: 0;
+}
+.docs-prose strong {
+  color: var(--foreground);
+  font-weight: 600;
+}
+.docs-prose a:not([data-plain]) {
+  color: var(--foreground);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  transition: text-decoration-color var(--motion-fast) var(--motion-ease-out);
+}
+.docs-prose a:not([data-plain]):hover {
+  text-decoration-color: var(--foreground);
+}
+.docs-prose :is(ul, ol) {
+  padding-left: 1.4em;
+}
+.docs-prose ul {
+  list-style-type: disc;
+}
+.docs-prose ol {
+  list-style-type: decimal;
+}
+.docs-prose li {
+  margin: 0.35em 0;
+  padding-left: 0.2em;
+}
+.docs-prose li::marker {
+  color: var(--muted-foreground);
+}
+.docs-prose li > :is(ul, ol) {
+  margin: 0.35em 0 0;
+}
+.docs-prose blockquote {
+  margin: 1.5em 0;
+  padding: 0.25em 0 0.25em 1.1em;
+  border-left: 2px solid var(--line-strong);
+  color: var(--muted-foreground);
+}
+.docs-prose hr {
+  margin: 2.5em 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+.docs-prose :is(img, video) {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 1.5em 0;
+  border-radius: 12px;
+  outline: 1px solid var(--border);
+  outline-offset: -1px;
+}
+.docs-prose :not(pre) > code {
+  padding: 0.12em 0.4em;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--secondary);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  overflow-wrap: anywhere;
+}
+.docs-prose a code {
+  color: inherit;
+}
+/* Code in a heading reads as part of the heading, not as a chip */
+.docs-prose :is(h2, h3, h4) code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.92em;
+}
+
+/* Tables scroll inside their own frame */
+.docs-prose .docs-table {
+  margin: 1.5em 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.docs-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9em;
+  line-height: 1.6;
+}
+.docs-prose th {
+  background: var(--faint);
+  color: var(--foreground);
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+.docs-prose :is(th, td) {
+  padding: 0.6em 0.9em;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.docs-prose tr:last-child td {
+  border-bottom: 0;
+}
+
+/*
+ * Code. One frame for every block: a step off the page (darker in light, lighter in dark), a hairline border, 12px
+ * corners. Geist Mono at 13px on a 1.7 line, lines padded so highlights run edge to edge.
+ */
+:root {
+  --code-bg: oklch(0.975 0 0);
+}
+.dark {
+  --code-bg: oklch(0.16 0 0);
+}
+.docs-code-frame {
+  margin: 1.5rem 0;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklch, var(--foreground) 8%, transparent);
+  border-radius: 12px;
+  background: var(--code-bg);
+}
+.docs-code pre {
+  margin: 0;
+  padding: 14px 0;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.7;
+  tab-size: 2;
+}
+.docs-code pre code {
+  display: grid;
+  min-width: max-content;
+}
+.docs-code .line {
+  padding: 0 18px;
+}
+/* Untitled blocks: the first line leaves room for the language tag / copy button in the corner */
+.docs-code-frame:not(:has(figcaption)) .line:first-child {
+  padding-right: 64px;
+}
+.docs-code .line.highlighted {
+  background: color-mix(in oklch, var(--foreground) 6%, transparent);
+  box-shadow: inset 2px 0 0 var(--foreground);
+}
+/* Shiki ends every block with an empty line; it adds nothing but height */
+.docs-code pre code > .line:last-child:empty {
+  display: none;
+}
+/* One-line shell commands: a prompt that isn't selected or copied */
+.docs-code pre[data-prompt] .line::before {
+  content: "$";
+  margin-right: 1.2ch;
+  color: var(--muted-foreground);
+  opacity: 0.6;
+  user-select: none;
+}
+
+/* Blocks nested in tabs, steps and fields sit tighter than top-level ones */
+.docs-nested > :first-child {
+  margin-top: 0;
+}
+.docs-nested > :last-child {
+  margin-bottom: 0;
+}
+
+/* Heading anchors */
+.docs-anchor {
+  position: absolute;
+  top: 50%;
+  left: -1.4em;
+  translate: 0 -50%;
+  padding: 0.2em;
+  color: var(--muted-foreground);
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--motion-ease-out);
+}
+.docs-prose :is(h2, h3, h4):hover .docs-anchor,
+.docs-anchor:focus-visible {
+  opacity: 1;
+}
+
+/* Mermaid diagrams follow the theme through CSS variables */
+.docs-mermaid svg {
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+
+/* Thin, quiet scrollbars for the rails */
+.docs-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklch, var(--foreground) 14%, transparent) transparent;
+}
+
+/* Answers in the Ask iii panel reuse the prose at a smaller size */
+.docs-answer {
+  font-size: 14.5px;
+  line-height: 1.7;
+}
+.docs-answer pre {
+  margin: 0.9em 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+.docs-answer pre code {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+@keyframes docs-caret {
+  50% {
+    opacity: 0;
+  }
+}
+.docs-caret {
+  animation: docs-caret 1s steps(1) infinite;
+}
+
+/*
+ * Install recipe (`.iii-qs`: raw HTML in install.mdx, shared with the Mintlify site, so the markup stays). Drawn like
+ * the iii.dev hero's install card: a lifted card, a header with the terminal tile, pill tabs and Copy (the tile and
+ * Copy come from components/docs/install-recipe.tsx), and prompted lines with the `$` in the hero accent. Switching
+ * stays CSS-only (radios + :has); the newly shown lines rise in.
+ */
+.iii-qs {
+  position: relative;
+  margin: 1.75rem 0;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklch, var(--foreground) 9%, transparent);
+  border-radius: 16px;
+  background: var(--code-bg);
+  box-shadow:
+    inset 0 1px 0 0 oklch(1 0 0 / 4%),
+    0 24px 60px -34px oklch(0 0 0 / 45%);
+}
+.iii-qs-radio {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.iii-qs-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 7px 8px 7px 10px;
+  border-bottom: 1px solid color-mix(in oklch, var(--foreground) 7%, transparent);
+  background: color-mix(in oklch, var(--foreground) 2.5%, transparent);
+}
+.iii-qs-title,
+.iii-qs-picker-label {
+  display: none;
+}
+.iii-qs-picker {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  min-width: 0;
+  align-items: center;
+  gap: 2px;
+}
+.iii-qs-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--muted-foreground);
+  /* The labels are lowercase "llm" / "no llm": in the sans face an l reads as an I, so the tabs use the mono */
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    color var(--motion-fast) var(--motion-ease-out),
+    background-color var(--motion-base) var(--motion-ease-out),
+    border-color var(--motion-base) var(--motion-ease-out),
+    box-shadow var(--motion-base) var(--motion-ease-out);
+}
+.iii-qs-pill:hover {
+  color: var(--foreground);
+}
+.iii-qs:has(.iii-qs-radio:focus-visible) .iii-qs-pill {
+  outline-offset: 2px;
+}
+.iii-qs:has(#qs-llm:focus-visible) .iii-qs-pill[for="qs-llm"],
+.iii-qs:has(#qs-none:focus-visible) .iii-qs-pill[for="qs-none"],
+.iii-qs:has(#qs-openai:focus-visible) .iii-qs-pill[for="qs-openai"],
+.iii-qs:has(#qs-anthropic:focus-visible) .iii-qs-pill[for="qs-anthropic"],
+.iii-qs:has(#qs-deepseek:focus-visible) .iii-qs-pill[for="qs-deepseek"],
+.iii-qs:has(#qs-kimi:focus-visible) .iii-qs-pill[for="qs-kimi"],
+.iii-qs:has(#qs-openrouter:focus-visible) .iii-qs-pill[for="qs-openrouter"],
+.iii-qs:has(#qs-xai:focus-visible) .iii-qs-pill[for="qs-xai"],
+.iii-qs:has(#qs-zai:focus-visible) .iii-qs-pill[for="qs-zai"],
+.iii-qs:has(#qs-github-copilot:focus-visible) .iii-qs-pill[for="qs-github-copilot"],
+.iii-qs:has(#qs-openai-codex:focus-visible) .iii-qs-pill[for="qs-openai-codex"],
+.iii-qs:has(#qs-llamacpp:focus-visible) .iii-qs-pill[for="qs-llamacpp"] {
+  outline: 2px solid var(--foreground);
+}
+.iii-qs:has(#qs-llm:checked) .iii-qs-pill[for="qs-llm"],
+.iii-qs:has(#qs-none:checked) .iii-qs-pill[for="qs-none"],
+.iii-qs:has(#qs-openai:checked) .iii-qs-pill[for="qs-openai"],
+.iii-qs:has(#qs-anthropic:checked) .iii-qs-pill[for="qs-anthropic"],
+.iii-qs:has(#qs-deepseek:checked) .iii-qs-pill[for="qs-deepseek"],
+.iii-qs:has(#qs-kimi:checked) .iii-qs-pill[for="qs-kimi"],
+.iii-qs:has(#qs-openrouter:checked) .iii-qs-pill[for="qs-openrouter"],
+.iii-qs:has(#qs-xai:checked) .iii-qs-pill[for="qs-xai"],
+.iii-qs:has(#qs-zai:checked) .iii-qs-pill[for="qs-zai"],
+.iii-qs:has(#qs-github-copilot:checked) .iii-qs-pill[for="qs-github-copilot"],
+.iii-qs:has(#qs-openai-codex:checked) .iii-qs-pill[for="qs-openai-codex"],
+.iii-qs:has(#qs-llamacpp:checked) .iii-qs-pill[for="qs-llamacpp"] {
+  border-color: color-mix(in oklch, var(--foreground) 10%, transparent);
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: 0 1px 2px 0 oklch(0 0 0 / 12%);
+}
+.iii-qs-body {
+  padding: 18px 20px 20px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  line-height: 1.75;
+}
+.iii-qs-comment {
+  color: var(--muted-foreground);
+  opacity: 0.8;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  /* Copying by hand gets runnable lines only */
+  user-select: none;
+}
+.docs-prose .iii-qs-comment a {
+  color: var(--foreground);
+  font-weight: 400;
+}
+.iii-qs-cmd {
+  display: flex;
+  gap: 12px;
+  color: var(--foreground);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.docs-prose .iii-qs-cmd a {
+  color: inherit !important;
+  font-weight: inherit !important;
+  text-decoration: none !important;
+  pointer-events: none;
+}
+.iii-qs-prompt {
+  color: var(--hero-accent);
+  user-select: none;
+}
+.iii-qs-gap {
+  height: 10px;
+}
+.iii-qs-slot {
+  display: none;
+}
+.iii-qs:has(#qs-llm:checked) .iii-qs-slot[data-qs="llm"],
+.iii-qs:has(#qs-none:checked) .iii-qs-slot[data-qs="none"],
+.iii-qs:has(#qs-openai:checked) .iii-qs-slot[data-qs="openai"],
+.iii-qs:has(#qs-anthropic:checked) .iii-qs-slot[data-qs="anthropic"],
+.iii-qs:has(#qs-deepseek:checked) .iii-qs-slot[data-qs="deepseek"],
+.iii-qs:has(#qs-kimi:checked) .iii-qs-slot[data-qs="kimi"],
+.iii-qs:has(#qs-openrouter:checked) .iii-qs-slot[data-qs="openrouter"],
+.iii-qs:has(#qs-xai:checked) .iii-qs-slot[data-qs="xai"],
+.iii-qs:has(#qs-zai:checked) .iii-qs-slot[data-qs="zai"],
+.iii-qs:has(#qs-github-copilot:checked) .iii-qs-slot[data-qs="github-copilot"],
+.iii-qs:has(#qs-openai-codex:checked) .iii-qs-slot[data-qs="openai-codex"],
+.iii-qs:has(#qs-llamacpp:checked) .iii-qs-slot[data-qs="llamacpp"] {
+  display: block;
+  animation: docs-qs-in var(--motion-base) var(--motion-ease-out) both;
+}
+@keyframes docs-qs-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .iii-qs-slot {
+    animation: none !important;
+  }
+}
+
+/* Live counters some pages print inline */
+.iii-live-count {
+  color: var(--muted-foreground);
+  font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
+  margin-left: 0.35rem;
+}
+
+/* MDX wraps label text in paragraphs; the recipe is a terminal, not prose */
+.docs-prose .iii-qs :is(p, div) {
+  margin: 0;
+}
+
+
+/* Changelog: before the client measures, every release but the newest starts folded, so nothing jumps */
+section.docs-release:not(:first-of-type) .docs-release-body[data-state="measuring"] {
+  max-height: 520px;
+  overflow: hidden;
+}
+
+/* Version picker: older versions settle in one after another when the popover opens */
+@keyframes docs-chip-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+.docs-chip {
+  animation: docs-chip-in 260ms var(--motion-ease-out) both;
+  animation-delay: calc(60ms + var(--i, 0) * 16ms);
+}
+@media (prefers-reduced-motion: reduce) {
+  .docs-chip {
+    animation: none;
+  }
+}
+
+/* The shared contents rail (components/article/toc-rail.tsx) sticks on its own in the blog; in the docs its column
+   already sticks and scrolls, so it sits in place */
+nav.docs-toc-static {
+  position: static;
+  max-height: none;
+  overflow: visible;
+}
+
+/* In the docs the rail's track is a solid hairline (the blog keeps its dotted one) */
+nav.docs-toc-static svg > path:first-of-type {
+  stroke: color-mix(in oklch, var(--foreground) 14%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: none;
+}
+nav.docs-toc-static svg > circle {
+  display: none;
+}
+
+/* Terminal cards: the command sits on a roomier line, and the one-line prompt takes the hero accent */
+.docs-terminal pre {
+  padding: 16px 0;
+  font-size: 13.5px;
+}
+.docs-terminal pre[data-prompt] .line::before {
+  color: var(--hero-accent);
+  opacity: 1;
+}
+
+/*
+ * Ask AI docks as a column under the header (the panel is fixed at top 56px, right 0). On wide screens the page makes
+ * room for it: the content column shrinks by the panel's width (animated), and the "On this page" rail steps aside so
+ * the reading column keeps its measure. Below lg the panel covers the page as a full sheet.
+ */
+:root {
+  /* 420px, kept within 15%-30% of the window (280px at least); ask-motion.tsx keeps the reader's choice */
+  --docs-ask-width: max(280px, min(420px, 30vw));
+}
+@media (min-width: 1024px) {
+  .docs-shell {
+    transition: padding-right 300ms var(--motion-ease-out);
+  }
+  html[data-ask-open] .docs-shell {
+    padding-right: var(--docs-ask-width);
+  }
+  html[data-ask-open] .docs-rail {
+    display: none;
+  }
+  html[data-ask-open] .docs-shell {
+    grid-template-columns: 284px minmax(0, 1fr);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .docs-shell {
+    transition: none;
+  }
+}
+
+/* ---------- Ask AI motion ---------- */
+
+/* Resizing the panel: no easing on the page reflow, it follows the pointer */
+html[data-ask-resizing] .docs-shell {
+  transition: none;
+}
+html[data-ask-resizing] {
+  cursor: col-resize;
+  user-select: none;
+}
+
+/* A status line or a block arriving: rises 3px and fades in */
+@keyframes docs-stage-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+.docs-stage-in {
+  animation: docs-stage-in 320ms var(--motion-ease-out) both;
+}
+
+/* "Searching the docs…": a light sweeping across the muted text */
+.docs-shimmer {
+  background: linear-gradient(
+      90deg,
+      var(--muted-foreground) 0%,
+      var(--muted-foreground) 40%,
+      var(--foreground) 50%,
+      var(--muted-foreground) 60%,
+      var(--muted-foreground) 100%
+    )
+    0 0 / 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation:
+    docs-stage-in 320ms var(--motion-ease-out) both,
+    docs-shimmer 1.6s linear infinite;
+}
+@keyframes docs-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -150% 0;
+  }
+}
+
+/* The iii mark thinking: each dot hops in turn */
+@keyframes docs-hop {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0);
+  }
+  25% {
+    transform: translateY(-150px);
+  }
+}
+.docs-hop {
+  animation: docs-hop 1.1s var(--motion-ease-in-out) infinite;
+}
+
+/* Text being written: each new line fades up as it appears */
+/* The caret sits at the end of the text being written (a marker placed in the answer's HTML), so it follows the words. */
+.docs-answer .docs-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.17em;
+  background: currentColor;
+}
+
+/*
+ * The input while an answer is generating: a soft warm light drifts along the inside of its edges (two blurred
+ * blobs, masked so the middle stays dark), and the border picks up a faint warm tint where the light passes. It
+ * fades in when an answer starts and out when it ends.
+ */
+@property --docs-glow-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+.docs-ask-input {
+  --docs-glow: oklch(0.66 0.15 42);
+  --docs-glow-strength: 0.24;
+}
+html.light .docs-ask-input,
+:root:not(.dark) .docs-ask-input {
+  --docs-glow: oklch(0.7 0.16 45);
+  --docs-glow-strength: 0.16;
+}
+/* The border tint: two wide, faint arcs turning slowly, masked to the 1px ring */
+.docs-ask-input::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  padding: 1px;
+  border-radius: inherit;
+  background: conic-gradient(
+    from var(--docs-glow-angle),
+    transparent 0deg,
+    color-mix(in oklch, var(--docs-glow) 45%, transparent) 70deg,
+    transparent 150deg,
+    transparent 200deg,
+    color-mix(in oklch, var(--docs-glow) 30%, transparent) 260deg,
+    transparent 330deg
+  );
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: 0;
+  transition: opacity 500ms var(--motion-ease-out);
+  animation: docs-glow-spin 7s linear infinite paused;
+  pointer-events: none;
+}
+/* The light inside: kept to the edges by a mask, so the text area stays calm */
+.docs-ask-aura {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  opacity: 0;
+  transition: opacity 600ms var(--motion-ease-out);
+  pointer-events: none;
+  mask:
+    linear-gradient(to bottom, #000, transparent 38%, transparent 62%, #000),
+    linear-gradient(to right, #000, transparent 18%, transparent 82%, #000);
+}
+.docs-ask-aura::before,
+.docs-ask-aura::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 70%;
+  height: 110%;
+  background: radial-gradient(closest-side, var(--docs-glow), transparent);
+  opacity: var(--docs-glow-strength);
+  filter: blur(22px);
+  animation: docs-aura-drift 8s ease-in-out infinite paused;
+}
+.docs-ask-aura::after {
+  width: 50%;
+  animation-duration: 11s;
+  animation-direction: reverse;
+  animation-delay: -4s;
+}
+@keyframes docs-aura-drift {
+  0%,
+  100% {
+    transform: translate(-25%, 50%);
+  }
+  25% {
+    transform: translate(60%, 60%);
+  }
+  50% {
+    transform: translate(150%, 5%);
+  }
+  75% {
+    transform: translate(70%, -55%);
+  }
+}
+@keyframes docs-glow-spin {
+  to {
+    --docs-glow-angle: 360deg;
+  }
+}
+.docs-ask-glow::before,
+.docs-ask-glow .docs-ask-aura {
+  opacity: 1;
+}
+.docs-ask-glow::before,
+.docs-ask-glow .docs-ask-aura::before,
+.docs-ask-glow .docs-ask-aura::after {
+  animation-play-state: running;
+}
+.docs-ask-glow textarea::placeholder {
+  color: var(--muted-foreground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .docs-stage-in,
+  .docs-hop,
+  .docs-ask-input::before,
+  .docs-ask-aura::before,
+  .docs-ask-aura::after {
+    animation: none;
+  }
+  .docs-shimmer {
+    animation: none;
+    color: var(--muted-foreground);
+    background: none;
+  }
+}

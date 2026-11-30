@@ -32,7 +32,7 @@ type Icon = React.ComponentType<{ className?: string }>
 /** `meta` is a short right-aligned detail (a live count); empty when there is nothing worth saying. */
 type MenuLink = { title: string; meta: string; href: string; icon: Icon }
 
-function communityLinks(stats: CommunityStats): MenuLink[] {
+export function communityLinks(stats: CommunityStats): MenuLink[] {
   return [
     { title: 'GitHub', meta: stats.stars ?? '', href: links.github, icon: IconGitHub },
     { title: 'Discord', meta: stats.members ?? '', href: links.discord, icon: IconDiscord },
@@ -172,7 +172,7 @@ export function Header({ stats: buildStats }: { stats: CommunityStats }) {
 }
 
 /** Icon + live count (GitHub stars, Discord members) that ticks up on first paint. Hidden when the count couldn't be loaded. */
-function StatLink({
+export function StatLink({
   href,
   label,
   value,
@@ -220,7 +220,22 @@ function StatLink({
   )
 }
 
-function DesktopNav({ community }: { community: MenuLink[] }) {
+/**
+ * The site's primary links. The docs header renders the same nav; `current` marks the section the reader is in and
+ * `hrefs` points a link at an in-app path (the docs link to /docs, not the absolute URL).
+ */
+export function DesktopNav({
+  community,
+  current,
+  hrefs,
+  caret,
+}: {
+  community: MenuLink[]
+  current?: string
+  hrefs?: Record<string, string>
+  /** Replaces the Community dropdown's caret (the docs draw a stroke chevron to match their sidebar). */
+  caret?: React.ReactNode
+}) {
   const [hovered, setHovered] = useState<string | null>(null)
   const [open, setOpen] = useState<string | null>(null)
   const pill = hovered ?? open
@@ -234,7 +249,11 @@ function DesktopNav({ community }: { community: MenuLink[] }) {
       <NavigationMenu.List className="flex items-center" onMouseLeave={() => setHovered(null)}>
         {plainLinks.map((item) => (
           <NavItem key={item.label} id={item.label} pill={pill} onHover={setHovered}>
-            <NavigationMenu.Link href={item.href} className={triggerClass}>
+            <NavigationMenu.Link
+              href={hrefs?.[item.label] ?? item.href}
+              aria-current={current === item.label ? 'page' : undefined}
+              className={cn(triggerClass, current === item.label && 'text-foreground')}
+            >
               <span className="relative z-10">{item.label}</span>
               {item.external ? (
                 <ArrowUpRightIcon className="relative z-10 size-3 opacity-50 transition-transform duration-150 group-hover:translate-x-px group-hover:-translate-y-px" />
@@ -246,7 +265,9 @@ function DesktopNav({ community }: { community: MenuLink[] }) {
         <NavItem id="community" pill={pill} onHover={setHovered}>
           <NavigationMenu.Trigger className={triggerClass}>
             <span className="relative z-10">Community</span>
-            <IconArrowDown className="relative z-10 size-3.5 opacity-50 transition-transform duration-200 ease-out group-data-[popup-open]:rotate-180" />
+            {caret ?? (
+              <IconArrowDown className="relative z-10 size-3.5 opacity-50 transition-transform duration-200 ease-out group-data-[popup-open]:rotate-180" />
+            )}
           </NavigationMenu.Trigger>
           <NavigationMenu.Content className={contentClass}>
             <CommunityPanel items={community} />
