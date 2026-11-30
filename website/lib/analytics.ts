@@ -66,22 +66,22 @@ export function trackCta(id: string, location: string, extra?: AnalyticsParams) 
 }
 
 const INSTALL_COMMAND_RE =
-  /(?:https?:\/\/(?:iii\.dev\/registry\/install\/iii|install\.iii\.dev\/iii)\/[^\s'"`|)]+\.(?:sh|ps1)|\biii\s+project\s+init\b)/i
+  /https?:\/\/(?:iii\.dev\/registry\/install\/iii|install\.iii\.dev\/iii)\/[^\s'"`|)]+\.(?:sh|ps1)/i
 
-export type InstallCommandType = 'curl' | 'curl_ci' | 'powershell' | 'cli_init'
+export type InstallCommandType = 'curl' | 'curl_ci' | 'powershell'
 
 /**
- * Classify copied text if it contains an iii install or project-scaffold command, or return null for ordinary text/code.
- * Kept pure so both explicit copy buttons (`InstallCommand`) and native clipboard selection (`Cmd+C` in blog posts,
- * future cards, or docs) share one definition.
+ * Classify copied text if it contains an iii installer command (single-line or multi-line recipe such as the
+ * without-LLM install flow), or return null for ordinary text and non-install CLI snippets like `iii project init`.
+ * Kept pure so explicit copy buttons (`InstallCommand`, docs blocks) and native clipboard selection (`Cmd+C`) share
+ * one definition.
  */
 export function detectInstallCommandType(text: string): InstallCommandType | null {
   const normalized = text.trim()
   if (!normalized || !INSTALL_COMMAND_RE.test(normalized)) return null
   if (/\.ps1\b/i.test(normalized) || /\b(?:irm|Invoke-RestMethod)\b/i.test(normalized)) return 'powershell'
   if (/--non-interactive\b|\bIII_NON_INTERACTIVE\b/.test(normalized)) return 'curl_ci'
-  if (/\.sh\b/i.test(normalized)) return 'curl'
-  return 'cli_init'
+  return 'curl'
 }
 
 /** Track an install command copy from an explicit copy control or a text selection. */

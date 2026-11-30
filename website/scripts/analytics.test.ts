@@ -8,6 +8,19 @@ test("detectInstallCommandType recognizes the standard curl installer", () => {
   assert.equal(detectInstallCommandType("curl -fsSL https://install.iii.dev/iii/main/install.sh | sh"), "curl")
 })
 
+test("detectInstallCommandType recognizes multi-line recipes that include the installer (e.g. without-LLM)", () => {
+  assert.equal(
+    detectInstallCommandType(
+      [
+        "curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh",
+        "iii project init my-app && cd my-app",
+        "iii compose --up",
+      ].join("\n"),
+    ),
+    "curl",
+  )
+})
+
 test("detectInstallCommandType distinguishes non-interactive CI installs", () => {
   assert.equal(
     detectInstallCommandType("curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh -s -- --non-interactive"),
@@ -29,14 +42,12 @@ test("detectInstallCommandType recognizes PowerShell installers", () => {
   )
 })
 
-test("detectInstallCommandType recognizes iii project init scaffolding", () => {
-  assert.equal(detectInstallCommandType("iii project init my-app && cd my-app"), "cli_init")
-  assert.equal(detectInstallCommandType("iii project init quickstart --template quickstart"), "cli_init")
-})
-
-test("detectInstallCommandType ignores unrelated prose and code snippets", () => {
+test("detectInstallCommandType ignores standalone non-install commands and unrelated text", () => {
   assert.equal(detectInstallCommandType(""), null)
   assert.equal(detectInstallCommandType("More application. Less infrastructure."), null)
+  assert.equal(detectInstallCommandType("iii project init my-app && cd my-app"), null)
+  assert.equal(detectInstallCommandType("iii project init quickstart --template quickstart"), null)
+  assert.equal(detectInstallCommandType("iii compose --up"), null)
   assert.equal(detectInstallCommandType("iii call math::add a=2 b=3"), null)
   assert.equal(detectInstallCommandType("npm install iii-sdk"), null)
 })
