@@ -46,6 +46,247 @@ func IsSensitiveKey(key string) bool {
 	return lower == "token" || strings.HasSuffix(lower, "_token") || strings.HasSuffix(lower, "-token")
 }
 
+// urlParamFragments is the engine's key rule (engine/src/workers/observability/
+// redaction.rs), which every SDK applies to URL parameter names: a name stripped to
+// ASCII letters and digits and lowercased is sensitive when it ends in "token" or
+// contains one of these. Object keys keep the rule of IsSensitiveKey.
+var urlParamFragments = []string{
+	"password",
+	"passwd",
+	"secret",
+	"credential",
+	"authorization",
+	"apikey",
+	"privatekey",
+	"bearer",
+	"cookie",
+	"signature",
+	"accesstoken",
+	"refreshtoken",
+	"authtoken",
+	"accesskey",
+}
+
+// sensitiveURLParams are the URL parameter names that carry a credential, lowercased and
+// matched whole: those of signed URLs (S3 and R2 SigV2/SigV4, GCS, Azure SAS, CloudFront,
+// the storage worker's local provider) and short password and auth names ("pwd", "pass",
+// Firebase's "auth"), which as fragments would also catch "passage" or "author". The
+// engine and every SDK carry the same list.
+var sensitiveURLParams = map[string]bool{
+	"token":                true,
+	"sig":                  true,
+	"signature":            true,
+	"policy":               true,
+	"key-pair-id":          true,
+	"awsaccesskeyid":       true,
+	"x-amz-signature":      true,
+	"x-amz-credential":     true,
+	"x-amz-security-token": true,
+	"x-goog-signature":     true,
+	"x-goog-credential":    true,
+	"pwd":                  true,
+	"pass":                 true,
+	"auth":                 true,
+}
+
+// isSensitiveURLParam reports whether the value of the URL parameter name is a
+// credential: its name, percent-decoded ("to%6Ben" is "token"), is sensitive under the
+// engine's key rule or is one of sensitiveURLParams. Case is folded for ASCII letters
+// only, so the Kelvin sign (U+212A), which strings.ToLower turns into 'k', never stands
+// for one.
+func isSensitiveURLParam(name string) bool {
+	decoded := []byte(name)
+	if strings.IndexByte(name, '%') >= 0 {
+		decoded = percentDecoded(name)
+	}
+	lower := make([]byte, len(decoded))
+	normalized := make([]byte, 0, len(decoded))
+	for i, c := range decoded {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		lower[i] = c
+		if 'a' <= c && c <= 'z' || '0' <= c && c <= '9' {
+			normalized = append(normalized, c)
+		}
+	}
+	n := string(normalized)
+	if strings.HasSuffix(n, "token") {
+		return true
+	}
+	for _, fragment := range urlParamFragments {
+		if strings.Contains(n, fragment) {
+			return true
+		}
+	}
+	return sensitiveURLParams[string(lower)]
+}
+
+// percentDecoded returns text with every %XX escape decoded to its byte. Unlike
+// url.QueryUnescape it does not fail on a '%' that starts no escape: that '%' is kept and
+// the rest is still decoded. It leaves '+' alone, which is no letter or digit either way.
+func percentDecoded(text string) []byte {
+	unhex := func(c byte) int {
+		switch {
+		case '0' <= c && c <= '9':
+			return int(c - '0')
+		case 'a' <= c && c <= 'f':
+			return int(c-'a') + 10
+		case 'A' <= c && c <= 'F':
+			return int(c-'A') + 10
+		}
+		return -1
+	}
+	out := make([]byte, 0, len(text))
+	for i := 0; i < len(text); i++ {
+		if text[i] == '%' && i+2 < len(text) {
+			if high, low := unhex(text[i+1]), unhex(text[i+2]); high >= 0 && low >= 0 {
+				out = append(out, byte(high<<4|low))
+				i += 2
+				continue
+			}
+		}
+		out = append(out, text[i])
+	}
+	return out
+}
+
+// isURLSpace reports whether c is ASCII whitespace that may come before or after a URL
+// in a string value.
+func isURLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+// urlBounds returns where the URL in text starts and ends: past leading ASCII
+// whitespace and one '<', and before trailing ASCII whitespace or, after a '<', the last
+// '>'.
+func urlBounds(text string) (int, int) {
+	start := 0
+	for start < len(text) && isURLSpace(text[start]) {
+		start++
+	}
+	end := len(text)
+	for end > start && isURLSpace(text[end-1]) {
+		end--
+	}
+	if start < len(text) && text[start] == '<' {
+		start++
+		if closing := strings.LastIndexByte(text[start:end], '>'); closing >= 0 {
+			end = start + closing
+		}
+	}
+	return start, end
+}
+
+// redactURLCredentials replaces the credentials in text with RedactedPlaceholder when it
+// is a URL. Past leading ASCII whitespace and one '<' (kept, like trailing whitespace and
+// the closing '>'), a URL starts with a chain of schemes and :// or with // (both with an
+// authority), or with a single / (a path, without one). The password of its userinfo
+// goes, or the whole userinfo when it has no ':' (a token used as the user name); the
+// authority runs to the first '/', '?' or '#', the userinfo to the last '@' in it. So
+// does the value of every query or fragment parameter whose name is sensitive: the query
+// runs from the first '?' before the first '#' to that '#' in '&'-separated pairs, and
+// the fragment, after the first '#', is read as name=value pairs separated by '&', '?'
+// or '#' (#access_token=..., #/reset?token=..., #/callback#access_token=...). Everything
+// else is kept as it is; empty and already redacted values are skipped.
+func redactURLCredentials(text string) string {
+	urlStart, urlEnd := urlBounds(text)
+	u := text[urlStart:urlEnd]
+	authorityStart := -1
+	if strings.HasPrefix(u, "//") {
+		authorityStart = 2
+	} else if !strings.HasPrefix(u, "/") {
+		authorityStart = schemePrefixLen(u)
+		if authorityStart == 0 {
+			return text
+		}
+	}
+	var secrets [][2]int
+	secret := func(start, end int) {
+		if value := u[start:end]; value != "" && value != RedactedPlaceholder {
+			secrets = append(secrets, [2]int{urlStart + start, urlStart + end})
+		}
+	}
+	// params reads u[start:end] as name=value pairs split on any of separators.
+	params := func(start, end int, separators string) {
+		for start <= end {
+			paramEnd := end
+			if i := strings.IndexAny(u[start:end], separators); i >= 0 {
+				paramEnd = start + i
+			}
+			if name, _, ok := strings.Cut(u[start:paramEnd], "="); ok && isSensitiveURLParam(name) {
+				secret(start+len(name)+1, paramEnd)
+			}
+			start = paramEnd + 1
+		}
+	}
+	if authorityStart > 0 {
+		authorityEnd := len(u)
+		if i := strings.IndexAny(u[authorityStart:], "/?#"); i >= 0 {
+			authorityEnd = authorityStart + i
+		}
+		if at := strings.LastIndexByte(u[authorityStart:authorityEnd], '@'); at >= 0 {
+			if colon := strings.IndexByte(u[authorityStart:authorityStart+at], ':'); colon >= 0 {
+				secret(authorityStart+colon+1, authorityStart+at)
+			} else {
+				secret(authorityStart, authorityStart+at)
+			}
+		}
+	}
+	hash := strings.IndexByte(u, '#')
+	queryEnd := len(u)
+	if hash >= 0 {
+		queryEnd = hash
+	}
+	if question := strings.IndexByte(u[:queryEnd], '?'); question >= 0 {
+		params(question+1, queryEnd, "&")
+	}
+	if hash >= 0 {
+		params(hash+1, len(u), "&?#")
+	}
+	if len(secrets) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	copied := 0
+	for _, s := range secrets {
+		b.WriteString(text[copied:s[0]])
+		b.WriteString(RedactedPlaceholder)
+		copied = s[1]
+	}
+	b.WriteString(text[copied:])
+	return b.String()
+}
+
+// schemePrefixLen returns the length of the chain of schemes and "://" that starts text
+// ("https://", "jdbc:postgresql://"; a scheme is a letter, then letters, digits, '+', '-'
+// or '.', and schemes are joined by ':'), or 0 when it does not start with one.
+func schemePrefixLen(text string) int {
+	isLetter := func(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
+	i := 0
+	for {
+		if i >= len(text) || !isLetter(text[i]) {
+			return 0
+		}
+		i++
+		for i < len(text) {
+			c := text[i]
+			if !isLetter(c) && !('0' <= c && c <= '9') && c != '+' && c != '-' && c != '.' {
+				break
+			}
+			i++
+		}
+		if strings.HasPrefix(text[i:], "://") {
+			return i + 3
+		}
+		if i >= len(text) || text[i] != ':' {
+			return 0
+		}
+		i++
+	}
+}
+
 // TracePayloadsEnabled reports whether invocation payloads are recorded as span events:
 // false when III_DISABLE_TRACE_PAYLOADS is "1" or "true" (any case), like the Node SDK.
 // It is read on every invocation.
@@ -83,13 +324,18 @@ func resolveMaxBytes(env LookupEnv) int {
 }
 
 // Redact returns v with the values of sensitive keys replaced by RedactedPlaceholder
-// (Node redact). Maps of type map[string]any and slices of type []any are copied
-// recursively and nil and scalars are returned as they are; any other value (a struct,
-// a typed map, json.RawMessage) is serialized to JSON and returned redacted as a
+// (Node redact), and the credentials in string values that are URLs too: the password
+// of the userinfo (the whole userinfo when it has no password) and the values of query
+// and fragment parameters with a sensitive name, such as the signature of a presigned
+// URL. Maps of type map[string]any and slices of type []any are copied recursively and
+// nil and other scalars are returned as they are; any other value (a struct, a typed
+// map, json.RawMessage) is serialized to JSON and returned redacted as a
 // json.RawMessage, keeping its field order.
 func Redact(v any) any {
 	switch x := v.(type) {
-	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number:
+	case string:
+		return redactURLCredentials(x)
+	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number:
 		return x
 	case map[string]any:
 		out := make(map[string]any, len(x))
@@ -121,7 +367,8 @@ func Redact(v any) any {
 }
 
 // RedactJSON rewrites a JSON document with the values of sensitive keys replaced by
-// RedactedPlaceholder, at any depth, keeping key order and number literals.
+// RedactedPlaceholder, at any depth, and the credentials in string values that are URLs
+// too (Redact), keeping key order and number literals.
 func RedactJSON(raw []byte) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -190,7 +437,7 @@ func writeRedacted(dec *json.Decoder, buf *bytes.Buffer) error {
 			return errors.New("telemetry: unexpected JSON delimiter")
 		}
 	case string:
-		writeJSONString(buf, t)
+		writeJSONString(buf, redactURLCredentials(t))
 	case json.Number:
 		buf.WriteString(t.String())
 	case bool:
