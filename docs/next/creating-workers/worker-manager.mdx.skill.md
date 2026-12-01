@@ -311,6 +311,26 @@ and reaches only what `expose_functions` exposes.
 Return an empty `namespaces` (or omit it) to leave the session unscoped: it declares any namespace,
 and only `allowed_functions` and `expose_functions` apply.
 
+## Drop silent sessions and hand names over
+
+Every listener, trusted or RBAC, accepts two more keys:
+
+```yaml config.yaml
+- name: iii-worker-manager
+  config:
+    port: 49134
+    idle_timeout_ms: 60000 # default; 0 turns it off, otherwise at least 1000
+    worker_name_conflict: reject # default; or wait
+```
+
+- `idle_timeout_ms`: a session that sends nothing for this long is closed and cleaned up like a
+  disconnect, which frees its worker name, functions, and observers. The engine pings a session
+  quiet for a third of it, and every SDK and browser answers, so an idle worker stays connected.
+- `worker_name_conflict`: with `wait`, a worker whose name another live connection holds stays
+  connected and takes the name when that connection closes, instead of being rejected with
+  `WORKER_NAMESPACE_CONFLICT`. See
+  [Let a replacement wait for the name](../using-iii/namespaces#let-a-replacement-wait-for-the-name).
+
 ## Intercept calls with middleware
 
 Set `middleware_function_id` on the listener to run a function on **every** invocation that comes

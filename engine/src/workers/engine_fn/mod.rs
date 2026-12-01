@@ -1488,6 +1488,10 @@ impl EngineFunctionsWorker {
         // calls or binds afterwards -- so getting it wrong here is not a local
         // mistake.
         if crate::protocol::is_blank_namespace(&input.namespace) {
+            // A lease a `Reattach` moved to this connection goes too.
+            if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
+                self.engine.release_worker_names(uuid, None);
+            }
             return FunctionResult::Failure(ErrorBody {
                 code: crate::protocol::INVALID_NAMESPACE.into(),
                 message: format!(
@@ -1557,6 +1561,18 @@ impl EngineFunctionsWorker {
             self.engine.cancel_namespace_grace_timer(&uuid);
             self.engine.reject_worker_registration(uuid, conflict).await;
             return FunctionResult::Success(RegisterWorkerResult { success: false });
+        }
+        // A lease a `Reattach` moved to this connection under another
+        // `(namespace, name)` than the one it holds now (the grace timer fixed
+        // another namespace, say) is released, so whoever waits for it moves.
+        if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
+            let claimed = worker_name
+                .clone()
+                .filter(|name| {
+                    !name.starts_with(crate::workers::telemetry::collector::CLI_WORKER_NAME_PREFIX)
+                })
+                .map(|name| (namespace.clone(), name));
+            self.engine.release_worker_names(uuid, claimed.as_ref());
         }
 
         let features_fixed = self.register_worker_metadata(input).await;

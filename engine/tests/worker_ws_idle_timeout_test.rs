@@ -106,9 +106,11 @@ async fn an_idle_timeout_below_the_minimum_is_refused() {
 }
 
 /// Sends nothing on its own but answers pings, as tungstenite does while
-/// reading: it stays for several idle periods.
+/// reading: it stays for several idle periods. A longer deadline than the
+/// others leaves its pong well over a second.
 #[tokio::test]
 async fn a_quiet_peer_that_answers_pings_stays() {
+    const IDLE_TIMEOUT_MS: u64 = 2_000;
     let (port, engine) = spawn_engine(IDLE_TIMEOUT_MS).await;
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
         .await
