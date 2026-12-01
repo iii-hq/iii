@@ -19,7 +19,7 @@ const EMAIL_KEY = 'iii_access_email'
  * already subscribed also answers 200, and gets no email).
  */
 export async function subscribe(email: string, location: string) {
-  trackEmailSignup(location)
+  trackEmailSignup(location, email)
   try {
     localStorage.setItem(REQUESTED_KEY, 'true')
     localStorage.setItem(EMAIL_KEY, email)
