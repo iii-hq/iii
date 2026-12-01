@@ -48,18 +48,26 @@ fn named(t: &TestEngine, name: &str) -> bool {
 
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-type Unread = (
-    futures_util::stream::SplitSink<Ws, WsMessage>,
-    futures_util::stream::SplitStream<Ws>,
-);
+struct Unread {
+    sink: futures_util::stream::SplitSink<Ws, WsMessage>,
+    _stream: futures_util::stream::SplitStream<Ws>,
+    worker_id: uuid::Uuid,
+    reattach_token: String,
+}
 
 /// A raw connection that registers `name` and `functions`, then reads
-/// nothing: keep the stream half, unpolled, for as long as the peer lives.
+/// nothing past `WorkerRegistered`: the stream half stays unpolled for as
+/// long as the peer lives.
 async fn unread_worker(t: &TestEngine, name: &str, functions: &[&str]) -> Unread {
     let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/", t.port))
         .await
         .unwrap();
-    let (mut sink, unread) = ws.split();
+    let (mut sink, mut unread) = ws.split();
+    let welcome: Value = loop {
+        if let Some(Ok(WsMessage::Text(text))) = unread.next().await {
+            break serde_json::from_str(&text).unwrap();
+        }
+    };
     let mut frames = vec![
         json!({ "type": "invokefunction", "function_id": "engine::workers::register",
         "data": { "runtime": "test", "version": "0.27.0", "name": name },
@@ -78,7 +86,48 @@ async fn unread_worker(t: &TestEngine, name: &str, functions: &[&str]) -> Unread
     for id in functions {
         registered(&t.engine, "default", id).await;
     }
-    (sink, unread)
+    Unread {
+        sink,
+        _stream: unread,
+        worker_id: welcome["worker_id"].as_str().unwrap().parse().unwrap(),
+        reattach_token: welcome["reattach_token"].as_str().unwrap().to_string(),
+    }
+}
+
+/// Floods `function_id`, hosted by a peer that does not read, until its queue
+/// is full; the calls go in the background.
+async fn fill_queue(
+    t: &TestEngine,
+    mut caller: Client,
+    peer: uuid::Uuid,
+    function_id: &'static str,
+) -> tokio::task::JoinHandle<(Client, Vec<uuid::Uuid>)> {
+    let blob = "x".repeat(256 * 1024);
+    let flood = tokio::spawn(async move {
+        let mut calls = Vec::new();
+        for _ in 0..240 {
+            calls.push(caller.call(function_id, json!({ "blob": blob })).await);
+        }
+        (caller, calls)
+    });
+    let peer = t.engine.worker_registry.get_worker(&peer).unwrap();
+    assert!(
+        within(20, || peer.channel.capacity() == 0).await,
+        "the peer's queue fills"
+    );
+    flood
+}
+
+/// Keeps sending pings (and nothing else) from a peer that does not read:
+/// with its queue full, its read loop waits to queue the pong.
+fn keep_pinging(
+    mut sink: futures_util::stream::SplitSink<Ws, WsMessage>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while sink.send(WsMessage::Ping(Default::default())).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
 }
 
 fn name_of(t: &TestEngine, worker: &Client) -> Option<String> {
@@ -188,42 +237,66 @@ async fn a_waiter_that_disconnects_stops_waiting() {
 
 /// A peer that stops reading while calls keep coming fills its queue, and a
 /// ping it sends then leaves its read loop waiting on that queue to answer.
-/// The deadline still drops it, and the caller stuck behind it moves on.
+/// The deadline still drops it, and the calls queued to it fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_whose_queue_is_full_is_still_dropped() {
     let t = engine().await;
-    let mut caller = connect(&t, "caller", true).await;
-    let (mut stuck, _unread) = unread_worker(&t, "stuck", &["stuck::sink"]).await;
-
-    let blob = "x".repeat(256 * 1024);
-    let flood = tokio::spawn(async move {
-        for _ in 0..240 {
-            caller.call("stuck::sink", json!({ "blob": blob })).await;
-        }
-        caller
-    });
-    // Chatty, so it is not silent, but it never reads.
-    let pinger = tokio::spawn(async move {
-        while stuck
-            .send(WsMessage::Ping(Default::default()))
-            .await
-            .is_ok()
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    });
+    let caller = connect(&t, "caller", true).await;
+    let stuck = unread_worker(&t, "stuck", &["stuck::sink"]).await;
+    let flood = fill_queue(&t, caller, stuck.worker_id, "stuck::sink").await;
+    let pinger = keep_pinging(stuck.sink);
 
     assert!(
         within(IDLE_TIMEOUT_MS / 1000 + 10, || !named(&t, "stuck")).await,
         "a peer that does not read is dropped even with its read loop stuck"
     );
-    assert!(
-        tokio::time::timeout(Duration::from_secs(10), flood)
-            .await
-            .is_ok(),
-        "the caller's calls to it fail instead of hanging"
-    );
+    let (mut caller, calls) = tokio::time::timeout(Duration::from_secs(10), flood)
+        .await
+        .expect("the caller's sends move once the peer is dropped")
+        .unwrap();
+    for call in calls {
+        let result = caller.result(call).await;
+        assert!(
+            !result["error"].is_null(),
+            "a call to the dropped peer fails: {result}"
+        );
+    }
     pinger.abort();
+}
+
+/// The previous connection's read loop never finishes (stuck on a full queue,
+/// with no idle deadline), so its owner's `Reattach` waits the full eviction
+/// timeout. The grace timer of the returning connection fires meanwhile: the
+/// name the `Reattach` moved stays with it, not with the waiter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_reattach_keeps_its_name_past_the_grace_period() {
+    let t = spawn(Setup {
+        worker_manager: Some(json!({ "worker_name_conflict": "wait", "idle_timeout_ms": 0 })),
+        namespace_grace_ms: Some(500),
+        ..Setup::default()
+    })
+    .await;
+    let caller = connect(&t, "caller", true).await;
+    let old = unread_worker(&t, "svc", &["svc::run"]).await;
+    let _flood = fill_queue(&t, caller, old.worker_id, "svc::run").await;
+    let _pinger = keep_pinging(old.sink);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let waiter = Client::connect_with(t.port, "svc", true, None).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut back = Client::connect_with(
+        t.port,
+        "svc",
+        true,
+        Some((old.worker_id, old.reattach_token.clone())),
+    )
+    .await;
+    assert!(
+        within(15, || name_of(&t, &back).as_deref() == Some("svc")).await,
+        "the returning owner keeps its name"
+    );
+    assert!(!back.has_seen(rejected));
+    assert_eq!(name_of(&t, &waiter), None, "the waiter still waits");
 }
 
 /// With `wait`, a register that arrives after the namespace grace period is
