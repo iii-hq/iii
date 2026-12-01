@@ -59,6 +59,13 @@ const LOGS_WS_PREFIX: &[u8] = b"LOGS";
 /// down directly (wedged reader guard).
 const REATTACH_EVICT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The registrations a connection on a `worker_name_conflict: wait` listener
+/// may queue before its namespace resolves. Waiting for a worker name keeps it
+/// unresolved for as long as the name's holder lives, past the grace period
+/// that bounds the queue elsewhere; past this limit the queue goes and the
+/// connection is closed. One message of the largest size the engine accepts.
+const MAX_WAITING_REGISTRATION_BYTES: usize = crate::workers::worker::MAX_JSON_MESSAGE_BYTES;
+
 /// Function provided by the standalone `queue` worker in each project
 /// namespace. The engine owns receipt generation and uses this function only
 /// as the durable transport boundary.
@@ -110,8 +117,10 @@ pub const REGISTRATION_NAMESPACE_GRACE: Duration = Duration::from_secs(5);
 /// drainer applies everything in arrival order and only publishes `Resolved`
 /// once the queue is empty.
 enum NamespaceState {
-    /// Namespace unknown; registration messages queue in arrival order.
-    Pending(VecDeque<Message>),
+    /// Namespace unknown; registration messages queue in arrival order. The
+    /// count is their encoded bytes, kept only on a `worker_name_conflict:
+    /// wait` listener (see [`MAX_WAITING_REGISTRATION_BYTES`]).
+    Pending(VecDeque<Message>, usize),
     /// Namespace known, queue not yet empty.
     Draining(String, VecDeque<Message>),
     /// Namespace known and queue drained; registrations take the direct path.
@@ -155,6 +164,14 @@ fn is_namespaced_registration(msg: &Message) -> bool {
             | Message::Observe { .. }
             | Message::Unobserve { .. }
     )
+}
+
+/// Whether `worker` connected through a listener with `worker_name_conflict:
+/// wait`, where a held worker name is waited for instead of refused.
+fn waits_for_its_name(worker: &WorkerConnection) -> bool {
+    worker.session.as_ref().is_some_and(|session| {
+        session.config.worker_name_conflict == crate::workers::worker::WorkerNameConflict::Wait
+    })
 }
 
 /// The 0.25 message types this engine does not decode, with what replaces
@@ -1203,7 +1220,7 @@ impl Engine {
     #[doc(hidden)]
     pub fn begin_namespace_resolution(&self, worker: &WorkerConnection) {
         self.namespace_states
-            .insert(worker.id, NamespaceState::Pending(VecDeque::new()));
+            .insert(worker.id, NamespaceState::Pending(VecDeque::new(), 0));
 
         let engine = self.clone();
         let worker = worker.clone();
@@ -1327,7 +1344,29 @@ impl Engine {
             return false;
         };
         match &mut *state {
-            NamespaceState::Pending(queue) | NamespaceState::Draining(_, queue) => {
+            NamespaceState::Pending(queue, bytes) => {
+                if waits_for_its_name(worker) {
+                    *bytes += serde_json::to_vec(msg).map_or(0, |encoded| encoded.len());
+                    if *bytes > MAX_WAITING_REGISTRATION_BYTES {
+                        tracing::warn!(
+                            worker_id = %worker.id,
+                            limit_bytes = MAX_WAITING_REGISTRATION_BYTES,
+                            "Registrations queued before the worker name was granted passed the limit; closing the connection (worker_name_conflict: wait)"
+                        );
+                        // Frees the queue and swallows what follows. The close
+                        // ends the read loop, and its cleanup ends the wait.
+                        *state = NamespaceState::Aborted(DEFAULT_NAMESPACE.to_string());
+                        let channel = worker.channel.clone();
+                        tokio::spawn(async move {
+                            let _ = channel.send(Outbound::Raw(WsMessage::Close(None))).await;
+                        });
+                        return true;
+                    }
+                }
+                queue.push_back(msg.clone());
+                true
+            }
+            NamespaceState::Draining(_, queue) => {
                 queue.push_back(msg.clone());
                 true
             }
@@ -1354,7 +1393,7 @@ impl Engine {
             NamespaceState::Resolved(ns)
             | NamespaceState::Draining(ns, _)
             | NamespaceState::Aborted(ns) => ns.clone(),
-            NamespaceState::Pending(_) => DEFAULT_NAMESPACE.to_string(),
+            NamespaceState::Pending(..) => DEFAULT_NAMESPACE.to_string(),
         };
         *state = NamespaceState::Aborted(namespace);
     }
@@ -1373,7 +1412,7 @@ impl Engine {
         token: Option<String>,
     ) {
         if let Some(state) = self.namespace_states.get(&worker.id)
-            && matches!(*state, NamespaceState::Pending(_))
+            && matches!(*state, NamespaceState::Pending(..))
         {
             // Under the state's guard: resolution leaves `Pending` under the
             // same lock, then takes this.
@@ -1436,7 +1475,7 @@ impl Engine {
         let Some(mut state) = self.namespace_states.get_mut(&worker.id) else {
             return false;
         };
-        let NamespaceState::Pending(queue) = &mut *state else {
+        let NamespaceState::Pending(queue, _) = &mut *state else {
             return false;
         };
         if armed.is_some_and(|armed| !armed.load(std::sync::atomic::Ordering::SeqCst)) {
@@ -3338,7 +3377,7 @@ impl Engine {
                 // namespace resolves. The guard serializes with that
                 // transition, so nothing is pushed after it drains.
                 let state = self.namespace_states.get(&worker.id);
-                if matches!(state.as_deref(), Some(NamespaceState::Pending(_))) {
+                if matches!(state.as_deref(), Some(NamespaceState::Pending(..))) {
                     worker
                         .removed_messages_pending
                         .lock()
@@ -3727,11 +3766,7 @@ impl Engine {
             let Some(waiter) = self.worker_registry.get_worker(&worker_id) else {
                 return Err(conflict);
             };
-            let waits = waiter.session.as_ref().is_some_and(|session| {
-                session.config.worker_name_conflict
-                    == crate::workers::worker::WorkerNameConflict::Wait
-            });
-            if !waits {
+            if !waits_for_its_name(&waiter) {
                 return Err(conflict);
             }
             // The register cancelled the grace timer before it came here. If
@@ -4806,6 +4841,76 @@ mod tests {
             .unwrap()
             .expect_err("gives up when its own connection goes");
         assert_eq!(owner(&engine), waiter.id, "the holder keeps its lease");
+    }
+
+    /// On a `worker_name_conflict: wait` listener a connection queues at most
+    /// `MAX_WAITING_REGISTRATION_BYTES` before its namespace resolves: past
+    /// that its queue goes, what follows is swallowed, and it is closed. On a
+    /// `reject` listener the grace period bounds the queue instead.
+    #[tokio::test]
+    async fn a_waiting_connection_past_the_queue_limit_is_closed() {
+        use super::{MAX_WAITING_REGISTRATION_BYTES, NamespaceState, WsMessage};
+        use crate::workers::worker::{
+            WorkerManagerConfig, WorkerNameConflict, rbac_session::Session,
+        };
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let connect = |conflict: WorkerNameConflict| {
+            let (tx, rx) = mpsc::channel::<Outbound>(8);
+            let mut worker = WorkerConnection::new(tx);
+            worker.session = Some(Arc::new(Session {
+                engine: engine.clone(),
+                config: Arc::new(WorkerManagerConfig {
+                    worker_name_conflict: conflict,
+                    ..WorkerManagerConfig::default()
+                }),
+                ip_address: "127.0.0.1".to_string(),
+                session_id: uuid::Uuid::new_v4(),
+                namespaces: Default::default(),
+                allowed_functions: vec![],
+                forbidden_functions: vec![],
+                allow_function_registration: true,
+                context: json!({}),
+                function_registration_prefix: None,
+            }));
+            engine.begin_namespace_resolution(&worker);
+            (worker, rx)
+        };
+        let mib: Message = serde_json::from_value(json!({
+            "type": "registerfunction",
+            "id": "svc::run",
+            "description": "x".repeat(1 << 20),
+        }))
+        .unwrap();
+        let state =
+            |worker: &WorkerConnection| match engine.namespace_states.get(&worker.id).as_deref() {
+                Some(NamespaceState::Pending(queue, _)) => Some(queue.len()),
+                Some(NamespaceState::Aborted(_)) => None,
+                _ => panic!("neither pending nor aborted"),
+            };
+        let fill = MAX_WAITING_REGISTRATION_BYTES >> 20;
+
+        let (waiter, mut closed) = connect(WorkerNameConflict::Wait);
+        for _ in 0..fill - 1 {
+            assert!(engine.buffer_until_namespace_known(&waiter, &mib));
+        }
+        assert_eq!(state(&waiter), Some(fill - 1), "queued below the limit");
+        assert!(engine.buffer_until_namespace_known(&waiter, &mib));
+        assert_eq!(state(&waiter), None, "the queue goes past the limit");
+        assert!(
+            engine.buffer_until_namespace_known(&waiter, &mib),
+            "what follows is swallowed"
+        );
+        assert!(matches!(
+            closed.recv().await,
+            Some(Outbound::Raw(WsMessage::Close(None)))
+        ));
+
+        let (rejecting, _open) = connect(WorkerNameConflict::Reject);
+        for _ in 0..=fill {
+            assert!(engine.buffer_until_namespace_known(&rejecting, &mib));
+        }
+        assert_eq!(state(&rejecting), Some(fill + 1), "no limit on `reject`");
     }
 
     #[tokio::test]

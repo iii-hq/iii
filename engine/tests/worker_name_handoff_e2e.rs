@@ -63,11 +63,17 @@ async fn unread_worker(t: &TestEngine, name: &str, functions: &[&str]) -> Unread
         .await
         .unwrap();
     let (mut sink, mut unread) = ws.split();
-    let welcome: Value = loop {
-        if let Some(Ok(WsMessage::Text(text))) = unread.next().await {
-            break serde_json::from_str(&text).unwrap();
+    let welcome: Value = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match unread.next().await {
+                Some(Ok(WsMessage::Text(text))) => break serde_json::from_str(&text).unwrap(),
+                Some(Ok(_)) => {}
+                other => panic!("the socket ended before WorkerRegistered: {other:?}"),
+            }
         }
-    };
+    })
+    .await
+    .expect("WorkerRegistered within 5 s");
     let mut frames = vec![
         json!({ "type": "invokefunction", "function_id": "engine::workers::register",
         "data": { "runtime": "test", "version": "0.27.0", "name": name },
@@ -162,6 +168,8 @@ async fn a_frozen_owner_is_dropped_and_the_waiter_takes_its_name_and_functions()
         "the waiter takes the name"
     );
     assert!(!waiter.has_seen(rejected));
+    // The name is granted before the queued registrations are replayed.
+    registered(&t.engine, "default", "svc::run").await;
 
     let call = caller.call("svc::run", json!({ "n": 2 })).await;
     let invoke = waiter.invoked("svc::run").await;

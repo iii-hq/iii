@@ -251,7 +251,8 @@ queued, so its functions answer the next call. The SDK reports the waiting worke
 readiness check must not require it to own its name. A duplicate started by mistake also waits,
 without an error, which is why `reject` is the default. The SDKs register right after they connect;
 a registration that arrives after `registration_namespace_grace_ms` is rejected as with `reject`,
-because the engine has already registered what the worker sent before it.
+because the engine has already registered what the worker sent before it. A waiting worker queues at
+most 64 MiB of registrations; past that, the engine closes its connection.
 
 A connection that stops answering, such as a frozen process or a host lost behind a partition, keeps
 its name until the engine drops it after `idle_timeout_ms` (default `60000`, `0` turns it off, at
