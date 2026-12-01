@@ -1544,7 +1544,10 @@ impl EngineFunctionsWorker {
             && !worker_name
                 .starts_with(crate::workers::telemetry::collector::CLI_WORKER_NAME_PREFIX)
             && let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
-            && let Err(conflict) = self.engine.claim_worker_name(&namespace, uuid, worker_name)
+            && let Err(conflict) = self
+                .engine
+                .claim_worker_name_or_wait(&namespace, uuid, worker_name)
+                .await
         {
             // Fatal, unlike a function-id conflict: reject and close. Return
             // before writing any metadata or draining buffered registrations —

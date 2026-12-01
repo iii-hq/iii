@@ -438,7 +438,14 @@ pub struct WorkerConnection {
     /// The routed calls this connection answered last, when it declared
     /// `observe.v2`: its report items for them are refused (decision 38).
     pub routed_answers: Arc<crate::observer::RoutedAnswers>,
+    /// A `Reattach`'s `(previous connection, token)` whose observers wait for
+    /// this connection's namespace resolution, which runs after its worker
+    /// name is granted.
+    pub pending_reattach: Arc<std::sync::Mutex<Option<PendingReattach>>>,
 }
+
+/// `(previous connection, reattach token)` of a deferred `Reattach`.
+pub type PendingReattach = (Uuid, Option<String>);
 
 impl WorkerConnection {
     pub fn new(channel: mpsc::Sender<Outbound>) -> Self {
@@ -476,6 +483,7 @@ impl WorkerConnection {
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
             routed_answers: Arc::new(crate::observer::RoutedAnswers::default()),
+            pending_reattach: Arc::default(),
         }
     }
 
@@ -514,6 +522,7 @@ impl WorkerConnection {
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
             routed_answers: Arc::new(crate::observer::RoutedAnswers::default()),
+            pending_reattach: Arc::default(),
         }
     }
 

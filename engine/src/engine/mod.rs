@@ -1356,6 +1356,35 @@ impl Engine {
     /// transition (i.e. won the race). The grace timer uses this to warn only
     /// when the timeout actually fired — never when `engine::workers::register`
     /// resolved the namespace first.
+    /// Moves the observers `previous` left suspended to `worker` once `worker`
+    /// holds its worker name: its namespace resolution, which runs only after
+    /// `engine::workers::register` granted the name (or the grace timer fixed
+    /// `default`), takes them first. A connection refused the name, such as a
+    /// frozen worker resumed after its replacement took over, never gets them
+    /// back; they are disposed when their grace period ends. A connection
+    /// without namespace resolution (in-process) takes them at once.
+    async fn reattach_observers_when_named(
+        &self,
+        worker: &WorkerConnection,
+        previous: Uuid,
+        token: Option<String>,
+    ) {
+        if let Some(state) = self.namespace_states.get(&worker.id)
+            && matches!(*state, NamespaceState::Pending(_))
+        {
+            // Under the state's guard: resolution leaves `Pending` under the
+            // same lock, then takes this.
+            *worker
+                .pending_reattach
+                .lock()
+                .expect("pending reattach poisoned") = Some((previous, token));
+            return;
+        }
+        self.observers
+            .reattach(self, previous, token.as_deref(), worker)
+            .await;
+    }
+
     #[doc(hidden)]
     pub async fn resolve_connection_namespace(
         &self,
@@ -1371,6 +1400,19 @@ impl Engine {
             };
             let queue = std::mem::take(queue);
             *state = NamespaceState::Draining(namespace.to_string(), queue);
+        }
+
+        // Before the drain: the replayed `observe`s in the queue find their
+        // observers already moved to this connection.
+        let reattach = worker
+            .pending_reattach
+            .lock()
+            .expect("pending reattach poisoned")
+            .take();
+        if let Some((previous, token)) = reattach {
+            self.observers
+                .reattach(self, previous, token.as_deref(), worker)
+                .await;
         }
 
         let pending = std::mem::take(
@@ -2540,8 +2582,7 @@ impl Engine {
                     // The previous connection is already torn down; its
                     // observers may still be in their grace period, and the
                     // registry checks the token it kept for them.
-                    self.observers
-                        .reattach(self, prev, reattach_token.as_deref(), worker)
+                    self.reattach_observers_when_named(worker, prev, reattach_token.clone())
                         .await;
                     return Ok(());
                 };
@@ -2590,8 +2631,7 @@ impl Engine {
                 // The teardown suspended the previous connection's observers;
                 // they move to this one, counters intact, before its replayed
                 // `observe`s arrive.
-                self.observers
-                    .reattach(self, prev, reattach_token.as_deref(), worker)
+                self.reattach_observers_when_named(worker, prev, reattach_token.clone())
                     .await;
                 Ok(())
             }
@@ -2810,6 +2850,11 @@ impl Engine {
             reader: mut ws_rx,
             writer: mut ws_tx,
         } = socket;
+        // A peer that stopped reading (frozen process, lost node, partition)
+        // keeps its TCP connection open and sends no FIN: without a deadline
+        // its session, name and functions would live forever.
+        let idle =
+            (config.idle_timeout_ms > 0).then(|| Duration::from_millis(config.idle_timeout_ms));
 
         let session =
             match rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers)
@@ -2904,6 +2949,14 @@ impl Engine {
 
         let mut oversized_warnings = OversizedWarnings::default();
         let mut report_hold = crate::observer::ReportHold::default();
+        // `last_rx` moves on every frame; the deadline timer is re-armed only
+        // when it fires early, so a busy session never touches it.
+        let idle_period = idle.unwrap_or(Duration::from_secs(86_400));
+        let mut last_rx = tokio::time::Instant::now();
+        let idle_deadline = tokio::time::sleep(idle_period);
+        tokio::pin!(idle_deadline);
+        let mut ping = tokio::time::interval_at(last_rx + idle_period / 3, idle_period / 3);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 // `biased` + eviction first: once a reattaching successor
@@ -2920,7 +2973,30 @@ impl Engine {
                     tracing::info!(peer = %peer, "Shutdown signal received, closing worker connection");
                     break;
                 }
+                _ = &mut idle_deadline, if idle.is_some() => {
+                    let due = last_rx + idle_period;
+                    if tokio::time::Instant::now() < due {
+                        idle_deadline.as_mut().reset(due);
+                        continue;
+                    }
+                    tracing::warn!(
+                        worker_id = %worker.id,
+                        peer = %peer,
+                        idle_timeout_ms = idle_period.as_millis() as u64,
+                        "Worker sent no frame within idle_timeout_ms; closing its session"
+                    );
+                    break;
+                }
+                _ = ping.tick(), if idle.is_some() => {
+                    // Only a quiet session is pinged; its pong moves `last_rx`.
+                    // `try_send`: a writer stuck on a peer that stopped reading
+                    // must not stall this loop; the deadline handles that peer.
+                    if last_rx.elapsed() >= idle_period / 3 {
+                        let _ = tx.try_send(Outbound::Raw(WsMessage::Ping(Default::default())));
+                    }
+                }
                 frame = ws_rx.next() => {
+                    last_rx = tokio::time::Instant::now();
                     let frame = match frame {
                         Some(Ok(Inbound::Message(message))) => Some(Ok(message)),
                         Some(Ok(Inbound::Oversized(message))) => {
@@ -3487,13 +3563,6 @@ impl Engine {
                     && self.worker_registry.workers.contains_key(&previous)
                     && !self.is_connection_tearing_down(&previous)
                 {
-                    tracing::warn!(
-                        rejected_worker = %worker_id,
-                        owner = %previous,
-                        namespace = %namespace,
-                        worker_name = %worker_name,
-                        "Worker name already held by a live worker in this namespace — registration rejected"
-                    );
                     return Err(NamespaceConflict {
                         namespace: namespace.to_string(),
                         name: worker_name.to_string(),
@@ -3507,6 +3576,55 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::claim_worker_name`], except that on a listener with
+    /// `worker_name_conflict: wait` a held name is waited for: until the
+    /// holder's connection is cleaned up (closed, or dropped by
+    /// `idle_timeout_ms`), then claimed again. The wait ends with the conflict
+    /// when the waiting connection itself goes away first. Its registrations
+    /// stay queued meanwhile, since its namespace is not resolved yet.
+    pub(crate) async fn claim_worker_name_or_wait(
+        &self,
+        namespace: &str,
+        worker_id: Uuid,
+        worker_name: &str,
+    ) -> Result<(), NamespaceConflict> {
+        loop {
+            let conflict = match self.claim_worker_name(namespace, worker_id, worker_name) {
+                Ok(()) => return Ok(()),
+                Err(conflict) => conflict,
+            };
+            let Some(waiter) = self.worker_registry.get_worker(&worker_id) else {
+                return Err(conflict);
+            };
+            let waits = waiter.session.as_ref().is_some_and(|session| {
+                session.config.worker_name_conflict
+                    == crate::workers::worker::WorkerNameConflict::Wait
+            });
+            let holder = Uuid::parse_str(&conflict.owner_worker_id)
+                .ok()
+                .and_then(|id| self.worker_registry.get_worker(&id));
+            let (true, Some(holder)) = (waits, holder) else {
+                return Err(conflict);
+            };
+            // The grace timer must not drain the queued registrations into
+            // `default` while this connection waits for its name.
+            self.cancel_namespace_grace_timer(&worker_id);
+            tracing::warn!(
+                worker_id = %worker_id,
+                holder = %holder.id,
+                namespace = %namespace,
+                worker_name = %worker_name,
+                "Worker name held by a live worker; waiting for it to disconnect (worker_name_conflict: wait)"
+            );
+            let mut holder_done = holder.cleanup_done.subscribe();
+            let mut waiter_done = waiter.cleanup_done.subscribe();
+            tokio::select! {
+                _ = holder_done.wait_for(|done| *done) => {}
+                _ = waiter_done.wait_for(|done| *done) => return Err(conflict),
+            }
+        }
     }
 
     /// CAS-releases a worker-name lease held by `worker_id`. A racing restart
@@ -3532,6 +3650,13 @@ impl Engine {
         let Some(worker) = self.worker_registry.get_worker(&worker_id) else {
             return;
         };
+        tracing::warn!(
+            rejected_worker = %worker_id,
+            owner = %conflict.owner_worker_id,
+            namespace = %conflict.namespace,
+            worker_name = %conflict.name,
+            "Worker name already held by a live worker in this namespace — registration rejected"
+        );
         self.send_msg(
             &worker,
             Message::RegistrationRejected {
@@ -4463,6 +4588,85 @@ mod tests {
         engine
             .claim_worker_name("orders", restart, "state")
             .expect("a tearing-down owner must not block a restart");
+    }
+
+    /// With `worker_name_conflict: wait`, a held name is claimed once the
+    /// holder's connection is cleaned up; a waiter whose own connection goes
+    /// first gives up and leaves the lease alone. By default it is refused.
+    #[tokio::test]
+    async fn claim_worker_name_or_wait_follows_the_holder_and_the_waiter() {
+        use crate::workers::worker::{
+            WorkerManagerConfig, WorkerNameConflict, rbac_session::Session,
+        };
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let connect = |conflict: WorkerNameConflict| {
+            let (tx, _rx) = mpsc::channel::<Outbound>(8);
+            let mut worker = WorkerConnection::new(tx);
+            worker.session = Some(Arc::new(Session {
+                engine: engine.clone(),
+                config: Arc::new(WorkerManagerConfig {
+                    worker_name_conflict: conflict,
+                    ..WorkerManagerConfig::default()
+                }),
+                ip_address: "127.0.0.1".to_string(),
+                session_id: uuid::Uuid::new_v4(),
+                namespaces: Default::default(),
+                allowed_functions: vec![],
+                forbidden_functions: vec![],
+                allow_function_registration: true,
+                context: json!({}),
+                function_registration_prefix: None,
+            }));
+            engine.worker_registry.register_worker(worker.clone());
+            worker
+        };
+        let claim = |worker: &WorkerConnection| {
+            let (engine, id) = (engine.clone(), worker.id);
+            tokio::spawn(async move {
+                engine
+                    .claim_worker_name_or_wait("orders", id, "state")
+                    .await
+            })
+        };
+        let owner = |engine: &Engine| {
+            *engine
+                .worker_name_owners
+                .get(&("orders".to_string(), "state".to_string()))
+                .expect("a lease")
+        };
+
+        let holder = connect(WorkerNameConflict::Reject);
+        engine
+            .claim_worker_name("orders", holder.id, "state")
+            .unwrap();
+        let refused = connect(WorkerNameConflict::Reject);
+        claim(&refused)
+            .await
+            .unwrap()
+            .expect_err("refused by default");
+
+        let waiter = connect(WorkerNameConflict::Wait);
+        let waiting = claim(&waiter);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "waits while the holder is live");
+        engine.cleanup_worker(&holder).await;
+        waiting
+            .await
+            .unwrap()
+            .expect("claims once the holder is gone");
+        assert_eq!(owner(&engine), waiter.id);
+
+        let late = connect(WorkerNameConflict::Wait);
+        let waiting = claim(&late);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "waits while the new holder is live");
+        engine.cleanup_worker(&late).await;
+        waiting
+            .await
+            .unwrap()
+            .expect_err("gives up when its own connection goes");
+        assert_eq!(owner(&engine), waiter.id, "the holder keeps its lease");
     }
 
     #[tokio::test]

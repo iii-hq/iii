@@ -70,6 +70,8 @@ pub struct Setup {
     pub middleware_function_id: Option<String>,
     /// `registration_namespace_grace_ms`.
     pub namespace_grace_ms: Option<u64>,
+    /// More keys of the worker manager's config (`worker_name_conflict`, ...).
+    pub worker_manager: Option<Value>,
 }
 
 /// Boots the engine-functions module (`engine::workers::register`, the
@@ -165,6 +167,11 @@ async fn try_spawn(setup: &Setup) -> anyhow::Result<TestEngine> {
     }
     if let Some(middleware) = &setup.middleware_function_id {
         manager_config["middleware_function_id"] = json!(middleware);
+    }
+    if let Some(Value::Object(keys)) = &setup.worker_manager {
+        for (key, value) in keys {
+            manager_config[key] = value.clone();
+        }
     }
     let manager = WorkerManager::create(engine.clone(), Some(manager_config)).await?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
