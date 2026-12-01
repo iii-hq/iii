@@ -34,6 +34,55 @@ type: "reference"
     psmux on Windows, arrives as two signals, and the copy ended the call at once with `130`.
 </Update>
 
+<Update label="0.27.1" description="December 2026">
+  ## Silent worker sessions, name handoff, and credentials in URLs
+
+  This patch release adds only the following fixes to 0.27.0. It changes no wire protocol or SDK
+  API, and it adds two optional keys to `iii-worker-manager`.
+
+  - The engine closes a worker session that sends nothing for 60 seconds and cleans it up like a
+    disconnect: calls in flight to it fail, and its worker name, functions, and observers are freed.
+    Previously, a frozen process, a hung event loop, or a host lost behind a partition kept its
+    connection open and stayed `connected` in `engine::workers::list`. Calls routed to it hung, and a
+    replacement with the same name failed with `WORKER_NAMESPACE_CONFLICT`. The engine pings a
+    session that is quiet for a third of the deadline, and every SDK and browser answers, so an idle
+    worker stays connected. Set the deadline with `idle_timeout_ms` (default `60000`, `0` turns it
+    off, at least `1000` otherwise).
+  - With `worker_name_conflict: wait`, a worker whose name another live connection holds is no
+    longer rejected. It stays connected, and when that connection closes it takes the name and the
+    engine registers the functions and observers it queued. This covers a rollout that starts the new
+    instance while the old one still drains. The default, `reject`, keeps the 0.27.0 behavior. The
+    SDK reports a waiting worker as connected, so a readiness check must not require it to own its
+    name.
+  - A worker that resumes its session (`Reattach`) after a replacement took its name no longer takes
+    its old observers back. Observers move to a resumed worker only once it holds its name again.
+  - Credentials inside URL string values of recorded payloads are redacted, in the engine and in the
+    Node, Python, Rust, and Go SDKs. A presigned S3, R2, GCS, Azure, or CloudFront URL in a redirect
+    `Location` or a response body, a URL with a password, or an OAuth redirect with
+    `#access_token=` used to reach the span store and any OTLP backend verbatim. Now the password of
+    the userinfo (or the whole userinfo, when a token is the user name) and the value of every query
+    or fragment parameter with a sensitive name become `[REDACTED]`. The host, path, and other
+    parameters stay readable, so `X-Amz-Date` and `X-Amz-Expires` are kept. The engine applies the
+    same rule to spans from older SDKs. Keys that contain `accesskey`, such as
+    `aws_secret_access_key`, are now redacted too.
+
+  ```yaml config.yaml
+  workers:
+    - name: iii-worker-manager
+      config:
+        port: 49134
+        idle_timeout_ms: 60000 # default; 0 turns it off, otherwise at least 1000
+        worker_name_conflict: reject # default; or wait
+  ```
+
+  <Callout type="warning">
+    A 0.27.0 engine refuses a config that sets `idle_timeout_ms` or `worker_name_conflict`. Remove
+    both keys before you roll the engine back.
+  </Callout>
+
+  [Compare 0.27.0 to 0.27.1](https://github.com/iii-hq/iii/compare/iii%2Fv0.27.0...iii%2Fv0.27.1).
+</Update>
+
 <Update label="0.27.0" description="November 2026">
   ## Streams in call payloads and results
 
