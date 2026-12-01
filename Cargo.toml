@@ -9,6 +9,7 @@ members = [
   "sdk/packages/rust/helpers",
   "crates/iii-clap-docs",
   "crates/iii-compose",
+  "crates/iii-registry",
   "crates/iii-filter",
   "crates/iii-sandbox-contract",
   "crates/scaffolder-core",

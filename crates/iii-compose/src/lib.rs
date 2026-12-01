@@ -176,16 +176,14 @@ pub fn validate_project(
     manifest::validate_offline(&compose, &namespace)
 }
 
-static HOST_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
 /// Records the version of the binary hosting Compose. A managed engine runs
 /// this same binary, so startup shows this version beside the engine.
 pub fn set_host_version(version: impl Into<String>) {
-    let _ = HOST_VERSION.set(version.into());
+    iii_registry::set_host_version(version);
 }
 
 pub(crate) fn host_version() -> Option<&'static str> {
-    HOST_VERSION.get().map(String::as_str)
+    iii_registry::host_version()
 }
 
 /// Entry point behind `iii compose`. Returns the process exit code, matching
