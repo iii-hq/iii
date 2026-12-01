@@ -1986,6 +1986,16 @@ async fn resolve_response(
     version_range: &str,
     candidates: &[&str],
 ) -> Result<ValidatedResolution> {
+    // Every resolve passes here, whether or not the name came through a Compose file: a malformed
+    // scoped name is refused before any token is loaded or request sent.
+    if let Some(reason) = scoped_reference_problem(name) {
+        return Err(ComposeError::PackageNotResolved {
+            container: container.to_string(),
+            name: name.to_string(),
+            range: version_range.to_string(),
+            message: reason,
+        });
+    }
     let auth = registry_auth(container, registry, endpoint)?;
     let client = iii_registry::http::client_builder()
         .timeout(RESOLVE_ATTEMPT_TIMEOUT)
@@ -3410,6 +3420,29 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_malformed_scoped_name_is_refused_before_any_request() {
+        let server = MockServer::start().await;
+        for bad in ["@acme/", "@/ade", "@Acme/ade"] {
+            let error = resolve_response(
+                "ade",
+                &server.uri(),
+                &server.uri(),
+                bad,
+                "1.0.0",
+                &["x86_64-unknown-linux-gnu"],
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code(), "PACKAGE_NOT_RESOLVED", "{bad}: {error}");
+            assert!(
+                error.to_string().contains("is not a scoped worker name"),
+                "{error}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

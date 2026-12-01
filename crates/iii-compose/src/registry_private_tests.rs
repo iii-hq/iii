@@ -571,6 +571,7 @@ async fn a_401_after_a_redirect_is_not_blamed_on_the_token() {
     Mock::given(matchers::method("POST"))
         .and(matchers::path("/resolve"))
         .respond_with(ResponseTemplate::new(401).set_body_string("sign in"))
+        .expect(1)
         .mount(&other)
         .await;
     let error = with_credentials(
