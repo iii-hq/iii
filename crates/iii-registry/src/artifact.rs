@@ -230,10 +230,22 @@ pub async fn fetch(
         let retry = matches!(err, SendError::Http(_)) && !err.is_timeout();
         FetchFailure::new(retry, err.to_string())
     })?;
-    if let Err(err) = response.error_for_status_ref() {
-        let status = response.status();
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
         // Never the URL: past the registry's redirect it is a presigned one, signature and all.
-        let mut message = err.without_url().to_string();
+        // Never the reason phrase the server sent either, which could hold anything (a token
+        // among it): only the status and its standard reason.
+        let kind = if status.is_client_error() {
+            "client"
+        } else {
+            "server"
+        };
+        let mut message = format!(
+            "HTTP status {kind} error ({} {})",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("")
+        )
+        .replace(" )", ")");
         if url::Url::parse(url).is_ok_and(|first| first.origin() != response.url().origin()) {
             message.push_str(" from the location it was redirected to");
         }
@@ -382,6 +394,32 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(refusal_body(response).await, "");
         assert!(started.elapsed() < REFUSAL_BODY_TIMEOUT * 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_never_repeats_the_reason_phrase() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ =
+                stream.write_all(b"HTTP/1.1 403 wdt_secretInReason\r\ncontent-length: 0\r\n\r\n");
+        });
+        let client = http::client_builder().build().unwrap();
+        let failure = fetch(
+            &client,
+            &format!("http://{address}/a"),
+            &RegistryAuth::default(),
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.message, "HTTP status client error (403 Forbidden)");
+        assert!(!failure.retry);
     }
 
     #[tokio::test]
