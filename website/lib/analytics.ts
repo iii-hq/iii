@@ -23,8 +23,12 @@ declare global {
     gtag?: (...args: unknown[]) => void
     posthog?: {
       capture?: (event: string, properties?: Record<string, unknown>) => void
+      setPersonProperties?: (
+        userPropertiesToSet?: Record<string, unknown>,
+        userPropertiesToSetOnce?: Record<string, unknown>,
+      ) => void
     }
-    iiiTrack?: (event: string, params?: AnalyticsParams) => void
+    iiiTrack?: (event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) => void
     iiiLoadGTM?: () => void
     iiiLoadCommonRoomSignals?: () => void
     iiiLoadPostHog?: () => void
@@ -54,10 +58,13 @@ export function writeConsent(value: Consent) {
   }
 }
 
-/** Push a named event to GTM/GA4 and PostHog. Safe no-op without consent. */
-export function track(event: string, params?: AnalyticsParams) {
+/**
+ * Push a named event to GTM/GA4 and PostHog. Safe no-op without consent.
+ * Optional `posthogOnlyParams` are attached solely to `posthog.capture` and never sent to `dataLayer` or GA4.
+ */
+export function track(event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) {
   if (typeof window === 'undefined') return
-  window.iiiTrack?.(event, params)
+  window.iiiTrack?.(event, params, posthogOnlyParams)
 }
 
 /** Shorthand for the site-wide `cta_click` event. */
@@ -97,13 +104,20 @@ export function trackInstallCommandCopy(options: {
   })
 }
 
-/** Track an email signup submission across both GA4 (`generate_lead` + `email_signup_submitted`) and PostHog. */
-export function trackEmailSignup(location: string) {
+/**
+ * Track an email signup submission:
+ * - Attaches `email` to the visitor's PostHog person profile using `$set_once` (never overwrites an existing email).
+ * - Emits a single `email_submit` event across GTM/GA4 (PII-free) and PostHog (with `email` as an event property so
+ *   append-only event history retains every email submitted by a user).
+ */
+export function trackEmailSignup(location: string, email?: string) {
   const params = { form_location: location, method: 'website_email_signup' }
-  track('email_submit', params)
-  track('email_signup_submitted', params)
-  // Emit GA4's standard lead key-event name directly to gtag without duplicating a PostHog event.
-  if (typeof window !== 'undefined' && readConsent() === 'accepted') {
-    window.gtag?.('event', 'generate_lead', { send_to: GA_MEASUREMENT_ID, ...params })
+  if (email && typeof window !== 'undefined' && readConsent() === 'accepted') {
+    try {
+      window.posthog?.setPersonProperties?.(undefined, { email })
+    } catch {
+      // best-effort enrichment
+    }
   }
+  track('email_submit', params, email ? { email } : undefined)
 }
