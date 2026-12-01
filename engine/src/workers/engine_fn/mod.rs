@@ -1488,10 +1488,6 @@ impl EngineFunctionsWorker {
         // calls or binds afterwards -- so getting it wrong here is not a local
         // mistake.
         if crate::protocol::is_blank_namespace(&input.namespace) {
-            // A lease a `Reattach` moved to this connection goes too.
-            if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
-                self.engine.release_worker_names(uuid, None);
-            }
             return FunctionResult::Failure(ErrorBody {
                 code: crate::protocol::INVALID_NAMESPACE.into(),
                 message: format!(
@@ -1506,6 +1502,13 @@ impl EngineFunctionsWorker {
         }
 
         let declared = crate::protocol::effective_namespace(&input.namespace).to_string();
+
+        // From here this call fixes the namespace: the grace timer must not
+        // drain into `default` (or race the claim below) meanwhile. Cancelled
+        // before the namespace is read, so a timer that won first is seen.
+        if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
+            self.engine.cancel_namespace_grace_timer(&uuid);
+        }
 
         // The grace timer fixes a connection to `default` when no
         // `workers::register` arrives in time. If it already fired, the buffered
@@ -1562,17 +1565,20 @@ impl EngineFunctionsWorker {
             self.engine.reject_worker_registration(uuid, conflict).await;
             return FunctionResult::Success(RegisterWorkerResult { success: false });
         }
-        // A lease a `Reattach` moved to this connection under another
-        // `(namespace, name)` than the one it holds now (the grace timer fixed
-        // another namespace, say) is released, so whoever waits for it moves.
-        if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
-            let claimed = worker_name
-                .clone()
-                .filter(|name| {
-                    !name.starts_with(crate::workers::telemetry::collector::CLI_WORKER_NAME_PREFIX)
-                })
-                .map(|name| (namespace.clone(), name));
-            self.engine.release_worker_names(uuid, claimed.as_ref());
+        // A lease a `Reattach` moved to this connection is released, after
+        // the claim, unless it is the one just claimed: the worker came back
+        // under another name (or another namespace), and whoever waits for
+        // the old one moves.
+        if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
+            && let Some(worker) = self.engine.worker_registry.get_worker(&uuid)
+            && let Some(moved) = worker
+                .moved_lease
+                .lock()
+                .expect("moved lease poisoned")
+                .take()
+            && (moved.0 != namespace || worker_name.as_deref() != Some(moved.1.as_str()))
+        {
+            self.engine.release_worker_names(uuid, Some(&moved));
         }
 
         let features_fixed = self.register_worker_metadata(input).await;

@@ -1222,9 +1222,6 @@ impl Engine {
             if !engine.begin_draining(&worker, DEFAULT_NAMESPACE, Some(&still_armed)) {
                 return;
             }
-            // No register came, so no name was claimed: a lease a `Reattach`
-            // moved here is not this connection's to keep.
-            engine.release_worker_names(worker.id, None);
             tokio::spawn(async move {
                 engine.drain_connection(&worker).await;
                 tracing::warn!(
@@ -2667,12 +2664,16 @@ impl Engine {
                 // before the old one is torn down, so a connection waiting
                 // for the name (`worker_name_conflict: wait`) cannot take it
                 // in between and refuse the returning owner.
+                // It stays with this connection until it registers (which
+                // keeps it or lets it go) or goes away.
                 if let Some(worker_name) = self.worker_registry.get_worker_name(&prev) {
                     let key = (self.connection_namespace(&old), worker_name);
                     if let Some(mut owner) = self.worker_name_owners.get_mut(&key)
                         && *owner == prev
                     {
                         *owner = worker.id;
+                        drop(owner);
+                        *worker.moved_lease.lock().expect("moved lease poisoned") = Some(key);
                     }
                 }
                 // Evict FIRST: the old read loop exits at its next poll
@@ -3160,9 +3161,12 @@ impl Engine {
             let third = idle / 3;
             let mut next_ping = tokio::time::Instant::now() + third;
             loop {
+                // The pause first: a pause ends by touching the clock, then
+                // lifting, so an unpaused read sees the touch.
+                let paused = activity.is_paused();
                 let due = activity.last() + idle;
                 let now = tokio::time::Instant::now();
-                if now >= due && !activity.is_paused() {
+                if now >= due && !paused {
                     break;
                 }
                 if now >= next_ping {
@@ -3188,7 +3192,9 @@ impl Engine {
             // Aborting the writer fails the read loop's pending sends to it,
             // so the loop reaches the eviction and runs the cleanup. A loop
             // waiting on another connection's queue gets there once that one
-            // moves or is dropped by its own deadline.
+            // moves or is dropped by its own deadline. A loop waiting on
+            // something else that never returns (an RBAC registration hook
+            // with no answer) is never cleaned up: its name stays held.
             writer.abort();
             worker.evict.notify_one();
         })
@@ -3720,11 +3726,10 @@ impl Engine {
             if !waits {
                 return Err(conflict);
             }
-            // The grace timer must not drain the queued registrations into
-            // `default` while this connection waits for its name. If it
-            // already did (a register later than the grace period), they are
-            // registered: waiting would only hold the name back, so refuse.
-            self.cancel_namespace_grace_timer(&worker_id);
+            // The register cancelled the grace timer before it came here. If
+            // the timer had already drained (a register later than the grace
+            // period), the queued registrations are registered: waiting would
+            // only hold the name back, so refuse.
             if self.already_fixed_namespace(&worker_id).is_some() {
                 return Err(conflict);
             }
@@ -3746,13 +3751,13 @@ impl Engine {
         }
     }
 
-    /// Releases the worker-name leases `worker_id` holds, but `keep`, and
-    /// wakes the connections waiting for a name. A lease a racing restart
-    /// already took over names another owner and is left alone.
-    pub(crate) fn release_worker_names(&self, worker_id: Uuid, keep: Option<&(String, String)>) {
+    /// Releases the worker-name leases `worker_id` holds (only `only`, when
+    /// given) and wakes the connections waiting for a name. A lease a racing
+    /// restart already took over names another owner and is left alone.
+    pub(crate) fn release_worker_names(&self, worker_id: Uuid, only: Option<&(String, String)>) {
         let mut released = false;
         self.worker_name_owners.retain(|key, owner| {
-            let release = *owner == worker_id && Some(key) != keep;
+            let release = *owner == worker_id && only.is_none_or(|only| only == key);
             released |= release;
             !release
         });
