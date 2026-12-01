@@ -5,6 +5,7 @@ import { usePathname } from 'next/navigation'
 import { Fragment, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { IconCopy, IconTerminal, IconTickSquare } from '@/components/icons/iconly'
+import { detectInstallCommandType, trackInstallCommandCopy } from '@/lib/analytics'
 import { cn } from '@/lib/utils'
 
 type Target = { root: HTMLElement; tile: HTMLElement; copy: HTMLElement }
@@ -73,6 +74,14 @@ function RecipeCopy({ root }: { root: HTMLElement }) {
       .join('\n')
     try {
       await navigator.clipboard.writeText(text)
+      const commandType = detectInstallCommandType(text)
+      if (commandType) {
+        trackInstallCommandCopy({
+          commandType,
+          location: `docs:${window.location.pathname}`,
+          method: 'button',
+        })
+      }
       setCopied(true)
       window.setTimeout(() => setCopied(false), 2000)
     } catch {
