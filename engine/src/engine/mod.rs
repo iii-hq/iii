@@ -2666,15 +2666,23 @@ impl Engine {
                 // in between and refuse the returning owner.
                 // It stays with this connection until it registers (which
                 // keeps it or lets it go) or goes away.
-                if let Some(worker_name) = self.worker_registry.get_worker_name(&prev) {
-                    let key = (self.connection_namespace(&old), worker_name);
-                    if let Some(mut owner) = self.worker_name_owners.get_mut(&key)
-                        && *owner == prev
-                    {
-                        *owner = worker.id;
-                        drop(owner);
-                        *worker.moved_lease.lock().expect("moved lease poisoned") = Some(key);
-                    }
+                // A previous connection with no name yet may hold one an
+                // earlier `Reattach` moved to it.
+                let key = match self.worker_registry.get_worker_name(&prev) {
+                    Some(worker_name) => Some((self.connection_namespace(&old), worker_name)),
+                    None => old
+                        .moved_lease
+                        .lock()
+                        .expect("moved lease poisoned")
+                        .clone(),
+                };
+                if let Some(key) = key
+                    && let Some(mut owner) = self.worker_name_owners.get_mut(&key)
+                    && *owner == prev
+                {
+                    *owner = worker.id;
+                    drop(owner);
+                    *worker.moved_lease.lock().expect("moved lease poisoned") = Some(key);
                 }
                 // Evict FIRST: the old read loop exits at its next poll
                 // (biased select checks eviction before draining more
@@ -3744,9 +3752,11 @@ impl Engine {
                 );
             }
             let mut waiter_done = waiter.cleanup_done.subscribe();
+            // A waiter already gone must not claim on a release that came with it.
             tokio::select! {
-                _ = released => {}
+                biased;
                 _ = waiter_done.wait_for(|done| *done) => return Err(conflict),
+                _ = released => {}
             }
         }
     }
