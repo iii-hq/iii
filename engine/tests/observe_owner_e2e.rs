@@ -1868,6 +1868,18 @@ async fn disconnecting_a_blocked_returning_worker_releases_the_next_one() {
     );
 
     let first = Client::connect_with(t.port, "first", true, Some(first_identity)).await;
+    // A `Reattach` moves the observers once the worker holds its name, after
+    // its register: wait for it, so the second worker returns behind it.
+    assert!(
+        eventually(|| {
+            t.engine
+                .observers
+                .get_info(&t.engine, None, "obs-blocking-worker")
+                .is_ok_and(|info| info.worker.worker_id == first.worker_id.to_string())
+        })
+        .await,
+        "the first worker takes its observer back"
+    );
     let mut second = Client::connect_with(t.port, "second", true, Some(second_identity)).await;
     second.register_function("sink::second").await;
     registered(&t.engine, "default", "sink::second").await;
