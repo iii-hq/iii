@@ -102,7 +102,7 @@ pub enum ResolveError {
 /// a `408` or a `429`. The answer is returned whatever its status: what it means is the
 /// caller's to read. `client` must come from [`http::client_builder`].
 pub async fn resolve(
-    client: &reqwest::Client,
+    client: &http::Client,
     endpoint: &str,
     request: &ResolveRequest<'_>,
     auth: &RegistryAuth,
@@ -121,7 +121,7 @@ pub async fn resolve(
     for attempt in 1..RESOLVE_ATTEMPTS {
         let result = send().await;
         let should_retry = match &result {
-            Err(SendError::Http(_)) => true,
+            Err(SendError::Http(_) | SendError::Timeout(_)) => true,
             Err(SendError::Redirect(_)) => false,
             Ok(response) => {
                 let status = response.status();
@@ -153,7 +153,7 @@ pub const CI_HEADER: &str = "x-iii-ci";
 /// The client artifact fetches go through: the same `iii/<version>` user agent as a resolve,
 /// and [`CI_HEADER`] on every request when `ci`. It follows no redirect itself: [`http::send`]
 /// does, deciding at each hop whether the token may go along.
-pub fn download_client(ci: bool) -> reqwest::Result<reqwest::Client> {
+pub fn download_client(ci: bool) -> reqwest::Result<http::Client> {
     let mut builder = http::client_builder().timeout(DOWNLOAD_TIMEOUT);
     if ci {
         let mut headers = reqwest::header::HeaderMap::new();
@@ -208,7 +208,7 @@ pub struct Fetched {
 /// may; any other status, or an attempt that ran out the whole [`DOWNLOAD_TIMEOUT`], will not.
 /// `headers_timeout` is how long the response headers may take.
 pub async fn fetch(
-    client: &reqwest::Client,
+    client: &http::Client,
     url: &str,
     auth: &RegistryAuth,
     headers_timeout: Duration,

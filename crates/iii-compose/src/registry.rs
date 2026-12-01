@@ -2455,14 +2455,14 @@ async fn download_and_extract(
 }
 
 /// The client artefact fetches go through: see [`iii_registry::artifact::download_client`].
-fn artifact_client(ci: bool) -> reqwest::Result<reqwest::Client> {
+fn artifact_client(ci: bool) -> reqwest::Result<iii_registry::http::Client> {
     iii_registry::artifact::download_client(ci)
 }
 
 /// One GET of an artefact for `container`, its progress reported as it arrives: see
 /// [`iii_registry::artifact::fetch`].
 async fn fetch_artifact(
-    client: &reqwest::Client,
+    client: &iii_registry::http::Client,
     container: &str,
     url: &str,
     auth: &RegistryAuth,

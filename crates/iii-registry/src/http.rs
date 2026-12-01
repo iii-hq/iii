@@ -13,6 +13,8 @@
 //! request without it. A URL taken from a lock is untrusted in the same way: it is only ever
 //! matched against the registry's origin, never trusted for its own host.
 
+use std::time::Duration;
+
 use reqwest::{
     Method, StatusCode,
     header::{AUTHORIZATION, HeaderValue, LOCATION},
@@ -452,6 +454,8 @@ pub fn insecure(origin: &RegistryOrigin, subcommand: &str) -> Explained {
 pub enum SendError {
     Http(reqwest::Error),
     Redirect(String),
+    /// The client's timeout ran out across the redirect hops, before the last one was sent.
+    Timeout(Duration),
 }
 
 /// `url` for a message: its origin and path, never its user, query or fragment. A presigned URL
@@ -488,7 +492,7 @@ fn describe_hop(url: &url::Url, first: &url::Url) -> String {
 
 impl SendError {
     pub fn is_timeout(&self) -> bool {
-        matches!(self, Self::Http(error) if error.is_timeout())
+        matches!(self, Self::Timeout(_)) || matches!(self, Self::Http(error) if error.is_timeout())
     }
 }
 
@@ -497,28 +501,95 @@ impl std::fmt::Display for SendError {
         match self {
             Self::Http(error) => error.fmt(f),
             Self::Redirect(message) => f.write_str(message),
+            Self::Timeout(timeout) => write!(
+                f,
+                "operation timed out: no answer within {}s, redirects included",
+                timeout.as_secs_f32()
+            ),
         }
     }
 }
 
 /// The client every registry request goes through: redirects are followed by [`send`], never by
-/// reqwest.
-pub fn client_builder() -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    match crate::host_version() {
-        Some(version) => builder.user_agent(format!("iii/{version}")),
-        None => builder,
+/// reqwest. It holds two: one that honours the system's proxy settings, for everything but plain
+/// `http` carrying a token, and one that connects directly, for that. Plain `http` carries a
+/// token only to the loopback interface, and a proxy that does not exclude loopback would
+/// otherwise receive it in clear and could pass it on.
+#[derive(Debug, Clone)]
+pub struct Client {
+    proxied: reqwest::Client,
+    direct: reqwest::Client,
+    timeout: Option<Duration>,
+}
+
+impl Client {
+    /// The client a hop to `url` goes through.
+    fn for_hop(&self, url: &url::Url, carries_token: bool) -> &reqwest::Client {
+        if carries_token && url.scheme() == "http" {
+            &self.direct
+        } else {
+            &self.proxied
+        }
     }
+}
+
+/// Builds a [`Client`]: what a [`reqwest::ClientBuilder`] would take, applied to both of its
+/// clients.
+#[derive(Debug, Default)]
+pub struct ClientBuilder {
+    timeout: Option<Duration>,
+    headers: Option<reqwest::header::HeaderMap>,
+}
+
+impl ClientBuilder {
+    /// How long one [`send`] may take in all, every redirect hop and the final answer's body
+    /// included.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Headers every request carries.
+    pub fn default_headers(mut self, headers: reqwest::header::HeaderMap) -> Self {
+        self.headers = Some(headers);
+        self
+    }
+
+    pub fn build(self) -> reqwest::Result<Client> {
+        let base = || {
+            let mut builder =
+                reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            if let Some(version) = crate::host_version() {
+                builder = builder.user_agent(format!("iii/{version}"));
+            }
+            if let Some(headers) = &self.headers {
+                builder = builder.default_headers(headers.clone());
+            }
+            builder
+        };
+        Ok(Client {
+            proxied: base().build()?,
+            direct: base().no_proxy().build()?,
+            timeout: self.timeout,
+        })
+    }
+}
+
+/// Starts a [`Client`].
+pub fn client_builder() -> ClientBuilder {
+    ClientBuilder::default()
 }
 
 /// Sends `method url` with the `json` body, following redirects itself. Each hop carries the
 /// token only when [`RegistryAuth::token_for`] allows its URL. `client` must not follow
-/// redirects ([`client_builder`]).
+/// redirects ([`client_builder`]). The client's timeout bounds the whole exchange: one deadline
+/// runs from the first hop through the final answer's body. A URL that carries credentials of its
+/// own (`user:password@`) is refused at any hop, since reqwest would send them as Basic auth.
 ///
 /// As browsers and reqwest do, `303` (and `301`/`302` after a `POST`) continue as a `GET` without
 /// the body; `307` and `308` repeat the method and body.
 pub async fn send(
-    client: &reqwest::Client,
+    client: &Client,
     method: Method,
     url: &str,
     json: Option<&serde_json::Value>,
@@ -529,12 +600,36 @@ pub async fn send(
     let first = url.clone();
     let mut method = method;
     let mut json = json;
+    let deadline = client
+        .timeout
+        .map(|timeout| (tokio::time::Instant::now() + timeout, timeout));
     for _ in 0..=MAX_REDIRECTS {
-        let mut request = client.request(method.clone(), url.clone());
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(SendError::Redirect(if url == first {
+                "the URL carries a user name or password, which iii never sends".to_string()
+            } else {
+                format!(
+                    "{} redirected to a URL that carries a user name or password, which iii \
+                     never sends",
+                    describe_hop(&url, &first)
+                )
+            }));
+        }
+        let token = auth.token_for(&url);
+        let mut request = client
+            .for_hop(&url, token.is_some())
+            .request(method.clone(), url.clone());
+        if let Some((deadline, timeout)) = deadline {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(SendError::Timeout(timeout));
+            }
+            request = request.timeout(left);
+        }
         if let Some(body) = json {
             request = request.json(body);
         }
-        if let Some(token) = auth.token_for(&url) {
+        if let Some(token) = token {
             let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
                 .map_err(|_| SendError::Redirect("the registry token is not a header".into()))?;
             value.set_sensitive(true);
@@ -1139,5 +1234,183 @@ mod tests {
             !text.contains("secret") && !text.contains("presigned"),
             "{text}"
         );
+    }
+
+    /// Run by [`a_proxy_never_receives_a_loopback_token`] in a child process whose environment
+    /// names a proxy: the proxy variables are read when a client is built, and setting them in
+    /// this process would reach every test running beside it.
+    #[tokio::test]
+    #[ignore = "run by a_proxy_never_receives_a_loopback_token"]
+    async fn proxy_probe() {
+        let Ok(registry) = std::env::var("III_TEST_PROXY_PROBE_REGISTRY") else {
+            return;
+        };
+        let client = client_builder().build().unwrap();
+        let response = send(
+            &client,
+            Method::GET,
+            &format!("{registry}/tokens/self"),
+            None,
+            &auth_for(&registry),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // A host outside the loopback interface, with no token, still goes through the proxy.
+        let response = send(
+            &client,
+            Method::GET,
+            "http://registry.invalid/elsewhere",
+            None,
+            &auth_for(&registry),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn a_proxy_never_receives_a_loopback_token() {
+        let proxy = MockServer::start().await;
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&proxy)
+            .await;
+        let registry = MockServer::start().await;
+        Mock::given(matchers::path("/tokens/self"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&registry)
+            .await;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "http::tests::proxy_probe",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("III_TEST_PROXY_PROBE_REGISTRY", registry.uri());
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            child.env(name, proxy.uri());
+        }
+        for name in [
+            "NO_PROXY",
+            "no_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "REQUEST_METHOD",
+        ] {
+            child.env_remove(name);
+        }
+        let output = tokio::task::spawn_blocking(move || child.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = proxy.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].url.path(), "/elsewhere");
+        assert_eq!(authorization(&requests[0]), None);
+        assert_eq!(
+            authorization(&registry.received_requests().await.unwrap()[0]).as_deref(),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_url_with_credentials_is_refused_at_any_hop() {
+        let registry = MockServer::start().await;
+        let with_user = registry.uri().replace("http://", "http://user:pass@");
+        Mock::given(matchers::path("/tokens/self"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{with_user}/tokens/elsewhere")),
+            )
+            .mount(&registry)
+            .await;
+        Mock::given(matchers::path("/plain"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/tokens/ok"))
+            .mount(&registry)
+            .await;
+        Mock::given(matchers::path("/tokens/ok"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&registry)
+            .await;
+        let client = client_builder().build().unwrap();
+        let auth = auth_for(&registry.uri());
+
+        let error = send(
+            &client,
+            Method::GET,
+            &format!("{}/tokens/self", registry.uri()),
+            None,
+            &auth,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("user name or password"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("pass@"), "{error}");
+        let error = send(&client, Method::GET, &format!("{with_user}/x"), None, &auth)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("user name or password"),
+            "{error}"
+        );
+        // Only the first request went out: no hop to a URL with credentials.
+        assert_eq!(registry.received_requests().await.unwrap().len(), 1);
+
+        // An ordinary redirect still works.
+        let response = send(
+            &client,
+            Method::GET,
+            &format!("{}/plain", registry.uri()),
+            None,
+            &auth,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn one_deadline_covers_every_redirect_hop() {
+        let registry = MockServer::start().await;
+        let delay = Duration::from_millis(300);
+        Mock::given(matchers::path("/first"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "/second")
+                    .set_delay(delay),
+            )
+            .mount(&registry)
+            .await;
+        Mock::given(matchers::path("/second"))
+            .respond_with(ResponseTemplate::new(200).set_delay(delay))
+            .mount(&registry)
+            .await;
+        let auth = auth_for(&registry.uri());
+        let url = format!("{}/first", registry.uri());
+
+        // Each hop fits in the timeout; the two together do not.
+        let client = client_builder().timeout(delay * 3 / 2).build().unwrap();
+        let error = send(&client, Method::GET, &url, None, &auth)
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout(), "{error:?}");
+
+        // A timeout that covers both hops lets the redirect through.
+        let client = client_builder().timeout(delay * 4).build().unwrap();
+        let response = send(&client, Method::GET, &url, None, &auth).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }
