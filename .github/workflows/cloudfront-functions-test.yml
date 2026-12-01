@@ -18,10 +18,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Run CloudFront Function unit tests
-        run: node --test infra/terraform/website/cloudfront_functions/redirects.test.js
+        run: node --test infra/terraform/website/cloudfront_functions/*.test.js

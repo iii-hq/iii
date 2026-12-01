@@ -97,3 +97,21 @@ variable "manage_www_records" {
   type        = bool
   default     = true
 }
+
+variable "posthog_proxy_domain" {
+  description = "IPv4-only first-party subdomain for the PostHog reverse proxy"
+  type        = string
+  default     = "e.iii.dev"
+}
+
+variable "posthog_api_origin" {
+  description = "PostHog ingestion/API origin hostname"
+  type        = string
+  default     = "us.i.posthog.com"
+}
+
+variable "posthog_assets_origin" {
+  description = "PostHog static assets origin hostname"
+  type        = string
+  default     = "us-assets.i.posthog.com"
+}
