@@ -23,4 +23,4 @@ jobs:
           node-version: '22'
 
       - name: Run CloudFront Function unit tests
-        run: node --test infra/terraform/website/cloudfront_functions/*.test.js
+        run: node --test infra/terraform/website/cloudfront_functions/redirects.test.js

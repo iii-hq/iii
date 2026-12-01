@@ -1,66 +1,6 @@
 # IPv4-only CloudFront reverse proxy for PostHog (e.iii.dev).
-# Follows PostHog's AWS CloudFront reverse proxy configuration with IPv6
-# disabled (is_ipv6_enabled = false, Route53 A alias only, no AAAA) so browser
+# IPv6 is disabled (is_ipv6_enabled = false, Route53 A alias only) so browser
 # events share the same IPv4 space as CLI/engine telemetry.
-
-resource "aws_acm_certificate" "posthog_proxy" {
-  domain_name       = var.posthog_proxy_domain
-  validation_method = "DNS"
-
-  lifecycle {
-    create_before_destroy = true
-  }
-}
-
-resource "aws_route53_record" "posthog_proxy_cert_validation" {
-  for_each = {
-    for dvo in aws_acm_certificate.posthog_proxy.domain_validation_options : dvo.domain_name => {
-      name   = dvo.resource_record_name
-      record = dvo.resource_record_value
-      type   = dvo.resource_record_type
-    }
-  }
-
-  zone_id         = data.aws_route53_zone.iii_dev.zone_id
-  name            = each.value.name
-  type            = each.value.type
-  records         = [each.value.record]
-  ttl             = 60
-  allow_overwrite = true
-}
-
-resource "aws_acm_certificate_validation" "posthog_proxy" {
-  certificate_arn         = aws_acm_certificate.posthog_proxy.arn
-  validation_record_fqdns = [for record in aws_route53_record.posthog_proxy_cert_validation : record.fqdn]
-}
-
-resource "aws_cloudfront_cache_policy" "posthog_proxy" {
-  name        = "iii-website-prod-posthog-cache"
-  comment     = "Cache policy for PostHog reverse proxy (Origin + Authorization headers, all query strings, no cookies)"
-  default_ttl = 86400
-  max_ttl     = 31536000
-  min_ttl     = 0
-
-  parameters_in_cache_key_and_forwarded_to_origin {
-    enable_accept_encoding_brotli = true
-    enable_accept_encoding_gzip   = true
-
-    cookies_config {
-      cookie_behavior = "none"
-    }
-
-    headers_config {
-      header_behavior = "whitelist"
-      headers {
-        items = ["Origin", "Authorization"]
-      }
-    }
-
-    query_strings_config {
-      query_string_behavior = "all"
-    }
-  }
-}
 
 resource "aws_cloudfront_origin_request_policy" "posthog_proxy" {
   name    = "iii-website-prod-posthog-origin-request"
@@ -82,15 +22,11 @@ resource "aws_cloudfront_origin_request_policy" "posthog_proxy" {
   }
 }
 
-resource "aws_cloudfront_function" "posthog_authorization" {
-  name    = "iii-website-prod-posthog-authorization"
-  runtime = "cloudfront-js-2.0"
-  comment = "viewer-request (e.iii.dev): keep only PostHog Bearer ph[csx]_ authorization tokens"
-  publish = true
-  code    = file("${path.module}/cloudfront_functions/posthog_authorization.js")
-}
-
 locals {
+  posthog_origins = {
+    posthog-api    = var.posthog_api_origin
+    posthog-assets = var.posthog_assets_origin
+  }
   response_headers_cors_preflight_security_id = "eaab4381-ed33-4a86-88ca-d9558dc6cd63" # CORS-with-preflight-and-SecurityHeadersPolicy
 }
 
@@ -103,31 +39,20 @@ resource "aws_cloudfront_distribution" "posthog_proxy" {
 
   aliases = [var.posthog_proxy_domain]
 
-  origin {
-    origin_id   = "posthog-api"
-    domain_name = var.posthog_api_origin
+  dynamic "origin" {
+    for_each = local.posthog_origins
+    content {
+      origin_id   = origin.key
+      domain_name = origin.value
 
-    custom_origin_config {
-      http_port                = 80
-      https_port               = 443
-      origin_protocol_policy   = "https-only"
-      origin_ssl_protocols     = ["TLSv1.2"]
-      origin_keepalive_timeout = 5
-      origin_read_timeout      = 30
-    }
-  }
-
-  origin {
-    origin_id   = "posthog-assets"
-    domain_name = var.posthog_assets_origin
-
-    custom_origin_config {
-      http_port                = 80
-      https_port               = 443
-      origin_protocol_policy   = "https-only"
-      origin_ssl_protocols     = ["TLSv1.2"]
-      origin_keepalive_timeout = 5
-      origin_read_timeout      = 30
+      custom_origin_config {
+        http_port                = 80
+        https_port               = 443
+        origin_protocol_policy   = "https-only"
+        origin_ssl_protocols     = ["TLSv1.2"]
+        origin_keepalive_timeout = 5
+        origin_read_timeout      = 30
+      }
     }
   }
 
@@ -138,53 +63,28 @@ resource "aws_cloudfront_distribution" "posthog_proxy" {
     cached_methods         = ["GET", "HEAD", "OPTIONS"]
     compress               = true
 
-    cache_policy_id          = aws_cloudfront_cache_policy.posthog_proxy.id
+    cache_policy_id          = local.cache_policy_disabled_id
     origin_request_policy_id = aws_cloudfront_origin_request_policy.posthog_proxy.id
-
-    function_association {
-      event_type   = "viewer-request"
-      function_arn = aws_cloudfront_function.posthog_authorization.arn
-    }
   }
 
-  ordered_cache_behavior {
-    path_pattern           = "/static/*"
-    target_origin_id       = "posthog-assets"
-    viewer_protocol_policy = "redirect-to-https"
-    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
-    cached_methods         = ["GET", "HEAD", "OPTIONS"]
-    compress               = true
+  dynamic "ordered_cache_behavior" {
+    for_each = ["/static/*", "/array/*"]
+    content {
+      path_pattern           = ordered_cache_behavior.value
+      target_origin_id       = "posthog-assets"
+      viewer_protocol_policy = "redirect-to-https"
+      allowed_methods        = ["GET", "HEAD", "OPTIONS"]
+      cached_methods         = ["GET", "HEAD", "OPTIONS"]
+      compress               = true
 
-    cache_policy_id            = aws_cloudfront_cache_policy.posthog_proxy.id
-    origin_request_policy_id   = aws_cloudfront_origin_request_policy.posthog_proxy.id
-    response_headers_policy_id = local.response_headers_cors_preflight_security_id
-
-    function_association {
-      event_type   = "viewer-request"
-      function_arn = aws_cloudfront_function.posthog_authorization.arn
-    }
-  }
-
-  ordered_cache_behavior {
-    path_pattern           = "/array/*"
-    target_origin_id       = "posthog-assets"
-    viewer_protocol_policy = "redirect-to-https"
-    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
-    cached_methods         = ["GET", "HEAD", "OPTIONS"]
-    compress               = true
-
-    cache_policy_id            = aws_cloudfront_cache_policy.posthog_proxy.id
-    origin_request_policy_id   = aws_cloudfront_origin_request_policy.posthog_proxy.id
-    response_headers_policy_id = local.response_headers_cors_preflight_security_id
-
-    function_association {
-      event_type   = "viewer-request"
-      function_arn = aws_cloudfront_function.posthog_authorization.arn
+      cache_policy_id            = local.cache_policy_optimized_id
+      origin_request_policy_id   = aws_cloudfront_origin_request_policy.posthog_proxy.id
+      response_headers_policy_id = local.response_headers_cors_preflight_security_id
     }
   }
 
   viewer_certificate {
-    acm_certificate_arn      = aws_acm_certificate_validation.posthog_proxy.certificate_arn
+    acm_certificate_arn      = aws_acm_certificate_validation.site.certificate_arn
     ssl_support_method       = "sni-only"
     minimum_protocol_version = "TLSv1.2_2021"
   }
