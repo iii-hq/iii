@@ -1219,6 +1219,79 @@ async fn the_observing_worker_reattaches_within_the_grace_period() {
     assert_eq!(fires(&t, "obs-reattach"), 2);
 }
 
+fn observing(t: &TestEngine, id: &str) -> Option<String> {
+    info(t, id).map(|info| info.worker.worker_id.to_string())
+}
+
+/// A watcher that observed, left, and was replaced under its worker name (a
+/// frozen process dropped by `idle_timeout_ms`, later resumed). Returns its
+/// previous identity, the replacement, and the hosts to keep connected.
+async fn replaced_watcher(t: &TestEngine) -> (Uuid, String, Client, [Client; 2]) {
+    let orders = host(t, "orders", true, &["orders::create"]).await;
+    let sink = host(t, "sink", true, &["sink::orders"]).await;
+    let mut watcher = connect(t, "watcher", true).await;
+    watcher
+        .observe_active(observer(
+            "obs-away",
+            json!({ "function_id": "orders::create" }),
+            "sink::orders",
+        ))
+        .await;
+    let (previous, token) = (watcher.worker_id, watcher.reattach_token.clone());
+    watcher.disconnect().await;
+    assert!(eventually(|| state(t, "obs-away") == Some(ObserverState::Suspended)).await);
+    let replacement = connect(t, "watcher", true).await;
+    (previous, token, replacement, [orders, sink])
+}
+
+/// The worker that comes back is refused its name, and its `Reattach` does
+/// not take the observers back: they stay with the connection that left
+/// until the grace period ends.
+#[tokio::test]
+async fn a_reattach_refused_its_worker_name_takes_no_observers_back() {
+    let t = spawn_engine(ObserversConfig::default()).await;
+    let (previous, token, _replacement, _hosts) = replaced_watcher(&t).await;
+
+    let mut back = Client::connect_with(t.port, "watcher", true, Some((previous, token))).await;
+    back.expect("the name refused", |f| f["type"] == "registrationrejected")
+        .await;
+    assert_eq!(state(&t, "obs-away"), Some(ObserverState::Suspended));
+    assert_eq!(observing(&t, "obs-away"), Some(previous.to_string()));
+}
+
+/// With `worker_name_conflict: wait` the worker that comes back waits for
+/// its name without its observers, and takes them with the name when the
+/// replacement leaves.
+#[tokio::test]
+async fn a_reattach_waiting_for_its_worker_name_takes_the_observers_with_it() {
+    let t = spawn(Setup {
+        worker_manager: Some(json!({ "worker_name_conflict": "wait" })),
+        ..Setup::default()
+    })
+    .await;
+    let (previous, token, replacement, _hosts) = replaced_watcher(&t).await;
+
+    let mut back = Client::connect_with(t.port, "watcher", true, Some((previous, token))).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!back.has_seen(|f| f["type"] == "registrationrejected"));
+    assert_eq!(state(&t, "obs-away"), Some(ObserverState::Suspended));
+    assert_eq!(observing(&t, "obs-away"), Some(previous.to_string()));
+
+    replacement.disconnect().await;
+    let id = back.worker_id;
+    assert!(
+        eventually(|| t.engine.worker_registry.get_worker_name(&id).as_deref() == Some("watcher"))
+            .await,
+        "the waiting worker takes the name"
+    );
+    assert!(
+        eventually(|| state(&t, "obs-away") == Some(ObserverState::Active)
+            && observing(&t, "obs-away") == Some(id.to_string()))
+        .await,
+        "and its observers with it"
+    );
+}
+
 #[tokio::test]
 async fn the_grace_period_ends_in_disposal() {
     let t = spawn_engine(ObserversConfig {

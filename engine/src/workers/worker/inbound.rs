@@ -114,8 +114,63 @@ pub(crate) struct InboundReader<R> {
     message: Option<MessageState>,
     closed: bool,
     ended: bool,
+    activity: std::sync::Arc<Activity>,
     #[cfg(test)]
     peak_buffered: usize,
+}
+
+/// When bytes last arrived from the peer: any read counts, a part of a large
+/// message included, so a slow upload is not mistaken for a silent peer.
+/// While the engine itself holds the connection's read loop (a `Reattach`
+/// waiting for the connection it retires), the time does not count.
+pub(crate) struct Activity {
+    start: tokio::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+    paused: std::sync::atomic::AtomicU32,
+}
+
+impl Activity {
+    pub(crate) fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+            paused: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    pub(crate) fn touch(&self) {
+        let ms = self.start.elapsed().as_millis() as u64;
+        self.last_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn last(&self) -> tokio::time::Instant {
+        self.start
+            + std::time::Duration::from_millis(
+                self.last_ms.load(std::sync::atomic::Ordering::Relaxed),
+            )
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// Stops the clock until the guard drops; the drop counts as activity.
+    pub(crate) fn pause(&self) -> ActivityPause<'_> {
+        self.paused
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ActivityPause(self)
+    }
+}
+
+pub(crate) struct ActivityPause<'a>(&'a Activity);
+
+impl Drop for ActivityPause<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0
+            .paused
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// The frame being read.
@@ -157,9 +212,15 @@ where
             message: None,
             closed: false,
             ended: false,
+            activity: std::sync::Arc::new(Activity::new()),
             #[cfg(test)]
             peak_buffered: 0,
         }
+    }
+
+    /// When the peer last sent bytes; shared, for a watchdog.
+    pub(crate) fn activity(&self) -> std::sync::Arc<Activity> {
+        self.activity.clone()
     }
 
     /// The next message or control frame, `None` once the connection has
@@ -201,7 +262,7 @@ where
                         ProtocolError::ResetWithoutClosingHandshake,
                     )));
                 }
-                Ok(_) => {}
+                Ok(_) => self.activity.touch(),
                 Err(error) => {
                     self.ended = true;
                     return Some(Err(Error::Io(error)));
