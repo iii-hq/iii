@@ -495,15 +495,7 @@ impl EffectsState {
     /// Appends one JSON line for a routed call, with what the called function
     /// declared.
     pub fn record_call(&self, call: &RecordedCall<'_>) {
-        let Some(events) = &self.events else {
-            return;
-        };
-        let ts_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let line = json!({
-            "ts_ms": ts_ms,
+        self.record(json!({
             "kind": "call",
             "invocation_id": call.invocation_id,
             "function_id": call.function_id,
@@ -513,10 +505,33 @@ impl EffectsState {
             "caller_worker": call.caller_worker,
             "caller_function": call.caller_function,
             "origin": call.origin,
-        });
+        }));
+    }
+
+    /// Appends one JSON line for a registered function, with what it declared.
+    /// A tester reads it to know the effects of a function that no case called.
+    pub fn record_registration(&self, namespace: &str, function_id: &str, worker: &str) {
+        self.record(json!({
+            "kind": "register",
+            "function_id": function_id,
+            "namespace": namespace,
+            "worker": worker,
+            "declared": self.declared(namespace, function_id),
+        }));
+    }
+
+    fn record(&self, mut line: Value) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        line["ts_ms"] = json!(ts_ms);
         use std::io::Write;
         if let Err(error) = writeln!(lock(events), "{line}") {
-            tracing::warn!(%error, "effects: cannot write a call to the events file");
+            tracing::warn!(%error, "effects: cannot write to the events file");
         }
     }
 

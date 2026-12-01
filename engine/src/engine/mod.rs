@@ -2506,6 +2506,14 @@ impl Engine {
                         .ok()
                 });
                 self.effects.set_declared(&namespace, &reg_id, declared);
+                if self.effects.records() {
+                    let worker_name = self
+                        .worker_registry
+                        .get_worker_name(&worker.id)
+                        .unwrap_or_else(|| worker.id.to_string());
+                    self.effects
+                        .record_registration(&namespace, &reg_id, &worker_name);
+                }
 
                 if let Some(invocation) = invocation {
                     let Some(http_module) = self
