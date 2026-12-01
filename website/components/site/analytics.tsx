@@ -18,13 +18,14 @@ const GTM_FORWARDED_RE =
 // 1. Pushes `{ event, ...params }` to `dataLayer` so existing GTM Custom Event triggers fire.
 // 2. Calls `gtag('event', name, { send_to: GA_MEASUREMENT_ID, ...params })` for events not already
 //    forwarded by GTM tag #39 so every custom event lands in GA4 exactly once (with session UTMs attached).
-// 3. Calls `posthog.capture(name, params)` so custom events also appear in PostHog funnels and breakdowns.
+// 3. Calls `posthog.capture(name, { ...params, ...posthogOnlyParams })` so PostHog receives both shared params and
+//    any PostHog-only properties (e.g. `email` on `email_submit`) without ever sending PII to GA4/dataLayer.
 const loaders = `(function(){
 var K=${JSON.stringify(CONSENT_KEY)},G=${JSON.stringify(GA_MEASUREMENT_ID)},F=${GTM_FORWARDED_RE};
 function ok(){try{return localStorage.getItem(K)==="accepted"}catch(e){return false}}
 window.dataLayer=window.dataLayer||[];
 window.gtag=window.gtag||function(){window.dataLayer.push(arguments)};
-window.iiiTrack=function(n,p){if(!ok())return;var o={event:n},c={};if(p)for(var k in p)if(Object.prototype.hasOwnProperty.call(p,k)&&p[k]!==undefined){o[k]=p[k];c[k]=p[k]}window.dataLayer.push(o);if(!F.test(n)){try{window.gtag("event",n,Object.assign({send_to:G},c))}catch(_){}}try{if(window.posthog&&typeof window.posthog.capture==="function")window.posthog.capture(n,c)}catch(_){}};
+window.iiiTrack=function(n,p,ph){if(!ok())return;var o={event:n},c={};if(p)for(var k in p)if(Object.prototype.hasOwnProperty.call(p,k)&&p[k]!==undefined){o[k]=p[k];c[k]=p[k]}window.dataLayer.push(o);if(!F.test(n)){try{window.gtag("event",n,Object.assign({send_to:G},c))}catch(_){}}try{if(window.posthog&&typeof window.posthog.capture==="function"){var pc=Object.assign({},c);if(ph)for(var j in ph)if(Object.prototype.hasOwnProperty.call(ph,j)&&ph[j]!==undefined)pc[j]=ph[j];window.posthog.capture(n,pc)}}catch(_){}};
 window.iiiLoadGTM=function(){if(window.__iiiGTMLoaded||!ok())return;window.__iiiGTMLoaded=true;
 window.dataLayer.push({"gtm.start":Date.now(),event:"gtm.js"});
 var s=document.createElement("script");s.async=true;s.src="https://www.googletagmanager.com/gtm.js?id=${GTM_ID}";document.head.appendChild(s)};

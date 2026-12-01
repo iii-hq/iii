@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { detectInstallCommandType } from "../lib/analytics"
+import { CONSENT_KEY, detectInstallCommandType, trackEmailSignup } from "../lib/analytics"
 
 test("detectInstallCommandType recognizes the standard curl installer", () => {
   assert.equal(detectInstallCommandType("curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh"), "curl")
@@ -50,4 +50,45 @@ test("detectInstallCommandType ignores standalone non-install commands and unrel
   assert.equal(detectInstallCommandType("iii compose --up"), null)
   assert.equal(detectInstallCommandType("iii call math::add a=2 b=3"), null)
   assert.equal(detectInstallCommandType("npm install iii-sdk"), null)
+})
+
+test("trackEmailSignup keeps email PostHog-only (event property + $set_once) and out of shared/GA params", () => {
+  const tracked: Array<{ event: string; params: unknown; posthogOnly: unknown }> = []
+  const setPersonCalls: Array<{ set: unknown; setOnce: unknown }> = []
+
+  const origWindow = globalThis.window
+  const origStorage = globalThis.localStorage
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: { getItem: (key: string) => (key === CONSENT_KEY ? "accepted" : null) },
+    })
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        iiiTrack: (event: string, params?: unknown, posthogOnly?: unknown) => {
+          tracked.push({ event, params, posthogOnly })
+        },
+        posthog: {
+          setPersonProperties: (set?: unknown, setOnce?: unknown) => {
+            setPersonCalls.push({ set, setOnce })
+          },
+        },
+      },
+    })
+
+    trackEmailSignup("hero", "dev@acme.io")
+
+    assert.deepEqual(setPersonCalls, [{ set: undefined, setOnce: { email: "dev@acme.io" } }])
+    assert.deepEqual(tracked, [
+      {
+        event: "email_submit",
+        params: { form_location: "hero", method: "website_email_signup" },
+        posthogOnly: { email: "dev@acme.io" },
+      },
+    ])
+  } finally {
+    Object.defineProperty(globalThis, "window", { configurable: true, value: origWindow })
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: origStorage })
+  }
 })
