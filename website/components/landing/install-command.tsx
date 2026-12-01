@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from 'motion/react'
 import { type CSSProperties, useId, useState } from 'react'
 
 import { IconCopy, IconTerminal, IconTickSquare } from '@/components/icons/iconly'
+import { detectInstallCommandType, trackInstallCommandCopy } from '@/lib/analytics'
 import type { CodeLine, CodeToken } from '@/lib/highlight'
 import { duration, easeOut, spring } from '@/lib/motion'
 import { cn } from '@/lib/utils'
@@ -25,6 +26,8 @@ export type InstallTab = {
 
 type InstallCommandProps = {
   tabs: InstallTab[]
+  /** Surface identifier reported on `install_command_copied` (defaults to `hero`). */
+  location?: string
   className?: string
 }
 
@@ -48,7 +51,7 @@ function toWords(tokens: CodeLine): CodeToken[][] {
  * install path from iii.dev/docs/install, and one copy control; the selected path's commands sit underneath as
  * prompted (`$`, `PS>` for PowerShell), Shiki-highlighted lines. Nothing else: the command is the whole message.
  */
-export function InstallCommand({ tabs, className }: InstallCommandProps) {
+export function InstallCommand({ tabs, location = 'hero', className }: InstallCommandProps) {
   const id = useId()
   const [activeId, setActiveId] = useState(tabs[0]?.id)
   const [copied, setCopied] = useState(false)
@@ -66,12 +69,17 @@ export function InstallCommand({ tabs, className }: InstallCommandProps) {
       () => false,
     )
     if (!written) return
+    trackInstallCommandCopy({
+      commandType: detectInstallCommandType(text) ?? 'unknown',
+      location,
+      method: 'button',
+    })
     setCopied(true)
     window.setTimeout(() => setCopied(false), 2000)
   }
 
   return (
-    <div className={cn('relative w-full min-w-0', className)}>
+    <div data-copy-location={location} className={cn('relative w-full min-w-0', className)}>
       {/* A faint pool of the hero accent under the card, so it reads as the lit object on the page. */}
       <div aria-hidden className="-inset-x-8 -top-6 -bottom-10 -z-10 pointer-events-none absolute" />
       <div className="overflow-hidden rounded-2xl border bg-card text-left shadow-[0_1px_0_0_oklch(1_0_0/6%)_inset,0_24px_60px_-28px_oklch(0_0_0/70%)]">
