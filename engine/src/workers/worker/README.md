@@ -46,6 +46,9 @@ engine:
 | `host` | string | Host to bind. Defaults to `0.0.0.0`. |
 | `middleware_function_id` | string | Function ID invoked before every worker call on this listener. Receives `MiddlewareFunctionInput`; the middleware is responsible for invoking the target function and returning its result. Works with or without RBAC. |
 | `rbac` | RbacConfig | RBAC block. When present, the listener applies role-based access control to every connection. |
+| `handshake_timeout_ms` | integer | Deadline for an accepted connection to complete the WebSocket upgrade. Defaults to `10000`. |
+| `idle_timeout_ms` | integer | A worker session that sends nothing for this long is closed and cleaned up like a disconnect, freeing its worker name, functions and observers. The engine pings a session quiet for a third of it, so a client that answers pings stays. Defaults to `60000`; `0` turns it off; otherwise at least `1000`. |
+| `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. `wait` applies to a register that arrives within `registration_namespace_grace_ms`. |
 
 ## Multiple Listeners
 

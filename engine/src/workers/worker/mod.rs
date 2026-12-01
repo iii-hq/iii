@@ -165,6 +165,9 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 /// engine after the same 60 s without a frame.
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000;
 
+/// The shortest [`WorkerManagerConfig::idle_timeout_ms`] accepted, `0` aside.
+pub const MIN_IDLE_TIMEOUT_MS: u64 = 1_000;
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, JsonSchema)]
 pub struct CreateChannelInput {
     /// Maximum number of pending messages buffered between writer and reader.
@@ -197,7 +200,8 @@ pub struct WorkerManagerConfig {
     /// A worker session that sends no frame (data, ping or pong) for this
     /// many milliseconds is closed and cleaned up like a disconnect, freeing
     /// its worker name and functions. The engine pings a session quiet for a
-    /// third of it, so a peer that answers pings stays. `0` turns it off.
+    /// third of it, so a peer that answers pings stays. `0` turns it off;
+    /// otherwise at least [`MIN_IDLE_TIMEOUT_MS`].
     #[serde(default = "default_idle_timeout_ms")]
     pub idle_timeout_ms: u64,
     /// What `engine::workers::register` does when another live connection
@@ -272,6 +276,14 @@ impl Worker for WorkerManager {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        // Below this a ping cannot round-trip reliably, and every worker would
+        // be dropped and reconnect in a loop.
+        if config.idle_timeout_ms != 0 && config.idle_timeout_ms < MIN_IDLE_TIMEOUT_MS {
+            anyhow::bail!(
+                "iii-worker-manager idle_timeout_ms is {}: use 0 (off) or at least {MIN_IDLE_TIMEOUT_MS}",
+                config.idle_timeout_ms
+            );
+        }
 
         Ok(Box::new(WorkerManager {
             engine,
