@@ -126,10 +126,11 @@ and column of the problem, never the file's content. `III_REGISTRY_TOKEN`, set w
 it (see above), gets around it for `https://api.workers.iii.dev` only.
 
 Fix the line the error names, or move the file aside and sign in again. Moving it drops the tokens
-saved for other registries, so sign in to those again too:
+saved for other registries, so sign in to those again too. The backup gets a name of its own, so it
+never replaces one an earlier recovery left:
 
 ```bash
-mv ~/.iii/credentials.toml ~/.iii/credentials.toml.bak
+mv ~/.iii/credentials.toml ~/.iii/credentials.toml.bak-$(date +%s)
 iii registry login
 ```
 

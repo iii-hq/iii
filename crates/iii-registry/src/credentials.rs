@@ -315,7 +315,7 @@ impl CredentialsError {
                 kind,
                 owner,
                 ..
-            } => Some(write_fix(path, *step, *kind, owner)),
+            } => Some(write_fix(path, *step, *kind, owner, recovery)),
             Self::LinkedFile { path, target } => Some(link_fix(path, target, recovery)),
             Self::NoHomeDirectory => Some(format!(
                 "Set HOME to your home directory, or give Compose a token through {TOKEN_ENV} in \
@@ -412,16 +412,12 @@ fn write_fix(
     step: WriteStep,
     kind: std::io::ErrorKind,
     owner: &Option<Ownership>,
+    recovery: Recovery<'_>,
 ) -> String {
     use std::io::ErrorKind;
     let quoted = commands::quote(path);
     if kind == ErrorKind::ReadOnlyFilesystem {
-        return format!(
-            "{} is on a read-only file system, so no token can be saved on this machine. Give \
-             Compose the token through {TOKEN_ENV} in the environment of the process that runs it \
-             instead.",
-            path.display()
-        );
+        return read_only_fix(path, recovery);
     }
     if step == WriteStep::NotADirectory {
         return format!(
@@ -445,6 +441,31 @@ fn write_fix(
             commands::inspect(&quoted)
         ),
     }
+}
+
+/// The fix for a credentials directory on a read-only file system. Only making it writable lets
+/// the command itself save or remove a token. [`TOKEN_ENV`] is no way to do either: it is offered
+/// only as a way for Compose to reach the default registry meanwhile, the one registry it covers.
+fn read_only_fix(path: &Path, recovery: Recovery<'_>) -> String {
+    let (command, action) = match recovery {
+        Recovery::SignIn(command) | Recovery::LoginAgain(command) => (command, "saved"),
+        Recovery::SignOut(command) => (command, "removed"),
+    };
+    let mut text = format!(
+        "{} is on a read-only file system, so no token can be {action} on this machine. Make it \
+         writable, then run `{command}` again.",
+        path.display()
+    );
+    // `registry_command` adds `--registry` for any registry but the default one.
+    let default_registry = !command.contains("--registry");
+    if default_registry && !matches!(recovery, Recovery::SignOut(_)) {
+        text.push_str(&format!(
+            " Meanwhile, Compose can take the token for {} from {TOKEN_ENV} in the environment \
+             of the process that runs it; that saves nothing.",
+            DEFAULT_REGISTRY
+        ));
+    }
+    text
 }
 
 fn capitalize(text: &str) -> String {
@@ -497,10 +518,25 @@ pub mod commands {
         }
     }
 
+    /// Where [`move_aside`] puts `path`: `<path>.bak`, or `<path>.bak.<n>` for the first `n` that
+    /// names nothing yet. A backup an earlier recovery left can hold the tokens of other
+    /// registries, so the command never moves a file over it.
+    pub fn backup_path(path: &Path) -> std::path::PathBuf {
+        let mut base = path.as_os_str().to_os_string();
+        base.push(".bak");
+        let mut candidate = std::path::PathBuf::from(&base);
+        let mut n = 1_u32;
+        while candidate.symlink_metadata().is_ok() {
+            let mut name = base.clone();
+            name.push(format!(".{n}"));
+            candidate = std::path::PathBuf::from(name);
+            n += 1;
+        }
+        candidate
+    }
+
     fn backup(path: &Path) -> String {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(".bak");
-        quote(Path::new(&name))
+        quote(&backup_path(path))
     }
 
     pub fn move_aside(path: &Path) -> String {
@@ -1992,9 +2028,10 @@ mod tests {
         assert!(
             fix.contains(&format!(
                 "`nano +3 {shown}`. Or move the file aside and sign in again, which drops the \
-                 tokens saved for every other registry (sign in to those again too): `mv {shown} \
-                 {shown}.bak && iii registry login`.",
-                shown = path.display()
+                 tokens saved for every other registry (sign in to those again too): `{aside} \
+                 && iii registry login`.",
+                shown = commands::quote(&path),
+                aside = commands::move_aside(&path)
             )),
             "{fix}"
         );
@@ -2074,7 +2111,13 @@ mod tests {
                 fix.contains(&format!("`{}`", commands::edit(&path, line))),
                 "{fix}"
             );
-            assert!(fix.contains(".bak && iii registry login`"), "{fix}");
+            assert!(
+                fix.contains(&format!(
+                    "`{} && iii registry login`",
+                    commands::move_aside(&path)
+                )),
+                "{fix}"
+            );
             assert_quotes_nothing(&message);
             assert_quotes_nothing(&fix);
         }
@@ -2272,11 +2315,12 @@ mod tests {
         assert_eq!(
             error.fix(LOGIN).unwrap(),
             format!(
-                "Save the token in {shown} itself (`nano +1 {shown}`), or remove the link (what \
-                 it points to is not touched) and run `iii registry login` again, for a file of \
-                 this machine's own: `rm {path} && iii registry login`.",
+                "Save the token in {shown} itself (`{edit}`), or remove the link (what it points \
+                 to is not touched) and run `iii registry login` again, for a file of this \
+                 machine's own: `{remove} && iii registry login`.",
                 shown = shown.display(),
-                path = path.display()
+                edit = commands::edit(&shown, 1),
+                remove = commands::remove(&path)
             )
         );
         assert_eq!(store.check_writable(), Err(error));
@@ -2289,11 +2333,12 @@ mod tests {
         assert_eq!(
             error.fix(Recovery::SignOut("iii registry logout")).unwrap(),
             format!(
-                "Remove the token from {shown} itself (`nano +1 {shown}`), or remove the link \
-                 (what it points to is not touched), which signs you out of every registry it \
-                 holds: `rm {path}`.",
+                "Remove the token from {shown} itself (`{edit}`), or remove the link (what it \
+                 points to is not touched), which signs you out of every registry it holds: \
+                 `{remove}`.",
                 shown = shown.display(),
-                path = path.display()
+                edit = commands::edit(&shown, 1),
+                remove = commands::remove(&path)
             )
         );
         // Nothing to remove needs no write, so the link is no obstacle.
@@ -2330,7 +2375,10 @@ mod tests {
         );
         let fix = error.fix(LOGIN).unwrap();
         assert!(
-            fix.contains(&format!("`rm {} && iii registry login`", path.display())),
+            fix.contains(&format!(
+                "`{} && iii registry login`",
+                commands::remove(&path)
+            )),
             "{fix}"
         );
         // Saving would write through the link; it refuses instead.
@@ -2387,8 +2435,8 @@ mod tests {
         let fix = error.fix(LOGIN).unwrap();
         assert!(
             fix.starts_with(&format!(
-                "Let yourself read it: `chmod 600 {}`. Or move the file aside",
-                path.display()
+                "Let yourself read it: `{}`. Or move the file aside",
+                commands::owner_only(&path)
             )),
             "{fix}"
         );
@@ -2553,8 +2601,8 @@ mod tests {
         assert_eq!(
             error.fix(LOGIN).unwrap(),
             format!(
-                "Give yourself access to it, then run the command again: `chmod u+rwx {}`.",
-                dir.display()
+                "Give yourself access to it, then run the command again: `{}`.",
+                commands::owner_access(&dir)
             )
         );
     }
@@ -2583,11 +2631,28 @@ mod tests {
         assert_eq!(
             error.fix(LOGIN).unwrap(),
             format!(
-                "Move it aside, then run the command again: `mv {shown} {shown}.bak`.",
-                shown = dir.display()
+                "Move it aside, then run the command again: `{}`.",
+                commands::move_aside(&dir)
             )
         );
         assert_eq!(std::fs::read_to_string(&dir).unwrap(), "not a directory");
+    }
+
+    #[test]
+    fn moving_aside_never_replaces_an_earlier_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        let first = commands::backup_path(&path);
+        assert_eq!(first, dir.path().join("credentials.toml.bak"));
+        std::fs::write(&first, "earlier").unwrap();
+        let second = commands::backup_path(&path);
+        assert_eq!(second, dir.path().join("credentials.toml.bak.1"));
+        assert!(commands::move_aside(&path).ends_with(&commands::quote(&second)));
+        std::fs::write(&second, "earlier still").unwrap();
+        assert_eq!(
+            commands::backup_path(&path),
+            dir.path().join("credentials.toml.bak.2")
+        );
     }
 
     #[test]
@@ -2601,7 +2666,22 @@ mod tests {
         };
         let fix = error.fix(LOGIN).unwrap();
         assert!(fix.contains("read-only file system"), "{fix}");
+        assert!(fix.contains("run `iii registry login` again"), "{fix}");
         assert!(fix.contains(TOKEN_ENV), "{fix}");
+
+        // Another registry: the variable does not reach it.
+        let other = error
+            .fix(Recovery::LoginAgain(
+                "iii registry login --registry https://registry.example",
+            ))
+            .unwrap();
+        assert!(other.contains("Make it writable"), "{other}");
+        assert!(!other.contains(TOKEN_ENV), "{other}");
+
+        // A logout: the variable removes nothing.
+        let logout = error.fix(Recovery::SignOut("iii registry logout")).unwrap();
+        assert!(logout.contains("no token can be removed"), "{logout}");
+        assert!(!logout.contains(TOKEN_ENV), "{logout}");
     }
 
     #[test]
