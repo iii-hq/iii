@@ -24,6 +24,9 @@ pub const EFFECTS_ORIGIN_UNKNOWN: &str = "EFFECTS_ORIGIN_UNKNOWN";
 
 /// The file with the tier definitions. The prototype reads it at start-up.
 pub const TIERS_FILE_ENV: &str = "III_TIERS_FILE";
+/// A file that gets one JSON line per routed call. A tester reads it to learn
+/// what a function did through other functions.
+pub const EVENTS_FILE_ENV: &str = "III_EFFECTS_EVENTS_FILE";
 
 // ---------- what a function declares ----------
 
@@ -374,6 +377,22 @@ pub struct EffectsState {
     declared: Mutex<HashMap<(String, String), Effects>>,
     /// Worker id -> the tier name the worker sent.
     worker_tiers: Mutex<HashMap<String, String>>,
+    /// The record of routed calls, when `III_EFFECTS_EVENTS_FILE` names a file.
+    events: Option<Mutex<std::fs::File>>,
+}
+
+/// One routed call, as the engine writes it to the record.
+pub struct RecordedCall<'a> {
+    pub invocation_id: &'a str,
+    pub function_id: &'a str,
+    pub namespace: &'a str,
+    pub payload: &'a Value,
+    /// The worker that made the call, from its connection.
+    pub caller_worker: &'a str,
+    /// The function that made the call, as its SDK says it.
+    pub caller_function: Option<&'a str>,
+    /// The invocation that entered through the engine and led to this call.
+    pub origin: Option<&'a str>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -426,6 +445,20 @@ impl EffectsState {
     /// Reads the tier definitions from the file named in `III_TIERS_FILE`.
     /// No variable: no tiers, and the engine tests nothing.
     pub fn from_env() -> Self {
+        let mut state = Self::tiers_from_env();
+        state.events = std::env::var(EVENTS_FILE_ENV).ok().and_then(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|error| tracing::error!(file = %path, %error, "effects: cannot open the events file"))
+                .ok()
+                .map(Mutex::new)
+        });
+        state
+    }
+
+    fn tiers_from_env() -> Self {
         let Ok(path) = std::env::var(TIERS_FILE_ENV) else {
             return Self::default();
         };
@@ -454,6 +487,39 @@ impl EffectsState {
     }
 
     /// No tier is defined: the engine tests nothing.
+    /// Whether the engine records each routed call.
+    pub fn records(&self) -> bool {
+        self.events.is_some()
+    }
+
+    /// Appends one JSON line for a routed call, with what the called function
+    /// declared.
+    pub fn record_call(&self, call: &RecordedCall<'_>) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let line = json!({
+            "ts_ms": ts_ms,
+            "kind": "call",
+            "invocation_id": call.invocation_id,
+            "function_id": call.function_id,
+            "namespace": call.namespace,
+            "payload": call.payload,
+            "declared": self.declared(call.namespace, call.function_id),
+            "caller_worker": call.caller_worker,
+            "caller_function": call.caller_function,
+            "origin": call.origin,
+        });
+        use std::io::Write;
+        if let Err(error) = writeln!(lock(events), "{line}") {
+            tracing::warn!(%error, "effects: cannot write a call to the events file");
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         !self.tiers.is_empty()
     }

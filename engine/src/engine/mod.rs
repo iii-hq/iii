@@ -1006,6 +1006,32 @@ impl Engine {
                 let mut invocation_id = invocation_id;
                 let mut _chain_guard = None;
                 let namespace_of_function: &str = resolved_namespace;
+                // The record of routed calls, for a tester. It does not need tiers.
+                if self.effects.records()
+                    && self
+                        .function_owners
+                        .contains_key(&(namespace_of_function.to_string(), function_id.to_string()))
+                {
+                    let id = invocation_id.get_or_insert_with(Uuid::new_v4).to_string();
+                    let caller_worker = self
+                        .worker_registry
+                        .get_worker_name(&worker.id)
+                        .unwrap_or_else(|| worker.id.to_string());
+                    let caller = caller.as_deref();
+                    self.effects.record_call(&crate::effects::RecordedCall {
+                        invocation_id: &id,
+                        function_id,
+                        namespace: namespace_of_function,
+                        payload: &body,
+                        caller_worker: &caller_worker,
+                        caller_function: caller.and_then(|c| c.function_id.as_deref()),
+                        origin: caller.and_then(|c| {
+                            c.routed_invocation_id
+                                .as_deref()
+                                .or(c.invocation_id.as_deref())
+                        }),
+                    });
+                }
                 if self.effects.enabled()
                     && self
                         .function_owners
