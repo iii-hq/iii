@@ -170,7 +170,8 @@ pub struct FetchFailure {
     pub message: String,
     /// The registry itself answered `401`, with this body.
     pub registry_unauthorized: Option<String>,
-    /// The answer was `404`.
+    /// The registry itself answered `404`. A `404` from storage a redirect led to is not one:
+    /// it says nothing about the registry's view of the artifact or of the token.
     pub not_found: bool,
 }
 
@@ -237,9 +238,10 @@ pub async fn fetch(
             message.push_str(" from the location it was redirected to");
         }
         let mut failure = FetchFailure::new(status.is_server_error(), message);
-        failure.not_found = status == reqwest::StatusCode::NOT_FOUND;
-        if status == reqwest::StatusCode::UNAUTHORIZED && auth.is_registry(response.url()) {
-            failure.registry_unauthorized = Some(response.text().await.unwrap_or_default());
+        let from_registry = auth.is_registry(response.url());
+        failure.not_found = status == reqwest::StatusCode::NOT_FOUND && from_registry;
+        if status == reqwest::StatusCode::UNAUTHORIZED && from_registry {
+            failure.registry_unauthorized = Some(refusal_body(response).await);
         }
         return Err(failure);
     }
@@ -279,6 +281,35 @@ pub async fn fetch(
         sha256: hex::encode(hasher.finalize()),
         downloaded,
     })
+}
+
+/// The most of a refusal's body read for its diagnostic: a registry error is a short JSON object.
+const REFUSAL_BODY_LIMIT: usize = 8 * 1024;
+/// How long a refusal's body may take. The status already arrived; a body that stalls must not
+/// hold the install (and its cache lock) until the whole download budget runs out.
+const REFUSAL_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Up to [`REFUSAL_BODY_LIMIT`] bytes of `response`'s body, read within [`REFUSAL_BODY_TIMEOUT`].
+/// Empty when the read fails or runs out of time, so the caller falls back to its generic
+/// diagnostic.
+async fn refusal_body(mut response: reqwest::Response) -> String {
+    let read = async {
+        let mut bytes = Vec::new();
+        while bytes.len() < REFUSAL_BODY_LIMIT {
+            match response.chunk().await {
+                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(_) => return None,
+            }
+        }
+        bytes.truncate(REFUSAL_BODY_LIMIT);
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    tokio::time::timeout(REFUSAL_BODY_TIMEOUT, read)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -326,5 +357,43 @@ mod tests {
             error,
             ResolveError::Unsupported(UnsupportedKind(ArtifactKind::App))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_body_that_stalls_falls_back_to_nothing() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            // The headers promise 100 bytes; the body stalls after a few.
+            let _ = stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 100\r\n\r\npartial");
+            std::thread::sleep(REFUSAL_BODY_TIMEOUT * 4);
+        });
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(refusal_body(response).await, "");
+        assert!(started.elapsed() < REFUSAL_BODY_TIMEOUT * 2);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_body_is_capped() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("x".repeat(100_000)))
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let response = client.get(server.uri()).send().await.unwrap();
+        assert_eq!(refusal_body(response).await.len(), REFUSAL_BODY_LIMIT);
     }
 }

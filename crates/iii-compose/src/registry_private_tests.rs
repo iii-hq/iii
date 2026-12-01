@@ -697,6 +697,32 @@ async fn a_download_not_found_for_a_scoped_package_hints_at_access() {
     );
 }
 
+/// A `404` from the storage a download was redirected to is storage's answer: it says nothing
+/// about access to the worker, so no private-worker hint goes with it.
+#[tokio::test]
+async fn a_storage_not_found_after_a_redirect_gives_no_access_hint() {
+    let storage = MockServer::start().await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path("/presigned"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&storage)
+        .await;
+    let (registry, _) = private_registry("@acme/ade", redirect_to(&storage)).await;
+    let cache = tempfile::tempdir().unwrap();
+    let error = with_credentials(
+        &registry,
+        environment_token(),
+        install("ade", "@acme/ade", "1.0.0", cache.path()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "PACKAGE_DOWNLOAD_FAILED");
+    let text = error.to_string();
+    assert!(text.contains("redirected"), "{text}");
+    assert!(!text.contains("private worker"), "{text}");
+}
+
 /// A registry that answers every `/resolve` with "not found".
 async fn empty_registry() -> MockServer {
     let registry = MockServer::start().await;
