@@ -402,6 +402,10 @@ pub struct WorkerConnection {
     /// path runs the connection's cleanup). Shared across clones so the
     /// registry's copy can wake the socket task.
     pub evict: Arc<Notify>,
+    /// The connection's socket writer task, set by `handle_worker`, so
+    /// [`Self::end_session`] can stop it even while it is stuck on a peer
+    /// that stopped reading.
+    pub(crate) writer: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
     /// True once a `handle_worker` read loop services this connection — i.e.
     /// `evict` has a listener whose exit path will run the cleanup. Reattach
     /// uses this to choose between "evict and await the reader's own
@@ -453,6 +457,20 @@ pub struct WorkerConnection {
 pub type PendingReattach = (Uuid, Option<String>);
 
 impl WorkerConnection {
+    /// Ends the session at once: aborts the writer, which fails the read
+    /// loop's pending sends to it, and evicts the connection, so the read loop
+    /// exits and runs the cleanup. A loop waiting on another connection's
+    /// queue gets there once that one moves or is dropped by its own deadline.
+    /// A loop waiting on something else that never returns (an RBAC
+    /// registration hook with no answer) is never cleaned up: its name stays
+    /// held.
+    pub(crate) fn end_session(&self) {
+        if let Some(writer) = self.writer.get() {
+            writer.abort();
+        }
+        self.evict.notify_one();
+    }
+
     pub fn new(channel: mpsc::Sender<Outbound>) -> Self {
         let id = Uuid::new_v4();
         Self {
@@ -479,6 +497,7 @@ impl WorkerConnection {
             receive_sdk_version: Arc::new(StdRwLock::new(None)),
             session: None,
             evict: Arc::new(Notify::new()),
+            writer: Arc::default(),
             has_reader: Arc::new(AtomicBool::new(false)),
             cleanup_claimed: Arc::new(AtomicBool::new(false)),
             cleanup_done: Arc::new(watch::channel(false).0),
@@ -515,6 +534,7 @@ impl WorkerConnection {
             namespace: None,
             session: Some(Arc::new(session)),
             evict: Arc::new(Notify::new()),
+            writer: Arc::default(),
             has_reader: Arc::new(AtomicBool::new(false)),
             cleanup_claimed: Arc::new(AtomicBool::new(false)),
             cleanup_done: Arc::new(watch::channel(false).0),

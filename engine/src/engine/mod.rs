@@ -1353,13 +1353,10 @@ impl Engine {
                             limit_bytes = MAX_WAITING_REGISTRATION_BYTES,
                             "Registrations queued before the worker name was granted passed the limit; closing the connection (worker_name_conflict: wait)"
                         );
-                        // Frees the queue and swallows what follows. The close
-                        // ends the read loop, and its cleanup ends the wait.
+                        // Frees the queue and swallows what follows. Ending the
+                        // session runs its cleanup, which ends the wait.
                         *state = NamespaceState::Aborted(DEFAULT_NAMESPACE.to_string());
-                        let channel = worker.channel.clone();
-                        tokio::spawn(async move {
-                            let _ = channel.send(Outbound::Raw(WsMessage::Close(None))).await;
-                        });
+                        worker.end_session();
                         return true;
                     }
                 }
@@ -3040,6 +3037,7 @@ impl Engine {
                 }
             }
         });
+        let _ = worker.writer.set(writer.abort_handle());
 
         // Mark before registering: from the moment this connection is
         // discoverable, a Reattach targeting it can rely on this read loop
@@ -3082,8 +3080,7 @@ impl Engine {
 
         let mut oversized_warnings = OversizedWarnings::default();
         let mut report_hold = crate::observer::ReportHold::default();
-        let watchdog = idle
-            .map(|idle| self.spawn_idle_watchdog(&worker, peer, idle, ping, writer.abort_handle()));
+        let watchdog = idle.map(|idle| self.spawn_idle_watchdog(&worker, peer, idle, ping));
         loop {
             tokio::select! {
                 // `biased` + eviction first: once a reattaching successor
@@ -3197,7 +3194,6 @@ impl Engine {
         peer: SocketAddr,
         idle: Duration,
         ping: Arc<tokio::sync::Notify>,
-        writer: tokio::task::AbortHandle,
     ) -> tokio::task::JoinHandle<()> {
         let worker = worker.clone();
         // The clock starts now, not at the upgrade: the session's auth may
@@ -3236,14 +3232,7 @@ impl Engine {
                 idle_timeout_ms = idle.as_millis() as u64,
                 "Worker sent nothing within idle_timeout_ms; closing its session"
             );
-            // Aborting the writer fails the read loop's pending sends to it,
-            // so the loop reaches the eviction and runs the cleanup. A loop
-            // waiting on another connection's queue gets there once that one
-            // moves or is dropped by its own deadline. A loop waiting on
-            // something else that never returns (an RBAC registration hook
-            // with no answer) is never cleaned up: its name stays held.
-            writer.abort();
-            worker.evict.notify_one();
+            worker.end_session();
         })
     }
 
@@ -3760,7 +3749,28 @@ impl Engine {
             tokio::pin!(released);
             released.as_mut().enable();
             let conflict = match self.claim_worker_name(namespace, worker_id, worker_name) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    // A connection whose cleanup began may already have
+                    // released its leases: one claimed now would outlive it.
+                    let tearing_down =
+                        self.worker_registry
+                            .get_worker(&worker_id)
+                            .is_none_or(|worker| {
+                                worker
+                                    .cleanup_claimed
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                            });
+                    if !tearing_down {
+                        return Ok(());
+                    }
+                    let key = (namespace.to_string(), worker_name.to_string());
+                    self.release_worker_names(worker_id, Some(&key));
+                    return Err(NamespaceConflict {
+                        namespace: key.0,
+                        name: key.1,
+                        owner_worker_id: String::new(),
+                    });
+                }
                 Err(conflict) => conflict,
             };
             let Some(waiter) = self.worker_registry.get_worker(&worker_id) else {
@@ -4843,20 +4853,83 @@ mod tests {
         assert_eq!(owner(&engine), waiter.id, "the holder keeps its lease");
     }
 
-    /// On a `worker_name_conflict: wait` listener a connection queues at most
-    /// `MAX_WAITING_REGISTRATION_BYTES` before its namespace resolves: past
-    /// that its queue goes, what follows is swallowed, and it is closed. On a
-    /// `reject` listener the grace period bounds the queue instead.
+    /// A waiter whose connection began its cleanup while it waited does not
+    /// keep the name it then claims: the cleanup may have released its leases
+    /// already, so nothing would release this one.
     #[tokio::test]
-    async fn a_waiting_connection_past_the_queue_limit_is_closed() {
-        use super::{MAX_WAITING_REGISTRATION_BYTES, NamespaceState, WsMessage};
+    async fn a_waiter_tearing_down_leaves_no_lease_behind() {
         use crate::workers::worker::{
             WorkerManagerConfig, WorkerNameConflict, rbac_session::Session,
         };
         ensure_default_meter();
         let engine = Arc::new(Engine::new());
         let connect = |conflict: WorkerNameConflict| {
-            let (tx, rx) = mpsc::channel::<Outbound>(8);
+            let (tx, _rx) = mpsc::channel::<Outbound>(8);
+            let mut worker = WorkerConnection::new(tx);
+            worker.session = Some(Arc::new(Session {
+                engine: engine.clone(),
+                config: Arc::new(WorkerManagerConfig {
+                    worker_name_conflict: conflict,
+                    ..WorkerManagerConfig::default()
+                }),
+                ip_address: "127.0.0.1".to_string(),
+                session_id: uuid::Uuid::new_v4(),
+                namespaces: Default::default(),
+                allowed_functions: vec![],
+                forbidden_functions: vec![],
+                allow_function_registration: true,
+                context: json!({}),
+                function_registration_prefix: None,
+            }));
+            engine.worker_registry.register_worker(worker.clone());
+            worker
+        };
+        let holder = connect(WorkerNameConflict::Reject);
+        engine
+            .claim_worker_name("orders", holder.id, "state")
+            .unwrap();
+        let waiter = connect(WorkerNameConflict::Wait);
+        let waiting = {
+            let (engine, id) = (engine.clone(), waiter.id);
+            tokio::spawn(async move {
+                engine
+                    .claim_worker_name_or_wait("orders", id, "state")
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Its cleanup has begun, and has not finished, when the name frees.
+        waiter
+            .cleanup_claimed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        engine.cleanup_worker(&holder).await;
+        waiting
+            .await
+            .unwrap()
+            .expect_err("a connection tearing down does not take the name");
+        assert!(
+            engine
+                .worker_name_owners
+                .get(&("orders".to_string(), "state".to_string()))
+                .is_none(),
+            "no lease left behind"
+        );
+    }
+
+    /// On a `worker_name_conflict: wait` listener a connection queues at most
+    /// `MAX_WAITING_REGISTRATION_BYTES` before its namespace resolves: past
+    /// that its queue goes, what follows is swallowed, and its session ends. On a
+    /// `reject` listener the grace period bounds the queue instead.
+    #[tokio::test]
+    async fn a_waiting_connection_past_the_queue_limit_is_closed() {
+        use super::{MAX_WAITING_REGISTRATION_BYTES, NamespaceState};
+        use crate::workers::worker::{
+            WorkerManagerConfig, WorkerNameConflict, rbac_session::Session,
+        };
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let connect = |conflict: WorkerNameConflict| {
+            let (tx, _rx) = mpsc::channel::<Outbound>(8);
             let mut worker = WorkerConnection::new(tx);
             worker.session = Some(Arc::new(Session {
                 engine: engine.clone(),
@@ -4874,7 +4947,7 @@ mod tests {
                 function_registration_prefix: None,
             }));
             engine.begin_namespace_resolution(&worker);
-            (worker, rx)
+            worker
         };
         let mib: Message = serde_json::from_value(json!({
             "type": "registerfunction",
@@ -4890,7 +4963,7 @@ mod tests {
             };
         let fill = MAX_WAITING_REGISTRATION_BYTES >> 20;
 
-        let (waiter, mut closed) = connect(WorkerNameConflict::Wait);
+        let waiter = connect(WorkerNameConflict::Wait);
         for _ in 0..fill - 1 {
             assert!(engine.buffer_until_namespace_known(&waiter, &mib));
         }
@@ -4901,12 +4974,11 @@ mod tests {
             engine.buffer_until_namespace_known(&waiter, &mib),
             "what follows is swallowed"
         );
-        assert!(matches!(
-            closed.recv().await,
-            Some(Outbound::Raw(WsMessage::Close(None)))
-        ));
+        tokio::time::timeout(Duration::from_secs(1), waiter.evict.notified())
+            .await
+            .expect("the session is ended");
 
-        let (rejecting, _open) = connect(WorkerNameConflict::Reject);
+        let rejecting = connect(WorkerNameConflict::Reject);
         for _ in 0..=fill {
             assert!(engine.buffer_until_namespace_known(&rejecting, &mib));
         }
