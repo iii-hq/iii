@@ -1547,6 +1547,21 @@ impl EngineFunctionsWorker {
         // (`iii-cli:call`) is shared by every invocation of that command and
         // names no worker, so concurrent invocations skip the claim too.
         let worker_name = input.name.clone().and_then(sanitize_worker_text);
+        // A lease a `Reattach` moved to this connection goes, before the claim
+        // (which may wait), unless it is the one this register claims: the
+        // worker came back under another name or namespace, and whoever
+        // waits for the old one moves.
+        if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
+            && let Some(worker) = self.engine.worker_registry.get_worker(&uuid)
+            && let Some(moved) = worker
+                .moved_lease
+                .lock()
+                .expect("moved lease poisoned")
+                .take()
+            && (moved.0 != namespace || worker_name.as_deref() != Some(moved.1.as_str()))
+        {
+            self.engine.release_worker_names(uuid, Some(&moved));
+        }
         if let Some(worker_name) = &worker_name
             && !worker_name
                 .starts_with(crate::workers::telemetry::collector::CLI_WORKER_NAME_PREFIX)
@@ -1565,22 +1580,6 @@ impl EngineFunctionsWorker {
             self.engine.reject_worker_registration(uuid, conflict).await;
             return FunctionResult::Success(RegisterWorkerResult { success: false });
         }
-        // A lease a `Reattach` moved to this connection is released, after
-        // the claim, unless it is the one just claimed: the worker came back
-        // under another name (or another namespace), and whoever waits for
-        // the old one moves.
-        if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
-            && let Some(worker) = self.engine.worker_registry.get_worker(&uuid)
-            && let Some(moved) = worker
-                .moved_lease
-                .lock()
-                .expect("moved lease poisoned")
-                .take()
-            && (moved.0 != namespace || worker_name.as_deref() != Some(moved.1.as_str()))
-        {
-            self.engine.release_worker_names(uuid, Some(&moved));
-        }
-
         let features_fixed = self.register_worker_metadata(input).await;
 
         // Registrations that drained before this connection declared its

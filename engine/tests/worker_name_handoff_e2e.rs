@@ -214,6 +214,84 @@ async fn a_reattach_that_registers_another_name_lets_the_waiter_in() {
     drop(owner);
 }
 
+/// The owner reconnects twice before it registers (its first `Reattach` still
+/// waits for the stuck connection it retires): the name moves on to the
+/// second reconnect, not to the waiter. The second registers only once the
+/// first is gone, so a name the first let go would reach the waiter first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_reattach_before_the_register_keeps_the_name() {
+    let t = spawn(Setup {
+        worker_manager: Some(json!({ "worker_name_conflict": "wait", "idle_timeout_ms": 0 })),
+        namespace_grace_ms: Some(500),
+        ..Setup::default()
+    })
+    .await;
+    let caller = connect(&t, "caller", true).await;
+    let old = unread_worker(&t, "svc", &["svc::run"]).await;
+    let _flood = fill_queue(&t, caller, old.worker_id, "svc::run").await;
+    let _pinger = keep_pinging(old.sink);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let waiter = Client::connect_with(t.port, "svc", true, None).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first = Client::connect_with(
+        t.port,
+        "svc",
+        true,
+        Some((old.worker_id, old.reattach_token.clone())),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let first_id = first.worker_id;
+    let token = first.reattach_token.clone();
+    drop(first);
+    let mut second = Client::open(t.port, "svc").await;
+    second
+        .send(json!({
+            "type": "reattach",
+            "previous_worker_id": first_id.to_string(),
+            "reattach_token": token,
+        }))
+        .await;
+    assert!(
+        within(15, || t
+            .engine
+            .worker_registry
+            .get_worker(&first_id)
+            .is_none())
+        .await,
+        "the first reconnect is retired"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    second.announce(true).await;
+    assert!(
+        within(20, || name_of(&t, &second).as_deref() == Some("svc")).await,
+        "the second reconnect keeps the name"
+    );
+    assert!(!second.has_seen(rejected));
+    assert_eq!(name_of(&t, &waiter), None, "the waiter still waits");
+}
+
+/// The owner comes back under a name another live worker holds: it waits for
+/// that one, and lets its old name go before it does.
+#[tokio::test]
+async fn a_reattach_waiting_for_another_name_lets_its_old_one_go() {
+    let t = engine().await;
+    let owner = connect(&t, "svc", true).await;
+    let _holder = connect(&t, "svc2", true).await;
+    let waiter = Client::connect_with(t.port, "svc", true, None).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let identity = (owner.worker_id, owner.reattach_token.clone());
+    let back = Client::connect_with(t.port, "svc2", true, Some(identity)).await;
+    assert!(
+        eventually(|| name_of(&t, &waiter).as_deref() == Some("svc")).await,
+        "the waiter takes the name the owner left"
+    );
+    assert_eq!(name_of(&t, &back), None, "the owner waits for its new name");
+    drop(owner);
+}
+
 /// A replacement that disconnects while waiting stops waiting: it never takes
 /// the name, and the next worker does once the owner leaves.
 #[tokio::test]
@@ -267,9 +345,11 @@ async fn a_peer_whose_queue_is_full_is_still_dropped() {
 /// The previous connection's read loop never finishes (stuck on a full queue,
 /// with no idle deadline), so its owner's `Reattach` waits the full eviction
 /// timeout. The grace timer of the returning connection fires meanwhile: the
-/// name the `Reattach` moved stays with it, not with the waiter.
+/// name the `Reattach` moved stays with it, not with the waiter. In `default`
+/// only: the timer fixes the connection to `default`, so an owner of a name
+/// in another namespace registers there and lets its old name go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_slow_reattach_keeps_its_name_past_the_grace_period() {
+async fn a_slow_reattach_in_default_keeps_its_name_past_the_grace_period() {
     let t = spawn(Setup {
         worker_manager: Some(json!({ "worker_name_conflict": "wait", "idle_timeout_ms": 0 })),
         namespace_grace_ms: Some(500),
