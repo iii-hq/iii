@@ -442,6 +442,8 @@ pub struct WorkerConnection {
     /// this connection's namespace resolution, which runs after its worker
     /// name is granted.
     pub pending_reattach: Arc<std::sync::Mutex<Option<PendingReattach>>>,
+    /// When the peer last sent bytes (the connection's inbound reader keeps it).
+    pub(crate) activity: Arc<crate::workers::worker::inbound::Activity>,
 }
 
 /// `(previous connection, reattach token)` of a deferred `Reattach`.
@@ -484,6 +486,7 @@ impl WorkerConnection {
             inflight_depths: Arc::default(),
             routed_answers: Arc::new(crate::observer::RoutedAnswers::default()),
             pending_reattach: Arc::default(),
+            activity: Arc::new(crate::workers::worker::inbound::Activity::new()),
         }
     }
 
@@ -523,6 +526,7 @@ impl WorkerConnection {
             inflight_depths: Arc::default(),
             routed_answers: Arc::new(crate::observer::RoutedAnswers::default()),
             pending_reattach: Arc::default(),
+            activity: Arc::new(crate::workers::worker::inbound::Activity::new()),
         }
     }
 

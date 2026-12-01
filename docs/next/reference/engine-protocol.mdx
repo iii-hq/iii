@@ -59,7 +59,8 @@ The connection is bidirectional from that point on: the engine pushes `InvokeFun
 worker, and the worker pushes `InvocationResult`, additional registrations, or unregistrations back.
 
 A connection that sends nothing (no frame, nor part of one) for the listener's `idle_timeout_ms`
-(default `60000`, `0` turns it off, at least `1000` otherwise) is closed and cleaned up like a
+(default `60000`, `0` turns it off, at least `1000` otherwise), counted from when the engine
+accepts its session (after RBAC auth), is closed and cleaned up like a
 disconnect: the engine stops its in-flight invocations and frees its worker name, functions, and
 observers. The engine sends a WebSocket ping to a connection quiet for a third of that time, ahead of
 any queued message, so a client that answers pings (every SDK, and every browser) stays connected
