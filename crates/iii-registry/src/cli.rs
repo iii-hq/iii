@@ -460,9 +460,7 @@ async fn run_login(args: LoginCli) -> i32 {
             );
             print_identity(&done.identity);
             println!("Saved to {}.", done.path.display());
-            println!(
-                "A running Compose daemon uses it from its next operation; nothing needs a restart."
-            );
+            println!("{}", daemon_note(&done.origin));
             if let Some(note) = environment_note(&done) {
                 println!("{note}");
             }
@@ -600,6 +598,22 @@ async fn run_whoami(target: RegistryTarget) -> i32 {
 
 /// What `login` says about `III_REGISTRY_TOKEN` once the token is saved: that the variable wins
 /// over it, or that an invalid one keeps Compose from reaching the registry at all.
+/// What a running Compose daemon does with the token just saved. It rereads the file on its next
+/// registry operation, but for the default registry its own `III_REGISTRY_TOKEN`, which this
+/// shell cannot see, still wins.
+fn daemon_note(origin: &RegistryOrigin) -> String {
+    if *origin == RegistryOrigin::default_registry() {
+        format!(
+            "A running Compose daemon rereads it on its next registry operation, with no \
+             restart, and uses it unless {TOKEN_ENV} is set on the daemon process, which wins."
+        )
+    } else {
+        "A running Compose daemon rereads it on its next registry operation; nothing needs a \
+         restart."
+            .to_string()
+    }
+}
+
 fn environment_note(done: &LoggedIn) -> Option<String> {
     if let Some(reason) = done.environment_invalid {
         return Some(format!(
@@ -713,16 +727,33 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
+/// The most `--token-stdin` reads. A token is far shorter; anything longer is refused whole rather
+/// than cut, since a cut could leave a valid token followed only by whitespace.
+const TOKEN_STDIN_LIMIT: u64 = 64 * 1024;
+
+/// All of `input`, refused when it holds more than `limit` bytes. It reads one byte past the
+/// limit to tell input that ends there from input that goes on.
+fn read_capped(input: impl Read, limit: u64) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    input
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read the token from standard input: {error}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "standard input holds more than {limit} bytes, which is no token: pipe in the token \
+             alone"
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| "the token on standard input is not valid UTF-8".to_string())
+}
+
 /// The token to log in with: standard input with `--token-stdin`, else a hidden prompt on the
 /// terminal. Never an argument.
 fn read_token(args: &LoginCli) -> Result<RegistryToken, String> {
     let text = if args.token_stdin {
-        let mut text = String::new();
-        std::io::stdin()
-            .take(64 * 1024)
-            .read_to_string(&mut text)
-            .map_err(|error| format!("cannot read the token from standard input: {error}"))?;
-        text
+        read_capped(std::io::stdin(), TOKEN_STDIN_LIMIT)?
     } else if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
         let term = console::Term::stderr();
         term.write_str(&format!(
@@ -1469,5 +1500,31 @@ mod tests {
             "https://localhost:4000"
         );
         assert!(registry_origin("https://api.workers.iii.dev/v1").is_err());
+    }
+
+    #[test]
+    fn token_stdin_refuses_input_past_the_cap_instead_of_cutting_it() {
+        let limit = 64;
+        // A valid token, then whitespace up to the cap, then more: cut at the cap, it would pass.
+        let mut input = b"wdt_abcdef".to_vec();
+        input.resize(limit as usize, b' ');
+        input.extend_from_slice(b"second");
+        let error = read_capped(&input[..], limit).unwrap_err();
+        assert!(error.contains("more than 64 bytes"), "{error}");
+
+        let mut exact = b"wdt_abcdef".to_vec();
+        exact.resize(limit as usize, b'\n');
+        assert_eq!(read_capped(&exact[..], limit).unwrap().trim(), "wdt_abcdef");
+        assert_eq!(
+            read_capped(&b"wdt_abcdef\n"[..], limit).unwrap(),
+            "wdt_abcdef\n"
+        );
+    }
+
+    #[test]
+    fn the_daemon_note_names_the_override_only_where_it_applies() {
+        assert!(daemon_note(&RegistryOrigin::default_registry()).contains(TOKEN_ENV));
+        let other = registry_origin("https://registry.example").unwrap();
+        assert!(!daemon_note(&other).contains(TOKEN_ENV));
     }
 }
