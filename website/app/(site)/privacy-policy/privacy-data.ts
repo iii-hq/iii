@@ -24,7 +24,7 @@ You do not need an account to use iii, and we do not require your name or other 
 
 ## iii engine usage telemetry
 
-The iii engine, its command-line tools, and its console send usage telemetry to us. This includes a randomly generated identifier stored on your device; events such as installs, project creation (including the project name and template), onboarding steps, and feature usage; your IP address; and basic environment details such as your operating system and engine version. If you choose to enter your email address in the console, we associate it with that identifier. Usage telemetry does not include your code or the data your applications process.
+The iii engine, its command-line tools, and its console send usage telemetry to us. This includes a machine identifier stored on your device; events such as installs, project creation (including the project name and template), onboarding steps, and feature usage; your IP address; and basic environment details such as your operating system and engine version. If you choose to enter your email address in the console, we associate it with that identifier. Usage telemetry does not include your code or the data your applications process.
 
 You can turn off usage telemetry at any time by setting the \`III_TELEMETRY_ENABLED\` environment variable to \`false\`. It is turned off automatically in CI environments.
 
