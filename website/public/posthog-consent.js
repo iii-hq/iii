@@ -3,6 +3,39 @@
   var POSTHOG_KEY = 'phc_mmRHNXK6hkykVuxVp3JPn7R7sbo3ckSpEZLUKjofCWn6';
   var POSTHOG_HOST = 'https://e.iii.dev';
   var POSTHOG_UI_HOST = 'https://us.posthog.com';
+  // GA4 measurement ID (G-E4G8GW1J2Q) without the `G-` prefix: names the `_ga_<id>` session cookie.
+  var GA_STREAM_COOKIE = '_ga_E4G8GW1J2Q';
+
+  // GA4 identifies a browser by the client ID in the `_ga` cookie (`GA1.1.<random>.<timestamp>`); the BigQuery
+  // export stores the same value as `user_pseudo_id`, and the session number from `_ga_<id>` as the `ga_session_id`
+  // event param. Registering both as PostHog super properties puts them on every website event, so PostHog visitors
+  // can be joined to GA4 users and sessions in the data warehouse. GTM sets these cookies asynchronously after
+  // consent, so the read is retried for a short while; nothing is sent if they never appear.
+  function readGaIds() {
+    var c = document.cookie || '';
+    var client = c.match(/(?:^|;\s*)_ga=GA\d+\.\d+\.(\d+\.\d+)/);
+    var session = c.match(new RegExp('(?:^|;\\s*)' + GA_STREAM_COOKIE + '=GS\\d+\\.\\d+\\.s?(\\d+)'));
+    return { client: client && client[1], session: session && session[1] };
+  }
+
+  function syncGaIds(ph, attemptsLeft) {
+    var ids = readGaIds();
+    var props = {};
+    if (ids.client) props.ga_client_id = ids.client;
+    if (ids.session) props.ga_session_id = ids.session;
+    if (ids.client || ids.session) {
+      try {
+        ph.register(props);
+      } catch (_) {
+        // best-effort enrichment
+      }
+    }
+    if ((!ids.client || !ids.session) && attemptsLeft > 0) {
+      setTimeout(function () {
+        syncGaIds(ph, attemptsLeft - 1);
+      }, 500);
+    }
+  }
 
   window.iiiLoadPostHog = function () {
     if (window.__iiiPostHogLoaded) return;
@@ -65,6 +98,14 @@
       person_profiles: 'identified_only',
       capture_pageview: true,
       capture_pageleave: true,
+      loaded: function (ph) {
+        // Up to ~10s of retries while GTM sets the GA cookies on a first, just-consented visit.
+        syncGaIds(ph, 20);
+        // A new GA session can start while the page stays open; refresh the IDs when the visitor returns to the tab.
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState === 'visible') syncGaIds(ph, 0);
+        });
+      },
       session_recording: {
         // The landing's graphics mutate the DOM every frame: the growing iii
         // graph in the overview, ownership, live demo, story, proof and
