@@ -1030,6 +1030,7 @@ impl Engine {
                                 .as_deref()
                                 .or(c.invocation_id.as_deref())
                         }),
+                        observer: None,
                     });
                 }
                 if self.effects.enabled()
@@ -1628,6 +1629,32 @@ impl Engine {
                     // without an id: the engine drops a refusal of it.
                     let answer = (*invocation_id)
                         .filter(|_| !matches!(action, Some(crate::protocol::CallAction::Void)));
+                    // The record of routed calls, for a tester: a call through
+                    // an observer goes to the observer's target, and it comes
+                    // from the function that the observer observes.
+                    if self.effects.records()
+                        && let Some(observer) = self.observers.get(&activation.observer_id)
+                    {
+                        let id = invocation_id.unwrap_or_else(Uuid::new_v4).to_string();
+                        let caller_worker = self
+                            .worker_registry
+                            .get_worker_name(&worker.id)
+                            .unwrap_or_else(|| worker.id.to_string());
+                        self.effects.record_call(&crate::effects::RecordedCall {
+                            invocation_id: &id,
+                            function_id: &observer.target.1,
+                            namespace: &observer.target.0,
+                            payload: &data,
+                            caller_worker: &caller_worker,
+                            caller_function: Some(&observer.function.1),
+                            origin: caller.as_deref().and_then(|c| {
+                                c.routed_invocation_id
+                                    .as_deref()
+                                    .or(c.invocation_id.as_deref())
+                            }),
+                            observer: Some(&observer.id),
+                        });
+                    }
                     let call = crate::observer::ObserverCall {
                         invocation_id: *invocation_id,
                         data,

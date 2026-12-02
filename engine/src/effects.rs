@@ -393,6 +393,9 @@ pub struct RecordedCall<'a> {
     pub caller_function: Option<&'a str>,
     /// The invocation that entered through the engine and led to this call.
     pub origin: Option<&'a str>,
+    /// The observer that the host called through, for a call through an
+    /// observer: a delivery to the observer's target, not a call of the host.
+    pub observer: Option<&'a str>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -505,6 +508,7 @@ impl EffectsState {
             "caller_worker": call.caller_worker,
             "caller_function": call.caller_function,
             "origin": call.origin,
+            "observer": call.observer,
         }));
     }
 
