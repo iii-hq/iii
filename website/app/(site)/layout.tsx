@@ -5,6 +5,7 @@ import { Geist_Mono, Inter } from 'next/font/google'
 import './globals.css'
 import { AnalyticsHead, AnalyticsNoScript } from '@/components/site/analytics'
 import { CookieBanner } from '@/components/site/cookie-banner'
+import { InstallCopyListener } from '@/components/site/install-copy-listener'
 import { MotionProvider } from '@/components/site/motion-provider'
 import { ThemeProvider } from '@/components/theme-provider'
 import { icons, site } from '@/lib/seo'
@@ -75,6 +76,7 @@ export default function RootLayout({
       </head>
       <body>
         <AnalyticsNoScript />
+        <InstallCopyListener />
         <ThemeProvider>
           <MotionProvider>
             {children}

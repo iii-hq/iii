@@ -1,6 +1,6 @@
 [package]
 name = "iii"
-version = "0.27.0"
+version = "0.28.0-rc.2"
 edition = "2024"
 license = "Elastic-2.0"
 
@@ -153,6 +153,7 @@ iii-clap-docs = { path = "../crates/iii-clap-docs" }
 # `iii compose`: declarative multi-worker lifecycle. Owns its own CLI surface;
 # the engine only mounts the subcommand and delegates.
 iii-compose = { path = "../crates/iii-compose" }
+iii-registry = { path = "../crates/iii-registry" }
 # Operation table and adapter-name rules shared with the sandbox adapters.
 iii-sandbox-contract = { path = "../crates/iii-sandbox-contract" }
 regex = "1"

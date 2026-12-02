@@ -1,4 +1,4 @@
-// GTM, PostHog and Common Room load (after cookie consent) in every production
+// GTM, GA4, PostHog and Common Room load (after cookie consent) in every production
 // build, as they did on the previous site. Set NEXT_PUBLIC_ENABLE_ANALYTICS=false
 // on a preview or demo project to keep its traffic out of the dashboards; `next dev`
 // never loads them unless the variable is set to true.
@@ -10,13 +10,25 @@ export const ANALYTICS_ENABLED =
 /** localStorage key shared with the Astro site (cross-page consent contract). */
 export const CONSENT_KEY = 'iii_cookie_consent'
 
+/** GA4 measurement ID configured on the GTM container (GTM-N8DCTFB8), shared across iii.dev and iii.dev/docs. */
+export const GA_MEASUREMENT_ID = 'G-E4G8GW1J2Q'
+
 export type Consent = 'accepted' | 'rejected'
 
-type Params = Record<string, string | number | boolean | undefined>
+export type AnalyticsParams = Record<string, string | number | boolean | undefined>
 
 declare global {
   interface Window {
-    iiiTrack?: (event: string, params?: Params) => void
+    dataLayer?: unknown[]
+    gtag?: (...args: unknown[]) => void
+    posthog?: {
+      capture?: (event: string, properties?: Record<string, unknown>) => void
+      setPersonProperties?: (
+        userPropertiesToSet?: Record<string, unknown>,
+        userPropertiesToSetOnce?: Record<string, unknown>,
+      ) => void
+    }
+    iiiTrack?: (event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) => void
     iiiLoadGTM?: () => void
     iiiLoadCommonRoomSignals?: () => void
     iiiLoadPostHog?: () => void
@@ -46,13 +58,66 @@ export function writeConsent(value: Consent) {
   }
 }
 
-/** Push a named event to the GTM dataLayer. Safe no-op without consent. */
-export function track(event: string, params?: Params) {
+/**
+ * Push a named event to GTM/GA4 and PostHog. Safe no-op without consent.
+ * Optional `posthogOnlyParams` are attached solely to `posthog.capture` and never sent to `dataLayer` or GA4.
+ */
+export function track(event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) {
   if (typeof window === 'undefined') return
-  window.iiiTrack?.(event, params)
+  window.iiiTrack?.(event, params, posthogOnlyParams)
 }
 
 /** Shorthand for the site-wide `cta_click` event. */
-export function trackCta(id: string, location: string, extra?: Params) {
+export function trackCta(id: string, location: string, extra?: AnalyticsParams) {
   track('cta_click', { cta_id: id, cta_location: location, ...extra })
+}
+
+const INSTALL_COMMAND_RE =
+  /https?:\/\/(?:iii\.dev\/registry\/install\/iii|install\.iii\.dev\/iii)\/[^\s'"`|)]+\.(?:sh|ps1)/i
+
+export type InstallCommandType = 'curl' | 'curl_ci' | 'powershell'
+
+/**
+ * Classify copied text if it contains an iii installer command (single-line or multi-line recipe such as the
+ * without-LLM install flow), or return null for ordinary text and non-install CLI snippets like `iii project init`.
+ * Kept pure so explicit copy buttons (`InstallCommand`, docs blocks) and native clipboard selection (`Cmd+C`) share
+ * one definition.
+ */
+export function detectInstallCommandType(text: string): InstallCommandType | null {
+  const normalized = text.trim()
+  if (!normalized || !INSTALL_COMMAND_RE.test(normalized)) return null
+  if (/\.ps1\b/i.test(normalized) || /\b(?:irm|Invoke-RestMethod)\b/i.test(normalized)) return 'powershell'
+  if (/--non-interactive\b|\bIII_NON_INTERACTIVE\b/.test(normalized)) return 'curl_ci'
+  return 'curl'
+}
+
+/** Track an install command copy from an explicit copy control or a text selection. */
+export function trackInstallCommandCopy(options: {
+  commandType: InstallCommandType
+  location: string
+  method: 'button' | 'selection'
+}) {
+  track('install_command_copied', {
+    command_type: options.commandType,
+    copy_location: options.location,
+    copy_method: options.method,
+  })
+}
+
+/**
+ * Track an email signup submission:
+ * - Attaches `email` to the visitor's PostHog person profile using `$set_once` (never overwrites an existing email).
+ * - Emits a single `email_submit` event across GTM/GA4 (PII-free) and PostHog (with `email` as an event property so
+ *   append-only event history retains every email submitted by a user).
+ */
+export function trackEmailSignup(location: string, email?: string) {
+  const params = { form_location: location, method: 'website_email_signup' }
+  if (email && typeof window !== 'undefined' && readConsent() === 'accepted') {
+    try {
+      window.posthog?.setPersonProperties?.(undefined, { email })
+    } catch {
+      // best-effort enrichment
+    }
+  }
+  track('email_submit', params, email ? { email } : undefined)
 }

@@ -1,7 +1,8 @@
 (function () {
   var STORAGE_KEY = 'iii_cookie_consent';
   var POSTHOG_KEY = 'phc_mmRHNXK6hkykVuxVp3JPn7R7sbo3ckSpEZLUKjofCWn6';
-  var POSTHOG_HOST = 'https://us.i.posthog.com';
+  var POSTHOG_HOST = 'https://e.iii.dev';
+  var POSTHOG_UI_HOST = 'https://us.posthog.com';
 
   window.iiiLoadPostHog = function () {
     if (window.__iiiPostHogLoaded) return;
@@ -60,6 +61,7 @@
 
     posthog.init(POSTHOG_KEY, {
       api_host: POSTHOG_HOST,
+      ui_host: POSTHOG_UI_HOST,
       person_profiles: 'identified_only',
       capture_pageview: true,
       capture_pageleave: true,

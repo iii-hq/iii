@@ -1,6 +1,12 @@
 <div align="center">
 
-# iii
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/favicon-white.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/favicon-black.svg" />
+    <img alt="iii" src="docs/assets/favicon-black.svg" width="80" height="80" />
+  </picture>
+</h1>
 
 **More application. Less infrastructure.**
 
@@ -25,8 +31,6 @@ Connect any functions, agents, APIs, models, browsers, infrastructure, and machi
 [![X](https://img.shields.io/twitter/follow/iiidevs?style=flat&logo=x)](https://x.com/iiidevs)
 
 [Website](https://iii.dev) · [Docs](https://iii.dev/docs) · [Quickstart](https://iii.dev/docs/quickstart) · [Worker registry](https://iii.dev/registry) · [Blog](https://iii.dev/blog) · [Manifesto](https://iii.dev/manifesto)
-
-English | [简体中文](README_zh.md)
 
 </div>
 

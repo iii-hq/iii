@@ -1503,6 +1503,13 @@ impl EngineFunctionsWorker {
 
         let declared = crate::protocol::effective_namespace(&input.namespace).to_string();
 
+        // From here this call fixes the namespace: the grace timer must not
+        // drain into `default` (or race the claim below) meanwhile. Cancelled
+        // before the namespace is read, so a timer that won first is seen.
+        if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
+            self.engine.cancel_namespace_grace_timer(&uuid);
+        }
+
         // The grace timer fixes a connection to `default` when no
         // `workers::register` arrives in time. If it already fired, the buffered
         // functions have drained into that fixed namespace — so a *late*
@@ -1540,11 +1547,29 @@ impl EngineFunctionsWorker {
         // (`iii-cli:call`) is shared by every invocation of that command and
         // names no worker, so concurrent invocations skip the claim too.
         let worker_name = input.name.clone().and_then(sanitize_worker_text);
+        // A lease a `Reattach` moved to this connection goes, before the claim
+        // (which may wait), unless it is the one this register claims: the
+        // worker came back under another name or namespace, and whoever
+        // waits for the old one moves.
+        if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
+            && let Some(worker) = self.engine.worker_registry.get_worker(&uuid)
+            && let Some(moved) = worker
+                .moved_lease
+                .lock()
+                .expect("moved lease poisoned")
+                .take()
+            && (moved.0 != namespace || worker_name.as_deref() != Some(moved.1.as_str()))
+        {
+            self.engine.release_worker_names(uuid, Some(&moved));
+        }
         if let Some(worker_name) = &worker_name
             && !worker_name
                 .starts_with(crate::workers::telemetry::collector::CLI_WORKER_NAME_PREFIX)
             && let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
-            && let Err(conflict) = self.engine.claim_worker_name(&namespace, uuid, worker_name)
+            && let Err(conflict) = self
+                .engine
+                .claim_worker_name_or_wait(&namespace, uuid, worker_name)
+                .await
         {
             // Fatal, unlike a function-id conflict: reject and close. Return
             // before writing any metadata or draining buffered registrations —
@@ -1555,7 +1580,6 @@ impl EngineFunctionsWorker {
             self.engine.reject_worker_registration(uuid, conflict).await;
             return FunctionResult::Success(RegisterWorkerResult { success: false });
         }
-
         let features_fixed = self.register_worker_metadata(input).await;
 
         // Registrations that drained before this connection declared its

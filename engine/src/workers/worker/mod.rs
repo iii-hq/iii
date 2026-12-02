@@ -161,6 +161,13 @@ fn is_large_message_sdk_version(version: &str) -> bool {
 /// milliseconds; the point is bounding it at all (MOT-3967).
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 
+/// Default for [`WorkerManagerConfig::idle_timeout_ms`]: the SDKs drop the
+/// engine after the same 60 s without a frame.
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000;
+
+/// The shortest [`WorkerManagerConfig::idle_timeout_ms`] accepted, `0` aside.
+pub const MIN_IDLE_TIMEOUT_MS: u64 = 1_000;
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, JsonSchema)]
 pub struct CreateChannelInput {
     /// Maximum number of pending messages buffered between writer and reader.
@@ -190,6 +197,32 @@ pub struct WorkerManagerConfig {
     /// are closed and logged instead of leaking the fd (MOT-3967).
     #[serde(default = "default_handshake_timeout_ms")]
     pub handshake_timeout_ms: u64,
+    /// A worker session that sends no frame (data, ping or pong) for this
+    /// many milliseconds is closed and cleaned up like a disconnect, freeing
+    /// its worker name and functions. The engine pings a session quiet for a
+    /// third of it, so a peer that answers pings stays. `0` turns it off;
+    /// otherwise at least [`MIN_IDLE_TIMEOUT_MS`].
+    #[serde(default = "default_idle_timeout_ms")]
+    pub idle_timeout_ms: u64,
+    /// What `engine::workers::register` does when another live connection
+    /// holds the same `(namespace, worker_name)`.
+    #[serde(default)]
+    pub worker_name_conflict: WorkerNameConflict,
+}
+
+/// See [`WorkerManagerConfig::worker_name_conflict`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerNameConflict {
+    /// Refuse the newcomer with `WORKER_NAMESPACE_CONFLICT` and close it.
+    #[default]
+    Reject,
+    /// Keep the newcomer connected and its registrations queued until the
+    /// holder's connection ends, then grant it the name: a replacement started
+    /// while the old instance still drains (or before a frozen one is dropped
+    /// by `idle_timeout_ms`) takes over on its own. A duplicate by mistake
+    /// waits silently, so this is opt-in.
+    Wait,
 }
 
 fn default_port() -> u16 {
@@ -204,6 +237,10 @@ fn default_handshake_timeout_ms() -> u64 {
     DEFAULT_HANDSHAKE_TIMEOUT_MS
 }
 
+fn default_idle_timeout_ms() -> u64 {
+    DEFAULT_IDLE_TIMEOUT_MS
+}
+
 impl Default for WorkerManagerConfig {
     fn default() -> Self {
         Self {
@@ -212,6 +249,8 @@ impl Default for WorkerManagerConfig {
             middleware_function_id: None,
             rbac: None,
             handshake_timeout_ms: default_handshake_timeout_ms(),
+            idle_timeout_ms: default_idle_timeout_ms(),
+            worker_name_conflict: WorkerNameConflict::default(),
         }
     }
 }
@@ -237,6 +276,14 @@ impl Worker for WorkerManager {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        // Below this a ping cannot round-trip reliably, and every worker would
+        // be dropped and reconnect in a loop.
+        if config.idle_timeout_ms != 0 && config.idle_timeout_ms < MIN_IDLE_TIMEOUT_MS {
+            anyhow::bail!(
+                "iii-worker-manager idle_timeout_ms is {}: use 0 (off) or at least {MIN_IDLE_TIMEOUT_MS}",
+                config.idle_timeout_ms
+            );
+        }
 
         Ok(Box::new(WorkerManager {
             engine,

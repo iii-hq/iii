@@ -52,3 +52,13 @@ output "sns_alarms_topic_arn" {
   description = "SNS topic ARN that receives production alarms"
   value       = aws_sns_topic.alarms.arn
 }
+
+output "posthog_proxy_distribution_id" {
+  description = "CloudFront distribution ID for the IPv4-only PostHog reverse proxy (e.iii.dev)"
+  value       = aws_cloudfront_distribution.posthog_proxy.id
+}
+
+output "posthog_proxy_distribution_domain_name" {
+  description = "CloudFront distribution domain for the PostHog reverse proxy"
+  value       = aws_cloudfront_distribution.posthog_proxy.domain_name
+}
