@@ -3,6 +3,33 @@
   var POSTHOG_KEY = 'phc_mmRHNXK6hkykVuxVp3JPn7R7sbo3ckSpEZLUKjofCWn6';
   var POSTHOG_HOST = 'https://e.iii.dev';
   var POSTHOG_UI_HOST = 'https://us.posthog.com';
+  var GA_MEASUREMENT_ID = 'G-E4G8GW1J2Q';
+
+  // Google's supported way to read GA4's identifiers: gtag('get', ...). `client_id` equals `user_pseudo_id` and
+  // `session_id` equals the `ga_session_id` event param in the GA4 BigQuery export. Registering them as PostHog super
+  // properties puts them on every website event, so PostHog visitors can be joined to GA4 users and sessions in the
+  // data warehouse. gtag queues the request until the GA4 tag (loaded by GTM after consent) is ready; if GA never
+  // loads (blocked), the callbacks never fire and nothing is sent.
+  function syncGaIds(ph) {
+    if (typeof window.gtag !== 'function') return;
+    var fields = { client_id: 'ga_client_id', session_id: 'ga_session_id' };
+    Object.keys(fields).forEach(function (field) {
+      try {
+        window.gtag('get', GA_MEASUREMENT_ID, field, function (value) {
+          if (value === undefined || value === null || value === '') return;
+          var props = {};
+          props[fields[field]] = String(value);
+          try {
+            ph.register(props);
+          } catch (_) {
+            // best-effort enrichment
+          }
+        });
+      } catch (_) {
+        // best-effort enrichment
+      }
+    });
+  }
 
   window.iiiLoadPostHog = function () {
     if (window.__iiiPostHogLoaded) return;
@@ -65,6 +92,13 @@
       person_profiles: 'identified_only',
       capture_pageview: true,
       capture_pageleave: true,
+      loaded: function (ph) {
+        syncGaIds(ph);
+        // A new GA session can start while the page stays open; refresh the IDs when the visitor returns to the tab.
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState === 'visible') syncGaIds(ph);
+        });
+      },
       session_recording: {
         // The landing's graphics mutate the DOM every frame: the growing iii
         // graph in the overview, ownership, live demo, story, proof and
