@@ -7,23 +7,34 @@ export const privacy = {
   eyebrow: 'Legal',
   title: 'Privacy policy',
   /** the source's "Last updated" line, surfaced in the page head as well */
-  updated: 'June 2026',
-  lede: 'Motia LLC operates the iii.dev website and the open-source iii engine. This policy explains what information we collect through the website, how we use it, and the choices you have. The iii engine runs on your own infrastructure and does not send your code, data, or project information to us.',
+  updated: 'December 2026',
+  lede: 'Motia LLC operates the iii.dev website and the open-source iii engine. This policy explains what information we collect through the website and through iii engine usage telemetry, how we use it, and the choices you have. The iii engine runs on your own infrastructure and does not send your code or the data your applications process to us.',
 } as const
 
 export const body = `
 ## Information we collect
 
-When you visit the iii.dev website, our hosting and analytics providers record standard log data that your browser sends: your IP address, browser type and version, the pages you view, the date and time of your visit, and similar diagnostics. We use this information in aggregate to operate and improve the site.
+When you visit the iii.dev website, our hosting and analytics providers record standard log data that your browser sends: your IP address, browser type and version, the pages you view, the date and time of your visit, and similar diagnostics. We use this information to operate and improve the site and to understand how visitors find and use iii.
 
-You do not need an account to use iii, and we do not require or collect your name or other contact details to download or run it.
+With your consent, our analytics may also record how you interact with the site's pages (session recordings).
+
+If you sign up for email updates on the website, we collect the email address you provide.
+
+You do not need an account to use iii, and we do not require your name or other contact details to download or run it.
+
+## iii engine usage telemetry
+
+The iii engine, its command-line tools, and its console send usage telemetry to us. This includes a randomly generated identifier stored on your device; events such as installs, project creation (including the project name and template), onboarding steps, and feature usage; your IP address; and basic environment details such as your operating system and engine version. If you choose to enter your email address in the console, we associate it with that identifier. Usage telemetry does not include your code or the data your applications process.
+
+You can turn off usage telemetry at any time by setting the \`III_TELEMETRY_ENABLED\` environment variable to \`false\`. It is turned off automatically in CI environments.
 
 ## Cookies and analytics
 
 Non-essential analytics load only after you accept the cookie banner. You can decline at the banner, or clear your choice in your browser at any time, and these services will not load. We use the following providers:
 
 - **Google Tag Manager:** loads and manages the tags listed below.
-- **PostHog:** product analytics, including page views and aggregate interactions.
+- **Google Analytics 4:** website analytics, including page views and how visitors arrive at the site.
+- **PostHog:** product analytics, including page views and interactions.
 - **Common Room:** measures how visitors find and engage with the site.
 
 ## How we use information
@@ -31,9 +42,11 @@ Non-essential analytics load only after you accept the cookie banner. You can de
 We use the information we collect to:
 
 - Operate, maintain, and secure the iii.dev website and documentation.
-- Understand how visitors find and use the site, in aggregate.
+- Understand how visitors find and use the site and iii, including measuring which channels and campaigns lead to installs and usage.
 - Respond to questions and requests you send us.
 - Detect, prevent, and address technical or security issues.
+
+For these purposes, we may combine information from our analytics providers with engine usage telemetry, for example to understand whether a website visit led to an install.
 
 We do not sell your personal data or use it for advertising.
 
@@ -51,7 +64,7 @@ We use commercially reasonable measures to protect the information we hold. No m
 
 ## Your rights and choices
 
-Depending on where you live, you may have the right to access, correct, or delete the personal information we hold about you, and you can decline analytics at any time through the cookie banner. To make a request, contact us using the details below.
+Depending on where you live, you may have the right to access, correct, or delete the personal information we hold about you, and you can decline analytics at any time through the cookie banner or turn off engine usage telemetry as described above. To make a request, contact us using the details below.
 
 ## International data transfers
 
