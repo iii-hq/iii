@@ -1031,6 +1031,7 @@ impl Engine {
                                 .or(c.invocation_id.as_deref())
                         }),
                         observer: None,
+                        mock: None,
                     });
                 }
                 if self.effects.enabled()
@@ -1653,6 +1654,7 @@ impl Engine {
                                     .or(c.invocation_id.as_deref())
                             }),
                             observer: Some(&observer.id),
+                            mock: None,
                         });
                     }
                     let call = crate::observer::ObserverCall {
@@ -1735,6 +1737,68 @@ impl Engine {
                             function_id = %function_id,
                             "InvokeFunction carried an empty namespace; dropped"
                         );
+                    }
+                    return Ok(());
+                }
+
+                // The mocks of a tester (`III_EFFECTS_MOCKS_FILE`): the engine
+                // answers the call, and no worker gets it.
+                if let Some((mock, response)) = self.effects.mock_of(function_id, data) {
+                    let id = invocation_id.unwrap_or_else(Uuid::new_v4).to_string();
+                    let caller_worker = self
+                        .worker_registry
+                        .get_worker_name(&worker.id)
+                        .unwrap_or_else(|| worker.id.to_string());
+                    let caller = caller.as_deref();
+                    self.effects.record_call(&crate::effects::RecordedCall {
+                        invocation_id: &id,
+                        function_id,
+                        namespace: effective_namespace(namespace),
+                        payload: data,
+                        caller_worker: &caller_worker,
+                        caller_function: caller.and_then(|c| c.function_id.as_deref()),
+                        origin: caller.and_then(|c| {
+                            c.routed_invocation_id
+                                .as_deref()
+                                .or(c.invocation_id.as_deref())
+                        }),
+                        observer: None,
+                        mock: Some(mock),
+                    });
+                    let answer = (*invocation_id)
+                        .filter(|_| !matches!(action, Some(crate::protocol::CallAction::Void)));
+                    if let Some(invocation_id) = answer {
+                        let error = response.get("error").map(|error| {
+                            let text = |key, or: &str| {
+                                error
+                                    .get(key)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(or)
+                                    .to_string()
+                            };
+                            ErrorBody::new(
+                                text("code", "MOCK"),
+                                text("message", "an error of a mock"),
+                            )
+                        });
+                        let result = match error {
+                            Some(_) => None,
+                            None => Some(response.get("result").cloned().unwrap_or(Value::Null)),
+                        };
+                        self.send_msg(
+                            worker,
+                            Message::InvocationResult {
+                                invocation_id,
+                                function_id: function_id.clone(),
+                                result,
+                                error,
+                                traceparent: None,
+                                baggage: None,
+                                matched: None,
+                                delivered: false,
+                            },
+                        )
+                        .await;
                     }
                     return Ok(());
                 }

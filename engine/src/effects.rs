@@ -27,6 +27,10 @@ pub const TIERS_FILE_ENV: &str = "III_TIERS_FILE";
 /// A file that gets one JSON line per routed call. A tester reads it to learn
 /// what a function did through other functions.
 pub const EVENTS_FILE_ENV: &str = "III_EFFECTS_EVENTS_FILE";
+/// A file of mocks, for a tester: the engine answers a call that a mock of
+/// the file names, and no worker gets it. The file is a JSON list of
+/// `{"function", "request": {"payload"}, "response": {"result" | "error"}}`.
+pub const MOCKS_FILE_ENV: &str = "III_EFFECTS_MOCKS_FILE";
 
 // ---------- what a function declares ----------
 
@@ -379,6 +383,8 @@ pub struct EffectsState {
     worker_tiers: Mutex<HashMap<String, String>>,
     /// The record of routed calls, when `III_EFFECTS_EVENTS_FILE` names a file.
     events: Option<Mutex<std::fs::File>>,
+    /// The file of mocks, when `III_EFFECTS_MOCKS_FILE` names one.
+    mocks: Option<std::path::PathBuf>,
 }
 
 /// One routed call, as the engine writes it to the record.
@@ -396,6 +402,19 @@ pub struct RecordedCall<'a> {
     /// The observer that the host called through, for a call through an
     /// observer: a delivery to the observer's target, not a call of the host.
     pub observer: Option<&'a str>,
+    /// The place in the file of mocks of the mock that answered the call.
+    pub mock: Option<usize>,
+}
+
+/// True when `value` has what `want` has: each key of an object, at any
+/// depth, and every other value as it is.
+fn has(value: &Value, want: &Value) -> bool {
+    match (value, want) {
+        (Value::Object(value), Value::Object(want)) => want
+            .iter()
+            .all(|(key, want)| value.get(key).is_some_and(|value| has(value, want))),
+        _ => value == want,
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -458,7 +477,24 @@ impl EffectsState {
                 .ok()
                 .map(Mutex::new)
         });
+        state.mocks = std::env::var(MOCKS_FILE_ENV).ok().map(Into::into);
         state
+    }
+
+    /// The first mock of the file that names the function, and whose payload
+    /// the call has: its place in the file, and its response. The file is
+    /// read each time, so the tester can change it between calls.
+    pub fn mock_of(&self, function_id: &str, payload: &Value) -> Option<(usize, Value)> {
+        let text = std::fs::read_to_string(self.mocks.as_deref()?).ok()?;
+        let mocks: Vec<Value> = serde_json::from_str(&text)
+            .map_err(|error| tracing::error!(%error, "effects: cannot read the mocks file"))
+            .ok()?;
+        mocks.iter().enumerate().find_map(|(index, mock)| {
+            let wanted = mock.pointer("/request/payload");
+            (mock.get("function").and_then(Value::as_str) == Some(function_id)
+                && wanted.is_none_or(|wanted| has(payload, wanted)))
+            .then(|| (index, mock.get("response").cloned().unwrap_or(Value::Null)))
+        })
     }
 
     fn tiers_from_env() -> Self {
@@ -509,6 +545,7 @@ impl EffectsState {
             "caller_function": call.caller_function,
             "origin": call.origin,
             "observer": call.observer,
+            "mock": call.mock,
         }));
     }
 
@@ -709,6 +746,42 @@ fn message(function_id: &str, limit: &Limit, denied: &[Denied]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mock_answers_the_call_that_has_its_payload() {
+        let dir = std::env::temp_dir().join(format!("iii-mocks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mocks.json");
+        let mocks = json!([
+            {"function": "stock::reserve", "request": {"payload": {"sku": "tea"}},
+             "response": {"result": {"reserved": true}}},
+            {"function": "stock::reserve", "response": {"error": {"code": "OUT", "message": "no stock"}}},
+        ]);
+        std::fs::write(&file, mocks.to_string()).unwrap();
+        let state = EffectsState {
+            mocks: Some(file),
+            ..EffectsState::default()
+        };
+
+        // The call has the payload of the first mock, and one more key.
+        let (index, response) = state
+            .mock_of("stock::reserve", &json!({"sku": "tea", "qty": 2}))
+            .unwrap();
+        assert_eq!((index, &response["result"]["reserved"]), (0, &json!(true)));
+        // Another payload: the mock with no payload answers.
+        let (index, response) = state
+            .mock_of("stock::reserve", &json!({"sku": "mate"}))
+            .unwrap();
+        assert_eq!((index, &response["error"]["code"]), (1, &json!("OUT")));
+        // A function that no mock names, and a state with no file.
+        assert!(state.mock_of("notes::save", &json!({})).is_none());
+        assert!(
+            EffectsState::default()
+                .mock_of("stock::reserve", &json!({}))
+                .is_none()
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     const TIERS: &str = r#"
 tiers:
