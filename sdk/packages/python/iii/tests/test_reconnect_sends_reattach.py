@@ -168,7 +168,8 @@ async def test_setup_write_recovers_terminal_rejection(monkeypatch, reconnect):
         attempts += 1
         if not reconnect or attempts > 1:
             await ws.send(json.dumps({"type": "workerregistered", "worker_id": "ignore"}))
-            await ws.send(json.dumps({"type": "registrationrejected", "code": "NAMESPACE_FORBIDDEN", "namespace": "private"}))
+            rejection = {"type": "registrationrejected", "code": "NAMESPACE_FORBIDDEN", "namespace": "private"}
+            await ws.send(json.dumps(rejection))
         await ws.close()
 
     async with websockets.serve(handle, "127.0.0.1", 0) as server:

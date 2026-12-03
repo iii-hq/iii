@@ -1396,8 +1396,9 @@ class III:
         # Stop first so the receive loop's ConnectionClosed handler (and any
         # pending reconnect loop) sees `_running is False` and gives up.
         self._running = False
-        if self._reconnect_task and self._reconnect_task is not asyncio.current_task() and not self._reconnect_task.done():
-            self._reconnect_task.cancel()
+        reconnect = self._reconnect_task
+        if reconnect and reconnect is not asyncio.current_task() and not reconnect.done():
+            reconnect.cancel()
         self._set_connection_state("failed")
         # Fail in-flight invocations; they will never resolve on a dead link.
         for invocation_id, pending in list(self._pending.items()):
