@@ -26,6 +26,7 @@ iii [OPTIONS] [COMMAND]
 
 | Command | Description |
 | ------- | ----------- |
+| [`build`](#iii-build) | Build the `path://` containers of a compose file as bundles, and publish them |
 | [`call`](#iii-call) | Call a function on a running iii engine |
 | [`cloud`](#iii-cloud) | Manage iii cloud deployments (`iii cloud deploy`) |
 | [`compose`](#iii-compose) | Serve worker-compose projects or prepare their registry packages |
@@ -37,6 +38,21 @@ iii [OPTIONS] [COMMAND]
 | [`registry`](#iii-registry) | Sign in to a worker registry, so Compose can install its private workers |
 | [`update`](#iii-update) | Update iii to its latest version |
 | [`whoami`](#iii-whoami) | Show who is signed in to iii cloud, and their teams |
+
+### `iii build`
+
+Build the `path://` containers of a compose file as bundles, and publish them
+
+Each container's `scripts.build` runs on this machine, then its directory is packed (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and `.iii/`) into `.iii/build/<container>.tar.gz`. With `--publish` the bundles go to the registry as private workers and `.iii/cloud/` gets the compose file and lock `iii cloud deploy` sends.
+
+```text
+iii build [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `-f, --file <COMPOSE>` | The compose file. Default: `worker-compose.yaml` |
+| `--publish` | Publish each bundle as a private registry worker, and write the compose file and lock iii cloud deploys to `.iii/cloud/` |
 
 ### `iii call`
 

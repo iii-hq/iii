@@ -658,6 +658,58 @@ pub(crate) async fn run(
     }
 }
 
+/// Runs `scripts.build` of container `key` once on the host, for `iii build`: as `sh -c` with the
+/// container's environment, in its working directory, its output on this terminal, inside
+/// `scripts.build_timeout`. A container with no build is left alone.
+pub async fn run_host_build(file: &crate::ComposeFile, key: &str) -> Result<()> {
+    let container = &file.containers[key];
+    let Some(command) = container.scripts.build_command() else {
+        return Ok(());
+    };
+    let failed = |code: &str, message: String| ComposeError::BuildFailed {
+        container: key.to_string(),
+        code: code.to_string(),
+        message,
+    };
+    let working_dir = container
+        .working_dir
+        .clone()
+        .or_else(|| container.worker_dir().map(Path::to_path_buf))
+        .unwrap_or_else(|| file.base_dir.clone());
+    let user_env = container.resolve_user_env(key)?;
+    let start = StartSpec::Shell(command.to_string());
+    let plan = spawn_plan(&SpawnCtx {
+        engine_url: "",
+        namespace: "default",
+        compose_namespace: "default",
+        compose_file: &file.path,
+        container_key: key,
+        start: &start,
+        config_name: None,
+        working_dir: &working_dir,
+        user_env: &user_env,
+    });
+    let mut process = plan
+        .command()
+        .ok_or_else(|| failed("SPAWN_FAILED", "scripts.build has no program to run".into()))?;
+    process.kill_on_drop(true);
+    let mut child = process
+        .spawn()
+        .map_err(|error| failed("SPAWN_FAILED", error.to_string()))?;
+    match tokio::time::timeout(container.scripts.build_timeout, child.wait()).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(failed(
+            &format!("EXIT_{}", exit_number(status)),
+            format!("`{command}` failed"),
+        )),
+        Ok(Err(error)) => Err(failed("SPAWN_FAILED", error.to_string())),
+        Err(_) => Err(failed(
+            "TIMED_OUT",
+            format!("`{command}` ran past scripts.build_timeout"),
+        )),
+    }
+}
+
 /// `dir`, the container's `.iii/build/<container>/`, and the `.gitignore` of `.iii/build/`, as
 /// `build_record::write` and `materialize_project` make theirs, so the project's own
 /// `.gitignore` needs no edit (spec 3.2).
@@ -1623,5 +1675,32 @@ mod tests {
         assert!(!rebuilt_unrestarted(&file, "web"));
         slot(&file, "api").await.starting();
         assert!(!rebuilt_unrestarted(&file, "api"));
+    }
+
+    /// `iii build` runs `scripts.build` in the worker's directory, with the container's
+    /// environment, and a failing one names the container and its exit code.
+    #[tokio::test]
+    async fn a_host_build_runs_in_the_workers_directory_and_reports_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("api")).unwrap();
+        let compose = |build: &str| {
+            ComposeFile::parse(
+                &format!(
+                    "containers:\n  api:\n    worker: path://./api\n    environment:\n      GREETING: hi\n    scripts:\n      build: {build}\n"
+                ),
+                dir.path().join("worker-compose.yaml"),
+            )
+            .unwrap()
+        };
+        run_host_build(&compose("'echo $GREETING > built.txt'"), "api")
+            .await
+            .unwrap();
+        let built = std::fs::read_to_string(dir.path().join("api/built.txt")).unwrap();
+        assert_eq!(built.trim(), "hi");
+        let error = run_host_build(&compose("'exit 3'"), "api")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "BUILD_FAILED");
+        assert!(error.to_string().contains("EXIT_3"), "{error}");
     }
 }

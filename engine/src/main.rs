@@ -158,6 +158,15 @@ enum Commands {
     #[command(visible_aliases = ["trigger", "t"])]
     Call(CallArgs),
 
+    /// Build the `path://` containers of a compose file as bundles, and publish them
+    ///
+    /// Each container's `scripts.build` runs on this machine, then its directory is packed
+    /// (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and `.iii/`) into
+    /// `.iii/build/<container>.tar.gz`. With `--publish` the bundles go to the registry as
+    /// private workers and `.iii/cloud/` gets the compose file and lock `iii cloud deploy`
+    /// sends.
+    Build(cli::build::BuildArgs),
+
     /// Manage iii cloud deployments (`iii cloud deploy`)
     Cloud(cli::cloud::CloudArgs),
 
@@ -243,6 +252,7 @@ fn cli_usage_command_path(cli: &Cli) -> String {
     match &cli.command {
         // Every form (`call`, `trigger`, `t`) is counted as `call`.
         Some(Commands::Call(_)) => "call".to_string(),
+        Some(Commands::Build(_)) => "build".to_string(),
         Some(Commands::Cloud(args)) => match args.command {
             cli::cloud::CloudCommand::Deploy(_) => "cloud deploy".to_string(),
         },
@@ -543,6 +553,7 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
             Err(cli_call::CallCliError::Interrupted(signal)) => std::process::exit(128 + signal),
             Err(cli_call::CallCliError::Other(e)) => Err(e),
         },
+        Some(Commands::Build(args)) => std::process::exit(cli::build::run(args).await),
         Some(Commands::Cloud(args)) => std::process::exit(cli::cloud::run_cloud(args).await),
         Some(Commands::Login(args)) => std::process::exit(cli::cloud::run_login(args).await),
         Some(Commands::Logout(args)) => std::process::exit(cli::cloud::run_logout(args)),

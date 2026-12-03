@@ -23,6 +23,7 @@ The generated [CLI reference](../cli-reference/index) publishes the same surface
 | `iii project`                               | Scaffold projects and generate Docker assets.                                                       |
 | `iii registry`                              | Sign in to a worker registry, so Compose can install private workers.                               |
 | `iii login` / `iii logout` / `iii whoami`   | Sign in to iii cloud, forget the session, or show who is signed in.                                 |
+| `iii build`                                 | Build and publish the `path://` containers of a compose file as private bundles.                    |
 | `iii cloud`                                 | Deploy to hosted iii environments (`iii cloud deploy`).                                             |
 | `iii update`                                | Update iii.                                                                                         |
 
@@ -41,7 +42,10 @@ iii compose --namespace dev --up --file worker-compose.yaml
 
 `iii login` signs in with a code you approve in the console (set `III_TOKEN` to an API key in CI).
 `iii cloud deploy --env <name>` sends the compose file and its lock, or deploys a commit with
-`--commit`. See [Deployment](./deployment#iii-cloud-deployments).
+`--commit`. A compose file with `path://` containers is not deployable as it is: `iii build --publish`
+publishes each one as a private registry worker (with the key `registry login` saves, or
+`REGISTRY_API_KEY`) and writes the compose file and lock `iii cloud deploy` then sends from
+`.iii/cloud/`. See [Deployment](./deployment#iii-cloud-deployments).
 
 <Note>iii Cloud availability may vary by account and release.</Note>
 

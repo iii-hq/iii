@@ -289,6 +289,39 @@ pub async fn prepare(
     Ok(prepared)
 }
 
+/// Writes the lock beside `compose`, taking each container of `published` as already resolved
+/// (a private package the registry resolved for a publish key, which compose's own resolve, a
+/// bearer-token client, cannot do) and resolving every other `package://` container as `up`
+/// does. `iii build --publish` uses it for `.iii/cloud/worker-compose.lock`.
+pub async fn lock_published(
+    compose: &mut ComposeFile,
+    published: BTreeMap<String, ResolvedPackage>,
+) -> Result<()> {
+    let prepared = prepare_metadata_with_selections(
+        compose,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        |key, reference, range, platform| {
+            let package = published.get(&key).cloned();
+            async move {
+                match package {
+                    Some(package) => Ok(crate::registry::Selection {
+                        package,
+                        root_binding: None,
+                        derived_pin: false,
+                    }),
+                    None => {
+                        crate::registry::resolve_selection_on(&key, &reference, &range, platform)
+                            .await
+                    }
+                }
+            }
+        },
+    )
+    .await?;
+    prepared.write_if_changed()
+}
+
 /// Uses only the exact resolution in an existing lock.
 ///
 /// This is the Compose equivalent of `npm ci`: it never resolves a selector
@@ -2278,5 +2311,33 @@ mod tests {
 
         assert_eq!(error.code(), "PACKAGE_DOWNLOAD_FAILED");
         assert_eq!(std::fs::read_to_string(lock_path).unwrap(), previous);
+    }
+
+    /// A published private package is locked as the caller resolved it, with no registry call.
+    #[tokio::test]
+    async fn a_published_package_is_locked_as_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let mut compose = ComposeFile::parse(
+            "containers:\n  orders:\n    worker: package://@acme/orders\n    version: 1.4.1\n",
+            &path,
+        )
+        .unwrap();
+        let mut package = placed_package("bundle");
+        package.name = "@acme/orders".to_string();
+        package.version = "1.4.1".to_string();
+        lock_published(
+            &mut compose,
+            BTreeMap::from([("orders".to_string(), package.clone())]),
+        )
+        .await
+        .unwrap();
+        let locked = load(&lock_path(&path)).unwrap().unwrap();
+        let entry = &locked.containers["orders"];
+        assert_eq!(entry.worker, "package://@acme/orders");
+        assert_eq!(entry.requested, "1.4.1");
+        assert_eq!(entry.resolved, package);
+        // `up --frozen` and `iii cloud deploy` read it back as the declaration's own lock.
+        assert!(frozen_lock(&compose).is_ok());
     }
 }

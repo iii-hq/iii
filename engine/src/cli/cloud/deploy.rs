@@ -253,14 +253,21 @@ pub async fn run(args: &DeployArgs) -> Result<i32, CliError> {
         Some(_) => None,
         None => Some(read_files(&cwd, args.file.as_deref())?),
     };
-    let commit = args
-        .commit
-        .clone()
-        .or_else(|| files.as_ref().and_then(|_| git(&["rev-parse", "HEAD"])));
+    // iii cloud takes files only with the full commit they come from: the deployment shows it, and the
+    // static site uploaded for that commit is found by it.
+    let commit = match &args.commit {
+        Some(commit) => commit.clone(),
+        None => git(&["rev-parse", "HEAD"]).ok_or_else(|| {
+            CliError::usage(
+                "iii cloud deploy sends your files with the commit they come from: run it inside \
+                 your project's git checkout, or deploy a pushed commit with --commit <sha>",
+            )
+        })?,
+    };
 
     let remote = git(&["remote", "get-url", "origin"]);
     let cloud = Cloud::connect(&args.cloud.cloud_url).await?;
-    execute(&cloud, args, files, commit, remote.as_deref()).await
+    execute(&cloud, args, files, Some(commit), remote.as_deref()).await
 }
 
 /// The calls to iii cloud, once the local files and git facts are known.

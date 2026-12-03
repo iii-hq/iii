@@ -36,6 +36,9 @@ pnpm dev:website                  # website dev server
 iii login                         # sign in to iii cloud (device code; III_TOKEN in CI)
 iii whoami                        # who is signed in, and their teams
 iii logout                        # forget the saved session (~/.iii/cloud.toml)
+iii build [-f <compose>] [--publish]
+                                  # pack path:// containers as bundles; --publish: private registry workers
+                                  # + .iii/cloud/worker-compose.yaml and .lock
 iii cloud deploy --env <name> [--commit <sha> | -f <compose>] [--wait] [--confirm]
                                   # deploy a commit, or the compose file and its lock
 ```
