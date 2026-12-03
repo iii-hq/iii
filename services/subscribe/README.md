@@ -58,8 +58,9 @@ The same worker runs the waitlist of [iii.dev/cloud-beta](https://iii.dev/cloud-
    both emails open "Hey there,":
    - Already in the beta segment: nothing is sent.
    - Otherwise: emails a confirmation link (template `CLOUD_BETA_CONFIRM_TEMPLATE_ID`, which reads it from `{{{CONFIRM_URL}}}`):
-     `SITE_URL/cloud-beta-confirm#token=…`, greeting `{{{NAME}}}` like the thank-you. The token
-     seals the address and the name; nothing is stored.
+     `SITE_URL/cloud-beta-confirm#token=…`. The token seals the address and the name; nothing is
+     stored. The address isn't proved yet, so `{{{NAME}}}` is the first name only when it is a
+     plain one (letters, an apostrophe, at most one hyphen, up to 24 characters), else `there`.
 2. `cloud-beta::confirm`, `POST /api/subscribe/cloud-beta/confirm` with `{"token": "..."}`, from the
    Confirm button of that page: sends the thank-you (template `CLOUD_BETA_TEMPLATE_ID`, greeting
    `{{{NAME}}}`, HTML-escaped, once per address via `Idempotency-Key`), then creates the contact in

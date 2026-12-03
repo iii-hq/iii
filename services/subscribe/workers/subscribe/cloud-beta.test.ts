@@ -108,6 +108,45 @@ test('join: a new address gets a confirmation link to the confirm page, and noth
   expect(send.template.variables.CONFIRM_URL).toStartWith('https://iii.dev/cloud-beta-confirm#token=')
 })
 
+test('the confirmation greets an unconfirmed address by name only when the first name is a plain one', async () => {
+  const confirmationName = async (name: string) => {
+    const resend = fakeResend()
+    const { join } = createCloudBeta(config, resend.fetch)
+    expect((await join(post({ name, email: 'grace@example.com' }))).status_code).toBe(200)
+    const send = resend.calls.find((c) => c.path === '/emails')
+    return (send?.body?.template as { variables: { NAME: string } }).variables.NAME
+  }
+  for (const [name, greeting] of [
+    ['Ada Lovelace', 'Ada'],
+    ["O'Brien", 'O&#39;Brien'],
+    ['Jean-Luc Picard', 'Jean-Luc'],
+    ['Zoë', 'Zoë'],
+    ['张伟', '张伟'],
+    // A domain, a phrase glued with hyphens, digits or a long word could pass as iii's own text.
+    ['urgent-visit-attacker.example', 'there'],
+    ['urgent-visit-attacker', 'there'],
+    ['support.iii.dev now', 'there'],
+    ['Call5550100 now', 'there'],
+    // Only the first word is ever used, so the rest of a phrase never reaches the greeting.
+    ['Call 555 0100', 'Call'],
+    ['A'.repeat(25), 'there'],
+  ]) {
+    expect(await confirmationName(name)).toBe(greeting)
+  }
+})
+
+test('the thank-you, sent after the owner confirmed, keeps the first name given', async () => {
+  const resend = fakeResend()
+  const { join, confirm } = createCloudBeta(config, resend.fetch)
+  await join(post({ name: 'urgent-visit-attacker.example', email: 'grace@example.com' }))
+  await confirm(post({ token: sentToken(resend.calls) }))
+  const [confirmation, thanks] = resend.calls.filter((c) => c.path === '/emails')
+  expect((confirmation.body?.template as { variables: { NAME: string } }).variables.NAME).toBe('there')
+  expect((thanks.body?.template as { variables: { NAME: string } }).variables.NAME).toBe(
+    'urgent-visit-attacker.example',
+  )
+})
+
 test('the token hides the address and the name', async () => {
   const resend = fakeResend()
   const { join } = createCloudBeta(config, resend.fetch)

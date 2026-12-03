@@ -16,9 +16,12 @@
 // signup asks for the beta, not for the updates it turned off.
 //
 // The name rides in the sealed token and reaches the contact only on
-// confirmation. Both emails greet with it ("Hey Ada,", or "Hey there," without
-// one). A name may hold no `<`, `>`, control characters or `://` and is
-// HTML-escaped, so the form can't put a link or markup in someone's inbox.
+// confirmation. A name may hold no `<`, `>`, control characters or `://`, and
+// both emails HTML-escape it. The confirmation goes to an address nobody has
+// proved yet, so it greets by name only when the first name looks like one
+// (`plainFirstName`): a word such as `urgent-visit-attacker.example` can't ride
+// in an official iii email to someone else. Anything else is "Hey there,". The
+// thank-you, sent once the address owner confirmed, greets with the name given.
 
 import {
   type Contact,
@@ -91,9 +94,21 @@ function escapeHtml(text: string): string {
   )
 }
 
-/** The `NAME` both emails greet with: the first name, HTML-escaped, or `there` ("Hey there,"). */
+/** The thank-you's `NAME`: the first name, HTML-escaped, or `there` ("Hey there,"). */
 function greeting(firstName: string): string {
   return firstName ? escapeHtml(firstName) : 'there'
+}
+
+/**
+ * A first name plain enough to greet an unconfirmed address with: letters (any script), an apostrophe, at most one
+ * hyphen, up to 24 characters. No dots, digits or spaces, so no domain, number or phrase. `Ada`, `O'Brien`, `Jean-Luc`
+ * and `Zoë` pass; `urgent-visit-attacker.example` doesn't.
+ */
+const PLAIN_FIRST_NAME = /^\p{L}[\p{L}\p{M}'’]*(?:-\p{L}[\p{L}\p{M}'’]*)?$/u
+
+/** The confirmation's `NAME`: the first name when it's a plain one (`PLAIN_FIRST_NAME`), otherwise `there`. */
+function confirmationGreeting(firstName: string): string {
+  return firstName.length <= 24 && PLAIN_FIRST_NAME.test(firstName) ? greeting(firstName) : 'there'
 }
 
 function openPending(fields: Record<string, unknown> | null): Pending | null {
@@ -165,7 +180,10 @@ export function createCloudBeta(
           subject: config.confirmation.subject,
           template: {
             id: config.confirmation.templateId,
-            variables: { CONFIRM_URL: `${config.confirmation.url}#token=${token}`, NAME: greeting(firstName) },
+            variables: {
+              CONFIRM_URL: `${config.confirmation.url}#token=${token}`,
+              NAME: confirmationGreeting(firstName),
+            },
           },
         }),
         'send confirmation',
