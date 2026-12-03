@@ -725,8 +725,7 @@ class III:
         # Streams received by this worker open their sockets on this loop.
         self._stream_binding = _streams._Binding(address, self._options.headers, self._loop)
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=False)
-        self._thread.start()
-        self._loop.call_soon_threadsafe(self._reporter.start)
+        self._loop.call_soon(self._reporter.start)
 
         # Lets `iii ps` find this worker however it was started.
         self._remove_process_marker = announce_process(
@@ -736,7 +735,11 @@ class III:
 
         # Auto-connect (non-blocking, matches Node.js constructor behavior)
         self._connected_event = threading.Event()
-        self._schedule_on_loop(self.connect_async())
+        # Own the initial attempt before the loop starts: it can hold a socket
+        # that shutdown cannot yet find in _ws.
+        self._initial_connect_task = self._loop.create_task(self.connect_async())
+        self._initial_connect_task.add_done_callback(self._background_done)
+        self._thread.start()
 
     def _run_on_loop(self, coro: Coroutine[Any, Any, TResult]) -> TResult:
         if threading.current_thread() is self._thread:
@@ -841,11 +844,14 @@ class III:
             >>> # ... do work ...
             >>> await worker.shutdown_async()
         """
+        await self._on_sdk_loop(self._shutdown_on_loop())
+
+    async def _shutdown_on_loop(self) -> None:
         self._running = False
         self._remove_process_marker()
 
-        for task in [self._reconnect_task, self._receiver_task]:
-            if task:
+        for task in (self._initial_connect_task, self._reconnect_task, self._receiver_task):
+            if task and not task.done():
                 task.cancel()
                 try:
                     await task

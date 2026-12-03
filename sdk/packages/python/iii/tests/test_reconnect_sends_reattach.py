@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -103,3 +104,42 @@ async def test_cancelled_metadata_write_closes_unpublished_socket(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await attempt
     socket.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_async_loop", [False, True])
+async def test_shutdown_awaits_initial_connection_cleanup(monkeypatch, from_async_loop):
+    entered = threading.Event()
+    close_finished = threading.Event()
+    socket = AsyncMock()
+
+    async def blocked_announcement(self, ws, metadata):
+        entered.set()
+        await asyncio.Future()
+
+    async def close():
+        await asyncio.sleep(0)
+        close_finished.set()
+
+    socket.close.side_effect = close
+    monkeypatch.setattr(websockets, "connect", AsyncMock(return_value=socket))
+    monkeypatch.setattr(III, "_register_worker_metadata", blocked_announcement)
+    monkeypatch.setattr("iii_helpers.observability.telemetry.init_otel", lambda **kwargs: None)
+    monkeypatch.setattr("iii_helpers.observability.telemetry.attach_event_loop", lambda loop: None)
+    client = III("ws://engine.test")
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        assert client._ws is None
+        if from_async_loop:
+            await asyncio.wait_for(client.shutdown_async(), 5)
+        else:
+            await asyncio.wait_for(asyncio.to_thread(client.shutdown), 5)
+        assert close_finished.is_set()
+        socket.close.assert_awaited_once()
+        assert client._initial_connect_task.cancelled()
+        await asyncio.to_thread(client._thread.join, 2)
+        assert not client._thread.is_alive()
+    finally:
+        if client._thread.is_alive():
+            client._loop.call_soon_threadsafe(client._loop.stop)
+            await asyncio.to_thread(client._thread.join, 2)
