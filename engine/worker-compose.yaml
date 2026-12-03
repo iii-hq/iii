@@ -14,11 +14,11 @@ engine:
 containers:
   state:
     worker: package://state
-    version: "0.22.2"
+    version: latest
     config_name: state
   http:
     worker: package://http
-    version: "0.21.3"
+    version: latest
     config_name: http
     config_override:
       port: 3111
@@ -32,9 +32,13 @@ containers:
         allowed_methods: [GET, POST, PUT, DELETE, OPTIONS]
   pubsub:
     worker: package://pubsub
-    version: "0.21.2"
+    version: latest
     config_name: pubsub
   cron:
     worker: package://cron
-    version: "0.21.9"
+    version: latest
     config_name: cron
+cloud:
+  healthcheck:
+    path: /health
+    timeout: 30
