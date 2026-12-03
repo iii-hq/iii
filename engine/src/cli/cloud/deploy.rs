@@ -294,9 +294,15 @@ fn read_files(dir: &Path, file: Option<&Path>) -> Result<Files, CliError> {
         lock: read(&lock, "Run `iii compose build` to write it.")?,
         built_at: None,
     };
-    // Files `iii build --publish` wrote are checked however they were chosen, `-f` included.
+    // Files `iii build --publish` wrote are checked however they were chosen, `-f` included,
+    // against the project they were built in: the directory that holds their `.iii/cloud/`.
     if use_published || BuiltFrom::parse(&files.compose).is_some() {
-        files.built_at = check_fresh(dir, &files.compose)?;
+        let project = compose
+            .parent()
+            .filter(|d| d.ends_with(".iii/cloud"))
+            .and_then(|d| d.parent()?.parent())
+            .unwrap_or(dir);
+        files.built_at = check_fresh(project, &files.compose)?;
     }
     refuse_path_workers(&files.compose)?;
     Ok(files)
@@ -958,6 +964,19 @@ mod tests {
         // An explicit -f of the project's own compose is not checked; of the built one, it is.
         assert!(read_files(root, Some(Path::new("worker-compose.yaml"))).is_ok());
         assert!(read_files(root, Some(Path::new(".iii/cloud/worker-compose.yaml"))).is_err());
+        // ... from another directory too: the project is the one that holds `.iii/cloud/`.
+        let parent = root.parent().unwrap();
+        let from_parent = root.file_name().unwrap();
+        assert!(
+            read_files(
+                parent,
+                Some(&Path::new(from_parent).join(".iii/cloud/worker-compose.yaml"))
+            )
+            .err()
+            .unwrap()
+            .message
+            .contains("built from ")
+        );
 
         // Files with no header are not ours.
         write(root, ".iii/cloud/worker-compose.yaml", PUBLISHED);
