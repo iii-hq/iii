@@ -51,9 +51,7 @@ fn help_flag_shows_public_subcommands() {
         }),
         "help should list call with its aliases:\n{stdout}"
     );
-    for subcommand in [
-        "compose", "cloud", "login", "logout", "whoami", "ps", "kill",
-    ] {
+    for subcommand in ["compose", "cloud", "ps", "kill"] {
         assert!(
             stdout
                 .lines()

@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! `iii login`: iii cloud's device-code flow with platform `cli`. The person approves the code
+//! `iii cloud login`: iii cloud's device-code flow with platform `cli`. The person approves the code
 //! at `<cloud>/device` while signed in to the console (2FA applies there).
 
 use std::io::IsTerminal;
@@ -37,7 +37,7 @@ fn classify(status: u16, body: &Value) -> Poll {
         (429, _) => Poll::SlowDown,
         (_, "AUTHORIZATION_PENDING") => Poll::Pending,
         (_, "DEVICE_CODE_EXPIRED") => {
-            Poll::Over("the sign-in code expired: run `iii login` again".into())
+            Poll::Over("the sign-in code expired: run `iii cloud login` again".into())
         }
         (s, _) if s >= 500 => Poll::Retry,
         _ => Poll::Over(message()),
@@ -50,7 +50,9 @@ fn session_token(body: &Value) -> Result<String, CliError> {
         .as_str()
         .filter(|t| t.starts_with("iiia_"))
         .map(String::from)
-        .ok_or_else(|| CliError::failed("iii cloud did not send a session: run `iii login` again"))
+        .ok_or_else(|| {
+            CliError::failed("iii cloud did not send a session: run `iii cloud login` again")
+        })
 }
 
 /// The session's name in the console's Sessions: the machine's hostname (shells do not export
@@ -85,7 +87,7 @@ fn has_desktop() -> bool {
 pub async fn run(cloud_url: &str) -> Result<i32, CliError> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(CliError::usage(
-            "iii login needs a terminal: use III_CLOUD_TOKEN in CI",
+            "iii cloud login needs a terminal: in CI set III_TOKEN to an API key (iii_…)",
         ));
     }
     super::engine_address(cloud_url)?;
@@ -148,7 +150,7 @@ pub async fn run(cloud_url: &str) -> Result<i32, CliError> {
         tokio::time::sleep(Duration::from_secs(interval)).await;
         if Instant::now() > deadline {
             return Err(CliError::failed(
-                "the sign-in code expired: run `iii login` again",
+                "the sign-in code expired: run `iii cloud login` again",
             ));
         }
         // A network error is a bad moment, not the end: the code is still good.
@@ -200,7 +202,7 @@ mod tests {
         );
         for body in [json!({"token": "iii_key"}), json!({"token": ""}), json!({})] {
             let error = session_token(&body).unwrap_err();
-            assert!(error.message.contains("iii login"), "{body}");
+            assert!(error.message.contains("iii cloud login"), "{body}");
         }
     }
 
@@ -214,7 +216,7 @@ mod tests {
         assert_eq!(classify(429, &Value::Null), Poll::SlowDown);
         assert_eq!(classify(503, &Value::Null), Poll::Retry);
         assert!(
-            matches!(classify(400, &json!({"code": "DEVICE_CODE_EXPIRED"})), Poll::Over(m) if m.contains("iii login"))
+            matches!(classify(400, &json!({"code": "DEVICE_CODE_EXPIRED"})), Poll::Over(m) if m.contains("iii cloud login"))
         );
         assert_eq!(
             classify(

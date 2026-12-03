@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::out::{Out, Paint};
 use super::{CliError, Cloud, CloudUrlArgs, git, session::Source};
 
 #[derive(Args, Debug, Clone)]
@@ -38,35 +39,134 @@ pub struct DeployArgs {
     #[arg(long, value_name = "SLUG|ID")]
     pub team: Option<String>,
 
-    /// Deploy this commit of the project's repository instead of sending files.
-    #[arg(long, value_name = "SHA", conflicts_with = "file")]
+    /// The commit to deploy, 7 to 40 hexadecimal characters. Without it, iii cloud deploys the
+    /// head of the environment's branch. With built files, it must be the commit they were built
+    /// from.
+    #[arg(long, value_name = "SHA", value_parser = commit)]
     pub commit: Option<String>,
 
-    /// The compose file to send, with its lock beside it. Default: `.iii/cloud/` when it holds
-    /// both published files, else `worker-compose.yaml`.
+    /// Send this compose file, with its lock beside it, instead of a commit. Default: the files
+    /// `iii build --publish` wrote to `.iii/cloud/`, when both are there.
     #[arg(short = 'f', long = "file", value_name = "COMPOSE")]
     pub file: Option<PathBuf>,
 
-    /// Wait for the deployment to end, printing each stage change.
+    /// Follow the deployment, one line per stage, until it is live, fails or needs your action.
     #[arg(long)]
     pub wait: bool,
+
+    /// How long --wait follows the deployment, such as 90s, 30m or 1h30m.
+    #[arg(
+        long,
+        value_name = "DURATION",
+        default_value = "30m",
+        value_parser = duration,
+        requires = "wait"
+    )]
+    pub timeout: Duration,
 
     /// Approve a plan that creates resources or overrides settings changed in the console.
     #[arg(long)]
     pub confirm: bool,
+
+    /// Print the result as JSON on stdout (`url`, `deployment`, and `timed_out` on a timeout);
+    /// the progress lines go to stderr.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// A commit as `deployments.create` takes it: `^[0-9a-f]{7,40}$`, lowercased.
+fn commit(raw: &str) -> Result<String, String> {
+    let sha = raw.trim().to_ascii_lowercase();
+    if (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(sha)
+    } else {
+        Err("a commit is 7 to 40 hexadecimal characters, such as f0c2b9a".to_owned())
+    }
+}
+
+/// At most a week: no deployment waits that long.
+const LONGEST: u64 = 7 * 24 * 3600;
+
+/// `90s`, `30m`, `1h30m`, `2h`, or seconds alone (`600`): hours, minutes and seconds in that
+/// order, each once. The grammar of the `iii-cloud` CLI.
+fn duration(raw: &str) -> Result<Duration, String> {
+    let text = raw.trim();
+    let bad = || format!("`{text}` is not a duration: use h, m and s, such as 90s, 30m or 1h30m");
+    if text.is_empty() {
+        return Err(bad());
+    }
+    let mut total: u64 = 0;
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        total = text.parse().map_err(|_| bad())?;
+    } else {
+        let mut digits = String::new();
+        // The rank of the last unit: each comes once, larger first.
+        let mut last = u8::MAX;
+        for c in text.chars() {
+            if c.is_ascii_digit() {
+                digits.push(c);
+                continue;
+            }
+            let (rank, seconds) = match c {
+                'h' => (3, 3600),
+                'm' => (2, 60),
+                's' => (1, 1),
+                _ => return Err(bad()),
+            };
+            if digits.is_empty() || rank >= last {
+                return Err(bad());
+            }
+            let n: u64 = digits.parse().map_err(|_| bad())?;
+            total = n
+                .checked_mul(seconds)
+                .and_then(|s| total.checked_add(s))
+                .ok_or_else(bad)?;
+            digits.clear();
+            last = rank;
+        }
+        if !digits.is_empty() {
+            return Err(bad());
+        }
+    }
+    if total == 0 {
+        return Err("the timeout must be longer than 0s".to_owned());
+    }
+    if total > LONGEST {
+        return Err("the timeout is at most 7 days (168h)".to_owned());
+    }
+    Ok(Duration::from_secs(total))
+}
+
+/// A duration as `--timeout` takes it, for a message: `30m`, `1h30m`, `90s` is `1m30s`.
+fn show_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    let mut out = String::new();
+    if h > 0 {
+        out.push_str(&format!("{h}h"));
+    }
+    if m > 0 {
+        out.push_str(&format!("{m}m"));
+    }
+    if s > 0 || out.is_empty() {
+        out.push_str(&format!("{s}s"));
+    }
+    out
 }
 
 #[derive(Debug, Deserialize)]
-struct Team {
-    id: String,
-    slug: String,
+pub struct Team {
+    pub id: String,
+    pub slug: String,
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize)]
-struct Project {
-    id: String,
-    name: String,
-    endpoint_slug: String,
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub endpoint_slug: String,
     /// Not in the answer of `keys.current`.
     #[serde(default)]
     repository: Option<Repository>,
@@ -78,9 +178,63 @@ struct Repository {
 }
 
 #[derive(Debug, Deserialize)]
-struct Environment {
-    id: String,
-    name: String,
+pub struct Environment {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub production: bool,
+    #[serde(default)]
+    pub branch: String,
+}
+
+/// What `keys.current` answers: the key, and the one environment it acts in.
+#[derive(Debug, Deserialize)]
+pub struct KeyInfo {
+    pub key: KeyMeta,
+    pub team: Team,
+    pub project: Project,
+    pub environment: Environment,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KeyMeta {
+    pub key_id: String,
+    #[serde(default)]
+    pub name: String,
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+impl KeyInfo {
+    pub fn read(answer: &Value) -> Result<Self, CliError> {
+        serde_json::from_value(answer.clone()).map_err(|e| {
+            CliError::failed(format!(
+                "iii cloud sent an unexpected `keys::current` answer ({e}): check --cloud-url, it is the address of iii cloud"
+            ))
+        })
+    }
+}
+
+impl KeyMeta {
+    pub fn permissions_text(&self) -> String {
+        match self.permissions.as_slice() {
+            [] => "none".to_owned(),
+            all => all.join(", "),
+        }
+    }
+
+    /// Exit 2 when the key lacks `permission`, naming it and what it is for.
+    fn needs(&self, permission: &str, purpose: &str) -> Result<(), CliError> {
+        if self.permissions.iter().any(|p| p == permission) {
+            return Ok(());
+        }
+        Err(CliError::usage(format!(
+            "the API key \"{}\" lacks the `{permission}` permission, which it needs {purpose}; it has {}: create a key of the environment with that permission on the team's API keys page, and put it in III_TOKEN",
+            self.name,
+            self.permissions_text()
+        )))
+    }
 }
 
 fn list<T: for<'de> Deserialize<'de>>(answer: &Value, key: &str) -> Result<Vec<T>, CliError> {
@@ -272,17 +426,17 @@ fn check_fresh(dir: &Path, compose: &str) -> Result<Option<String>, CliError> {
     Ok(built.commit)
 }
 
-/// An explicit `-f` wins; else the files `iii build --publish` wrote when both exist; else
-/// `worker-compose.yaml`. The lock sits beside its compose file. Files `iii build --publish` wrote
-/// must still be fresh.
-fn read_files(dir: &Path, file: Option<&Path>) -> Result<Files, CliError> {
+/// The files to send: an explicit `-f` wins; else the files `iii build --publish` wrote, when both
+/// exist; else none, and the deployment is a commit. The lock sits beside its compose file. Files
+/// `iii build --publish` wrote must still be fresh.
+fn read_files(dir: &Path, file: Option<&Path>) -> Result<Option<Files>, CliError> {
     let published = dir.join(".iii/cloud/worker-compose.yaml");
     let use_published =
         file.is_none() && published.is_file() && published.with_extension("lock").is_file();
     let compose = match file {
         Some(f) => dir.join(f),
         None if use_published => published,
-        None => dir.join("worker-compose.yaml"),
+        None => return Ok(None),
     };
     let lock = compose.with_extension("lock");
     let read = |path: &Path, fix: &str| {
@@ -305,7 +459,7 @@ fn read_files(dir: &Path, file: Option<&Path>) -> Result<Files, CliError> {
         files.built_at = check_fresh(project, &files.compose)?;
     }
     refuse_path_workers(&files.compose)?;
-    Ok(files)
+    Ok(Some(files))
 }
 
 /// iii cloud runs published workers only.
@@ -329,50 +483,61 @@ fn refuse_path_workers(compose: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The exit code a deployment's status ends the command with; `None` while it goes on.
-fn exit_for(status: &str) -> Option<i32> {
-    match status {
-        "ready" => Some(0),
-        "failed" | "canceled" | "replaced" => Some(1),
-        "needs_action" => Some(3),
-        _ => None,
-    }
-}
-
+/// The body of `deployments.create`: the files and/or the commit, and the approvals only when asked.
 fn request_body(files: Option<&Files>, commit: Option<String>, confirm: bool) -> Value {
-    let mut body = json!({ "confirm_resources": confirm, "confirm_overrides": confirm });
+    let mut body = json!({});
     if let Some(files) = files {
         body["files"] = json!({ "compose": files.compose, "lock": files.lock });
     }
     if let Some(commit) = commit {
         body["commit"] = json!(commit);
     }
+    if confirm {
+        body["confirm_resources"] = json!(true);
+        body["confirm_overrides"] = json!(true);
+    }
     body
+}
+
+/// The commit sent with built files: the one the build recorded; a `--commit` must be that one.
+fn pick_commit(
+    built_at: Option<String>,
+    given: Option<String>,
+) -> Result<Option<String>, CliError> {
+    match (built_at, given) {
+        (Some(built), Some(given)) if !built.starts_with(&given) => Err(CliError::usage(format!(
+            "--commit {given} is not {}, the commit the files in .iii/cloud/ were built from: run `iii build --publish` again, or drop --commit",
+            &built[..built.len().min(7)]
+        ))),
+        (Some(built), _) => Ok(Some(built)),
+        (None, given) => Ok(given),
+    }
 }
 
 pub async fn run(args: &DeployArgs) -> Result<i32, CliError> {
     // Read and refuse before the first call to iii cloud.
     let cwd = std::env::current_dir().map_err(|e| CliError::failed(e.to_string()))?;
-    let files = match args.commit {
-        Some(_) => None,
-        None => Some(read_files(&cwd, args.file.as_deref())?),
-    };
-    // iii cloud takes files only with the full commit they come from: the deployment shows it, and the
-    // static site uploaded for that commit is found by it.
-    let recorded = files.as_ref().and_then(|f| f.built_at.clone());
-    let commit = match (args.commit.clone(), recorded) {
-        (Some(commit), _) | (None, Some(commit)) => commit,
-        (None, None) => git(&cwd, &["rev-parse", "HEAD"]).ok_or_else(|| {
-            CliError::usage(
-                "iii cloud deploy sends your files with the commit they come from: run it inside \
-                 your project's git checkout, or deploy a pushed commit with --commit <sha>",
-            )
-        })?,
+    let files = read_files(&cwd, args.file.as_deref())?;
+    // Files go with the full commit they come from: the deployment shows it, and the static site
+    // uploaded for that commit is found by it. Without files, iii cloud fetches the commit given,
+    // or the head of the environment's branch.
+    let commit = match &files {
+        Some(f) => match pick_commit(f.built_at.clone(), args.commit.clone())? {
+            Some(commit) => Some(commit),
+            None => Some(git(&cwd, &["rev-parse", "HEAD"]).ok_or_else(|| {
+                CliError::usage(
+                    "iii cloud deploy sends your files with the commit they come from: run it inside \
+                     your project's git checkout, or pass --commit <sha>",
+                )
+            })?),
+        },
+        None => args.commit.clone(),
     };
 
     let remote = git(&cwd, &["remote", "get-url", "origin"]);
+    let out = Out::from_env(args.json);
     let cloud = Cloud::connect(&args.cloud.cloud_url).await?;
-    execute(&cloud, args, files, Some(commit), remote.as_deref(), PACE).await
+    execute(&cloud, &out, args, files, commit, remote.as_deref(), PACE).await
 }
 
 /// Where a deployment goes, and the names its console URL is made of.
@@ -384,16 +549,8 @@ struct Target {
     environment_name: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct KeyInfo {
-    team: Team,
-    project: Project,
-    environment: Environment,
-    #[serde(default)]
-    permissions: Vec<String>,
-}
-
-/// An API key is for one environment: `--team/--project/--env`, when given, must name it.
+/// An API key is for one environment: `--team/--project/--env`, when given, must name it, and the
+/// key must hold what the command needs.
 fn key_target(args: &DeployArgs, key: KeyInfo) -> Result<Target, CliError> {
     let differs = |given: &Option<String>, names: &[&str]| {
         given.as_deref().is_some_and(|g| !names.contains(&g))
@@ -411,12 +568,11 @@ fn key_target(args: &DeployArgs, key: KeyInfo) -> Result<Target, CliError> {
             environment.name, project.name, team.slug
         )));
     }
+    key.key.needs("deploy", "to start a deployment")?;
     // Following a deployment reads it: a key with `deploy` alone can start one, not watch it.
-    if args.wait && !key.permissions.iter().any(|p| p == "read") {
-        return Err(CliError::usage(
-            "--wait follows the deployment, which needs the API key's read permission: give the key \
-             deploy and read, or deploy without --wait",
-        ));
+    if args.wait {
+        key.key
+            .needs("read", "to follow the deployment with --wait")?;
     }
     Ok(Target {
         team_id: key.team.id,
@@ -436,9 +592,7 @@ async fn resolve(
 ) -> Result<Target, CliError> {
     if cloud.source == Source::Env {
         let key = cloud.call("keys::current", json!({})).await?;
-        let key = serde_json::from_value(key)
-            .map_err(|_| CliError::failed("iii cloud sent an unexpected `keys::current` answer"))?;
-        return key_target(args, key);
+        return key_target(args, KeyInfo::read(&key)?);
     }
     let wanted = args.env.as_deref().ok_or_else(|| {
         CliError::usage("pass --env with the environment to deploy (production, staging...)")
@@ -487,6 +641,7 @@ const PACE: Pace = Pace {
 /// The calls to iii cloud, once the local files and git facts are known.
 async fn execute(
     cloud: &Cloud,
+    out: &Out,
     args: &DeployArgs,
     files: Option<Files>,
     commit: Option<String>,
@@ -507,57 +662,85 @@ async fn execute(
             Duration::from_secs(330),
         )
         .await?;
-    let number = created["number"].as_u64().unwrap_or_default();
+    let (Some(id), Some(number)) = (
+        created["id"].as_str().map(str::to_owned),
+        created["number"].as_u64(),
+    ) else {
+        return Err(CliError::failed(
+            "iii cloud created a deployment but did not say its id and number: look for it on the environment's Deployments page",
+        ));
+    };
     let url = format!(
         "{}/{}/{}/{}/deployments/{number}",
         cloud.url, target.team_slug, target.project_slug, target.environment_name
     );
-    println!("Deployment #{number} of {}: {url}", target.environment_name);
+    out.line(&format!("Deployment #{number} started: {url}"));
     if !args.wait {
-        return Ok(0);
+        // The answer of the create decides: a plan with blocking issues, or resources to approve, already waits.
+        return Ok(conclude(out, &created, number, &url, args.confirm));
     }
-
+    if let Some(detail) = waiting(&created) {
+        out.line(&format!("  Queued: {detail}"));
+    }
+    let mut latest = created;
     let ids = (
         target.team_id.as_str(),
         target.environment_id.as_str(),
-        created["id"].as_str().unwrap_or_default(),
+        id.as_str(),
     );
-    let (code, blocked) = follow(cloud, ids, pace).await?;
-    if code == 3 {
-        // Blocking plan issues need a change to the files; only resources waiting for approval
-        // take --confirm.
-        eprintln!(
-            "The deployment needs your action: review it at {url}{}.",
-            if args.confirm || blocked {
-                ""
-            } else {
-                ", or run again with --confirm"
-            }
-        );
+    match tokio::time::timeout(args.timeout, follow(cloud, out, ids, &mut latest, pace)).await {
+        Ok(result) => {
+            result?;
+            Ok(conclude(out, &latest, number, &url, args.confirm))
+        }
+        Err(_) => {
+            out.json(&result_json(&url, &latest, true));
+            out.fail(
+                &format!(
+                    "Stopped waiting after {}: deployment #{number} is still {}. It goes on without the CLI.",
+                    show_duration(args.timeout),
+                    still(&latest)
+                ),
+                &[format!("  {url}")],
+            );
+            Ok(4)
+        }
     }
-    Ok(code)
 }
 
-/// Prints one line per stage change until the deployment ends: its exit code, and whether it ended
-/// on an error (for one that needs action: blocking plan issues). With no event for `pace.idle` the
-/// stream is given up and the status is polled every `pace.poll`.
+/// Over, or waiting for someone: what `--wait` waits for.
+fn settles(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("ready" | "failed" | "replaced" | "canceled" | "needs_action")
+    )
+}
+
+fn settled(d: &Value) -> bool {
+    settles(d["status"].as_str())
+}
+
+/// Prints one line per stage change until the deployment is settled, keeping `latest` as last
+/// read. With no event for `pace.idle` the stream is given up and the deployment is read every
+/// `pace.poll`.
 async fn follow(
     cloud: &Cloud,
+    out: &Out,
     (team, environment, deployment): (&str, &str, &str),
+    latest: &mut Value,
     pace: Pace,
-) -> Result<(i32, bool), CliError> {
+) -> Result<(), CliError> {
     let ids =
         json!({ "team_id": team, "environment_id": environment, "deployment_id": deployment });
-    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut shown: HashMap<String, String> = HashMap::new();
     let mut last_id: Option<String> = None;
     let mut polling = false;
-    let mut last_status = String::new();
-    loop {
+    while !settled(latest) {
         let mut input = ids.clone();
         if let Some(id) = &last_id {
             input["last_event_id"] = json!(id);
         }
-        // A stream that cannot be opened or breaks is not the end: the status below decides.
+        // A stream that cannot be opened or breaks is not the end: the deployment below decides.
         if !polling
             && let Ok(answer) = cloud.call("deployments::events", input).await
             && let Ok(end) = serde_json::from_value::<StreamChannelRef>(answer["events"].clone())
@@ -576,69 +759,190 @@ async fn follow(
                 if let Some(id) = message["id"].as_str() {
                     last_id = Some(id.to_string());
                 }
-                if let Some((key, line)) = stage_line(&message["data"])
-                    && seen.insert(key, line.clone()).as_deref() != Some(line.as_str())
-                {
-                    println!("{line}");
+                if let Some(line) = stage_line(out, &mut shown, &message["data"]["stage"]) {
+                    out.line(&line);
                 }
+                // The stream replays the statuses of the past: the deployment says if it is over.
                 if message["data"]["type"] == "status"
-                    && message["data"]["status"]
-                        .as_str()
-                        .and_then(exit_for)
-                        .is_some()
+                    && settles(message["data"]["status"].as_str())
                 {
                     break;
                 }
             }
             channel.cancel().await;
         }
-        let deployment = cloud.call_retrying("deployments::get", ids.clone()).await?;
-        let status = deployment["status"].as_str().unwrap_or_default();
-        if let Some(code) = exit_for(status) {
-            let error = deployment["error"].as_object();
-            if let Some(error) = error {
-                eprintln!(
-                    "{} at {}: {} {}",
-                    if code == 3 {
-                        "Needs your action"
-                    } else {
-                        "Failed"
-                    },
-                    error["stage"].as_str().unwrap_or("?"),
-                    error["hint"].as_str().unwrap_or_default(),
-                    error["action"].as_str().unwrap_or_default()
-                );
+        *latest = cloud.call_retrying("deployments::get", ids.clone()).await?;
+        for stage in latest["stages"].as_array().into_iter().flatten() {
+            if let Some(line) = stage_line(out, &mut shown, stage) {
+                out.line(&line);
             }
-            println!("Deployment {status}.");
-            return Ok((code, error.is_some()));
         }
-        if polling && status != last_status {
-            println!("Deployment {status}...");
-            last_status = status.to_string();
+        if !settled(latest) {
+            tokio::time::sleep(if polling {
+                pace.poll
+            } else {
+                Duration::from_secs(2)
+            })
+            .await;
         }
-        tokio::time::sleep(if polling {
-            pace.poll
-        } else {
-            Duration::from_secs(2)
-        })
-        .await;
+    }
+    Ok(())
+}
+
+/// How far a stage status is: a stage never goes back, so a status read late (from the deployment,
+/// ahead of the stream) is not shown again behind a later one.
+fn rank(status: &str) -> u8 {
+    match status {
+        "pending" => 0,
+        "running" => 1,
+        _ => 2,
     }
 }
 
-/// `(stage name, "stage: status (detail)")` of a stage event.
-fn stage_line(data: &Value) -> Option<(String, String)> {
-    if data["type"] != "stage" {
+/// The line of a stage that got further: `  Build: running`, `  Resources: running (2/4)`,
+/// `  Build: failed`.
+fn stage_line(out: &Out, shown: &mut HashMap<String, String>, stage: &Value) -> Option<String> {
+    let name = stage["name"].as_str()?;
+    let status = stage["status"].as_str()?;
+    if rank(status) <= shown.get(name).map_or(0, |s| rank(s)) {
         return None;
     }
-    let stage = &data["stage"];
-    let name = stage["name"].as_str()?;
+    shown.insert(name.to_owned(), status.to_owned());
+    let paint = match status {
+        "passed" => Paint::Green,
+        "failed" => Paint::Red,
+        "running" => Paint::Cyan,
+        _ => Paint::Yellow,
+    };
     let detail = stage["detail"]
         .as_str()
-        .map_or(String::new(), |d| format!(" ({d})"));
-    Some((
-        name.to_string(),
-        format!("{name}: {}{detail}", stage["status"].as_str()?),
+        .map(|d| format!(" ({d})"))
+        .unwrap_or_default();
+    Some(format!(
+        "  {}: {}{detail}",
+        label(name),
+        out.paint(paint, status)
     ))
+}
+
+/// The stage as the console names it.
+fn label(stage: &str) -> &str {
+    match stage {
+        "validation" => "Validation",
+        "build" => "Build",
+        "resources" => "Resources",
+        "config_secrets" => "Config & secrets",
+        "workers" => "Workers",
+        "routes_tls" => "Routes & TLS",
+        other => other,
+    }
+}
+
+/// What a queued deployment waits for (`waiting for #46`).
+fn waiting(d: &Value) -> Option<&str> {
+    (d["status"].as_str() == Some("queued"))
+        .then(|| d["status_detail"].as_str())
+        .flatten()
+}
+
+/// Where a deployment still is, for the timeout: its detail, else its status.
+fn still(d: &Value) -> String {
+    let status = d["status"]
+        .as_str()
+        .unwrap_or("in_progress")
+        .replace('_', " ");
+    match d["status_detail"].as_str() {
+        Some(detail) if !detail.is_empty() => format!("{status} ({detail})"),
+        _ => status,
+    }
+}
+
+/// What `--json` prints: the console link and the deployment as last read.
+fn result_json(url: &str, deployment: &Value, timed_out: bool) -> Value {
+    let mut result = json!({ "url": url, "deployment": deployment });
+    if timed_out {
+        result["timed_out"] = json!(true);
+    }
+    result
+}
+
+/// The last lines, the JSON, and the exit code of how the deployment stands.
+fn conclude(out: &Out, d: &Value, number: u64, url: &str, confirmed: bool) -> i32 {
+    out.json(&result_json(url, d, false));
+    let error = d.get("error").filter(|e| e.is_object());
+    let text = |v: Option<&Value>, key: &str| {
+        v.and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let (code, line) = match d["status"].as_str().unwrap_or_default() {
+        "ready" => {
+            out.line(&format!(
+                "Deployment #{number} is {}: {url}",
+                out.paint(Paint::Green, "live")
+            ));
+            return 0;
+        }
+        "failed" => {
+            let at = text(error, "stage")
+                .map(|stage| {
+                    let worker = text(error, "worker")
+                        .map(|w| format!(" ({w})"))
+                        .unwrap_or_default();
+                    format!(" at {}{worker}", label(&stage))
+                })
+                .unwrap_or_default();
+            let why = text(error, "hint")
+                .or_else(|| text(Some(d), "status_detail"))
+                .map(|why| format!(": {why}"))
+                .unwrap_or_else(|| ".".to_owned());
+            (1, format!("Deployment #{number} failed{at}{why}"))
+        }
+        "canceled" => (1, format!("Deployment #{number} was canceled.")),
+        "replaced" => (
+            1,
+            format!("Deployment #{number} was replaced by a newer deployment before it went live."),
+        ),
+        "needs_action" => (
+            3,
+            format!("Deployment #{number} needs your action: {}", needs(d)),
+        ),
+        // Queued or in progress, without --wait: created is done.
+        _ => return 0,
+    };
+    let next = match text(error, "action") {
+        Some(action) => format!("  {action}"),
+        // Resources waiting for approval, not blocking plan issues: --confirm approves them.
+        None if code == 3 && !confirmed => {
+            "  Approve it in the console, or run again with --confirm:".to_owned()
+        }
+        None if code == 3 => "  Approve or fix it in the console:".to_owned(),
+        None => "  See it in the console:".to_owned(),
+    };
+    out.fail(&line, &[next, format!("  {url}")]);
+    code
+}
+
+/// Why a deployment waits for someone: the plan's blocking issues, else what its detail says
+/// ("Needs your action: approve the resources it creates").
+fn needs(d: &Value) -> String {
+    if let Some(hint) = d.pointer("/error/hint").and_then(Value::as_str) {
+        return hint.to_owned();
+    }
+    let detail = d["status_detail"].as_str().unwrap_or_default();
+    let rest = detail
+        .strip_prefix("Needs your action")
+        .unwrap_or(detail)
+        .trim_start_matches([':', ' '])
+        .trim();
+    if rest.is_empty() || rest.starts_with('(') {
+        "it waits for someone to approve or fix it in the console.".to_owned()
+    } else if rest.ends_with('.') {
+        rest.to_owned()
+    } else {
+        format!("{rest}.")
+    }
 }
 
 #[cfg(test)]
@@ -650,6 +954,7 @@ mod tests {
         Team {
             id: format!("id-{slug}"),
             slug: slug.into(),
+            name: slug.into(),
         }
     }
 
@@ -707,6 +1012,8 @@ mod tests {
         let envs = [Environment {
             id: "1".into(),
             name: "production".into(),
+            production: true,
+            branch: "main".into(),
         }];
         assert_eq!(pick_environment(&envs, "production").unwrap().id, "1");
         assert!(
@@ -727,11 +1034,12 @@ mod tests {
         "containers:\n  api:\n    worker: package://@acme/api\n    version: 1.0.0\n";
 
     #[test]
-    fn published_files_win_over_the_default_and_an_explicit_file_wins_over_both() {
+    fn built_files_or_an_explicit_file_are_sent_and_nothing_else_is() {
         let dir = tempfile::tempdir().unwrap();
+        // The project's own compose and lock are not sent without -f: the deployment is a commit.
         write(dir.path(), "worker-compose.yaml", PUBLISHED);
         write(dir.path(), "worker-compose.lock", "default-lock");
-        assert_eq!(read_files(dir.path(), None).unwrap().lock, "default-lock");
+        assert!(read_files(dir.path(), None).unwrap().is_none());
 
         let header = BuiltFrom::of(dir.path(), Path::new("worker-compose.yaml"))
             .unwrap()
@@ -741,19 +1049,23 @@ mod tests {
             ".iii/cloud/worker-compose.yaml",
             &format!("{header}{PUBLISHED}"),
         );
-        // One of the two published files is not enough.
-        assert_eq!(read_files(dir.path(), None).unwrap().lock, "default-lock");
+        // One of the two built files is not enough.
+        assert!(read_files(dir.path(), None).unwrap().is_none());
         write(
             dir.path(),
             ".iii/cloud/worker-compose.lock",
             "published-lock",
         );
-        assert_eq!(read_files(dir.path(), None).unwrap().lock, "published-lock");
+        assert_eq!(
+            read_files(dir.path(), None).unwrap().unwrap().lock,
+            "published-lock"
+        );
 
         write(dir.path(), "other.yaml", PUBLISHED);
         write(dir.path(), "other.lock", "other-lock");
         assert_eq!(
             read_files(dir.path(), Some(Path::new("other.yaml")))
+                .unwrap()
                 .unwrap()
                 .lock,
             "other-lock"
@@ -761,13 +1073,42 @@ mod tests {
     }
 
     #[test]
+    fn built_files_take_only_the_commit_they_were_built_from() {
+        let built = "0123456789abcdef0123456789abcdef01234567".to_string();
+        // No --commit: the recorded one. A prefix or the whole of it: fine.
+        for given in [None, Some("0123456"), Some(built.as_str())] {
+            assert_eq!(
+                pick_commit(Some(built.clone()), given.map(String::from)).unwrap(),
+                Some(built.clone())
+            );
+        }
+        let error = pick_commit(Some(built.clone()), Some("fedcba9".into())).unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(
+            error.message.contains("--commit fedcba9")
+                && error.message.contains("iii build --publish")
+                && error.message.contains("drop --commit"),
+            "{}",
+            error.message
+        );
+        // Files with no recorded commit take the one given, and a commit alone is a commit.
+        assert_eq!(
+            pick_commit(None, Some("abc1234".into())).unwrap(),
+            Some("abc1234".into())
+        );
+        assert_eq!(pick_commit(None, None).unwrap(), None);
+    }
+
+    #[test]
     fn a_missing_file_or_lock_says_what_to_do() {
         let dir = tempfile::tempdir().unwrap();
-        let error = read_files(dir.path(), None).err().unwrap();
+        let error = read_files(dir.path(), Some(Path::new("worker-compose.yaml")))
+            .err()
+            .unwrap();
         assert!(error.message.contains("worker-compose.yaml") && error.code == 2);
         write(dir.path(), "worker-compose.yaml", PUBLISHED);
         assert!(
-            read_files(dir.path(), None)
+            read_files(dir.path(), Some(Path::new("worker-compose.yaml")))
                 .err()
                 .unwrap()
                 .message
@@ -784,26 +1125,34 @@ mod tests {
             "containers:\n  api:\n    worker: package://@acme/api\n  mine:\n    worker: path://./mine\n",
         );
         write(dir.path(), "worker-compose.lock", "lock");
-        let error = read_files(dir.path(), None).err().unwrap();
+        let error = read_files(dir.path(), Some(Path::new("worker-compose.yaml")))
+            .err()
+            .unwrap();
         assert_eq!(error.code, 2);
         assert!(error.message.contains("iii build --publish"));
     }
 
     #[test]
-    fn exit_codes_follow_the_contract() {
-        assert_eq!(exit_for("ready"), Some(0));
-        assert_eq!(exit_for("failed"), Some(1));
-        assert_eq!(exit_for("canceled"), Some(1));
-        assert_eq!(exit_for("needs_action"), Some(3));
-        assert_eq!(exit_for("queued"), None);
-        assert_eq!(exit_for("in_progress"), None);
+    fn exit_codes_follow_the_iii_cloud_table() {
+        let exit = |d: Value| conclude(&Out::plain(), &d, 7, "https://x/d/7", false);
+        assert_eq!(exit(json!({"status": "ready"})), 0);
+        assert_eq!(exit(json!({"status": "queued"})), 0);
+        assert_eq!(exit(json!({"status": "in_progress"})), 0);
+        assert_eq!(exit(json!({"status": "failed"})), 1);
+        assert_eq!(exit(json!({"status": "canceled"})), 1);
+        assert_eq!(exit(json!({"status": "replaced"})), 1);
+        assert_eq!(exit(json!({"status": "needs_action"})), 3);
+        assert!(settled(&json!({"status": "replaced"})));
+        assert!(!settled(&json!({"status": "queued"})));
     }
 
     #[test]
-    fn the_body_is_a_commit_or_files_with_an_optional_label() {
+    fn the_body_is_the_commit_and_or_the_files_and_approvals_only_when_asked() {
+        // The head of the environment's branch: an empty body.
+        assert_eq!(request_body(None, None, false), json!({}));
         assert_eq!(
             request_body(None, Some("abc1234".into()), false),
-            json!({"commit": "abc1234", "confirm_resources": false, "confirm_overrides": false})
+            json!({"commit": "abc1234"})
         );
         let files = Files {
             compose: "c".into(),
@@ -821,18 +1170,59 @@ mod tests {
     }
 
     #[test]
+    fn timeout_and_commit_read_like_the_iii_cloud_cli() {
+        for (text, secs) in [("90s", 90), ("30m", 1800), ("1h30m", 5400), ("600", 600)] {
+            assert_eq!(duration(text), Ok(Duration::from_secs(secs)), "{text}");
+        }
+        for text in ["", "0s", "1d", "5s1m", "169h"] {
+            assert!(duration(text).is_err(), "{text}");
+        }
+        assert_eq!(show_duration(Duration::from_secs(90)), "1m30s");
+        assert_eq!(commit(" F0C2B9A "), Ok("f0c2b9a".to_string()));
+        assert!(commit("f0c2b9").is_err() && commit("xyz1234").is_err());
+    }
+
+    #[test]
+    fn the_result_json_has_the_url_the_deployment_and_timed_out_only_on_a_timeout() {
+        let d = json!({"id": "d1", "status": "in_progress"});
+        assert_eq!(
+            result_json("https://x/d/7", &d, false),
+            json!({"url": "https://x/d/7", "deployment": d})
+        );
+        assert_eq!(
+            result_json("https://x/d/7", &d, true),
+            json!({"url": "https://x/d/7", "deployment": d, "timed_out": true})
+        );
+    }
+
+    #[test]
     fn a_stage_event_is_one_line_and_other_events_none() {
-        let data = json!({"type": "stage", "stage": {"name": "resources", "status": "running", "detail": "2/4"}});
-        assert_eq!(stage_line(&data).unwrap().1, "resources: running (2/4)");
-        assert!(stage_line(&json!({"type": "log"})).is_none());
+        let out = Out::plain();
+        let mut shown = HashMap::new();
+        let stage = json!({"name": "resources", "status": "running", "detail": "2/4"});
+        assert_eq!(
+            stage_line(&out, &mut shown, &stage).unwrap(),
+            "  Resources: running (2/4)"
+        );
+        // Shown once, and never again behind a status that got further.
+        assert!(stage_line(&out, &mut shown, &stage).is_none());
+        assert!(
+            stage_line(
+                &out,
+                &mut shown,
+                &json!({"name": "resources", "status": "pending"})
+            )
+            .is_none()
+        );
+        assert!(stage_line(&out, &mut shown, &Value::Null).is_none());
     }
 
     fn key(env: &str) -> KeyInfo {
-        serde_json::from_value(json!({
-            "team": {"id": "t1", "slug": "acme"},
+        KeyInfo::read(&json!({
+            "key": {"key_id": "k1", "name": "ci", "permissions": ["deploy"], "expires_at": null},
+            "team": {"id": "t1", "name": "Acme", "slug": "acme"},
             "project": {"id": "p1", "name": "web", "endpoint_slug": "web-x1"},
-            "environment": {"id": "e1", "name": env},
-            "permissions": ["deploy"]
+            "environment": {"id": "e1", "name": env, "production": false, "branch": "main"}
         }))
         .unwrap()
     }
@@ -848,8 +1238,60 @@ mod tests {
             commit: None,
             file: None,
             wait: false,
+            timeout: Duration::from_secs(1800),
             confirm: false,
+            json: false,
         }
+    }
+
+    #[test]
+    fn the_command_line_takes_timeout_only_with_wait_and_json() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            deploy: DeployArgs,
+        }
+        let parse =
+            |a: &[&str]| Cli::try_parse_from(std::iter::once("deploy").chain(a.iter().copied()));
+        let ok = parse(&[
+            "--commit",
+            "ABC1234",
+            "--wait",
+            "--timeout",
+            "90s",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(ok.deploy.commit.as_deref(), Some("abc1234"));
+        assert_eq!(ok.deploy.timeout, Duration::from_secs(90));
+        assert!(ok.deploy.json);
+        assert_eq!(
+            parse(&[]).unwrap().deploy.timeout,
+            Duration::from_secs(1800)
+        );
+        for bad in [
+            &["--timeout", "10m"][..],
+            &["--commit", "xyz"],
+            &["--wait", "--timeout", "0s"],
+        ] {
+            assert_eq!(parse(bad).err().unwrap().exit_code(), 2, "{bad:?}");
+        }
+        // --commit and -f together: the commit must match the built files, checked at run time.
+        assert!(parse(&["--commit", "abc1234", "-f", "x.yaml"]).is_ok());
+    }
+
+    #[test]
+    fn a_key_without_deploy_is_refused_before_anything_is_created() {
+        let mut reader = key("staging");
+        reader.key.permissions = vec!["read".into()];
+        let error = key_target(&args(None), reader).err().unwrap();
+        assert_eq!(error.code, 2);
+        assert!(
+            error.message.contains("`deploy`") && error.message.contains("it has read"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -888,13 +1330,9 @@ mod tests {
         wait.wait = true;
         let error = key_target(&wait, key("staging")).err().unwrap();
         assert_eq!(error.code, 2);
-        assert!(
-            error.message.contains("read permission"),
-            "{}",
-            error.message
-        );
+        assert!(error.message.contains("`read`"), "{}", error.message);
         let mut reader = key("staging");
-        reader.permissions.push("read".into());
+        reader.key.permissions.push("read".into());
         assert!(key_target(&wait, reader).is_ok());
     }
 
@@ -932,7 +1370,7 @@ mod tests {
         assert_eq!(BuiltFrom::parse(&header), Some(built));
 
         // Fresh: sent, with the recorded commit.
-        let files = read_files(root, None).unwrap();
+        let files = read_files(root, None).unwrap().unwrap();
         assert_eq!(files.lock, "cloud-lock");
         assert!(files.built_at.is_some());
 
@@ -995,6 +1433,7 @@ mod tests {
     mod against_a_fake_cloud {
         use super::super::*;
         use super::{PUBLISHED, args};
+        use crate::cli::cloud::out::Out;
         use crate::cli::cloud::session::{Session, Source};
         use std::sync::{Arc, Mutex};
         use tokio::io::AsyncReadExt;
@@ -1033,9 +1472,34 @@ mod tests {
             _alive: Vec<Box<dyn std::any::Any>>,
         }
 
-        /// `quiet`: the event stream opens and says nothing; `get` then answers `in_progress`
-        /// once before `ready`.
-        async fn fake(dir: &Path, source: Source, quiet: bool) -> Fake {
+        /// What the fake cloud does.
+        #[derive(Clone, Copy)]
+        struct Behavior {
+            /// The event stream opens and says nothing; `get` then answers `in_progress` once
+            /// before the final status.
+            quiet: bool,
+            /// `get` never leaves `in_progress`.
+            stuck: bool,
+            /// Where the deployment ends.
+            status: &'static str,
+            /// `keys.current` answers 401 with this message.
+            revoked: bool,
+        }
+
+        const NORMAL: Behavior = Behavior {
+            quiet: false,
+            stuck: false,
+            status: "ready",
+            revoked: false,
+        };
+
+        async fn fake(dir: &Path, source: Source, behavior: Behavior) -> Fake {
+            let Behavior {
+                quiet,
+                stuck,
+                status: final_status,
+                revoked,
+            } = behavior;
             let engine_port = std::net::TcpListener::bind("127.0.0.1:0")
                 .unwrap()
                 .local_addr()
@@ -1099,10 +1563,23 @@ mod tests {
                 "cloud::environments::list",
                 json!({"environments": [{"id": "e1", "name": "staging"}]}),
             );
-            answer(
-                "cloud::keys::current",
-                json!({"team": {"id": "t1", "slug": "acme"}, "project": {"id": "p1", "name": "web", "endpoint_slug": "web-x1"}, "environment": {"id": "e1", "name": "staging"}, "permissions": ["deploy", "read"]}),
-            );
+            if revoked {
+                alive.push(Box::new(fake.register_function(
+                    "cloud::keys::current",
+                    iii_sdk::RegisterFunction::new_async(move |_: Value| async move {
+                        Err::<Value, _>(iii_sdk::Error::Remote {
+                            code: "UNAUTHENTICATED".into(),
+                            message: "This API key was revoked.".into(),
+                            stacktrace: Some(r#"{"status":401,"body":{}}"#.into()),
+                        })
+                    }),
+                )));
+            } else {
+                answer(
+                    "cloud::keys::current",
+                    json!({"key": {"key_id": "k1", "name": "ci", "permissions": ["deploy", "read"], "expires_at": null}, "team": {"id": "t1", "name": "Acme", "slug": "acme"}, "project": {"id": "p1", "name": "web", "endpoint_slug": "web-x1"}, "environment": {"id": "e1", "name": "staging", "production": false, "branch": "main"}}),
+                );
+            }
             let gets = Arc::new(Mutex::new(0));
             let (get_called, seen_gets) = (called.clone(), gets.clone());
             alive.push(Box::new(fake.register_function(
@@ -1116,10 +1593,10 @@ mod tests {
                             .push("cloud::deployments::get".into());
                         let mut n = gets.lock().unwrap();
                         *n += 1;
-                        let status = if quiet && *n == 1 {
+                        let status = if stuck || (quiet && *n == 1) {
                             "in_progress"
                         } else {
-                            "ready"
+                            final_status
                         };
                         Ok::<_, iii_sdk::Error>(json!({"status": status, "error": null}))
                     }
@@ -1198,12 +1675,13 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_deploy_by_files_follows_the_events_to_the_exit_code() {
             let dir = tempfile::tempdir().unwrap();
-            let fake = fake(dir.path(), saved(), false).await;
+            let fake = fake(dir.path(), saved(), NORMAL).await;
             let mut args = args(Some("staging"));
             args.wait = true;
             args.confirm = true;
             let code = execute(
                 &fake.cloud,
+                &Out::plain(),
                 &args,
                 Some(files()),
                 Some("abc1234".into()),
@@ -1220,6 +1698,7 @@ mod tests {
             assert_eq!(sent[0]["body"]["files"]["lock"], "lock");
             assert_eq!(sent[0]["body"]["commit"], "abc1234");
             assert_eq!(sent[0]["body"]["confirm_resources"], true);
+            assert_eq!(sent[0]["body"]["confirm_overrides"], true);
             assert!(
                 !fake
                     .called
@@ -1232,10 +1711,11 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn an_api_key_asks_its_environment_and_calls_nothing_it_may_not() {
             let dir = tempfile::tempdir().unwrap();
-            let fake = fake(dir.path(), Source::Env, false).await;
+            let fake = fake(dir.path(), Source::Env, NORMAL).await;
             // No --env, --project or --team, and no git remote.
             let code = execute(
                 &fake.cloud,
+                &Out::plain(),
                 &args(None),
                 Some(files()),
                 Some("abc1234".into()),
@@ -1255,6 +1735,7 @@ mod tests {
             let before = fake.created.lock().unwrap().len();
             let error = execute(
                 &fake.cloud,
+                &Out::plain(),
                 &args(Some("production")),
                 Some(files()),
                 None,
@@ -1270,7 +1751,15 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_silent_stream_falls_back_to_polling_the_status() {
             let dir = tempfile::tempdir().unwrap();
-            let fake = fake(dir.path(), saved(), true).await;
+            let fake = fake(
+                dir.path(),
+                saved(),
+                Behavior {
+                    quiet: true,
+                    ..NORMAL
+                },
+            )
+            .await;
             let mut args = args(Some("staging"));
             args.wait = true;
             let pace = Pace {
@@ -1281,6 +1770,7 @@ mod tests {
                 Duration::from_secs(20),
                 execute(
                     &fake.cloud,
+                    &Out::plain(),
                     &args,
                     Some(files()),
                     Some("abc1234".into()),
@@ -1300,6 +1790,105 @@ mod tests {
                 .filter(|c| *c == "cloud::deployments::get")
                 .count();
             assert!(gets >= 2, "{gets}");
+        }
+
+        async fn wait_for(
+            fake: &Fake,
+            mut args: DeployArgs,
+            files: Option<Files>,
+            commit: Option<&str>,
+        ) -> Result<i32, CliError> {
+            args.wait = true;
+            execute(
+                &fake.cloud,
+                &Out::plain(),
+                &args,
+                files,
+                commit.map(String::from),
+                Some("git@github.com:acme/web.git"),
+                Pace {
+                    idle: Duration::from_millis(300),
+                    poll: Duration::from_millis(50),
+                },
+            )
+            .await
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_commit_deployment_sends_the_commit_or_an_empty_body() {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = fake(dir.path(), Source::Env, NORMAL).await;
+            assert_eq!(
+                wait_for(&fake, args(None), None, Some("abc1234"))
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(wait_for(&fake, args(None), None, None).await.unwrap(), 0);
+            let sent = fake.created.lock().unwrap();
+            assert_eq!(sent[0]["body"], json!({"commit": "abc1234"}));
+            assert_eq!(sent[1]["body"], json!({}));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_deployment_that_outlasts_the_timeout_exits_4() {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = fake(
+                dir.path(),
+                saved(),
+                Behavior {
+                    quiet: true,
+                    stuck: true,
+                    ..NORMAL
+                },
+            )
+            .await;
+            let mut args = args(Some("staging"));
+            args.timeout = Duration::from_millis(600);
+            let code =
+                tokio::time::timeout(Duration::from_secs(20), wait_for(&fake, args, None, None))
+                    .await
+                    .expect("the timeout ends the wait")
+                    .unwrap();
+            assert_eq!(code, 4);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_replaced_deployment_exits_1() {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = fake(
+                dir.path(),
+                saved(),
+                Behavior {
+                    status: "replaced",
+                    ..NORMAL
+                },
+            )
+            .await;
+            let code = wait_for(&fake, args(Some("staging")), None, None)
+                .await
+                .unwrap();
+            assert_eq!(code, 1);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_revoked_key_exits_2_with_the_message_of_iii_cloud() {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = fake(
+                dir.path(),
+                Source::Env,
+                Behavior {
+                    revoked: true,
+                    ..NORMAL
+                },
+            )
+            .await;
+            let error = wait_for(&fake, args(None), None, None).await.unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (2, "This API key was revoked.")
+            );
+            assert!(fake.created.lock().unwrap().is_empty());
         }
     }
 }

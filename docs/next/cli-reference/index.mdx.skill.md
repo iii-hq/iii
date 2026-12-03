@@ -26,16 +26,13 @@ iii [OPTIONS] [COMMAND]
 | ------- | ----------- |
 | [`build`](#iii-build) | Build the `path://` containers of a compose file as bundles, and publish them |
 | [`call`](#iii-call) | Call a function on a running iii engine |
-| [`cloud`](#iii-cloud) | Manage iii cloud deployments (`iii cloud deploy`) |
+| [`cloud`](#iii-cloud) | iii cloud: sign in, and deploy (`iii cloud login \| logout \| whoami \| deploy`) |
 | [`compose`](#iii-compose) | Serve worker-compose projects or prepare their registry packages |
 | [`kill`](#iii-kill) | Stop iii processes by engine port, by compose project, or every orphaned worker |
-| [`login`](#iii-login) | Sign in to iii cloud: prints a code to approve in the console |
-| [`logout`](#iii-logout) | Forget the saved iii cloud session |
 | [`project`](#iii-project) | Manage iii projects (init, generate-docker) |
 | [`ps`](#iii-ps) | List iii processes on this machine: engines, compose daemons and workers, with the compose project each belongs to |
 | [`registry`](#iii-registry) | Sign in to a worker registry, so Compose can install its private workers |
 | [`update`](#iii-update) | Update iii to its latest version |
-| [`whoami`](#iii-whoami) | Show who is signed in to iii cloud, and their teams |
 
 ### `iii build`
 
@@ -90,7 +87,7 @@ iii call [OPTIONS] [FUNCTION_PATH] [KV]...
 
 ### `iii cloud`
 
-Manage iii cloud deployments (`iii cloud deploy`)
+iii cloud: sign in, and deploy (`iii cloud login | logout | whoami | deploy`)
 
 ```text
 iii cloud <COMMAND>
@@ -98,11 +95,13 @@ iii cloud <COMMAND>
 
 #### `iii cloud deploy`
 
-Deploy to an iii cloud environment, from a commit or from compose files
+Deploy to an iii cloud environment, from a commit or from built files
 
-By default the compose file and its lock are sent (the published ones in `.iii/cloud/` when both exist, else `worker-compose.yaml` and its lock): iii cloud runs published workers, so run `iii build --publish` first when the compose has `path://` containers. With `--commit`, iii cloud deploys that commit of the project's repository.
+With the files `iii build --publish` wrote to `.iii/cloud/` (or a compose file given with `-f`, with its lock beside it), those files are sent, and `--commit`, if given, must be the commit they were built from. Otherwise iii cloud deploys a commit of the project's repository: `--commit <sha>`, or the head of the environment's branch.
 
-Exit codes with `--wait`: 0 live, 1 failed or canceled, 3 needs your action (the URL is printed), 2 usage or sign-in error.
+`III_TOKEN` (an API key, `iii_…`) names the environment; without it, sign in with `iii cloud login` and pass `--env`.
+
+Exit codes: 0 live (without `--wait`: created), 1 failed, canceled or replaced, or the API failed, 2 bad usage or a credential that is missing, not valid or lacks a permission, 3 needs your action (the console URL is printed), 4 `--wait` timed out.
 
 ```text
 iii cloud deploy [OPTIONS]
@@ -114,10 +113,51 @@ iii cloud deploy [OPTIONS]
 | `--env <NAME>` | The environment to deploy, by name (`production`, `staging`...). Not needed with an API key: the key is for one environment |
 | `--project <NAME>` | The project, by name. Default: the project of this repository's `origin` remote |
 | `--team <SLUG\|ID>` | The team, by slug or id. Default: your only team |
-| `--commit <SHA>` | Deploy this commit of the project's repository instead of sending files |
-| `-f, --file <COMPOSE>` | The compose file to send, with its lock beside it. Default: `.iii/cloud/` when it holds both published files, else `worker-compose.yaml` |
-| `--wait` | Wait for the deployment to end, printing each stage change |
+| `--commit <SHA>` | The commit to deploy, 7 to 40 hexadecimal characters. Without it, iii cloud deploys the head of the environment's branch. With built files, it must be the commit they were built from |
+| `-f, --file <COMPOSE>` | Send this compose file, with its lock beside it, instead of a commit. Default: the files `iii build --publish` wrote to `.iii/cloud/`, when both are there |
+| `--wait` | Follow the deployment, one line per stage, until it is live, fails or needs your action |
+| `--timeout <DURATION>` | How long `--wait` follows the deployment, such as 90s, 30m or 1h30m [default: 30m] |
 | `--confirm` | Approve a plan that creates resources or overrides settings changed in the console |
+| `--json` | Print the result as JSON on stdout (`url`, `deployment`, and `timed_out` on a timeout); the progress lines go to stderr |
+
+#### `iii cloud login`
+
+Sign in to iii cloud: prints a code to approve in the console
+
+In CI, set `III_TOKEN` to an iii cloud API key (`iii_…`) instead. The session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
+
+```text
+iii cloud login [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+
+#### `iii cloud logout`
+
+Forget the saved iii cloud session
+
+```text
+iii cloud logout [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+
+#### `iii cloud whoami`
+
+Show who is signed in to iii cloud, or what the API key in `III_TOKEN` is for
+
+```text
+iii cloud whoami [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+| `--json` | Print the answer as JSON on stdout; the lines go to stderr |
 
 ### `iii compose`
 
@@ -190,32 +230,6 @@ iii kill [OPTIONS] <--port <PORT>|--compose [<PATH>]|--orphans>
 | `--compose <PATH>` | Stop a compose project: its daemon, managed engine and workers. Takes the compose file or its directory [default: ./worker-compose.yaml] |
 | `--orphans` | Stop every compose worker whose compose daemon is gone |
 | `--force` | Send SIGKILL at once instead of letting processes shut down |
-
-### `iii login`
-
-Sign in to iii cloud: prints a code to approve in the console
-
-In CI, set `III_CLOUD_TOKEN` to an iii cloud API key instead. The session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
-
-```text
-iii login [OPTIONS]
-```
-
-| Option | Description |
-| ------ | ----------- |
-| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
-
-### `iii logout`
-
-Forget the saved iii cloud session
-
-```text
-iii logout [OPTIONS]
-```
-
-| Option | Description |
-| ------ | ----------- |
-| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
 
 ### `iii project`
 
@@ -338,18 +352,6 @@ iii update [OPTIONS] [COMMAND]
 | Option | Description |
 | ------ | ----------- |
 | `--list-targets` | List the targets you can pass to `iii update [COMMAND]` and exit |
-
-### `iii whoami`
-
-Show who is signed in to iii cloud, and their teams
-
-```text
-iii whoami [OPTIONS]
-```
-
-| Option | Description |
-| ------ | ----------- |
-| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
 
 ## Telemetry
 

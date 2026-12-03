@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The session `iii login` saves: `~/.iii/cloud.toml`, one table per cloud URL.
+//! The session `iii cloud login` saves: `~/.iii/cloud.toml`, one table per cloud URL.
 //!
 //! Kept apart from `credentials.toml` (registry tokens, `iii-registry`): that file has its own
 //! locking and error vocabulary for registry origins, and a cloud session is not one.
@@ -15,8 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use super::CliError;
 
-/// Not `III_TOKEN`: iii cloud sets that one in every worker pod, for the pod's own engine.
-pub const TOKEN_ENV: &str = "III_CLOUD_TOKEN";
+/// The API key of CI, the contract of the `iii-cloud` CLI and the console's "Connect your CI". It
+/// counts only when it starts with `iii_`: in an iii cloud worker pod `III_TOKEN` is the engine's
+/// machine token (hex, no prefix), which must never be sent to the cloud.
+pub const TOKEN_ENV: &str = "III_TOKEN";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -37,7 +39,7 @@ pub fn path() -> Result<PathBuf, CliError> {
         .map(|home| home.join(".iii").join("cloud.toml"))
         .ok_or_else(|| {
             CliError::usage(format!(
-                "no home directory: set {TOKEN_ENV} instead of signing in"
+                "no home directory: set {TOKEN_ENV} to an API key (iii_…) instead of signing in"
             ))
         })
 }
@@ -51,7 +53,7 @@ fn load(path: &std::path::Path) -> Result<BTreeMap<String, Session>, CliError> {
     match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text).map_err(|e| {
             CliError::failed(format!(
-                "{} is not readable ({}): delete it and run `iii login` again",
+                "{} is not readable ({}): delete it and run `iii cloud login` again",
                 path.display(),
                 e.message()
             ))
@@ -97,19 +99,20 @@ pub fn forget(path: &std::path::Path, cloud_url: &str) -> Result<bool, CliError>
     Ok(had)
 }
 
-/// `III_CLOUD_TOKEN` (an API key, for CI) wins over the saved session.
+/// `III_TOKEN` when it is an API key (`iii_…`) wins over the saved session; any other value is
+/// ignored.
 pub fn credential(
     path: &std::path::Path,
     cloud_url: &str,
     env_token: Option<String>,
 ) -> Result<(Source, String), CliError> {
-    if let Some(token) = env_token.filter(|t| !t.trim().is_empty()) {
+    if let Some(token) = env_token.filter(|t| t.trim().starts_with("iii_")) {
         return Ok((Source::Env, token.trim().to_string()));
     }
     match load(path)?.remove(key(cloud_url)) {
         Some(session) => Ok((Source::Saved(session.clone()), session.token)),
         None => Err(CliError::usage(format!(
-            "not signed in to {}: run `iii login` (in CI, set {TOKEN_ENV} to an API key)",
+            "not signed in to {}: run `iii cloud login`, or set {TOKEN_ENV} to an API key (iii_…)",
             key(cloud_url)
         ))),
     }
@@ -160,10 +163,25 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_token_wins_and_blank_is_ignored() {
-        let file = std::path::Path::new("/nonexistent/cloud.toml");
-        let (source, token) = credential(file, "https://x", Some(" key \n".into())).unwrap();
-        assert_eq!((source, token.as_str()), (Source::Env, "key"));
-        assert!(credential(file, "https://x", Some("  ".into())).is_err());
+    fn only_an_api_key_in_the_environment_wins_over_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cloud.toml");
+        let (source, token) =
+            credential(&file, "https://x", Some(" iii_k1_secret \n".into())).unwrap();
+        assert_eq!((source, token.as_str()), (Source::Env, "iii_k1_secret"));
+        // A worker pod's machine token (hex), a session token, blank: never sent; no session, so an error.
+        let machine = "a".repeat(61);
+        for other in [machine.as_str(), "iiia_session", "  "] {
+            let error = credential(&file, "https://x", Some(other.into())).unwrap_err();
+            assert_eq!(error.code, 2);
+            assert!(error.message.contains("iii cloud login") && error.message.contains("iii_"));
+        }
+        // With a session, the other values leave the session in use.
+        save(&file, "https://x", session("iiia_saved")).unwrap();
+        let (source, token) = credential(&file, "https://x", Some(machine)).unwrap();
+        assert_eq!(
+            (source, token.as_str()),
+            (Source::Saved(session("iiia_saved")), "iiia_saved")
+        );
     }
 }

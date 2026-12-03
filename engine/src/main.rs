@@ -167,20 +167,8 @@ enum Commands {
     /// sends.
     Build(cli::build::BuildArgs),
 
-    /// Manage iii cloud deployments (`iii cloud deploy`)
+    /// iii cloud: sign in, and deploy (`iii cloud login | logout | whoami | deploy`)
     Cloud(cli::cloud::CloudArgs),
-
-    /// Sign in to iii cloud: prints a code to approve in the console
-    ///
-    /// In CI, set `III_CLOUD_TOKEN` to an iii cloud API key instead. The session lasts 90 days and
-    /// is saved in `~/.iii/cloud.toml`, readable only by you.
-    Login(cli::cloud::CloudUrlArgs),
-
-    /// Forget the saved iii cloud session
-    Logout(cli::cloud::CloudUrlArgs),
-
-    /// Show who is signed in to iii cloud, and their teams
-    Whoami(cli::cloud::CloudUrlArgs),
 
     /// Manage iii projects (init, generate-docker)
     Project(crate::cli::project::ProjectArgs),
@@ -254,11 +242,11 @@ fn cli_usage_command_path(cli: &Cli) -> String {
         Some(Commands::Call(_)) => "call".to_string(),
         Some(Commands::Build(_)) => "build".to_string(),
         Some(Commands::Cloud(args)) => match args.command {
+            cli::cloud::CloudCommand::Login(_) => "cloud login".to_string(),
+            cli::cloud::CloudCommand::Logout(_) => "cloud logout".to_string(),
+            cli::cloud::CloudCommand::Whoami(_) => "cloud whoami".to_string(),
             cli::cloud::CloudCommand::Deploy(_) => "cloud deploy".to_string(),
         },
-        Some(Commands::Login(_)) => "login".to_string(),
-        Some(Commands::Logout(_)) => "logout".to_string(),
-        Some(Commands::Whoami(_)) => "whoami".to_string(),
         Some(Commands::Project(args)) => match args.action {
             cli::project::ProjectAction::Init(_) => "project init".to_string(),
             cli::project::ProjectAction::GenerateDocker(_) => "project generate-docker".to_string(),
@@ -555,9 +543,6 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
         },
         Some(Commands::Build(args)) => std::process::exit(cli::build::run(args).await),
         Some(Commands::Cloud(args)) => std::process::exit(cli::cloud::run_cloud(args).await),
-        Some(Commands::Login(args)) => std::process::exit(cli::cloud::run_login(args).await),
-        Some(Commands::Logout(args)) => std::process::exit(cli::cloud::run_logout(args)),
-        Some(Commands::Whoami(args)) => std::process::exit(cli::cloud::run_whoami(args).await),
         Some(Commands::Project(args)) => {
             let exit_code = cli::project::run(args.clone()).await;
             std::process::exit(exit_code);
@@ -772,13 +757,9 @@ mod tests {
         let cli = Cli::try_parse_from(["iii", "cloud", "deploy", "--env", "production"])
             .expect("should parse cloud deploy");
         assert_eq!(cli_usage_command_path(&cli), "cloud deploy");
-        for (command, path) in [
-            ("login", "login"),
-            ("logout", "logout"),
-            ("whoami", "whoami"),
-        ] {
-            let cli = Cli::try_parse_from(["iii", command]).expect("should parse");
-            assert_eq!(cli_usage_command_path(&cli), path);
+        for command in ["login", "logout", "whoami"] {
+            let cli = Cli::try_parse_from(["iii", "cloud", command]).expect("should parse");
+            assert_eq!(cli_usage_command_path(&cli), format!("cloud {command}"));
         }
     }
 
@@ -905,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_deploy_parses_its_flags_and_commit_excludes_file() {
+    fn cloud_deploy_parses_its_flags() {
         let cli = Cli::try_parse_from([
             "iii",
             "cloud",
@@ -927,21 +908,31 @@ mod tests {
         let Some(Commands::Cloud(args)) = cli.command else {
             panic!("expected Cloud subcommand")
         };
-        let cli::cloud::CloudCommand::Deploy(deploy) = args.command;
+        let cli::cloud::CloudCommand::Deploy(deploy) = args.command else {
+            panic!("expected deploy")
+        };
         assert_eq!(deploy.env.as_deref(), Some("staging"));
         assert_eq!(deploy.team.as_deref(), Some("acme"));
         assert!(deploy.wait && deploy.confirm);
         assert_eq!(deploy.cloud.cloud_url, "http://127.0.0.1:1");
         assert!(Cli::try_parse_from(["iii", "cloud", "deploy", "--env", "x"]).is_ok());
+        for old in ["login", "logout", "whoami"] {
+            assert!(
+                Cli::try_parse_from(["iii", old]).is_err(),
+                "iii {old} moved under iii cloud"
+            );
+            assert!(Cli::try_parse_from(["iii", "cloud", old]).is_ok());
+        }
         assert!(
             Cli::try_parse_from(["iii", "cloud", "deploy"]).is_ok(),
             "--env is optional: an API key names its environment"
         );
+        // Built files with a commit: the commit must match them, checked when it runs.
         assert!(
             Cli::try_parse_from([
                 "iii", "cloud", "deploy", "--env", "x", "--commit", "abc1234", "-f", "c.yaml"
             ])
-            .is_err()
+            .is_ok()
         );
     }
 
@@ -1021,10 +1012,10 @@ mod tests {
 
     #[test]
     fn no_update_check_flag_works_with_subcommand() {
-        let cli = Cli::try_parse_from(["iii", "--no-update-check", "whoami"])
+        let cli = Cli::try_parse_from(["iii", "--no-update-check", "cloud", "whoami"])
             .expect("should parse --no-update-check with subcommand");
         assert!(cli.no_update_check);
-        assert!(matches!(cli.command, Some(Commands::Whoami(_))));
+        assert!(matches!(cli.command, Some(Commands::Cloud(_))));
     }
 
     #[test]

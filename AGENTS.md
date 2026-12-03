@@ -33,15 +33,17 @@ pnpm dev:docs                     # docs dev server (Mintlify)
 pnpm dev:website                  # website dev server
 
 # Cloud
-iii login                         # sign in to iii cloud (device code; III_CLOUD_TOKEN in CI)
-iii whoami                        # who is signed in and their teams; with III_CLOUD_TOKEN, what the key is for
-iii logout                        # forget the saved session (~/.iii/cloud.toml)
+iii cloud login                   # sign in to iii cloud (device code; in CI set III_TOKEN to an API key, iii_...)
+iii cloud whoami [--json]         # who is signed in and their teams; with III_TOKEN, what the key is for
+iii cloud logout                  # forget the saved session (~/.iii/cloud.toml)
 iii build [-f <compose>] [--publish]
                                   # pack path:// containers as bundles; --publish: private registry workers
                                   # + .iii/cloud/worker-compose.yaml and .lock
-iii cloud deploy [--env <name>] [--commit <sha> | -f <compose>] [--wait] [--confirm]
-                                  # deploy a commit, or the compose file and its lock; with an API key
-                                  # (III_CLOUD_TOKEN) the key names the environment: no --env needed
+iii cloud deploy [--env <name>] [--commit <sha>] [-f <compose>] [--wait [--timeout <dur>]] [--confirm] [--json]
+                                  # built files (.iii/cloud/ or -f) or a commit (--commit, else the head of
+                                  # the environment's branch); with an API key (III_TOKEN) the key names the
+                                  # environment. Exit: 0 live, 1 failed/canceled/replaced, 2 usage or key,
+                                  # 3 needs action, 4 --wait timed out
 ```
 
 ## Project Map

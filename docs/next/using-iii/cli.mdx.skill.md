@@ -20,9 +20,8 @@ The generated [CLI reference](../cli-reference/index) publishes the same surface
 | `iii call` (aliases `iii trigger`, `iii t`) | Call a registered function on a running engine.                                                     |
 | `iii project`                               | Scaffold projects and generate Docker assets.                                                       |
 | `iii registry`                              | Sign in to a worker registry, so Compose can install private workers.                               |
-| `iii login` / `iii logout` / `iii whoami`   | Sign in to iii cloud, forget the session, or show who is signed in.                                 |
 | `iii build`                                 | Build and publish the `path://` containers of a compose file as private bundles.                    |
-| `iii cloud`                                 | Deploy to hosted iii environments (`iii cloud deploy`).                                             |
+| `iii cloud`                                 | Sign in to iii cloud (`login`, `logout`, `whoami`) and deploy (`deploy`).                           |
 | `iii update`                                | Update iii.                                                                                         |
 
 The `iii console` command was removed. The iii console is ADE, a standalone application published
@@ -38,12 +37,35 @@ iii compose --namespace dev --up --file worker-compose.yaml
 
 ## Managing iii Cloud deployments
 
-`iii login` signs in with a code you approve in the console (set `III_CLOUD_TOKEN` to an API key in CI: permission `deploy`, plus `read` to follow the deployment with `--wait`).
-`iii cloud deploy --env <name>` (an API key names its own environment, so `--env` is not needed with one) sends the compose file and its lock, or deploys a commit with
-`--commit`. A compose file with `path://` containers is not deployable as it is: `iii build --publish`
-publishes each one as a private registry worker (with the key `registry login` saves, or
-`REGISTRY_API_KEY`) and writes the compose file and lock `iii cloud deploy` then sends from
-`.iii/cloud/`. See [Deployment](./deployment#iii-cloud-deployments).
+`iii cloud login` signs in with a code you approve in the console; `iii cloud whoami` shows who is signed in, and `iii cloud logout` forgets the session. In CI, set `III_TOKEN` to an API key of the environment (`iii_…`, permission `deploy`, plus `read` to follow the deployment with `--wait`). Any other `III_TOKEN` value is ignored.
+
+`iii cloud deploy` has two modes. With the files `iii build --publish` wrote to `.iii/cloud/` (or a compose file given with `-f`, with its lock beside it), it sends those files; `--commit`, if given, must be the commit they were built from. Otherwise iii cloud deploys a commit of the project's repository: `--commit <sha>`, or the head of the environment's branch. An API key names its own environment, so `--env` is not needed with one; with a session, pass `--env <name>`.
+
+A compose file with `path://` containers is not deployable as it is: `iii build --publish` publishes each one as a private registry worker (with the key `registry login` saves, or `REGISTRY_API_KEY`). `--wait` follows the deployment until it ends, for at most `--timeout` (`30m` by default), and `--json` prints the result on stdout and the progress lines on stderr. See [Deployment](./deployment#iii-cloud-deployments).
+
+Exit codes:
+
+| Code | Meaning                                                                                      |
+| ---- | -------------------------------------------------------------------------------------------- |
+| 0    | Live (without `--wait`: created)                                                             |
+| 1    | Failed, canceled or replaced, or the API failed                                              |
+| 2    | Bad usage, or the key is missing, not valid, revoked, expired or lacks a permission          |
+| 3    | Needs your action in the console (the reason and the link are printed)                       |
+| 4    | `--wait` timed out (the deployment goes on; the link is printed)                             |
+
+The console's "Connect your CI" page gives this GitHub Actions workflow, with the key saved as the secret `III_TOKEN`. Add an `iii build --publish` step (with `REGISTRY_API_KEY`) before the deploy to send built files instead of a commit:
+
+```yaml
+- run: curl -fsSL https://install.iii.dev/iii/main/install.sh | sh
+- run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+# optional: publish the path:// workers and send the built files
+# - run: iii build --publish
+#   env:
+#     REGISTRY_API_KEY: ${{ secrets.REGISTRY_API_KEY }}
+- run: iii cloud deploy --commit "$GITHUB_SHA" --wait
+  env:
+    III_TOKEN: ${{ secrets.III_TOKEN }}
+```
 
 <Note>iii Cloud availability may vary by account and release.</Note>
 
@@ -66,7 +88,7 @@ iii registry whoami
 
 ## Updating iii
 
-`iii update` updates iii and the `iii-cloud` binary. Worker package versions are pinned
+`iii update` updates iii. Worker package versions are pinned
 inside `worker-compose.yaml`; update one with `compose::update`:
 
 ```bash

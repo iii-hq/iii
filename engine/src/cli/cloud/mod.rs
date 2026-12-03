@@ -4,26 +4,28 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! `iii login | logout | whoami` and `iii cloud deploy`: the CLI of iii cloud.
+//! `iii cloud login | logout | whoami | deploy`: the CLI of iii cloud.
 //!
 //! iii cloud's API is iii functions on `wss://<host>/_iii/ws`, one per OpenAPI operation
-//! (`deployments.create` is `cloud::deployments::create`), called with the session or API key as
-//! a Bearer on the handshake. Only the device sign-in is plain HTTP: nobody has a credential yet.
+//! (`deployments.create` is `cloud::deployments::create`), called with the session or API key
+//! (`III_TOKEN`, `iii_…`) as a Bearer on the handshake. Only the device sign-in is plain HTTP:
+//! nobody has a credential yet.
 
 mod deploy;
 mod login;
+mod out;
 mod session;
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use colored::Colorize;
 use iii_helpers::observability::OtelConfig;
 use iii_sdk::{
     CallRequest, Error, IIIClient, InitOptions, WorkerIdentityMode, register_worker,
     runtime::WorkerMetadata,
 };
+use out::{Out, Paint};
 use serde_json::Value;
 
 pub use deploy::{BuiltFrom, DeployArgs};
@@ -42,6 +44,16 @@ pub struct CloudUrlArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct WhoamiArgs {
+    #[command(flatten)]
+    pub cloud: CloudUrlArgs,
+
+    /// Print the answer as JSON on stdout; the lines go to stderr.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct CloudArgs {
     #[command(subcommand)]
     pub command: CloudCommand,
@@ -49,15 +61,31 @@ pub struct CloudArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CloudCommand {
-    /// Deploy to an iii cloud environment, from a commit or from compose files
+    /// Sign in to iii cloud: prints a code to approve in the console
     ///
-    /// By default the compose file and its lock are sent (the published ones in
-    /// `.iii/cloud/` when both exist, else `worker-compose.yaml` and its lock): iii cloud runs
-    /// published workers, so run `iii build --publish` first when the compose has `path://`
-    /// containers. With `--commit`, iii cloud deploys that commit of the project's repository.
+    /// In CI, set `III_TOKEN` to an iii cloud API key (`iii_…`) instead. The session lasts 90
+    /// days and is saved in `~/.iii/cloud.toml`, readable only by you.
+    Login(CloudUrlArgs),
+
+    /// Forget the saved iii cloud session
+    Logout(CloudUrlArgs),
+
+    /// Show who is signed in to iii cloud, or what the API key in `III_TOKEN` is for
+    Whoami(WhoamiArgs),
+
+    /// Deploy to an iii cloud environment, from a commit or from built files
     ///
-    /// Exit codes with `--wait`: 0 live, 1 failed or canceled, 3 needs your action (the URL is
-    /// printed), 2 usage or sign-in error.
+    /// With the files `iii build --publish` wrote to `.iii/cloud/` (or a compose file given with
+    /// `-f`, with its lock beside it), those files are sent, and `--commit`, if given, must be
+    /// the commit they were built from. Otherwise iii cloud deploys a commit of the project's
+    /// repository: `--commit <sha>`, or the head of the environment's branch.
+    ///
+    /// `III_TOKEN` (an API key, `iii_…`) names the environment; without it, sign in with
+    /// `iii cloud login` and pass `--env`.
+    ///
+    /// Exit codes: 0 live (without --wait: created), 1 failed, canceled or replaced, or the API
+    /// failed, 2 bad usage or a credential that is missing, not valid or lacks a permission,
+    /// 3 needs your action (the console URL is printed), 4 --wait timed out.
     Deploy(DeployArgs),
 }
 
@@ -86,93 +114,99 @@ impl CliError {
     }
 }
 
-pub async fn run_login(args: &CloudUrlArgs) -> i32 {
-    finish(login::run(&args.cloud_url).await)
-}
-
 pub async fn run_cloud(args: &CloudArgs) -> i32 {
     match &args.command {
+        CloudCommand::Login(url) => finish(login::run(&url.cloud_url).await),
+        CloudCommand::Logout(url) => finish(logout(&url.cloud_url)),
+        CloudCommand::Whoami(whoami) => finish(self::whoami(whoami).await),
         CloudCommand::Deploy(deploy) => finish(deploy::run(deploy).await),
     }
 }
 
-pub fn run_logout(args: &CloudUrlArgs) -> i32 {
-    finish((|| {
-        let forgotten = session::forget(&session::path()?, &args.cloud_url)?;
-        println!(
-            "{}",
-            if forgotten {
-                "Signed out. The session stays valid until it expires: revoke it in Sessions in the console to end it now."
-            } else {
-                "Not signed in: nothing to forget."
-            }
-        );
-        Ok(0)
-    })())
+fn logout(cloud_url: &str) -> Result<i32, CliError> {
+    let forgotten = session::forget(&session::path()?, cloud_url)?;
+    println!(
+        "{}",
+        if forgotten {
+            "Signed out. The session stays valid until it expires: revoke it in Sessions in the console to end it now."
+        } else {
+            "Not signed in: nothing to forget."
+        }
+    );
+    Ok(0)
 }
 
-pub async fn run_whoami(args: &CloudUrlArgs) -> i32 {
-    finish(whoami(&args.cloud_url).await)
-}
-
-async fn whoami(cloud_url: &str) -> Result<i32, CliError> {
-    let cloud = Cloud::connect(cloud_url).await?;
+async fn whoami(args: &WhoamiArgs) -> Result<i32, CliError> {
+    let out = Out::from_env(args.json);
+    let cloud = Cloud::connect(&args.cloud.cloud_url).await?;
     if cloud.source == Source::Env {
         // An API key belongs to one environment and cannot ask who it is: ask what it is for.
-        let key = cloud.call("keys::current", serde_json::json!({})).await?;
-        let name = |v: &Value| v["name"].as_str().unwrap_or("?").to_string();
-        println!(
-            "API key for environment {} of project {} in team {} on {}",
-            name(&key["environment"]),
-            name(&key["project"]),
-            key["team"]["slug"].as_str().unwrap_or("?"),
-            cloud.url
-        );
-        let permissions = match key["permissions"].as_array() {
-            Some(list) => list
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", "),
-            None => "?".into(),
-        };
-        println!("Permissions: {permissions}");
-        let saved = session::credential(&session::path()?, &cloud.url, None).is_ok();
-        println!(
-            "Credential: {TOKEN_ENV} is in use{}.",
-            if saved {
-                " (the saved session is ignored while it is set)"
+        let answer = cloud.call("keys::current", serde_json::json!({})).await?;
+        let key = deploy::KeyInfo::read(&answer)?;
+        out.json(&answer);
+        let label = |text: &str| out.paint(Paint::Dim, &format!("{text:<13}"));
+        out.line(&format!(
+            "{}{} ({})",
+            label("Team"),
+            key.team.name,
+            key.team.slug
+        ));
+        out.line(&format!("{}{}", label("Project"), key.project.name));
+        out.line(&format!(
+            "{}{} ({}branch {})",
+            label("Environment"),
+            key.environment.name,
+            if key.environment.production {
+                "production, "
             } else {
                 ""
-            }
-        );
+            },
+            key.environment.branch
+        ));
+        out.line(&format!(
+            "{}{} (key id {})",
+            label("API key"),
+            key.key.name,
+            key.key.key_id
+        ));
+        out.line(&format!(
+            "{}{}",
+            label("Permissions"),
+            out.paint(Paint::Bold, &key.key.permissions_text())
+        ));
+        out.line(&format!(
+            "{}{}",
+            label("Expires"),
+            key.key.expires_at.as_deref().unwrap_or("never")
+        ));
         return Ok(0);
     }
     let me = cloud.call("identity::me", serde_json::json!({})).await?;
+    out.json(&me);
     let user = &me["user"];
     let who = user["name"]
         .as_str()
         .map_or(String::new(), |n| format!("{n} "));
-    println!(
+    out.line(&format!(
         "{who}<{}> on {}",
         user["email"].as_str().unwrap_or("?"),
         cloud.url
-    );
+    ));
     if let Source::Saved(s) = &cloud.source {
-        println!(
+        out.line(&format!(
             "Credential: the saved session{}.",
             s.expires_at
                 .as_deref()
                 .map_or(String::new(), |t| format!(", expires {t}"))
-        );
+        ));
     }
     for team in me["teams"].as_array().into_iter().flatten() {
-        println!(
+        out.line(&format!(
             "  {} ({}) as {}",
             team["name"].as_str().unwrap_or("?"),
             team["slug"].as_str().unwrap_or("?"),
             team["role"].as_str().unwrap_or("?")
-        );
+        ));
     }
     Ok(0)
 }
@@ -181,7 +215,7 @@ fn finish(result: Result<i32, CliError>) -> i32 {
     match result {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("{} {}", "error:".red(), e.message);
+            Out::from_env(false).fail(&e.message, &[]);
             e.code
         }
     }
@@ -345,17 +379,24 @@ pub fn git(dir: &std::path::Path, args: &[&str]) -> Option<String> {
 fn api_error(error: Error) -> CliError {
     match error {
         Error::Remote {
+            code,
             message,
             stacktrace,
-            ..
         } => {
             let status = stacktrace
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .and_then(|v| v["status"].as_u64());
             match status {
-                Some(401) => CliError::usage(format!(
-                    "iii cloud did not accept the credential: run `iii login` (in CI, check {TOKEN_ENV})"
-                )),
+                // A request iii cloud calls malformed is bad usage, as `iii-cloud` exits.
+                Some(422) if code == "VALIDATION_FAILED" => CliError::usage(message),
+                // 401 says which case it is (not valid, revoked, expired); 403, a missing permission.
+                Some(401 | 403) => CliError::usage(if message.is_empty() {
+                    format!(
+                        "iii cloud did not accept the credential: run `iii cloud login`, or check {TOKEN_ENV}"
+                    )
+                } else {
+                    message
+                }),
                 _ => CliError::failed(message),
             }
         }
@@ -441,17 +482,29 @@ mod tests {
     }
 
     #[test]
-    fn a_401_is_a_sign_in_problem_and_any_other_status_is_the_apis_message() {
+    fn a_401_or_403_is_a_credential_problem_shown_as_it_is_and_any_other_status_is_the_apis_message()
+     {
         let remote = |status: u64, message: &str| Error::Remote {
-            code: "X".into(),
+            code: if status == 422 { "PLAN_BLOCKED" } else { "X" }.into(),
             message: message.into(),
             stacktrace: Some(format!(r#"{{"status":{status},"body":{{}}}}"#)),
         };
-        assert_eq!(api_error(remote(401, "no")).code, 2);
+        let revoked = api_error(remote(401, "This API key was revoked."));
+        assert_eq!(
+            (revoked.code, revoked.message.as_str()),
+            (2, "This API key was revoked.")
+        );
+        assert_eq!(api_error(remote(403, "No.")).code, 2);
         let other = api_error(remote(422, "Fix the compose."));
         assert_eq!(
             (other.code, other.message.as_str()),
             (1, "Fix the compose.")
         );
+        let malformed = api_error(Error::Remote {
+            code: "VALIDATION_FAILED".into(),
+            message: "commit is not a SHA.".into(),
+            stacktrace: Some(r#"{"status":422,"body":{}}"#.into()),
+        });
+        assert_eq!(malformed.code, 2);
     }
 }
