@@ -42,6 +42,11 @@ pub const STREAM_CLOSED: &str = "STREAM_CLOSED";
 /// was read to the end or already sent.
 pub const STREAM_IN_USE: &str = "STREAM_IN_USE";
 
+/// Worker upgrade request header: the namespace this connection will announce,
+/// encoded as unpadded URL-safe base64 of its UTF-8 bytes. It is an intent,
+/// not a grant: registrations still wait for the authorized worker announcement.
+pub const WORKER_NAMESPACE_HEADER: &str = "x-iii-worker-namespace";
+
 /// Response header in which the engine lists optional transport capabilities
 /// on every worker-listener response, including the WebSocket upgrade, as
 /// comma-separated tokens. Workers ignore tokens they do not know.

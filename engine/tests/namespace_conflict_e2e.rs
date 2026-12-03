@@ -160,6 +160,69 @@ async fn await_rejection(ws: &mut Client) -> Option<Value> {
     .flatten()
 }
 
+/// Unlike a legacy socket, a socket that declares its namespace at upgrade
+/// must not publish anything until its worker identity is admitted. Exercise
+/// both a same-namespace reattach and an intentional move on the next socket.
+#[tokio::test]
+async fn a_delayed_reattach_registers_only_in_the_new_sockets_declared_namespace() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let (port, engine) = spawn_engine().await;
+    engine.set_registration_namespace_grace_ms(0);
+    let mut previous: Option<(Client, Value)> = None;
+    for (attempt, namespace) in ["orders", "orders", "café"].into_iter().enumerate() {
+        let mut request = format!("ws://127.0.0.1:{port}/")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            iii_sdk::protocol::WORKER_NAMESPACE_HEADER,
+            URL_SAFE_NO_PAD.encode(namespace).parse().unwrap(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let hello: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(hello["type"], "workerregistered");
+        if let Some((_old_socket, old)) = &previous {
+            ws.send(WsMessage::text(json!({"type":"reattach", "previous_worker_id":old["worker_id"], "reattach_token":old["reattach_token"]}).to_string())).await.unwrap();
+        }
+        let marker = format!("admission::attempt{attempt}");
+        send_register_function(&mut ws, &marker).await;
+        // A protocol pong is a read-loop barrier: the replay was received and
+        // the previous connection retired, yet neither may publish this worker.
+        ws.send(WsMessage::text(r#"{"type":"ping"}"#))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(frame)) = ws.next().await {
+                if let WsMessage::Text(text) = frame
+                    && serde_json::from_str::<Value>(&text).unwrap()["type"] == "pong"
+                {
+                    return;
+                }
+            }
+            panic!("socket closed before pong");
+        })
+        .await
+        .unwrap();
+        for ns in ["default", "orders", "café"] {
+            assert!(engine.functions.get(ns, &marker).is_none());
+        }
+        send_register_worker(&mut ws, "state", Some(namespace)).await;
+        assert!(eventually(|| engine.functions.get(namespace, &marker).is_some()).await);
+        assert!(engine.functions.get("default", &marker).is_none());
+        if attempt > 0 {
+            assert!(
+                engine
+                    .functions
+                    .get("orders", &format!("admission::attempt{}", attempt - 1))
+                    .is_none()
+            );
+        }
+        previous = Some((ws, hello));
+    }
+}
+
 /// Two distinct, live workers in one namespace registering the same function
 /// id: the second registration is refused, but the worker keeps its connection
 /// and the incumbent's handler is untouched.

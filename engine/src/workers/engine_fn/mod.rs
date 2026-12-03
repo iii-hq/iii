@@ -1506,38 +1506,30 @@ impl EngineFunctionsWorker {
         // From here this call fixes the namespace: the grace timer must not
         // drain into `default` (or race the claim below) meanwhile. Cancelled
         // before the namespace is read, so a timer that won first is seen.
-        if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
+        let uuid = uuid::Uuid::parse_str(&worker_id).ok();
+        if let Some(uuid) = uuid {
             self.engine.cancel_namespace_grace_timer(&uuid);
         }
 
-        // The grace timer fixes a connection to `default` when no
-        // `workers::register` arrives in time. If it already fired, the buffered
-        // functions have drained into that fixed namespace — so a *late*
-        // `workers::register` declaring a different namespace cannot be honored
-        // without splitting state (functions in one namespace, lease + metadata
-        // in another). Bind the lease, metadata, and drain to the namespace the
-        // connection was actually fixed to, and warn on a mismatch. While the
-        // namespace is still `Pending` (the normal, in-time case) this is `None`
-        // and the declared namespace is used verbatim.
-        let already_fixed = uuid::Uuid::parse_str(&worker_id)
-            .ok()
-            .and_then(|uuid| self.engine.already_fixed_namespace(&uuid));
-        let namespace_was_fixed = already_fixed.is_some();
-        let namespace = match already_fixed {
-            Some(fixed) if fixed != declared => {
-                tracing::warn!(
-                    worker_id = %worker_id,
-                    declared = %declared,
-                    fixed = %fixed,
-                    "late engine::workers::register: connection namespace already fixed (grace timer); \
-                     honoring the fixed namespace so lease, metadata, and functions stay in one namespace"
-                );
-                fixed
-            }
-            Some(fixed) => fixed,
-            None => declared,
-        };
-        // Keep the stored metadata's namespace consistent with the lease above.
+        let fixed = uuid.and_then(|id| self.engine.already_fixed_namespace(&id));
+        let namespace_was_fixed = fixed.is_some();
+        if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
+            && let Some(expected) = worker.handshake_namespace.as_deref().or(fixed.as_deref())
+            && expected != declared
+        {
+            // Never move live functions between namespaces or acknowledge the
+            // wrong one. Eviction runs normal cleanup even if the peer stays up.
+            tracing::warn!(%worker_id, %declared, %expected, "worker namespace mismatch; closing connection");
+            self.engine.abort_namespace_resolution(&worker);
+            worker.end_session();
+            return FunctionResult::Failure(ErrorBody::new(
+                crate::protocol::INVALID_NAMESPACE,
+                format!(
+                    "declared namespace '{declared}' does not match connection namespace '{expected}'"
+                ),
+            ));
+        }
+        let namespace = declared;
         input.namespace = Some(namespace.clone());
 
         // One live worker name per namespace. Sanitize the name the same way
@@ -2251,13 +2243,10 @@ mod tests {
         );
     }
 
-    /// A *late* `engine::workers::register` — arriving after the grace timer
-    /// already fixed the connection to `default` and drained its buffered
-    /// functions there — must not split state. The declared namespace is ignored
-    /// in favor of the already-fixed one, so functions, the name lease, and the
-    /// stored metadata namespace all stay in `default`.
+    /// A legacy connection that already published functions in `default` must
+    /// reconnect instead of continuing to serve in the wrong namespace.
     #[tokio::test(start_paused = true)]
-    async fn late_register_worker_honors_the_grace_fixed_namespace() {
+    async fn late_conflicting_announcement_ends_the_connection() {
         let (engine, module) = setup_engine_and_module();
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let worker = crate::worker_connections::WorkerConnection::new(tx);
@@ -2306,30 +2295,19 @@ mod tests {
             Some("orders".to_string()),
         );
         input.name = Some("state".to_string());
-        module.register_worker(input).await;
-
-        // No split: the stored metadata namespace is the grace-fixed `default`,
-        // not the late-declared `orders`.
-        assert_eq!(
-            engine.worker_registry.get_namespace(&worker_uuid),
-            crate::protocol::DEFAULT_NAMESPACE,
-            "metadata namespace must follow the grace-fixed namespace, not the late declaration"
-        );
-
-        // The name lease sits in `default`, never in `orders`: a fresh worker can
-        // still claim `state` in `orders`, but not in `default`.
-        let other = uuid::Uuid::new_v4();
         assert!(
-            engine.claim_worker_name("orders", other, "state").is_ok(),
-            "no lease should have leaked into the declared `orders` namespace"
+            matches!(module.register_worker(input).await, FunctionResult::Failure(error) if error.code == crate::protocol::INVALID_NAMESPACE)
         );
-        let other2 = uuid::Uuid::new_v4();
-        assert!(
-            engine
-                .claim_worker_name(crate::protocol::DEFAULT_NAMESPACE, other2, "state")
-                .is_err(),
-            "the name must be leased in the grace-fixed `default` namespace"
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), worker.evict.notified())
+            .await
+            .expect("connection evicted");
+        for ns in ["orders", crate::protocol::DEFAULT_NAMESPACE] {
+            assert!(
+                engine
+                    .claim_worker_name(ns, uuid::Uuid::new_v4(), "state")
+                    .is_ok()
+            );
+        }
     }
 
     /// A worker that sends `engine::workers::register` with no namespace

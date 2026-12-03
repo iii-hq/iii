@@ -3094,39 +3094,36 @@ impl IIIClient {
         *current = state;
     }
 
-    /// Register this worker's metadata with the engine (called automatically on connect)
-    fn register_worker_metadata(&self) {
-        if let Some(mut metadata) = self.inner.worker_metadata.lock_or_recover().clone() {
-            let fw = metadata
-                .telemetry
-                .as_ref()
-                .and_then(|t| t.framework.as_deref())
-                .unwrap_or("");
-            if fw.is_empty() {
-                let telem = metadata.telemetry.get_or_insert_with(Default::default);
-                telem.framework = Some("iii-rust".to_string());
-            }
-            if let Ok(mut value) = serde_json::to_value(metadata) {
-                // The protocol features this SDK speaks: the engine pushes
-                // observe messages only to a connection that declared them.
-                if let Value::Object(map) = &mut value {
-                    map.insert("features".to_string(), serde_json::json!(SDK_FEATURES));
-                }
-                let _ = self.send_message(Message::InvokeFunction {
-                    invocation_id: None,
-                    function_id: "engine::workers::register".to_string(),
-                    data: value,
-                    traceparent: None,
-                    baggage: None,
-                    action: Some(CallAction::Void),
-                    metadata: None,
-                    namespace: None,
-                    caller: None,
-                    observe_depth: None,
-                    activation: None,
-                });
-            }
+    /// Built from the same snapshot as the upgrade header, never queued across sockets.
+    fn worker_announcement(mut metadata: WorkerMetadata) -> Result<PreparedEnvelope, Error> {
+        let fw = metadata
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.framework.as_deref())
+            .unwrap_or("");
+        if fw.is_empty() {
+            let telem = metadata.telemetry.get_or_insert_with(Default::default);
+            telem.framework = Some("iii-rust".to_string());
         }
+        let mut value = serde_json::to_value(metadata)?;
+        // The protocol features this SDK speaks: the engine pushes
+        // observe messages only to a connection that declared them.
+        if let Value::Object(map) = &mut value {
+            map.insert("features".to_string(), serde_json::json!(SDK_FEATURES));
+        }
+        Self::prepare_envelope(&Message::InvokeFunction {
+            invocation_id: None,
+            function_id: "engine::workers::register".to_string(),
+            data: value,
+            traceparent: None,
+            baggage: None,
+            action: Some(CallAction::Void),
+            metadata: None,
+            namespace: None,
+            caller: None,
+            observe_depth: None,
+            activation: None,
+        })
     }
 
     // Receive complete JSON messages up to the shared 64 MiB message limit.
@@ -3260,9 +3257,18 @@ impl IIIClient {
 
     /// Opens the worker connection; `TCP_NODELAY` is negotiated with the
     /// engine (see `transport::connect`).
-    async fn connect_socket(&self) -> WsConnectResult {
+    async fn connect_socket(&self, namespace: Option<&str>) -> WsConnectResult {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         let headers = handshake_headers(self.inner.headers.lock_or_recover().clone());
-        let request = handshake_request(&self.inner.address, &headers)?;
+        let mut request = handshake_request(&self.inner.address, &headers)?;
+        let name = crate::protocol::WORKER_NAMESPACE_HEADER;
+        // A custom header cannot override the identity this client announces.
+        request.headers_mut().remove(name);
+        if let Some(namespace) = namespace {
+            request
+                .headers_mut()
+                .insert(name, URL_SAFE_NO_PAD.encode(namespace).parse()?);
+        }
         transport::connect(request, Some(Self::receive_config())).await
     }
 
@@ -3286,8 +3292,17 @@ impl IIIClient {
             // socket otherwise wedges this loop forever and the worker sits
             // in Reconnecting with zero functions registered engine-side
             // (MOT-3857).
-            let connect_result =
-                tokio::time::timeout(t.connect_timeout, self.connect_socket()).await;
+            let metadata = self
+                .inner
+                .worker_metadata
+                .lock_or_recover()
+                .clone()
+                .unwrap_or_default();
+            let connect_result = tokio::time::timeout(
+                t.connect_timeout,
+                self.connect_socket(metadata.namespace.as_deref()),
+            )
+            .await;
 
             match connect_result {
                 Ok(Ok((stream, _))) => {
@@ -3326,6 +3341,18 @@ impl IIIClient {
                             sleep(t.retry_delay).await;
                             continue;
                         }
+                    }
+
+                    // Reattach retires the previous socket first. Announce the new
+                    // socket's identity before sending any application frames.
+                    let announce = match Self::worker_announcement(metadata) {
+                        Ok(frame) => self.send_ws(&mut ws_tx, &frame).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = announce {
+                        tracing::warn!(%error, "failed to announce worker; reconnecting");
+                        sleep(t.retry_delay).await;
+                        continue;
                     }
 
                     queue.extend(self.collect_registrations());
@@ -3377,9 +3404,6 @@ impl IIIClient {
                             continue;
                         }
                     }
-
-                    // Auto-register worker metadata on connect (like Node SDK)
-                    self.register_worker_metadata();
 
                     let mut should_reconnect = false;
 
@@ -4998,6 +5022,27 @@ mod tests {
             .expect("recorder stopped")
     }
 
+    #[tokio::test]
+    async fn worker_upgrade_uses_the_configured_namespace_not_a_custom_header() {
+        use crate::protocol::WORKER_NAMESPACE_HEADER;
+        let (addr, mut recorded) = spawn_handshake_recorder().await;
+        let client = IIIClient::new(&format!("ws://{addr}"));
+        client.set_headers(HashMap::from([(
+            WORKER_NAMESPACE_HEADER.to_uppercase(),
+            "wrong".into(),
+        )]));
+        for (namespace, encoded) in [(Some("café"), Some("Y2Fmw6k")), (None, None)] {
+            let (_socket, _) = client.connect_socket(namespace).await.unwrap();
+            let (_, headers) = next_handshake(&mut recorded).await;
+            assert_eq!(
+                headers
+                    .get(WORKER_NAMESPACE_HEADER)
+                    .map(|h| h.to_str().unwrap()),
+                encoded
+            );
+        }
+    }
+
     fn connect_recording(
         addr: std::net::SocketAddr,
         headers: Option<HashMap<String, String>>,
@@ -6265,7 +6310,7 @@ mod nodelay_tests {
         if let Some(headers) = headers {
             client.set_headers(headers);
         }
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), client.connect_socket())
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), client.connect_socket(None))
             .await
             .unwrap()
             .unwrap();

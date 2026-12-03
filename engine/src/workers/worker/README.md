@@ -48,7 +48,23 @@ engine:
 | `rbac` | RbacConfig | RBAC block. When present, the listener applies role-based access control to every connection. |
 | `handshake_timeout_ms` | integer | Deadline for an accepted connection to complete the WebSocket upgrade. Defaults to `10000`. |
 | `idle_timeout_ms` | integer | A worker session that sends nothing for this long is closed and cleaned up like a disconnect, freeing its worker name, functions and observers. The engine pings a session quiet for a third of it, so a client that answers pings stays. Defaults to `60000`; `0` turns it off; otherwise at least `1000`. |
-| `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. `wait` applies to a register that arrives within `registration_namespace_grace_ms`. A waiting connection queues at most 64 MiB of registrations; past that, the engine closes it. |
+| `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. For legacy connections, `wait` applies to a register that arrives within `registration_namespace_grace_ms`. A waiting connection queues at most 64 MiB of registrations; past that, the engine closes it. |
+
+## Namespace on connect and reconnect
+
+A worker can declare its intended namespace on the WebSocket upgrade (`/`) with
+`x-iii-worker-namespace`: unpadded base64url of the UTF-8 namespace. The Rust SDK
+sends this header for configured namespaces. The engine checks the new session's
+scope before accepting a `reattach` frame. The header is not a grant: functions
+wait until `engine::workers::register` confirms the same namespace and admits
+the worker name. Up to 64 MiB of registrations may wait; they never fall back
+to `default` on this path.
+
+A reconnect may declare a different authorized namespace. Its reattach token
+identifies the socket to retire, not the namespace for the replacement. Clients
+without the header retain the legacy grace period; if a later announcement
+contradicts the fixed namespace, the engine closes the socket and cleans up its
+registrations instead of continuing in the wrong namespace.
 
 ## Multiple Listeners
 
