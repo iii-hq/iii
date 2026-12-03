@@ -71,8 +71,13 @@ test("the KVS route map covers exactly the extensionless marketing pages", () =>
   assert.deepEqual(desiredRoutes(topLevel), [
     { Key: "/a", Value: "/a.html" },
     { Key: "/benchmarks", Value: "/benchmarks.html" },
+    { Key: "/cloud-beta", Value: "/cloud-beta.html" },
+    { Key: "/cloud-beta-confirm", Value: "/cloud-beta-confirm.html" },
     { Key: "/manifesto", Value: "/manifesto.html" },
     { Key: "/privacy-policy", Value: "/privacy-policy.html" },
+    { Key: "/subscribe-confirm", Value: "/subscribe-confirm.html" },
+    { Key: "/subscribe-expired", Value: "/subscribe-expired.html" },
+    { Key: "/subscribed", Value: "/subscribed.html" },
   ])
 })
 
@@ -336,13 +341,15 @@ test("robots.txt keeps every crawler group off the registry's counted installers
   }
 })
 
-test("robots.txt keeps the roadmap out of every crawler block and points at the sitemap", async () => {
+test("robots.txt keeps the roadmap and the cloud beta out of every crawler block and points at the sitemap", async () => {
   const robots = await read("robots.txt")
   const blocks = robots.split(/\n(?=User-agent:)/).filter((b) => b.startsWith("User-agent:"))
   assert.ok(blocks.length > 1, "robots.txt should keep its per-crawler blocks")
   for (const block of blocks) {
     if (/^Disallow: \/$/m.test(block)) continue // blanket opt-out (training-only crawlers)
     assert.match(block, /^Disallow: \/roadmap$/m, `crawler block missing roadmap disallow:\n${block}`)
+    // Also covers /cloud-beta-confirm: robots.txt paths are prefixes.
+    assert.match(block, /^Disallow: \/cloud-beta$/m, `crawler block missing cloud-beta disallow:\n${block}`)
   }
   assert.match(robots, /^Sitemap: https:\/\/iii\.dev\/sitemap\.xml$/m)
   // The workers registry (iii.dev/registry, served by its own app) publishes its own sitemap.

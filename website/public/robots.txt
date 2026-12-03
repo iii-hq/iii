@@ -2,11 +2,14 @@
 # Every fetch of a registry installer (/registry/install/<name>/<ref>.sh)
 # counts one download, so no crawler should fetch one. A crawler follows only
 # the group that names it, so each group repeats these lines.
+# /cloud-beta (the iii Cloud beta waitlist) and its confirmation page
+# (/cloud-beta-confirm, matched by the same prefix) stay out of search.
 User-agent: *
 Allow: /
 
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 Disallow: /docs/_next/
@@ -20,6 +23,7 @@ User-agent: GPTBot
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -27,6 +31,7 @@ User-agent: ChatGPT-User
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -34,6 +39,7 @@ User-agent: OAI-SearchBot
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -41,6 +47,7 @@ User-agent: ClaudeBot
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -48,6 +55,7 @@ User-agent: anthropic-ai
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -55,6 +63,7 @@ User-agent: PerplexityBot
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -62,6 +71,7 @@ User-agent: Perplexity-User
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -69,6 +79,7 @@ User-agent: Google-Extended
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -76,6 +87,7 @@ User-agent: Applebot-Extended
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -83,6 +95,7 @@ User-agent: Bingbot
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -90,6 +103,7 @@ User-agent: DuckAssistBot
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 
@@ -97,6 +111,7 @@ User-agent: CCBot
 Allow: /
 Disallow: /preview
 Disallow: /roadmap
+Disallow: /cloud-beta
 Disallow: /registry/install/
 Disallow: /registry/api/install/
 

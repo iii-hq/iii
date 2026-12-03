@@ -7,7 +7,7 @@ settings:
 overrides:
   esbuild: ^0.28.1
   katex: ^0.18.2
-  minimatch: ^11.0.8
+  minimatch: ^11.0.4
   source-map-js: ^1.2.2
 
 patchedDependencies:
@@ -99,8 +99,8 @@ importers:
         specifier: ^1.28.0
         version: 1.40.0
       ws:
-        specifier: ^8.23.0
-        version: 8.23.1
+        specifier: ^8.21.0
+        version: 8.23.0
     devDependencies:
       '@types/node':
         specifier: ^24.10.1
@@ -133,8 +133,8 @@ importers:
         specifier: ^1.9.0
         version: 1.9.0
       ws:
-        specifier: ^8.23.0
-        version: 8.23.1
+        specifier: ^8.21.0
+        version: 8.23.0
     devDependencies:
       '@opentelemetry/context-async-hooks':
         specifier: ^2.11.0
@@ -185,8 +185,8 @@ importers:
         specifier: ^4.1.12
         version: 4.1.12(@edge-runtime/vm@3.2.0)(@opentelemetry/api@1.9.0)(@types/node@25.9.4)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4)(vite@7.3.7(@types/node@25.9.4)(jiti@2.7.0)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.9.1))
       ws:
-        specifier: ^8.23.0
-        version: 8.23.1
+        specifier: ^8.21.0
+        version: 8.23.0
 
   sdk/packages/node/iii-example:
     dependencies:
@@ -3135,8 +3135,8 @@ packages:
     resolution: {integrity: sha512-VP79XUPxV2CigYP3jWwAUFSku2aKqBH7uTAapFWCBqutsbmDo96KY5o8uh6U+/YSIn5OxJnXp73beVkpqMIGhA==}
     engines: {node: '>=18'}
 
-  minimatch@11.0.10:
-    resolution: {integrity: sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==}
+  minimatch@11.0.8:
+    resolution: {integrity: sha512-nFQuYSTVrGvysVBps5Ih+0BdnYFN/Cj3C816r6+p7yK+FHrVLGE4O4N9AFwykrlNlvM2HYt+Rad1Uiro6h88Ig==}
     engines: {node: 20 || >=22}
 
   minimist@1.2.8:
@@ -3983,8 +3983,8 @@ packages:
     engines: {node: '>=8'}
     hasBin: true
 
-  ws@8.23.1:
-    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
+  ws@8.23.0:
+    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -5135,7 +5135,7 @@ snapshots:
   '@ts-morph/common@0.27.0':
     dependencies:
       fast-glob: 3.3.3
-      minimatch: 11.0.10
+      minimatch: 11.0.8
       path-browserify: 1.0.1
 
   '@turbo/darwin-64@2.11.12':
@@ -6089,7 +6089,7 @@ snapshots:
       buffer-image-size: 0.6.4
       entities: 7.0.1
       whatwg-mimetype: 3.0.0
-      ws: 8.23.1
+      ws: 8.23.0
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -6900,7 +6900,7 @@ snapshots:
 
   mimic-function@5.0.1: {}
 
-  minimatch@11.0.10:
+  minimatch@11.0.8:
     dependencies:
       '@isaacs/nonrecursive-glob-match': 1.1.0
       brace-expansion: 5.0.12
@@ -7628,7 +7628,7 @@ snapshots:
       '@gerrit0/mini-shiki': 3.23.0
       lunr: 2.3.9
       markdown-it: 14.3.3
-      minimatch: 11.0.10
+      minimatch: 11.0.8
       typescript: 5.9.3
       yaml: 2.9.1
 
@@ -7834,7 +7834,7 @@ snapshots:
       siginfo: 2.0.0
       stackback: 0.0.2
 
-  ws@8.23.1: {}
+  ws@8.23.0: {}
 
   wsl-utils@1.0.0:
     dependencies:
