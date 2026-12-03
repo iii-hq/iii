@@ -6,7 +6,7 @@ import { CloudBetaShell } from '@/components/site/cloud-beta-shell'
 import { pageMetadata } from '@/lib/seo'
 
 const description =
-  'Join the iii Cloud beta waitlist. iii Cloud runs your engine and workers for you and deploys them from git.'
+  'Join the iii Cloud beta waitlist. iii Cloud is the best way to build, deploy, and extend your applications over time.'
 
 /* Shared by link only: robots.txt disallows /cloud-beta, and the page asks not to be indexed. */
 export const metadata: Metadata = {
@@ -20,8 +20,7 @@ export default function CloudBetaPage() {
     <CloudBetaShell>
       <CloudBetaIntro title="iii Cloud">
         <p>
-          <span className="text-foreground">Private beta.</span> iii Cloud runs your engine and workers for you and
-          deploys them from git. We're letting teams in over the next few weeks.
+          <span className="text-foreground">Private beta.</span> iii Cloud is a brand new way to build, deploy, and extend your applications over time. Signup below to get early access.
         </p>
       </CloudBetaIntro>
       <CloudBetaForm className="mt-8" />
