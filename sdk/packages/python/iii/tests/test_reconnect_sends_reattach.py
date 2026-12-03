@@ -1,76 +1,74 @@
-"""iii-hq/iii#1975 regression: on reconnect the SDK must present the previous
-engine-assigned worker id via a ``reattach`` frame BEFORE replaying its
-registration batch, so the engine retires the old connection and the replay
-lands on a clean slate instead of racing its cleanup. On the first connect,
-with no prior id, no reattach is sent.
-
-Driven directly against ``_on_connected`` (no socket needed): the reattach is
-the first thing sent, gated on a stored ``_worker_id``.
-"""
+"""Worker identity is declared consistently on the upgrade and before replay."""
 
 import asyncio
+import json
+
+import pytest
+import websockets
+from iii_helpers.observability import ReconnectionConfig
 
 from iii.iii import III
 from iii.iii_constants import InitOptions
-from iii.iii_types import MessageType, RegisterFunctionMessage
 
 
-def test_reconnect_sends_reattach_first(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "iii_helpers.observability.telemetry.init_otel", lambda **kwargs: None
-    )
-    monkeypatch.setattr(
-        "iii_helpers.observability.telemetry.attach_event_loop", lambda loop: None
-    )
+@pytest.mark.asyncio
+async def test_worker_upgrade_and_reconnect_order(monkeypatch):
+    monkeypatch.setattr("iii_helpers.observability.telemetry.init_otel", lambda **kwargs: None)
+    monkeypatch.setattr("iii_helpers.observability.telemetry.attach_event_loop", lambda loop: None)
+    monkeypatch.setenv("III_NAMESPACE", "🿿")
+    headers = {"X-III-Worker-Namespace": "spoof", "x-custom": "keep"}
+    upgrades = asyncio.Queue()
+    release = asyncio.Event()
 
-    # The constructor auto-connects on a background thread; it never reaches a
-    # real engine here (unused.test fails to resolve), so it never calls
-    # _on_connected on its own — we drive that directly below. shutdown() in
-    # the finally stops the (non-daemon) loop thread.
-    client = III("ws://unused.test", InitOptions())
+    async def upgrade(ws, request):
+        await upgrades.put(request)
+        await release.wait()
 
-    sent: list = []
+    connections = asyncio.Queue()
 
-    async def fake_send(msg) -> None:
-        sent.append(msg)
+    async def handle(ws):
+        await connections.put(ws)
+        await ws.wait_closed()
 
-    monkeypatch.setattr(client, "_send", fake_send)
-    monkeypatch.setattr(client, "_register_worker_metadata", lambda: None)
-    client._ws = None  # _receive_loop returns immediately
+    async with websockets.serve(handle, "127.0.0.1", 0, process_request=upgrade) as server:
+        port = server.sockets[0].getsockname()[1]
+        client = III(
+            f"ws://127.0.0.1:{port}/worker?keep=yes",
+            InitOptions(headers=headers, reconnection_config=ReconnectionConfig(initial_delay_ms=1, jitter_factor=0)),
+        )
+        try:
+            for reconnect in (False, True):
+                request = await asyncio.wait_for(upgrades.get(), 5)
+                assert request.path == "/worker?keep=yes"
+                assert request.headers.get_all("x-iii-worker-namespace") == ([] if reconnect else ["8J-_vw"])
+                assert request.headers["x-custom"] == "keep"
+                if not reconnect:
+                    # Change the environment during the upgrade: only the next connection should see it.
+                    monkeypatch.delenv("III_NAMESPACE")
+                    client.register_function("demo::fn", lambda data: data)
+                    release.set()
+                ws = await asyncio.wait_for(connections.get(), 5)
 
-    # One registration to replay, so ordering (reattach before replay) is observable.
-    client.register_function("replay::fn", lambda data: data)
+                async def frame():
+                    return json.loads(await asyncio.wait_for(ws.recv(), 5))
 
-    async def drive() -> None:
-        # First connect: no stored id yet -> no reattach.
-        await client._on_connected()
-        assert not any(
-            isinstance(m, dict) and m.get("type") == MessageType.REATTACH.value
-            for m in sent
-        ), f"no reattach must be sent on first connect: {sent}"
-
-        # Engine assigns an identity + secret; the socket then drops and
-        # reconnects.
-        client._worker_id = "w-old"
-        client._reattach_token = "tok-old"
-        sent.clear()
-        await client._on_connected()
-
-    loop = asyncio.new_event_loop()
-    try:
-        loop.run_until_complete(drive())
-    finally:
-        loop.close()
-        client.shutdown()
-
-    assert sent, "reconnect must send frames"
-    first = sent[0]
-    assert isinstance(first, dict) and first.get("type") == MessageType.REATTACH.value, (
-        f"reattach must be the first frame on reconnect, got: {sent}"
-    )
-    assert first.get("previous_worker_id") == "w-old"
-    assert first.get("reattach_token") == "tok-old"
-    # And it must precede the replayed registration.
-    assert any(
-        isinstance(m, RegisterFunctionMessage) and m.id == "replay::fn" for m in sent[1:]
-    ), f"registration replay must follow the reattach: {sent}"
+                if reconnect:
+                    assert await frame() == {
+                        "type": "reattach",
+                        "previous_worker_id": "old",
+                        "reattach_token": "secret",
+                    }
+                announcement = await frame()
+                assert announcement["function_id"] == "engine::workers::register"
+                assert announcement["data"].get("namespace") == (None if reconnect else "🿿")
+                registration = await frame()
+                assert (registration["type"], registration["id"]) == ("registerfunction", "demo::fn")
+                if not reconnect:
+                    await ws.send(
+                        json.dumps({"type": "workerregistered", "worker_id": "old", "reattach_token": "secret"})
+                    )
+                    await ws.close()
+            assert headers == {"X-III-Worker-Namespace": "spoof", "x-custom": "keep"}
+        finally:
+            release.set()
+            await asyncio.to_thread(client.shutdown)

@@ -24,6 +24,7 @@ async def _main_connection_headers(monkeypatch: pytest.MonkeyPatch, headers: dic
     sdk = III.__new__(III)
     sdk._address = "ws://engine.test"
     sdk._options = SimpleNamespace(headers=headers)
+    sdk._get_worker_metadata = lambda: {"namespace": None}
     sdk._on_connected = AsyncMock()
     connect = AsyncMock()
     monkeypatch.setattr("iii.iii.websockets.connect", connect)

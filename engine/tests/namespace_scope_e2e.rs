@@ -157,16 +157,12 @@ async fn a_namespace_outside_the_session_scope_is_rejected_and_closed() {
 
 #[tokio::test]
 async fn the_upgrade_declaration_is_checked_before_a_reattach_can_run() {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let (port, _) = spawn_scoped_engine().await;
-    let mut request = format!("ws://127.0.0.1:{port}/")
-        .into_client_request()
-        .unwrap();
-    request.headers_mut().insert(
-        iii_sdk::protocol::WORKER_NAMESPACE_HEADER,
-        "YmlsbGluZw".parse().unwrap(),
-    );
-    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/?iii_worker_namespace=YmlsbGluZw"
+    ))
+    .await
+    .unwrap();
     let (rejection, closed) = rejection_then_close(&mut ws).await;
     let rejection = rejection.expect("upgrade declaration refused");
     assert_eq!(rejection["code"], "NAMESPACE_FORBIDDEN");

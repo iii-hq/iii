@@ -998,7 +998,7 @@ func TestRegistrationsThatNeedObserveV2WaitForWorkerRegistered(t *testing.T) {
 	source := firstIndex(msgs, func(m map[string]json.RawMessage) bool {
 		return messageType(m) == string(MsgRegisterFunction) && messageID(m) == "source::fn"
 	})
-	if !(plain < meta && meta < source) {
+	if !(meta == 0 && meta < plain && plain < source) {
 		t.Errorf("plain %d, worker metadata %d, source %d: the source must follow WorkerRegistered", plain, meta, source)
 	}
 }

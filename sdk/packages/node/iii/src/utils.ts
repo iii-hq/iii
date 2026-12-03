@@ -10,6 +10,11 @@ import type { StreamChannelRef } from './iii-types'
  * the Node package only.
  */
 export function resolveHeaders(explicit?: Record<string, string>): Record<string, string> | undefined {
+  if (explicit && Object.keys(explicit).some((key) => key.toLowerCase() === 'x-iii-worker-namespace')) {
+    explicit = Object.fromEntries(
+      Object.entries(explicit).filter(([key]) => key.toLowerCase() !== 'x-iii-worker-namespace'),
+    )
+  }
   const token = process.env.III_TOKEN?.trim()
   if (!token || Object.keys(explicit ?? {}).some((name) => name.toLowerCase() === 'authorization')) {
     return explicit
@@ -74,11 +79,7 @@ export const extractChannelRefs = (data: unknown): Array<[string, StreamChannelR
   return refs
 }
 
-const extractRefsRecursive = (
-  data: unknown,
-  prefix: string,
-  refs: Array<[string, StreamChannelRef]>,
-): void => {
+const extractRefsRecursive = (data: unknown, prefix: string, refs: Array<[string, StreamChannelRef]>): void => {
   if (isChannelRef(data)) {
     refs.push([prefix, data])
     return

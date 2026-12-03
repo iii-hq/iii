@@ -19,23 +19,6 @@ func fastReconnect() Option {
 	})
 }
 
-// reconnectAndWaitReplay drops the connection and waits for the next one's replay to
-// finish: engine::workers::register is the last frame onConnect sends. Only frames of the
-// new connection count (and are returned), so a register frame of the dropped connection
-// that lands late cannot end the wait before the client has reconnected.
-func reconnectAndWaitReplay(t *testing.T, m *mockEngine) []map[string]json.RawMessage {
-	t.Helper()
-	next := m.connectionCount()
-	m.closeActiveConnection()
-	got := m.waitForFrom(next, func(msgs []map[string]json.RawMessage) bool {
-		return indexOfFunctionID(msgs, FnRegisterWorker) >= 0
-	}, 3*time.Second)
-	if indexOfFunctionID(got, FnRegisterWorker) < 0 {
-		t.Fatal("no replay after reconnect")
-	}
-	return got
-}
-
 // sentinel registers a throwaway function and waits for its frame. Frames leave through
 // one channel in order, so a frame sent before the sentinel has arrived when it returns:
 // counting after it proves a frame was not sent.
@@ -86,7 +69,11 @@ func TestFunctionRefUnregister(t *testing.T) {
 		t.Errorf("%d unregisterfunction frames, want 1 (second Unregister is a no-op)", n)
 	}
 
-	got := reconnectAndWaitReplay(t, m)
+	next := m.connectionCount()
+	m.closeActiveConnection()
+	got := m.waitForFrom(next, func(msgs []map[string]json.RawMessage) bool {
+		return countRegister(msgs, string(MsgRegisterFunction), "keep::fn") > 0 && countRegister(msgs, string(MsgRegisterFunction), "sentinel::a") > 0
+	}, 3*time.Second)
 	if n := countRegister(got, string(MsgRegisterFunction), "keep::fn"); n != 1 {
 		t.Errorf("keep::fn replayed %d times, want 1", n)
 	}

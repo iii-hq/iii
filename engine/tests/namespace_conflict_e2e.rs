@@ -160,6 +160,50 @@ async fn await_rejection(ws: &mut Client) -> Option<Value> {
     .flatten()
 }
 
+#[tokio::test]
+async fn browser_namespace_declarations_must_be_valid_and_unambiguous() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (port, _) = spawn_engine().await;
+    for (query, header) in [
+        ("", false),
+        ("_w", false),
+        ("YQ==", false),
+        ("+", false),
+        ("YQ&iii_worker_namespace=YQ", false),
+        ("YQ", true),
+    ] {
+        let mut request = format!("ws://127.0.0.1:{port}/?iii_worker_namespace={query}")
+            .into_client_request()
+            .unwrap();
+        if header {
+            request.headers_mut().insert(
+                iii_sdk::protocol::WORKER_NAMESPACE_HEADER,
+                "YQ".parse().unwrap(),
+            );
+        }
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(first, None | Some(Err(_)) | Some(Ok(WsMessage::Close(_)))),
+            "unexpected admission: {first:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn browser_namespace_must_match_worker_announcement() {
+    let (port, _) = spawn_engine().await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/?iii_worker_namespace=b3JkZXJz"
+    ))
+    .await
+    .unwrap();
+    send_register_worker(&mut ws, "state", Some("billing")).await;
+    assert!(closed_by_engine(&mut ws).await);
+}
+
 /// Unlike a legacy socket, a socket that declares its namespace at upgrade
 /// must not publish anything until its worker identity is admitted. Exercise
 /// both a same-namespace reattach and an intentional move on the next socket.
@@ -172,13 +216,19 @@ async fn a_delayed_reattach_registers_only_in_the_new_sockets_declared_namespace
     engine.set_registration_namespace_grace_ms(0);
     let mut previous: Option<(Client, Value)> = None;
     for (attempt, namespace) in ["orders", "orders", "café"].into_iter().enumerate() {
-        let mut request = format!("ws://127.0.0.1:{port}/")
-            .into_client_request()
-            .unwrap();
-        request.headers_mut().insert(
-            iii_sdk::protocol::WORKER_NAMESPACE_HEADER,
-            URL_SAFE_NO_PAD.encode(namespace).parse().unwrap(),
-        );
+        let encoded = URL_SAFE_NO_PAD.encode(namespace);
+        let url = if attempt == 0 {
+            format!("ws://127.0.0.1:{port}/")
+        } else {
+            format!("ws://127.0.0.1:{port}/?other=keep&iii_worker_namespace={encoded}")
+        };
+        let mut request = url.into_client_request().unwrap();
+        if attempt == 0 {
+            request.headers_mut().insert(
+                iii_sdk::protocol::WORKER_NAMESPACE_HEADER,
+                encoded.parse().unwrap(),
+            );
+        }
         let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
         let hello: Value =
             serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();

@@ -90,7 +90,7 @@ def test_preconnect_registration_sent_once(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(iii_module.websockets, "connect", fake_connect)
     monkeypatch.setattr("iii_helpers.observability.telemetry.init_otel", lambda **kwargs: None)
     monkeypatch.setattr("iii_helpers.observability.telemetry.attach_event_loop", lambda loop: None)
-    monkeypatch.setattr(iii_module.III, "_register_worker_metadata", lambda self: None)
+    monkeypatch.setattr(iii_module.III, "_register_worker_metadata", lambda self, ws, metadata: asyncio.sleep(0))
 
     client = III("ws://fake")
 
@@ -132,7 +132,7 @@ def test_reconnect_replays_durable_state_once_per_connection(
     monkeypatch.setattr(iii_module.websockets, "connect", fake_connect)
     monkeypatch.setattr("iii_helpers.observability.telemetry.init_otel", lambda **kwargs: None)
     monkeypatch.setattr("iii_helpers.observability.telemetry.attach_event_loop", lambda loop: None)
-    monkeypatch.setattr(iii_module.III, "_register_worker_metadata", lambda self: None)
+    monkeypatch.setattr(iii_module.III, "_register_worker_metadata", lambda self, ws, metadata: asyncio.sleep(0))
 
     client = III("ws://fake")
     time.sleep(0.05)
@@ -179,7 +179,7 @@ def test_call_void_queued_while_disconnected_flushes_after_connect(
     monkeypatch.setattr(iii_module.websockets, "connect", fake_connect)
     monkeypatch.setattr("iii_helpers.observability.telemetry.init_otel", lambda **kwargs: None)
     monkeypatch.setattr("iii_helpers.observability.telemetry.attach_event_loop", lambda loop: None)
-    monkeypatch.setattr(iii_module.III, "_register_worker_metadata", lambda self: None)
+    monkeypatch.setattr(iii_module.III, "_register_worker_metadata", lambda self, ws, metadata: asyncio.sleep(0))
 
     client = III("ws://fake")
     time.sleep(0.05)

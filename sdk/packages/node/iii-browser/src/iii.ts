@@ -376,6 +376,25 @@ function resolveNamespace(optionNamespace?: string): string | undefined {
   return optionNamespace
 }
 
+function workerAddress(address: string, namespace?: string): string {
+  const url = new URL(address, globalThis.location?.href)
+  const key = 'iii_worker_namespace'
+  if (namespace === undefined && !url.searchParams.has(key)) return address
+  // Editing searchParams would also re-encode unrelated (possibly signed) fields.
+  const fields = url.search
+    .slice(1)
+    .split('&')
+    .filter((field) => !new URLSearchParams(`&${field}`).has(key))
+  if (!url.search) fields.length = 0
+  if (namespace !== undefined) {
+    const binary = Array.from(new TextEncoder().encode(namespace), (byte) => String.fromCharCode(byte)).join('')
+    const encoded = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+    fields.push(`${key}=${encoded}`)
+  }
+  url.search = fields.join('&')
+  return url.href
+}
+
 /** The upgrade guide the removed 0.25 trigger APIs point to. */
 const UPGRADE_GUIDE = 'https://iii.dev/docs/upgrading/from-0-25-x'
 
@@ -1078,7 +1097,7 @@ class Sdk implements ISdk {
 
   /** The engine the streams of this worker connect to. */
   private streamBinding(): StreamBinding {
-    return { wsBase: this.address }
+    return { wsBase: workerAddress(this.address) }
   }
 
   /** `engine::channels::create`, sent as it is: the two refs of a new pipe this worker owns. */
@@ -2057,7 +2076,7 @@ class Sdk implements ISdk {
     }
 
     this.setConnectionState('connecting')
-    this.ws = new WebSocket(this.address)
+    this.ws = new WebSocket(workerAddress(this.address, this.namespace))
     this.ws.onopen = this.onSocketOpen.bind(this)
     this.ws.onclose = this.onSocketClose.bind(this)
     this.ws.onerror = this.onSocketError.bind(this)
@@ -2134,7 +2153,6 @@ class Sdk implements ISdk {
   private onSocketOpen(): void {
     this.clearReconnectTimeout()
     this.reconnectAttempt = 0
-    this.setConnectionState('connected')
     this.connectionEpoch++
     this.registeredOnConnection = false
     this.observesSent.clear()
@@ -2192,6 +2210,7 @@ class Sdk implements ISdk {
         console.error('[iii] Queued JSON envelope rejected', error)
       }
     }
+    this.setConnectionState('connected')
   }
 
   private isOpen(): boolean {

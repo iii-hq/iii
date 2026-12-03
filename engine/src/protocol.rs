@@ -564,6 +564,9 @@ where
     })
 }
 
+/// The authenticated session lacks permission for the requested operation.
+pub const FORBIDDEN: &str = "FORBIDDEN";
+
 /// Error codes, state reasons and drop reasons of observe, exactly as in
 /// protocol.md §4. These strings are the wire contract.
 pub mod observe_codes {
@@ -575,7 +578,7 @@ pub mod observe_codes {
     pub const INVALID_FILTER: &str = "INVALID_FILTER";
     pub const INVALID_FILTER_PATH: &str = "INVALID_FILTER_PATH";
     pub const NOT_OBSERVABLE: &str = "NOT_OBSERVABLE";
-    pub const FORBIDDEN: &str = "FORBIDDEN";
+    pub use super::FORBIDDEN;
     pub const SELF_TARGET: &str = "SELF_TARGET";
     pub const LIMIT_EXCEEDED: &str = "LIMIT_EXCEEDED";
     pub const OBSERVER_ID_CONFLICT: &str = "OBSERVER_ID_CONFLICT";
