@@ -1,5 +1,5 @@
-// Generates the pretty-URL → .html route map (plus the docs.json redirects, see
-// docsRedirectRoutes) that deploy-website.yml syncs into
+// Generates the pretty-URL → .html route map (plus the docs redirects, see
+// docsRoutes) that deploy-website.yml syncs into
 // the CloudFront KeyValueStore. The map is derived from the set of top-level
 // *.html files in the built dist/, minus the ones that are not pages: index.html
 // (the apex default root object, served without a rewrite), 404.html (the
@@ -12,7 +12,7 @@
 // Usage (after `pnpm build`):
 //   tsx scripts/routes-kvs.ts                    # print desired map: [{Key,Value}]
 //   tsx scripts/routes-kvs.ts --current cur.json # print {Puts,Deletes} vs current
-import { readdirSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
@@ -70,6 +70,47 @@ export function docsRedirectRoutes(redirects: { source: string; destination: str
     .sort((a, b) => a.Key.localeCompare(b.Key))
 }
 
+// Mintlify answers a folder URL that has no page of its own (/docs/next/reference)
+// with a redirect to the first page under it in docs.json navigation order, and
+// 404s a folder with no navigation page under it. Same here, as exact
+// 'redirect:' keys. docs.json redirects win over these (see docsRoutes).
+export function docsFolderRoutes(navigation: unknown, isPage: (path: string) => boolean): KvsEntry[] {
+  const order: string[] = []
+  // Page paths are the strings in `pages` arrays; everything else (labels, versions, tags) is skipped.
+  const walk = (node: unknown, inPages = false): void => {
+    if (typeof node === "string") {
+      if (inPages) order.push(node.replace(/(^|\/)index$/, ""))
+    } else if (Array.isArray(node)) {
+      for (const n of node) walk(n, inPages)
+    } else if (node && typeof node === "object") {
+      for (const [key, value] of Object.entries(node)) walk(value, key === "pages")
+    }
+  }
+  walk(navigation)
+  const first = new Map<string, string>()
+  for (const page of order.filter(Boolean)) {
+    const parts = page.split("/")
+    for (let i = 1; i < parts.length; i++) {
+      const folder = parts.slice(0, i).join("/")
+      if (!first.has(folder) && !isPage(folder)) first.set(folder, page)
+    }
+  }
+  return [...first]
+    .map(([folder, page]) => ({ Key: `/docs/${folder}`, Value: `redirect:/docs/${page}` }))
+    .sort((a, b) => a.Key.localeCompare(b.Key))
+}
+
+// Every docs KVS entry: docs.json redirects, then folder redirects their keys don't already cover.
+export function docsRoutes(
+  config: { redirects?: { source: string; destination: string }[]; navigation?: unknown },
+  isPage: (path: string) => boolean,
+): KvsEntry[] {
+  const redirects = docsRedirectRoutes(config.redirects ?? [])
+  const taken = new Set(redirects.map((e) => e.Key))
+  const folders = docsFolderRoutes(config.navigation, isPage).filter((e) => !taken.has(e.Key))
+  return [...redirects, ...folders].sort((a, b) => a.Key.localeCompare(b.Key))
+}
+
 // Diff desired against the store's current contents into a single batch update:
 // Puts for new or changed values, Deletes for keys no longer backed by a file.
 export function diff(desired: KvsEntry[], current: KvsEntry[]): KvsOps {
@@ -90,10 +131,12 @@ function listFiles(dir: string): string[] {
 function main(): void {
   const distDir = resolve(dirname(fileURLToPath(import.meta.url)), "../dist")
   const docsJson = resolve(dirname(fileURLToPath(import.meta.url)), "../../docs/docs.json")
-  const { redirects = [] } = JSON.parse(readFileSync(docsJson, "utf8")) as {
-    redirects?: { source: string; destination: string }[]
-  }
-  const desired = [...desiredRoutes(listFiles(distDir)), ...docsRedirectRoutes(redirects)]
+  const docsDir = dirname(docsJson)
+  const isPage = (p: string) => existsSync(`${docsDir}/${p}.mdx`) || existsSync(`${docsDir}/${p}/index.mdx`)
+  const desired = [
+    ...desiredRoutes(listFiles(distDir)),
+    ...docsRoutes(JSON.parse(readFileSync(docsJson, "utf8")), isPage),
+  ]
 
   const currentFlagIdx = process.argv.indexOf("--current")
   if (currentFlagIdx === -1) {

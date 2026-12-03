@@ -5,6 +5,7 @@
  *   /docs/<page>.md              Markdown twin of every page (agents, "Copy page", "Open in Claude")
  *   /docs/llms.txt               index of the Latest docs for AI readers
  *   /docs/llms-full.txt          every Latest page in one file
+ *   /docs/sitemap.xml            every Latest and Next navigation page (robots.txt names it, as it did for Mintlify)
  *   /docs/_search/<version>.json search records (page + section) for the ⌘K palette
  *   /docs/_ai/<version>.json     section chunks the Ask iii worker retrieves from (website/docs-ai)
  *   /docs/<media>                images and videos referenced by the MDX, copied from docs/
@@ -19,7 +20,7 @@ import { getVersions, type NavItem } from "../lib/docs/nav"
 import { DOCS_DIR, type DocPage, getPages } from "../lib/docs/source"
 
 const OUT = path.resolve(process.cwd(), "public/docs")
-const MEDIA = /\.(png|jpe?g|gif|svg|webp|avif|mp4|webm|mov)$/i
+const MEDIA = /\.(png|jpe?g|gif|svg|webp|avif|ico|mp4|webm|mov)$/i
 const started = Date.now()
 
 fs.rmSync(OUT, { recursive: true, force: true })
@@ -170,6 +171,30 @@ if (latest) {
   write("llms.txt", lines.join("\n"))
   write("llms-full.txt", full.join("\n\n---\n\n"))
 }
+
+// 4. sitemap.xml at the URL Mintlify served it from. Archived versions are noindex (see the docs page's
+// generateMetadata), so only Latest and Next pages are listed.
+const sitemapUrls = new Set<string>()
+for (const version of versions.filter((v) => v.id === "latest" || v.id === "next")) {
+  const walk = (items: NavItem[]) => {
+    for (const item of items) {
+      if (item.type === "group") walk(item.items)
+      else sitemapUrls.add(item.url)
+    }
+  }
+  for (const tab of version.tabs) walk(tab.items)
+}
+const sitemapEntries = [...sitemapUrls].map((url) => `  <url>\n    <loc>${SITE_ORIGIN}${url}</loc>\n  </url>`)
+write(
+  "sitemap.xml",
+  [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ...sitemapEntries,
+    "</urlset>",
+    "",
+  ].join("\n"),
+)
 
 for (const f of failures) console.error(`docs data: ✗ ${f}`)
 const records = [...search.values()].reduce((n, r) => n + r.length, 0)

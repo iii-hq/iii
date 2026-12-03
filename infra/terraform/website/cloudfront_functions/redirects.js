@@ -156,43 +156,42 @@ async function handler(event) {
     }
   }
 
-  // Docs (/docs, /docs/*): the static Next.js export, one <page>.html per page
-  // (/docs/next/install → /docs/next/install.html). docs.json redirects live
-  // in the KVS as 'redirect:<destination>' values, synced with the routes; a
-  // '<prefix>/*' key redirects that prefix and everything under it, with the
-  // rest of the path put where the destination's '*' is.
+  // Docs: the static export, /docs/<page> → <page>.html, plus <page>.md.
+  // docs.json and Mintlify folder redirects are KVS 'redirect:<to>' values; a
+  // '<prefix>/*' key covers the prefix and below, the rest going to <to>'s '*'.
+  // As on Mintlify: paths are lowercased, <dir>/index is <dir>, and a .md twin
+  // follows its page's redirect.
   if (uri === '/docs' || uri.indexOf('/docs/') === 0) {
-    if (uri.length > 1 && uri.charAt(uri.length - 1) === '/') {
-      return redirect('https://' + redirectHost + uri.replace(/\/+$/, '') + serializeQuerystring(request.querystring))
+    var qs = serializeQuerystring(request.querystring)
+    var origin = 'https://' + redirectHost
+    if (uri.charAt(uri.length - 1) === '/') return redirect(origin + uri.replace(/\/+$/, '') + qs)
+    if (uri.indexOf('/docs/_llms/') === 0) return redirect(origin + '/docs/llms.txt' + qs)
+    var md = /\.md$/.test(uri)
+    var page = md ? uri.slice(0, -3) : uri
+    if (!md && page.substring(page.lastIndexOf('/') + 1).indexOf('.') !== -1) return request
+    if (page !== page.toLowerCase()) return redirect(origin + page.toLowerCase() + (md ? '.md' : '') + qs)
+    if (/\/index$/.test(page)) {
+      page = page.slice(0, -6)
+      if (!md) return redirect(origin + page + qs)
     }
-    var docsLast = uri.substring(uri.lastIndexOf('/') + 1)
-    if (docsLast.indexOf('.') !== -1) return request
     var target = null
     try {
-      target = await routes.get(uri)
+      target = await routes.get(page)
     } catch (err) {}
-    if (target === null) {
-      for (var at = uri.length; at > '/docs'.length; at = uri.lastIndexOf('/', at - 1)) {
-        try {
-          var wild = await routes.get(uri.substring(0, at) + '/*')
-          var rest = uri.substring(at).replace(/^\//, '')
-          // A callback, so '$&' and the like in the path stay literal text
-          target = wild.replace('*', function () {
-            return rest
-          })
-          break
-        } catch (err) {}
-      }
+    for (var at = page.length; target === null && at > 5; at = page.lastIndexOf('/', at - 1)) {
+      try {
+        var wild = await routes.get(page.substring(0, at) + '/*')
+        var rest = page.substring(at).replace(/^\//, '')
+        // A callback, so '$&' and the like in the path stay literal text
+        target = wild.replace('*', () => rest)
+      } catch (err) {}
     }
+    var mdOf = (p) => (p === '/docs' ? '/docs/index' : p) + '.md'
     if (target !== null && target.indexOf('redirect:') === 0) {
-      return redirect(
-        'https://' +
-          redirectHost +
-          target.substring('redirect:'.length).replace(/\/+$/, '') +
-          serializeQuerystring(request.querystring),
-      )
+      var to = target.substring(9).replace(/\/+$/, '')
+      return redirect(origin + (md ? mdOf(to) : to) + qs)
     }
-    request.uri = target !== null ? target : uri + '.html'
+    request.uri = md ? mdOf(page) : target !== null ? target : page + '.html'
     return request
   }
 

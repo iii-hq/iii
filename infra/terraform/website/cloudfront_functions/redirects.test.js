@@ -79,6 +79,7 @@ const docsHandler = makeHandler({
   '/docs/using-iii/console': 'redirect:/docs/using-iii/ade',
   '/docs/next/api-reference/*': 'redirect:/docs/next/reference/*',
   '/docs/tutorials/reactive-crud/*': 'redirect:/docs/tutorials/linkly/overview',
+  '/docs/next/reference': 'redirect:/docs/next/reference/engine-protocol',
 })
 
 function rewrittenUri(result) {
@@ -126,6 +127,48 @@ test('a :slug* redirect keeps the rest of the path, including none', async () =>
 test('a :slug* suffix with replacement patterns stays literal', async () => {
   const result = await docsHandler(buildEvent('/docs/next/api-reference/$&', 'iii.dev'))
   assert.equal(locationOf(result), 'https://iii.dev/docs/next/reference/$&')
+})
+
+test('Mintlify URL forms: <dir>/index → <dir>, <dir>/index.md → <dir>.md', async () => {
+  assert.equal(
+    locationOf(await docsHandler(buildEvent('/docs/next/creating-workers/index', 'iii.dev'))),
+    'https://iii.dev/docs/next/creating-workers',
+  )
+  assert.equal(locationOf(await docsHandler(buildEvent('/docs/index', 'iii.dev'))), 'https://iii.dev/docs')
+  const md = await docsHandler(buildEvent('/docs/0-26-0/creating-workers/index.md', 'iii.dev'))
+  assert.equal(rewrittenUri(md), '/docs/0-26-0/creating-workers.md')
+  assert.equal(rewrittenUri(await docsHandler(buildEvent('/docs/index.md', 'iii.dev'))), '/docs/index.md')
+})
+
+test('a .md twin follows its page redirect, as on Mintlify', async () => {
+  const exact = await docsHandler(buildEvent('/docs/using-iii/console.md', 'iii.dev'))
+  assert.equal(locationOf(exact), 'https://iii.dev/docs/using-iii/ade.md')
+  const wild = await docsHandler(buildEvent('/docs/next/api-reference/sdk-node.md', 'iii.dev'))
+  assert.equal(locationOf(wild), 'https://iii.dev/docs/next/reference/sdk-node.md')
+  const folder = await docsHandler(buildEvent('/docs/next/reference.md', 'iii.dev'))
+  assert.equal(locationOf(folder), 'https://iii.dev/docs/next/reference/engine-protocol.md')
+})
+
+test('a folder with no page of its own → 301 to its first page', async () => {
+  const result = await docsHandler(buildEvent('/docs/next/reference', 'iii.dev'))
+  assert.equal(locationOf(result), 'https://iii.dev/docs/next/reference/engine-protocol')
+})
+
+test('mixed-case docs paths → 301 to lowercase, .md kept; files with an extension untouched', async () => {
+  assert.equal(
+    locationOf(await docsHandler(buildEvent('/docs/next/Using-III/workers', 'iii.dev'))),
+    'https://iii.dev/docs/next/using-iii/workers',
+  )
+  assert.equal(
+    locationOf(await docsHandler(buildEvent('/docs/Install.md', 'iii.dev'))),
+    'https://iii.dev/docs/install.md',
+  )
+  assert.equal(rewrittenUri(await docsHandler(buildEvent('/docs/img/Logo.PNG', 'iii.dev'))), '/docs/img/Logo.PNG')
+})
+
+test("Mintlify's per-version /docs/_llms/*.txt → 301 to /docs/llms.txt", async () => {
+  const result = await docsHandler(buildEvent('/docs/_llms/0-28-x.txt', 'iii.dev'))
+  assert.equal(locationOf(result), 'https://iii.dev/docs/llms.txt')
 })
 
 test('a page next to a wildcard redirect is not caught by it', async () => {

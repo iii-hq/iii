@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { desiredRoutes, diff, docsRedirectRoutes, isRoutablePage } from "./routes-kvs"
+import { desiredRoutes, diff, docsFolderRoutes, docsRedirectRoutes, docsRoutes, isRoutablePage } from "./routes-kvs"
 
 test("desiredRoutes maps page files to pretty keys and excludes index.html", () => {
   const result = desiredRoutes(["index.html", "manifesto.html", "privacy-policy.html"])
@@ -89,4 +89,35 @@ test("the real docs.json redirects all convert", async () => {
   const { readFileSync } = await import("node:fs")
   const docs = JSON.parse(readFileSync(new URL("../../docs/docs.json", import.meta.url), "utf8"))
   assert.equal(docsRedirectRoutes(docs.redirects ?? []).length, (docs.redirects ?? []).length)
+})
+
+test("docsFolderRoutes sends a folder without a page to its first navigation page, as Mintlify does", () => {
+  const navigation = {
+    versions: [
+      {
+        version: "0.28.x",
+        tabs: [{ tab: "Docs", groups: [{ group: "A/B", pages: ["next/index", "next/reference/engine-protocol"] }] }],
+      },
+      { tabs: [{ groups: [{ pages: ["index", "creating-workers/index", "creating-workers/http"] }] }] },
+    ],
+  }
+  const pages = new Set(["next", "creating-workers"])
+  assert.deepEqual(
+    docsFolderRoutes(navigation, (p) => pages.has(p)),
+    [{ Key: "/docs/next/reference", Value: "redirect:/docs/next/reference/engine-protocol" }],
+  )
+})
+
+test("docsRoutes: a docs.json redirect wins over a folder redirect for the same key", () => {
+  const result = docsRoutes(
+    {
+      redirects: [{ source: "/next/reference", destination: "/next/reference/sdk-node" }],
+      navigation: { pages: ["next/reference/engine-protocol"] },
+    },
+    () => false,
+  )
+  assert.deepEqual(
+    result.filter((e) => e.Key === "/docs/next/reference"),
+    [{ Key: "/docs/next/reference", Value: "redirect:/docs/next/reference/sdk-node" }],
+  )
 })
