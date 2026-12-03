@@ -736,7 +736,7 @@ containers:
 | Field                             | Type    | Default                | Description                                                                                               |
 | --------------------------------- | ------- | ---------------------- | --------------------------------------------------------------------------------------------------------- |
 | `url`                             | string  | `ws://127.0.0.1:49134` | Managed engine endpoint used by Compose and its workers.                                                  |
-| `registration_namespace_grace_ms` | integer | engine default         | Namespace-registration grace passed to the engine.                                                        |
+| `registration_namespace_grace_ms` | integer | engine default         | Namespace-registration grace for legacy connections without a header or query declaration.                                                        |
 | `observers`                       | map     | engine defaults        | Observer limits and timeouts passed to the engine as written. See [Observers](./configuration#observers). |
 | `workers`                         | map     | empty                  | Direct configs for engine-owned workers. Values must be mappings; use `{}` for defaults.                  |
 | `sandbox`                         | map     | absent                 | Binds the engine's `sandbox::*` router to an adapter. See below.                                          |

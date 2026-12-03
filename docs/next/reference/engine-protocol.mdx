@@ -203,9 +203,12 @@ Rules:
   client: the connected engine does not support `observe.capture`, legacy `on` semantics are
   deprecated and will be removed in a future version, and the engine must be upgraded. Support for
   engines without `observe.capture` will be removed in a future release.
-- If the namespace grace timer drains before `engine::workers::register` arrives, the connection is
-  treated as legacy until it does; the engine then sends `FunctionRegistered` for the functions the
-  connection already registered. An `Observe` registered in that window gets the 0.25 semantics.
+- On a connection without a namespace header or query parameter, the grace timer can expire before
+  `engine::workers::register` arrives. The engine then uses `default` and legacy features. An
+  `Observe` registered in that window gets the 0.25 semantics. A late registration confirming
+  `default` triggers `FunctionRegistered` for already registered functions; a conflicting namespace
+  closes the connection. With an explicit declaration, registrations wait for matching authorized
+  metadata and admission of the worker name instead of falling back on timeout.
 
 ## Message types
 
