@@ -18,16 +18,21 @@
 // (Idempotency-Key), before the contact is created: the contact is the record
 // that the welcome was sent.
 
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto'
+import {
+  DAY_MS,
+  normalizeEmail,
+  onceKey,
+  parseBody,
+  type Request,
+  type Response,
+  refused,
+  reply,
+  resendClient,
+  tokens,
+  windowLimit,
+} from './shared'
 
-const RESEND_API = 'https://api.resend.com'
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-const MAX_BODY_BYTES = 1024
-const MAX_TOKEN_CHARS = 1024
-const IV_BYTES = 12
-const TAG_BYTES = 16
-const WINDOW_MS = 60_000
-const DAY_MS = 86_400_000
+export type { Request, Response } from './shared'
 
 export type Config = {
   apiKey: string
@@ -51,79 +56,6 @@ export type Config = {
   maxEmailsPerMinute?: number
 }
 
-export type Request = {
-  method: string
-  headers: Record<string, string | string[] | undefined>
-  body: unknown
-}
-
-export type Response = {
-  status_code: number
-  headers: Record<string, string>
-  body: Record<string, unknown>
-}
-
-function reply(status_code: number, body: Record<string, unknown>): Response {
-  return { status_code, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body }
-}
-
-/** The first value of a request header, matched case-insensitively. */
-function header(req: Request, name: string): string | undefined {
-  const key = Object.keys(req.headers).find((k) => k.toLowerCase() === name)
-  const value = key ? req.headers[key] : undefined
-  return Array.isArray(value) ? value[0] : value
-}
-
-/**
- * The request body as JSON, or null when it is too large or not JSON. The http
- * worker hands over a parsed JSON body; a raw string is parsed here.
- */
-function parseBody(body: unknown): { email?: unknown; source?: unknown; token?: unknown } | null {
-  let parsed = body
-  if (typeof body === 'string') {
-    if (Buffer.byteLength(body) > MAX_BODY_BYTES) return null
-    try {
-      parsed = JSON.parse(body)
-    } catch {
-      return null
-    }
-  } else if (Buffer.byteLength(JSON.stringify(body ?? null)) > MAX_BODY_BYTES) {
-    return null
-  }
-  return parsed !== null && typeof parsed === 'object' ? parsed : null
-}
-
-/** The normalized address, or null when it is not a valid one. */
-function normalizeEmail(raw: unknown): string | null {
-  const email = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
-  return email.length <= 254 && EMAIL_RE.test(email) ? email : null
-}
-
-/**
- * Fixed window counter: `take()` is false once `limit` calls landed in the
- * current minute. Origin is trivial to forge from a script, so this caps how
- * many new addresses the endpoint can mail, whoever is calling.
- */
-function windowLimit(limit: number, now: () => number) {
-  let start = 0
-  let count = 0
-  return function take(): boolean {
-    const t = now()
-    if (t - start >= WINDOW_MS) {
-      start = t
-      count = 0
-    }
-    if (count >= limit) return false
-    count += 1
-    return true
-  }
-}
-
-/** Keys stay within Resend's 256-character limit whatever the address length. */
-function welcomeKey(email: string): string {
-  return `welcome/${createHash('sha256').update(email).digest('hex')}`
-}
-
 /**
  * A signup waiting for its click. `resubscribe` says the address was on the list
  * but unsubscribed when the link was sent: only such a link may re-subscribe it.
@@ -132,42 +64,16 @@ function welcomeKey(email: string): string {
 type Pending = { email: string; source: string; resubscribe: boolean }
 
 /**
- * Confirmation tokens: base64url of `iv || ciphertext || tag`, AES-256-GCM over
- * `{ e: email, s: source, r: resubscribe, x: expiry in ms }`. GCM both hides the
- * payload and refuses any token not made with the key. The key is HMAC-SHA256
- * of a fixed label under the Resend API key: one-way, so a token reveals
- * nothing about the API key, and a new API key retires every link sent before
- * it.
+ * Tokens seal `{ e: email, s: source, r: resubscribe }` (see `tokens` in shared.ts). The label is
+ * the one links have always been sealed under, so links already sent keep working.
  */
-function tokens(apiKey: string, now: () => number) {
-  const key = createHmac('sha256', apiKey).update('iii-subscribe/confirm-token/v2').digest()
+const TOKEN_LABEL = 'iii-subscribe/confirm-token/v2'
 
-  return {
-    seal(pending: Pending, ttlMs: number): string {
-      const iv = randomBytes(IV_BYTES)
-      const cipher = createCipheriv('aes-256-gcm', key, iv)
-      const plain = JSON.stringify({ e: pending.email, s: pending.source, r: pending.resubscribe, x: now() + ttlMs })
-      const sealed = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
-      return Buffer.concat([iv, sealed, cipher.getAuthTag()]).toString('base64url')
-    },
-    /** The pending signup, or null when the token is malformed, forged, altered or expired. */
-    open(token: unknown): Pending | null {
-      if (typeof token !== 'string' || token.length > MAX_TOKEN_CHARS || !/^[A-Za-z0-9_-]+$/.test(token)) return null
-      const raw = Buffer.from(token, 'base64url')
-      if (raw.length <= IV_BYTES + TAG_BYTES) return null
-      try {
-        const decipher = createDecipheriv('aes-256-gcm', key, raw.subarray(0, IV_BYTES))
-        decipher.setAuthTag(raw.subarray(raw.length - TAG_BYTES))
-        const plain = Buffer.concat([decipher.update(raw.subarray(IV_BYTES, raw.length - TAG_BYTES)), decipher.final()])
-        const { e, s, r, x } = JSON.parse(plain.toString('utf8'))
-        const email = normalizeEmail(e)
-        if (!email || typeof s !== 'string' || typeof x !== 'number' || x < now()) return null
-        return { email, source: s, resubscribe: r === true }
-      } catch {
-        return null
-      }
-    },
-  }
+function openPending(fields: Record<string, unknown> | null): Pending | null {
+  if (!fields) return null
+  const email = normalizeEmail(fields.e)
+  if (!email || typeof fields.s !== 'string') return null
+  return { email, source: fields.s, resubscribe: fields.r === true }
 }
 
 /** The signup handlers, bound to a Resend account, a `fetch` and a clock. */
@@ -178,51 +84,13 @@ export function createSubscribe(
 ) {
   const allowedOrigins = new Set(config.allowedOrigins)
   const takeEmail = windowLimit(config.maxEmailsPerMinute ?? 20, now)
-  const links = tokens(config.apiKey, now)
+  const links = tokens(config.apiKey, TOKEN_LABEL, now)
   const ttlMs = config.confirmation.ttlMs ?? 3 * DAY_MS
-
-  function resend(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
-    return fetch(`${RESEND_API}${path}`, {
-      method,
-      headers: { authorization: `Bearer ${config.apiKey}`, 'content-type': 'application/json', ...headers },
-      body: body ? JSON.stringify(body) : undefined,
-    })
-  }
-
-  async function ensure(res: globalThis.Response, what: string) {
-    if (res.ok) return
-    const detail = await res.text().catch(() => '')
-    throw new Error(`${what} failed: ${res.status} ${detail}`)
-  }
-
-  /** The contact, or null when Resend has none for the address. */
-  async function findContact(email: string): Promise<{ unsubscribed?: boolean } | null> {
-    const res = await resend('GET', `/contacts/${encodeURIComponent(email)}`)
-    if (res.status === 404) return null
-    await ensure(res, 'get contact')
-    return (await res.json()) as { unsubscribed?: boolean }
-  }
-
-  /**
-   * Method and origin. A browser always sends `Origin` on a POST, so an `Origin` that is present
-   * must be an allowed one (`null` included): that blocks other pages from posting through a
-   * visitor's browser. `allowNoOrigin` lets a server-to-server caller in, such as ade's worker,
-   * which sends none; leaving it out is no stronger a check than a forged `Origin`, so the per-minute
-   * cap and the double opt-in stay the protection there.
-   */
-  function refused(req: Request, { allowNoOrigin = false } = {}): Response | null {
-    if (req.method.toUpperCase() !== 'POST') return reply(405, { error: 'method_not_allowed' })
-    const origin = header(req, 'origin')
-    if (origin === undefined && allowNoOrigin) return null
-    if (allowedOrigins.size > 0 && !allowedOrigins.has(origin ?? '')) {
-      return reply(403, { error: 'forbidden' })
-    }
-    return null
-  }
+  const { call: resend, ensure, findContact } = resendClient(config.apiKey, fetch)
 
   /** POST /api/subscribe `{ email, source? }`: email a confirmation link unless the address is subscribed. */
   async function subscribe(req: Request): Promise<Response> {
-    const no = refused(req, { allowNoOrigin: true })
+    const no = refused(req, allowedOrigins, { allowNoOrigin: true })
     if (no) return no
 
     const body = parseBody(req.body)
@@ -243,7 +111,7 @@ export function createSubscribe(
 
       if (!takeEmail()) return reply(429, { error: 'rate_limited' })
 
-      const token = links.seal({ email, source, resubscribe: contact !== null }, ttlMs)
+      const token = links.seal({ e: email, s: source, r: contact !== null }, ttlMs)
       await ensure(
         await resend('POST', '/emails', {
           from: config.from,
@@ -269,10 +137,10 @@ export function createSubscribe(
    * for a bad, altered or expired token, or one that can't re-subscribe this address.
    */
   async function confirm(req: Request): Promise<Response> {
-    const no = refused(req)
+    const no = refused(req, allowedOrigins)
     if (no) return no
 
-    const pending = links.open(parseBody(req.body)?.token)
+    const pending = openPending(links.open(parseBody(req.body)?.token))
     if (!pending) return reply(400, { error: 'invalid_link' })
     const { email, source } = pending
     const path = `/contacts/${encodeURIComponent(email)}`
@@ -300,7 +168,7 @@ export function createSubscribe(
             subject: config.welcome.subject,
             template: { id: config.welcome.templateId },
           },
-          { 'idempotency-key': welcomeKey(email) },
+          { 'idempotency-key': onceKey('welcome', email) },
         ),
         'send welcome',
       )

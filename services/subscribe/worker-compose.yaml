@@ -25,6 +25,14 @@ containers:
       # worker, server to server, so with no Origin header.
       RESEND_SEGMENTS: website=bf68b570-89d0-483a-9b94-6c655445f1d0,ade=41be697f-0e36-4cf4-824b-60dee92e2a97
       ALLOWED_ORIGINS: https://iii.dev,https://www.iii.dev,https://iii-preview.iii.dev
+      # iii Cloud beta waitlist (iii.dev/cloud-beta, workers/subscribe/cloud-beta.ts).
+      # Confirmed signups join this segment; scripts/setup-cloud-beta.ts creates it
+      # and both templates (by alias). Unset, the beta routes are off.
+      CLOUD_BETA_SEGMENT_ID: 25d004a3-56b8-46d2-8b45-3e9fb4826f72
+      CLOUD_BETA_CONFIRM_TEMPLATE_ID: confirm-cloud-beta
+      CLOUD_BETA_CONFIRM_SUBJECT: Confirm your email for the iii Cloud beta
+      CLOUD_BETA_TEMPLATE_ID: cloud-beta-welcome
+      CLOUD_BETA_SUBJECT: You're on the iii Cloud beta waitlist
   # Added by `iii compose build` (0.26) to run the path:// worker in a VM
   # locally. iii Cloud builds that worker as a container and leaves this out.
   sandbox-libkrun:
