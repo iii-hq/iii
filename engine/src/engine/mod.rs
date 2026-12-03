@@ -59,11 +59,8 @@ const LOGS_WS_PREFIX: &[u8] = b"LOGS";
 /// down directly (wedged reader guard).
 const REATTACH_EVICT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The registrations a connection on a `worker_name_conflict: wait` listener
-/// may queue before its namespace resolves. Waiting for a worker name keeps it
-/// unresolved for as long as the name's holder lives, past the grace period
-/// that bounds the queue elsewhere; past this limit the queue goes and the
-/// connection is closed. One message of the largest size the engine accepts.
+/// Maximum queued registration bytes for a connection whose admission is not
+/// bounded by the legacy grace timer (explicit namespace or name wait).
 const MAX_WAITING_REGISTRATION_BYTES: usize = crate::workers::worker::MAX_JSON_MESSAGE_BYTES;
 
 /// Function provided by the standalone `queue` worker in each project
@@ -97,13 +94,9 @@ fn is_namespace_scoped_queue_function(function_id: &str) -> bool {
 /// to arrive before the engine gives up and files them under
 /// [`DEFAULT_NAMESPACE`].
 ///
-/// A connection's namespace does not arrive as a protocol message: it rides on
-/// the `engine::workers::register` engine call. SDKs that predate the reorder
-/// flush their `RegisterFunction` queue *before* that call, so registrations
-/// routinely arrive while the namespace is still unknown. Every real SDK does
-/// send `engine::workers::register` eventually, so the buffer drains in
-/// microseconds; this grace only bounds a hand-rolled client that never sends
-/// it at all.
+/// Only legacy sockets without a namespace in their upgrade use this fallback.
+/// A declared socket waits for its authorized `engine::workers::register`,
+/// including while `Reattach` waits for the previous socket to be cleaned up.
 pub const REGISTRATION_NAMESPACE_GRACE: Duration = Duration::from_secs(5);
 
 /// Per-connection namespace resolution state.
@@ -118,8 +111,7 @@ pub const REGISTRATION_NAMESPACE_GRACE: Duration = Duration::from_secs(5);
 /// once the queue is empty.
 enum NamespaceState {
     /// Namespace unknown; registration messages queue in arrival order. The
-    /// count is their encoded bytes, kept only on a `worker_name_conflict:
-    /// wait` listener (see [`MAX_WAITING_REGISTRATION_BYTES`]).
+    /// count is their encoded bytes when subject to [`MAX_WAITING_REGISTRATION_BYTES`].
     Pending(VecDeque<Message>, usize),
     /// Namespace known, queue not yet empty.
     Draining(String, VecDeque<Message>),
@@ -1222,6 +1214,9 @@ impl Engine {
         self.namespace_states
             .insert(worker.id, NamespaceState::Pending(VecDeque::new(), 0));
 
+        if worker.handshake_namespace.is_some() {
+            return;
+        }
         let engine = self.clone();
         let worker = worker.clone();
         let grace = self.registration_namespace_grace();
@@ -1345,13 +1340,13 @@ impl Engine {
         };
         match &mut *state {
             NamespaceState::Pending(queue, bytes) => {
-                if waits_for_its_name(worker) {
+                if worker.handshake_namespace.is_some() || waits_for_its_name(worker) {
                     *bytes += serde_json::to_vec(msg).map_or(0, |encoded| encoded.len());
                     if *bytes > MAX_WAITING_REGISTRATION_BYTES {
                         tracing::warn!(
                             worker_id = %worker.id,
                             limit_bytes = MAX_WAITING_REGISTRATION_BYTES,
-                            "Registrations queued before the worker name was granted passed the limit; closing the connection (worker_name_conflict: wait)"
+                            "Registrations queued before worker admission passed the limit; closing the connection"
                         );
                         // Frees the queue and swallows what follows. Ending the
                         // session runs its cleanup, which ends the wait.
@@ -2973,6 +2968,22 @@ impl Engine {
         let idle =
             (config.idle_timeout_ms > 0).then(|| Duration::from_millis(config.idle_timeout_ms));
 
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut declared = headers
+            .get_all(iii_sdk::protocol::WORKER_NAMESPACE_HEADER)
+            .iter();
+        let handshake_namespace = declared
+            .next()
+            .map(|header| {
+                anyhow::ensure!(
+                    declared.next().is_none(),
+                    "duplicate worker namespace header"
+                );
+                let ns = String::from_utf8(URL_SAFE_NO_PAD.decode(header.as_bytes())?)?;
+                anyhow::ensure!(!ns.trim().is_empty(), "empty worker namespace header");
+                Ok::<_, anyhow::Error>(Arc::<str>::from(ns))
+            })
+            .transpose()?;
         let session =
             match rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers)
                 .await
@@ -2991,8 +3002,28 @@ impl Engine {
                 }
             };
 
+        // A reattach can retire the previous socket. Check the new declaration
+        // before admitting any frames, using this socket's authenticated session.
+        if let Some(ns) = &handshake_namespace
+            && !session.namespaces.is_empty()
+            && !session.namespaces.contains_key(ns.as_ref())
+        {
+            let rejected = Message::RegistrationRejected {
+                code: NAMESPACE_FORBIDDEN.to_owned(),
+                namespace: ns.to_string(),
+                worker_name: None,
+                function_id: None,
+                owner_worker_id: String::new(),
+            };
+            ws_tx
+                .send(WsMessage::Text(serde_json::to_string(&rejected)?.into()))
+                .await?;
+            ws_tx.send(WsMessage::Close(None)).await?;
+            return Ok(());
+        }
         let (tx, mut rx) = mpsc::channel::<Outbound>(64);
         let mut worker = WorkerConnection::with_session(tx.clone(), session);
+        worker.handshake_namespace = handshake_namespace;
         worker.activity = ws_rx.activity();
         let writer_worker = worker.clone();
         let writer_engine = self.clone();
