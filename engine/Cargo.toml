@@ -164,7 +164,7 @@ jsonschema = { version = "0.47", default-features = false }
 inventory = "0.3"
 rand = "0.8"
 rkyv = "0.8.12"
-nix = { version = "0.30.1", features = ["signal", "process", "term"] }
+nix = { version = "0.30.1", features = ["signal", "process", "term", "hostname"] }
 libc = "0.2"
 winapi = { version = "0.3.9", features = ["minwindef", "wincon", "winbase", "consoleapi", "handleapi"] }
 dirs = "6"

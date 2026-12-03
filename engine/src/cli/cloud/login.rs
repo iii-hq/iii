@@ -53,10 +53,17 @@ fn session_token(body: &Value) -> Result<String, CliError> {
         .ok_or_else(|| CliError::failed("iii cloud did not send a session: run `iii login` again"))
 }
 
+/// The session's name in the console's Sessions: the machine's hostname (shells do not export
+/// `HOSTNAME`, so it is asked of the system).
 fn device_name() -> String {
-    let host = ["HOSTNAME", "COMPUTERNAME"]
-        .iter()
-        .find_map(|v| std::env::var(v).ok().filter(|h| !h.trim().is_empty()))
+    #[cfg(unix)]
+    let host = nix::unistd::gethostname()
+        .ok()
+        .and_then(|h| h.into_string().ok());
+    #[cfg(not(unix))]
+    let host = std::env::var("COMPUTERNAME").ok();
+    let host = host
+        .filter(|h| !h.trim().is_empty())
         .unwrap_or_else(|| "this machine".into());
     format!("iii CLI on {host}")
         .chars()
@@ -175,6 +182,15 @@ pub async fn run(cloud_url: &str) -> Result<i32, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_session_is_named_after_the_machine_without_hostname_in_the_env() {
+        temp_env::with_var_unset("HOSTNAME", || {
+            assert_ne!(device_name(), "iii CLI on this machine");
+            assert!(device_name().starts_with("iii CLI on "));
+        });
+    }
 
     #[test]
     fn only_an_app_session_token_is_saved() {
