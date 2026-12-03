@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import websockets
@@ -72,3 +74,32 @@ async def test_worker_upgrade_and_reconnect_order(monkeypatch):
         finally:
             release.set()
             await asyncio.to_thread(client.shutdown)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_metadata_write_closes_unpublished_socket(monkeypatch):
+    started = asyncio.Event()
+    socket = AsyncMock()
+    sdk = III.__new__(III)
+    sdk._address = "ws://engine.test"
+    sdk._ws = None
+    sdk._worker_id = None
+    sdk._connection_epoch = 0
+    sdk._observe_sent = set()
+    sdk._options = SimpleNamespace(headers=None)
+    sdk._get_worker_metadata = lambda: {"namespace": "orders"}
+    monkeypatch.setattr(websockets, "connect", AsyncMock(return_value=socket))
+
+    async def blocked_announcement(ws, metadata):
+        assert ws is socket
+        started.set()
+        await asyncio.Future()
+
+    sdk._register_worker_metadata = blocked_announcement
+    attempt = asyncio.create_task(sdk._do_connect())
+    await asyncio.wait_for(started.wait(), 2)
+    assert sdk._ws is None
+    attempt.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await attempt
+    socket.close.assert_awaited_once()

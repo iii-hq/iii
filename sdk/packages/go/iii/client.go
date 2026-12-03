@@ -132,6 +132,10 @@ type Client struct {
 	// replayed from the registries above. Mirrors the Node SDK's messagesToSend.
 	offline [][]byte
 
+	// Unpublished sockets stop immediately on shutdown; live sockets may still flush.
+	setupCtx  context.Context
+	stopSetup context.CancelFunc
+
 	// lifecycle
 	shutdown chan struct{}
 	shutOnce sync.Once
@@ -412,6 +416,7 @@ func New(url string, opts ...Option) *Client {
 		shutDone:          make(chan struct{}),
 		registeredSignal:  make(chan struct{}),
 	}
+	c.setupCtx, c.stopSetup = context.WithCancel(context.Background())
 	c.lifeCtx, c.lifeCancel = context.WithCancel(context.Background())
 	c.reporter = newReporter(c, defaultReporterLimits)
 	// A stream received outside any call binds to the only client alive (streams.go).
@@ -1227,58 +1232,11 @@ func (c *Client) runConnection() (bool, error) {
 	connCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	const namespaceHeader = "X-Iii-Worker-Namespace"
-	headers := handshakeHeaders(c.headers).Clone()
-	for name := range headers {
-		if strings.EqualFold(name, namespaceHeader) {
-			delete(headers, name)
-		}
-	}
-	if c.namespace != "" {
-		if headers == nil {
-			headers = make(http.Header)
-		}
-		headers.Set(namespaceHeader, base64.RawURLEncoding.EncodeToString([]byte(c.namespace)))
-	}
-	conn, _, err := websocket.Dial(connCtx, c.url, &websocket.DialOptions{HTTPHeader: headers})
+	conn, err := c.openWorkerSocket()
 	if err != nil {
-		// Treat dial failure as a reconnectable error unless we're shutting down.
-		select {
-		case <-c.shutdown:
+		if c.setupCtx.Err() != nil {
 			return false, nil
-		default:
-			return false, err
 		}
-	}
-	// Bound inbound main-protocol messages consistently with the engine message limit.
-	conn.SetReadLimit(maxJSONMessageBytes)
-
-	// Reconnect: present the previous engine-assigned identity as the very
-	// first frame (written directly here, before the writer goroutine,
-	// StateConnected, or onConnect expose this socket to any other traffic),
-	// so the engine retires the old connection before anything can hit its
-	// stale registrations. The token proves we ARE that worker (ids alone
-	// are publicly listable).
-	c.mu.Lock()
-	prevWorkerID, prevToken := c.workerID, c.reattachToken
-	c.mu.Unlock()
-	if prevWorkerID != "" {
-		frame, merr := prepareJSON(&ReattachMessage{
-			PreviousWorkerID: prevWorkerID,
-			ReattachToken:    prevToken,
-		})
-		if merr == nil {
-			merr = c.writeJSON(connCtx, conn, frame)
-		}
-		if merr != nil {
-			_ = conn.CloseNow()
-			return false, merr
-		}
-	}
-
-	// Write identity on this socket before publishing it or starting its writer.
-	if err := c.writeWorkerMetadata(connCtx, conn); err != nil {
-		_ = conn.CloseNow()
 		return false, err
 	}
 	// A reply channel owned by THIS connection. Connection-scoped replies go here so they
@@ -1288,11 +1246,15 @@ func (c *Client) runConnection() (bool, error) {
 	replyQueued := new(atomic.Int64)
 	replySenders := new(sync.WaitGroup)
 	c.mu.Lock()
+	if c.terminating {
+		c.mu.Unlock()
+		_ = conn.CloseNow()
+		return false, nil
+	}
 	c.epoch++
 	epoch := c.epoch
 	c.registeredOnConnection = false
 	c.observeSent = nil
-	c.mu.Unlock()
 	c.replyMu.Lock()
 	c.reply = reply
 	c.replyEpoch = epoch
@@ -1300,8 +1262,6 @@ func (c *Client) runConnection() (bool, error) {
 	c.replyQueued = replyQueued
 	c.replySenders = replySenders
 	c.replyMu.Unlock()
-
-	c.mu.Lock()
 	c.conn = conn
 	c.connCancel = cancel
 	c.setStateLocked(StateConnected)
@@ -1319,7 +1279,7 @@ func (c *Client) runConnection() (bool, error) {
 	c.connOnce.Do(func() { close(c.connected) })
 
 	// Replay registrations and flush the offline buffer.
-	c.onConnect()
+	c.onConnect(writerDone)
 
 	// Read loop runs until the socket errors or closes.
 	readErr := c.readLoop(connCtx, conn)
@@ -1363,6 +1323,63 @@ func (c *Client) runConnection() (bool, error) {
 	}
 }
 
+// openWorkerSocket bounds the upgrade and both identity writes together. Its
+// deadline does not apply to the established socket or its graceful shutdown.
+func (c *Client) openWorkerSocket() (*websocket.Conn, error) {
+	const setupTimeout = 10 * time.Second
+	ctx, cancel := context.WithTimeout(c.setupCtx, setupTimeout)
+	defer cancel()
+	const namespaceHeader = "X-Iii-Worker-Namespace"
+	headers := handshakeHeaders(c.headers).Clone()
+	for name := range headers {
+		if strings.EqualFold(name, namespaceHeader) {
+			delete(headers, name)
+		}
+	}
+	if c.namespace != "" {
+		if headers == nil {
+			headers = make(http.Header)
+		}
+		headers.Set(namespaceHeader, base64.RawURLEncoding.EncodeToString([]byte(c.namespace)))
+	}
+	conn, _, err := websocket.Dial(ctx, c.url, &websocket.DialOptions{HTTPHeader: headers})
+	if err != nil {
+		return nil, err
+	}
+	// Bound inbound main-protocol messages consistently with the engine message limit.
+	conn.SetReadLimit(maxJSONMessageBytes)
+
+	// Reconnect: present the previous engine-assigned identity as the very
+	// first frame (written directly here, before the writer goroutine,
+	// StateConnected, or onConnect expose this socket to any other traffic),
+	// so the engine retires the old connection before anything can hit its
+	// stale registrations. The token proves we ARE that worker (ids alone
+	// are publicly listable).
+	c.mu.Lock()
+	prevWorkerID, prevToken := c.workerID, c.reattachToken
+	c.mu.Unlock()
+	if prevWorkerID != "" {
+		frame, merr := prepareJSON(&ReattachMessage{
+			PreviousWorkerID: prevWorkerID,
+			ReattachToken:    prevToken,
+		})
+		if merr == nil {
+			merr = c.writeJSON(ctx, conn, frame)
+		}
+		if merr != nil {
+			_ = conn.CloseNow()
+			return nil, merr
+		}
+	}
+
+	// Write identity on this socket before publishing it or starting its writer.
+	if err := c.writeWorkerMetadata(ctx, conn); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	return conn, nil
+}
+
 // keepaliveLoop prevents an otherwise idle worker connection from being retired by
 // proxies and detects half-open sockets. Ping waits for the read loop to observe the
 // matching pong; a timeout closes the socket so the supervisor reconnects.
@@ -1392,7 +1409,7 @@ func (c *Client) keepaliveLoop(ctx context.Context, conn *websocket.Conn, done c
 // the engine expects: functions, then the offline buffer. Functions
 // that need observe.v2 wait for WorkerRegistered (onWorkerRegistered), which says
 // whether this engine has it.
-func (c *Client) onConnect() {
+func (c *Client) onConnect(writerDone <-chan struct{}) {
 	c.mu.Lock()
 	var frames [][]byte
 	for _, fn := range c.functions {
@@ -1406,6 +1423,7 @@ func (c *Client) onConnect() {
 	// Drain the offline buffer after registrations. Observe-family frames wait for
 	// WorkerRegistered, which says whether this engine supports observe: observes are
 	// replayed from the registry then, and unobserves sent only if it does.
+	registrationCount := len(frames)
 	for _, f := range c.offline {
 		if family, unobserveID := isObserveFrame(f); family {
 			if unobserveID != "" {
@@ -1418,7 +1436,7 @@ func (c *Client) onConnect() {
 	c.offline = nil
 	c.mu.Unlock()
 
-	for _, f := range frames {
+	for i, f := range frames {
 		checked, err := prepareFrame(f)
 		if err != nil {
 			c.rejectFrame(f, err)
@@ -1427,6 +1445,13 @@ func (c *Client) onConnect() {
 		f = checked
 		select {
 		case c.outbound <- f:
+		case <-writerDone:
+			// Registrations replay from the registry. Keep only the offline
+			// calls that were never handed to this or any other writer.
+			c.mu.Lock()
+			c.offline = append(frames[max(i, registrationCount):], c.offline...)
+			c.mu.Unlock()
+			return
 		case <-c.shutdown:
 			return
 		}
@@ -2042,6 +2067,7 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 	defer close(c.shutDone)
 	c.mu.Lock()
 	c.terminating = true
+	c.stopSetup()
 	removeMarker := c.removeMarker
 	c.mu.Unlock()
 	if removeMarker != nil {

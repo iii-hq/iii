@@ -910,6 +910,15 @@ class III:
             )
             log.info(f"Connected to {self._address}")
             await self._on_connected(ws, metadata)
+        except asyncio.CancelledError:
+            # Shutdown closes the published connection. Before publication only
+            # this attempt owns the socket, including while its writes are blocked.
+            if ws is not None and self._ws is not ws:
+                try:
+                    await ws.close()
+                except Exception as close_error:
+                    log.debug(f"Closing the cancelled socket raised: {close_error!r}")
+            raise
         except Exception as e:
             # Catch everything: a connect-time failure must never kill the
             # reconnect loop. Enumerating exception types here has failed
