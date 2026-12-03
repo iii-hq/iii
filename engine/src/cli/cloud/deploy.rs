@@ -913,7 +913,9 @@ fn conclude(out: &Out, d: &Value, number: u64, url: &str, confirmed: bool) -> i3
     };
     let next = match text(error, "action") {
         Some(action) => format!("  {action}"),
-        // Resources waiting for approval, not blocking plan issues: --confirm approves them.
+        // Blocking plan issues (an error with its code): --confirm can't approve them.
+        None if code == 3 && error.is_some() => "  See the plan in the console:".to_owned(),
+        // Resources waiting for approval: --confirm approves them.
         None if code == 3 && !confirmed => {
             "  Approve it in the console, or run again with --confirm:".to_owned()
         }
