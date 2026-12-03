@@ -103,8 +103,8 @@ test('join: a new address gets a confirmation link to the confirm page, and noth
   expect(send.to).toBe('ada@example.com')
   expect(send.subject).toBe(config.confirmation.subject)
   expect(send.template.id).toBe('confirm-cloud-beta')
-  // The confirmation carries the link only: no name an attacker could choose.
-  expect(Object.keys(send.template.variables)).toEqual(['CONFIRM_URL'])
+  // It greets with the first name, like the thank-you.
+  expect(send.template.variables.NAME).toBe('Ada')
   expect(send.template.variables.CONFIRM_URL).toStartWith('https://iii.dev/cloud-beta-confirm#token=')
 })
 
@@ -156,13 +156,14 @@ test('a one-word name has no last name, and none is sent', async () => {
   })
 })
 
-test('the name is optional: without one, the thank-you says "Hey there" and the contact has no name', async () => {
+test('the name is optional: without one, both emails say "Hey there" and the contact has no name', async () => {
   for (const name of [undefined, '', '   ']) {
     const resend = fakeResend()
     const { join, confirm } = createCloudBeta(config, resend.fetch)
     expect((await join(post({ name, email: 'grace@example.com' }))).status_code).toBe(200)
     expect((await confirm(post({ token: sentToken(resend.calls) }))).status_code).toBe(200)
-    const thanks = resend.calls.filter((c) => c.path === '/emails').at(-1)
+    const [confirmation, thanks] = resend.calls.filter((c) => c.path === '/emails')
+    expect((confirmation.body?.template as { variables: { NAME: string } }).variables.NAME).toBe('there')
     expect(thanks?.body?.template).toEqual({ id: 'cloud-beta-welcome', variables: { NAME: 'there' } })
     expect(resend.calls.at(-1)?.body).toEqual({
       email: 'grace@example.com',
