@@ -55,12 +55,11 @@ The same worker runs the waitlist of [iii.dev/cloud-beta](https://iii.dev/cloud-
 1. `cloud-beta::join`, `POST /api/subscribe/cloud-beta` with
    `{"name": "Ada Lovelace", "email": "..."}`. `name` is the full name and optional: its first word
    becomes Resend's `first_name` and the rest `last_name`; without one, the contact has no name and
-   the thank-you opens "Hey there,":
+   both emails open "Hey there,":
    - Already in the beta segment: nothing is sent.
    - Otherwise: emails a confirmation link (template `CLOUD_BETA_CONFIRM_TEMPLATE_ID`, which reads it from `{{{CONFIRM_URL}}}`):
-     `SITE_URL/cloud-beta-confirm#token=…`. The token seals the address and the name; nothing is
-     stored, and the confirmation email doesn't carry the name, so the form can't put chosen text in
-     front of someone else's inbox.
+     `SITE_URL/cloud-beta-confirm#token=…`, greeting `{{{NAME}}}` like the thank-you. The token
+     seals the address and the name; nothing is stored.
 2. `cloud-beta::confirm`, `POST /api/subscribe/cloud-beta/confirm` with `{"token": "..."}`, from the
    Confirm button of that page: sends the thank-you (template `CLOUD_BETA_TEMPLATE_ID`, greeting
    `{{{NAME}}}`, HTML-escaped, once per address via `Idempotency-Key`), then creates the contact in
@@ -85,7 +84,7 @@ variable the worker sends it:
 
 | Template | Variable |
 | --- | --- |
-| Confirmation (`CLOUD_BETA_CONFIRM_TEMPLATE_ID`) | `CONFIRM_URL`, the link to confirm |
+| Confirmation (`CLOUD_BETA_CONFIRM_TEMPLATE_ID`) | `CONFIRM_URL`, the link to confirm; `NAME`, the first name or `there` |
 | Thank-you (`CLOUD_BETA_TEMPLATE_ID`) | `NAME`, the first name or `there` |
 
 ## Configuration

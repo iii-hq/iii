@@ -15,9 +15,10 @@
 // that unsubscribed from iii's emails stays unsubscribed when it joins: the
 // signup asks for the beta, not for the updates it turned off.
 //
-// The name rides in the sealed token and reaches Resend only on confirmation.
-// The confirmation email doesn't carry it, so the form can't be used to put
-// arbitrary text in front of someone else's inbox.
+// The name rides in the sealed token and reaches the contact only on
+// confirmation. Both emails greet with it ("Hey Ada,", or "Hey there," without
+// one). A name may hold no `<`, `>`, control characters or `://` and is
+// HTML-escaped, so the form can't put a link or markup in someone's inbox.
 
 import {
   type Contact,
@@ -45,8 +46,8 @@ export type Config = {
    */
   welcome: { templateId: string; subject: string }
   /**
-   * The confirmation email. Its template reads the link from the `CONFIRM_URL` variable; `url` is
-   * the page that confirms (the token is added as `#token=`).
+   * The confirmation email. Its template reads the link from the `CONFIRM_URL` variable and greets with
+   * `NAME`, like the thank-you; `url` is the page that confirms (the token is added as `#token=`).
    */
   confirmation: { templateId: string; subject: string; url: string; ttlMs?: number }
   allowedOrigins: string[]
@@ -88,6 +89,11 @@ function escapeHtml(text: string): string {
     /[&<>"']/g,
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string,
   )
+}
+
+/** The `NAME` both emails greet with: the first name, HTML-escaped, or `there` ("Hey there,"). */
+function greeting(firstName: string): string {
+  return firstName ? escapeHtml(firstName) : 'there'
 }
 
 function openPending(fields: Record<string, unknown> | null): Pending | null {
@@ -159,7 +165,7 @@ export function createCloudBeta(
           subject: config.confirmation.subject,
           template: {
             id: config.confirmation.templateId,
-            variables: { CONFIRM_URL: `${config.confirmation.url}#token=${token}` },
+            variables: { CONFIRM_URL: `${config.confirmation.url}#token=${token}`, NAME: greeting(firstName) },
           },
         }),
         'send confirmation',
@@ -202,7 +208,7 @@ export function createCloudBeta(
             subject: config.welcome.subject,
             template: {
               id: config.welcome.templateId,
-              variables: { NAME: firstName ? escapeHtml(firstName) : 'there' },
+              variables: { NAME: greeting(firstName) },
             },
           },
           { 'idempotency-key': onceKey('cloud-beta-welcome', email) },
