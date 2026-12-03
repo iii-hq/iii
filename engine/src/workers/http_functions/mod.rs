@@ -37,13 +37,6 @@ pub(crate) const REGISTRATION_ENTRY: &str = "HttpInvocationConfig";
 
 type HandlerFuture = Pin<Box<dyn Future<Output = FunctionResult<Option<Value>, ErrorBody>> + Send>>;
 
-/// A validated endpoint. Publishing it does not suspend between the ownership
-/// claim and recording the id for connection cleanup.
-pub(crate) struct PreparedHttpFunction {
-    config: HttpFunctionConfig,
-    auth: Option<HttpAuth>,
-}
-
 #[derive(Clone)]
 pub struct HttpFunctionsWorker {
     engine: Arc<Engine>,
@@ -129,15 +122,6 @@ impl HttpFunctionsWorker {
         namespace: &str,
         config: HttpFunctionConfig,
     ) -> Result<(), ErrorBody> {
-        let prepared = self.prepare_http_function(config).await?;
-        self.publish_http_function(namespace, prepared);
-        Ok(())
-    }
-
-    pub(crate) async fn prepare_http_function(
-        &self,
-        config: HttpFunctionConfig,
-    ) -> Result<PreparedHttpFunction, ErrorBody> {
         self.http_invoker
             .url_validator()
             .validate(&config.url)
@@ -150,11 +134,6 @@ impl HttpFunctionsWorker {
 
         let auth = config.auth.as_ref().map(resolve_auth_ref).transpose()?;
 
-        Ok(PreparedHttpFunction { config, auth })
-    }
-
-    pub(crate) fn publish_http_function(&self, namespace: &str, prepared: PreparedHttpFunction) {
-        let PreparedHttpFunction { config, auth } = prepared;
         let handler = self.create_handler_wrapper(config.clone(), auth);
 
         self.engine.register_function_handler_ns(
@@ -173,6 +152,8 @@ impl HttpFunctionsWorker {
             (namespace.to_string(), config.function_path.clone()),
             config,
         );
+
+        Ok(())
     }
 
     /// Removes an HTTP-invocation function from `namespace`. Must be given the

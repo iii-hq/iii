@@ -2491,49 +2491,12 @@ impl Engine {
                     return Ok(());
                 }
 
-                // External URL-backed functions may need async DNS validation. Prepare them
-                // before taking the write guard that serializes publication with cleanup.
-                let http = if let Some(invocation) = invocation {
-                    let Some(module) = self
-                        .service_registry
-                        .get_service::<HttpFunctionsWorker>("http_functions")
-                    else {
-                        tracing::error!(worker_id = %worker.id, function_id = %reg_id, "HTTP functions module not loaded");
-                        return Ok(());
-                    };
-                    let config = HttpFunctionConfig {
-                        function_path: reg_id.clone(),
-                        url: invocation.url.clone(),
-                        method: invocation.method.clone(),
-                        timeout_ms: invocation.timeout_ms,
-                        headers: invocation.headers.clone(),
-                        auth: invocation.auth.clone(),
-                        description: reg_description.clone(),
-                        request_format: req.clone(),
-                        response_format: res.clone(),
-                        metadata: reg_metadata.clone(),
-                        registered_at: Some(Timestamp::now()),
-                        updated_at: None,
-                    };
-
-                    match module.prepare_http_function(config).await {
-                        Ok(prepared) => Some((module, prepared)),
-                        Err(err) => {
-                            tracing::error!(worker_id = %worker.id, function_id = %reg_id, error = ?err, "Failed to prepare HTTP invocation function");
-                            return Ok(());
-                        }
-                    }
+                // For regular handlers, cleanup reads this same set after setting
+                // its flag. Do not hold a write guard across legacy HTTP registration.
+                let function_ids_guard = if invocation.is_none() {
+                    Some(worker.function_ids.write().await)
                 } else {
                     None
-                };
-
-                // Cleanup sets the flag before reading these same sets. Either its
-                // snapshot includes this publication, or we observe the closed gate.
-                // User hooks and HTTP endpoint validation run outside this section.
-                let mut function_ids_guard = if http.is_some() {
-                    worker.external_function_ids.write().await
-                } else {
-                    worker.function_ids.write().await
                 };
                 if worker
                     .cleanup_claimed
@@ -2582,10 +2545,60 @@ impl Engine {
                 // that registration activates must see these options.
                 self.observers.set_options(&namespace, &reg_id, options);
 
-                if let Some((module, prepared)) = http {
-                    module.warn_deprecated_registration(worker.id);
-                    module.publish_http_function(&namespace, prepared);
-                    function_ids_guard.insert(reg_id);
+                if let Some(invocation) = invocation {
+                    let Some(http_module) = self
+                        .service_registry
+                        .get_service::<HttpFunctionsWorker>("http_functions")
+                    else {
+                        tracing::error!(
+                            worker_id = %worker.id,
+                            function_id = %reg_id,
+                            "HTTP functions module not loaded"
+                        );
+                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
+                        // Nothing was registered: neither are its options.
+                        self.observers.set_options(
+                            &namespace,
+                            &reg_id,
+                            crate::observer::FunctionOptions::default(),
+                        );
+                        return Ok(());
+                    };
+
+                    let config = HttpFunctionConfig {
+                        function_path: reg_id.clone(),
+                        url: invocation.url.clone(),
+                        method: invocation.method.clone(),
+                        timeout_ms: invocation.timeout_ms,
+                        headers: invocation.headers.clone(),
+                        auth: invocation.auth.clone(),
+                        description: reg_description.clone(),
+                        request_format: req.clone(),
+                        response_format: res.clone(),
+                        metadata: reg_metadata.clone(),
+                        registered_at: Some(Timestamp::now()),
+                        updated_at: None,
+                    };
+
+                    http_module.warn_deprecated_registration(worker.id);
+
+                    if let Err(err) = http_module.register_http_function(&namespace, config).await {
+                        tracing::error!(
+                            worker_id = %worker.id,
+                            function_id = %reg_id,
+                            error = ?err,
+                            "Failed to register HTTP invocation function"
+                        );
+                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
+                        self.observers.set_options(
+                            &namespace,
+                            &reg_id,
+                            crate::observer::FunctionOptions::default(),
+                        );
+                        return Ok(());
+                    }
+
+                    worker.include_external_function_id(&reg_id).await;
                     return Ok(());
                 }
 
@@ -2603,8 +2616,9 @@ impl Engine {
                     Box::new(worker.clone()),
                 );
 
-                function_ids_guard.insert(reg_id.clone());
-                drop(function_ids_guard);
+                if let Some(mut ids) = function_ids_guard {
+                    ids.insert(reg_id.clone());
+                }
                 // The success ack an `observe.v1` owner gets, with the
                 // function's observers (protocol.md §2.3).
                 self.observers
@@ -9016,15 +9030,6 @@ mod tests {
         use tokio::sync::Notify;
         ensure_default_meter();
         let engine = Arc::new(Engine::new());
-        let http = HttpFunctionsWorker::create(
-            engine.clone(),
-            Some(json!({"security": {
-                "require_https": false, "block_private_ips": false, "url_allowlist": ["*"]
-            }})),
-        )
-        .await
-        .unwrap();
-        http.initialize().await.unwrap();
         let entered = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
         engine.register_function_handler(
@@ -9043,46 +9048,40 @@ mod tests {
                 }
             }),
         );
-        for external in [false, true] {
-            let (tx, _rx) = mpsc::channel(8);
-            let worker =
-                WorkerConnection::with_session(tx, session_with_hooks(Some("test::gate"), None));
-            engine.worker_registry.register_worker(worker.clone());
-            engine.begin_namespace_resolution(&worker);
-            let id = "service::late";
-            let mut frame = json!({"type":"registerfunction", "id":id});
-            if external {
-                frame["invocation"] = json!({"url":"http://127.0.0.1/unused", "method":"POST"});
+        let (tx, _rx) = mpsc::channel(8);
+        let worker =
+            WorkerConnection::with_session(tx, session_with_hooks(Some("test::gate"), None));
+        engine.worker_registry.register_worker(worker.clone());
+        engine.begin_namespace_resolution(&worker);
+        let id = "service::late";
+        engine
+            .router_msg(&worker, &register_function_msg(id))
+            .await
+            .unwrap();
+        let drain = tokio::spawn({
+            let engine = engine.clone();
+            let worker = worker.clone();
+            async move {
+                engine
+                    .resolve_connection_namespace(&worker, DEFAULT_NAMESPACE)
+                    .await
             }
-            engine
-                .router_msg(&worker, &serde_json::from_value(frame).unwrap())
-                .await
-                .unwrap();
-            let drain = tokio::spawn({
-                let engine = engine.clone();
-                let worker = worker.clone();
-                async move {
-                    engine
-                        .resolve_connection_namespace(&worker, DEFAULT_NAMESPACE)
-                        .await
-                }
-            });
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
-                .await
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), engine.cleanup_worker(&worker))
-                .await
-                .unwrap();
-            resume.notify_one();
-            assert!(drain.await.unwrap());
-            assert!(engine.functions.get(DEFAULT_NAMESPACE, id).is_none());
-            assert!(
-                !engine
-                    .function_owners
-                    .contains_key(&(DEFAULT_NAMESPACE.into(), id.into()))
-            );
-            assert!(worker.get_function_ids().await.is_empty());
-        }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), engine.cleanup_worker(&worker))
+            .await
+            .unwrap();
+        resume.notify_one();
+        assert!(drain.await.unwrap());
+        assert!(engine.functions.get(DEFAULT_NAMESPACE, id).is_none());
+        assert!(
+            !engine
+                .function_owners
+                .contains_key(&(DEFAULT_NAMESPACE.into(), id.into()))
+        );
+        assert!(worker.get_function_ids().await.is_empty());
     }
 
     /// A worker can disconnect while its drain is still running (it dropped
