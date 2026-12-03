@@ -20,6 +20,7 @@ use iii_compose::{ComposeFile, WorkerSource};
 use semver::Version;
 use serde_yaml::Value;
 
+use super::cloud::BuiltFrom;
 pub use super::cloud::CliError;
 use publish::Registry;
 
@@ -97,6 +98,18 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
             Some(registry) => registry,
             None => Registry::from_env()?,
         };
+        // Nothing of an earlier publish stays: both files are written together, at the end.
+        let cloud_dir = compose.base_dir.join(".iii/cloud");
+        match std::fs::remove_dir_all(&cloud_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(CliError::failed(format!(
+                    "cannot clear {}: {e}",
+                    cloud_dir.display()
+                )));
+            }
+        }
         Some((registry.scope().await?, registry))
     } else {
         None
@@ -105,6 +118,7 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
     let mut published = BTreeMap::new();
     for (key, dir) in &containers {
         let run = compose.containers[key].scripts.run.clone();
+        let image = compose.containers[key].base_image.clone();
         let fail = |e: CliError| CliError {
             code: e.code,
             message: format!("{key}: {}", e.message),
@@ -121,14 +135,15 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
             None => key.clone(),
         };
         // Refused before the build runs: a Go or Rust container, a manifest that is no bundle.
-        bundle::manifest_for(dir, &name, run.as_deref()).map_err(fail)?;
+        bundle::manifest_for(dir, &name, run.as_deref(), image.as_deref()).map_err(fail)?;
         if compose.containers[key].scripts.build_command().is_some() {
             println!("{key}  running scripts.build");
             iii_compose::run_host_build(&compose, key)
                 .await
                 .map_err(|e| CliError::failed(format!("{key}: {e}")))?;
         }
-        let (manifest, added) = bundle::manifest_for(dir, &name, run.as_deref()).map_err(fail)?;
+        let (manifest, added) =
+            bundle::manifest_for(dir, &name, run.as_deref(), image.as_deref()).map_err(fail)?;
         if let Some(install) = &added {
             println!(
                 "{key}  iii cloud will run `{install}` once per version (added to the bundle's manifest)"
@@ -204,9 +219,12 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 }
 
 /// The compose file with each published `path://` container a `package://` one at its exact
-/// version and no `scripts.build`; every other field is kept.
+/// version, without `scripts.build`, `scripts.run` and `runtime` (iii cloud refuses all three on a
+/// package: the bundle's manifest carries the start command and the base image); every other
+/// field is kept.
 fn publish_compose(
     text: &str,
+    built: &BuiltFrom,
     published: &BTreeMap<String, (String, String)>,
 ) -> Result<String, CliError> {
     let mut doc: Value = serde_yaml::from_str(text)
@@ -217,8 +235,10 @@ fn publish_compose(
             .ok_or_else(|| CliError::failed(format!("{key} is not in the compose file")))?;
         container.insert("worker".into(), format!("package://{name}").into());
         container.insert("version".into(), version.as_str().into());
+        container.remove("runtime");
         if let Some(scripts) = container.get_mut("scripts").and_then(Value::as_mapping_mut) {
             scripts.remove("build");
+            scripts.remove("run");
             if scripts.is_empty() {
                 container.remove("scripts");
             }
@@ -226,7 +246,8 @@ fn publish_compose(
     }
     let body = serde_yaml::to_string(&doc).map_err(|e| CliError::failed(e.to_string()))?;
     Ok(format!(
-        "# Written by `iii build --publish`: iii cloud deploys this file with its lock. Edit the compose file instead.\n{body}"
+        "# Written by `iii build --publish`: iii cloud deploys this file with its lock. Edit the compose file instead.\n{}{body}",
+        built.header()
     ))
 }
 
@@ -235,23 +256,45 @@ async fn write_cloud_files(
     compose: &ComposeFile,
     published: BTreeMap<String, Published>,
 ) -> Result<(), CliError> {
+    let source = Path::new(compose.path.file_name().unwrap_or_default());
+    let built = BuiltFrom::of(&compose.base_dir, source)?;
     let names = published
         .iter()
         .map(|(k, p)| (k.clone(), (p.name.clone(), p.version.to_string())))
         .collect();
     let out = compose.base_dir.join(".iii/cloud/worker-compose.yaml");
-    write(&out, publish_compose(text, &names)?.as_bytes())?;
+    write(&out, publish_compose(text, &built, &names)?.as_bytes())?;
+    let result = lock_cloud(compose, &out, published).await;
+    if result.is_err() {
+        // Never leave a compose without its lock.
+        let _ = std::fs::remove_dir_all(compose.base_dir.join(".iii/cloud"));
+    }
+    result?;
+    println!(".iii/cloud/worker-compose.yaml and .lock written");
+    Ok(())
+}
+
+/// The cloud lock starts as the project's own, so the other packages keep the versions that
+/// were tested; the published containers are pinned on top of it.
+async fn lock_cloud(
+    compose: &ComposeFile,
+    out: &Path,
+    published: BTreeMap<String, Published>,
+) -> Result<(), CliError> {
     let mut cloud =
-        ComposeFile::load(&out).map_err(|e| CliError::failed(format!("{}: {e}", out.display())))?;
+        ComposeFile::load(out).map_err(|e| CliError::failed(format!("{}: {e}", out.display())))?;
+    let source_lock = compose.path.with_extension("lock");
+    if source_lock.is_file() {
+        std::fs::copy(&source_lock, out.with_extension("lock"))
+            .map_err(|e| CliError::failed(format!("cannot copy {}: {e}", source_lock.display())))?;
+    }
     let resolved = published
         .into_iter()
         .map(|(k, p)| (k, p.resolved))
         .collect();
     iii_compose::lock_published(&mut cloud, resolved)
         .await
-        .map_err(|e| CliError::failed(format!("cannot lock {}: {e}", out.display())))?;
-    println!(".iii/cloud/worker-compose.yaml and .lock written");
-    Ok(())
+        .map_err(|e| CliError::failed(format!("cannot lock {}: {e}", out.display())))
 }
 
 #[cfg(test)]
@@ -269,6 +312,8 @@ containers:
     scripts:
       build: pnpm build
       run: node dist/index.js
+    runtime:
+      base_image: node:22-slim
     environment:
       LOG: debug
     restart: always
@@ -284,13 +329,20 @@ containers:
             "orders".to_string(),
             ("@acme/orders".to_string(), "1.4.1".to_string()),
         )]);
-        let out = publish_compose(text, &published).unwrap();
+        let built = BuiltFrom {
+            source: "worker-compose.yaml".into(),
+            compose_sha256: "aa".into(),
+            lock_sha256: "none".into(),
+            commit: None,
+        };
+        let out = publish_compose(text, &built, &published).unwrap();
         let doc: Value = serde_yaml::from_str(&out).unwrap();
         let orders = &doc["containers"]["orders"];
         assert_eq!(orders["worker"], Value::from("package://@acme/orders"));
         assert_eq!(orders["version"], Value::from("1.4.1"));
         assert!(orders["scripts"].get("build").is_none());
-        assert_eq!(orders["scripts"]["run"], Value::from("node dist/index.js"));
+        // iii cloud refuses a run and a runtime on a package.
+        assert!(orders.get("scripts").is_none() && orders.get("runtime").is_none());
         assert_eq!(orders["environment"]["LOG"], Value::from("debug"));
         assert_eq!(orders["restart"], Value::from("always"));
         // Containers that were not published stay as written.
@@ -304,6 +356,7 @@ containers:
         );
         assert!(doc["engine"].get("workers").is_some());
         assert!(out.starts_with("# Written by `iii build --publish`"));
+        assert_eq!(BuiltFrom::parse(&out), Some(built));
     }
 
     #[test]
@@ -454,6 +507,70 @@ containers:
             requests
                 .iter()
                 .all(|r| r.url.path() != "/publish" && !r.url.path().ends_with("/releases"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cloud_lock_keeps_the_projects_locked_versions_and_a_publish_clears_stale_files() {
+        let dir = project();
+        let server = registry(Json::Null, "").await;
+        build(
+            &args(&dir, true),
+            Some(Registry::new(&server.uri(), "wk_1".into())),
+        )
+        .await
+        .unwrap();
+        // The project's own lock pins `extra` at a URL the registry would never answer.
+        let lock: serde_yaml::Value = serde_yaml::from_str(
+            &std::fs::read_to_string(dir.path().join(".iii/cloud/worker-compose.lock")).unwrap(),
+        )
+        .unwrap();
+        let mut entry = lock["containers"]["orders"].clone();
+        entry["worker"] = "package://@acme/extra".into();
+        entry["requested"] = "1.0.0".into();
+        entry["resolved"]["name"] = "@acme/extra".into();
+        entry["resolved"]["version"] = "1.0.0".into();
+        let pinned = serde_yaml::to_string(&entry)
+            .unwrap()
+            .replace("orders.tar.gz", "pinned.tar.gz");
+        let project_lock = format!(
+            "version: 1\ncontainers:\n  extra:\n{}",
+            pinned
+                .lines()
+                .map(|l| format!("    {l}\n"))
+                .collect::<String>()
+        );
+        std::fs::write(dir.path().join("worker-compose.lock"), &project_lock).unwrap();
+        let compose = std::fs::read_to_string(dir.path().join("worker-compose.yaml")).unwrap();
+        std::fs::write(
+            dir.path().join("worker-compose.yaml"),
+            format!("{compose}  extra:\n    worker: package://@acme/extra\n    version: 1.0.0\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".iii/cloud/stale.txt"), "old").unwrap();
+
+        let again = registry(Json::Null, "").await;
+        build(
+            &args(&dir, true),
+            Some(Registry::new(&again.uri(), "wk_1".into())),
+        )
+        .await
+        .unwrap();
+        assert!(!dir.path().join(".iii/cloud/stale.txt").exists());
+        let cloud =
+            std::fs::read_to_string(dir.path().join(".iii/cloud/worker-compose.lock")).unwrap();
+        assert!(cloud.contains("pinned.tar.gz"), "{cloud}");
+        assert!(
+            cloud.contains("https://cdn.example/orders.tar.gz"),
+            "{cloud}"
+        );
+        // The header ties the files to their source and to HEAD.
+        let header =
+            std::fs::read_to_string(dir.path().join(".iii/cloud/worker-compose.yaml")).unwrap();
+        let built = BuiltFrom::parse(&header).unwrap();
+        assert_eq!(
+            built,
+            BuiltFrom::of(dir.path(), Path::new("worker-compose.yaml")).unwrap()
         );
     }
 

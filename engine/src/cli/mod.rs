@@ -47,7 +47,10 @@ pub async fn handle_update(target: Option<&str>) -> i32 {
     update::print_retired_binaries_note();
 
     let results = match target {
-        Some("iii" | "iii-cli" | "self") => {
+        Some(name @ ("iii" | "iii-cli" | "self" | "cloud" | "iii-cloud")) => {
+            if name.contains("cloud") {
+                eprintln!("  iii cloud is part of iii now: updating iii itself.");
+            }
             // Self-update only ("iii-cli" accepted for backward compat)
             vec![update::self_update(&client, &mut app_state).await]
         }

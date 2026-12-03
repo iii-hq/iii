@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use super::CliError;
 
-pub const TOKEN_ENV: &str = "III_TOKEN";
+/// Not `III_TOKEN`: iii cloud sets that one in every worker pod, for the pod's own engine.
+pub const TOKEN_ENV: &str = "III_CLOUD_TOKEN";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -34,7 +35,11 @@ pub enum Source {
 pub fn path() -> Result<PathBuf, CliError> {
     dirs::home_dir()
         .map(|home| home.join(".iii").join("cloud.toml"))
-        .ok_or_else(|| CliError::usage("no home directory: set III_TOKEN instead of signing in"))
+        .ok_or_else(|| {
+            CliError::usage(format!(
+                "no home directory: set {TOKEN_ENV} instead of signing in"
+            ))
+        })
 }
 
 /// A token belongs to one cloud: the table's key is its URL without a trailing slash.
@@ -92,7 +97,7 @@ pub fn forget(path: &std::path::Path, cloud_url: &str) -> Result<bool, CliError>
     Ok(had)
 }
 
-/// `III_TOKEN` (an API key, for CI) wins over the saved session.
+/// `III_CLOUD_TOKEN` (an API key, for CI) wins over the saved session.
 pub fn credential(
     path: &std::path::Path,
     cloud_url: &str,

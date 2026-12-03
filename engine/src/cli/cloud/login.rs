@@ -44,6 +44,15 @@ fn classify(status: u16, body: &Value) -> Poll {
     }
 }
 
+/// An app session starts with `iiia_`: anything else on a 200 is not one, and is never saved.
+fn session_token(body: &Value) -> Result<String, CliError> {
+    body["token"]
+        .as_str()
+        .filter(|t| t.starts_with("iiia_"))
+        .map(String::from)
+        .ok_or_else(|| CliError::failed("iii cloud did not send a session: run `iii login` again"))
+}
+
 fn device_name() -> String {
     let host = ["HOSTNAME", "COMPUTERNAME"]
         .iter()
@@ -69,9 +78,10 @@ fn has_desktop() -> bool {
 pub async fn run(cloud_url: &str) -> Result<i32, CliError> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(CliError::usage(
-            "iii login needs a terminal: use III_TOKEN in CI",
+            "iii login needs a terminal: use III_CLOUD_TOKEN in CI",
         ));
     }
+    super::engine_address(cloud_url)?;
     let path = session::path()?;
     let base = format!("{}/api/v1", cloud_url.trim_end_matches('/'));
     let http = reqwest::Client::builder()
@@ -147,7 +157,7 @@ pub async fn run(cloud_url: &str) -> Result<i32, CliError> {
                     &path,
                     cloud_url,
                     session::Session {
-                        token: body["token"].as_str().unwrap_or_default().to_string(),
+                        token: session_token(&body)?,
                         expires_at: body["expires_at"].as_str().map(String::from),
                         email: email.clone(),
                     },
@@ -165,6 +175,18 @@ pub async fn run(cloud_url: &str) -> Result<i32, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_app_session_token_is_saved() {
+        assert_eq!(
+            session_token(&json!({"token": "iiia_x"})).unwrap(),
+            "iiia_x"
+        );
+        for body in [json!({"token": "iii_key"}), json!({"token": ""}), json!({})] {
+            let error = session_token(&body).unwrap_err();
+            assert!(error.message.contains("iii login"), "{body}");
+        }
+    }
 
     #[test]
     fn the_poll_answers_map_to_what_the_login_does_next() {

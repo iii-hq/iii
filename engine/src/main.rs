@@ -172,7 +172,7 @@ enum Commands {
 
     /// Sign in to iii cloud: prints a code to approve in the console
     ///
-    /// In CI, set `III_TOKEN` to an iii cloud API key instead. The session lasts 90 days and
+    /// In CI, set `III_CLOUD_TOKEN` to an iii cloud API key instead. The session lasts 90 days and
     /// is saved in `~/.iii/cloud.toml`, readable only by you.
     Login(cli::cloud::CloudUrlArgs),
 
@@ -928,14 +928,14 @@ mod tests {
             panic!("expected Cloud subcommand")
         };
         let cli::cloud::CloudCommand::Deploy(deploy) = args.command;
-        assert_eq!(deploy.env, "staging");
+        assert_eq!(deploy.env.as_deref(), Some("staging"));
         assert_eq!(deploy.team.as_deref(), Some("acme"));
         assert!(deploy.wait && deploy.confirm);
         assert_eq!(deploy.cloud.cloud_url, "http://127.0.0.1:1");
         assert!(Cli::try_parse_from(["iii", "cloud", "deploy", "--env", "x"]).is_ok());
         assert!(
-            Cli::try_parse_from(["iii", "cloud", "deploy"]).is_err(),
-            "--env is required"
+            Cli::try_parse_from(["iii", "cloud", "deploy"]).is_ok(),
+            "--env is optional: an API key names its environment"
         );
         assert!(
             Cli::try_parse_from([

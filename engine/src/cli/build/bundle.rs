@@ -17,6 +17,11 @@ use super::CliError;
 const MANIFEST: &str = "iii.worker.yaml";
 /// iii refuses bundle manifests above this size.
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+/// Files that hold secrets: never in a bundle, at any depth.
+fn is_secret(name: &str) -> bool {
+    name == ".env" || name.starts_with(".env.") || matches!(name, ".npmrc" | ".pypirc" | ".netrc")
+}
+
 /// Directories that belong to the machine that built them, at any depth.
 const LEFT_OUT: &[&str] = &["node_modules", ".venv", "__pycache__", ".git", ".iii"];
 const PYTHON_IMAGE: &str = "docker.io/iiidev/python:latest";
@@ -78,6 +83,7 @@ pub fn manifest_for(
     dir: &Path,
     name: &str,
     run: Option<&str>,
+    base_image: Option<&str>,
 ) -> Result<(Value, Option<String>), CliError> {
     let own = dir.join(MANIFEST);
     let mut manifest = if own.is_file() {
@@ -116,9 +122,10 @@ pub fn manifest_for(
             .into(),
         );
         put("deploy", "bundle".into());
-        if language == Language::Python {
+        let image = base_image.or((language == Language::Python).then_some(PYTHON_IMAGE));
+        if let Some(image) = image {
             let mut runtime = Mapping::new();
-            runtime.insert("base_image".into(), PYTHON_IMAGE.into());
+            runtime.insert("base_image".into(), image.into());
             put("runtime", Value::Mapping(runtime));
         }
         let mut scripts = Mapping::new();
@@ -127,6 +134,21 @@ pub fn manifest_for(
         Value::Mapping(doc)
     };
     manifest["name"] = name.into();
+    // The compose's `runtime.base_image` lives in the manifest on iii cloud; the manifest's own wins.
+    if let Some(image) = base_image
+        && manifest
+            .get("runtime")
+            .and_then(|r| r.get("base_image"))
+            .is_none()
+        && let Some(doc) = manifest.as_mapping_mut()
+    {
+        let runtime = doc
+            .entry("runtime".into())
+            .or_insert_with(|| Value::Mapping(Mapping::new()));
+        if let Some(runtime) = runtime.as_mapping_mut() {
+            runtime.insert("base_image".into(), image.into());
+        }
+    }
     let mut added = None;
     let has_install = manifest
         .get("scripts")
@@ -212,7 +234,11 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Source)>) -> Result<(), 
                 walk(root, &path, out)?;
             }
         // ponytail: symlinks are left out; follow them when a worker needs one.
-        } else if kind.is_file() && name != ".DS_Store" && !name.starts_with("._") {
+        } else if kind.is_file()
+            && name != ".DS_Store"
+            && !name.starts_with("._")
+            && !is_secret(&name)
+        {
             let rel = path.strip_prefix(root).unwrap_or(&path);
             let rel = rel
                 .components()
@@ -326,9 +352,16 @@ mod tests {
             (".git/HEAD", "ref"),
             (".iii/build/y", "y"),
             ("__pycache__/z.pyc", "z"),
+            (".env", "s"),
+            (".env.production", "s"),
+            (".npmrc", "s"),
+            ("src/.pypirc", "s"),
+            ("src/deep/.netrc", "s"),
+            ("src/.envrc.js", "kept"),
         ]);
         let pack_it = || {
-            let (manifest, _) = manifest_for(dir.path(), "orders", Some("node src/a.js")).unwrap();
+            let (manifest, _) =
+                manifest_for(dir.path(), "orders", Some("node src/a.js"), None).unwrap();
             pack(dir.path(), manifest).unwrap()
         };
         let (first, second) = (pack_it(), pack_it());
@@ -336,15 +369,52 @@ mod tests {
         assert_eq!(first.bytes, second.bytes);
         assert_eq!(
             names(&first),
-            ["iii.worker.yaml", "package.json", "src/a.js", "src/b.js"]
+            [
+                "iii.worker.yaml",
+                "package.json",
+                "src/.envrc.js",
+                "src/a.js",
+                "src/b.js"
+            ]
         );
+    }
+
+    #[test]
+    fn a_compose_base_image_goes_into_the_generated_manifest_unless_the_manifest_has_one() {
+        let dir = project(&[("pyproject.toml", "")]);
+        let (manifest, _) = manifest_for(
+            dir.path(),
+            "py",
+            Some("python -m py"),
+            Some("python:3.12-slim"),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest["runtime"]["base_image"],
+            Value::from("python:3.12-slim")
+        );
+        let own = project(&[(
+            "iii.worker.yaml",
+            "iii: v1\nname: o\ndeploy: bundle\nscripts:\n  start: node a.js\n",
+        )]);
+        let (manifest, _) = manifest_for(own.path(), "o", None, Some("node:22-slim")).unwrap();
+        assert_eq!(
+            manifest["runtime"]["base_image"],
+            Value::from("node:22-slim")
+        );
+        let own = project(&[(
+            "iii.worker.yaml",
+            "iii: v1\nname: o\ndeploy: bundle\nruntime:\n  base_image: mine:1\nscripts:\n  start: node a.js\n",
+        )]);
+        let (manifest, _) = manifest_for(own.path(), "o", None, Some("node:22-slim")).unwrap();
+        assert_eq!(manifest["runtime"]["base_image"], Value::from("mine:1"));
     }
 
     #[test]
     fn a_changed_file_changes_the_sha256() {
         let dir = project(&[("package.json", "{}"), ("a.js", "1")]);
         let sha = || {
-            let (m, _) = manifest_for(dir.path(), "w", Some("node a.js")).unwrap();
+            let (m, _) = manifest_for(dir.path(), "w", Some("node a.js"), None).unwrap();
             pack(dir.path(), m).unwrap().sha256
         };
         let before = sha();
@@ -356,7 +426,7 @@ mod tests {
     fn a_node_project_gets_a_generated_manifest_with_the_frozen_install() {
         let dir = project(&[("package.json", "{}"), ("pnpm-lock.yaml", "")]);
         let (manifest, added) =
-            manifest_for(dir.path(), "orders", Some("node dist/index.js")).unwrap();
+            manifest_for(dir.path(), "orders", Some("node dist/index.js"), None).unwrap();
         assert_eq!(manifest["iii"], Value::from("v1"));
         assert_eq!(manifest["name"], Value::from("orders"));
         assert_eq!(manifest["language"], Value::from("node"));
@@ -388,7 +458,7 @@ mod tests {
             assert_eq!(frozen_install(dir.path()), Some(install), "{lock}");
         }
         let dir = project(&[("pyproject.toml", ""), ("uv.lock", "")]);
-        let (manifest, _) = manifest_for(dir.path(), "py", Some("python -m py")).unwrap();
+        let (manifest, _) = manifest_for(dir.path(), "py", Some("python -m py"), None).unwrap();
         assert_eq!(manifest["language"], Value::from("python"));
         assert_eq!(manifest["runtime"]["base_image"], Value::from(PYTHON_IMAGE));
         assert!(frozen_install(project(&[("package.json", "{}")]).path()).is_none());
@@ -404,7 +474,7 @@ mod tests {
             ("package.json", "{}"),
             ("pnpm-lock.yaml", ""),
         ]);
-        let (manifest, added) = manifest_for(dir.path(), "@acme/orders", None).unwrap();
+        let (manifest, added) = manifest_for(dir.path(), "@acme/orders", None, None).unwrap();
         assert_eq!(manifest["name"], Value::from("@acme/orders"));
         assert_eq!(manifest["scripts"]["install"], Value::from(""));
         assert_eq!(added, None);
@@ -413,7 +483,7 @@ mod tests {
     #[test]
     fn binaries_and_non_bundles_are_refused() {
         let go = project(&[("go.mod", "")]);
-        let error = manifest_for(go.path(), "w", Some("./w")).unwrap_err();
+        let error = manifest_for(go.path(), "w", Some("./w"), None).unwrap_err();
         assert!(
             error
                 .message
@@ -423,14 +493,14 @@ mod tests {
         assert!(detect_language(rust.path()).is_err());
         let binary = project(&[("iii.worker.yaml", "name: w\ndeploy: binary\n")]);
         assert!(
-            manifest_for(binary.path(), "w", None)
+            manifest_for(binary.path(), "w", None, None)
                 .unwrap_err()
                 .message
                 .contains("deploy: bundle")
         );
         let none = project(&[("package.json", "{}")]);
         assert!(
-            manifest_for(none.path(), "w", None)
+            manifest_for(none.path(), "w", None, None)
                 .unwrap_err()
                 .message
                 .contains("scripts.run")

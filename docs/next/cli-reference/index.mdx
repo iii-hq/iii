@@ -107,13 +107,13 @@ By default the compose file and its lock are sent (the published ones in `.iii/c
 Exit codes with `--wait`: 0 live, 1 failed or canceled, 3 needs your action (the URL is printed), 2 usage or sign-in error.
 
 ```text
-iii cloud deploy [OPTIONS] --env <NAME>
+iii cloud deploy [OPTIONS]
 ```
 
 | Option | Description |
 | ------ | ----------- |
 | `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
-| `--env <NAME>` | The environment to deploy, by name (`production`, `staging`...) (required) |
+| `--env <NAME>` | The environment to deploy, by name (`production`, `staging`...). Not needed with an API key: the key is for one environment |
 | `--project <NAME>` | The project, by name. Default: the project of this repository's `origin` remote |
 | `--team <SLUG\|ID>` | The team, by slug or id. Default: your only team |
 | `--commit <SHA>` | Deploy this commit of the project's repository instead of sending files |
@@ -197,7 +197,7 @@ iii kill [OPTIONS] <--port <PORT>|--compose [<PATH>]|--orphans>
 
 Sign in to iii cloud: prints a code to approve in the console
 
-In CI, set `III_TOKEN` to an iii cloud API key instead. The session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
+In CI, set `III_CLOUD_TOKEN` to an iii cloud API key instead. The session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
 
 ```text
 iii login [OPTIONS]

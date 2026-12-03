@@ -80,12 +80,13 @@ pub fn declared_version(dir: &Path) -> String {
         .unwrap_or_else(|| "0.1.0".to_string())
 }
 
-/// The highest published version, from the answer of `GET /w/:name/versions`.
+/// The highest published release (a prerelease is never the latest), from the answer of `GET /w/:name/versions`.
 pub fn latest_of(versions: &Value) -> Option<Version> {
     versions["versions"]
         .as_array()?
         .iter()
         .filter_map(|v| Version::parse(v["version"].as_str()?).ok())
+        .filter(|v| v.pre.is_empty())
         .max()
 }
 
@@ -408,6 +409,8 @@ mod tests {
         let listed = json!({"versions": [{"version": "1.4.0"}, {"version": "1.10.2"}, {"version": "1.9.9"}]});
         assert_eq!(latest_of(&listed), Some(v("1.10.2")));
         assert_eq!(latest_of(&json!({"versions": []})), None);
+        let with_pre = json!({"versions": [{"version": "1.4.0"}, {"version": "2.0.0-rc.1"}]});
+        assert_eq!(latest_of(&with_pre), Some(v("1.4.0")));
         assert_eq!(next_patch(&v("1.4.0")), v("1.4.1"));
     }
 

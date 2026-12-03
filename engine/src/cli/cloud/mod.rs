@@ -19,13 +19,14 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use colored::Colorize;
+use iii_helpers::observability::OtelConfig;
 use iii_sdk::{
     CallRequest, Error, IIIClient, InitOptions, WorkerIdentityMode, register_worker,
     runtime::WorkerMetadata,
 };
 use serde_json::Value;
 
-pub use deploy::DeployArgs;
+pub use deploy::{BuiltFrom, DeployArgs};
 use session::{Source, TOKEN_ENV};
 
 #[derive(Args, Debug, Clone)]
@@ -116,6 +117,37 @@ pub async fn run_whoami(args: &CloudUrlArgs) -> i32 {
 
 async fn whoami(cloud_url: &str) -> Result<i32, CliError> {
     let cloud = Cloud::connect(cloud_url).await?;
+    if cloud.source == Source::Env {
+        // An API key belongs to one environment and cannot ask who it is: ask what it is for.
+        let key = cloud.call("keys::current", serde_json::json!({})).await?;
+        let name = |v: &Value| v["name"].as_str().unwrap_or("?").to_string();
+        println!(
+            "API key for environment {} of project {} in team {} on {}",
+            name(&key["environment"]),
+            name(&key["project"]),
+            key["team"]["slug"].as_str().unwrap_or("?"),
+            cloud.url
+        );
+        let permissions = match key["permissions"].as_array() {
+            Some(list) => list
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => "?".into(),
+        };
+        println!("Permissions: {permissions}");
+        let saved = session::credential(&session::path()?, &cloud.url, None).is_ok();
+        println!(
+            "Credential: {TOKEN_ENV} is in use{}.",
+            if saved {
+                " (the saved session is ignored while it is set)"
+            } else {
+                ""
+            }
+        );
+        return Ok(0);
+    }
     let me = cloud.call("identity::me", serde_json::json!({})).await?;
     let user = &me["user"];
     let who = user["name"]
@@ -126,14 +158,13 @@ async fn whoami(cloud_url: &str) -> Result<i32, CliError> {
         user["email"].as_str().unwrap_or("?"),
         cloud.url
     );
-    match &cloud.source {
-        Source::Env => println!("Credential: {TOKEN_ENV} (not the saved session)."),
-        Source::Saved(s) => println!(
+    if let Source::Saved(s) = &cloud.source {
+        println!(
             "Credential: the saved session{}.",
             s.expires_at
                 .as_deref()
                 .map_or(String::new(), |t| format!(", expires {t}"))
-        ),
+        );
     }
     for team in me["teams"].as_array().into_iter().flatten() {
         println!(
@@ -156,19 +187,27 @@ fn finish(result: Result<i32, CliError>) -> i32 {
     }
 }
 
-/// `wss://<host>/_iii/ws` of an `https://<host>` cloud (`ws://` of `http://`).
+/// `wss://<host>/_iii/ws` of an `https://<host>` cloud. `http://` (`ws://`) only for a loopback
+/// host: the Bearer must not cross a network in clear.
 fn engine_address(cloud_url: &str) -> Result<String, CliError> {
     let base = cloud_url.trim_end_matches('/');
-    let (scheme, rest) = match base.strip_prefix("https://") {
-        Some(rest) => ("wss", rest),
-        None => (
-            "ws",
-            base.strip_prefix("http://").ok_or_else(|| {
-                CliError::usage(format!("{base} is not a URL: use https://<host>"))
-            })?,
-        ),
+    if let Some(rest) = base.strip_prefix("https://") {
+        return Ok(format!("wss://{rest}/_iii/ws"));
+    }
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or_else(|| CliError::usage(format!("{base} is not a URL: use https://<host>")))?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
     };
-    Ok(format!("{scheme}://{rest}/_iii/ws"))
+    if !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        return Err(CliError::usage(format!(
+            "{base} is plain http: your credential would cross the network unencrypted, use https://{authority}"
+        )));
+    }
+    Ok(format!("ws://{rest}/_iii/ws"))
 }
 
 /// A connection to iii cloud's functions with the credential in use.
@@ -198,11 +237,15 @@ impl Cloud {
                 // (`III_WORKER_NAME`, `III_NAMESPACE`): the cloud's functions are in `default`.
                 identity: WorkerIdentityMode::Explicit,
                 namespace: Some("default".into()),
+                // The SDK exports spans to `<cloud>/_iii/ws/otel` with the Bearer: not for a CLI.
+                otel: Some(OtelConfig {
+                    enabled: Some(false),
+                    ..Default::default()
+                }),
                 headers: Some(HashMap::from([(
                     "authorization".to_owned(),
                     format!("Bearer {token}"),
                 )])),
-                ..Default::default()
             },
         );
         if iii
@@ -219,12 +262,69 @@ impl Cloud {
 
     /// `cloud::<operation>` with its input object: the answer's JSON, or the API's error.
     async fn call(&self, operation: &str, input: Value) -> Result<Value, CliError> {
+        self.call_within(operation, input, Duration::from_secs(60))
+            .await
+    }
+
+    async fn call_within(
+        &self,
+        operation: &str,
+        input: Value,
+        timeout: Duration,
+    ) -> Result<Value, CliError> {
+        self.once(operation, input, timeout)
+            .await
+            .map_err(api_error)
+    }
+
+    async fn once(&self, operation: &str, input: Value, timeout: Duration) -> Result<Value, Error> {
         let request = CallRequest {
-            timeout_ms: Some(60_000),
+            timeout_ms: Some(timeout.as_millis() as u64),
             ..CallRequest::new(format!("cloud::{operation}"), input)
         };
-        self.iii.call(request).await.map_err(api_error)
+        self.iii.call(request).await
     }
+
+    /// A call that only reads: a transport error (not an answer of the API) is tried again, 3
+    /// tries with a growing pause.
+    async fn call_retrying(&self, operation: &str, input: Value) -> Result<Value, CliError> {
+        retrying(&[Duration::from_secs(1), Duration::from_secs(3)], || {
+            self.once(operation, input.clone(), Duration::from_secs(60))
+        })
+        .await
+        .map_err(api_error)
+    }
+}
+
+/// `attempt` again after each pause while it fails without an answer from the API.
+async fn retrying<T, F, Fut>(pauses: &[Duration], mut attempt: F) -> Result<T, Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    let mut last = attempt().await;
+    for pause in pauses {
+        if !matches!(&last, Err(e) if !matches!(e, Error::Remote { .. })) {
+            break;
+        }
+        tokio::time::sleep(*pause).await;
+        last = attempt().await;
+    }
+    last
+}
+
+/// Runs `git -C <dir> <args>`: its trimmed output, or `None` when git fails or says nothing.
+pub fn git(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// An error of a cloud function carries `stacktrace` = `{"status", "body"}`: the HTTP answer.
@@ -264,7 +364,64 @@ mod tests {
             engine_address("http://127.0.0.1:3111").unwrap(),
             "ws://127.0.0.1:3111/_iii/ws"
         );
+        assert_eq!(
+            engine_address("http://[::1]:3111").unwrap(),
+            "ws://[::1]:3111/_iii/ws"
+        );
+        assert_eq!(
+            engine_address("http://localhost").unwrap(),
+            "ws://localhost/_iii/ws"
+        );
         assert_eq!(engine_address("cloud.iii.dev").unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn a_bearer_never_goes_over_plain_http_to_another_host() {
+        for url in [
+            "http://cloud.iii.dev",
+            "http://10.0.0.5:3111",
+            "http://127.0.0.1.evil.test",
+        ] {
+            let error = engine_address(url).unwrap_err();
+            assert_eq!(error.code, 2, "{url}");
+            assert!(error.message.contains("https://"), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_is_tried_again_and_an_api_answer_is_not() {
+        let pause = [Duration::from_millis(1); 2];
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let count = || tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let ok = retrying(&pause, || {
+            let n = count();
+            async move { if n < 3 { Err(Error::Timeout) } else { Ok(n) } }
+        })
+        .await;
+        assert!(ok.is_ok());
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let remote = retrying(&pause, || async {
+            tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err::<(), _>(Error::Remote {
+                code: "X".into(),
+                message: "no".into(),
+                stacktrace: None,
+            })
+        })
+        .await;
+        assert!(remote.is_err());
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let down = retrying(&pause, || async {
+            tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err::<(), _>(Error::Timeout)
+        })
+        .await;
+        assert!(down.is_err());
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     #[test]
