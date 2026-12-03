@@ -1,0 +1,14 @@
+{
+  "name": "iii-cloud-health",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Answers GET /health with 200 so iii cloud can tell the engine is up",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "iii-sdk": "0.27.1"
+  },
+  "packageManager": "pnpm@10.19.0"
+}
