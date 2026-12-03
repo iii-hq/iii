@@ -76,8 +76,12 @@ fn resolve_posthog_host_override(config: &TelemetryConfig) -> Option<String> {
     config
         .posthog_host
         .clone()
-        .or_else(|| std::env::var("POSTHOG_HOST").ok())
         .filter(|host| !host.trim().is_empty())
+        .or_else(|| {
+            std::env::var("POSTHOG_HOST")
+                .ok()
+                .filter(|host| !host.trim().is_empty())
+        })
 }
 
 fn resolve_posthog_host(config: &TelemetryConfig) -> String {
@@ -1399,6 +1403,25 @@ mod tests {
             resolve_posthog_host(&TelemetryConfig::default()),
             POSTHOG_DEFAULT_HOST
         );
+    }
+
+    #[test]
+    #[serial]
+    fn test_resolve_posthog_host_override_falls_back_to_env_when_config_blank() {
+        unsafe {
+            env::set_var("POSTHOG_HOST", "https://eu.i.posthog.com");
+        }
+        let config = TelemetryConfig {
+            posthog_host: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_posthog_host_override(&config).as_deref(),
+            Some("https://eu.i.posthog.com")
+        );
+        unsafe {
+            env::remove_var("POSTHOG_HOST");
+        }
     }
 
     #[test]
