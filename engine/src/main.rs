@@ -117,8 +117,9 @@ struct Cli {
     #[arg(short = 'v', long)]
     version: bool,
 
-    /// Disable background update and security advisory checks.
-    #[arg(long)]
+    /// Accepted for compatibility: iii makes no background update checks.
+    #[arg(long, hide = true)]
+    #[allow(dead_code)]
     no_update_check: bool,
 
     /// Initialize telemetry IDs and optionally emit install lifecycle events.
@@ -157,16 +158,20 @@ enum Commands {
     #[command(visible_aliases = ["trigger", "t"])]
     Call(CallArgs),
 
-    /// Manage iii Cloud deployments
-    #[command(
-        trailing_var_arg = true,
-        allow_hyphen_values = true,
-        disable_help_flag = true
-    )]
-    Cloud {
-        #[arg(num_args = 0..)]
-        args: Vec<String>,
-    },
+    /// Manage iii cloud deployments (`iii cloud deploy`)
+    Cloud(cli::cloud::CloudArgs),
+
+    /// Sign in to iii cloud: prints a code to approve in the console
+    ///
+    /// In CI, set `III_TOKEN` to an iii cloud API key instead. The session lasts 90 days and
+    /// is saved in `~/.iii/cloud.toml`, readable only by you.
+    Login(cli::cloud::CloudUrlArgs),
+
+    /// Forget the saved iii cloud session
+    Logout(cli::cloud::CloudUrlArgs),
+
+    /// Show who is signed in to iii cloud, and their teams
+    Whoami(cli::cloud::CloudUrlArgs),
 
     /// Manage iii projects (init, generate-docker)
     Project(crate::cli::project::ProjectArgs),
@@ -211,11 +216,9 @@ enum Commands {
         out: Option<std::path::PathBuf>,
     },
 
-    /// Update iii and managed binaries to their latest versions
+    /// Update iii to its latest version
     Update {
-        /// Specific command or binary to update (e.g., "cloud", "self").
-        /// Use "self" or "iii" to update only iii.
-        /// If omitted, updates iii and all installed binaries.
+        /// What to update: "self" or "iii". Omitted, iii is updated.
         #[arg(
             name = "command",
             value_name = "COMMAND",
@@ -229,13 +232,6 @@ enum Commands {
     },
 }
 
-fn passthrough_command_path(command: &str, args: &[String]) -> String {
-    match args.first() {
-        Some(arg) if !arg.starts_with('-') => format!("{command} {arg}"),
-        _ => command.to_string(),
-    }
-}
-
 fn cli_usage_command_path(cli: &Cli) -> String {
     if cli.version {
         return "version".to_string();
@@ -247,7 +243,12 @@ fn cli_usage_command_path(cli: &Cli) -> String {
     match &cli.command {
         // Every form (`call`, `trigger`, `t`) is counted as `call`.
         Some(Commands::Call(_)) => "call".to_string(),
-        Some(Commands::Cloud { args }) => passthrough_command_path("cloud", args),
+        Some(Commands::Cloud(args)) => match args.command {
+            cli::cloud::CloudCommand::Deploy(_) => "cloud deploy".to_string(),
+        },
+        Some(Commands::Login(_)) => "login".to_string(),
+        Some(Commands::Logout(_)) => "logout".to_string(),
+        Some(Commands::Whoami(_)) => "whoami".to_string(),
         Some(Commands::Project(args)) => match args.action {
             cli::project::ProjectAction::Init(_) => "project init".to_string(),
             cli::project::ProjectAction::GenerateDocker(_) => "project generate-docker".to_string(),
@@ -542,11 +543,10 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
             Err(cli_call::CallCliError::Interrupted(signal)) => std::process::exit(128 + signal),
             Err(cli_call::CallCliError::Other(e)) => Err(e),
         },
-        Some(Commands::Cloud { args }) => {
-            let exit_code =
-                cli::handle_dispatch("cloud", args, cli_args.no_update_check, &[]).await;
-            std::process::exit(exit_code);
-        }
+        Some(Commands::Cloud(args)) => std::process::exit(cli::cloud::run_cloud(args).await),
+        Some(Commands::Login(args)) => std::process::exit(cli::cloud::run_login(args).await),
+        Some(Commands::Logout(args)) => std::process::exit(cli::cloud::run_logout(args)),
+        Some(Commands::Whoami(args)) => std::process::exit(cli::cloud::run_whoami(args).await),
         Some(Commands::Project(args)) => {
             let exit_code = cli::project::run(args.clone()).await;
             std::process::exit(exit_code);
@@ -758,9 +758,17 @@ mod tests {
 
     #[test]
     fn cli_usage_command_path_covers_cloud_commands() {
-        let cli = Cli::try_parse_from(["iii", "cloud", "deploy", "--config", "prod.yaml"])
-            .expect("should parse cloud deploy passthrough");
+        let cli = Cli::try_parse_from(["iii", "cloud", "deploy", "--env", "production"])
+            .expect("should parse cloud deploy");
         assert_eq!(cli_usage_command_path(&cli), "cloud deploy");
+        for (command, path) in [
+            ("login", "login"),
+            ("logout", "logout"),
+            ("whoami", "whoami"),
+        ] {
+            let cli = Cli::try_parse_from(["iii", command]).expect("should parse");
+            assert_eq!(cli_usage_command_path(&cli), path);
+        }
     }
 
     #[test]
@@ -798,19 +806,12 @@ mod tests {
     #[test]
     fn cli_usage_command_path_covers_update_modes() {
         let cli =
-            Cli::try_parse_from(["iii", "update", "cloud"]).expect("should parse update target");
+            Cli::try_parse_from(["iii", "update", "self"]).expect("should parse update target");
         assert_eq!(cli_usage_command_path(&cli), "update target");
 
         let cli = Cli::try_parse_from(["iii", "update", "--list-targets"])
             .expect("should parse update --list-targets");
         assert_eq!(cli_usage_command_path(&cli), "update list-targets");
-    }
-
-    #[test]
-    fn cli_usage_command_path_does_not_capture_flag_values_as_subcommands() {
-        let cli = Cli::try_parse_from(["iii", "cloud", "--config", "prod.yaml"])
-            .expect("should parse cloud passthrough");
-        assert_eq!(cli_usage_command_path(&cli), "cloud");
     }
 
     #[test]
@@ -893,28 +894,56 @@ mod tests {
     }
 
     #[test]
-    fn cloud_parses_with_passthrough_args() {
-        let cli =
-            Cli::try_parse_from(["iii", "cloud", "deploy", "--project", "abc", "--tag", "v1"])
-                .expect("should parse cloud with args");
-        match cli.command {
-            Some(Commands::Cloud { args }) => {
-                assert_eq!(args, vec!["deploy", "--project", "abc", "--tag", "v1"]);
-            }
-            _ => panic!("expected Cloud subcommand"),
-        }
+    fn cloud_deploy_parses_its_flags_and_commit_excludes_file() {
+        let cli = Cli::try_parse_from([
+            "iii",
+            "cloud",
+            "deploy",
+            "--env",
+            "staging",
+            "--project",
+            "web",
+            "--team",
+            "acme",
+            "-f",
+            "c.yaml",
+            "--wait",
+            "--confirm",
+            "--cloud-url",
+            "http://127.0.0.1:1",
+        ])
+        .expect("should parse cloud deploy");
+        let Some(Commands::Cloud(args)) = cli.command else {
+            panic!("expected Cloud subcommand")
+        };
+        let cli::cloud::CloudCommand::Deploy(deploy) = args.command;
+        assert_eq!(deploy.env, "staging");
+        assert_eq!(deploy.team.as_deref(), Some("acme"));
+        assert!(deploy.wait && deploy.confirm);
+        assert_eq!(deploy.cloud.cloud_url, "http://127.0.0.1:1");
+        assert!(Cli::try_parse_from(["iii", "cloud", "deploy", "--env", "x"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["iii", "cloud", "deploy"]).is_err(),
+            "--env is required"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "iii", "cloud", "deploy", "--env", "x", "--commit", "abc1234", "-f", "c.yaml"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
     fn update_parses_with_target() {
-        let cli = Cli::try_parse_from(["iii", "update", "cloud"])
+        let cli = Cli::try_parse_from(["iii", "update", "self"])
             .expect("should parse update with target");
         match cli.command {
             Some(Commands::Update {
                 target,
                 list_targets,
             }) => {
-                assert_eq!(target.as_deref(), Some("cloud"));
+                assert_eq!(target.as_deref(), Some("self"));
                 assert!(!list_targets);
             }
             _ => panic!("expected Update subcommand"),
@@ -955,7 +984,7 @@ mod tests {
 
     #[test]
     fn update_target_and_list_targets_conflict() {
-        let result = Cli::try_parse_from(["iii", "update", "cloud", "--list-targets"]);
+        let result = Cli::try_parse_from(["iii", "update", "self", "--list-targets"]);
         assert!(
             result.is_err(),
             "--list-targets should conflict with positional target"
@@ -981,13 +1010,10 @@ mod tests {
 
     #[test]
     fn no_update_check_flag_works_with_subcommand() {
-        let cli = Cli::try_parse_from(["iii", "--no-update-check", "cloud"])
+        let cli = Cli::try_parse_from(["iii", "--no-update-check", "whoami"])
             .expect("should parse --no-update-check with subcommand");
         assert!(cli.no_update_check);
-        match cli.command {
-            Some(Commands::Cloud { .. }) => {}
-            _ => panic!("expected Cloud subcommand"),
-        }
+        assert!(matches!(cli.command, Some(Commands::Whoami(_))));
     }
 
     #[test]

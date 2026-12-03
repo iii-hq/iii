@@ -33,10 +33,11 @@ pnpm dev:docs                     # docs dev server (Mintlify)
 pnpm dev:website                  # website dev server
 
 # Cloud
-iii cloud deploy --config <path>  # deploy to iii Cloud
-iii cloud list                    # list deployments
-iii cloud update <deployment-id>  # update a deployment
-iii cloud delete <deployment-id>  # delete a deployment
+iii login                         # sign in to iii cloud (device code; III_TOKEN in CI)
+iii whoami                        # who is signed in, and their teams
+iii logout                        # forget the saved session (~/.iii/cloud.toml)
+iii cloud deploy --env <name> [--commit <sha> | -f <compose>] [--wait] [--confirm]
+                                  # deploy a commit, or the compose file and its lock
 ```
 
 ## Project Map

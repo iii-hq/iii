@@ -108,17 +108,6 @@ impl AppState {
         Ok(())
     }
 
-    /// Check if an update check is due based on the configured interval.
-    pub fn is_update_check_due(&self) -> bool {
-        match self.last_update_check {
-            None => true,
-            Some(last) => {
-                let elapsed = Timestamp::now().duration_since(last);
-                elapsed.as_hours() >= self.update_check_interval_hours as i64
-            }
-        }
-    }
-
     /// Record a binary installation.
     pub fn record_install(&mut self, binary_name: &str, version: Version, asset_name: String) {
         self.binaries.insert(
@@ -159,29 +148,7 @@ mod tests {
             "2026-01-02T03:04:05.120Z"
         );
         assert_eq!(json["last_update_check"], "2026-01-02T03:04:05.123400Z");
-        assert!(state.is_update_check_due());
         assert!(serde_json::to_value(AppState::default()).unwrap()["last_update_check"].is_null());
-    }
-
-    #[test]
-    fn timestamp_update_check_keeps_elapsed_hour_semantics() {
-        let mut state = AppState {
-            last_update_check: Some(Timestamp::now()),
-            ..AppState::default()
-        };
-        assert!(!state.is_update_check_due());
-        state.last_update_check = Some(
-            Timestamp::now()
-                .checked_sub(jiff::SignedDuration::from_hours(25))
-                .unwrap(),
-        );
-        assert!(state.is_update_check_due());
-        state.last_update_check = Some(
-            Timestamp::now()
-                .checked_add(jiff::SignedDuration::from_hours(25))
-                .unwrap(),
-        );
-        assert!(!state.is_update_check_due());
     }
 
     #[test]
@@ -226,15 +193,6 @@ mod tests {
 
         // Clean up
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn test_is_update_check_due() {
-        let mut state = AppState::default();
-        assert!(state.is_update_check_due());
-
-        state.mark_update_checked();
-        assert!(!state.is_update_check_due());
     }
 
     #[test]

@@ -20,8 +20,9 @@ The generated [CLI reference](../cli-reference/index) publishes the same surface
 | `iii call` (aliases `iii trigger`, `iii t`) | Call a registered function on a running engine.                                                     |
 | `iii project`                               | Scaffold projects and generate Docker assets.                                                       |
 | `iii registry`                              | Sign in to a worker registry, so Compose can install private workers.                               |
-| `iii cloud`                                 | Manage hosted iii deployments.                                                                      |
-| `iii update`                                | Update iii and the `iii-cloud` binary.                                                              |
+| `iii login` / `iii logout` / `iii whoami`   | Sign in to iii cloud, forget the session, or show who is signed in.                                 |
+| `iii cloud`                                 | Deploy to hosted iii environments (`iii cloud deploy`).                                             |
+| `iii update`                                | Update iii.                                                                                         |
 
 The `iii console` command was removed. The iii console is ADE, a standalone application published
 in the registry as `ade`; see [ADE](./ade).
@@ -36,8 +37,9 @@ iii compose --namespace dev --up --file worker-compose.yaml
 
 ## Managing iii Cloud deployments
 
-The `iii cloud` command group manages hosted deployments. See
-[Deployment](./deployment#iii-cloud-deployments).
+`iii login` signs in with a code you approve in the console (set `III_TOKEN` to an API key in CI).
+`iii cloud deploy --env <name>` sends the compose file and its lock, or deploys a commit with
+`--commit`. See [Deployment](./deployment#iii-cloud-deployments).
 
 <Note>iii Cloud availability may vary by account and release.</Note>
 

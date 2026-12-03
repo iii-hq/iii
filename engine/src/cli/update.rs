@@ -11,77 +11,9 @@ use semver::Version;
 
 use super::error::RegistryError;
 use super::github::{self, IiiGithubError};
-use super::registry::{self, BinarySpec};
+use super::registry;
 use super::state::AppState;
 use super::{download, platform, telemetry};
-
-/// Information about an available update.
-#[derive(Debug)]
-pub struct UpdateInfo {
-    pub binary_name: String,
-    pub current_version: Version,
-    pub latest_version: Version,
-}
-
-/// Check for updates for all installed binaries.
-/// Returns a list of available updates.
-pub async fn check_for_updates(client: &reqwest::Client, state: &AppState) -> Vec<UpdateInfo> {
-    let mut updates = Vec::new();
-
-    for (name, binary_state) in &state.binaries {
-        // Find the spec for this binary
-        let spec = match registry::all_binaries()
-            .into_iter()
-            .find(|s| s.name == name)
-        {
-            Some(s) => s,
-            None => continue,
-        };
-
-        // Fetch latest release
-        let release = match github::fetch_latest_release(client, spec).await {
-            Ok(r) => r,
-            Err(_) => continue, // Silently skip on error
-        };
-
-        // Parse version
-        let latest = match github::parse_release_version(&release.tag_name) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        if latest > binary_state.version {
-            updates.push(UpdateInfo {
-                binary_name: name.clone(),
-                current_version: binary_state.version.clone(),
-                latest_version: latest,
-            });
-        }
-    }
-
-    updates
-}
-
-/// Print update notifications to stderr (informational, not prompting).
-pub fn print_update_notifications(updates: &[UpdateInfo]) {
-    if updates.is_empty() {
-        return;
-    }
-
-    eprintln!();
-    for update in updates {
-        eprintln!(
-            "  {} Update available: {} {} → {} (run `iii update {}`)",
-            "info:".yellow(),
-            update.binary_name,
-            update.current_version.to_string().dimmed(),
-            update.latest_version.to_string().green(),
-            // Use the CLI command name, not the binary name
-            cli_command_for_binary(&update.binary_name).unwrap_or(&update.binary_name),
-        );
-    }
-    eprintln!();
-}
 
 /// Print the targets accepted by `iii update <target>`.
 pub fn print_targets() {
@@ -93,64 +25,9 @@ pub fn print_targets() {
         "iii".bold()
     );
     println!();
-    println!("{}", "Managed binaries:".bold());
-    for spec in registry::REGISTRY {
-        let short = spec
-            .commands
-            .iter()
-            .map(|m| m.cli_command)
-            .collect::<Vec<_>>()
-            .join(", ");
-        if short.is_empty() {
-            println!("  {}", spec.name.bold());
-        } else {
-            println!("  {}  (binary: {})", short.bold(), spec.name);
-        }
-    }
-    println!();
     println!("{}", "Examples:".bold());
-    println!("  iii update              # update everything");
-    println!("  iii update self         # update only iii");
-    println!("  iii update cloud        # update only iii-cloud");
-}
-
-/// Get the CLI command name for a binary name.
-fn cli_command_for_binary(binary_name: &str) -> Option<&str> {
-    for spec in registry::REGISTRY {
-        if spec.name == binary_name {
-            return spec.commands.first().map(|c| c.cli_command);
-        }
-    }
-    None
-}
-
-/// Run the background update check with a bounded timeout.
-/// Compatible with the process-replacement lifecycle.
-///
-/// Returns update notifications if the check completes within the timeout,
-/// or None if it times out (will retry on next invocation).
-pub async fn run_background_check(
-    state: &AppState,
-    timeout_ms: u64,
-) -> Option<(Vec<UpdateInfo>, bool)> {
-    if !state.is_update_check_due() {
-        return None;
-    }
-
-    let client = match github::build_client() {
-        Ok(c) => c,
-        Err(_) => return None,
-    };
-
-    let check = async {
-        let updates = check_for_updates(&client, state).await;
-        (updates, true) // true = check completed, should update timestamp
-    };
-
-    // None on timeout: the check is retried next run.
-    tokio::time::timeout(Duration::from_millis(timeout_ms), check)
-        .await
-        .ok()
+    println!("  iii update              # update iii");
+    println!("  iii update self         # the same");
 }
 
 /// Check if a managed binary is installed on disk.
@@ -208,116 +85,9 @@ fn parse_version_output(stdout: &str) -> Option<Version> {
     Version::parse(version_str).ok()
 }
 
-/// Update a specific binary to the latest version.
-pub async fn update_binary(
-    client: &reqwest::Client,
-    spec: &BinarySpec,
-    state: &mut AppState,
-) -> Result<UpdateResult, UpdateError> {
-    // Check platform support
-    platform::check_platform_support(spec)?;
-
-    let binary_installed = is_binary_installed(spec.name);
-
-    eprintln!("  Checking for updates to {}...", spec.name);
-
-    // Fetch latest release
-    let release = github::fetch_latest_release(client, spec).await?;
-    let latest_version = github::parse_release_version(&release.tag_name)
-        .map_err(|e| UpdateError::VersionParse(e.to_string()))?;
-
-    // Detect the actual on-disk binary version rather than trusting the state
-    // file (which can be stale after manual installs or migrations).  The
-    // detected version is used for both the up-to-date check AND as the "from"
-    // version in telemetry/reporting.
-    let detected_version = if binary_installed {
-        detect_binary_version(spec.name).await
-    } else {
-        None
-    };
-
-    if let Some(ref actual) = detected_version
-        && *actual >= latest_version
-    {
-        // Sync state to match reality so future checks are fast
-        state.record_install(spec.name, actual.clone(), platform::asset_name(spec.name));
-        return Ok(UpdateResult::AlreadyUpToDate {
-            binary: spec.name.to_string(),
-            version: actual.clone(),
-        });
-    }
-
-    // Find asset for current platform
-    let asset_name = platform::asset_name(spec.name);
-    let asset = github::find_asset(&release, &asset_name).ok_or_else(|| {
-        UpdateError::Github(IiiGithubError::Network(
-            super::error::NetworkError::AssetNotFound {
-                binary: spec.name.to_string(),
-                platform: platform::current_target().to_string(),
-            },
-        ))
-    })?;
-
-    // Find checksum asset in release (separate asset, not appended URL)
-    let checksum_url = if spec.has_checksum {
-        let checksum_name = platform::checksum_asset_name(spec.name);
-        github::find_asset(&release, &checksum_name).map(|a| a.browser_download_url.clone())
-    } else {
-        None
-    };
-
-    // Use the detected on-disk version as the "from" version.  Fall back to
-    // state only when detection wasn't possible (e.g. binary not executable).
-    let previous_version = detected_version.or_else(|| {
-        if binary_installed {
-            state.installed_version(spec.name).cloned()
-        } else {
-            None
-        }
-    });
-
-    if binary_installed {
-        eprintln!("  Updating {} to v{}...", spec.name, latest_version);
-    } else {
-        eprintln!("  Installing {} v{}...", spec.name, latest_version);
-    }
-
-    let from_version_str = previous_version
-        .as_ref()
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-
-    telemetry::send_cli_update_started(spec.name, &from_version_str);
-
-    // Download and install
-    let target_path = platform::binary_path(spec.name).ok_or(UpdateError::NoBinDir)?;
-    match download::download_and_install(client, spec, asset, checksum_url.as_deref(), &target_path)
-        .await
-    {
-        Ok(()) => {
-            state.record_install(spec.name, latest_version.clone(), asset_name);
-            telemetry::send_cli_update_succeeded(
-                spec.name,
-                &from_version_str,
-                &latest_version.to_string(),
-            )
-            .await;
-            Ok(UpdateResult::Updated {
-                binary: spec.name.to_string(),
-                from: previous_version,
-                to: latest_version,
-            })
-        }
-        Err(e) => {
-            telemetry::send_cli_update_failed(spec.name, &from_version_str, &e.to_string()).await;
-            Err(UpdateError::Download(e))
-        }
-    }
-}
-
 /// Update iii itself to the latest version.
 ///
-/// Uses the same logic as `update_binary`: only skip the download if the state
+/// Only skip the download if the state
 /// file explicitly records a version >= the latest release AND the binary exists
 /// on disk.  When there is no state entry (e.g. first run after install.sh, or
 /// migrating from the old iii-cli), the update always proceeds so the on-disk
@@ -425,23 +195,6 @@ pub async fn self_update(
             Err(UpdateError::Download(e))
         }
     }
-}
-
-/// Update all installed binaries (including iii itself).
-/// Silently skips binaries not supported on the current platform.
-pub async fn update_all(
-    client: &reqwest::Client,
-    state: &mut AppState,
-) -> Vec<Result<UpdateResult, UpdateError>> {
-    // Self-update first
-    let mut results = vec![self_update(client, state).await];
-
-    for spec in registry::all_binaries() {
-        if platform::check_platform_support(spec).is_ok() {
-            results.push(update_binary(client, spec, state).await);
-        }
-    }
-    results
 }
 
 /// VM binaries `iii update` no longer manages: sandboxes and VM workers now run
@@ -676,41 +429,6 @@ mod tests {
                 .await
                 .is_none()
         );
-    }
-
-    // ── cli_command_for_binary tests ────────────────────────────────
-
-    #[test]
-    fn cli_command_for_binary_resolves_cloud() {
-        assert_eq!(cli_command_for_binary("iii-cloud"), Some("cloud"));
-    }
-
-    #[test]
-    fn cli_command_for_binary_no_longer_knows_console() {
-        // The legacy iii-console was removed from the registry (MOT-3619).
-        assert!(cli_command_for_binary("iii-console").is_none());
-    }
-
-    #[test]
-    fn cli_command_for_binary_returns_none_for_unknown() {
-        assert!(cli_command_for_binary("unknown-binary").is_none());
-    }
-
-    // ── print_update_notifications tests ────────────────────────────
-
-    #[test]
-    fn print_update_notifications_empty_does_not_panic() {
-        print_update_notifications(&[]);
-    }
-
-    #[test]
-    fn print_update_notifications_with_updates_does_not_panic() {
-        let updates = vec![UpdateInfo {
-            binary_name: "iii-cloud".to_string(),
-            current_version: Version::new(0, 8, 0),
-            latest_version: Version::new(0, 9, 0),
-        }];
-        print_update_notifications(&updates);
     }
 
     // ── print_update_result tests ───────────────────────────────────

@@ -19,20 +19,22 @@ iii [OPTIONS] [COMMAND]
 | ------ | ----------- |
 | `-c, --config <CONFIG>` | Path to the config file [default: config.yaml]. When the file does not exist, `iii` offers to create it with an empty workers list (and creates it without asking in non-interactive sessions) |
 | `-v, --version` | Print version and exit |
-| `--no-update-check` | Disable background update and security advisory checks |
 
 **Subcommands:**
 
 | Command | Description |
 | ------- | ----------- |
 | [`call`](#iii-call) | Call a function on a running iii engine |
-| `cloud` | Manage iii Cloud deployments. Dispatches to the external `iii-cloud` binary, which is temporarily maintained outside this repository; run `iii cloud --help` for its current surface. |
+| [`cloud`](#iii-cloud) | Manage iii cloud deployments (`iii cloud deploy`) |
 | [`compose`](#iii-compose) | Serve worker-compose projects or prepare their registry packages |
 | [`kill`](#iii-kill) | Stop iii processes by engine port, by compose project, or every orphaned worker |
+| [`login`](#iii-login) | Sign in to iii cloud: prints a code to approve in the console |
+| [`logout`](#iii-logout) | Forget the saved iii cloud session |
 | [`project`](#iii-project) | Manage iii projects (init, generate-docker) |
 | [`ps`](#iii-ps) | List iii processes on this machine: engines, compose daemons and workers, with the compose project each belongs to |
 | [`registry`](#iii-registry) | Sign in to a worker registry, so Compose can install its private workers |
-| [`update`](#iii-update) | Update iii and managed binaries to their latest versions |
+| [`update`](#iii-update) | Update iii to its latest version |
+| [`whoami`](#iii-whoami) | Show who is signed in to iii cloud, and their teams |
 
 ### `iii call`
 
@@ -69,6 +71,37 @@ iii call [OPTIONS] [FUNCTION_PATH] [KV]...
 <Note>
   `iii call <function> --help` also queries a running engine for the function's description, request schema and observer args, and says when the function is private (observed, not called). That output depends on which workers are registered and is not part of this page; see [Creating Workers / Functions](../creating-workers/functions#attach-request-and-response-schemas).
 </Note>
+
+### `iii cloud`
+
+Manage iii cloud deployments (`iii cloud deploy`)
+
+```text
+iii cloud <COMMAND>
+```
+
+#### `iii cloud deploy`
+
+Deploy to an iii cloud environment, from a commit or from compose files
+
+By default the compose file and its lock are sent (the published ones in `.iii/cloud/` when both exist, else `worker-compose.yaml` and its lock): iii cloud runs published workers, so run `iii build --publish` first when the compose has `path://` containers. With `--commit`, iii cloud deploys that commit of the project's repository.
+
+Exit codes with `--wait`: 0 live, 1 failed or canceled, 3 needs your action (the URL is printed), 2 usage or sign-in error.
+
+```text
+iii cloud deploy [OPTIONS] --env <NAME>
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+| `--env <NAME>` | The environment to deploy, by name (`production`, `staging`...) (required) |
+| `--project <NAME>` | The project, by name. Default: the project of this repository's `origin` remote |
+| `--team <SLUG\|ID>` | The team, by slug or id. Default: your only team |
+| `--commit <SHA>` | Deploy this commit of the project's repository instead of sending files |
+| `-f, --file <COMPOSE>` | The compose file to send, with its lock beside it. Default: `.iii/cloud/` when it holds both published files, else `worker-compose.yaml` |
+| `--wait` | Wait for the deployment to end, printing each stage change |
+| `--confirm` | Approve a plan that creates resources or overrides settings changed in the console |
 
 ### `iii compose`
 
@@ -141,6 +174,32 @@ iii kill [OPTIONS] <--port <PORT>|--compose [<PATH>]|--orphans>
 | `--compose <PATH>` | Stop a compose project: its daemon, managed engine and workers. Takes the compose file or its directory [default: ./worker-compose.yaml] |
 | `--orphans` | Stop every compose worker whose compose daemon is gone |
 | `--force` | Send SIGKILL at once instead of letting processes shut down |
+
+### `iii login`
+
+Sign in to iii cloud: prints a code to approve in the console
+
+In CI, set `III_TOKEN` to an iii cloud API key instead. The session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
+
+```text
+iii login [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+
+### `iii logout`
+
+Forget the saved iii cloud session
+
+```text
+iii logout [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
 
 ### `iii project`
 
@@ -250,7 +309,7 @@ iii registry whoami [OPTIONS]
 
 ### `iii update`
 
-Update iii and managed binaries to their latest versions
+Update iii to its latest version
 
 ```text
 iii update [OPTIONS] [COMMAND]
@@ -258,11 +317,23 @@ iii update [OPTIONS] [COMMAND]
 
 | Argument | Description |
 | -------- | ----------- |
-| `[COMMAND]` | Specific command or binary to update (e.g., "cloud", "self"). Use "self" or "iii" to update only iii. If omitted, updates iii and all installed binaries |
+| `[COMMAND]` | What to update: "self" or "iii". Omitted, iii is updated |
 
 | Option | Description |
 | ------ | ----------- |
 | `--list-targets` | List the targets you can pass to `iii update [COMMAND]` and exit |
+
+### `iii whoami`
+
+Show who is signed in to iii cloud, and their teams
+
+```text
+iii whoami [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
 
 ## Telemetry
 

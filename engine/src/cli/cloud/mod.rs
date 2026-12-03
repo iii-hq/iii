@@ -1,0 +1,284 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! `iii login | logout | whoami` and `iii cloud deploy`: the CLI of iii cloud.
+//!
+//! iii cloud's API is iii functions on `wss://<host>/_iii/ws`, one per OpenAPI operation
+//! (`deployments.create` is `cloud::deployments::create`), called with the session or API key as
+//! a Bearer on the handshake. Only the device sign-in is plain HTTP: nobody has a credential yet.
+
+mod deploy;
+mod login;
+mod session;
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use clap::{Args, Subcommand};
+use colored::Colorize;
+use iii_sdk::{
+    CallRequest, Error, IIIClient, InitOptions, WorkerIdentityMode, register_worker,
+    runtime::WorkerMetadata,
+};
+use serde_json::Value;
+
+pub use deploy::DeployArgs;
+use session::{Source, TOKEN_ENV};
+
+#[derive(Args, Debug, Clone)]
+pub struct CloudUrlArgs {
+    /// The iii cloud to use.
+    #[arg(
+        long,
+        env = "III_CLOUD_URL",
+        value_name = "URL",
+        default_value = "https://cloud.iii.dev"
+    )]
+    pub cloud_url: String,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CloudArgs {
+    #[command(subcommand)]
+    pub command: CloudCommand,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum CloudCommand {
+    /// Deploy to an iii cloud environment, from a commit or from compose files
+    ///
+    /// By default the compose file and its lock are sent (the published ones in
+    /// `.iii/cloud/` when both exist, else `worker-compose.yaml` and its lock): iii cloud runs
+    /// published workers, so run `iii build --publish` first when the compose has `path://`
+    /// containers. With `--commit`, iii cloud deploys that commit of the project's repository.
+    ///
+    /// Exit codes with `--wait`: 0 live, 1 failed or canceled, 3 needs your action (the URL is
+    /// printed), 2 usage or sign-in error.
+    Deploy(DeployArgs),
+}
+
+/// What ends the command: an exit code, and what to tell the person.
+#[derive(Debug, PartialEq)]
+pub struct CliError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl CliError {
+    /// Exit 2: usage or sign-in.
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: 2,
+            message: message.into(),
+        }
+    }
+
+    /// Exit 1.
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            message: message.into(),
+        }
+    }
+}
+
+pub async fn run_login(args: &CloudUrlArgs) -> i32 {
+    finish(login::run(&args.cloud_url).await)
+}
+
+pub async fn run_cloud(args: &CloudArgs) -> i32 {
+    match &args.command {
+        CloudCommand::Deploy(deploy) => finish(deploy::run(deploy).await),
+    }
+}
+
+pub fn run_logout(args: &CloudUrlArgs) -> i32 {
+    finish((|| {
+        let forgotten = session::forget(&session::path()?, &args.cloud_url)?;
+        println!(
+            "{}",
+            if forgotten {
+                "Signed out. The session stays valid until it expires: revoke it in Sessions in the console to end it now."
+            } else {
+                "Not signed in: nothing to forget."
+            }
+        );
+        Ok(0)
+    })())
+}
+
+pub async fn run_whoami(args: &CloudUrlArgs) -> i32 {
+    finish(whoami(&args.cloud_url).await)
+}
+
+async fn whoami(cloud_url: &str) -> Result<i32, CliError> {
+    let cloud = Cloud::connect(cloud_url).await?;
+    let me = cloud.call("identity::me", serde_json::json!({})).await?;
+    let user = &me["user"];
+    let who = user["name"]
+        .as_str()
+        .map_or(String::new(), |n| format!("{n} "));
+    println!(
+        "{who}<{}> on {}",
+        user["email"].as_str().unwrap_or("?"),
+        cloud.url
+    );
+    match &cloud.source {
+        Source::Env => println!("Credential: {TOKEN_ENV} (not the saved session)."),
+        Source::Saved(s) => println!(
+            "Credential: the saved session{}.",
+            s.expires_at
+                .as_deref()
+                .map_or(String::new(), |t| format!(", expires {t}"))
+        ),
+    }
+    for team in me["teams"].as_array().into_iter().flatten() {
+        println!(
+            "  {} ({}) as {}",
+            team["name"].as_str().unwrap_or("?"),
+            team["slug"].as_str().unwrap_or("?"),
+            team["role"].as_str().unwrap_or("?")
+        );
+    }
+    Ok(0)
+}
+
+fn finish(result: Result<i32, CliError>) -> i32 {
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("{} {}", "error:".red(), e.message);
+            e.code
+        }
+    }
+}
+
+/// `wss://<host>/_iii/ws` of an `https://<host>` cloud (`ws://` of `http://`).
+fn engine_address(cloud_url: &str) -> Result<String, CliError> {
+    let base = cloud_url.trim_end_matches('/');
+    let (scheme, rest) = match base.strip_prefix("https://") {
+        Some(rest) => ("wss", rest),
+        None => (
+            "ws",
+            base.strip_prefix("http://").ok_or_else(|| {
+                CliError::usage(format!("{base} is not a URL: use https://<host>"))
+            })?,
+        ),
+    };
+    Ok(format!("{scheme}://{rest}/_iii/ws"))
+}
+
+/// A connection to iii cloud's functions with the credential in use.
+struct Cloud {
+    iii: IIIClient,
+    url: String,
+    source: Source,
+}
+
+impl Cloud {
+    async fn connect(cloud_url: &str) -> Result<Self, CliError> {
+        let url = cloud_url.trim_end_matches('/').to_string();
+        let (source, token) =
+            session::credential(&session::path()?, &url, std::env::var(TOKEN_ENV).ok())?;
+        Self::connect_with(url, source, &token).await
+    }
+
+    async fn connect_with(url: String, source: Source, token: &str) -> Result<Self, CliError> {
+        let iii = register_worker(
+            &engine_address(&url)?,
+            InitOptions {
+                metadata: Some(WorkerMetadata {
+                    name: "iii-cli".into(),
+                    ..Default::default()
+                }),
+                // A second connection must never take the caller's worker name or namespace
+                // (`III_WORKER_NAME`, `III_NAMESPACE`): the cloud's functions are in `default`.
+                identity: WorkerIdentityMode::Explicit,
+                namespace: Some("default".into()),
+                headers: Some(HashMap::from([(
+                    "authorization".to_owned(),
+                    format!("Bearer {token}"),
+                )])),
+                ..Default::default()
+            },
+        );
+        if iii
+            .wait_until_registered(Duration::from_secs(15))
+            .await
+            .is_err()
+        {
+            return Err(CliError::failed(format!(
+                "cannot reach iii cloud at {url}: check the address (--cloud-url, III_CLOUD_URL) and your network"
+            )));
+        }
+        Ok(Self { iii, url, source })
+    }
+
+    /// `cloud::<operation>` with its input object: the answer's JSON, or the API's error.
+    async fn call(&self, operation: &str, input: Value) -> Result<Value, CliError> {
+        let request = CallRequest {
+            timeout_ms: Some(60_000),
+            ..CallRequest::new(format!("cloud::{operation}"), input)
+        };
+        self.iii.call(request).await.map_err(api_error)
+    }
+}
+
+/// An error of a cloud function carries `stacktrace` = `{"status", "body"}`: the HTTP answer.
+fn api_error(error: Error) -> CliError {
+    match error {
+        Error::Remote {
+            message,
+            stacktrace,
+            ..
+        } => {
+            let status = stacktrace
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v["status"].as_u64());
+            match status {
+                Some(401) => CliError::usage(format!(
+                    "iii cloud did not accept the credential: run `iii login` (in CI, check {TOKEN_ENV})"
+                )),
+                _ => CliError::failed(message),
+            }
+        }
+        Error::Timeout => CliError::failed("iii cloud did not answer in time: try again"),
+        other => CliError::failed(format!("iii cloud call failed: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cloud_url_has_its_engine_under_iii_ws() {
+        assert_eq!(
+            engine_address("https://cloud.iii.dev/").unwrap(),
+            "wss://cloud.iii.dev/_iii/ws"
+        );
+        assert_eq!(
+            engine_address("http://127.0.0.1:3111").unwrap(),
+            "ws://127.0.0.1:3111/_iii/ws"
+        );
+        assert_eq!(engine_address("cloud.iii.dev").unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn a_401_is_a_sign_in_problem_and_any_other_status_is_the_apis_message() {
+        let remote = |status: u64, message: &str| Error::Remote {
+            code: "X".into(),
+            message: message.into(),
+            stacktrace: Some(format!(r#"{{"status":{status},"body":{{}}}}"#)),
+        };
+        assert_eq!(api_error(remote(401, "no")).code, 2);
+        let other = api_error(remote(422, "Fix the compose."));
+        assert_eq!(
+            (other.code, other.message.as_str()),
+            (1, "Fix the compose.")
+        );
+    }
+}

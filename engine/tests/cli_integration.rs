@@ -51,7 +51,9 @@ fn help_flag_shows_public_subcommands() {
         }),
         "help should list call with its aliases:\n{stdout}"
     );
-    for subcommand in ["compose", "cloud", "ps", "kill"] {
+    for subcommand in [
+        "compose", "cloud", "login", "logout", "whoami", "ps", "kill",
+    ] {
         assert!(
             stdout
                 .lines()
@@ -391,8 +393,8 @@ fn update_list_targets_prints_targets() {
     assert!(output.status.success(), "exit: {:?}", output.status);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("self") && stdout.contains("cloud"),
-        "expected list-targets to mention self + a managed binary:\n{}",
+        stdout.contains("self") && !stdout.contains("cloud"),
+        "expected list-targets to mention self only:\n{}",
         stdout
     );
 }

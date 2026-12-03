@@ -129,6 +129,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 rusqlite = { version = "0.41.1", features = ["bundled", "hooks"] }
 schemars = "0.8"
 serde_yaml = "0.9"
+toml = "1"
 url = { workspace = true }
 
 anyhow = "1.0.100"
