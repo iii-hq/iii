@@ -149,6 +149,10 @@ pub struct PostHogClient {
     api_key: String,
     host: String,
     fallback_host: Option<String>,
+    /// Set in memory once the primary host fails to connect and the fallback
+    /// succeeds, so subsequent sends in this process go straight to the
+    /// fallback without retrying the unreachable primary.
+    use_fallback: AtomicBool,
     client: reqwest::Client,
 }
 
@@ -398,6 +402,7 @@ impl PostHogClient {
             api_key,
             host,
             fallback_host,
+            use_fallback: AtomicBool::new(false),
             client,
         }
     }
@@ -427,19 +432,31 @@ impl PostHogClient {
         let mut delay = std::time::Duration::from_secs(1);
 
         for attempt in 1..=MAX_RETRIES {
-            match self.client.post(&url).json(&payload).send().await {
-                Ok(response) if response.status().is_success() => {
+            if let Some(ref fb_url) = fallback_url
+                && self.use_fallback.load(Ordering::Relaxed)
+            {
+                if matches!(
+                    self.client.post(fb_url).json(&payload).send().await,
+                    Ok(response) if response.status().is_success()
+                ) {
                     return Ok(());
                 }
-                Ok(_) => {}
-                Err(_) => {
-                    if let Some(ref fb_url) = fallback_url
-                        && matches!(
-                            self.client.post(fb_url).json(&payload).send().await,
-                            Ok(response) if response.status().is_success()
-                        )
-                    {
+            } else {
+                match self.client.post(&url).json(&payload).send().await {
+                    Ok(response) if response.status().is_success() => {
                         return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        if let Some(ref fb_url) = fallback_url
+                            && matches!(
+                                self.client.post(fb_url).json(&payload).send().await,
+                                Ok(response) if response.status().is_success()
+                            )
+                        {
+                            self.use_fallback.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1019,7 +1036,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_posthog_send_batch_falls_back_on_transport_error() {
+    async fn test_posthog_send_batch_falls_back_and_latches_endpoint() {
+        let fallback = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/batch/"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(2)
+            .mount(&fallback)
+            .await;
+
+        let client = PostHogClient::with_fallback(
+            "phc_test".to_string(),
+            "http://127.0.0.1:1".to_string(),
+            Some(fallback.uri()),
+        );
+        assert!(!client.use_fallback.load(Ordering::Relaxed));
+        client.send_batch(vec![sample_event()]).await.unwrap();
+        assert!(client.use_fallback.load(Ordering::Relaxed));
+
+        // Second call goes straight to the latched fallback without retrying primary.
+        client.send_batch(vec![sample_event()]).await.unwrap();
+        fallback.verify().await;
+    }
+
+    #[tokio::test]
+    async fn test_posthog_send_batch_skips_primary_once_fallback_latched() {
+        let primary = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/batch/"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&primary)
+            .await;
+
         let fallback = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/batch/"))
@@ -1030,12 +1079,15 @@ mod tests {
 
         let client = PostHogClient::with_fallback(
             "phc_test".to_string(),
-            "http://127.0.0.1:1".to_string(),
+            primary.uri(),
             Some(fallback.uri()),
         );
+        client.use_fallback.store(true, Ordering::Relaxed);
         client.send_batch(vec![sample_event()]).await.unwrap();
+        primary.verify().await;
         fallback.verify().await;
     }
+
     #[test]
     fn test_posthog_client_attaches_fallback_only_for_implicit_default() {
         let default_client = PostHogClient::from_host_override("phc_test".to_string(), None);
