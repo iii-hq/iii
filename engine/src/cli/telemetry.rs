@@ -77,9 +77,10 @@ fn build_posthog_client_from_env() -> Option<PostHogClient> {
         .ok()
         .or_else(|| Some(POSTHOG_PROJECT_API_KEY.to_string()))
         .filter(|key| !key.trim().is_empty())?;
-    let host =
-        std::env::var("POSTHOG_HOST").unwrap_or_else(|_| "https://us.i.posthog.com".to_string());
-    Some(PostHogClient::new(key, host))
+    let host_override = std::env::var("POSTHOG_HOST")
+        .ok()
+        .filter(|h| !h.trim().is_empty());
+    Some(PostHogClient::from_host_override(key, host_override))
 }
 
 /// Sends a batch of events in one request.
