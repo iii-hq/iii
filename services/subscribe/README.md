@@ -57,12 +57,12 @@ The same worker runs the waitlist of [iii.dev/cloud-beta](https://iii.dev/cloud-
    becomes Resend's `first_name` and the rest `last_name`; without one, the contact has no name and
    the thank-you opens "Hey there,":
    - Already in the beta segment: nothing is sent.
-   - Otherwise: emails a confirmation link (template `confirm-cloud-beta`, `{{{CONFIRM_URL}}}`):
+   - Otherwise: emails a confirmation link (template `CLOUD_BETA_CONFIRM_TEMPLATE_ID`, which reads it from `{{{CONFIRM_URL}}}`):
      `SITE_URL/cloud-beta-confirm#token=…`. The token seals the address and the name; nothing is
      stored, and the confirmation email doesn't carry the name, so the form can't put chosen text in
      front of someone else's inbox.
 2. `cloud-beta::confirm`, `POST /api/subscribe/cloud-beta/confirm` with `{"token": "..."}`, from the
-   Confirm button of that page: sends the thank-you (template `cloud-beta-welcome`, greeting
+   Confirm button of that page: sends the thank-you (template `CLOUD_BETA_TEMPLATE_ID`, greeting
    `{{{NAME}}}`, HTML-escaped, once per address via `Idempotency-Key`), then creates the contact in
    the `CLOUD_BETA_SEGMENT_ID` segment. A contact Resend already has (an updates subscriber) is added
    to the segment instead, with a missing first or last name filled in (never overwritten).
@@ -79,13 +79,14 @@ already proxies them; no infrastructure change.
 
 ### Resend setup
 
-`scripts/setup-cloud-beta.ts` creates (or finds) the "iii Cloud beta" segment and creates or updates
-both templates from `emails/*.html`, then publishes them. It's safe to run again after editing a
-template:
+The "iii Cloud beta" segment and both templates live in Resend, not in this repository; edit and
+publish the templates there. Their IDs are in `worker-compose.yaml`. A template must keep the
+variable the worker sends it:
 
-```bash
-RESEND_API_KEY=re_... bun scripts/setup-cloud-beta.ts   # prints CLOUD_BETA_SEGMENT_ID
-```
+| Template | Variable |
+| --- | --- |
+| Confirmation (`CLOUD_BETA_CONFIRM_TEMPLATE_ID`) | `CONFIRM_URL`, the link to confirm |
+| Thank-you (`CLOUD_BETA_TEMPLATE_ID`) | `NAME`, the first name or `there` |
 
 ## Configuration
 
@@ -104,9 +105,9 @@ Set in `worker-compose.yaml`, except the key:
 | `ALLOWED_ORIGINS`    | `worker-compose.yaml`                  |
 | `MAX_EMAILS_PER_MINUTE` | Optional, default 20                |
 | `CLOUD_BETA_SEGMENT_ID` | `worker-compose.yaml` (beta routes are off without it) |
-| `CLOUD_BETA_CONFIRM_TEMPLATE_ID` | `worker-compose.yaml` (template ID or alias) |
+| `CLOUD_BETA_CONFIRM_TEMPLATE_ID` | `worker-compose.yaml` (Resend template ID) |
 | `CLOUD_BETA_CONFIRM_SUBJECT` | `worker-compose.yaml`              |
-| `CLOUD_BETA_TEMPLATE_ID` | `worker-compose.yaml` (template ID or alias) |
+| `CLOUD_BETA_TEMPLATE_ID` | `worker-compose.yaml` (Resend template ID) |
 | `CLOUD_BETA_SUBJECT` | `worker-compose.yaml`                  |
 
 ## Develop
