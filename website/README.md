@@ -138,7 +138,9 @@ Add a shadcn component with `pnpm dlx shadcn@latest add <component>` from this d
 
 See [`.env.example`](./.env.example). Production builds load GTM, PostHog and Common Room (after cookie consent) and
 post email signups to `/api/subscribe` by default: CloudFront proxies it to the signup API on iii Cloud
-(`services/subscribe`), which adds the contact in Resend and sends the welcome email. Set
+(`services/subscribe`), which adds the contact in Resend and sends the welcome email. The iii Cloud beta waitlist
+(`/cloud-beta`, confirmed at `/cloud-beta-confirm`, both kept out of search by `robots.txt`) posts to
+`/api/subscribe/cloud-beta` on the same API and follows the same variable. Set
 `NEXT_PUBLIC_ENABLE_ANALYTICS=false` and `NEXT_PUBLIC_SUBSCRIBE_URL=` on preview or demo projects to keep their
 traffic and test signups out. Live GitHub
 and Discord counts need no keys; they are read at build time from public endpoints.
