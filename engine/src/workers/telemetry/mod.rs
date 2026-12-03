@@ -28,7 +28,7 @@ use crate::worker_connections::WorkerConnectionTelemetryMeta;
 use crate::workers::traits::Worker;
 
 use self::environment::EnvironmentInfo;
-use self::posthog::{POSTHOG_PROJECT_API_KEY, PostHogClient, ProductEvent};
+use self::posthog::{POSTHOG_DEFAULT_HOST, POSTHOG_PROJECT_API_KEY, PostHogClient, ProductEvent};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,13 +72,20 @@ fn resolve_posthog_api_key(config: &TelemetryConfig) -> Option<String> {
         .filter(|key| !key.trim().is_empty())
 }
 
-fn resolve_posthog_host(config: &TelemetryConfig) -> String {
+fn resolve_posthog_host_override(config: &TelemetryConfig) -> Option<String> {
     config
         .posthog_host
         .clone()
-        .or_else(|| std::env::var("POSTHOG_HOST").ok())
         .filter(|host| !host.trim().is_empty())
-        .unwrap_or_else(|| "https://us.i.posthog.com".to_string())
+        .or_else(|| {
+            std::env::var("POSTHOG_HOST")
+                .ok()
+                .filter(|host| !host.trim().is_empty())
+        })
+}
+
+fn resolve_posthog_host(config: &TelemetryConfig) -> String {
+    resolve_posthog_host_override(config).unwrap_or_else(|| POSTHOG_DEFAULT_HOST.to_string())
 }
 
 struct ProjectContext {
@@ -896,9 +903,9 @@ impl Worker for TelemetryWorker {
         tracing::info!("Anonymous telemetry enabled. Set III_TELEMETRY_ENABLED=false to disable.");
 
         let posthog_client = resolve_posthog_api_key(&telemetry_config).map(|key| {
-            Arc::new(PostHogClient::new(
+            Arc::new(PostHogClient::from_host_override(
                 key,
-                resolve_posthog_host(&telemetry_config),
+                resolve_posthog_host_override(&telemetry_config),
             ))
         });
 
@@ -1388,14 +1395,33 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_resolve_posthog_host_defaults_to_us_cloud() {
+    fn test_resolve_posthog_host_defaults_to_first_party_proxy() {
         unsafe {
             env::remove_var("POSTHOG_HOST");
         }
         assert_eq!(
             resolve_posthog_host(&TelemetryConfig::default()),
-            "https://us.i.posthog.com"
+            POSTHOG_DEFAULT_HOST
         );
+    }
+
+    #[test]
+    #[serial]
+    fn test_resolve_posthog_host_override_falls_back_to_env_when_config_blank() {
+        unsafe {
+            env::set_var("POSTHOG_HOST", "https://eu.i.posthog.com");
+        }
+        let config = TelemetryConfig {
+            posthog_host: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_posthog_host_override(&config).as_deref(),
+            Some("https://eu.i.posthog.com")
+        );
+        unsafe {
+            env::remove_var("POSTHOG_HOST");
+        }
     }
 
     #[test]
