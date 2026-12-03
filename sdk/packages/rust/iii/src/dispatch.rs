@@ -104,6 +104,7 @@ pub(crate) async fn execute(
     handler: RemoteFunctionHandlerWithMetadata,
     mut ctx: InvocationCtx,
     local_depth: u32,
+    client: IIIClient,
 ) -> Executed {
     use iii_helpers::observability::opentelemetry::KeyValue;
     use iii_helpers::observability::opentelemetry::trace::{
@@ -133,6 +134,7 @@ pub(crate) async fn execute(
     let frame = Arc::new(Frame {
         ctx: Some(ctx),
         local_depth,
+        client: Some(client),
     });
 
     let trace_payloads = otel_cx.span().is_recording() && trace_payloads_enabled();
@@ -710,7 +712,16 @@ impl IIIClient {
             };
             let started = Instant::now();
             let metadata = ctx.metadata.clone();
-            let executed = execute(parent_cx, payload, metadata, handler, ctx, local_depth).await;
+            let executed = execute(
+                parent_cx,
+                payload,
+                metadata,
+                handler,
+                ctx,
+                local_depth,
+                self.clone(),
+            )
+            .await;
             if local {
                 entry
                     .stats
@@ -741,7 +752,16 @@ impl IIIClient {
             stacktrace,
             otel_cx,
             frame,
-        } = execute(parent_cx, payload, metadata, handler, ctx, local_depth).await;
+        } = execute(
+            parent_cx,
+            payload,
+            metadata,
+            handler,
+            ctx,
+            local_depth,
+            self.clone(),
+        )
+        .await;
         let elapsed = started.elapsed();
         if local {
             entry.stats.record(result.is_ok(), elapsed);

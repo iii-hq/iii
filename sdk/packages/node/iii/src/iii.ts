@@ -63,9 +63,11 @@ import {
 } from './iii-types'
 import {
   type ActiveInvocation,
+  addClient,
   currentContext,
   MAX_LOCAL_DEPTH,
   publicContext,
+  removeClient,
   runInContext,
 } from './invocation-context'
 import {
@@ -478,6 +480,9 @@ class Sdk implements IIIClient {
 
     // Lets `iii ps` find this worker however it was started.
     this.removeProcessMarker = announceProcess(this.address, this.workerName)
+
+    // For `currentClient()`: the bindings of other workers ask for it.
+    addClient(this)
 
     this.reporter.start()
     this.connect()
@@ -1372,6 +1377,7 @@ class Sdk implements IIIClient {
       caller,
       observe_depth: parent?.observe_depth ?? 0,
       localDepth: (parent?.localDepth ?? 0) + 1,
+      client: this,
     }
 
     // The observers the call is delivered from: those active when it started.
@@ -1598,6 +1604,7 @@ class Sdk implements IIIClient {
    * Gracefully shutdown the iii, cleaning up all resources.
    */
   shutdown = async (): Promise<void> => {
+    removeClient(this)
     this.isShuttingDown = true
     this.removeProcessMarker()
 
@@ -2188,6 +2195,7 @@ class Sdk implements IIIClient {
         function_id,
         invocation_id: invocation_id ?? crypto.randomUUID(),
         observe_depth: observeFields.observe_depth ?? 0,
+        client: this,
       }
       if (observeFields.caller) ctx.caller = observeFields.caller
       if (observeFields.activation) ctx.activation = observeFields.activation

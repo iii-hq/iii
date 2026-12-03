@@ -2076,9 +2076,11 @@ impl IIIClient {
             held_frames: Mutex::new(Vec::new()),
             marker: Mutex::new(None),
         };
-        Self {
+        let client = Self {
             inner: Arc::new(inner),
-        }
+        };
+        crate::context::add_client(&client);
+        client
     }
 
     pub(crate) fn from_inner(inner: Arc<IIIInner>) -> Self {
@@ -2393,6 +2395,7 @@ impl IIIClient {
     /// worker.shutdown();
     /// ```
     pub fn shutdown(&self) {
+        crate::context::remove_client(self);
         self.inner.running.store(false, Ordering::SeqCst);
         // reports still buffered will never go out: counted as INACTIVE
         self.inner.reporter.close();
@@ -2427,6 +2430,7 @@ impl IIIClient {
     /// # }
     /// ```
     pub async fn shutdown_async(&self) {
+        crate::context::remove_client(self);
         self.inner.running.store(false, Ordering::SeqCst);
         // reports still buffered will never go out: counted as INACTIVE
         self.inner.reporter.close();

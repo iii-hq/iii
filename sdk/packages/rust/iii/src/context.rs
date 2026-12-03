@@ -18,12 +18,22 @@
 //! }));
 //! # }
 //! ```
+//!
+//! The frame also has the client that runs the handler. Generated bindings
+//! read it with [`current_client`], so they take no client.
 
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, Weak},
+};
 
 use serde_json::Value;
 
-use crate::protocol::{Activation, Caller};
+use crate::{
+    error::Error,
+    iii::{IIIClient, IIIInner},
+    protocol::{Activation, Caller},
+};
 
 /// The invocation a handler is running for.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,12 +64,23 @@ pub struct InvocationCtx {
 }
 
 /// The current invocation plus what the SDK tracks per task.
-#[derive(Debug)]
 pub(crate) struct Frame {
     /// `None` inside `scope(None, ..)`: no invocation, but the nesting stays.
     pub ctx: Option<InvocationCtx>,
     /// How many local calls are nested on this task's stack.
     pub local_depth: u32,
+    /// The client that runs the handler of this frame.
+    pub client: Option<IIIClient>,
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("ctx", &self.ctx)
+            .field("local_depth", &self.local_depth)
+            .field("client", &self.client.is_some())
+            .finish()
+    }
 }
 
 impl Frame {
@@ -92,8 +113,79 @@ where
     let frame = Frame {
         ctx: ctx.into(),
         local_depth: local_depth(),
+        client: frame_client(),
     };
     CURRENT.scope(Some(Arc::new(frame)), fut)
+}
+
+/// The client that runs the handler of the current task, if a handler runs.
+fn frame_client() -> Option<IIIClient> {
+    CURRENT
+        .try_with(|frame| frame.as_ref().and_then(|f| f.client.clone()))
+        .ok()
+        .flatten()
+}
+
+/// The clients of this process: each one that was made and did not shut down.
+static CLIENTS: Mutex<Vec<Weak<IIIInner>>> = Mutex::new(Vec::new());
+
+pub(crate) fn add_client(client: &IIIClient) {
+    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    clients.retain(|known| known.strong_count() > 0);
+    clients.push(Arc::downgrade(&client.inner));
+}
+
+pub(crate) fn remove_client(client: &IIIClient) {
+    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    clients
+        .retain(|known| known.strong_count() > 0 && !known.ptr_eq(&Arc::downgrade(&client.inner)));
+}
+
+fn process_clients() -> Vec<IIIClient> {
+    let clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    clients
+        .iter()
+        .filter_map(Weak::upgrade)
+        .map(IIIClient::from_inner)
+        .collect()
+}
+
+/// The client of the place where the caller runs. Generated bindings call it,
+/// so a binding takes no client.
+///
+/// 1. In a handler: the client that runs it.
+/// 2. Out of a handler, when the process has one client: that client.
+/// 3. Out of a handler, when the process has more than one: an error. The SDK
+///    does not pick one; pass the client to the call.
+///
+/// # Examples
+/// ```rust,no_run
+/// # use iii_sdk::{register_worker, InitOptions};
+/// let worker = register_worker("ws://localhost:49134", InitOptions::default());
+/// let same = iii_sdk::current_client().expect("one client in this process");
+/// # let _ = (worker, same);
+/// ```
+pub fn current_client() -> Result<IIIClient, Error> {
+    pick_client(frame_client(), process_clients)
+}
+
+fn pick_client(
+    of_handler: Option<IIIClient>,
+    of_process: impl FnOnce() -> Vec<IIIClient>,
+) -> Result<IIIClient, Error> {
+    if let Some(client) = of_handler {
+        return Ok(client);
+    }
+    let mut clients = of_process();
+    match clients.len() {
+        1 => Ok(clients.remove(0)),
+        0 => Err(Error::Runtime(
+            "this process has no iii client: call register_worker first".into(),
+        )),
+        count => Err(Error::Runtime(format!(
+            "this process has {count} iii clients and no handler runs here: pass the client to the call"
+        ))),
+    }
 }
 
 /// Borrow-based access for the SDK's hot paths: no clone of the context.
@@ -175,6 +267,7 @@ mod tests {
         let frame = Arc::new(Frame {
             ctx: Some(ctx("a::b")),
             local_depth: 7,
+            client: None,
         });
         scope_frame(frame, async {
             let with_ctx = tokio::spawn(scope(current_invocation(), async { local_depth() }));
@@ -183,6 +276,70 @@ mod tests {
                 (local_depth(), current_invocation().is_none())
             }));
             assert_eq!(without.await.unwrap(), (7, true));
+        })
+        .await;
+    }
+
+    fn client(address: &str) -> IIIClient {
+        IIIClient::new(address)
+    }
+
+    fn same(a: &IIIClient, b: &IIIClient) -> bool {
+        Arc::ptr_eq(&a.inner, &b.inner)
+    }
+
+    #[test]
+    fn a_handler_gets_its_own_client() {
+        let (mine, other) = (client("ws://a"), client("ws://b"));
+        let picked = pick_client(Some(mine.clone()), || vec![mine.clone(), other]).unwrap();
+        assert!(same(&picked, &mine));
+    }
+
+    #[test]
+    fn out_of_a_handler_the_only_client_is_the_one() {
+        let only = client("ws://a");
+        let picked = pick_client(None, || vec![only.clone()]).unwrap();
+        assert!(same(&picked, &only));
+    }
+
+    #[test]
+    fn out_of_a_handler_two_clients_are_an_error() {
+        let Err(Error::Runtime(message)) =
+            pick_client(None, || vec![client("ws://a"), client("ws://b")])
+        else {
+            panic!("the SDK must not pick one of two clients");
+        };
+        assert!(message.contains("2 iii clients"), "{message}");
+    }
+
+    #[test]
+    fn no_client_is_an_error() {
+        let Err(Error::Runtime(message)) = pick_client(None, Vec::new) else {
+            panic!("no client to give");
+        };
+        assert!(message.contains("no iii client"), "{message}");
+    }
+
+    #[test]
+    fn a_client_is_of_the_process_until_it_shuts_down() {
+        let made = client("ws://a");
+        assert!(process_clients().iter().any(|known| same(known, &made)));
+        remove_client(&made);
+        assert!(!process_clients().iter().any(|known| same(known, &made)));
+    }
+
+    #[tokio::test]
+    async fn a_task_with_scope_keeps_the_client_of_the_handler() {
+        let mine = client("ws://a");
+        let frame = Arc::new(Frame {
+            ctx: Some(ctx("a::b")),
+            local_depth: 0,
+            client: Some(mine.clone()),
+        });
+        scope_frame(frame, async {
+            assert!(same(&frame_client().unwrap(), &mine));
+            let kept = tokio::spawn(scope(current_invocation(), async { frame_client() }));
+            assert!(same(&kept.await.unwrap().unwrap(), &mine));
         })
         .await;
     }

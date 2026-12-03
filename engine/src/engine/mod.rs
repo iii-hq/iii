@@ -1006,6 +1006,34 @@ impl Engine {
                 let mut invocation_id = invocation_id;
                 let mut _chain_guard = None;
                 let namespace_of_function: &str = resolved_namespace;
+                // The record of routed calls, for a tester. It does not need tiers.
+                if self.effects.records()
+                    && self
+                        .function_owners
+                        .contains_key(&(namespace_of_function.to_string(), function_id.to_string()))
+                {
+                    let id = invocation_id.get_or_insert_with(Uuid::new_v4).to_string();
+                    let caller_worker = self
+                        .worker_registry
+                        .get_worker_name(&worker.id)
+                        .unwrap_or_else(|| worker.id.to_string());
+                    let caller = caller.as_deref();
+                    self.effects.record_call(&crate::effects::RecordedCall {
+                        invocation_id: &id,
+                        function_id,
+                        namespace: namespace_of_function,
+                        payload: &body,
+                        caller_worker: &caller_worker,
+                        caller_function: caller.and_then(|c| c.function_id.as_deref()),
+                        origin: caller.and_then(|c| {
+                            c.routed_invocation_id
+                                .as_deref()
+                                .or(c.invocation_id.as_deref())
+                        }),
+                        observer: None,
+                        mock: None,
+                    });
+                }
                 if self.effects.enabled()
                     && self
                         .function_owners
@@ -1602,6 +1630,33 @@ impl Engine {
                     // without an id: the engine drops a refusal of it.
                     let answer = (*invocation_id)
                         .filter(|_| !matches!(action, Some(crate::protocol::CallAction::Void)));
+                    // The record of routed calls, for a tester: a call through
+                    // an observer goes to the observer's target, and it comes
+                    // from the function that the observer observes.
+                    if self.effects.records()
+                        && let Some(observer) = self.observers.get(&activation.observer_id)
+                    {
+                        let id = invocation_id.unwrap_or_else(Uuid::new_v4).to_string();
+                        let caller_worker = self
+                            .worker_registry
+                            .get_worker_name(&worker.id)
+                            .unwrap_or_else(|| worker.id.to_string());
+                        self.effects.record_call(&crate::effects::RecordedCall {
+                            invocation_id: &id,
+                            function_id: &observer.target.1,
+                            namespace: &observer.target.0,
+                            payload: &data,
+                            caller_worker: &caller_worker,
+                            caller_function: Some(&observer.function.1),
+                            origin: caller.as_deref().and_then(|c| {
+                                c.routed_invocation_id
+                                    .as_deref()
+                                    .or(c.invocation_id.as_deref())
+                            }),
+                            observer: Some(&observer.id),
+                            mock: None,
+                        });
+                    }
                     let call = crate::observer::ObserverCall {
                         invocation_id: *invocation_id,
                         data,
@@ -1682,6 +1737,68 @@ impl Engine {
                             function_id = %function_id,
                             "InvokeFunction carried an empty namespace; dropped"
                         );
+                    }
+                    return Ok(());
+                }
+
+                // The mocks of a tester (`III_EFFECTS_MOCKS_FILE`): the engine
+                // answers the call, and no worker gets it.
+                if let Some((mock, response)) = self.effects.mock_of(function_id, data) {
+                    let id = invocation_id.unwrap_or_else(Uuid::new_v4).to_string();
+                    let caller_worker = self
+                        .worker_registry
+                        .get_worker_name(&worker.id)
+                        .unwrap_or_else(|| worker.id.to_string());
+                    let caller = caller.as_deref();
+                    self.effects.record_call(&crate::effects::RecordedCall {
+                        invocation_id: &id,
+                        function_id,
+                        namespace: effective_namespace(namespace),
+                        payload: data,
+                        caller_worker: &caller_worker,
+                        caller_function: caller.and_then(|c| c.function_id.as_deref()),
+                        origin: caller.and_then(|c| {
+                            c.routed_invocation_id
+                                .as_deref()
+                                .or(c.invocation_id.as_deref())
+                        }),
+                        observer: None,
+                        mock: Some(mock),
+                    });
+                    let answer = (*invocation_id)
+                        .filter(|_| !matches!(action, Some(crate::protocol::CallAction::Void)));
+                    if let Some(invocation_id) = answer {
+                        let error = response.get("error").map(|error| {
+                            let text = |key, or: &str| {
+                                error
+                                    .get(key)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(or)
+                                    .to_string()
+                            };
+                            ErrorBody::new(
+                                text("code", "MOCK"),
+                                text("message", "an error of a mock"),
+                            )
+                        });
+                        let result = match error {
+                            Some(_) => None,
+                            None => Some(response.get("result").cloned().unwrap_or(Value::Null)),
+                        };
+                        self.send_msg(
+                            worker,
+                            Message::InvocationResult {
+                                invocation_id,
+                                function_id: function_id.clone(),
+                                result,
+                                error,
+                                traceparent: None,
+                                baggage: None,
+                                matched: None,
+                                delivered: false,
+                            },
+                        )
+                        .await;
                     }
                     return Ok(());
                 }
@@ -2480,6 +2597,14 @@ impl Engine {
                         .ok()
                 });
                 self.effects.set_declared(&namespace, &reg_id, declared);
+                if self.effects.records() {
+                    let worker_name = self
+                        .worker_registry
+                        .get_worker_name(&worker.id)
+                        .unwrap_or_else(|| worker.id.to_string());
+                    self.effects
+                        .record_registration(&namespace, &reg_id, &worker_name);
+                }
 
                 if let Some(invocation) = invocation {
                     let Some(http_module) = self
@@ -3608,6 +3733,11 @@ impl Engine {
         worker_id: Uuid,
         conflict: NamespaceConflict,
     ) {
+        self.effects.record_rejection(
+            &conflict.namespace,
+            &conflict.name,
+            WORKER_NAMESPACE_CONFLICT,
+        );
         let Some(worker) = self.worker_registry.get_worker(&worker_id) else {
             return;
         };
