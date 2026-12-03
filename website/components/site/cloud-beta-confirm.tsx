@@ -53,11 +53,11 @@ export function CloudBetaConfirm() {
           you get access.
         </p>
         <p>
-          Until then, build locally with the{' '}
-          <a href={links.quickstart} className={link}>
-            quickstart
+          In the meantime, try out iii locally by{' '}
+          <a href={links.install} className={link}>
+            installing it
           </a>{' '}
-          or say hi on{' '}
+          or tell us what you plan to run on{' '}
           <a href={links.discord} className={link}>
             Discord
           </a>
