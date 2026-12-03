@@ -1,0 +1,6 @@
+name: cloud-health
+description: Answers GET /health with 200 for the iii cloud healthcheck.
+runtime:
+  base_image: node:24
+scripts:
+  start: corepack pnpm install --frozen-lockfile --prod --ignore-workspace && exec node index.js

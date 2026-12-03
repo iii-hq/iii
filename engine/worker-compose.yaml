@@ -41,9 +41,6 @@ containers:
   cloud-health:
     worker: path://./cloud-health
     start_after: [http]
-    scripts:
-      install: pnpm install --frozen-lockfile --ignore-workspace
-      run: node index.js
 cloud:
   healthcheck:
     path: /health
