@@ -1036,6 +1036,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_posthog_send_batch_uses_primary_and_skips_fallback_on_success() {
+        let primary = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/batch/"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(2)
+            .mount(&primary)
+            .await;
+
+        let fallback = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/batch/"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&fallback)
+            .await;
+
+        let client = PostHogClient::with_fallback(
+            "phc_test".to_string(),
+            primary.uri(),
+            Some(fallback.uri()),
+        );
+        client.send_batch(vec![sample_event()]).await.unwrap();
+        client.send_batch(vec![sample_event()]).await.unwrap();
+        assert!(!client.use_fallback.load(Ordering::Relaxed));
+        primary.verify().await;
+        fallback.verify().await;
+    }
+
+    #[tokio::test]
     async fn test_posthog_send_batch_falls_back_and_latches_endpoint() {
         let fallback = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))

@@ -805,6 +805,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_posthog_payload_uses_primary_and_skips_fallback_on_success() {
+        let primary = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/batch/"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&primary)
+            .await;
+
+        let fallback = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/batch/"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&fallback)
+            .await;
+
+        let client = build_http_client().expect("http client");
+        let event = ProductEvent {
+            device_id: "dev-1".to_string(),
+            user_id: None,
+            event_type: "project_created".to_string(),
+            event_properties: serde_json::json!({}),
+            user_properties: None,
+            platform: "iii-tools".to_string(),
+            os_name: "linux".to_string(),
+            app_version: "0.27.1".to_string(),
+            time: 1700000000000,
+            insert_id: "ins-1".to_string(),
+            ip: Some("$remote".to_string()),
+        };
+        let payload = build_posthog_payload("phc_test", &event, serde_json::json!({}), None);
+        send_posthog_payload(&client, &primary.uri(), Some(&fallback.uri()), &payload).await;
+        primary.verify().await;
+        fallback.verify().await;
+    }
+
+    #[tokio::test]
     async fn send_posthog_payload_falls_back_on_transport_error() {
         let fallback = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
