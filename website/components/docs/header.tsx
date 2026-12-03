@@ -5,7 +5,6 @@ import { usePathname } from 'next/navigation'
 import { useTheme } from 'next-themes'
 import { useEffect, useState } from 'react'
 import { IconGitHub, IconMoon, IconSun } from '@/components/icons/iconly'
-import { SeasonalLink } from '@/components/seasonal/seasonal-link'
 import { communityLinks, DesktopNav, StatLink } from '@/components/site/header'
 import { NavLogo } from '@/components/site/nav-graphics'
 import { useLiveCommunityStats } from '@/hooks/use-live-community-stats'
@@ -63,14 +62,9 @@ export function DocsHeader({ stats: buildStats, sidebar }: { stats: CommunitySta
   return (
     <header className="sticky top-0 z-40 border-b bg-background/80 backdrop-blur-xl backdrop-saturate-150">
       <div className="mx-auto flex h-14 max-w-[1440px] items-center gap-2 pr-3 pl-4 md:pr-4 md:pl-5">
-        <SeasonalLink
-          href="/"
-          label="iii home"
-          size={24}
-          className={cn('mr-3 flex items-center rounded-md', focusRing)}
-        >
+        <a href="/" aria-label="iii home" className={cn('mr-3 flex items-center rounded-md', focusRing)}>
           <NavLogo />
-        </SeasonalLink>
+        </a>
 
         <DesktopNav
           community={communityLinks(stats)}
