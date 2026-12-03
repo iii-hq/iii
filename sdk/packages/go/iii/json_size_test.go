@@ -245,7 +245,7 @@ func TestJSONReplayWriterAndReattachGuards(t *testing.T) {
 	c.pending[id] = pending
 	c.offline = [][]byte{raw}
 	c.mu.Unlock()
-	c.onConnect()
+	c.onConnect(nil)
 	select {
 	case out := <-pending:
 		var ie *InvocationError

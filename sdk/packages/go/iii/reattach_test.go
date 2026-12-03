@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -89,5 +91,59 @@ func TestReconnectSendsReattach(t *testing.T) {
 	}
 	if tok := stringField(got[reattachIdx], "reattach_token"); tok != "tok-old" {
 		t.Errorf("reattach reattach_token = %q, want %q", tok, "tok-old")
+	}
+}
+
+// A full outbound channel has no receiver once this socket's writer exits.
+func TestReplayReturnsWhenWriterStops(t *testing.T) {
+	c := New("ws://unused")
+	t.Cleanup(func() { _ = c.Close() })
+	for i := 0; i < cap(c.outbound); i++ {
+		c.outbound <- []byte(`{"type":"pong"}`)
+	}
+	frame := []byte(`{"type":"invokefunction","function_id":"orders::next"}`)
+	c.offline = [][]byte{frame}
+	writerDone := make(chan struct{})
+	replayDone := make(chan struct{})
+	go func() { c.onConnect(writerDone); close(replayDone) }()
+	close(writerDone)
+	select {
+	case <-replayDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("replay blocked after writer exited")
+	}
+	if len(c.offline) != 1 || string(c.offline[0]) != string(frame) {
+		t.Fatal("lost unsent offline call")
+	}
+}
+
+func TestCloseCancelsUnpublishedConnection(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+	c := New(strings.Replace(server.URL, "http", "ws", 1))
+	done := make(chan error, 1)
+	go func() { _, err := c.runConnection(); done <- err }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upgrade not started")
+	}
+	_ = c.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected clean shutdown, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown did not cancel setup")
 	}
 }
