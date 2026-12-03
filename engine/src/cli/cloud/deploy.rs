@@ -381,6 +381,8 @@ struct KeyInfo {
     team: Team,
     project: Project,
     environment: Environment,
+    #[serde(default)]
+    permissions: Vec<String>,
 }
 
 /// An API key is for one environment: `--team/--project/--env`, when given, must name it.
@@ -400,6 +402,13 @@ fn key_target(args: &DeployArgs, key: KeyInfo) -> Result<Target, CliError> {
             "this API key is for environment `{}` of project `{}` in team `{}`: drop --team/--project/--env, or use a key for the environment you mean",
             environment.name, project.name, team.slug
         )));
+    }
+    // Following a deployment reads it: a key with `deploy` alone can start one, not watch it.
+    if args.wait && !key.permissions.iter().any(|p| p == "read") {
+        return Err(CliError::usage(
+            "--wait follows the deployment, which needs the API key's read permission: give the key \
+             deploy and read, or deploy without --wait",
+        ));
     }
     Ok(Target {
         team_id: key.team.id,
@@ -505,11 +514,13 @@ async fn execute(
         target.environment_id.as_str(),
         created["id"].as_str().unwrap_or_default(),
     );
-    let code = follow(cloud, ids, pace).await?;
+    let (code, blocked) = follow(cloud, ids, pace).await?;
     if code == 3 {
+        // Blocking plan issues need a change to the files; only resources waiting for approval
+        // take --confirm.
         eprintln!(
             "The deployment needs your action: review it at {url}{}.",
-            if args.confirm {
+            if args.confirm || blocked {
                 ""
             } else {
                 ", or run again with --confirm"
@@ -519,13 +530,14 @@ async fn execute(
     Ok(code)
 }
 
-/// Prints one line per stage change until the deployment ends: its exit code. With no event for
-/// `pace.idle` the stream is given up and the status is polled every `pace.poll`.
+/// Prints one line per stage change until the deployment ends: its exit code, and whether it ended
+/// on an error (for one that needs action: blocking plan issues). With no event for `pace.idle` the
+/// stream is given up and the status is polled every `pace.poll`.
 async fn follow(
     cloud: &Cloud,
     (team, environment, deployment): (&str, &str, &str),
     pace: Pace,
-) -> Result<i32, CliError> {
+) -> Result<(i32, bool), CliError> {
     let ids =
         json!({ "team_id": team, "environment_id": environment, "deployment_id": deployment });
     let mut seen: HashMap<String, String> = HashMap::new();
@@ -575,16 +587,22 @@ async fn follow(
         let deployment = cloud.call_retrying("deployments::get", ids.clone()).await?;
         let status = deployment["status"].as_str().unwrap_or_default();
         if let Some(code) = exit_for(status) {
-            if let Some(error) = deployment["error"].as_object() {
+            let error = deployment["error"].as_object();
+            if let Some(error) = error {
                 eprintln!(
-                    "Failed at {}: {} {}",
+                    "{} at {}: {} {}",
+                    if code == 3 {
+                        "Needs your action"
+                    } else {
+                        "Failed"
+                    },
                     error["stage"].as_str().unwrap_or("?"),
                     error["hint"].as_str().unwrap_or_default(),
                     error["action"].as_str().unwrap_or_default()
                 );
             }
             println!("Deployment {status}.");
-            return Ok(code);
+            return Ok((code, error.is_some()));
         }
         if polling && status != last_status {
             println!("Deployment {status}...");
@@ -805,7 +823,8 @@ mod tests {
         serde_json::from_value(json!({
             "team": {"id": "t1", "slug": "acme"},
             "project": {"id": "p1", "name": "web", "endpoint_slug": "web-x1"},
-            "environment": {"id": "e1", "name": env}
+            "environment": {"id": "e1", "name": env},
+            "permissions": ["deploy"]
         }))
         .unwrap()
     }
@@ -853,6 +872,22 @@ mod tests {
         other.team = Some("acme".into());
         other.project = Some("nope".into());
         assert!(key_target(&other, key("staging")).is_err());
+    }
+
+    #[test]
+    fn wait_with_a_key_that_cannot_read_is_refused_before_anything_is_created() {
+        let mut wait = args(None);
+        wait.wait = true;
+        let error = key_target(&wait, key("staging")).err().unwrap();
+        assert_eq!(error.code, 2);
+        assert!(
+            error.message.contains("read permission"),
+            "{}",
+            error.message
+        );
+        let mut reader = key("staging");
+        reader.permissions.push("read".into());
+        assert!(key_target(&wait, reader).is_ok());
     }
 
     fn git_in(dir: &Path, args: &[&str]) {
@@ -1044,7 +1079,7 @@ mod tests {
             );
             answer(
                 "cloud::keys::current",
-                json!({"team": {"id": "t1", "slug": "acme"}, "project": {"id": "p1", "name": "web", "endpoint_slug": "web-x1"}, "environment": {"id": "e1", "name": "staging"}}),
+                json!({"team": {"id": "t1", "slug": "acme"}, "project": {"id": "p1", "name": "web", "endpoint_slug": "web-x1"}, "environment": {"id": "e1", "name": "staging"}, "permissions": ["deploy", "read"]}),
             );
             let gets = Arc::new(Mutex::new(0));
             let (get_called, seen_gets) = (called.clone(), gets.clone());
