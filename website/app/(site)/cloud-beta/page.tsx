@@ -21,7 +21,7 @@ export default function CloudBetaPage() {
       <CloudBetaIntro title="iii Cloud">
         <p>
           <span className="text-foreground">Private beta.</span> iii Cloud runs your engine and workers for you and
-          deploys them from git. We're letting teams in over the next few weeks.
+          deploys them from git. Signup below to get early access.
         </p>
       </CloudBetaIntro>
       <CloudBetaForm className="mt-8" />
