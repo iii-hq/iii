@@ -362,20 +362,27 @@ fn build_posthog_event_with_flag(
 }
 
 impl PostHogClient {
-    /// Create a new PostHog client with the given project API key and host.
-    /// When `host` resolves to [`POSTHOG_DEFAULT_HOST`], automatically falls
-    /// back to [`POSTHOG_FALLBACK_HOST`] if the IPv4-only endpoint cannot be
-    /// reached (for example on IPv6-only networks). Explicit custom hosts do
-    /// not fall back so tests and private proxies never leak to US Cloud.
+    /// Create a new PostHog client with an explicit custom host (no fallback).
+    /// Passing an empty/whitespace host uses [`POSTHOG_DEFAULT_HOST`] with
+    /// automatic fallback to [`POSTHOG_FALLBACK_HOST`].
     pub fn new(api_key: String, host: String) -> Self {
-        let resolved_host = if host.trim().is_empty() {
-            POSTHOG_DEFAULT_HOST.to_string()
-        } else {
-            host
-        };
-        let fallback_host = (resolved_host.trim_end_matches('/') == POSTHOG_DEFAULT_HOST)
-            .then(|| POSTHOG_FALLBACK_HOST.to_string());
-        Self::with_fallback(api_key, resolved_host, fallback_host)
+        let host_override = (!host.trim().is_empty()).then_some(host);
+        Self::from_host_override(api_key, host_override)
+    }
+
+    /// Create a new PostHog client from an optional explicit host override.
+    /// When `host_override` is `None` (or blank), uses [`POSTHOG_DEFAULT_HOST`]
+    /// with automatic fallback to [`POSTHOG_FALLBACK_HOST`] on transport errors.
+    /// Any explicit override disables fallback even if it equals the default URL.
+    pub fn from_host_override(api_key: String, host_override: Option<String>) -> Self {
+        match host_override.filter(|h| !h.trim().is_empty()) {
+            Some(host) => Self::with_fallback(api_key, host, None),
+            None => Self::with_fallback(
+                api_key,
+                POSTHOG_DEFAULT_HOST.to_string(),
+                Some(POSTHOG_FALLBACK_HOST.to_string()),
+            ),
+        }
     }
 
     fn with_fallback(api_key: String, host: String, fallback_host: Option<String>) -> Self {
@@ -1029,16 +1036,29 @@ mod tests {
         client.send_batch(vec![sample_event()]).await.unwrap();
         fallback.verify().await;
     }
-
     #[test]
-    fn test_posthog_client_attaches_fallback_only_for_default_host() {
-        let default_client =
-            PostHogClient::new("phc_test".to_string(), POSTHOG_DEFAULT_HOST.to_string());
+    fn test_posthog_client_attaches_fallback_only_for_implicit_default() {
+        let default_client = PostHogClient::from_host_override("phc_test".to_string(), None);
         assert_eq!(default_client.host, "https://e.iii.dev");
         assert_eq!(
             default_client.fallback_host.as_deref(),
             Some(POSTHOG_FALLBACK_HOST)
         );
+
+        let blank_client =
+            PostHogClient::from_host_override("phc_test".to_string(), Some("   ".to_string()));
+        assert_eq!(blank_client.host, "https://e.iii.dev");
+        assert_eq!(
+            blank_client.fallback_host.as_deref(),
+            Some(POSTHOG_FALLBACK_HOST)
+        );
+
+        let explicit_same_url = PostHogClient::from_host_override(
+            "phc_test".to_string(),
+            Some("https://e.iii.dev".to_string()),
+        );
+        assert_eq!(explicit_same_url.host, "https://e.iii.dev");
+        assert_eq!(explicit_same_url.fallback_host, None);
 
         let custom_client = PostHogClient::new(
             "phc_test".to_string(),
@@ -1046,7 +1066,6 @@ mod tests {
         );
         assert_eq!(custom_client.fallback_host, None);
     }
-
     // =========================================================================
     // Constants
     // =========================================================================

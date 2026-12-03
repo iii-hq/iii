@@ -180,11 +180,20 @@ fn posthog_batch_url(host: &str) -> String {
     format!("{}/batch/", host.trim_end_matches('/'))
 }
 
-fn resolve_posthog_host() -> String {
+fn resolve_posthog_host_override() -> Option<String> {
     std::env::var("POSTHOG_HOST")
         .ok()
         .filter(|host| !host.trim().is_empty())
-        .unwrap_or_else(|| POSTHOG_DEFAULT_HOST.to_string())
+}
+
+fn resolve_posthog_host() -> (String, Option<&'static str>) {
+    match resolve_posthog_host_override() {
+        Some(explicit) => (explicit, None),
+        None => (
+            POSTHOG_DEFAULT_HOST.to_string(),
+            Some(POSTHOG_FALLBACK_HOST),
+        ),
+    }
 }
 
 fn resolve_posthog_api_key() -> Option<String> {
@@ -296,14 +305,12 @@ async fn post_posthog(
     let Some(key) = resolve_posthog_api_key() else {
         return;
     };
-    let host = resolve_posthog_host();
-    let fallback_host = (host.trim_end_matches('/') == POSTHOG_DEFAULT_HOST)
-        .then(|| POSTHOG_FALLBACK_HOST.to_string());
+    let (host, fallback_host) = resolve_posthog_host();
     let Some(client) = build_http_client() else {
         return;
     };
     let payload = build_posthog_payload(&key, event, event_properties, user_properties);
-    send_posthog_payload(&client, &host, fallback_host.as_deref(), &payload).await;
+    send_posthog_payload(&client, &host, fallback_host, &payload).await;
 }
 
 async fn send_posthog_payload(
@@ -770,7 +777,28 @@ mod tests {
         unsafe {
             std::env::set_var("POSTHOG_HOST", "   ");
         }
-        assert_eq!(resolve_posthog_host(), POSTHOG_DEFAULT_HOST);
+        assert_eq!(
+            resolve_posthog_host(),
+            (
+                POSTHOG_DEFAULT_HOST.to_string(),
+                Some(POSTHOG_FALLBACK_HOST)
+            )
+        );
+        unsafe {
+            std::env::remove_var("POSTHOG_HOST");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
+    fn resolve_posthog_host_disables_fallback_for_explicit_override() {
+        unsafe {
+            std::env::set_var("POSTHOG_HOST", "https://e.iii.dev/");
+        }
+        assert_eq!(
+            resolve_posthog_host(),
+            ("https://e.iii.dev/".to_string(), None)
+        );
         unsafe {
             std::env::remove_var("POSTHOG_HOST");
         }

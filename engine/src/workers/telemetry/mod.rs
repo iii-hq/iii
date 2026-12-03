@@ -72,13 +72,16 @@ fn resolve_posthog_api_key(config: &TelemetryConfig) -> Option<String> {
         .filter(|key| !key.trim().is_empty())
 }
 
-fn resolve_posthog_host(config: &TelemetryConfig) -> String {
+fn resolve_posthog_host_override(config: &TelemetryConfig) -> Option<String> {
     config
         .posthog_host
         .clone()
         .or_else(|| std::env::var("POSTHOG_HOST").ok())
         .filter(|host| !host.trim().is_empty())
-        .unwrap_or_else(|| POSTHOG_DEFAULT_HOST.to_string())
+}
+
+fn resolve_posthog_host(config: &TelemetryConfig) -> String {
+    resolve_posthog_host_override(config).unwrap_or_else(|| POSTHOG_DEFAULT_HOST.to_string())
 }
 
 struct ProjectContext {
@@ -896,9 +899,9 @@ impl Worker for TelemetryWorker {
         tracing::info!("Anonymous telemetry enabled. Set III_TELEMETRY_ENABLED=false to disable.");
 
         let posthog_client = resolve_posthog_api_key(&telemetry_config).map(|key| {
-            Arc::new(PostHogClient::new(
+            Arc::new(PostHogClient::from_host_override(
                 key,
-                resolve_posthog_host(&telemetry_config),
+                resolve_posthog_host_override(&telemetry_config),
             ))
         });
 
