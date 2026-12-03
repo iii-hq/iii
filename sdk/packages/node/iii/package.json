@@ -77,7 +77,7 @@
   "dependencies": {
     "@iii-dev/helpers": "workspace:*",
     "@opentelemetry/api": "^1.9.0",
-    "ws": "^8.21.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@opentelemetry/context-async-hooks": "^2.11.0",
