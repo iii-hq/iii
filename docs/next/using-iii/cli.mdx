@@ -40,7 +40,7 @@ iii compose --namespace dev --up --file worker-compose.yaml
 
 ## Managing iii Cloud deployments
 
-`iii login` signs in with a code you approve in the console (set `III_CLOUD_TOKEN` to an API key in CI).
+`iii login` signs in with a code you approve in the console (set `III_CLOUD_TOKEN` to an API key in CI: permission `deploy`, plus `read` to follow the deployment with `--wait`).
 `iii cloud deploy --env <name>` (an API key names its own environment, so `--env` is not needed with one) sends the compose file and its lock, or deploys a commit with
 `--commit`. A compose file with `path://` containers is not deployable as it is: `iii build --publish`
 publishes each one as a private registry worker (with the key `registry login` saves, or
