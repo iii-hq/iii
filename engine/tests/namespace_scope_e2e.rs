@@ -242,6 +242,54 @@ async fn denied_worker_admission_preserves_the_serving_connection() {
     assert_eq!(result.unwrap(), Some(json!("still serving")));
 }
 
+/// After an engine restart a legacy call-only client can present an obsolete
+/// worker id. Nothing can be transferred, but it may still use its call grants.
+#[tokio::test]
+async fn a_legacy_call_only_session_can_call_after_a_stale_reattach() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (port, engine) = spawn_scoped_engine().await;
+    let id = "orders::status";
+    engine.register_function_handler_ns(
+        "orders",
+        RegisterFunctionRequest {
+            function_id: id.into(),
+            description: None,
+            request_format: None,
+            response_format: None,
+            metadata: None,
+        },
+        Handler::new(|_: Value| async { FunctionResult::Success(Some(json!("available"))) }),
+    );
+    let mut req = format!("ws://127.0.0.1:{port}/")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("x-test-session", "calls-only".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let call = uuid::Uuid::new_v4();
+    for msg in [
+        json!({"type":"reattach", "previous_worker_id":uuid::Uuid::new_v4(), "reattach_token":"retired"}),
+        json!({"type":"invokefunction", "invocation_id":call, "namespace":"orders", "function_id":id, "data":{}}),
+    ] {
+        ws.send(WsMessage::text(msg.to_string())).await.unwrap();
+    }
+    let response = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let WsMessage::Text(text) = frame {
+                let msg: Value = serde_json::from_str(&text).unwrap();
+                assert_ne!(msg["type"], "registrationrejected");
+                if msg["invocation_id"] == json!(call) {
+                    return msg;
+                }
+            }
+        }
+        panic!("call-only connection closed");
+    })
+    .await
+    .unwrap();
+    assert_eq!(response["result"], "available");
+}
+
 /// The attack the fix must stop: register a function while the namespace is still
 /// pending, announce a forbidden namespace, then never close. The buffered
 /// registration must not drain into `default` when the grace timer fires.

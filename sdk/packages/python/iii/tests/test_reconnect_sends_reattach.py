@@ -143,3 +143,51 @@ async def test_shutdown_awaits_initial_connection_cleanup(monkeypatch, from_asyn
         if client._thread.is_alive():
             client._loop.call_soon_threadsafe(client._loop.stop)
             await asyncio.to_thread(client._thread.join, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_setup_write_recovers_terminal_rejection(monkeypatch, reconnect):
+    from iii.errors import RegistrationRejectedError
+
+    monkeypatch.setattr("iii_helpers.observability.telemetry.init_otel", lambda **kwargs: None)
+    monkeypatch.setattr("iii_helpers.observability.telemetry.attach_event_loop", lambda loop: None)
+    original = III._on_connected
+    attempts = 0
+
+    async def after_close(self, ws, metadata):
+        # Let the actual websockets protocol buffer the final message and
+        # finish closing before the SDK attempts its first write.
+        await asyncio.wait_for(ws.wait_closed(), 5)
+        await original(self, ws, metadata)
+
+    monkeypatch.setattr(III, "_on_connected", after_close)
+
+    async def handle(ws):
+        nonlocal attempts
+        attempts += 1
+        if not reconnect or attempts > 1:
+            await ws.send(json.dumps({"type": "workerregistered", "worker_id": "ignore"}))
+            await ws.send(json.dumps({"type": "registrationrejected", "code": "NAMESPACE_FORBIDDEN", "namespace": "private"}))
+        await ws.close()
+
+    async with websockets.serve(handle, "127.0.0.1", 0) as server:
+        client = III(
+            f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}",
+            InitOptions(reconnection_config=ReconnectionConfig(initial_delay_ms=1, max_retries=3)),
+        )
+        try:
+            async def settled():
+                await client._initial_connect_task
+                if client._reconnect_task:
+                    await client._reconnect_task
+
+            await asyncio.wait_for(client._on_sdk_loop(settled()), 5)
+            assert isinstance(client._fatal_error, RegistrationRejectedError)
+            assert client._fatal_error.code == "NAMESPACE_FORBIDDEN"
+            assert client._connection_state == "failed"
+            assert client._worker_id is None
+            assert client._ws is None
+            assert attempts == (2 if reconnect else 1)
+        finally:
+            await asyncio.to_thread(client.shutdown)

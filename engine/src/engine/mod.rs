@@ -482,6 +482,12 @@ pub struct Engine {
     /// other. The `kind` records how the current owner registered so a release
     /// can branch on it if needed; the CAS key for release is the owner id.
     pub(crate) function_owners: Arc<DashMap<(String, String), (Uuid, InvocationKind)>>,
+    /// Striped by (namespace, id): one regular owner publishes its handler and
+    /// options before a restarting successor can claim the same function.
+    /// Independent of `function_owners`, which publication callbacks read.
+    publication_gates: Arc<[tokio::sync::Mutex<()>; 64]>,
+    #[cfg(test)]
+    pause_after_claim: Option<(Uuid, Arc<tokio::sync::Notify>)>,
     /// Records the current owning WS connection for each live worker name,
     /// keyed by `(namespace, worker_name)`. Populated when a worker sends
     /// `engine::workers::register` (see `claim_worker_name`) and CAS-released by
@@ -564,6 +570,9 @@ impl Engine {
             observers,
             configuration_listeners: Arc::new(Default::default()),
             function_owners,
+            publication_gates: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
+            #[cfg(test)]
+            pause_after_claim: None,
             worker_name_owners: Arc::new(DashMap::new()),
             worker_names_released: Arc::new(tokio::sync::Notify::new()),
             namespace_states: Arc::new(DashMap::new()),
@@ -2498,6 +2507,19 @@ impl Engine {
                 } else {
                     None
                 };
+                let publication_guard = if invocation.is_none() {
+                    use std::hash::{Hash, Hasher};
+                    let mut hash = std::collections::hash_map::DefaultHasher::new();
+                    (&namespace, &reg_id).hash(&mut hash);
+                    Some(
+                        self.publication_gates
+                            [hash.finish() as usize % self.publication_gates.len()]
+                        .lock()
+                        .await,
+                    )
+                } else {
+                    None
+                };
                 if worker
                     .cleanup_claimed
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -2520,6 +2542,7 @@ impl Engine {
                 };
                 if let Err(conflict) = claim {
                     // Release the write guard before awaiting the rejection send.
+                    drop(publication_guard);
                     drop(function_ids_guard);
                     // Unlike a worker-name conflict, this costs the worker one
                     // function, not its connection: the rest of its exports are
@@ -2536,6 +2559,13 @@ impl Engine {
                     )
                     .await;
                     return Ok(());
+                }
+
+                #[cfg(test)]
+                if let Some((id, resume)) = &self.pause_after_claim
+                    && *id == worker.id
+                {
+                    resume.notified().await;
                 }
 
                 self.service_registry
@@ -2675,6 +2705,14 @@ impl Engine {
                     && let Some(session) = &worker.session
                     && let Some(rejected) = self.admission_rejection(session, None)
                 {
+                    if Uuid::parse_str(previous_worker_id)
+                        .ok()
+                        .and_then(|id| self.worker_registry.get_worker(&id))
+                        .is_none()
+                    {
+                        // No live worker to protect. Do not restore observers or leases.
+                        return Ok(());
+                    }
                     self.cancel_namespace_grace_timer(&worker.id);
                     self.abort_namespace_resolution(worker);
                     self.send_msg(worker, rejected).await;
@@ -9023,6 +9061,73 @@ mod tests {
         engine.cleanup_worker(&worker).await;
 
         assert!(engine.functions.get("orders", "orders::create").is_none());
+    }
+
+    #[tokio::test]
+    async fn restart_during_publication_routes_to_the_successor_after_cleanup() {
+        use futures_util::poll;
+        ensure_default_meter();
+        let mut engine = Engine::new();
+        let (old_tx, _old_rx) = mpsc::channel(8);
+        let old = WorkerConnection::new(old_tx);
+        let (new_tx, mut new_rx) = mpsc::channel(8);
+        let new = WorkerConnection::new(new_tx);
+        let resume = Arc::new(tokio::sync::Notify::new());
+        engine.pause_after_claim = Some((old.id, resume.clone()));
+        let ns = "orders";
+        let id = "orders::status";
+        let registration = register_function_msg(id);
+        for worker in [&old, &new] {
+            engine.worker_registry.register_worker(worker.clone());
+            engine.begin_namespace_resolution(worker);
+            engine.resolve_connection_namespace(worker, ns).await;
+        }
+
+        // Pause A after ownership was claimed but before its handler exists.
+        let mut first = std::pin::pin!(engine.router_msg(&old, &registration));
+        assert!(poll!(&mut first).is_pending());
+        assert_eq!(
+            engine
+                .function_owners
+                .get(&(ns.into(), id.into()))
+                .unwrap()
+                .0,
+            old.id
+        );
+        assert!(engine.functions.get(ns, id).is_none());
+        let mut cleanup = std::pin::pin!(engine.cleanup_worker(&old));
+        assert!(poll!(&mut cleanup).is_pending());
+        assert!(engine.is_connection_tearing_down(&old.id));
+        // B is a fresh process, not a reattach. It must not overtake A.
+        let mut successor = std::pin::pin!(engine.router_msg(&new, &registration));
+        assert!(poll!(&mut successor).is_pending());
+        resume.notify_one();
+        first.await.unwrap();
+        successor.await.unwrap();
+        cleanup.await;
+
+        // A correct owner-map entry alone does not prove the handler reaches B.
+        let serve = async {
+            let msg = new_rx.recv().await.unwrap().into_message().unwrap();
+            let Message::InvokeFunction {
+                invocation_id: Some(call),
+                function_id,
+                ..
+            } = msg
+            else {
+                panic!("expected the replacement to receive the call");
+            };
+            assert_eq!(function_id, id);
+            engine.router_msg(&new, &serde_json::from_value(json!({
+                "type":"invocationresult", "invocation_id":call, "function_id":id, "result":"replacement"
+            })).unwrap()).await.unwrap();
+        };
+        let call = engine.call_with_metadata_ns(ns, id, json!({}), None);
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(call, serve) })
+                .await
+                .unwrap();
+        assert_eq!(result.unwrap(), Some(json!("replacement")));
     }
 
     #[tokio::test]

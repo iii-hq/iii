@@ -57,12 +57,13 @@ automatically.
 
 ## Step 3: Tune the registration grace period, if needed
 
-A connection gets its namespace from `engine::workers::register`. A client can send registration
-messages before this call. The engine holds these messages until the namespace is known, or until
-the grace period expires and the connection is set to `default`.
+Only legacy connections that omit the namespace header and query parameter use this timer. If it
+expires before `engine::workers::register` arrives, the engine releases the queued registrations in
+`default`. A later announcement of another namespace closes the connection. With an explicit
+declaration, registrations wait for matching authorized metadata and admission of the worker name;
+increasing the timeout does not unblock them.
 
-The default grace period is 5000 ms. Raise it if workers on slow links register but land in `default`
-unexpectedly:
+The default is 5000 ms. To give a legacy worker on a slow link more time to announce its namespace:
 
 ```yaml worker-compose.yaml
 engine:
@@ -71,7 +72,7 @@ engine:
 ```
 
 Set `III_NAMESPACE_GRACE_MS` in the engine process environment, not in a worker environment. It
-applies to namespace resolution for all new worker connections and overrides
+applies to namespace resolution for legacy connections only and overrides
 `registration_namespace_grace_ms`. A directly supervised engine keeps the same field at the top
 level of `config.yaml`.
 
@@ -125,7 +126,7 @@ returns no `namespaces` keeps the behaviour it had.
 - [ ] Stop publishers and drain active `iii-queue` jobs before the upgrade (Step 2)
 - [ ] Back up the queue data and preserve its `file_path` or broker settings (Step 2)
 - [ ] Rename the queue configuration id from `iii-queue` to `queue` (Step 2)
-- [ ] Raise `registration_namespace_grace_ms` if workers land in `default` unexpectedly (Step 3)
+- [ ] Raise `registration_namespace_grace_ms` if legacy workers need more time to announce their namespace (Step 3)
 - [ ] Rename `engine::*` function ids registered by namespaced workers (Step 4)
 - [ ] Add `namespace:` to `expose_functions` rules for namespaced workers (Step 5)
 - [ ] Move `allowed_functions` grants for namespaced workers into `namespaces` (Step 5)

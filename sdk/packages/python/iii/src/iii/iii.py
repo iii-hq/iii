@@ -915,7 +915,15 @@ class III:
                 max_size=_MAX_JSON_MESSAGE_BYTES,
             )
             log.info(f"Connected to {self._address}")
-            await self._on_connected(ws, metadata)
+            try:
+                await self._on_connected(ws, metadata)
+            except (websockets.ConnectionClosed, OSError):
+                # Setup writes precede the receiver. A closed transport may
+                # still have the engine's final rejection buffered for recv().
+                if self._ws is ws:
+                    self._ws = None
+                await self._recover_setup_rejection(ws)
+                raise
         except asyncio.CancelledError:
             # Shutdown closes the published connection. Before publication only
             # this attempt owns the socket, including while its writes are blocked.
@@ -953,6 +961,26 @@ class III:
                     log.debug(f"Closing the failed socket raised: {close_error!r}")
             if self._running:
                 self._schedule_reconnect()
+
+    async def _recover_setup_rejection(self, ws: ClientConnection) -> None:
+        # Inspect only the failed socket, never dispatch frames or wait for a
+        # hello on healthy connections. Bound both wait time and buffered work.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 0.1
+        try:
+            for _ in range(16):
+                raw = await asyncio.wait_for(ws.recv(), deadline - loop.time())
+                try:
+                    data = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(data, dict) and data.get("type") == MessageType.REGISTRATION_REJECTED.value:
+                    if data.get("code") not in _FUNCTION_REJECTIONS or not data.get("function_id"):
+                        self._handle_registration_rejected(data)
+                        return
+
+        except Exception as error:
+            log.debug("No terminal registration rejection recovered: %r", error)
 
     def _schedule_reconnect(self) -> None:
         if not self._reconnect_task or self._reconnect_task.done():
@@ -1368,7 +1396,7 @@ class III:
         # Stop first so the receive loop's ConnectionClosed handler (and any
         # pending reconnect loop) sees `_running is False` and gives up.
         self._running = False
-        if self._reconnect_task and not self._reconnect_task.done():
+        if self._reconnect_task and self._reconnect_task is not asyncio.current_task() and not self._reconnect_task.done():
             self._reconnect_task.cancel()
         self._set_connection_state("failed")
         # Fail in-flight invocations; they will never resolve on a dead link.
