@@ -2635,10 +2635,31 @@ impl Daemon {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
         let gate = self.build_gate(path).await;
+        let scope = self.teardown_scope(path, container).await?;
         // Known resources must stop even if the operator's current YAML or lock is invalid.
         // Close admission before waiting for mutation: preparation may own a new adapter.
-        let _stopping = gate.stop(self.teardown_scope(path, container).await?).await;
-        let _mutation = self.lock_mutation(path).await;
+        let admitted = async {
+            let stopping = gate.stop(scope).await;
+            (stopping, self.lock_mutation(path).await)
+        };
+        // A `down` its caller follows (`iii call` with a stream) runs as an operation the caller
+        // can cancel: checked before any build is stopped, and while it waits for the mutation
+        // lock. Once it holds the lock, the teardown finishes, as every other `down` does.
+        let (_stopping, _mutation) = match crate::operation::active(&operation_id) {
+            Some(operation) => {
+                let cancelled = || ComposeError::OperationCancelled {
+                    operation_id: operation_id.clone(),
+                };
+                if operation.is_cancelled() {
+                    return Err(cancelled());
+                }
+                crate::shutdown::ShutdownSignal::from_receiver(operation.cancellation())
+                    .run(admitted)
+                    .await
+                    .ok_or_else(cancelled)?
+            }
+            None => admitted.await,
+        };
         // Re-read only the retained graph: a mutation ahead of down may have replaced it.
         let _current_stopping = gate.stop(self.teardown_scope(path, container).await?).await;
         crate::report::mutation_begin(path);
@@ -2728,6 +2749,11 @@ impl Daemon {
         project
             .logs(container, cursors, tail, stream, wait_ms)
             .await
+    }
+
+    /// Where every retained log of a project ends now, by container, declared or not.
+    pub async fn log_ends(&self, file: Option<&Path>) -> Result<BTreeMap<String, LogCursor>> {
+        self.status(file).await?.log_ends().await
     }
 
     fn validate_engine_policy_file(&self, path: &Path) -> Result<()> {
@@ -2962,6 +2988,19 @@ impl MutationOutcome {
 
     pub(crate) fn is_failed(&self) -> bool {
         self.status == OpStatus::Failed
+    }
+
+    /// Whether the mutation changed the file or a running worker.
+    pub(crate) fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// The code and message of the first worker that could not reach its target state, when the
+    /// mutation failed.
+    pub(crate) fn error(&self) -> Option<(&str, &str)> {
+        self.error
+            .as_ref()
+            .map(|error| (error.code.as_str(), error.message.as_str()))
     }
 
     /// Requested containers that ended in error while the operation still
@@ -3249,10 +3288,10 @@ pub(crate) fn expand_graph(
         });
     }
 
-    let host = reference
-        .rsplit_once('/')
-        .map(|(host, _)| host)
-        .unwrap_or("");
+    // What the reference puts before its worker name, shared by the graph's
+    // other workers. A scoped name keeps its own slash: `registry.example/@acme/ade`
+    // has the host `registry.example`, and `@acme/ade` none.
+    let host = crate::registry::reference_prefix(reference);
 
     let nodes: BTreeMap<&str, &crate::registry::Node> = graph
         .nodes
@@ -3263,11 +3302,14 @@ pub(crate) fn expand_graph(
     // A local declaration is an operator-owned implementation of that worker.
     // Keep it as the dependency boundary instead of replacing it with the
     // registry package or inheriting the published package's dependency tree.
+    // `path_workers` holds container keys while the graph holds package names:
+    // a local container stands in for the dependency that would be declared
+    // under its key, so `queue` for `@acme/queue` as for `queue`.
     let mut reachable = BTreeSet::new();
     let mut satisfied_by_path = BTreeSet::new();
     let mut visit = vec![asked.key.clone()];
     while let Some(name) = visit.pop() {
-        if name != asked.key && path_workers.contains(&name) {
+        if name != asked.key && path_workers.contains(crate::registry::container_key(&name)) {
             satisfied_by_path.insert(name);
             continue;
         }
@@ -3301,6 +3343,8 @@ pub(crate) fn expand_graph(
     };
     declarable.insert(asked.key.clone());
 
+    // A registry dependency is named by its package name, retargeted to its container
+    // key later; a local one by the key of the container that stands in for it.
     let needs = |name: &str| -> Vec<String> {
         let mut needed: Vec<String> = graph
             .edges
@@ -3310,7 +3354,13 @@ pub(crate) fn expand_graph(
                     && to != name
                     && (declarable.contains(to) || satisfied_by_path.contains(to))
             })
-            .map(|(_, to)| to.clone())
+            .map(|(_, to)| {
+                if declarable.contains(to) {
+                    to.clone()
+                } else {
+                    crate::registry::container_key(to).to_string()
+                }
+            })
             .collect();
         needed.sort();
         needed.dedup();
@@ -3335,16 +3385,24 @@ pub(crate) fn expand_graph(
     // dependency-first order from the edges, preferring the requested root
     // only after other ready nodes so independent registry entries cannot put
     // it before a dependency that becomes ready in the same wave.
+    // The order follows the package edges between declarable nodes only: a local key in
+    // `needs` may spell a package name (`queue` standing in for `@acme/queue` while the
+    // package `queue` is requested), and is no edge between registry nodes.
     let mut pending: BTreeMap<String, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for name in &declarable {
-        let dependencies: Vec<String> = needs(name)
-            .into_iter()
-            .filter(|dependency| declarable.contains(dependency))
+        let dependencies: BTreeSet<&String> = graph
+            .edges
+            .iter()
+            .filter(|(from, to)| from == name && to != name && declarable.contains(to))
+            .map(|(_, to)| to)
             .collect();
         pending.insert(name.clone(), dependencies.len());
         for dependency in dependencies {
-            dependents.entry(dependency).or_default().push(name.clone());
+            dependents
+                .entry(dependency.clone())
+                .or_default()
+                .push(name.clone());
         }
     }
     for entries in dependents.values_mut() {

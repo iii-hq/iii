@@ -44,7 +44,8 @@ Next writes every page as `<route>.html`. `scripts/finalize-dist.ts` then moves 
 (`infra/terraform/website/cloudfront_functions/redirects.js`) serves those two prefixes as directory sites with
 trailing-slash canonical URLs. Top-level pages stay `manifesto.html`, `privacy-policy.html`: the deploy syncs the
 `/<page>` → `/<page>.html` map into a CloudFront KeyValueStore from `scripts/routes-kvs.ts`. Adding a page is a
-content-only change. Do not change these shapes; they are the site's canonical URLs.
+content-only change. A plain-text file in `public/` gets an extensionless URL only when it is listed in
+`TEXT_ROUTES` there: `/supercharge` serves `public/supercharge.txt` as text/plain. Do not change these shapes; they are the site's canonical URLs.
 
 `scripts/generate-llms-agents.ts` reads the homepage copy from the built `dist/index.html`: the hero `<h1>` and its
 paragraph, each section's head (eyebrow, `<h2>`, lede), the FAQ from the page's FAQPage JSON-LD, and the footer.
@@ -138,7 +139,9 @@ Add a shadcn component with `pnpm dlx shadcn@latest add <component>` from this d
 
 See [`.env.example`](./.env.example). Production builds load GTM, PostHog and Common Room (after cookie consent) and
 post email signups to `/api/subscribe` by default: CloudFront proxies it to the signup API on iii Cloud
-(`services/subscribe`), which adds the contact in Resend and sends the welcome email. Set
+(`services/subscribe`), which adds the contact in Resend and sends the welcome email. The iii Cloud beta waitlist
+(`/cloud-beta`, confirmed at `/cloud-beta-confirm`, both kept out of search by `robots.txt`) posts to
+`/api/subscribe/cloud-beta` on the same API and follows the same variable. Set
 `NEXT_PUBLIC_ENABLE_ANALYTICS=false` and `NEXT_PUBLIC_SUBSCRIBE_URL=` on preview or demo projects to keep their
 traffic and test signups out. Live GitHub
 and Discord counts need no keys; they are read at build time from public endpoints.

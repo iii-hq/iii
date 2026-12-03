@@ -35,11 +35,24 @@ export function isRoutablePage(file: string): boolean {
   return file.endsWith(HTML_EXT) && !NOT_PAGES.has(file) && !file.startsWith("_")
 }
 
-// Map each top-level page file (foo.html) to its pretty-URL key (/foo → /foo.html).
-export function desiredRoutes(htmlFiles: string[]): KvsEntry[] {
-  return htmlFiles
-    .filter(isRoutablePage)
-    .map((f) => ({ Key: `/${f.slice(0, -HTML_EXT.length)}`, Value: `/${f}` }))
+// Plain-text files in public/ that are also served at an extensionless URL, as
+// text/plain (the object keeps its .txt content type): /supercharge is the
+// agent instructions file. Listed by name so files such as robots.txt and
+// llms.txt never gain a pretty route.
+export const TEXT_ROUTES = new Set(["supercharge.txt"])
+
+export function isRoutableText(file: string): boolean {
+  return TEXT_ROUTES.has(file)
+}
+
+const stripExt = (f: string) => f.slice(0, f.lastIndexOf("."))
+
+// Map each top-level page file (foo.html) to its pretty-URL key (/foo → /foo.html),
+// plus each listed text file (/supercharge → /supercharge.txt).
+export function desiredRoutes(files: string[]): KvsEntry[] {
+  return files
+    .filter((f) => isRoutablePage(f) || isRoutableText(f))
+    .map((f) => ({ Key: `/${stripExt(f)}`, Value: `/${f}` }))
     .sort((a, b) => a.Key.localeCompare(b.Key))
 }
 

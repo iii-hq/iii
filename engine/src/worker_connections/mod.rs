@@ -402,6 +402,10 @@ pub struct WorkerConnection {
     /// path runs the connection's cleanup). Shared across clones so the
     /// registry's copy can wake the socket task.
     pub evict: Arc<Notify>,
+    /// The connection's socket writer task, set by `handle_worker`, so
+    /// [`Self::end_session`] can stop it even while it is stuck on a peer
+    /// that stopped reading.
+    pub(crate) writer: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
     /// True once a `handle_worker` read loop services this connection — i.e.
     /// `evict` has a listener whose exit path will run the cleanup. Reattach
     /// uses this to choose between "evict and await the reader's own
@@ -438,9 +442,35 @@ pub struct WorkerConnection {
     /// The routed calls this connection answered last, when it declared
     /// `observe.v2`: its report items for them are refused (decision 38).
     pub routed_answers: Arc<crate::observer::RoutedAnswers>,
+    /// A `Reattach`'s `(previous connection, token)` whose observers wait for
+    /// this connection's namespace resolution, which runs after its worker
+    /// name is granted.
+    pub pending_reattach: Arc<std::sync::Mutex<Option<PendingReattach>>>,
+    /// The worker-name lease a `Reattach` moved to this connection, until its
+    /// register keeps or releases it.
+    pub(crate) moved_lease: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    /// When the peer last sent bytes (the connection's inbound reader keeps it).
+    pub(crate) activity: Arc<crate::workers::worker::inbound::Activity>,
 }
 
+/// `(previous connection, reattach token)` of a deferred `Reattach`.
+pub type PendingReattach = (Uuid, Option<String>);
+
 impl WorkerConnection {
+    /// Ends the session at once: aborts the writer, which fails the read
+    /// loop's pending sends to it, and evicts the connection, so the read loop
+    /// exits and runs the cleanup. A loop waiting on another connection's
+    /// queue gets there once that one moves or is dropped by its own deadline.
+    /// A loop waiting on something else that never returns (an RBAC
+    /// registration hook with no answer) is never cleaned up: its name stays
+    /// held.
+    pub(crate) fn end_session(&self) {
+        if let Some(writer) = self.writer.get() {
+            writer.abort();
+        }
+        self.evict.notify_one();
+    }
+
     pub fn new(channel: mpsc::Sender<Outbound>) -> Self {
         let id = Uuid::new_v4();
         Self {
@@ -467,6 +497,7 @@ impl WorkerConnection {
             receive_sdk_version: Arc::new(StdRwLock::new(None)),
             session: None,
             evict: Arc::new(Notify::new()),
+            writer: Arc::default(),
             has_reader: Arc::new(AtomicBool::new(false)),
             cleanup_claimed: Arc::new(AtomicBool::new(false)),
             cleanup_done: Arc::new(watch::channel(false).0),
@@ -476,6 +507,9 @@ impl WorkerConnection {
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
             routed_answers: Arc::new(crate::observer::RoutedAnswers::default()),
+            pending_reattach: Arc::default(),
+            moved_lease: Arc::default(),
+            activity: Arc::new(crate::workers::worker::inbound::Activity::new()),
         }
     }
 
@@ -500,6 +534,7 @@ impl WorkerConnection {
             namespace: None,
             session: Some(Arc::new(session)),
             evict: Arc::new(Notify::new()),
+            writer: Arc::default(),
             has_reader: Arc::new(AtomicBool::new(false)),
             cleanup_claimed: Arc::new(AtomicBool::new(false)),
             cleanup_done: Arc::new(watch::channel(false).0),
@@ -514,6 +549,9 @@ impl WorkerConnection {
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
             routed_answers: Arc::new(crate::observer::RoutedAnswers::default()),
+            pending_reattach: Arc::default(),
+            moved_lease: Arc::default(),
+            activity: Arc::new(crate::workers::worker::inbound::Activity::new()),
         }
     }
 

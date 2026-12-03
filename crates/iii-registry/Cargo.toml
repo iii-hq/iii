@@ -1,0 +1,40 @@
+[package]
+name = "iii-registry"
+version = "0.1.0"
+edition = "2024"
+license = "Elastic-2.0"
+description = "Client for the iii registry: tokens, `iii registry login`, and authenticated resolve and download of artifacts"
+
+[lib]
+name = "iii_registry"
+path = "src/lib.rs"
+
+[features]
+# Test-only constructors (`Credentials::for_tests`, `RegistryAuth::for_registry`) for crates
+# whose own tests drive the registry client.
+test-support = []
+
+[dependencies]
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+dirs = { workspace = true }
+colored = { workspace = true }
+console = { workspace = true }
+reqwest = { workspace = true }
+url = { workspace = true }
+# `~/.iii/credentials.toml`, the registry tokens `iii registry login` saves.
+toml = "1"
+thiserror = { workspace = true }
+uuid = { workspace = true }
+sha2 = "0.10"
+hex = "0.4"
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+# `user`: the uid a refused credentials file or directory is compared with.
+nix = { version = "0.31", features = ["user"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+wiremock = { workspace = true }

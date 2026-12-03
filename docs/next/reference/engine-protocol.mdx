@@ -58,6 +58,16 @@ no header.
 The connection is bidirectional from that point on: the engine pushes `InvokeFunction` frames at the
 worker, and the worker pushes `InvocationResult`, additional registrations, or unregistrations back.
 
+A connection that sends nothing (no frame, nor part of one) for the listener's `idle_timeout_ms`
+(default `60000`, `0` turns it off, at least `1000` otherwise), counted from when the engine
+accepts its session (after RBAC auth), is closed and cleaned up like a
+disconnect: the engine stops its in-flight invocations and frees its worker name, functions, and
+observers. The engine sends a WebSocket ping to a connection quiet for a third of that time, ahead of
+any queued message, so a client that answers pings (every SDK, and every browser) stays connected
+without sending pings of its own. A ping does wait for a message the engine is already writing: a
+client that sends nothing while it receives one message for longer than `idle_timeout_ms` is
+dropped, so raise it for clients that download that slowly.
+
 A connection gets its namespace from the `engine::workers::register` call.
 
 A client can send registration messages before this call. The engine holds these messages until it
@@ -657,6 +667,12 @@ severity:
 | `INVALID_ARGS_FORMAT`         | `function_id`  | stays open           | Non-fatal. The function's `args_format` is not a valid JSON Schema; the function is not registered.                                                                           |
 | `UNSUPPORTED`                 | `function_id`  | stays open           | Non-fatal. A 0.25 SDK's [`observe` object](#registrations-from-older-sdks) asks for `delivery: "owner"`, or a value the engine does not know; the function is not registered. |
 | `NAMESPACE_FORBIDDEN`         | `worker_name`  | closed by the engine | Fatal. The session's auth scope does not permit the namespace the worker declared. `owner_worker_id` is empty.                                                                |
+
+On a listener with `worker_name_conflict: wait`, the engine sends no `WORKER_NAMESPACE_CONFLICT`.
+It holds the worker's `engine::workers::register` until the owner's connection closes, then
+registers the worker and processes its held messages. A `Reattach` takes the previous connection's
+observers only once the worker holds its name: a worker refused its name, or still waiting for it,
+gets none of them back.
 
 A function id refused because it is [reserved](#reserved-ids) also arrives as
 `FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`.

@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "iii"
-version = "0.27.0"
+version = "0.28.0-rc.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1686,6 +1686,7 @@ dependencies = [
  "iii-compose",
  "iii-filter",
  "iii-helpers",
+ "iii-registry",
  "iii-sandbox-contract",
  "iii-sdk",
  "indexmap",
@@ -1756,6 +1757,7 @@ dependencies = [
  "fslock",
  "futures",
  "hex",
+ "iii-registry",
  "iii-sandbox-contract",
  "iii-sdk",
  "indexmap",
@@ -1798,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "iii-filter"
-version = "0.27.0"
+version = "0.28.0-rc.2"
 dependencies = [
  "criterion",
  "serde",
@@ -1807,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "iii-helpers"
-version = "0.27.0"
+version = "0.28.0-rc.2"
 dependencies = [
  "futures-util",
  "opentelemetry",
@@ -1828,14 +1830,37 @@ dependencies = [
 
 [[package]]
 name = "iii-observability"
-version = "0.27.0"
+version = "0.28.0-rc.2"
 dependencies = [
  "iii-helpers",
 ]
 
 [[package]]
+name = "iii-registry"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "colored",
+ "console 0.15.11",
+ "dirs",
+ "hex",
+ "nix 0.31.3",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "iii-sandbox-contract"
-version = "0.27.0"
+version = "0.28.0-rc.2"
 dependencies = [
  "hex",
  "hmac",
@@ -1848,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "iii-sdk"
-version = "0.27.0"
+version = "0.28.0-rc.2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2758,9 +2783,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -3496,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "scaffolder-core"
-version = "0.27.0"
+version = "0.28.0-rc.2"
 dependencies = [
  "anyhow",
  "cliclack",
@@ -3651,6 +3676,15 @@ checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
 dependencies = [
  "itoa",
  "serde",
+ "serde_core",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
  "serde_core",
 ]
 
@@ -4198,6 +4232,45 @@ dependencies = [
  "pin-project-lite",
  "tokio",
 ]
+
+[[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonic"
@@ -5224,6 +5297,12 @@ name = "windows_x86_64_msvc"
 version = "0.53.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "winreg"

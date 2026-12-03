@@ -7,7 +7,7 @@ import { track, trackEmailSignup } from '@/lib/analytics'
 // Production builds post to it unless NEXT_PUBLIC_SUBSCRIBE_URL overrides it; set
 // the variable to an empty string on preview/demo projects so test signups never
 // reach the list. `next dev` sends nothing unless it is set.
-const SUBSCRIBE_URL =
+export const SUBSCRIBE_URL =
   process.env.NEXT_PUBLIC_SUBSCRIBE_URL ?? (process.env.NODE_ENV === 'production' ? '/api/subscribe' : '')
 
 const REQUESTED_KEY = 'iii_access_requested'

@@ -4,6 +4,7 @@ resource "aws_acm_certificate" "site" {
   subject_alternative_names = [
     var.www_domain,
     var.preview_domain,
+    var.posthog_proxy_domain,
   ]
 
   validation_method = "DNS"

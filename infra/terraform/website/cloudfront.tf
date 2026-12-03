@@ -3,11 +3,11 @@ locals {
   # 'unsafe-eval' required by the Tailwind CDN runtime (`new Function()`).
   csp = join("; ", [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.googletagmanager.com https://cdn.tailwindcss.com https://esm.sh https://cdn.cr-relay.com",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.googletagmanager.com https://cdn.tailwindcss.com https://esm.sh https://cdn.cr-relay.com https://${var.posthog_proxy_domain}",
     "style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com",
     "img-src 'self' data: https:",
     "font-src 'self' data:",
-    "connect-src 'self' https://www.google-analytics.com https://analytics.google.com https://www.googletagmanager.com https://api.cr-relay.com https://${var.search_api_origin} https://api.github.com https://discord.com",
+    "connect-src 'self' https://www.google-analytics.com https://analytics.google.com https://www.googletagmanager.com https://api.cr-relay.com https://${var.posthog_proxy_domain} https://${var.search_api_origin} https://api.github.com https://discord.com",
     # 'self': the landing page embeds its own /console-demo/index.html.
     "frame-src 'self' https://www.googletagmanager.com",
     "form-action 'self'",

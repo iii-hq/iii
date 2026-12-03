@@ -1,7 +1,65 @@
 (function () {
   var STORAGE_KEY = 'iii_cookie_consent';
   var POSTHOG_KEY = 'phc_mmRHNXK6hkykVuxVp3JPn7R7sbo3ckSpEZLUKjofCWn6';
-  var POSTHOG_HOST = 'https://us.i.posthog.com';
+  var POSTHOG_HOST = 'https://e.iii.dev';
+  var POSTHOG_UI_HOST = 'https://us.posthog.com';
+  var GA_MEASUREMENT_ID = 'G-E4G8GW1J2Q';
+
+  // Google's supported way to read GA4's identifiers: gtag('get', ...). `client_id` equals `user_pseudo_id` and
+  // `session_id` equals the `ga_session_id` event param in the GA4 BigQuery export. Registering them as PostHog super
+  // properties puts them on every later website event, so PostHog visitors can be joined to GA4 users and sessions in
+  // the data warehouse. gtag queues the request until the GA4 tag (loaded by GTM after consent) is ready; if GA never
+  // loads (blocked), the callbacks never fire and nothing is sent.
+  //
+  // PostHog captures the first $pageview before GA answers, so that event has no IDs. Once both IDs are known, a
+  // separate `ga_ids_linked` event records them, at most once per GA client + session (deduplicated in
+  // sessionStorage), so even a single-page visit links to GA without delaying or changing the $pageview.
+  var GA_LINK_EVENT = 'ga_ids_linked';
+  var GA_LINK_KEY = 'iii_ga_ids_linked';
+
+  function syncGaIds(ph) {
+    if (typeof window.gtag !== 'function') return;
+    var fields = { client_id: 'ga_client_id', session_id: 'ga_session_id' };
+    var names = Object.keys(fields);
+    var ids = {};
+    var pending = names.length;
+    names.forEach(function (field) {
+      try {
+        window.gtag('get', GA_MEASUREMENT_ID, field, function (value) {
+          if (value !== undefined && value !== null && value !== '') {
+            ids[fields[field]] = String(value);
+            var props = {};
+            props[fields[field]] = ids[fields[field]];
+            try {
+              ph.register(props);
+            } catch (_) {
+              // best-effort enrichment
+            }
+          }
+          pending -= 1;
+          if (pending === 0) recordGaLink(ph, ids);
+        });
+      } catch (_) {
+        // best-effort enrichment
+      }
+    });
+  }
+
+  function recordGaLink(ph, ids) {
+    if (!ids.ga_client_id) return;
+    var key = ids.ga_client_id + '|' + (ids.ga_session_id || '');
+    try {
+      if (sessionStorage.getItem(GA_LINK_KEY) === key) return;
+      sessionStorage.setItem(GA_LINK_KEY, key);
+    } catch (_) {
+      // storage unavailable: send it for this page view
+    }
+    try {
+      ph.capture(GA_LINK_EVENT, ids);
+    } catch (_) {
+      // best-effort enrichment
+    }
+  }
 
   window.iiiLoadPostHog = function () {
     if (window.__iiiPostHogLoaded) return;
@@ -60,9 +118,17 @@
 
     posthog.init(POSTHOG_KEY, {
       api_host: POSTHOG_HOST,
+      ui_host: POSTHOG_UI_HOST,
       person_profiles: 'identified_only',
       capture_pageview: true,
       capture_pageleave: true,
+      loaded: function (ph) {
+        syncGaIds(ph);
+        // A new GA session can start while the page stays open; refresh the IDs when the visitor returns to the tab.
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState === 'visible') syncGaIds(ph);
+        });
+      },
       session_recording: {
         // The landing's graphics mutate the DOM every frame: the growing iii
         // graph in the overview, ownership, live demo, story, proof and
