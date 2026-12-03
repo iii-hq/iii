@@ -3733,6 +3733,11 @@ impl Engine {
         worker_id: Uuid,
         conflict: NamespaceConflict,
     ) {
+        self.effects.record_rejection(
+            &conflict.namespace,
+            &conflict.name,
+            WORKER_NAMESPACE_CONFLICT,
+        );
         let Some(worker) = self.worker_registry.get_worker(&worker_id) else {
             return;
         };

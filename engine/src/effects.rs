@@ -561,6 +561,18 @@ impl EffectsState {
         }));
     }
 
+    /// Appends one JSON line for a client that the engine refused: another
+    /// live worker has its name in the namespace. A tester reads it to say
+    /// that a worker made a second client.
+    pub fn record_rejection(&self, namespace: &str, worker: &str, code: &str) {
+        self.record(json!({
+            "kind": "rejected",
+            "namespace": namespace,
+            "worker": worker,
+            "code": code,
+        }));
+    }
+
     fn record(&self, mut line: Value) {
         let Some(events) = &self.events else {
             return;
@@ -746,6 +758,27 @@ fn message(function_id: &str, limit: &Limit, denied: &[Denied]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_client_is_in_the_record() {
+        let dir = std::env::temp_dir().join(format!("iii-rejected-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("events.jsonl");
+        let state = EffectsState {
+            events: Some(Mutex::new(std::fs::File::create(&file).unwrap())),
+            ..EffectsState::default()
+        };
+
+        state.record_rejection("default", "orders", "WORKER_NAMESPACE_CONFLICT");
+
+        let line: Value =
+            serde_json::from_str(std::fs::read_to_string(&file).unwrap().trim()).unwrap();
+        assert_eq!(line["kind"], "rejected");
+        assert_eq!(line["worker"], "orders");
+        assert_eq!(line["namespace"], "default");
+        assert_eq!(line["code"], "WORKER_NAMESPACE_CONFLICT");
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn a_mock_answers_the_call_that_has_its_payload() {
