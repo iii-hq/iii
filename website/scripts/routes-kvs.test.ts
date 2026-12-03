@@ -26,6 +26,14 @@ test("desiredRoutes ignores non-html files and sorts by key", () => {
   ])
 })
 
+test("desiredRoutes maps listed text files to an extensionless key, and only those", () => {
+  const result = desiredRoutes(["supercharge.txt", "robots.txt", "llms.txt", "manifesto.html"])
+  assert.deepEqual(result, [
+    { Key: "/manifesto", Value: "/manifesto.html" },
+    { Key: "/supercharge", Value: "/supercharge.txt" },
+  ])
+})
+
 test("diff: a new page becomes a Put, nothing deleted", () => {
   const desired = [
     { Key: "/manifesto", Value: "/manifesto.html" },
