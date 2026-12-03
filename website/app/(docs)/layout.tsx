@@ -11,6 +11,7 @@ import { InstallRecipeEnhancer } from '@/components/docs/install-recipe'
 import { SearchDialog } from '@/components/docs/search-dialog'
 import { AnalyticsHead, AnalyticsNoScript } from '@/components/site/analytics'
 import { CookieBanner } from '@/components/site/cookie-banner'
+import { InstallCopyListener } from '@/components/site/install-copy-listener'
 import { icons, site } from '@/lib/seo'
 import { cn } from '@/lib/utils'
 
@@ -51,6 +52,7 @@ export default function DocsRootLayout({ children }: { children: React.ReactNode
       </head>
       <body>
         <AnalyticsNoScript />
+        <InstallCopyListener />
         <NextThemesProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
           <DocsProvider>
             {children}

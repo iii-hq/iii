@@ -1,4 +1,4 @@
-import { track } from '@/lib/analytics'
+import { track, trackEmailSignup } from '@/lib/analytics'
 
 // Signup endpoint: CloudFront proxies /api/subscribe to the signup API on iii
 // Cloud (services/subscribe). It emails a confirmation link to /subscribe-confirm,
@@ -19,7 +19,7 @@ const EMAIL_KEY = 'iii_access_email'
  * already subscribed also answers 200, and gets no email).
  */
 export async function subscribe(email: string, location: string) {
-  track('email_submit', { form_location: location })
+  trackEmailSignup(location, email)
   try {
     localStorage.setItem(REQUESTED_KEY, 'true')
     localStorage.setItem(EMAIL_KEY, email)
@@ -54,7 +54,10 @@ export async function confirmSubscription(token: string): Promise<ConfirmResult>
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
     })
-    if (res.ok) return 'confirmed'
+    if (res.ok) {
+      track('email_signup_confirmed', { method: 'website_email_signup' })
+      return 'confirmed'
+    }
     return res.status === 400 ? 'invalid' : 'failed'
   } catch {
     return 'failed'

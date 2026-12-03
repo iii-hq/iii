@@ -3,7 +3,18 @@
 import { AnimatePresence, motion } from 'motion/react'
 import { type ComponentProps, useRef, useState } from 'react'
 import { IconCopy, IconTerminal } from '@/components/icons/iconly'
+import { detectInstallCommandType, trackInstallCommandCopy } from '@/lib/analytics'
 import { cn } from '@/lib/utils'
+
+function trackDocsInstallCopy(text: string) {
+  const commandType = detectInstallCommandType(text)
+  if (!commandType) return
+  trackInstallCommandCopy({
+    commandType,
+    location: `docs:${window.location.pathname}`,
+    method: 'button',
+  })
+}
 
 const LANG_LABEL: Record<string, string> = {
   typescript: 'TypeScript',
@@ -49,7 +60,9 @@ export function CopyButton({ getText, className }: { getText: () => string; clas
       aria-label={copied ? 'Copied' : 'Copy code'}
       onClick={async () => {
         try {
-          await navigator.clipboard.writeText(getText())
+          const text = getText()
+          await navigator.clipboard.writeText(text)
+          trackDocsInstallCopy(text)
           setCopied(true)
           setTimeout(() => setCopied(false), 1400)
         } catch {
@@ -176,7 +189,9 @@ function LabeledCopy({ getText }: { getText: () => string }) {
       aria-label={copied ? 'Copied' : 'Copy command'}
       onClick={async () => {
         try {
-          await navigator.clipboard.writeText(getText())
+          const text = getText()
+          await navigator.clipboard.writeText(text)
+          trackDocsInstallCopy(text)
           setCopied(true)
           setTimeout(() => setCopied(false), 1600)
         } catch {
