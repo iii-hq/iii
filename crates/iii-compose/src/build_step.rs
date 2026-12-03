@@ -660,7 +660,9 @@ pub(crate) async fn run(
 
 /// Runs `scripts.build` of container `key` once on the host, for `iii build`: as `sh -c` with the
 /// container's environment, in its working directory, its output on this terminal, inside
-/// `scripts.build_timeout`. A container with no build is left alone.
+/// `scripts.build_timeout`. A container with no build is left alone. No engine runs during
+/// `iii build`, so the build gets no `III_URL` or `III_NAMESPACE`. The build is its own process
+/// group: a timeout stops what the shell started too.
 pub async fn run_host_build(file: &crate::ComposeFile, key: &str) -> Result<()> {
     let container = &file.containers[key];
     let Some(command) = container.scripts.build_command() else {
@@ -692,21 +694,22 @@ pub async fn run_host_build(file: &crate::ComposeFile, key: &str) -> Result<()> 
     let mut process = plan
         .command()
         .ok_or_else(|| failed("SPAWN_FAILED", "scripts.build has no program to run".into()))?;
-    process.kill_on_drop(true);
-    let mut child = process
-        .spawn()
+    process.env_remove("III_URL").env_remove("III_NAMESPACE");
+    let child = crate::process::spawn_supervised(process)
         .map_err(|error| failed("SPAWN_FAILED", error.to_string()))?;
     match tokio::time::timeout(container.scripts.build_timeout, child.wait()).await {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(failed(
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(failed(
             &format!("EXIT_{}", exit_number(status)),
             format!("`{command}` failed"),
         )),
-        Ok(Err(error)) => Err(failed("SPAWN_FAILED", error.to_string())),
-        Err(_) => Err(failed(
-            "TIMED_OUT",
-            format!("`{command}` ran past scripts.build_timeout"),
-        )),
+        Err(_) => {
+            child.stop(STOP_GRACE).await;
+            Err(failed(
+                "TIMED_OUT",
+                format!("`{command}` ran past scripts.build_timeout"),
+            ))
+        }
     }
 }
 
@@ -1704,5 +1707,28 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "BUILD_FAILED");
         assert!(error.to_string().contains("EXIT_3"), "{error}");
+        // No engine runs during `iii build`.
+        run_host_build(&compose("'echo \"[$III_URL]\" > url.txt'"), "api")
+            .await
+            .unwrap();
+        let url = std::fs::read_to_string(dir.path().join("api/url.txt")).unwrap();
+        assert_eq!(url.trim(), "[]");
+    }
+
+    /// A build past its timeout is stopped with what it started: nothing it left behind writes later.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_build_past_its_timeout_stops_its_children_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("api")).unwrap();
+        let file = ComposeFile::parse(
+            "containers:\n  api:\n    worker: path://./api\n    scripts:\n      build: '(sleep 2; echo late > late.txt) & wait'\n      build_timeout: 1s\n",
+            dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let error = run_host_build(&file, "api").await.unwrap_err();
+        assert!(error.to_string().contains("TIMED_OUT"), "{error}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!dir.path().join("api/late.txt").exists());
     }
 }

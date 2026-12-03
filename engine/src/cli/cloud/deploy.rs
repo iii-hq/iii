@@ -272,8 +272,9 @@ fn check_fresh(dir: &Path, compose: &str) -> Result<Option<String>, CliError> {
     Ok(built.commit)
 }
 
-/// An explicit `-f` wins; else the files `iii build --publish` wrote when both exist (and are
-/// still fresh); else `worker-compose.yaml`. The lock sits beside its compose file.
+/// An explicit `-f` wins; else the files `iii build --publish` wrote when both exist; else
+/// `worker-compose.yaml`. The lock sits beside its compose file. Files `iii build --publish` wrote
+/// must still be fresh.
 fn read_files(dir: &Path, file: Option<&Path>) -> Result<Files, CliError> {
     let published = dir.join(".iii/cloud/worker-compose.yaml");
     let use_published =
@@ -293,7 +294,8 @@ fn read_files(dir: &Path, file: Option<&Path>) -> Result<Files, CliError> {
         lock: read(&lock, "Run `iii compose build` to write it.")?,
         built_at: None,
     };
-    if use_published {
+    // Files `iii build --publish` wrote are checked however they were chosen, `-f` included.
+    if use_published || BuiltFrom::parse(&files.compose).is_some() {
         files.built_at = check_fresh(dir, &files.compose)?;
     }
     refuse_path_workers(&files.compose)?;
@@ -953,8 +955,9 @@ mod tests {
             error.message
         );
 
-        // An explicit -f is not checked.
+        // An explicit -f of the project's own compose is not checked; of the built one, it is.
         assert!(read_files(root, Some(Path::new("worker-compose.yaml"))).is_ok());
+        assert!(read_files(root, Some(Path::new(".iii/cloud/worker-compose.yaml"))).is_err());
 
         // Files with no header are not ours.
         write(root, ".iii/cloud/worker-compose.yaml", PUBLISHED);

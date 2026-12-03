@@ -188,26 +188,40 @@ fn finish(result: Result<i32, CliError>) -> i32 {
 }
 
 /// `wss://<host>/_iii/ws` of an `https://<host>` cloud. `http://` (`ws://`) only for a loopback
-/// host: the Bearer must not cross a network in clear.
+/// host: the Bearer must not cross a network in clear. The host is the parsed one, the one the
+/// SDK connects to, and a URL with a user name or password is refused.
 fn engine_address(cloud_url: &str) -> Result<String, CliError> {
     let base = cloud_url.trim_end_matches('/');
-    if let Some(rest) = base.strip_prefix("https://") {
-        return Ok(format!("wss://{rest}/_iii/ws"));
-    }
-    let rest = base
-        .strip_prefix("http://")
-        .ok_or_else(|| CliError::usage(format!("{base} is not a URL: use https://<host>")))?;
-    let authority = rest.split('/').next().unwrap_or_default();
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
-    };
-    if !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+    let not_a_url = || CliError::usage(format!("{base} is not a URL: use https://<host>"));
+    let url = url::Url::parse(base).map_err(|_| not_a_url())?;
+    if !url.username().is_empty() || url.password().is_some() {
         return Err(CliError::usage(format!(
-            "{base} is plain http: your credential would cross the network unencrypted, use https://{authority}"
+            "{base} carries a user name or password: use https://<host>"
         )));
     }
-    Ok(format!("ws://{rest}/_iii/ws"))
+    let rest = base
+        .split_once("://")
+        .map(|(_, r)| r)
+        .ok_or_else(not_a_url)?;
+    match url.scheme() {
+        "https" => Ok(format!("wss://{rest}/_iii/ws")),
+        "http" => {
+            let loopback = match url.host() {
+                Some(url::Host::Domain(d)) => d == "localhost",
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if !loopback {
+                return Err(CliError::usage(format!(
+                    "{base} is plain http: your credential would cross the network unencrypted, use https://{}",
+                    url.host_str().unwrap_or_default()
+                )));
+            }
+            Ok(format!("ws://{rest}/_iii/ws"))
+        }
+        _ => Err(not_a_url()),
+    }
 }
 
 /// A connection to iii cloud's functions with the credential in use.
@@ -381,6 +395,8 @@ mod tests {
             "http://cloud.iii.dev",
             "http://10.0.0.5:3111",
             "http://127.0.0.1.evil.test",
+            "http://localhost@evil.test",
+            "http://127.0.0.1:3111@evil.test",
         ] {
             let error = engine_address(url).unwrap_err();
             assert_eq!(error.code, 2, "{url}");

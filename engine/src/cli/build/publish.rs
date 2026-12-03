@@ -345,8 +345,13 @@ impl Registry {
             .ok_or_else(|| CliError::failed("the upload instruction has no url"))?;
         let mut last = String::new();
         for attempt in 1..=3u64 {
-            // Not the registry's origin: the key must not go along.
-            let mut request = reqwest::Client::new().put(url).body(bytes.to_vec());
+            // Not the registry's origin: the key must not go along (the client sends no default
+            // header; `request` adds the key per registry call). A bundle may be large: 10 minutes.
+            let mut request = self
+                .http
+                .put(url)
+                .timeout(Duration::from_secs(600))
+                .body(bytes.to_vec());
             for (name, value) in upload["headers"].as_object().into_iter().flatten() {
                 if let (false, Some(v)) =
                     (name.eq_ignore_ascii_case("content-length"), value.as_str())
