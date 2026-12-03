@@ -41,4 +41,4 @@ containers:
 cloud:
   healthcheck:
     path: /health
-    timeout: 30
+    timeout: 30s
