@@ -13,7 +13,9 @@
 //! (`send_cli_update_*`, `send_project_init_*`, `send_install_lifecycle_event`).
 
 use iii::workers::telemetry::environment;
-use iii::workers::telemetry::posthog::{POSTHOG_PROJECT_API_KEY, PostHogClient, ProductEvent};
+use iii::workers::telemetry::posthog::{
+    POSTHOG_DEFAULT_HOST, POSTHOG_PROJECT_API_KEY, PostHogClient, ProductEvent,
+};
 
 pub(crate) fn is_telemetry_disabled() -> bool {
     environment::env_opt_out() || environment::is_ci_environment() || environment::is_dev_optout()
@@ -77,8 +79,10 @@ fn build_posthog_client_from_env() -> Option<PostHogClient> {
         .ok()
         .or_else(|| Some(POSTHOG_PROJECT_API_KEY.to_string()))
         .filter(|key| !key.trim().is_empty())?;
-    let host =
-        std::env::var("POSTHOG_HOST").unwrap_or_else(|_| "https://us.i.posthog.com".to_string());
+    let host = std::env::var("POSTHOG_HOST")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| POSTHOG_DEFAULT_HOST.to_string());
     Some(PostHogClient::new(key, host))
 }
 

@@ -28,7 +28,7 @@ use crate::worker_connections::WorkerConnectionTelemetryMeta;
 use crate::workers::traits::Worker;
 
 use self::environment::EnvironmentInfo;
-use self::posthog::{POSTHOG_PROJECT_API_KEY, PostHogClient, ProductEvent};
+use self::posthog::{POSTHOG_DEFAULT_HOST, POSTHOG_PROJECT_API_KEY, PostHogClient, ProductEvent};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,7 +78,7 @@ fn resolve_posthog_host(config: &TelemetryConfig) -> String {
         .clone()
         .or_else(|| std::env::var("POSTHOG_HOST").ok())
         .filter(|host| !host.trim().is_empty())
-        .unwrap_or_else(|| "https://us.i.posthog.com".to_string())
+        .unwrap_or_else(|| POSTHOG_DEFAULT_HOST.to_string())
 }
 
 struct ProjectContext {
@@ -1388,13 +1388,13 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_resolve_posthog_host_defaults_to_us_cloud() {
+    fn test_resolve_posthog_host_defaults_to_first_party_proxy() {
         unsafe {
             env::remove_var("POSTHOG_HOST");
         }
         assert_eq!(
             resolve_posthog_host(&TelemetryConfig::default()),
-            "https://us.i.posthog.com"
+            POSTHOG_DEFAULT_HOST
         );
     }
 

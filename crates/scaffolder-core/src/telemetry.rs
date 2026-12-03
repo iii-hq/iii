@@ -8,7 +8,8 @@ use tokio::fs;
 use crate::runtime::check::Language;
 
 const POSTHOG_PROJECT_API_KEY: &str = "phc_mmRHNXK6hkykVuxVp3JPn7R7sbo3ckSpEZLUKjofCWn6";
-const POSTHOG_DEFAULT_HOST: &str = "https://us.i.posthog.com";
+const POSTHOG_DEFAULT_HOST: &str = "https://e.iii.dev";
+const POSTHOG_FALLBACK_HOST: &str = "https://us.i.posthog.com";
 const TELEMETRY_SCHEMA_VERSION: u8 = 2;
 
 fn telemetry_yaml_path() -> std::path::PathBuf {
@@ -296,15 +297,35 @@ async fn post_posthog(
         return;
     };
     let host = resolve_posthog_host();
+    let fallback_host = (host.trim_end_matches('/') == POSTHOG_DEFAULT_HOST)
+        .then(|| POSTHOG_FALLBACK_HOST.to_string());
     let Some(client) = build_http_client() else {
         return;
     };
     let payload = build_posthog_payload(&key, event, event_properties, user_properties);
-    let _ = client
-        .post(posthog_batch_url(&host))
-        .json(&payload)
+    send_posthog_payload(&client, &host, fallback_host.as_deref(), &payload).await;
+}
+
+async fn send_posthog_payload(
+    client: &reqwest::Client,
+    host: &str,
+    fallback_host: Option<&str>,
+    payload: &PostHogPayload<'_>,
+) {
+    let primary_res = client
+        .post(posthog_batch_url(host))
+        .json(payload)
         .send()
         .await;
+    if primary_res.is_err()
+        && let Some(fb) = fallback_host
+    {
+        let _ = client
+            .post(posthog_batch_url(fb))
+            .json(payload)
+            .send()
+            .await;
+    }
 }
 
 /// Sends a lightweight failure event when telemetry.yaml is missing.
@@ -753,6 +774,41 @@ mod tests {
         unsafe {
             std::env::remove_var("POSTHOG_HOST");
         }
+    }
+
+    #[tokio::test]
+    async fn send_posthog_payload_falls_back_on_transport_error() {
+        let fallback = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/batch/"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&fallback)
+            .await;
+
+        let client = build_http_client().expect("http client");
+        let event = ProductEvent {
+            device_id: "dev-1".to_string(),
+            user_id: None,
+            event_type: "project_created".to_string(),
+            event_properties: serde_json::json!({}),
+            user_properties: None,
+            platform: "iii-tools".to_string(),
+            os_name: "linux".to_string(),
+            app_version: "0.27.1".to_string(),
+            time: 1700000000000,
+            insert_id: "ins-1".to_string(),
+            ip: Some("$remote".to_string()),
+        };
+        let payload = build_posthog_payload("phc_test", &event, serde_json::json!({}), None);
+        send_posthog_payload(
+            &client,
+            "http://127.0.0.1:1",
+            Some(&fallback.uri()),
+            &payload,
+        )
+        .await;
+        fallback.verify().await;
     }
 
     #[test]

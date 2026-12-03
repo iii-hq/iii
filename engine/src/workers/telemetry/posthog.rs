@@ -7,7 +7,12 @@
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const POSTHOG_DEFAULT_HOST: &str = "https://us.i.posthog.com";
+/// First-party IPv4-only PostHog reverse proxy (keeps CLI/engine events in the
+/// same IPv4 space as iii.dev browser events).
+pub const POSTHOG_DEFAULT_HOST: &str = "https://e.iii.dev";
+/// Dual-stack fallback used only when the default IPv4-only host is unreachable
+/// (e.g. IPv6-only networks without NAT64).
+const POSTHOG_FALLBACK_HOST: &str = "https://us.i.posthog.com";
 const MAX_RETRIES: u32 = 3;
 
 pub const POSTHOG_PROJECT_API_KEY: &str = "phc_mmRHNXK6hkykVuxVp3JPn7R7sbo3ckSpEZLUKjofCWn6";
@@ -143,6 +148,7 @@ struct PostHogEvent {
 pub struct PostHogClient {
     api_key: String,
     host: String,
+    fallback_host: Option<String>,
     client: reqwest::Client,
 }
 
@@ -357,7 +363,22 @@ fn build_posthog_event_with_flag(
 
 impl PostHogClient {
     /// Create a new PostHog client with the given project API key and host.
+    /// When `host` resolves to [`POSTHOG_DEFAULT_HOST`], automatically falls
+    /// back to [`POSTHOG_FALLBACK_HOST`] if the IPv4-only endpoint cannot be
+    /// reached (for example on IPv6-only networks). Explicit custom hosts do
+    /// not fall back so tests and private proxies never leak to US Cloud.
     pub fn new(api_key: String, host: String) -> Self {
+        let resolved_host = if host.trim().is_empty() {
+            POSTHOG_DEFAULT_HOST.to_string()
+        } else {
+            host
+        };
+        let fallback_host = (resolved_host.trim_end_matches('/') == POSTHOG_DEFAULT_HOST)
+            .then(|| POSTHOG_FALLBACK_HOST.to_string());
+        Self::with_fallback(api_key, resolved_host, fallback_host)
+    }
+
+    fn with_fallback(api_key: String, host: String, fallback_host: Option<String>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
@@ -368,11 +389,8 @@ impl PostHogClient {
 
         Self {
             api_key,
-            host: if host.trim().is_empty() {
-                POSTHOG_DEFAULT_HOST.to_string()
-            } else {
-                host
-            },
+            host,
+            fallback_host,
             client,
         }
     }
@@ -398,6 +416,7 @@ impl PostHogClient {
         };
 
         let url = posthog_batch_url(&self.host);
+        let fallback_url = self.fallback_host.as_deref().map(posthog_batch_url);
         let mut delay = std::time::Duration::from_secs(1);
 
         for attempt in 1..=MAX_RETRIES {
@@ -405,7 +424,17 @@ impl PostHogClient {
                 Ok(response) if response.status().is_success() => {
                     return Ok(());
                 }
-                Ok(_) | Err(_) => {}
+                Ok(_) => {}
+                Err(_) => {
+                    if let Some(ref fb_url) = fallback_url
+                        && matches!(
+                            self.client.post(fb_url).json(&payload).send().await,
+                            Ok(response) if response.status().is_success()
+                        )
+                    {
+                        return Ok(());
+                    }
+                }
             }
 
             if attempt < MAX_RETRIES {
@@ -980,6 +1009,42 @@ mod tests {
             result.is_ok(),
             "empty PostHog events vec should silently succeed"
         );
+    }
+
+    #[tokio::test]
+    async fn test_posthog_send_batch_falls_back_on_transport_error() {
+        let fallback = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/batch/"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&fallback)
+            .await;
+
+        let client = PostHogClient::with_fallback(
+            "phc_test".to_string(),
+            "http://127.0.0.1:1".to_string(),
+            Some(fallback.uri()),
+        );
+        client.send_batch(vec![sample_event()]).await.unwrap();
+        fallback.verify().await;
+    }
+
+    #[test]
+    fn test_posthog_client_attaches_fallback_only_for_default_host() {
+        let default_client =
+            PostHogClient::new("phc_test".to_string(), POSTHOG_DEFAULT_HOST.to_string());
+        assert_eq!(default_client.host, "https://e.iii.dev");
+        assert_eq!(
+            default_client.fallback_host.as_deref(),
+            Some(POSTHOG_FALLBACK_HOST)
+        );
+
+        let custom_client = PostHogClient::new(
+            "phc_test".to_string(),
+            "https://eu.i.posthog.com".to_string(),
+        );
+        assert_eq!(custom_client.fallback_host, None);
     }
 
     // =========================================================================
