@@ -3,16 +3,30 @@ package iii
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"testing"
 	"time"
 )
+
+func TestWorkerUpgradeOmitsAbsentNamespace(t *testing.T) {
+	t.Setenv("III_NAMESPACE", "")
+	m := newMockEngine(t)
+	h := http.Header{"x-iii-worker-namespace": {"spoofed"}}
+	connectClient(t, m, WithHeaders(h))
+	if got := m.handshakeAt(0).header.Values("X-Iii-Worker-Namespace"); len(got) != 0 {
+		t.Fatalf("unexpected namespace: %v", got)
+	}
+	if len(h["x-iii-worker-namespace"]) != 1 {
+		t.Fatal("caller headers were modified")
+	}
+}
 
 // TestReconnectSendsReattach is the Go half of iii-hq/iii#1975: on reconnect the
 // client must present the previous engine-assigned worker id via a reattach frame
 // BEFORE replaying its registrations, and must send no reattach on the first connect.
 func TestReconnectSendsReattach(t *testing.T) {
 	m := newMockEngine(t)
-	c := New(m.url, WithReconnectConfig(ReconnectConfig{
+	c := New(m.url, WithNamespace("工?"), WithHeaders(http.Header{"x-iii-worker-namespace": {"wrong"}, "X-Other": {"kept"}}), WithReconnectConfig(ReconnectConfig{
 		InitialDelay:      10 * time.Millisecond,
 		MaxDelay:          50 * time.Millisecond,
 		BackoffMultiplier: 2,
@@ -44,8 +58,9 @@ func TestReconnectSendsReattach(t *testing.T) {
 	if err := m.send(ctx, conn, &WorkerRegisteredMessage{WorkerID: "w-old", ReattachToken: "tok-old"}); err != nil {
 		t.Fatalf("send workerregistered: %v", err)
 	}
-	// Give the dispatch loop time to store the id before the socket drops.
-	time.Sleep(200 * time.Millisecond)
+	if err := c.WaitUntilRegistered(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	m.clear()
 	m.closeActiveConnection()
@@ -60,7 +75,13 @@ func TestReconnectSendsReattach(t *testing.T) {
 	if reattachIdx < 0 {
 		t.Fatalf("reattach frame must be sent on reconnect; frames: %v", got)
 	}
-	if reattachIdx >= registerIdx {
+	for i := 0; i < 2; i++ {
+		h := m.handshakeAt(i).header
+		if values := h.Values("X-Iii-Worker-Namespace"); len(values) != 1 || values[0] != "5belPw" || h.Get("X-Other") != "kept" {
+			t.Fatalf("upgrade %d headers: %v", i, h)
+		}
+	}
+	if reattachIdx != 0 || indexOfFunctionID(got, FnRegisterWorker) != 1 || registerIdx != 2 {
 		t.Errorf("reattach (idx %d) must precede the registration replay (idx %d)", reattachIdx, registerIdx)
 	}
 	if pid := stringField(got[reattachIdx], "previous_worker_id"); pid != "w-old" {

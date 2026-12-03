@@ -162,7 +162,7 @@ def _make_fake_ws_env(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     monkeypatch.setattr(iii_module.websockets, "connect", fake_connect)
     monkeypatch.setattr("iii_helpers.observability.telemetry.init_otel", lambda **kwargs: None)
     monkeypatch.setattr("iii_helpers.observability.telemetry.attach_event_loop", lambda loop: None)
-    monkeypatch.setattr(iii_module.III, "_register_worker_metadata", lambda self: None)
+    monkeypatch.setattr(iii_module.III, "_register_worker_metadata", lambda self, ws, metadata: asyncio.sleep(0))
     return sent
 
 

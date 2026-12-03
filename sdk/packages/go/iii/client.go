@@ -3,6 +3,7 @@ package iii
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1226,7 +1227,20 @@ func (c *Client) runConnection() (bool, error) {
 	connCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	conn, _, err := websocket.Dial(connCtx, c.url, &websocket.DialOptions{HTTPHeader: handshakeHeaders(c.headers)})
+	const namespaceHeader = "X-Iii-Worker-Namespace"
+	headers := handshakeHeaders(c.headers).Clone()
+	for name := range headers {
+		if strings.EqualFold(name, namespaceHeader) {
+			delete(headers, name)
+		}
+	}
+	if c.namespace != "" {
+		if headers == nil {
+			headers = make(http.Header)
+		}
+		headers.Set(namespaceHeader, base64.RawURLEncoding.EncodeToString([]byte(c.namespace)))
+	}
+	conn, _, err := websocket.Dial(connCtx, c.url, &websocket.DialOptions{HTTPHeader: headers})
 	if err != nil {
 		// Treat dial failure as a reconnectable error unless we're shutting down.
 		select {
@@ -1253,22 +1267,20 @@ func (c *Client) runConnection() (bool, error) {
 			PreviousWorkerID: prevWorkerID,
 			ReattachToken:    prevToken,
 		})
-		if merr != nil {
-			log.Printf("iii: reattach JSON rejected: %v", merr)
-		}
 		if merr == nil {
-			if werr := c.writeJSON(connCtx, conn, frame); werr != nil {
-				_ = conn.CloseNow()
-				select {
-				case <-c.shutdown:
-					return false, nil
-				default:
-					return false, werr
-				}
-			}
+			merr = c.writeJSON(connCtx, conn, frame)
+		}
+		if merr != nil {
+			_ = conn.CloseNow()
+			return false, merr
 		}
 	}
 
+	// Write identity on this socket before publishing it or starting its writer.
+	if err := c.writeWorkerMetadata(connCtx, conn); err != nil {
+		_ = conn.CloseNow()
+		return false, err
+	}
 	// A reply channel owned by THIS connection. Connection-scoped replies go here so they
 	// can never be drained by a later connection's writer (iii-hq/iii#1749).
 	reply := make(chan []byte, 64)
@@ -1306,8 +1318,7 @@ func (c *Client) runConnection() (bool, error) {
 	// Signal the first successful connection to Connect's caller.
 	c.connOnce.Do(func() { close(c.connected) })
 
-	// On (re)connect, replay registrations, flush the offline buffer, then register
-	// worker metadata, in that exact order (matching Node and Rust).
+	// Replay registrations and flush the offline buffer.
 	c.onConnect()
 
 	// Read loop runs until the socket errors or closes.
@@ -1378,7 +1389,7 @@ func (c *Client) keepaliveLoop(ctx context.Context, conn *websocket.Conn, done c
 }
 
 // onConnect replays the in-memory registry and flushes buffered frames in the order
-// the engine expects: functions, offline buffer, then worker metadata last. Functions
+// the engine expects: functions, then the offline buffer. Functions
 // that need observe.v2 wait for WorkerRegistered (onWorkerRegistered), which says
 // whether this engine has it.
 func (c *Client) onConnect() {
@@ -1420,13 +1431,10 @@ func (c *Client) onConnect() {
 			return
 		}
 	}
-
-	c.registerWorkerMetadata()
 }
 
-// registerWorkerMetadata announces this worker to the engine as a fire-and-forget
-// invocation of engine::workers::register, tagged runtime "go". Sent last on connect.
-func (c *Client) registerWorkerMetadata() {
+// writeWorkerMetadata announces this worker directly on the newly upgraded socket.
+func (c *Client) writeWorkerMetadata(ctx context.Context, conn *websocket.Conn) error {
 	pid := os.Getpid()
 	meta := workerMetadata{
 		Runtime:     runtimeTag,
@@ -1443,7 +1451,7 @@ func (c *Client) registerWorkerMetadata() {
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {
-		return
+		return err
 	}
 	frame, err := prepareJSON(&InvokeFunctionMessage{
 		FunctionID: FnRegisterWorker,
@@ -1451,12 +1459,9 @@ func (c *Client) registerWorkerMetadata() {
 		Action:     VoidAction(),
 	})
 	if err != nil {
-		return
+		return err
 	}
-	select {
-	case c.outbound <- frame:
-	case <-c.shutdown:
-	}
+	return c.writeJSON(ctx, conn, frame)
 }
 
 // workerMetadata is the payload sent to engine::workers::register, built like the Node

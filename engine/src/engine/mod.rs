@@ -1773,7 +1773,7 @@ impl Engine {
                                 function_id: function_id.clone(),
                                 result: None,
                                 error: Some(ErrorBody::new(
-                                    "FORBIDDEN",
+                                    crate::protocol::FORBIDDEN,
                                     format!(
                                         "function '{}' not allowed ({})",
                                         function_id, remediation
@@ -1815,7 +1815,7 @@ impl Engine {
                                         function_id: function_id.clone(),
                                         result: None,
                                         error: Some(ErrorBody::new(
-                                            "FORBIDDEN",
+                                            crate::protocol::FORBIDDEN,
                                             format!(
                                                 "namespace '{}' not allowed for this session \
                                                  (permitted: {})",
@@ -2491,6 +2491,8 @@ impl Engine {
                     return Ok(());
                 }
 
+                // External URL-backed functions may need async DNS validation. Prepare them
+                // before taking the write guard that serializes publication with cleanup.
                 let http = if let Some(invocation) = invocation {
                     let Some(module) = self
                         .service_registry
@@ -2528,7 +2530,7 @@ impl Engine {
                 // Cleanup sets the flag before reading these same sets. Either its
                 // snapshot includes this publication, or we observe the closed gate.
                 // User hooks and HTTP endpoint validation run outside this section.
-                let mut ids = if http.is_some() {
+                let mut function_ids_guard = if http.is_some() {
                     worker.external_function_ids.write().await
                 } else {
                     worker.function_ids.write().await
@@ -2554,7 +2556,8 @@ impl Engine {
                     self.claim_function(&namespace, worker.id, &reg_id)
                 };
                 if let Err(conflict) = claim {
-                    drop(ids);
+                    // Release the write guard before awaiting the rejection send.
+                    drop(function_ids_guard);
                     // Unlike a worker-name conflict, this costs the worker one
                     // function, not its connection: the rest of its exports are
                     // still valid, so it stays connected and serving them.
@@ -2582,7 +2585,7 @@ impl Engine {
                 if let Some((module, prepared)) = http {
                     module.warn_deprecated_registration(worker.id);
                     module.publish_http_function(&namespace, prepared);
-                    ids.insert(reg_id);
+                    function_ids_guard.insert(reg_id);
                     return Ok(());
                 }
 
@@ -2600,8 +2603,8 @@ impl Engine {
                     Box::new(worker.clone()),
                 );
 
-                ids.insert(reg_id.clone());
-                drop(ids);
+                function_ids_guard.insert(reg_id.clone());
+                drop(function_ids_guard);
                 // The success ack an `observe.v1` owner gets, with the
                 // function's observers (protocol.md §2.3).
                 self.observers
@@ -2972,7 +2975,7 @@ impl Engine {
         }) {
             NAMESPACE_FORBIDDEN
         } else if !self.is_function_allowed(session, None, "engine::workers::register") {
-            "FORBIDDEN"
+            crate::protocol::FORBIDDEN
         } else {
             return None;
         };
@@ -3006,18 +3009,25 @@ impl Engine {
             (config.idle_timeout_ms > 0).then(|| Duration::from_millis(config.idle_timeout_ms));
 
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes());
         let mut declared = headers
             .get_all(iii_sdk::protocol::WORKER_NAMESPACE_HEADER)
-            .iter();
+            .iter()
+            .map(|value| std::borrow::Cow::Borrowed(value.as_bytes()))
+            .chain(
+                query
+                    .filter(|(key, _)| key == "iii_worker_namespace")
+                    .map(|(_, value)| std::borrow::Cow::Owned(value.into_owned().into_bytes())),
+            );
         let handshake_namespace = declared
             .next()
-            .map(|header| {
+            .map(|encoded| {
                 anyhow::ensure!(
                     declared.next().is_none(),
-                    "duplicate worker namespace header"
+                    "duplicate worker namespace declaration"
                 );
-                let ns = String::from_utf8(URL_SAFE_NO_PAD.decode(header.as_bytes())?)?;
-                anyhow::ensure!(!ns.trim().is_empty(), "empty worker namespace header");
+                let ns = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded)?)?;
+                anyhow::ensure!(!ns.trim().is_empty(), "empty worker namespace declaration");
                 Ok::<_, anyhow::Error>(Arc::<str>::from(ns))
             })
             .transpose()?;
@@ -5680,7 +5690,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .code,
-                "FORBIDDEN",
+                crate::protocol::FORBIDDEN,
                 "{source}: the engine's handler answers"
             );
         }
@@ -5775,7 +5785,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .code,
-            "FORBIDDEN",
+            crate::protocol::FORBIDDEN,
             "the engine's handler answers"
         );
     }
@@ -9404,7 +9414,7 @@ mod tests {
         match next_protocol_frame(&mut rx).await {
             Message::ObserveResult {
                 error: Some(error), ..
-            } => assert_eq!(error.code, "FORBIDDEN"),
+            } => assert_eq!(error.code, crate::protocol::FORBIDDEN),
             other => panic!("expected a FORBIDDEN observeresult, got {other:?}"),
         }
         assert!(engine.observers.get("o-denied").is_none());
@@ -10190,7 +10200,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .code,
-            "FORBIDDEN",
+            crate::protocol::FORBIDDEN,
             "the engine is not the host"
         );
 

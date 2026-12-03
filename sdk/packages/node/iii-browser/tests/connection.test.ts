@@ -4,6 +4,47 @@ import { EngineFunctions, type IIIConnectionState } from '../src/iii-constants'
 import type { ISdk } from '../src/types'
 import { MockEngine, MockWebSocket } from './mock-websocket'
 
+it.each([
+  undefined,
+  '租戶🌿',
+])('declares %s on first connect and reconnect without changing signed fields', async (namespace) => {
+  vi.useFakeTimers()
+  const engine = new MockEngine({ autoOpen: false })
+  engine.install()
+  const base = 'ws://test/ws?sig=a%20b~%2f&keep=1&keep=2'
+  const sdk = registerWorker(`${base}&iii_worker_namespace=bad&%69ii_worker_namespace=worse`, {
+    namespace,
+    reconnectionConfig: { initialDelayMs: 10, jitterFactor: 0 },
+  })
+  try {
+    sdk.registerFunction('test::replay', async () => true)
+    sdk.addConnectionStateListener((state) => {
+      if (state === 'connected')
+        void sdk.call({ function_id: 'test::connected', payload: {}, action: { type: 'void' } })
+    })
+    for (const reconnect of [false, true]) {
+      expect(engine.socket.url).toBe(namespace ? `${base}&iii_worker_namespace=56ef5oi28J-Mvw` : base)
+      engine.socket.simulateOpen()
+      const frames = engine.sentParsed
+      if (reconnect) expect(frames[0]).toMatchObject({ type: 'reattach', previous_worker_id: 'old' })
+      expect(frames[reconnect ? 1 : 0]).toMatchObject({
+        function_id: EngineFunctions.REGISTER_WORKER,
+        data: namespace ? { namespace } : {},
+      })
+      expect(frames[frames.length - 1]?.function_id).toBe('test::connected')
+      if (!reconnect) {
+        engine.socket.simulateMessage(JSON.stringify({ type: 'workerregistered', worker_id: 'old' }))
+        engine.socket.simulateClose()
+        await vi.advanceTimersByTimeAsync(10)
+      }
+    }
+  } finally {
+    vi.useRealTimers()
+    await sdk.shutdown()
+    engine.uninstall()
+  }
+})
+
 describe('addConnectionStateListener', () => {
   let engine: MockEngine
   let sdk: ISdk

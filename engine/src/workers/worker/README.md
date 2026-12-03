@@ -52,17 +52,24 @@ engine:
 
 ## Namespace on connect and reconnect
 
-A worker can declare its intended namespace on the WebSocket upgrade (`/`) with
-`x-iii-worker-namespace`: unpadded base64url of the UTF-8 namespace. The Rust SDK
-sends this header for configured namespaces. Before retiring the old connection, the engine checks the new session's namespace
-scope (when declared) and permission to call `engine::workers::register`. The header is not a grant: functions
+Native SDKs (Rust, Node.js, Python and Go) declare a configured namespace in the
+`x-iii-worker-namespace` header on the worker WebSocket upgrade (`/`). Browser
+workers use the `iii_worker_namespace` query parameter because browser WebSockets
+cannot set custom headers. Both carry unpadded base64url of the UTF-8 namespace;
+when no namespace is configured, omit the declaration. Repeated declarations,
+including a header plus a query parameter, are rejected even if identical.
+Upgrade the engine first: older engines may ignore the declaration, so upgrading
+SDKs alone does not guarantee strict admission in a mixed-version deployment.
+
+Before retiring the old connection, the engine checks the new session's namespace
+scope (when declared) and permission to call `engine::workers::register`. The declaration is not a grant: functions
 wait until `engine::workers::register` confirms the same namespace and admits
 the worker name. Up to 64 MiB of registrations may wait; they never fall back
 to `default` on this path.
 
 A reconnect may declare a different authorized namespace. Its reattach token
 identifies the socket to retire, not the namespace for the replacement. Clients
-without the header retain the legacy grace period; if a later announcement
+without either declaration retain the legacy grace period; if a later announcement
 contradicts the fixed namespace, the engine closes the socket and cleans up its
 registrations instead of continuing in the wrong namespace.
 

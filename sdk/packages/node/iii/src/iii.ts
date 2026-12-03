@@ -2158,10 +2158,14 @@ class Sdk implements IIIClient {
     }
 
     this.setConnectionState('connecting')
+    const headers = resolveHeaders(this.options?.headers)
     this.ws = new WebSocket(this.address, {
       // Match the engine's inbound message bound; outbound envelopes may be fragmented up to the same size.
       maxPayload: MAX_JSON_MESSAGE_BYTES,
-      headers: resolveHeaders(this.options?.headers),
+      headers:
+        this.namespace === undefined
+          ? headers
+          : { ...headers, 'x-iii-worker-namespace': Buffer.from(this.namespace).toString('base64url') },
       handshakeTimeout: WS_HANDSHAKE_TIMEOUT_MS,
     })
     this.ws.on('open', this.onSocketOpen.bind(this))
