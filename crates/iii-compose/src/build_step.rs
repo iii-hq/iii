@@ -1678,7 +1678,9 @@ mod tests {
     }
 
     /// `iii build` runs `scripts.build` in the worker's directory, with the container's
-    /// environment, and a failing one names the container and its exit code.
+    /// environment, and a failing one names the container and its exit code. Unix only, as the other
+    /// shell-script tests here: `cmd` reads `%GREETING%`.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_host_build_runs_in_the_workers_directory_and_reports_a_failure() {
         let dir = tempfile::tempdir().unwrap();
