@@ -44,7 +44,8 @@ Next writes every page as `<route>.html`. `scripts/finalize-dist.ts` then moves 
 (`infra/terraform/website/cloudfront_functions/redirects.js`) serves those two prefixes as directory sites with
 trailing-slash canonical URLs. Top-level pages stay `manifesto.html`, `privacy-policy.html`: the deploy syncs the
 `/<page>` → `/<page>.html` map into a CloudFront KeyValueStore from `scripts/routes-kvs.ts`. Adding a page is a
-content-only change. Do not change these shapes; they are the site's canonical URLs.
+content-only change. A plain-text file in `public/` gets an extensionless URL only when it is listed in
+`TEXT_ROUTES` there: `/supercharge` serves `public/supercharge.txt` as text/plain. Do not change these shapes; they are the site's canonical URLs.
 
 `scripts/generate-llms-agents.ts` reads the homepage copy from the built `dist/index.html`: the hero `<h1>` and its
 paragraph, each section's head (eyebrow, `<h2>`, lede), the FAQ from the page's FAQPage JSON-LD, and the footer.

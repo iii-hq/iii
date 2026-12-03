@@ -44,6 +44,7 @@ test("every surface emits its entry page, generated artifacts and static assets"
     "llms.txt",
     "AGENTS.md",
     "robots.txt",
+    "supercharge.txt",
     "favicon.svg",
     "og-image.png",
     "posthog-consent.js",
@@ -64,7 +65,7 @@ test("finalize-dist gave the blog and roadmap their directory shape", () => {
   }
 })
 
-test("the KVS route map covers exactly the extensionless marketing pages", () => {
+test("the KVS route map covers exactly the extensionless marketing pages and text files", () => {
   const topLevel = readdirSync(DIST, { withFileTypes: true })
     .filter((d) => d.isFile())
     .map((d) => d.name)
@@ -78,6 +79,7 @@ test("the KVS route map covers exactly the extensionless marketing pages", () =>
     { Key: "/subscribe-confirm", Value: "/subscribe-confirm.html" },
     { Key: "/subscribe-expired", Value: "/subscribe-expired.html" },
     { Key: "/subscribed", Value: "/subscribed.html" },
+    { Key: "/supercharge", Value: "/supercharge.txt" },
   ])
 })
 
