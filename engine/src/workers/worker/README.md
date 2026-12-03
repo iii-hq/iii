@@ -54,8 +54,8 @@ engine:
 
 A worker can declare its intended namespace on the WebSocket upgrade (`/`) with
 `x-iii-worker-namespace`: unpadded base64url of the UTF-8 namespace. The Rust SDK
-sends this header for configured namespaces. The engine checks the new session's
-scope before accepting a `reattach` frame. The header is not a grant: functions
+sends this header for configured namespaces. Before retiring the old connection, the engine checks the new session's namespace
+scope (when declared) and permission to call `engine::workers::register`. The header is not a grant: functions
 wait until `engine::workers::register` confirms the same namespace and admits
 the worker name. Up to 64 MiB of registrations may wait; they never fall back
 to `default` on this path.

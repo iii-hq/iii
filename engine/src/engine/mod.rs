@@ -2491,6 +2491,54 @@ impl Engine {
                     return Ok(());
                 }
 
+                let http = if let Some(invocation) = invocation {
+                    let Some(module) = self
+                        .service_registry
+                        .get_service::<HttpFunctionsWorker>("http_functions")
+                    else {
+                        tracing::error!(worker_id = %worker.id, function_id = %reg_id, "HTTP functions module not loaded");
+                        return Ok(());
+                    };
+                    let config = HttpFunctionConfig {
+                        function_path: reg_id.clone(),
+                        url: invocation.url.clone(),
+                        method: invocation.method.clone(),
+                        timeout_ms: invocation.timeout_ms,
+                        headers: invocation.headers.clone(),
+                        auth: invocation.auth.clone(),
+                        description: reg_description.clone(),
+                        request_format: req.clone(),
+                        response_format: res.clone(),
+                        metadata: reg_metadata.clone(),
+                        registered_at: Some(Timestamp::now()),
+                        updated_at: None,
+                    };
+
+                    match module.prepare_http_function(config).await {
+                        Ok(prepared) => Some((module, prepared)),
+                        Err(err) => {
+                            tracing::error!(worker_id = %worker.id, function_id = %reg_id, error = ?err, "Failed to prepare HTTP invocation function");
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                // Cleanup sets the flag before reading these same sets. Either its
+                // snapshot includes this publication, or we observe the closed gate.
+                // User hooks and HTTP endpoint validation run outside this section.
+                let mut ids = if http.is_some() {
+                    worker.external_function_ids.write().await
+                } else {
+                    worker.function_ids.write().await
+                };
+                if worker
+                    .cleanup_claimed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok(());
+                }
                 // Claim ownership BEFORE mutating any engine-global state. An
                 // old worker's `cleanup_worker` running on another task can
                 // see the pre-claim `function_owners` entry, match its own
@@ -2506,6 +2554,7 @@ impl Engine {
                     self.claim_function(&namespace, worker.id, &reg_id)
                 };
                 if let Err(conflict) = claim {
+                    drop(ids);
                     // Unlike a worker-name conflict, this costs the worker one
                     // function, not its connection: the rest of its exports are
                     // still valid, so it stays connected and serving them.
@@ -2530,60 +2579,10 @@ impl Engine {
                 // that registration activates must see these options.
                 self.observers.set_options(&namespace, &reg_id, options);
 
-                if let Some(invocation) = invocation {
-                    let Some(http_module) = self
-                        .service_registry
-                        .get_service::<HttpFunctionsWorker>("http_functions")
-                    else {
-                        tracing::error!(
-                            worker_id = %worker.id,
-                            function_id = %reg_id,
-                            "HTTP functions module not loaded"
-                        );
-                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
-                        // Nothing was registered: neither are its options.
-                        self.observers.set_options(
-                            &namespace,
-                            &reg_id,
-                            crate::observer::FunctionOptions::default(),
-                        );
-                        return Ok(());
-                    };
-
-                    let config = HttpFunctionConfig {
-                        function_path: reg_id.clone(),
-                        url: invocation.url.clone(),
-                        method: invocation.method.clone(),
-                        timeout_ms: invocation.timeout_ms,
-                        headers: invocation.headers.clone(),
-                        auth: invocation.auth.clone(),
-                        description: reg_description.clone(),
-                        request_format: req.clone(),
-                        response_format: res.clone(),
-                        metadata: reg_metadata.clone(),
-                        registered_at: Some(Timestamp::now()),
-                        updated_at: None,
-                    };
-
-                    http_module.warn_deprecated_registration(worker.id);
-
-                    if let Err(err) = http_module.register_http_function(&namespace, config).await {
-                        tracing::error!(
-                            worker_id = %worker.id,
-                            function_id = %reg_id,
-                            error = ?err,
-                            "Failed to register HTTP invocation function"
-                        );
-                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
-                        self.observers.set_options(
-                            &namespace,
-                            &reg_id,
-                            crate::observer::FunctionOptions::default(),
-                        );
-                        return Ok(());
-                    }
-
-                    worker.include_external_function_id(&reg_id).await;
+                if let Some((module, prepared)) = http {
+                    module.warn_deprecated_registration(worker.id);
+                    module.publish_http_function(&namespace, prepared);
+                    ids.insert(reg_id);
                     return Ok(());
                 }
 
@@ -2601,7 +2600,8 @@ impl Engine {
                     Box::new(worker.clone()),
                 );
 
-                worker.include_function_id(&reg_id).await;
+                ids.insert(reg_id.clone());
+                drop(ids);
                 // The success ack an `observe.v1` owner gets, with the
                 // function's observers (protocol.md §2.3).
                 self.observers
@@ -2651,6 +2651,22 @@ impl Engine {
                 // that follow on this sequential read loop — they must land
                 // on a clean slate instead of racing the old connection's
                 // cleanup (the reconnect ownership kill loop).
+                // Without an upgrade declaration this can also be a call-only
+                // client. Leave ordinary calls alone, but never transfer a live
+                // connection to a session that cannot announce a worker.
+                if worker.handshake_namespace.is_none()
+                    && let Some(session) = &worker.session
+                    && let Some(rejected) = self.admission_rejection(session, None)
+                {
+                    self.cancel_namespace_grace_timer(&worker.id);
+                    self.abort_namespace_resolution(worker);
+                    self.send_msg(worker, rejected).await;
+                    let _ = worker
+                        .channel
+                        .send(Outbound::Raw(WsMessage::Close(None)))
+                        .await;
+                    return Ok(());
+                }
                 let Ok(prev) = Uuid::parse_str(previous_worker_id) else {
                     tracing::warn!(
                         worker_id = %worker.id,
@@ -2948,6 +2964,27 @@ impl Engine {
         })
     }
 
+    /// Admission uses the same permission as the subsequent worker announcement,
+    /// which invokes the engine builtin in `default`, not in the target namespace.
+    fn admission_rejection(&self, session: &Session, namespace: Option<&str>) -> Option<Message> {
+        let code = if namespace.is_some_and(|ns| {
+            !session.namespaces.is_empty() && !session.namespaces.contains_key(ns)
+        }) {
+            NAMESPACE_FORBIDDEN
+        } else if !self.is_function_allowed(session, None, "engine::workers::register") {
+            "FORBIDDEN"
+        } else {
+            return None;
+        };
+        Some(Message::RegistrationRejected {
+            code: code.to_owned(),
+            namespace: namespace.unwrap_or(DEFAULT_NAMESPACE).to_owned(),
+            worker_name: None,
+            function_id: None,
+            owner_worker_id: String::new(),
+        })
+    }
+
     pub(crate) async fn handle_worker(
         &self,
         socket: WorkerSocket,
@@ -3005,16 +3042,8 @@ impl Engine {
         // A reattach can retire the previous socket. Check the new declaration
         // before admitting any frames, using this socket's authenticated session.
         if let Some(ns) = &handshake_namespace
-            && !session.namespaces.is_empty()
-            && !session.namespaces.contains_key(ns.as_ref())
+            && let Some(rejected) = self.admission_rejection(&session, Some(ns))
         {
-            let rejected = Message::RegistrationRejected {
-                code: NAMESPACE_FORBIDDEN.to_owned(),
-                namespace: ns.to_string(),
-                worker_name: None,
-                function_id: None,
-                owner_worker_id: String::new(),
-            };
             ws_tx
                 .send(WsMessage::Text(serde_json::to_string(&rejected)?.into()))
                 .await?;
@@ -8970,6 +8999,80 @@ mod tests {
         engine.cleanup_worker(&worker).await;
 
         assert!(engine.functions.get("orders", "orders::create").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_registration_resuming_after_cleanup_cannot_publish() {
+        use tokio::sync::Notify;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let http = HttpFunctionsWorker::create(
+            engine.clone(),
+            Some(json!({"security": {
+                "require_https": false, "block_private_ips": false, "url_allowlist": ["*"]
+            }})),
+        )
+        .await
+        .unwrap();
+        http.initialize().await.unwrap();
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        engine.register_function_handler(
+            make_request("test::gate"),
+            super::Handler::new({
+                let entered = entered.clone();
+                let resume = resume.clone();
+                move |_| {
+                    let entered = entered.clone();
+                    let resume = resume.clone();
+                    async move {
+                        entered.notify_one();
+                        resume.notified().await;
+                        FunctionResult::Success(Some(json!({})))
+                    }
+                }
+            }),
+        );
+        for external in [false, true] {
+            let (tx, _rx) = mpsc::channel(8);
+            let worker =
+                WorkerConnection::with_session(tx, session_with_hooks(Some("test::gate"), None));
+            engine.worker_registry.register_worker(worker.clone());
+            engine.begin_namespace_resolution(&worker);
+            let id = "service::late";
+            let mut frame = json!({"type":"registerfunction", "id":id});
+            if external {
+                frame["invocation"] = json!({"url":"http://127.0.0.1/unused", "method":"POST"});
+            }
+            engine
+                .router_msg(&worker, &serde_json::from_value(frame).unwrap())
+                .await
+                .unwrap();
+            let drain = tokio::spawn({
+                let engine = engine.clone();
+                let worker = worker.clone();
+                async move {
+                    engine
+                        .resolve_connection_namespace(&worker, DEFAULT_NAMESPACE)
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), engine.cleanup_worker(&worker))
+                .await
+                .unwrap();
+            resume.notify_one();
+            assert!(drain.await.unwrap());
+            assert!(engine.functions.get(DEFAULT_NAMESPACE, id).is_none());
+            assert!(
+                !engine
+                    .function_owners
+                    .contains_key(&(DEFAULT_NAMESPACE.into(), id.into()))
+            );
+            assert!(worker.get_function_ids().await.is_empty());
+        }
     }
 
     /// A worker can disconnect while its drain is still running (it dropped
