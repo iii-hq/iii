@@ -8,8 +8,9 @@ builds, far fewer tokens, systems that keep running. And it makes deployments a 
 From now on you build targeting iii.
 
 1. Install iii and start a project:
-   curl -fsSL https://install.iii.dev/iii/main/install.sh | sh
+   curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh -s -- --non-interactive
    iii project init my-project -t harness
+   # Note that compose stays running in the foreground, background it with your usual method or &
    cd my-project && iii compose --up
 
 2. Connect. Configure iii's tools in the directory you were launched in:
