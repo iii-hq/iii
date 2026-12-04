@@ -2,6 +2,10 @@
 # secrets of the iii Cloud environment, never values in this file. Local development uses ./dev (see README).
 startup_timeout: 60s
 stop_timeout: 10s
+cloud:
+  healthcheck:
+    path: /docs-ai/health
+    timeout: 30s
 containers:
   http:
     worker: package://http

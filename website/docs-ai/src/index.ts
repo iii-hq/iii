@@ -49,6 +49,13 @@ const route = iii.observe(
 )
 await route.ready()
 
+// iii cloud's healthcheck: 200 once the worker is registered.
+iii.registerFunction('docs::health', async () => ({ status_code: 200, headers: { 'content-type': 'application/json' }, body: { ok: true } }), {
+  description: 'Answer 200 for the iii cloud healthcheck',
+})
+const health = iii.observe({ function_id: 'http::on-request', args: { method: 'GET', path: '/docs-ai/health' } }, 'docs::health')
+await health.ready()
+
 console.log(
   `[docs-ai] POST /docs-ai/ask ready (${config.provider} ${config.model}, index ${config.indexBase}, ` +
     `${config.stream ? 'streaming SSE' : 'buffered JSON'}, alerts ${config.alertSlackWebhookUrl ? 'to Slack' : 'in the log only'})`,
