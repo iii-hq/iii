@@ -545,7 +545,8 @@ func (c *Client) registerFunction(name, id string, handler Handler, opts []Regis
 // registerFunctionMessage builds the registerfunction frame for id from cfg: the
 // description, the request, response and args formats (each checked for valid JSON and
 // copied), the metadata, and private and observable, as the Node SDK spreads its
-// RegisterFunctionOptions into the message. The hooks stay in the SDK.
+// RegisterFunctionOptions into the message. It adds what the interface.json of the worker
+// says about the function. The hooks stay in the SDK.
 func registerFunctionMessage(name, id string, cfg RegisterFunctionOptions) (*RegisterFunctionMessage, error) {
 	for _, format := range []struct {
 		field string
@@ -566,6 +567,7 @@ func registerFunctionMessage(name, id string, cfg RegisterFunctionOptions) (*Reg
 		ArgsFormat:     bytes.Clone(cfg.ArgsFormat),
 		Metadata:       cfg.Metadata,
 		Private:        cfg.Private,
+		Effects:        interfaceFunctions()[id],
 	}
 	if cfg.Description != "" {
 		description := cfg.Description

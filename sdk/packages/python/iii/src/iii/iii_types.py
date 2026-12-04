@@ -440,6 +440,10 @@ class RegisterFunctionMessage(BaseModel):
     private: bool | None = None
     #: ``False``: nobody may observe the function (``NOT_OBSERVABLE``). Left out when ``True``.
     observable: bool | None = None
+    #: What the ``interface.json`` of the worker says about the function (Earned
+    #: Effects, prototype): its effects, its grade and its laws. The SDK fills it
+    #: from the file when the function registers.
+    effects: dict[str, Any] | None = None
     message_type: MessageType = Field(default=MessageType.REGISTER_FUNCTION, alias="type")
 
 

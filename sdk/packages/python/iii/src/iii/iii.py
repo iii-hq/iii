@@ -79,6 +79,7 @@ from .iii_types import (
     WorkerRegisteredMessage,
     legacy_on,
 )
+from .interface import listed_effects
 from .invocation_context import (
     ActiveInvocation,
     InvocationContext,
@@ -2393,6 +2394,9 @@ class III:
             args_format=resolved_args_format,
             private=True if private else None,
             observable=None if observable else False,
+            # Earned Effects (prototype): what the `interface.json` of the
+            # worker says about the function goes with its registration.
+            effects=listed_effects(func.id),
         )
         # Isolate retained JSON fields from later caller mutations.
         msg = msg.model_copy(deep=True)

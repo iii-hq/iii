@@ -173,6 +173,10 @@ type RegisterFunctionMessage struct {
 	Private bool `json:"private,omitempty"`
 	// Observable false refuses every observer (NOT_OBSERVABLE); absent means true.
 	Observable *bool `json:"observable,omitempty"`
+	// Effects is what the interface.json of the worker says about the function (Earned
+	// Effects, prototype): its effects, its grade and its laws. The SDK fills it from the
+	// file when the function registers.
+	Effects json.RawMessage `json:"effects,omitempty"`
 }
 
 // UnregisterFunction removes a previously registered function.
