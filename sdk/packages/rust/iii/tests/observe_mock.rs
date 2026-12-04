@@ -1897,7 +1897,9 @@ async fn the_current_invocation_and_caller_propagation() {
             "function_id": "c::outer",
             "invocation_id": "11111111-2222-4333-8444-555555555555",
             "parent": { "worker_id": "w-billing", "worker_name": "billing",
-                        "function_id": "billing::close", "invocation_id": "inv-b" }
+                        "function_id": "billing::close", "invocation_id": "inv-b" },
+            // Earned Effects (prototype): the call that came through the engine.
+            "routed_invocation_id": "11111111-2222-4333-8444-555555555555"
         })
     );
     assert_eq!(remote["observe_depth"], 2);
