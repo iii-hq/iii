@@ -144,7 +144,7 @@ struct PostHogEvent {
     uuid: Option<String>,
 }
 
-/// Client for sending anonymous product analytics to PostHog.
+/// Client for sending product analytics to PostHog.
 pub struct PostHogClient {
     api_key: String,
     host: String,
@@ -407,12 +407,12 @@ impl PostHogClient {
         }
     }
 
-    /// Send a single anonymous event to PostHog.
+    /// Send a single event to PostHog.
     pub async fn send_event(&self, event: ProductEvent) -> anyhow::Result<()> {
         self.send_batch(vec![event]).await
     }
 
-    /// Send a batch of anonymous events to PostHog.
+    /// Send a batch of events to PostHog.
     /// If the API key is empty, this silently skips sending (for dev/testing).
     /// Returns `Ok(())` even when all retries are exhausted — telemetry is fire-and-forget
     /// and must never block or fail the caller.
