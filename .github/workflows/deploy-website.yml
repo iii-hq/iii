@@ -108,6 +108,9 @@ jobs:
       # reads this store at the edge. Runs AFTER the HTML sync so a key is never
       # published before its object exists. `concurrency: deploy-website`
       # serializes deploys, so the describe-time ETag stays valid for update-keys.
+      # UpdateKeys takes at most 50 key-value pairs per request, so
+      # routes-kvs.ts splits the diff into batches; each update-keys call
+      # returns the store's new ETag, which the next batch passes as --if-match.
       - name: Sync pretty-URL route map to CloudFront KeyValueStore
         if: ${{ vars.CF_KVS_ARN != '' }}
         env:
@@ -118,18 +121,21 @@ jobs:
             --kvs-arn "$KVS_ARN" --query ETag --output text)
           aws cloudfront-keyvaluestore list-keys \
             --kvs-arn "$KVS_ARN" --query 'Items' --output json > /tmp/kvs-current.json
-          ops=$(pnpm --filter iii-website exec tsx scripts/routes-kvs.ts --current /tmp/kvs-current.json)
-          puts=$(jq -c '.Puts' <<<"$ops")
-          deletes=$(jq -c '.Deletes' <<<"$ops")
-          if [ "$puts" = '[]' ] && [ "$deletes" = '[]' ]; then
+          pnpm --filter iii-website exec tsx scripts/routes-kvs.ts --current /tmp/kvs-current.json > /tmp/kvs-batches.json
+          count=$(jq 'length' /tmp/kvs-batches.json)
+          if [ "$count" -eq 0 ]; then
             echo "KVS route map already in sync; nothing to update."
             exit 0
           fi
-          args=(--kvs-arn "$KVS_ARN" --if-match "$etag")
-          [ "$puts" != '[]' ] && args+=(--puts "$puts")
-          [ "$deletes" != '[]' ] && args+=(--deletes "$deletes")
-          aws cloudfront-keyvaluestore update-keys "${args[@]}"
-          echo "KVS route map updated. puts=$puts deletes=$deletes"
+          for i in $(seq 0 $((count - 1))); do
+            puts=$(jq -c ".[$i].Puts" /tmp/kvs-batches.json)
+            deletes=$(jq -c ".[$i].Deletes" /tmp/kvs-batches.json)
+            args=(--kvs-arn "$KVS_ARN" --if-match "$etag")
+            [ "$puts" != '[]' ] && args+=(--puts "$puts")
+            [ "$deletes" != '[]' ] && args+=(--deletes "$deletes")
+            etag=$(aws cloudfront-keyvaluestore update-keys "${args[@]}" --query ETag --output text)
+            echo "KVS batch $((i + 1))/$count updated. puts=$puts deletes=$deletes"
+          done
 
       - name: Create CloudFront invalidation
         id: invalidation

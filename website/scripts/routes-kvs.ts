@@ -11,7 +11,8 @@
 //
 // Usage (after `pnpm build`):
 //   tsx scripts/routes-kvs.ts                    # print desired map: [{Key,Value}]
-//   tsx scripts/routes-kvs.ts --current cur.json # print {Puts,Deletes} vs current
+//   tsx scripts/routes-kvs.ts --current cur.json # print [{Puts,Deletes}, ...] vs current,
+//                                                # one UpdateKeys request per element
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -135,6 +136,28 @@ export function diff(desired: KvsEntry[], current: KvsEntry[]): KvsOps {
   }
 }
 
+// CloudFront KeyValueStore UpdateKeys takes at most 50 key-value pairs per
+// request, Puts and Deletes counted together; a larger request fails with
+// ServiceQuotaExceededException. Split ops into requests of at most `size`
+// operations, Puts first (so a page's new key lands before stale keys go).
+export const UPDATE_KEYS_LIMIT = 50
+
+export function batches(ops: KvsOps, size = UPDATE_KEYS_LIMIT): KvsOps[] {
+  const all = [...ops.Puts.map((e) => ({ put: e })), ...ops.Deletes.map((e) => ({ del: e }))] as (
+    | { put: KvsEntry }
+    | { del: { Key: string } }
+  )[]
+  const out: KvsOps[] = []
+  for (let i = 0; i < all.length; i += size) {
+    const chunk = all.slice(i, i + size)
+    out.push({
+      Puts: chunk.flatMap((o) => ("put" in o ? [o.put] : [])),
+      Deletes: chunk.flatMap((o) => ("del" in o ? [o.del] : [])),
+    })
+  }
+  return out
+}
+
 function listFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true })
     .filter((d) => d.isFile())
@@ -167,7 +190,7 @@ function main(): void {
   // store and may yield null when the query misses — normalize both to [].
   const raw = readFileSync(currentPath, "utf8").trim()
   const current: KvsEntry[] = raw && raw !== "null" ? JSON.parse(raw) : []
-  process.stdout.write(`${JSON.stringify(diff(desired, current))}\n`)
+  process.stdout.write(`${JSON.stringify(batches(diff(desired, current)))}\n`)
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href

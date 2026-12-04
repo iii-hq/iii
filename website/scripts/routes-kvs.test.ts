@@ -1,6 +1,15 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { desiredRoutes, diff, docsFolderRoutes, docsRedirectRoutes, docsRoutes, isRoutablePage } from "./routes-kvs"
+import {
+  batches,
+  desiredRoutes,
+  diff,
+  docsFolderRoutes,
+  docsRedirectRoutes,
+  docsRoutes,
+  isRoutablePage,
+  UPDATE_KEYS_LIMIT,
+} from "./routes-kvs"
 
 test("desiredRoutes maps page files to pretty keys and excludes index.html", () => {
   const result = desiredRoutes(["index.html", "manifesto.html", "privacy-policy.html"])
@@ -128,4 +137,36 @@ test("docsRoutes: a docs.json redirect wins over a folder redirect for the same 
     result.filter((e) => e.Key === "/docs/next/reference"),
     [{ Key: "/docs/next/reference", Value: "redirect:/docs/next/reference/sdk-node" }],
   )
+})
+
+test("batches: no ops means no UpdateKeys requests", () => {
+  assert.deepEqual(batches({ Puts: [], Deletes: [] }), [])
+})
+
+test("batches: keeps every request at or under the UpdateKeys limit, Puts and Deletes counted together", () => {
+  const Puts = Array.from({ length: 103 }, (_, i) => ({ Key: `/docs/p${i}`, Value: `/docs/p${i}.html` }))
+  const Deletes = Array.from({ length: 10 }, (_, i) => ({ Key: `/old${i}` }))
+  const out = batches({ Puts, Deletes })
+  assert.equal(UPDATE_KEYS_LIMIT, 50)
+  assert.deepEqual(
+    out.map((b) => [b.Puts.length, b.Deletes.length]),
+    [
+      [50, 0],
+      [50, 0],
+      [3, 10],
+    ],
+  )
+  assert.deepEqual(
+    out.flatMap((b) => b.Puts),
+    Puts,
+  )
+  assert.deepEqual(
+    out.flatMap((b) => b.Deletes),
+    Deletes,
+  )
+})
+
+test("batches: a small diff stays a single request", () => {
+  const ops = { Puts: [{ Key: "/a", Value: "/a.html" }], Deletes: [{ Key: "/b" }] }
+  assert.deepEqual(batches(ops), [ops])
 })
