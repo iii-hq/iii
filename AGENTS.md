@@ -39,10 +39,11 @@ iii cloud logout                  # forget the saved session (~/.iii/cloud.toml)
 iii build [-f <compose>] [--publish]
                                   # pack path:// containers as bundles; --publish: private registry workers
                                   # + .iii/cloud/worker-compose.yaml and .lock
-iii cloud deploy [--env <name>] [--commit <sha>] [-f <compose>] [--wait [--timeout <dur>]] [--confirm] [--json]
-                                  # built files (.iii/cloud/ or -f) or a commit (--commit, else the head of
-                                  # the environment's branch); with an API key (III_TOKEN) the key names the
-                                  # environment. Exit: 0 live, 1 failed/canceled/replaced, 2 usage or key,
+iii cloud deploy [--env <name>] [--dir <path> | --commit <sha>] [--wait [--timeout <dur>]] [--confirm] [--json]
+                                  # sends the folder's code (uploads.create; .gitignore/.iiicloudignore, 100 MB,
+                                  # .iii/cloud/ files in place of their sources) or deploys a commit (--commit),
+                                  # with the CI run; with an API key (III_TOKEN) the key names the environment.
+                                  # Exit: 0 live, 1 failed/canceled/replaced, 2 usage, code refused or key,
                                   # 3 needs action, 4 --wait timed out
 ```
 

@@ -95,13 +95,13 @@ iii cloud <COMMAND>
 
 #### `iii cloud deploy`
 
-Deploy to an iii cloud environment, from a commit or from built files
+Send the folder's code and deploy it to an iii cloud environment, or deploy a commit
 
-With the files `iii build --publish` wrote to `.iii/cloud/` (or a compose file given with `-f`, with its lock beside it), those files are sent, and `--commit`, if given, must be the commit they were built from. Otherwise iii cloud deploys a commit of the project's repository: `--commit <sha>`, or the head of the environment's branch.
+Without `--commit`, the code of the folder (`--dir`, else the current one) is sent and deployed: its files but `.git/`, `.iii/` and what its `.gitignore` files or a `.iiicloudignore` at its root (gitignore syntax) leave out, at most 100 MB packed. The compose file and lock `iii build --publish` wrote to `.iii/cloud/` are sent in place of the ones they were built from. With `--commit <sha>`, iii cloud deploys that commit of the project's GitHub repository instead. In a CI, the run that asks (GitHub Actions, GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another) goes with it.
 
 `III_TOKEN` (an API key, `iii_…`) names the environment; without it, sign in with `iii cloud login` and pass `--env`.
 
-Exit codes: 0 live (without `--wait`: created), 1 failed, canceled or replaced, or the API failed, 2 bad usage or a credential that is missing, not valid or lacks a permission, 3 needs your action (the console URL is printed), 4 `--wait` timed out.
+Exit codes: 0 live (without `--wait`: created), 1 failed, canceled or replaced, or the API failed, 2 bad usage, code iii cloud can't take, or a credential that is missing, not valid or lacks a permission, 3 needs your action (the console URL is printed), 4 `--wait` timed out.
 
 ```text
 iii cloud deploy [OPTIONS]
@@ -113,12 +113,12 @@ iii cloud deploy [OPTIONS]
 | `--env <NAME>` | The environment to deploy, by name (`production`, `staging`...). Not needed with an API key: the key is for one environment |
 | `--project <NAME>` | The project, by name. Default: the project of this repository's `origin` remote |
 | `--team <SLUG\|ID>` | The team, by slug or id. Default: your only team |
-| `--commit <SHA>` | The commit to deploy, 7 to 40 hexadecimal characters. Without it, iii cloud deploys the head of the environment's branch. With built files, it must be the commit they were built from |
-| `-f, --file <COMPOSE>` | Send this compose file, with its lock beside it, instead of a commit. Default: the files `iii build --publish` wrote to `.iii/cloud/`, when both are there |
+| `--dir <PATH>` | The folder to send and deploy: its files but what .gitignore and .iiicloudignore leave out [default: the current folder] |
+| `--commit <SHA>` | Deploy this commit of the project's GitHub repository (7 to 40 hexadecimal characters, on the environment's branch) instead of sending a folder |
 | `--wait` | Follow the deployment, one line per stage, until it is live, fails or needs your action |
 | `--timeout <DURATION>` | How long `--wait` follows the deployment, such as 90s, 30m or 1h30m [default: 30m] |
 | `--confirm` | Approve a plan that creates resources or overrides settings changed in the console |
-| `--json` | Print the result as JSON on stdout (`url`, `deployment`, and `timed_out` on a timeout); the progress lines go to stderr |
+| `--json` | Print the result as JSON on stdout (`url`, `deployment`, the code sent as `upload`, and `timed_out` on a timeout); the progress lines go to stderr |
 
 #### `iii cloud login`
 

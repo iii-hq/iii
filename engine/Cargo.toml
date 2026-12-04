@@ -178,6 +178,10 @@ indicatif = "0.18"
 semver = { version = "1", features = ["serde"] }
 flate2 = "1"
 tar = "0.4"
+# `iii cloud deploy`: the .gitignore rules of the folder it sends (ripgrep's matcher), and the
+# archive sent again without a copy.
+ignore = "0.4"
+bytes = "1"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 thiserror = "2"
 tokio-tungstenite = "0.28"

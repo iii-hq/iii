@@ -897,8 +897,8 @@ mod tests {
             "web",
             "--team",
             "acme",
-            "-f",
-            "c.yaml",
+            "--dir",
+            "services/web",
             "--wait",
             "--confirm",
             "--cloud-url",
@@ -913,6 +913,7 @@ mod tests {
         };
         assert_eq!(deploy.env.as_deref(), Some("staging"));
         assert_eq!(deploy.team.as_deref(), Some("acme"));
+        assert_eq!(deploy.dir, Some(std::path::PathBuf::from("services/web")));
         assert!(deploy.wait && deploy.confirm);
         assert_eq!(deploy.cloud.cloud_url, "http://127.0.0.1:1");
         assert!(Cli::try_parse_from(["iii", "cloud", "deploy", "--env", "x"]).is_ok());
@@ -927,12 +928,12 @@ mod tests {
             Cli::try_parse_from(["iii", "cloud", "deploy"]).is_ok(),
             "--env is optional: an API key names its environment"
         );
-        // Built files with a commit: the commit must match them, checked when it runs.
+        // A commit is read from GitHub, a folder is sent: one or the other.
         assert!(
             Cli::try_parse_from([
-                "iii", "cloud", "deploy", "--env", "x", "--commit", "abc1234", "-f", "c.yaml"
+                "iii", "cloud", "deploy", "--env", "x", "--commit", "abc1234", "--dir", "."
             ])
-            .is_ok()
+            .is_err()
         );
     }
 

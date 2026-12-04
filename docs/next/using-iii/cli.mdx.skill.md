@@ -37,9 +37,9 @@ iii compose --namespace dev --up --file worker-compose.yaml
 
 `iii cloud login` signs in with a code you approve in the console; `iii cloud whoami` shows who is signed in, and `iii cloud logout` forgets the session. In CI, set `III_TOKEN` to an API key of the environment (`iii_…`, permission `deploy`, plus `read` to follow the deployment with `--wait`). Any other `III_TOKEN` value is ignored.
 
-`iii cloud deploy` has two modes. With the files `iii build --publish` wrote to `.iii/cloud/` (or a compose file given with `-f`, with its lock beside it), it sends those files; `--commit`, if given, must be the commit they were built from. Otherwise iii cloud deploys a commit of the project's repository: `--commit <sha>`, or the head of the environment's branch. An API key names its own environment, so `--env` is not needed with one; with a session, pass `--env <name>`.
+`iii cloud deploy` sends the code of the folder it runs in (`--dir <path>` for another one), and iii cloud deploys it. It sends the folder's files except `.git/`, `.iii/` and what its `.gitignore` files or a `.iiicloudignore` at its root (gitignore syntax) leave out, at most 100 MB packed. iii cloud keeps code it receives for 24 hours: that is the time to approve a deployment that waits for you. With `--commit <sha>`, iii cloud deploys that commit of the project's GitHub repository instead, and nothing is sent. A project without a repository deploys only code that was sent. In a CI, the run that asks for the deployment goes with it (GitHub Actions, GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another), and the console shows it. An API key names its own environment, so `--env` is not needed with one; with a session, pass `--env <name>`.
 
-A compose file with `path://` containers is not deployable as it is: `iii build --publish` publishes each one as a private registry worker (with the key `registry login` saves, or `REGISTRY_API_KEY`). `--wait` follows the deployment until it ends, for at most `--timeout` (`30m` by default), and `--json` prints the result on stdout and the progress lines on stderr. See [Deployment](./deployment#iii-cloud-deployments).
+`iii build --publish` publishes each `path://` container as a private registry worker (with the key `registry login` saves, or `REGISTRY_API_KEY`). `iii cloud deploy` then sends the compose file and lock it wrote to `.iii/cloud/` in place of the project's own (not with `--commit`, which sends nothing). `--wait` follows the deployment until it ends, for at most `--timeout` (`30m` by default), and `--json` prints the result on stdout and the progress lines on stderr. See [Deployment](./deployment#iii-cloud-deployments).
 
 Exit codes:
 
@@ -47,20 +47,27 @@ Exit codes:
 | ---- | -------------------------------------------------------------------------------------------- |
 | 0    | Live (without `--wait`: created)                                                             |
 | 1    | Failed, canceled or replaced, or the API failed                                              |
-| 2    | Bad usage, or the key is missing, not valid, revoked, expired or lacks a permission          |
+| 2    | Bad usage, code iii cloud can't take, or a key that is missing, not valid, revoked, expired or lacks a permission |
 | 3    | Needs your action in the console (the reason and the link are printed)                       |
 | 4    | `--wait` timed out (the deployment goes on; the link is printed)                             |
 
-The console's "Connect your CI" page gives this GitHub Actions workflow, with the key saved as the secret `III_TOKEN`. Add an `iii build --publish` step (with `REGISTRY_API_KEY`) before the deploy to send built files instead of a commit:
+The console's "Connect your CI" page gives this GitHub Actions workflow for a project with a repository, with the key saved as the secret `III_TOKEN`:
 
 ```yaml
 - run: curl -fsSL https://install.iii.dev/iii/main/install.sh | sh
 - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-# optional: publish the path:// workers and send the built files
-# - run: iii build --publish
-#   env:
-#     REGISTRY_API_KEY: ${{ secrets.REGISTRY_API_KEY }}
 - run: iii cloud deploy --commit "$GITHUB_SHA" --wait
+  env:
+    III_TOKEN: ${{ secrets.III_TOKEN }}
+```
+
+In any other CI, or to deploy the code the job checked out, run `iii cloud deploy --wait` without `--commit`. To deploy published workers, run `iii build --publish` before it:
+
+```yaml
+- run: iii build --publish
+  env:
+    REGISTRY_API_KEY: ${{ secrets.REGISTRY_API_KEY }}
+- run: iii cloud deploy --wait
   env:
     III_TOKEN: ${{ secrets.III_TOKEN }}
 ```

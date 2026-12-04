@@ -8,12 +8,15 @@
 //!
 //! iii cloud's API is iii functions on `wss://<host>/_iii/ws`, one per OpenAPI operation
 //! (`deployments.create` is `cloud::deployments::create`), called with the session or API key
-//! (`III_TOKEN`, `iii_…`) as a Bearer on the handshake. Only the device sign-in is plain HTTP:
-//! nobody has a credential yet.
+//! (`III_TOKEN`, `iii_…`) as a Bearer on the handshake. Two calls are plain HTTP: the device
+//! sign-in (nobody has a credential yet), and `uploads.create`, whose body is the gzip archive of
+//! the code `deploy` sends (a function's input is JSON).
 
+mod ci;
 mod deploy;
 mod login;
 mod out;
+mod pack;
 mod session;
 
 use std::collections::HashMap;
@@ -73,19 +76,23 @@ pub enum CloudCommand {
     /// Show who is signed in to iii cloud, or what the API key in `III_TOKEN` is for
     Whoami(WhoamiArgs),
 
-    /// Deploy to an iii cloud environment, from a commit or from built files
+    /// Send the folder's code and deploy it to an iii cloud environment, or deploy a commit
     ///
-    /// With the files `iii build --publish` wrote to `.iii/cloud/` (or a compose file given with
-    /// `-f`, with its lock beside it), those files are sent, and `--commit`, if given, must be
-    /// the commit they were built from. Otherwise iii cloud deploys a commit of the project's
-    /// repository: `--commit <sha>`, or the head of the environment's branch.
+    /// Without `--commit`, the code of the folder (`--dir`, else the current one) is sent and
+    /// deployed: its files but `.git/`, `.iii/` and what its `.gitignore` files or a
+    /// `.iiicloudignore` at its root (gitignore syntax) leave out, at most 100 MB packed. The
+    /// compose file and lock `iii build --publish` wrote to `.iii/cloud/` are sent in place of
+    /// the ones they were built from. With `--commit <sha>`, iii cloud deploys that commit of
+    /// the project's GitHub repository instead. In a CI, the run that asks (GitHub Actions,
+    /// GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another) goes with it.
     ///
     /// `III_TOKEN` (an API key, `iii_…`) names the environment; without it, sign in with
     /// `iii cloud login` and pass `--env`.
     ///
     /// Exit codes: 0 live (without --wait: created), 1 failed, canceled or replaced, or the API
-    /// failed, 2 bad usage or a credential that is missing, not valid or lacks a permission,
-    /// 3 needs your action (the console URL is printed), 4 --wait timed out.
+    /// failed, 2 bad usage, code iii cloud can't take, or a credential that is missing, not valid
+    /// or lacks a permission, 3 needs your action (the console URL is printed), 4 --wait timed
+    /// out.
     Deploy(DeployArgs),
 }
 
@@ -153,15 +160,9 @@ async fn whoami(args: &WhoamiArgs) -> Result<i32, CliError> {
         ));
         out.line(&format!("{}{}", label("Project"), key.project.name));
         out.line(&format!(
-            "{}{} ({}branch {})",
+            "{}{}",
             label("Environment"),
-            key.environment.name,
-            if key.environment.production {
-                "production, "
-            } else {
-                ""
-            },
-            key.environment.branch
+            key.environment.text()
         ));
         out.line(&format!(
             "{}{} (key id {})",
@@ -263,6 +264,8 @@ struct Cloud {
     iii: IIIClient,
     url: String,
     source: Source,
+    /// The credential, for the one call that is plain HTTP (`uploads.create`).
+    token: String,
 }
 
 impl Cloud {
@@ -305,7 +308,12 @@ impl Cloud {
                 "cannot reach iii cloud at {url}: check the address (--cloud-url, III_CLOUD_URL) and your network"
             )));
         }
-        Ok(Self { iii, url, source })
+        Ok(Self {
+            iii,
+            url,
+            source,
+            token: token.to_owned(),
+        })
     }
 
     /// `cloud::<operation>` with its input object: the answer's JSON, or the API's error.
@@ -341,6 +349,150 @@ impl Cloud {
         })
         .await
         .map_err(api_error)
+    }
+}
+
+impl Cloud {
+    /// `uploads.create` (`POST /api/v1/teams/{team}/environments/{env}/uploads`): the gzip
+    /// archive of the code to deploy, always with the same Idempotency-Key, so the API stores it
+    /// once. Sent again once after a network failure or a 502, 503 or 504; and while iii cloud is
+    /// busy receiving code (429: as many archives as it takes, or another upload of the team),
+    /// after each `Retry-After` for [`BUSY`] from the first 429, calling `busy` before the first
+    /// wait.
+    async fn upload(
+        &self,
+        team: &str,
+        environment: &str,
+        archive: bytes::Bytes,
+        busy: impl FnOnce(),
+    ) -> Result<Value, CliError> {
+        let url = format!(
+            "{}/api/v1/teams/{team}/environments/{environment}/uploads",
+            self.url
+        );
+        let key = uuid::Uuid::new_v4().to_string();
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(UPLOAD)
+            .user_agent(concat!("iii/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| CliError::failed(format!("cannot send the code: {e}")))?;
+        let mut busy = Some(busy);
+        let mut since: Option<tokio::time::Instant> = None;
+        let mut retried = false;
+        loop {
+            let sent = http
+                .post(&url)
+                .bearer_auth(&self.token)
+                .header("Idempotency-Key", &key)
+                .header(reqwest::header::CONTENT_TYPE, "application/gzip")
+                .body(archive.clone())
+                .send()
+                .await;
+            let response = match sent {
+                Ok(response) => response,
+                Err(_) if !retried => {
+                    retried = true;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    continue;
+                }
+                Err(e) => {
+                    return Err(CliError::failed(format!(
+                        "cannot send the code to iii cloud at {}: {e}",
+                        self.url
+                    )));
+                }
+            };
+            let status = response.status().as_u16();
+            if response.status().is_success() {
+                return response.json().await.map_err(|e| {
+                    CliError::failed(format!(
+                        "iii cloud stored the code but its answer is not JSON ({e}): run it again"
+                    ))
+                });
+            }
+            if matches!(status, 502..=504) && !retried {
+                retried = true;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            if status == 429 {
+                let waited = since
+                    .get_or_insert_with(tokio::time::Instant::now)
+                    .elapsed();
+                if let Some(pause) = busy_pause(retry_after, waited) {
+                    if let Some(busy) = busy.take() {
+                        busy();
+                    }
+                    tokio::time::sleep(pause).await;
+                    continue;
+                }
+                return Err(CliError::failed(format!(
+                    "iii cloud stayed busy receiving code (or another upload of this team was in progress) for {} minutes, and did not take this code. Run the deployment again in a few minutes.",
+                    BUSY.as_secs() / 60
+                )));
+            }
+            return Err(upload_refusal(status, &body, &self.source));
+        }
+    }
+}
+
+/// `uploads.create`: up to 100 MiB from a CI's network, then checked by the API.
+const UPLOAD: Duration = Duration::from_secs(900);
+/// How long an upload is sent again for, from its first 429: then the CI run fails rather than
+/// hold its runner.
+const BUSY: Duration = Duration::from_secs(300);
+/// The pause after such a 429 when its `Retry-After` is missing or not a number of seconds.
+const BUSY_PAUSE: Duration = Duration::from_secs(10);
+
+/// The pause before an upload iii cloud was too busy to receive is sent again: its `Retry-After`
+/// (at least a second), or [`BUSY_PAUSE`]; `None` when that would end past [`BUSY`] from the
+/// first 429, `waited` ago.
+fn busy_pause(retry_after: Option<Duration>, waited: Duration) -> Option<Duration> {
+    let pause = retry_after
+        .unwrap_or(BUSY_PAUSE)
+        .max(Duration::from_secs(1));
+    waited
+        .checked_add(pause)
+        .is_some_and(|total| total <= BUSY)
+        .then_some(pause)
+}
+
+/// A refusal of `uploads.create`, from its error body `{code, message, fix}`: exit 2 for a
+/// credential, code iii cloud can't take (413 `UPLOAD_TOO_LARGE`, 422 `INVALID_ARCHIVE`) or a
+/// request it judged wrong; 1 for the rest.
+fn upload_refusal(status: u16, body: &Value, source: &Source) -> CliError {
+    let text = |key: &str| body[key].as_str().filter(|s| !s.is_empty());
+    let code = text("code").unwrap_or_default();
+    let fix = match status {
+        // The API answers a key without `deploy` 401, as one that is not valid: it may be either.
+        401 if *source == Source::Env => {
+            "Sending code takes a key of this environment with the `deploy` permission, neither revoked nor expired: `iii cloud whoami` shows the key.".to_owned()
+        }
+        401 => "Sign in again with `iii cloud login`.".to_owned(),
+        _ => text("fix").map(str::to_owned).unwrap_or_else(|| match status {
+            // A proxy's own limit, before the API's.
+            413 => "Send less: leave out what the build does not need in a .iiicloudignore file at the root of the folder.".to_owned(),
+            _ => String::new(),
+        }),
+    };
+    let message = text("message")
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("iii cloud refused the code (HTTP {status})."));
+    let message = format!("{message} {fix}").trim_end().to_owned();
+    match (status, code) {
+        (401 | 403 | 413, _)
+        | (422, "VALIDATION_FAILED" | "INVALID_ARCHIVE" | "UPLOAD_REQUIRED") => {
+            CliError::usage(message)
+        }
+        _ => CliError::failed(message),
     }
 }
 
@@ -387,8 +539,17 @@ fn api_error(error: Error) -> CliError {
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .and_then(|v| v["status"].as_u64());
             match status {
-                // A request iii cloud calls malformed is bad usage, as `iii-cloud` exits.
-                Some(422) if code == "VALIDATION_FAILED" => CliError::usage(message),
+                // A request iii cloud calls malformed, or code it can't take (a commit where
+                // only code sent deploys), is bad usage, as `iii-cloud` exits.
+                Some(422)
+                    if matches!(
+                        code.as_str(),
+                        "VALIDATION_FAILED" | "INVALID_ARCHIVE" | "UPLOAD_REQUIRED"
+                    ) =>
+                {
+                    CliError::usage(message)
+                }
+                Some(413) => CliError::usage(message),
                 // 401 says which case it is (not valid, revoked, expired); 403, a missing permission.
                 Some(401 | 403) => CliError::usage(if message.is_empty() {
                     format!(
@@ -506,5 +667,86 @@ mod tests {
             stacktrace: Some(r#"{"status":422,"body":{}}"#.into()),
         });
         assert_eq!(malformed.code, 2);
+    }
+
+    #[test]
+    fn a_busy_cloud_gets_the_upload_again_after_its_retry_after_for_five_minutes_in_all() {
+        let s = Duration::from_secs;
+        assert_eq!(busy_pause(Some(s(10)), Duration::ZERO), Some(s(10)));
+        assert_eq!(
+            busy_pause(None, Duration::ZERO),
+            Some(s(10)),
+            "no Retry-After"
+        );
+        assert_eq!(
+            busy_pause(Some(s(0)), Duration::ZERO),
+            Some(s(1)),
+            "at least a second"
+        );
+        assert_eq!(
+            busy_pause(Some(s(10)), s(290)),
+            Some(s(10)),
+            "up to 5 minutes"
+        );
+        assert_eq!(busy_pause(Some(s(10)), s(291)), None, "never past them");
+        assert_eq!(
+            busy_pause(Some(s(301)), Duration::ZERO),
+            None,
+            "asked to wait longer"
+        );
+        assert_eq!(busy_pause(Some(Duration::MAX), s(1)), None);
+    }
+
+    #[test]
+    fn code_iii_cloud_cant_take_exits_2_and_an_expired_upload_1() {
+        let body =
+            |code: &str| serde_json::json!({"code": code, "message": "No.", "fix": "Fix it."});
+        for (status, code) in [
+            (413, "UPLOAD_TOO_LARGE"),
+            (422, "INVALID_ARCHIVE"),
+            (422, "VALIDATION_FAILED"),
+            (403, "FORBIDDEN"),
+        ] {
+            let error = upload_refusal(status, &body(code), &Source::Env);
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (2, "No. Fix it."),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            upload_refusal(422, &body("UPLOAD_EXPIRED"), &Source::Env).code,
+            1
+        );
+        assert_eq!(upload_refusal(500, &body("INTERNAL"), &Source::Env).code, 1);
+        // A key without `deploy` is a 401 too: the fix says both.
+        let error = upload_refusal(401, &body("UNAUTHENTICATED"), &Source::Env);
+        assert_eq!(error.code, 2);
+        assert!(
+            error.message.contains("`deploy` permission"),
+            "{}",
+            error.message
+        );
+        assert!(
+            upload_refusal(
+                401,
+                &body("UNAUTHENTICATED"),
+                &Source::Saved(session::Session {
+                    token: "iiia_x".into(),
+                    expires_at: None,
+                    email: None,
+                })
+            )
+            .message
+            .contains("iii cloud login")
+        );
+        // A proxy's own 413, without the API's body.
+        let error = upload_refusal(413, &serde_json::Value::Null, &Source::Env);
+        assert_eq!(error.code, 2);
+        assert!(
+            error.message.contains(".iiicloudignore"),
+            "{}",
+            error.message
+        );
     }
 }
