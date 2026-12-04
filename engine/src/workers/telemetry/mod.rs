@@ -882,16 +882,16 @@ impl Worker for TelemetryWorker {
         if let Some(reason) = check_disabled(&telemetry_config) {
             match reason {
                 DisableReason::Config => {
-                    tracing::info!("Anonymous telemetry disabled (config).");
+                    tracing::info!("Usage telemetry disabled (config).");
                 }
                 DisableReason::UserOptOut => {
-                    tracing::info!("Anonymous telemetry disabled (user opt-out).");
+                    tracing::info!("Usage telemetry disabled (user opt-out).");
                 }
                 DisableReason::CiDetected => {
-                    tracing::info!("Anonymous telemetry disabled (CI detected).");
+                    tracing::info!("Usage telemetry disabled (CI detected).");
                 }
                 DisableReason::DevOptOut => {
-                    tracing::info!("Anonymous telemetry disabled (dev opt-out).");
+                    tracing::info!("Usage telemetry disabled (dev opt-out).");
                 }
             }
             return Ok(Box::new(DisabledTelemetryWorker { engine }));
@@ -900,7 +900,7 @@ impl Worker for TelemetryWorker {
         let device_id = get_or_create_device_id();
         let env_info = EnvironmentInfo::collect();
 
-        tracing::info!("Anonymous telemetry enabled. Set III_TELEMETRY_ENABLED=false to disable.");
+        tracing::info!("Usage telemetry enabled. Set III_TELEMETRY_ENABLED=false to disable.");
 
         let posthog_client = resolve_posthog_api_key(&telemetry_config).map(|key| {
             Arc::new(PostHogClient::from_host_override(
@@ -1148,7 +1148,7 @@ impl Worker for TelemetryWorker {
 crate::register_worker!(
     "iii-telemetry",
     TelemetryWorker,
-    description = "Anonymous usage telemetry and heartbeat reporting for the engine.",
+    description = "Usage telemetry and heartbeat reporting for the engine.",
     mandatory
 );
 

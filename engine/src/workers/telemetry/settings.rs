@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! Whether this engine's anonymous telemetry is on, for a worker to ask.
+//! Whether this engine's telemetry is on, for a worker to ask.
 //!
 //! The opt-out is decided by [`super::check_disabled`], which reads the
 //! engine's config, environment and `~/.iii`. A worker sees none of those, so
@@ -49,7 +49,7 @@ fn register(engine: &Arc<Engine>, answer: Value) {
     engine.register_function_handler(
         RegisterFunctionRequest {
             function_id: SETTINGS_FN_ID.to_string(),
-            description: Some("Whether anonymous telemetry is on, and where it goes".to_string()),
+            description: Some("Whether telemetry is on, and where it goes".to_string()),
             request_format: None,
             response_format: None,
             metadata: Some(json!({ "internal": true })),
