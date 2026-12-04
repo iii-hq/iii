@@ -12,10 +12,11 @@ You can then let the user know your results and ask them if they would like to c
 Note on the commands below:
 `iii compose --up` stays in the foreground, either use your built-in capabilities
 or call it as `iii compose --up &` if on Linux or MacOS.
-`Start-Process -NoNewWindow iii compose --up` on Windows PowerShell
+`Start-Process -NoNewWindow iii -ArgumentList 'compose --up'` on Windows PowerShell.
 
 1. Install iii and start a project:
-   curl -fsSL https://install.iii.dev/iii/main/install.sh | sh
+   Linux/macOS:        curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh -s -- --non-interactive
+   Windows PowerShell: $env:III_NON_INTERACTIVE = '1'; irm https://iii.dev/registry/install/iii/latest.ps1 | iex
    iii project init my-project -t harness
    cd my-project
    iii compose --up
