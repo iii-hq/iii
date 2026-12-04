@@ -177,8 +177,9 @@ Bun per `iii.worker.yaml`). The build sees only this directory, so `iii-sdk` is 
 and `bun.lock` pins the install: after changing `dependencies`, run `bun install` here as well as
 `pnpm install`. The index comes from `https://iii.dev/docs/_ai`, which the website deploy publishes.
 
-The iii Cloud environment holds two secrets, `ANTHROPIC_API_KEY` and `DOCS_AI_HISTORY_SECRET` (a
-long random string). The browser calls the environment's address directly, not through CloudFront:
+The iii Cloud environment holds two secrets, `OPENROUTER_API_KEY` (passed to the worker as
+`DOCS_AI_OPENAI_API_KEY`; the model is `deepseek/deepseek-v4.1-flash-1017` through OpenRouter) and
+`DOCS_AI_HISTORY_SECRET` (a long random string). The browser calls the environment's address directly, not through CloudFront:
 iii Cloud's ingress puts the caller's address in `X-Forwarded-For`, which is what the per-client
 limits key on (`DOCS_AI_TRUSTED_PROXY_HOPS=1`). The website build reads that address, plus
 `/docs-ai/ask`, from the GitHub variable `NEXT_PUBLIC_DOCS_AI_URL` (environment `iii-website-prod`).

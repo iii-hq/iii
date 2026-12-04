@@ -1,5 +1,5 @@
 name: docs-ai
-description: Ask iii, the docs chat backend. POST /docs-ai/ask answers from the docs index with Claude.
+description: Ask iii, the docs chat backend. POST /docs-ai/ask answers from the docs index (DeepSeek V4.1 Flash via OpenRouter).
 runtime:
   base_image: oven/bun:1.3
 scripts:

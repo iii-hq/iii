@@ -1,4 +1,4 @@
-# Ask iii on iii Cloud. ANTHROPIC_API_KEY and DOCS_AI_HISTORY_SECRET are secrets of the iii Cloud
+# Ask iii on iii Cloud. OPENROUTER_API_KEY and DOCS_AI_HISTORY_SECRET are secrets of the iii Cloud
 # environment, never values in this file. Local development uses ./dev (see README).
 startup_timeout: 60s
 stop_timeout: 10s
@@ -13,12 +13,13 @@ containers:
     worker: path://.
     start_after: [http]
     environment:
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
       DOCS_AI_HISTORY_SECRET: ${DOCS_AI_HISTORY_SECRET}
-      # Haiku: answers from given excerpts need no more, at a fraction of Opus's price. Haiku has no
-      # server-side fallback, so the fallbacks beta stays off.
-      DOCS_AI_MODEL: claude-haiku-5-5
-      DOCS_AI_FALLBACKS: "false"
+      # OpenRouter. "openai" is the API format (OpenAI-compatible chat completions); the base URL is
+      # what sends every request to OpenRouter. The key has a $100/month limit and expires ~2027-06-02.
+      DOCS_AI_PROVIDER: openai
+      DOCS_AI_OPENAI_BASE_URL: https://openrouter.ai/api/v1
+      DOCS_AI_OPENAI_API_KEY: ${OPENROUTER_API_KEY}
+      DOCS_AI_MODEL: deepseek/deepseek-v4.1-flash-1017
       # The website build publishes the index at /docs/_ai/<version>.json.
       DOCS_AI_INDEX_BASE: https://iii.dev/docs/_ai
       DOCS_AI_ALLOWED_ORIGINS: https://iii.dev,https://www.iii.dev,https://iii-preview.iii.dev
