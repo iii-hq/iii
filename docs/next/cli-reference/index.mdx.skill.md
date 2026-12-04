@@ -136,7 +136,7 @@ iii cloud login [OPTIONS]
 
 #### `iii cloud logout`
 
-Forget the saved iii cloud session
+Sign out of iii cloud: ends the saved session and forgets it
 
 ```text
 iii cloud logout [OPTIONS]

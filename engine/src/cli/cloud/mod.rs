@@ -72,7 +72,7 @@ pub enum CloudCommand {
     /// session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
     Login(CloudUrlArgs),
 
-    /// Forget the saved iii cloud session
+    /// Sign out of iii cloud: ends the saved session and forgets it
     Logout(CloudUrlArgs),
 
     /// Show who is signed in to iii cloud, or what the API key in `III_TOKEN` is for
@@ -129,23 +129,49 @@ impl CliError {
 pub async fn run_cloud(args: &CloudArgs) -> i32 {
     match &args.command {
         CloudCommand::Login(url) => finish(login::run(&url.cloud_url).await),
-        CloudCommand::Logout(url) => finish(logout(&url.cloud_url)),
+        CloudCommand::Logout(url) => finish(logout(&url.cloud_url).await),
         CloudCommand::Whoami(whoami) => finish(self::whoami(whoami).await),
         CloudCommand::Deploy(deploy) => finish(deploy::run(deploy).await),
     }
 }
 
-fn logout(cloud_url: &str) -> Result<i32, CliError> {
-    let forgotten = session::forget(&session::path()?, cloud_url)?;
-    println!(
-        "{}",
-        if forgotten {
-            "Signed out. The session stays valid until it expires: revoke it in Sessions in the console to end it now."
-        } else {
-            "Not signed in: nothing to forget."
-        }
-    );
+/// Forgets the saved session and ends it in iii cloud (`POST /api/v1/auth/sign-out`), so a copy of
+/// the token stops working too. Unreachable, it is forgotten here all the same and the person is
+/// told to revoke it in the console.
+async fn logout(cloud_url: &str) -> Result<i32, CliError> {
+    let url = cloud_url.trim_end_matches('/');
+    let Some(saved) = session::forget(&session::path()?, url)? else {
+        println!("Not signed in: nothing to forget.");
+        return Ok(0);
+    };
+    match sign_out(url, &saved.token).await {
+        Ok(()) => println!("Signed out: the session is ended."),
+        Err(why) => eprintln!(
+            "Signed out here, but iii cloud could not end the session ({why}): revoke it in Sessions in the console."
+        ),
+    }
     Ok(0)
+}
+
+/// Ends the app session `token` in iii cloud. A 401 is a session that had already ended.
+async fn sign_out(url: &str, token: &str) -> Result<(), String> {
+    // A token goes to the cloud only over https, or http to a loopback host.
+    engine_address(url).map_err(|e| e.message)?;
+    let answer = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(concat!("iii/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?
+        .post(format!("{url}/api/v1/auth/sign-out"))
+        .bearer_auth(token)
+        .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    match answer.status().as_u16() {
+        200..=299 | 401 => Ok(()),
+        status => Err(format!("HTTP {status}")),
+    }
 }
 
 async fn whoami(args: &WhoamiArgs) -> Result<i32, CliError> {
@@ -568,14 +594,13 @@ fn api_error(error: Error) -> CliError {
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .and_then(|v| v["status"].as_u64());
             match status {
-                // A request iii cloud calls malformed, or code it can't take (a commit where
-                // only code sent deploys), is bad usage, as `iii-cloud` exits.
-                Some(422)
-                    if matches!(
-                        code.as_str(),
-                        "VALIDATION_FAILED" | "INVALID_ARCHIVE" | "UPLOAD_REQUIRED"
-                    ) =>
-                {
+                // A commit where only code sent deploys: the fix is to drop --commit.
+                Some(422) if code == "UPLOAD_REQUIRED" => CliError::usage(
+                    "this environment has no repository, so it can't deploy a commit: run `iii cloud deploy` without --commit, which sends the folder",
+                ),
+                // A request iii cloud calls malformed, or code it can't take, is bad usage, as
+                // `iii-cloud` exits.
+                Some(422) if matches!(code.as_str(), "VALIDATION_FAILED" | "INVALID_ARCHIVE") => {
                     CliError::usage(message)
                 }
                 Some(413) => CliError::usage(message),
@@ -696,6 +721,60 @@ mod tests {
             stacktrace: Some(r#"{"status":422,"body":{}}"#.into()),
         });
         assert_eq!(malformed.code, 2);
+        // A commit for an environment without a repository: the fix is to drop --commit.
+        let commit = api_error(Error::Remote {
+            code: "UPLOAD_REQUIRED".into(),
+            message: "This project has no repository.".into(),
+            stacktrace: Some(r#"{"status":422,"body":{}}"#.into()),
+        });
+        assert_eq!(commit.code, 2);
+        assert!(
+            commit.message.contains("without --commit"),
+            "{}",
+            commit.message
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_out_ends_the_session_in_iii_cloud_and_an_ended_one_is_fine() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::post;
+        use std::sync::{Arc, Mutex};
+        for (status, ended) in [(204, true), (401, true), (500, false)] {
+            let seen = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+            let got = seen.clone();
+            let app = axum::Router::new().route(
+                "/api/v1/auth/sign-out",
+                post(move |headers: HeaderMap| {
+                    let got = got.clone();
+                    async move {
+                        got.lock().unwrap().push((
+                            headers["authorization"].to_str().unwrap().to_owned(),
+                            headers.contains_key("idempotency-key"),
+                        ));
+                        StatusCode::from_u16(status).unwrap()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            assert_eq!(
+                sign_out(&url, "iiia_session").await.is_ok(),
+                ended,
+                "{status}"
+            );
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                [("Bearer iiia_session".to_owned(), true)]
+            );
+        }
+        // Never to a plain http host that is not this machine.
+        assert!(
+            sign_out("http://cloud.example", "iiia_session")
+                .await
+                .is_err()
+        );
     }
 
     #[test]

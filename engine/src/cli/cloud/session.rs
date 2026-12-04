@@ -89,11 +89,11 @@ pub fn save(path: &std::path::Path, cloud_url: &str, session: Session) -> Result
     store(path, &sessions)
 }
 
-/// Forgets the session of `cloud_url`: whether there was one.
-pub fn forget(path: &std::path::Path, cloud_url: &str) -> Result<bool, CliError> {
+/// Forgets the session of `cloud_url`: the one there was.
+pub fn forget(path: &std::path::Path, cloud_url: &str) -> Result<Option<Session>, CliError> {
     let mut sessions = load(path)?;
-    let had = sessions.remove(key(cloud_url)).is_some();
-    if had {
+    let had = sessions.remove(key(cloud_url));
+    if had.is_some() {
         store(path, &sessions)?;
     }
     Ok(had)
@@ -148,8 +148,8 @@ mod tests {
             (source, token.as_str()),
             (Source::Saved(session("iiia_a")), "iiia_a")
         );
-        assert!(forget(&file, "https://cloud.iii.dev").unwrap());
-        assert!(!forget(&file, "https://cloud.iii.dev").unwrap());
+        assert!(forget(&file, "https://cloud.iii.dev").unwrap().is_some());
+        assert!(forget(&file, "https://cloud.iii.dev").unwrap().is_none());
         assert_eq!(
             credential(&file, "https://other.example", None).unwrap().1,
             "iiia_b"

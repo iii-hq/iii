@@ -500,6 +500,7 @@ pub async fn run(args: &DeployArgs) -> Result<i32, CliError> {
             shown: args
                 .dir
                 .as_ref()
+                .filter(|d| !matches!(d.to_str(), Some("." | "./")))
                 .map_or("the current folder".to_owned(), |d| d.display().to_string()),
             dir: dir.clone(),
         },
