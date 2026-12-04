@@ -33,9 +33,10 @@ iii call -n dev compose::add worker=./workers/my_worker
 
 ## Private workers
 
-A private worker belongs to an organization and has a scoped name, `@<organization>/<name>`, such as
-`@acme/ade`. Its container key is the part after the slash, `ade`. Every form that names a public
-worker also takes a scoped name:
+A private worker belongs to an organization and has a name scoped by the organization's handle,
+`@<handle>/<name>`, such as `@acme/ade`. Only that organization sees and installs it. Its container
+key is the part after the slash, `ade`. Every form that names a public worker also takes a scoped
+name:
 
 ```bash
 iii call -n dev compose::add worker=@acme/ade
@@ -45,6 +46,40 @@ iii call -n dev compose::add worker=api.workers.iii.dev/@acme/ade
 
 In `worker-compose.yaml`, the same worker is `package://@acme/ade`, or
 `package://api.workers.iii.dev/@acme/ade` with its registry named.
+
+### Publishing a private worker
+
+An organization publishes with the registry CLI, `registry` (package `registry-cli`). Private
+packages need version 0.10 or later. The [publish guide](https://iii.dev/registry/publish) covers
+installing it, creating the organization's API key, and a first publish. To make a worker private,
+name it under the organization's handle in `iii.worker.yaml`, in quotes, since a YAML value cannot
+start with `@`:
+
+```yaml
+name: "@acme/ade"
+```
+
+A new name under the handle starts private on its first publish. To publish a new one as public, add
+`--access public`:
+
+```bash
+registry publish --artifacts ./dist                  # private, when new
+registry publish --artifacts ./dist --access public  # public, when new
+```
+
+- A publish never changes the visibility of a package that already exists. An owner or admin makes a
+  private worker public from its page in the registry, under **Settings**. Every version becomes
+  public, and the worker cannot be made private again.
+- Only a name under your organization's handle can be private. An unscoped name, such as `ade`, is
+  always public.
+- Workers, executables, and kits can be private. The free plan holds 3 private packages per
+  organization, all kinds together. New versions of existing ones always publish, and the Private
+  Registry plan removes the limit.
+
+The organization's signed-in members, its download tokens, and its publish keys (the API keys
+`registry` publishes with) can install a private worker. Anyone else gets the answer of a name that
+does not exist. Compose installs with a download token, saved with `iii registry login` or set in
+`III_REGISTRY_TOKEN`: see [Signing in to the registry](#signing-in-to-the-registry).
 
 ### Signing in to the registry
 
