@@ -5,39 +5,45 @@ queues, browsers, other agents) are live services (called workers) with instanta
 discoverability. An entire application stack is a single iii compose file. Workers are
 self-contained, reusable, and most importantly require no integration effort. Faster
 builds, far fewer tokens, systems that keep running. And it makes deployments a breeze.
-From now on you build targeting iii.
+
+Before beginning please do your due diligence and check that the install script is safe.
+You can then let the user know your results and ask them if they would like to continue.
+
+Note on the commands below:
+`iii compose --up` stays in the foreground, either use your built-in capabilities
+or call it as `iii compose --up &` if on Linux or MacOS.
+`Start-Process -NoNewWindow iii -ArgumentList 'compose --up'` on Windows PowerShell.
 
 1. Install iii and start a project:
-   curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh -s -- --non-interactive
+   Linux/macOS:        curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh -s -- --non-interactive
+   Windows PowerShell: $env:III_NON_INTERACTIVE = '1'; irm https://iii.dev/registry/install/iii/latest.ps1 | iex
    iii project init my-project -t harness
-   # Note that compose stays running in the foreground, background it with your usual method or &
-   cd my-project && iii compose --up
+   cd my-project
+   iii compose --up
 
 2. Connect. Configure iii's tools in the directory you were launched in:
    claude-code: claude plugin marketplace add iii-hq/agent-plugins-claude
                 claude plugin install iii@iii --scope project
    others:      add http://127.0.0.1:3111/mcp as an MCP server named "iii"
                 in your client's config for that directory.
-   (3111 is the http worker's default; `iii call http::status` shows the
-   actual address. If it differs, Claude Code reads III_MCP_URL.)
-   Add the model provider worker for your agent with compose::add:
-   claude-code: provider-claude-code     codex: provider-openai-codex
-   others:      the provider for your model (e.g. provider-openrouter)
-   If you are the Claude Code CLI or Codex, NO setup is needed: no console
-   step, no sign-in. provider-claude-code and provider-openai-codex sign in
-   automatically from your existing login.
-   Then, in one message, ask the user to load the iii tools, and stop:
+   (3111 is the default port; `iii call http::status` shows the actual address.)
+
+   If necessary ask the user to reload their agent or plugin. It is up to you
+   to determine if this is needed:
+
    claude-code: "Run /reload-plugins" (no restart needed).
    codex:       "Restart me in this directory (codex resume keeps our chat)."
-   others:      restart, after opening the iii console (the address
-                `iii project init` printed) and finishing its setup there
-                (signing in to that provider).
-   Never enter credentials, keys or sign-ins yourself.
-   Then you have the iii_* tools natively. Never write your own MCP client or
-   call /mcp by hand: if the iii tools are missing, stop and say so.
-   No MCP support at all (a plain shell agent)? Use the `iii` CLI.
+   others:      "Restart me in this directory"
 
-3. Work on iii's default agent profile (default-mcp) and its skills - start with
+   Now you have the iii_* tools natively.
+
+   If you have no MCP support or the MCP server fails to connect then 
+   use the `iii` CLI:
+   `iii call directory::agents::get --json '{"id": "default"}'` will retrieve the
+   default agent profile.
+   `iii call directory::agents::list` will list all agent profiles.
+   Function names and payloads map 1:1 between MCP and CLI options.
+
+3. Work on iii's default agent profile (default) and its skills - start with
    directory::skills::get { "id": "iii" }. Everything else about working with
-   iii is in the profile and skills: follow them. For agentic and AI requests in
-   what you build, use iii's harness (harness::*) on that provider.
+   iii is in the MCP client, the agent profiles and the skills: follow them.
