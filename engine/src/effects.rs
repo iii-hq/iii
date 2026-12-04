@@ -54,6 +54,47 @@ pub struct Resource {
     pub fields: Vec<String>,
 }
 
+impl Effects {
+    /// The effects in the list that the SDK of a worker reads from its
+    /// `interface.json`: `{"list": [{"kind", "name"}], "grade", "laws"}`.
+    ///
+    /// The list has what the code of the function does itself. A `call`
+    /// gives nothing here: the engine tests the called function at its own
+    /// hop. The resource of an effect is its name, as `notes:Notes`.
+    pub fn from_listed(listed: &Value) -> Result<Self, String> {
+        let list = listed
+            .get("list")
+            .and_then(Value::as_array)
+            .ok_or("`list` is not an array")?;
+        let mut effects = Self::default();
+        for item in list {
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            // A copy of what a called function does is not an effect of this one.
+            if item.get("by").is_some() || matches!(kind, "call" | "unknown") {
+                continue;
+            }
+            let level = match kind {
+                "read" => &mut effects.read,
+                "write" => &mut effects.write,
+                "delete" => &mut effects.destroy,
+                "get" | "post" | "connect" => &mut effects.external,
+                other => return Err(format!("the kind `{other}` is not known")),
+            };
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("an effect of kind `{kind}` has no `name`"))?;
+            if !level.iter().any(|resource| resource.resource == name) {
+                level.push(Resource {
+                    resource: name.to_string(),
+                    fields: Vec::new(),
+                });
+            }
+        }
+        Ok(effects)
+    }
+}
+
 // ---------- what a tier allows ----------
 
 /// A tier. A key that is absent allows nothing.
@@ -379,6 +420,9 @@ pub struct EffectsState {
     /// (namespace, function id) -> the effects the function registered.
     /// A function that registered none has no entry.
     declared: Mutex<HashMap<(String, String), Effects>>,
+    /// (namespace, function id) -> the list that the SDK of the worker read
+    /// from its `interface.json`, as it came: `{"list", "grade", "laws"}`.
+    listed: Mutex<HashMap<(String, String), Value>>,
     /// Worker id -> the tier name the worker sent.
     worker_tiers: Mutex<HashMap<String, String>>,
     /// The record of routed calls, when `III_EFFECTS_EVENTS_FILE` names a file.
@@ -443,6 +487,22 @@ impl EffectsState {
     /// The effects a function registered. `None`: it registered none.
     pub fn declared(&self, namespace: &str, function_id: &str) -> Option<Effects> {
         lock(&self.declared)
+            .get(&(namespace.to_string(), function_id.to_string()))
+            .cloned()
+    }
+
+    /// Stores the list that a function registered from its `interface.json`.
+    pub fn set_listed(&self, namespace: &str, function_id: &str, listed: Option<Value>) {
+        let key = (namespace.to_string(), function_id.to_string());
+        match listed {
+            Some(listed) => lock(&self.listed).insert(key, listed),
+            None => lock(&self.listed).remove(&key),
+        };
+    }
+
+    /// The list that a function registered from its `interface.json`.
+    pub fn listed(&self, namespace: &str, function_id: &str) -> Option<Value> {
+        lock(&self.listed)
             .get(&(namespace.to_string(), function_id.to_string()))
             .cloned()
     }
@@ -758,6 +818,56 @@ fn message(function_id: &str, limit: &Limit, denied: &[Denied]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_of_an_interface_gives_the_effects_of_the_function() {
+        let listed = json!({
+            "grade": "confirmed",
+            "laws": ["idempotent"],
+            "list": [
+                { "kind": "write", "name": "notes:Notes", "place": { "memory": "notes" }, "grade": "ran" },
+                { "kind": "read", "name": "notes:Notes", "grade": "ran" },
+                { "kind": "delete", "name": "notes:Notes" },
+                { "kind": "get", "name": "notes:FEED_URL" },
+                { "kind": "post", "name": "notes:FEED_URL" },
+                { "kind": "call", "function": "audit::record", "grade": "seen" },
+                { "kind": "write", "name": "audit:AuditLog", "by": "audit::record" },
+                { "kind": "unknown", "function": "state::get", "by": "state::get" },
+            ],
+        });
+        let effects = Effects::from_listed(&listed).unwrap();
+        let names = |level: &[Resource]| {
+            level
+                .iter()
+                .map(|resource| resource.resource.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&effects.read), ["notes:Notes"]);
+        // What `audit::record` writes is not a write of this function.
+        assert_eq!(names(&effects.write), ["notes:Notes"]);
+        assert_eq!(names(&effects.destroy), ["notes:Notes"]);
+        // One name, one resource: a GET and a POST of one host.
+        assert_eq!(names(&effects.external), ["notes:FEED_URL"]);
+    }
+
+    #[test]
+    fn a_list_with_a_kind_not_known_or_with_no_name_is_refused() {
+        let unknown = json!({ "list": [{ "kind": "erase", "name": "notes:Notes" }] });
+        assert!(Effects::from_listed(&unknown).is_err());
+        let nameless = json!({ "list": [{ "kind": "write" }] });
+        assert!(Effects::from_listed(&nameless).is_err());
+        assert!(Effects::from_listed(&json!({ "list": "all" })).is_err());
+    }
+
+    #[test]
+    fn the_state_keeps_the_list_of_a_function() {
+        let state = EffectsState::default();
+        let listed = json!({ "grade": "declared", "laws": [], "list": [] });
+        state.set_listed("shop", "notes::get", Some(listed.clone()));
+        assert_eq!(state.listed("shop", "notes::get"), Some(listed));
+        state.set_listed("shop", "notes::get", None);
+        assert_eq!(state.listed("shop", "notes::get"), None);
+    }
 
     #[test]
     fn a_refused_client_is_in_the_record() {

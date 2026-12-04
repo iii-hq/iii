@@ -2584,19 +2584,28 @@ impl Engine {
                 // that registration activates must see these options.
                 self.observers.set_options(&namespace, &reg_id, options);
                 // Earned Effects (prototype): the engine keeps what the function
-                // declared. A function that sent no `effects` is unknown.
+                // declared. A function that sent no `effects` is unknown. An
+                // object with a `list` comes from the `interface.json` of the
+                // worker: the engine keeps it as it came, to show it.
+                let listed = effects.as_ref().filter(|value| value.get("list").is_some());
                 let declared = effects.as_ref().and_then(|value| {
-                    serde_json::from_value::<crate::effects::Effects>(value.clone())
-                        .inspect_err(|error| {
-                            tracing::warn!(
-                                function_id = %reg_id,
-                                %error,
-                                "effects: the registration has an invalid `effects` field; the function is unknown"
-                            )
-                        })
-                        .ok()
+                    let read = match listed {
+                        Some(listed) => crate::effects::Effects::from_listed(listed),
+                        None => serde_json::from_value::<crate::effects::Effects>(value.clone())
+                            .map_err(|error| error.to_string()),
+                    };
+                    read.inspect_err(|error| {
+                        tracing::warn!(
+                            function_id = %reg_id,
+                            %error,
+                            "effects: the registration has an invalid `effects` field; the function is unknown"
+                        )
+                    })
+                    .ok()
                 });
+                let listed = listed.filter(|_| declared.is_some()).cloned();
                 self.effects.set_declared(&namespace, &reg_id, declared);
+                self.effects.set_listed(&namespace, &reg_id, listed);
                 if self.effects.records() {
                     let worker_name = self
                         .worker_registry

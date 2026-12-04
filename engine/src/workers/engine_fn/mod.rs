@@ -268,6 +268,17 @@ pub struct FunctionDetail {
     pub response_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// Earned Effects (prototype): what the code of the function does, as the
+    /// SDK of its worker read it from the `interface.json` of the worker.
+    /// Absent: the function registered no list, and it is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effects: Option<Value>,
+    /// The grade that the list gives to the function: `confirmed` or `declared`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade: Option<Value>,
+    /// The laws that the author of the function states. No test proves a law.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub laws: Option<Value>,
     #[serde(flatten)]
     pub observe: FunctionObserveInfo,
 }
@@ -865,6 +876,8 @@ impl EngineFunctionsWorker {
     ) -> Option<FunctionDetail> {
         let function = self.engine.functions.get(namespace, function_id)?;
         let worker_name = Self::worker_name_for_function_id(index, namespace, function_id);
+        let listed = self.engine.effects.listed(namespace, function_id);
+        let listed = |key: &str| listed.as_ref().and_then(|value| value.get(key)).cloned();
 
         Some(FunctionDetail {
             function_id: function_id.to_string(),
@@ -874,6 +887,9 @@ impl EngineFunctionsWorker {
             request_schema: function.request_format,
             response_schema: function.response_format,
             metadata: function.metadata,
+            effects: listed("list"),
+            grade: listed("grade"),
+            laws: listed("laws"),
             observe: self.observe_info(namespace, function_id),
         })
     }

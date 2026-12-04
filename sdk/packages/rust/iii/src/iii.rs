@@ -2455,13 +2455,18 @@ impl IIIClient {
 
     fn register_function_parts(&self, parts: RegistrationParts) -> FunctionRef {
         let RegistrationParts {
-            message,
+            mut message,
             handler,
             local_dispatch,
         } = parts;
         let id = message.id.clone();
         if id.trim().is_empty() {
             panic!("id is required");
+        }
+        // Earned Effects (prototype): what the `interface.json` of the worker
+        // says about the function goes with its registration.
+        if message.effects.is_none() && message.listed.is_none() {
+            message.listed = crate::interface::listed(&id);
         }
         let new_entry = |deliver: Option<Arc<dyn ErasedDeliverHook>>, matching: Option<Match>| {
             Arc::new(FunctionEntry::new(

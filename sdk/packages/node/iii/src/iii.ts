@@ -61,6 +61,7 @@ import {
   SDK_FEATURES,
   type StreamChannelRef,
 } from './iii-types'
+import { listedEffects } from './interface'
 import {
   type ActiveInvocation,
   addClient,
@@ -537,10 +538,16 @@ class Sdk implements IIIClient {
     // `localDispatch` is this SDK's alone; `private: false` and
     // `observable: true` are the defaults and are not sent.
     const { localDispatch, private: isPrivate, observable, ...wireOptions } = options ?? {}
+    // Earned Effects (prototype): what the `interface.json` of the worker
+    // says about the function goes with its registration. An `effects`
+    // option of the caller stays as it is.
+    const listed =
+      wireOptions.effects === undefined ? listedEffects(functionId, (message) => this.logWarn(message)) : undefined
     const registration = {
       ...wireOptions,
       ...(isPrivate === true ? { private: true } : {}),
       ...(observable === false ? { observable: false } : {}),
+      ...(listed ? { effects: listed } : {}),
     }
 
     const isHandler = typeof handlerOrInvocation === 'function'

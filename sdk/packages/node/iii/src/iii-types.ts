@@ -1,4 +1,5 @@
 import type { HttpInvocationConfig } from '@iii-dev/helpers/http'
+import type { ListedEffects } from './interface'
 import type { Observer } from './observe-types'
 
 /**
@@ -318,6 +319,12 @@ export type RegisterFunctionMessage = {
    * HTTP invocation config for external HTTP functions (Lambda, Cloudflare Workers, etc.).
    */
   invocation?: HttpInvocationConfig
+  /**
+   * What the `interface.json` of the worker says about the function (Earned
+   * Effects, prototype): its effects, its grade and its laws. The SDK fills
+   * it from the file when the function registers.
+   */
+  effects?: ListedEffects
   /**
    * JSON Schema of the `args` an observer of this function passes. The
    * engine validates every observer's args against it (`INVALID_ARGS`)

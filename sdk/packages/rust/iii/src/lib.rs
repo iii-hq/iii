@@ -12,6 +12,7 @@ mod filter_gen;
 pub mod helpers;
 pub mod hooks;
 pub mod iii;
+pub mod interface;
 pub mod observable;
 pub mod observe;
 mod observer_set;

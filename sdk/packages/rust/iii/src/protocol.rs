@@ -1113,6 +1113,11 @@ pub struct RegisterFunctionMessage {
     /// See [`RegisterFunction::effects`](crate::RegisterFunction::effects).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<crate::effects::Effects>,
+    /// What the `interface.json` of the worker says about the function
+    /// (Earned Effects, prototype): `{"list", "grade", "laws"}`. The SDK
+    /// fills it when the function registers: see [`crate::interface`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed: Option<Value>,
 }
 
 impl RegisterFunctionMessage {
@@ -1128,6 +1133,7 @@ impl RegisterFunctionMessage {
             private: false,
             observable: true,
             effects: None,
+            listed: None,
         }
     }
     pub fn with_description(mut self, description: String) -> Self {
@@ -1145,10 +1151,13 @@ impl RegisterFunctionMessage {
             args_format: self.args_format.clone(),
             private: self.private,
             observable: self.observable,
+            // What the author wrote with `.effects(...)`, or else the list
+            // of the `interface.json` of the worker.
             effects: self
                 .effects
                 .as_ref()
-                .and_then(|effects| serde_json::to_value(effects).ok()),
+                .and_then(|effects| serde_json::to_value(effects).ok())
+                .or_else(|| self.listed.clone()),
         }
     }
 
@@ -1215,6 +1224,7 @@ mod tests {
             private: false,
             observable: true,
             effects: None,
+            listed: None,
         };
 
         let message = msg.to_message();
@@ -1258,6 +1268,7 @@ mod tests {
             private: false,
             observable: true,
             effects: None,
+            listed: None,
         };
 
         let serialized = serde_json::to_value(msg.to_message()).unwrap();
