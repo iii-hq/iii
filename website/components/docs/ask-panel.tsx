@@ -522,7 +522,7 @@ function Answer({
 
   if (m.status === 'offline') {
     const prompt = encodeURIComponent(
-      `I'm reading the iii docs page "${pageTitle}" (${SITE_ORIGIN}${mdPath(pathname)}). Use that page and https://iii.dev/docs/llms.txt to answer: ${m.question ?? ''}`,
+      `I'm reading the iii docs page "${pageTitle}" (${SITE_ORIGIN}${mdPath(pathname)}). Use that page, https://iii.dev/docs/llms.txt and, for a specific worker, https://iii.dev/registry/llms.txt to answer: ${m.question ?? ''}`,
     )
     return (
       <div className="docs-stage-in rounded-xl border bg-faint p-4 text-[13.5px] leading-relaxed">
@@ -541,17 +541,22 @@ function Answer({
     <div className="flex flex-col gap-3">
       {m.sources?.length && !refusal ? (
         <div className="flex flex-wrap gap-1.5">
-          {m.sources.map((s, i) => (
-            <Link
-              key={s.url}
-              href={s.url}
-              style={{ animationDelay: `${i * 50}ms` }}
-              className="docs-stage-in flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] text-muted-foreground transition-colors hover:border-line-strong hover:text-foreground"
-            >
-              <span className="font-mono text-[10.5px] text-foreground">{i + 1}</span>
-              <span className="truncate">{s.section ? `${s.title} › ${s.section}` : s.title}</span>
-            </Link>
-          ))}
+          {m.sources.map((s, i) => {
+            // A registry page (https://iii.dev/registry/...) is another app on the same origin: a client-side
+            // navigation would look for it in the docs, so it gets a plain link
+            const SourceLink = s.url.startsWith('/') ? Link : 'a'
+            return (
+              <SourceLink
+                key={`${s.url}#${i}`}
+                href={s.url}
+                style={{ animationDelay: `${i * 50}ms` }}
+                className="docs-stage-in flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] text-muted-foreground transition-colors hover:border-line-strong hover:text-foreground"
+              >
+                <span className="font-mono text-[10.5px] text-foreground">{i + 1}</span>
+                <span className="truncate">{s.section ? `${s.title} › ${s.section}` : s.title}</span>
+              </SourceLink>
+            )
+          })}
         </div>
       ) : null}
       <div

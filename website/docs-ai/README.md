@@ -2,13 +2,15 @@
 
 The backend of "Ask iii", the AI chat of the iii docs. It is an iii worker: it registers
 `docs::ask` and routes `POST /docs-ai/ask` to it by observing the http worker's `http::on-request`.
-Each question is answered by Claude from excerpts of the docs, found with BM25 search over the
-docs chunk index that the website build writes.
+Each question is answered by Claude from excerpts of the docs and of the
+[worker registry](https://iii.dev/registry), found with BM25 search over the docs chunk index that
+the website build writes and the registry's worker briefs.
 
 ```
 browser ──POST /docs-ai/ask──▶ http worker ──▶ engine ──▶ docs::ask (this worker)
                                                             │ 1. validate the body
                                                             │ 2. BM25 search of /docs/_ai/<version>.json (Orama)
+                                                            │    + iii.dev/registry worker briefs (latest, next)
                                                             │ 3. Claude, streamed (Anthropic SDK)
 browser ◀──── text/event-stream: sources, delta…, done ─────┘
 ```
@@ -146,6 +148,8 @@ alert never changes what the reader sees.
 | `DOCS_AI_ALLOWED_ORIGINS`       | `http://localhost:3100,https://iii.dev`   | Comma-separated origins echoed in `Access-Control-Allow-Origin`; `*` allows any                    |
 | `DOCS_AI_INDEX_BASE`            | `../public/docs/_ai`                      | Directory (relative to this folder) or `https://` base URL holding `<version>.json`                |
 | `DOCS_AI_INDEX_TTL_MS`          | `600000`                                  | How long a loaded index is cached before it is loaded again (`0`: forever)                         |
+| `DOCS_AI_REGISTRY_BASE`         | `https://iii.dev/registry`                | Worker registry whose `llms.txt` and worker briefs are searched with the Latest and Next docs; `off` turns it off |
+| `DOCS_AI_REGISTRY_TTL_MS`       | `3600000`                                 | How long the registry briefs are kept before they are loaded again, in the background (`0`: forever) |
 | `DOCS_AI_CONTEXT_TOKENS`        | `6000`                                    | Approximate token budget for the excerpts of one question                                          |
 | `DOCS_AI_MAX_CHUNKS`            | `8`                                       | Most excerpts per question                                                                         |
 | `DOCS_AI_STREAM`                | `true`                                    | Stream SSE; `false` answers with one JSON response                                                 |
@@ -171,6 +175,18 @@ within `DOCS_AI_INDEX_TTL_MS`.
   previous question, so follow-ups stay on topic. A question scoped to the reader's page always gets up to 3
   sections of that page first, whatever else matches. The top chunks are cut to `DOCS_AI_MAX_CHUNKS` and
   `DOCS_AI_CONTEXT_TOKENS`.
+- **Registry** (`src/registry.ts`): the docs explain iii, but how to use one worker (its install
+  command, configuration, functions and their inputs, README and skill) is on its registry page. The
+  worker reads `https://iii.dev/registry/llms.txt`, fetches every brief it links
+  (`/registry/workers/<name>.md`), and cuts each into sections at its headings, like the docs chunks;
+  the JSON API reference, often hundreds of KB of schemas, becomes a list of the public functions and
+  their input fields. These chunks are searched with the `latest` and `next` docs (archived versions
+  get the docs alone: the registry describes the workers as they are now), with plain titles (`http`)
+  so they don't crowd out the docs pages about workers. Loading starts when the worker starts, a first
+  question waits at most 8 s for it, and later refreshes run in the background: a registry that is down
+  never fails a question, it just answers from the docs (or the last briefs that loaded). Registry
+  briefs are third-party text (anyone can publish a worker): the prompt treats every excerpt as data,
+  and the panel only links to iii.dev and the iii GitHub org whatever an excerpt says.
 - **Prompt** (`src/prompt.ts`): a fixed system prompt (cached with `cache_control`) with the iii
   conventions; the excerpts, version, page and language go in the last user message.
 - **Model** (`src/model.ts`): one streamed Messages request (`client.beta.messages.stream`), adaptive
@@ -187,8 +203,8 @@ within `DOCS_AI_INDEX_TTL_MS`.
 pnpm --filter iii-docs-ai test
 ```
 
-No network or API key: retrieval runs over `test/fixtures/next.json`, and the handler tests use a
-fake model and a fake response stream.
+No network or API key: retrieval runs over `test/fixtures/next.json`, the registry tests use a fake
+fetch, and the handler tests use a fake model and a fake response stream.
 
 ## Deploying
 

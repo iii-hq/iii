@@ -93,7 +93,9 @@ export default async function DocsPage({ params }: Props) {
   const short = (label: string) => `v${label.replace(/\.x$/, '')}`
 
   return (
-    <>
+    // A real element, not a fragment: Next measures the page's top-level nodes to decide whether to scroll to the top
+    // on navigation, and the sticky header alone always reads as "already in view", so pages kept the old scroll
+    <div>
       <DocsHeader stats={stats} sidebar={sidebar} />
 
       <div className="docs-shell mx-auto grid max-w-[1440px] grid-cols-1 lg:grid-cols-[284px_minmax(0,1fr)] xl:grid-cols-[284px_minmax(0,1fr)_260px]">
@@ -202,6 +204,6 @@ export default async function DocsPage({ params }: Props) {
           <Toc toc={toc} url={page.url} title={page.frontmatter.title} editUrl={editUrl} />
         </aside>
       </div>
-    </>
+    </div>
   )
 }
