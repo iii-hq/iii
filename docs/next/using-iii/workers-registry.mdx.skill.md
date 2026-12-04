@@ -69,8 +69,8 @@ registry publish --artifacts ./dist --access public  # public, when new
 ```
 
 - A publish never changes the visibility of a package that already exists. An owner or admin makes a
-  private worker public from its page in the registry, under **Settings**. Every version becomes
-  public, and the worker cannot be made private again.
+  private worker public from its page in the registry, under **Settings**, and every version becomes
+  public.
 - Only a name under your organization's handle can be private. An unscoped name, such as `ade`, is
   always public.
 - Workers, executables, and kits can be private. The free plan holds 3 private packages per
