@@ -30,7 +30,13 @@ fn greet(input: GreetInput) -> Result<String, Error> {
 #[tokio::test]
 async fn reattach_sent_on_reconnect_and_precedes_registration_replay() {
     let mock = MockEngine::start().await;
-    let iii = register_worker(mock.url(), InitOptions::default());
+    let iii = register_worker(
+        mock.url(),
+        InitOptions {
+            namespace: Some("orders".into()),
+            ..Default::default()
+        },
+    );
     iii.register_function("reattach::fn", RegisterFunction::new(greet));
 
     // First connect: the function is registered and NO reattach is sent
@@ -47,12 +53,17 @@ async fn reattach_sent_on_reconnect_and_precedes_registration_replay() {
         "no reattach must be sent on the first connect: {msgs:#?}"
     );
 
+    assert_eq!(msgs[0]["function_id"], "engine::workers::register");
+    assert_eq!(msgs[0]["data"]["namespace"], "orders");
+    iii.set_namespace("billing");
+
     // The engine assigns this connection an identity + reattach secret.
     mock.send_to_client(
         json!({"type":"workerregistered","worker_id":"w-old","reattach_token":"tok-old"}),
     );
-    // Give the receive loop time to store the id before we drop the socket.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    iii.wait_until_registered(Duration::from_secs(5))
+        .await
+        .unwrap();
 
     // Drop the socket; the SDK reconnects and replays. It must now lead with
     // a reattach carrying the previous id.
@@ -77,8 +88,11 @@ async fn reattach_sent_on_reconnect_and_precedes_registration_replay() {
         })
         .expect("the function must be replayed on reconnect");
 
+    assert_eq!(reattach_idx, 0);
+    assert_eq!(msgs[1]["function_id"], "engine::workers::register");
+    assert_eq!(msgs[1]["data"]["namespace"], "billing");
     assert!(
-        reattach_idx < regfn_idx,
+        1 < regfn_idx,
         "reattach must precede the registration replay: {msgs:#?}"
     );
     assert_eq!(

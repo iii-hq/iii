@@ -2,6 +2,7 @@ package iii
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"sync"
@@ -204,13 +205,19 @@ func TestWaitUntilRegisteredSucceedsPerConnection(t *testing.T) {
 	if err := c.WaitUntilRegistered(ctx); err != nil {
 		t.Fatalf("WaitUntilRegistered: %v", err)
 	}
-	// The mock acknowledges on connect, before the client's own replay arrives: let the
-	// first connection's replay finish before the connection is dropped.
+	// Observe the first connection's announcement before dropping it.
 	workerRegisterFrame(t, m)
 
 	// The next connection is not acknowledged until the engine says so.
 	ack.Store(false)
-	reconnectAndWaitReplay(t, m)
+	next := m.connectionCount()
+	m.closeActiveConnection()
+	got := m.waitForFrom(next, func(msgs []map[string]json.RawMessage) bool {
+		return indexOfFunctionID(msgs, FnRegisterWorker) >= 0
+	}, 3*time.Second)
+	if indexOfFunctionID(got, FnRegisterWorker) < 0 {
+		t.Fatal("no announcement after reconnect")
+	}
 	short, cancelShort := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancelShort()
 	if err := c.WaitUntilRegistered(short); !errors.Is(err, context.DeadlineExceeded) {

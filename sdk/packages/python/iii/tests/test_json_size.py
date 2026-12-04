@@ -714,7 +714,7 @@ async def test_flush_skips_permanent_rejection_and_sends_following_message(invoc
     sdk._pending = {}
     sdk._reconnect_attempt = 0
     sdk._set_connection_state = lambda state: None
-    sdk._register_worker_metadata = lambda: None
+    sdk._register_worker_metadata = AsyncMock()
     sdk._receive_loop = AsyncMock()
     future = asyncio.get_running_loop().create_future()
     sdk._pending["queued-call"] = SimpleNamespace(future=future)
@@ -731,7 +731,7 @@ async def test_flush_skips_permanent_rejection_and_sends_following_message(invoc
         },
         {"type": "invocationresult", "invocation_id": "j", "function_id": "f", "result": 1},
     ]
-    await sdk._on_connected()
+    await sdk._on_connected(sdk._ws, {})
     await sdk._receiver_task
     frames = [json.loads(call.args[0]) for call in sdk._ws.send.call_args_list]
     assert len(frames) == 2
@@ -755,6 +755,7 @@ async def test_connect_sets_explicit_protocol_message_receive_limit(monkeypatch)
     sdk = client()
     sdk._address = "ws://127.0.0.1:0"
     sdk._options = SimpleNamespace(headers=None)
+    sdk._get_worker_metadata = lambda: {"namespace": None}
     sdk._on_connected = AsyncMock()
     connect = AsyncMock(return_value=sdk._ws)
     monkeypatch.setattr("iii.iii.websockets.connect", connect)
@@ -771,7 +772,7 @@ async def test_replay_transport_failure_does_not_requeue_or_reset_backoff():
     sdk._pending = {}
     sdk._reconnect_attempt = 1
     sdk._set_connection_state = lambda state: None
-    sdk._register_worker_metadata = lambda: None
+    sdk._register_worker_metadata = AsyncMock()
     sdk._receive_loop = AsyncMock()
     socket = sdk._ws
     socket.state.name = "CLOSING"
@@ -779,7 +780,7 @@ async def test_replay_transport_failure_does_not_requeue_or_reset_backoff():
     sdk._queue = [{"type": "invocationresult", "invocation_id": "small", "result": 1}]
 
     with pytest.raises(ConnectionError, match="replay socket closed"):
-        await sdk._on_connected()
+        await sdk._on_connected(sdk._ws, {})
 
     socket.send.assert_awaited_once()
     assert json.loads(socket.send.call_args.args[0])["invocation_id"] == "small"
@@ -825,12 +826,12 @@ async def test_registration_snapshot_survives_caller_mutation_and_replays_follow
     sdk._pending = {}
     sdk._reconnect_attempt = 2
     sdk._set_connection_state = lambda state: None
-    sdk._register_worker_metadata = lambda: None
+    sdk._register_worker_metadata = AsyncMock()
     sdk._receive_loop = AsyncMock()
     sdk._queue = [{"type": "invocationresult", "invocation_id": "next", "result": 1}]
     sdk._ws.state.name = "OPEN"
 
-    await sdk._on_connected()
+    await sdk._on_connected(sdk._ws, {})
     await sdk._receiver_task
 
     frames = [json.loads(call.args[0]) for call in sdk._ws.send.call_args_list]

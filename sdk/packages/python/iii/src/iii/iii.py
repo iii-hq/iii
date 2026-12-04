@@ -1,6 +1,7 @@
 """III SDK implementation for WebSocket communication with the III Engine."""
 
 import asyncio
+import base64
 import concurrent.futures
 import contextvars
 import copy
@@ -724,8 +725,7 @@ class III:
         # Streams received by this worker open their sockets on this loop.
         self._stream_binding = _streams._Binding(address, self._options.headers, self._loop)
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=False)
-        self._thread.start()
-        self._loop.call_soon_threadsafe(self._reporter.start)
+        self._loop.call_soon(self._reporter.start)
 
         # Lets `iii ps` find this worker however it was started.
         self._remove_process_marker = announce_process(
@@ -735,7 +735,11 @@ class III:
 
         # Auto-connect (non-blocking, matches Node.js constructor behavior)
         self._connected_event = threading.Event()
-        self._schedule_on_loop(self.connect_async())
+        # Own the initial attempt before the loop starts: it can hold a socket
+        # that shutdown cannot yet find in _ws.
+        self._initial_connect_task = self._loop.create_task(self.connect_async())
+        self._initial_connect_task.add_done_callback(self._background_done)
+        self._thread.start()
 
     def _run_on_loop(self, coro: Coroutine[Any, Any, TResult]) -> TResult:
         if threading.current_thread() is self._thread:
@@ -840,11 +844,14 @@ class III:
             >>> # ... do work ...
             >>> await worker.shutdown_async()
         """
+        await self._on_sdk_loop(self._shutdown_on_loop())
+
+    async def _shutdown_on_loop(self) -> None:
         self._running = False
         self._remove_process_marker()
 
-        for task in [self._reconnect_task, self._receiver_task]:
-            if task:
+        for task in (self._initial_connect_task, self._reconnect_task, self._receiver_task):
+            if task and not task.done():
                 task.cancel()
                 try:
                     await task
@@ -893,14 +900,39 @@ class III:
         ws: ClientConnection | None = None
         try:
             log.debug(f"Connecting to {self._address}")
+            metadata = self._get_worker_metadata()
+            reserved = "x-iii-worker-namespace"
+            headers = {
+                key: value
+                for key, value in (resolve_headers(self._options.headers) or {}).items()
+                if key.lower() != reserved
+            }
+            if (namespace := metadata["namespace"]) is not None:
+                headers[reserved] = base64.urlsafe_b64encode(namespace.encode("utf-8")).decode("ascii").rstrip("=")
             ws = await websockets.connect(
                 self._address,
-                additional_headers=resolve_headers(self._options.headers),
+                additional_headers=headers or None,
                 max_size=_MAX_JSON_MESSAGE_BYTES,
             )
-            self._ws = ws
             log.info(f"Connected to {self._address}")
-            await self._on_connected()
+            try:
+                await self._on_connected(ws, metadata)
+            except (websockets.ConnectionClosed, OSError):
+                # Setup writes precede the receiver. A closed transport may
+                # still have the engine's final rejection buffered for recv().
+                if self._ws is ws:
+                    self._ws = None
+                await self._recover_setup_rejection(ws)
+                raise
+        except asyncio.CancelledError:
+            # Shutdown closes the published connection. Before publication only
+            # this attempt owns the socket, including while its writes are blocked.
+            if ws is not None and self._ws is not ws:
+                try:
+                    await ws.close()
+                except Exception as close_error:
+                    log.debug(f"Closing the cancelled socket raised: {close_error!r}")
+            raise
         except Exception as e:
             # Catch everything: a connect-time failure must never kill the
             # reconnect loop. Enumerating exception types here has failed
@@ -913,13 +945,14 @@ class III:
             # a zombie with zero retries. CancelledError is BaseException,
             # so shutdown cancellation still propagates.
             log.warning(f"Connection failed: {type(e).__name__}: {e}")
-            if ws is not None and self._ws is ws:
+            if ws is not None:
                 # The socket failed after the handshake, before the receive
                 # loop started (e.g. a proxy reload closed it while the
                 # registrations were replayed). Keeping it in `_ws` would end
                 # the reconnect loop (`while not self._ws`) with no receiver:
                 # the same zombie as iii-hq/iii#2180.
-                self._ws = None
+                if self._ws is ws:
+                    self._ws = None
                 if self._fatal_error is None:
                     self._set_connection_state("disconnected")
                 try:
@@ -928,6 +961,26 @@ class III:
                     log.debug(f"Closing the failed socket raised: {close_error!r}")
             if self._running:
                 self._schedule_reconnect()
+
+    async def _recover_setup_rejection(self, ws: ClientConnection) -> None:
+        # Inspect only the failed socket, never dispatch frames or wait for a
+        # hello on healthy connections. Bound both wait time and buffered work.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 0.1
+        try:
+            for _ in range(16):
+                raw = await asyncio.wait_for(ws.recv(), deadline - loop.time())
+                try:
+                    data = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(data, dict) and data.get("type") == MessageType.REGISTRATION_REJECTED.value:
+                    if data.get("code") not in _FUNCTION_REJECTIONS or not data.get("function_id"):
+                        self._handle_registration_rejected(data)
+                        return
+
+        except Exception as error:
+            log.debug("No terminal registration rejection recovered: %r", error)
 
     def _schedule_reconnect(self) -> None:
         if not self._reconnect_task or self._reconnect_task.done():
@@ -962,12 +1015,11 @@ class III:
             self._reconnect_attempt += 1
             await self._do_connect()
 
-    async def _on_connected(self) -> None:
+    async def _on_connected(self, ws: ClientConnection, metadata: dict[str, Any]) -> None:
         self._connection_epoch += 1
         self._registered_on_connection = False
         # The engine answers the observes of this connection only.
         self._observe_sent.clear()
-        self._set_connection_state("connected")
         # Reconnect: present the previous engine-assigned identity BEFORE the
         # registration replay so the engine retires the old connection and the
         # replay lands on a clean slate instead of racing its cleanup. The
@@ -979,7 +1031,11 @@ class III:
             }
             if self._reattach_token:
                 reattach["reattach_token"] = self._reattach_token
-            await self._send(reattach)
+            await self._send_json(ws, self._prepare_json(reattach))
+        # Until the identity is on the wire, concurrent application sends must
+        # queue instead of overtaking it on this socket.
+        await self._register_worker_metadata(ws, metadata)
+        self._ws = ws
         # Re-register (snapshot to avoid mutation from caller thread). A
         # function that needs observe.v2 waits for this connection's
         # `WorkerRegistered` (_on_engine_features).
@@ -1016,10 +1072,8 @@ class III:
                     if pending_call and not pending_call.future.done():
                         pending_call.future.set_exception(error)
 
-        # Register worker metadata
-        self._register_worker_metadata()
-
         self._receiver_task = asyncio.create_task(self._receive_loop())
+        self._set_connection_state("connected")
         # Reset the backoff only once setup succeeded: a failure inside
         # _on_connected counts as an attempt (and against max_retries). A
         # connection that closes after setup restarts the backoff, as in the
@@ -1342,8 +1396,9 @@ class III:
         # Stop first so the receive loop's ConnectionClosed handler (and any
         # pending reconnect loop) sees `_running is False` and gives up.
         self._running = False
-        if self._reconnect_task and not self._reconnect_task.done():
-            self._reconnect_task.cancel()
+        reconnect = self._reconnect_task
+        if reconnect and reconnect is not asyncio.current_task() and not reconnect.done():
+            reconnect.cancel()
         self._set_connection_state("failed")
         # Fail in-flight invocations; they will never resolve on a dead link.
         for invocation_id, pending in list(self._pending.items()):
@@ -3963,15 +4018,15 @@ class III:
             metadata["description"] = self._options.worker_description
         return metadata
 
-    def _register_worker_metadata(self) -> None:
+    async def _register_worker_metadata(self, ws: ClientConnection, metadata: dict[str, Any]) -> None:
         msg = InvokeFunctionMessage(
             function_id="engine::workers::register",
-            data=self._get_worker_metadata(),
+            data=metadata,
             traceparent=self._inject_traceparent(),
             baggage=self._inject_baggage(),
             action=CallActionVoid(),
         )
-        asyncio.run_coroutine_threadsafe(self._send(msg), self._loop)
+        await self._send_json(ws, self._prepare_json(msg))
 
     def _helpers_create_stream(self, stream_name: str, stream: IStream[Any]) -> None:
         """Internal shim backing :func:`iii.helpers.create_stream`.

@@ -1877,6 +1877,7 @@ version = "0.28.0-rc.2"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "base64",
  "bytes",
  "criterion",
  "ctor",

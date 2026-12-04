@@ -39,7 +39,7 @@ def _patch_transport(monkeypatch: pytest.MonkeyPatch, connect) -> None:
     monkeypatch.setattr(iii_module.websockets, "connect", connect)
     monkeypatch.setattr("iii_helpers.observability.telemetry.init_otel", lambda **kwargs: None)
     monkeypatch.setattr("iii_helpers.observability.telemetry.attach_event_loop", lambda loop: None)
-    monkeypatch.setattr(iii_module.III, "_register_worker_metadata", lambda self: None)
+    monkeypatch.setattr(iii_module.III, "_register_worker_metadata", lambda self, ws, metadata: asyncio.sleep(0))
 
 
 def _connected_client(monkeypatch: pytest.MonkeyPatch) -> III:

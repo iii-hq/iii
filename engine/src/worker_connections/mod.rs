@@ -390,6 +390,8 @@ pub struct WorkerConnection {
     /// and is treated as [`DEFAULT_NAMESPACE`] — read it through
     /// [`WorkerConnectionRegistry::get_namespace`] rather than directly.
     pub namespace: Option<String>,
+    /// Namespace promised in this socket's upgrade. Not a grant or a name lease.
+    pub(crate) handshake_namespace: Option<Arc<str>>,
     /// Cached maximum serialized JSON envelope accepted by this connection.
     pub receive_message_limit: Arc<AtomicUsize>,
     /// Whether a size rejection should recommend upgrading an unknown/old SDK.
@@ -490,6 +492,7 @@ impl WorkerConnection {
             pid: None,
             isolation: None,
             namespace: None,
+            handshake_namespace: None,
             receive_message_limit: Arc::new(AtomicUsize::new(
                 crate::workers::worker::MAX_JSON_FRAME_BYTES,
             )),
@@ -532,6 +535,7 @@ impl WorkerConnection {
             pid: None,
             isolation: None,
             namespace: None,
+            handshake_namespace: None,
             session: Some(Arc::new(session)),
             evict: Arc::new(Notify::new()),
             writer: Arc::default(),

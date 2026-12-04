@@ -25,7 +25,7 @@ func connectClient(t *testing.T, m *mockEngine, opts ...Option) *Client {
 	return c
 }
 
-// TestConnectRegistersWorkerMetadata verifies the connect handshake ends with a
+// TestConnectRegistersWorkerMetadata verifies the connect handshake sends a
 // fire-and-forget engine::workers::register tagged runtime "go".
 func TestConnectRegistersWorkerMetadata(t *testing.T) {
 	m := newMockEngine(t)
@@ -62,8 +62,8 @@ func TestConnectRegistersWorkerMetadata(t *testing.T) {
 	}
 }
 
-// TestRegistrationsSentInOrderOnConnect verifies the connect order: functions, then
-// worker metadata last. A function that needs observe.v2 waits for WorkerRegistered,
+// TestRegistrationsSentInOrderOnConnect verifies that metadata precedes functions.
+// A function that needs observe.v2 waits for WorkerRegistered,
 // which this engine never sends.
 func TestRegistrationsSentInOrderOnConnect(t *testing.T) {
 	m := newMockEngine(t)
@@ -91,8 +91,8 @@ func TestRegistrationsSentInOrderOnConnect(t *testing.T) {
 	if idxFn < 0 || idxMeta < 0 {
 		t.Fatalf("missing frames: fn=%d meta=%d", idxFn, idxMeta)
 	}
-	if !(idxMeta > idxFn) {
-		t.Errorf("worker metadata (%d) should come after registrations (fn=%d)", idxMeta, idxFn)
+	if idxMeta != 0 || idxFn <= idxMeta {
+		t.Errorf("worker metadata (%d) should come first, before registrations (fn=%d)", idxMeta, idxFn)
 	}
 	if n := countRegister(m.receivedMessages(), string(MsgRegisterFunction), "hello::tick"); n != 0 {
 		t.Errorf("a private function was registered before WorkerRegistered (%d frames)", n)
