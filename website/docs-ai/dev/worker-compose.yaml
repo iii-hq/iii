@@ -1,0 +1,13 @@
+# A local engine with the http worker for Ask AI. From this folder: `iii compose --up`
+namespace: docsai
+engine:
+  url: ws://127.0.0.1:49474
+containers:
+  http:
+    worker: package://api.workers.iii.dev/http
+    version: "latest"
+    config_name: http
+    config_override:
+      port: 3474
+      host: 127.0.0.1
+      default_timeout: 60000

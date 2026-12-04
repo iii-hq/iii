@@ -23,7 +23,7 @@ variable "preview_domain" {
 }
 
 variable "docs_domain" {
-  description = "Docs subdomain that /docs/* is 301'd to"
+  description = "Hostname of the k8s edge origin (iii-edge-proxy) that /registry* and /.well-known/vercel/* are proxied to"
   type        = string
   default     = "docs.iii.dev"
 }

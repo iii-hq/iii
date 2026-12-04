@@ -42,6 +42,13 @@ test("detectInstallCommandType recognizes PowerShell installers", () => {
   )
 })
 
+test("detectInstallCommandType falls through to unknown for installer URLs without a recognized curl/sh or PowerShell invocation", () => {
+  assert.equal(detectInstallCommandType("https://iii.dev/registry/install/iii/latest.sh"), "unknown")
+  assert.equal(detectInstallCommandType("wget -qO- https://iii.dev/registry/install/iii/latest.sh | sh"), "unknown")
+  assert.equal(detectInstallCommandType("curl -fsSL https://iii.dev/registry/install/iii/latest.sh"), "unknown")
+  assert.equal(detectInstallCommandType("https://iii.dev/registry/install/iii/latest.ps1"), "unknown")
+})
+
 test("detectInstallCommandType ignores standalone non-install commands and unrelated text", () => {
   assert.equal(detectInstallCommandType(""), null)
   assert.equal(detectInstallCommandType("More application. Less infrastructure."), null)

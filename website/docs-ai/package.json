@@ -1,0 +1,25 @@
+{
+  "name": "iii-docs-ai",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Ask iii: the docs chat backend, an iii worker that answers questions from the docs chunk index",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
+    "start": "tsx --env-file-if-exists=.env src/index.ts",
+    "test": "vitest run",
+    "type-check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
+    "@orama/orama": "^3.1.18",
+    "iii-sdk": "workspace:*",
+    "tsx": "^4.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

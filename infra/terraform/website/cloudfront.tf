@@ -156,8 +156,9 @@ resource "aws_cloudfront_distribution" "site" {
   }
 
   # domain_name is docs.iii.dev so origin TLS SNI matches iii-dev-tls-docs at
-  # ingress-nginx; the /docs* and /registry* behaviors forward Host: iii.dev via
+  # ingress-nginx; the /registry* behaviors forward Host: iii.dev via
   # AllViewer, which reaches the iii-edge-proxy nginx server block for iii.dev.
+  # (/docs used to go here too, to Mintlify; it is now served from S3.)
   # Coupled to docs.iii.dev staying on the k8s NLB (see NEXT-STEPS.md item 13).
   origin {
     origin_id   = "docs-nlb"
@@ -225,34 +226,10 @@ resource "aws_cloudfront_distribution" "site" {
     response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
   }
 
-  # Two behaviors because CloudFront path patterns are literal: /docs matches
-  # only the exact path, /docs/* matches everything under it.
-  # No function_association: the redirects function's SPA fallback would rewrite
-  # /docs/quickstart to /index.html.
-  # No response_headers_policy: the site CSP would break Mintlify's inline scripts.
-  ordered_cache_behavior {
-    path_pattern           = "/docs"
-    target_origin_id       = "docs-nlb"
-    viewer_protocol_policy = "redirect-to-https"
-    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
-    cached_methods         = ["GET", "HEAD"]
-    compress               = true
-
-    cache_policy_id          = local.cache_policy_disabled_id
-    origin_request_policy_id = local.origin_request_all_viewer_id
-  }
-
-  ordered_cache_behavior {
-    path_pattern           = "/docs/*"
-    target_origin_id       = "docs-nlb"
-    viewer_protocol_policy = "redirect-to-https"
-    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
-    cached_methods         = ["GET", "HEAD"]
-    compress               = true
-
-    cache_policy_id          = local.cache_policy_disabled_id
-    origin_request_policy_id = local.origin_request_all_viewer_id
-  }
+  # /docs and /docs/* have no behavior of their own: the docs are part of the
+  # static site (website/app/(docs)), served from S3 by the default behavior
+  # with the site's security headers. The redirects function maps
+  # /docs/<page> to /docs/<page>.html and applies the docs.json redirects.
 
   # Checkpoint assets and verification POSTs must reach the docs origin.
   # CloudFront requires the full method set to allow POST.
@@ -276,8 +253,10 @@ resource "aws_cloudfront_distribution" "site" {
 
   # Workers registry: iii-edge-proxy strips /registry and proxies to
   # workers.iii.dev (iii-hq/iii-argocd-values, apps/site/manifests/iii-dev.yaml).
-  # Same pair of patterns and the same reasons for no function and no response
-  # headers policy as /docs. The full method set is needed because the
+  # Two behaviors because CloudFront path patterns are literal (/registry
+  # matches only the exact path, /registry/* everything under it). No function
+  # (it would 404 the registry's paths) and no response headers policy (the
+  # site CSP is for the static site, not the registry app). The full method set is needed because the
   # registry's Next.js server actions POST to the page URL.
   ordered_cache_behavior {
     path_pattern           = "/registry"

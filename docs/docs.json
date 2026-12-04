@@ -39,6 +39,14 @@
       "destination": "/next/creating-workers/streaming"
     },
     {
+      "source": "/creating-workers/channels",
+      "destination": "/creating-workers/streaming"
+    },
+    {
+      "source": "/using-iii/triggers",
+      "destination": "/using-iii/observers"
+    },
+    {
       "source": "/tutorials/build-an-agent/:slug*",
       "destination": "/tutorials/linkly/overview"
     },

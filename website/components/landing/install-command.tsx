@@ -70,7 +70,7 @@ export function InstallCommand({ tabs, location = 'hero', className }: InstallCo
     )
     if (!written) return
     trackInstallCommandCopy({
-      commandType: detectInstallCommandType(text) ?? 'curl',
+      commandType: detectInstallCommandType(text) ?? 'unknown',
       location,
       method: 'button',
     })

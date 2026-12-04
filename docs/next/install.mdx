@@ -9,64 +9,69 @@ type: "how-to"
 
 ## Start a project
 
-The recipe below installs the engine and starts a project. Once started you can explore the project
-via http://127.0.0.1:3113.
+The installer puts the iii engine on your machine and can start your first project right away. Once
+the project runs, you can explore it at http://127.0.0.1:3113.
 
-Select **llm** to let the installer set up the harness for you, or select **no llm**.
+Choose **With LLM** to let the installer set up the agent harness for you, or **Without LLM** to
+create and start the project yourself.
 
-<div className="iii-qs" role="group" aria-label="quickstart recipe">
-  <input className="iii-qs-radio" type="radio" name="iii-qs" id="qs-llm" defaultChecked />
-  <input className="iii-qs-radio" type="radio" name="iii-qs" id="qs-none" />
+<Tabs>
+  <Tab title="With LLM">
+    <Steps>
+      <Step title="Install iii">
+        Run the installer. It downloads the engine build for your platform and checks it against the
+        registry before installing it.
 
-<div className="iii-qs-head">
-  <div className="iii-qs-picker">
-    <label className="iii-qs-pill" htmlFor="qs-llm">
-      llm
-    </label>
-    <label className="iii-qs-pill" htmlFor="qs-none">
-      no llm
-    </label>
-  </div>
-</div>
+        ```bash
+        curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh
+        ```
+      </Step>
+      <Step title="Set up your first project">
+        When the installer asks to set up your first iii project, press **Enter**. It scaffolds the
+        project and starts the agent harness for you.
+      </Step>
+      <Step title="Open your project">
+        Open http://127.0.0.1:3113 in your browser to explore the running project.
+      </Step>
+    </Steps>
+  </Tab>
+  <Tab title="Without LLM">
+    <Steps>
+      <Step title="Install iii">
+        Run the installer. It downloads the engine build for your platform and checks it against the
+        registry before installing it.
 
-  <div className="iii-qs-body">
-    <div className="iii-qs-comment"># Install iii</div>
-      <div className="iii-qs-cmd">
-        <span className="iii-qs-prompt">$</span>
-        <span>curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh</span>
-      </div>
-    <div className="iii-qs-gap" aria-hidden="true" />
-    <div className="iii-qs-slot" data-qs="llm">
-      {/* prettier-ignore */}
-      <div className="iii-qs-comment">{`# The installer prompts you to set up your first iii project. Press Enter.`}</div>
-      <div className="iii-qs-gap" aria-hidden="true" />
-      <div className="iii-qs-comment"># Open your browser to http://127.0.0.1:3113</div>
-    </div>
-    <div className="iii-qs-slot" data-qs="none">
-      {/* prettier-ignore */}
-      <div className="iii-qs-comment">{`# The installer prompts you to set up your first iii project. Press Ctrl+C.`}</div>
-      <div className="iii-qs-gap" aria-hidden="true" />
-      <div className="iii-qs-comment"># Create a project</div>
-      <div className="iii-qs-cmd">
-        <span className="iii-qs-prompt">$</span>
-        <span>iii project init my-app && cd my-app</span>
-      </div>
-      <div className="iii-qs-gap" aria-hidden="true" />
-      <div className="iii-qs-comment"># Start your project</div>
-      <div className="iii-qs-cmd">
-        <span className="iii-qs-prompt">$</span>
-        <span>{'iii compose --up'}</span>
-      </div>
-      <div className="iii-qs-gap" aria-hidden="true" />
-      <div className="iii-qs-comment"># Open your browser to http://127.0.0.1:3113</div>
-      <div className="iii-qs-gap" aria-hidden="true" />
-      {/* prettier-ignore */}
-      <div className="iii-qs-comment"># You can also check out <a href="./quickstart">iii.dev/docs/quickstart</a> to learn more about iii</div>
-    </div>
-  </div>
-</div>
+        ```bash
+        curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh
+        ```
+      </Step>
+      <Step title="Skip the guided setup">
+        When the installer asks to set up your first iii project, press **Ctrl+C**. iii stays
+        installed, and you create the project yourself.
+      </Step>
+      <Step title="Create a project">
+        Scaffold a new project and move into it.
 
-{/* llm-only: The panel above is one recipe with an llm and a no-llm form. Plain form: install iii with `curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh`. The installer then prompts you to set up your first iii project. Press Enter and the installer scaffolds and starts the harness for you. Press Ctrl+C for no llm, then run `iii project init my-app && cd my-app` and start it with `iii compose --up`. Both forms end at http://127.0.0.1:3113 in your browser. */}
+        ```bash
+        iii project init my-app && cd my-app
+        ```
+      </Step>
+      <Step title="Start your project">
+        Start the engine and every worker the project lists.
+
+        ```bash
+        iii compose --up
+        ```
+      </Step>
+      <Step title="Open your project">
+        Open http://127.0.0.1:3113 in your browser. To learn more, continue with the
+        [Quickstart](./quickstart).
+      </Step>
+    </Steps>
+  </Tab>
+</Tabs>
+
+{/* llm-only: The steps above come in a With LLM and a Without LLM form. Both start by installing iii with `curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh`. With LLM: when the installer prompts to set up your first iii project, press Enter and it scaffolds and starts the harness for you. Without LLM: press Ctrl+C at that prompt, then run `iii project init my-app && cd my-app` and start it with `iii compose --up`. Both forms end at http://127.0.0.1:3113 in your browser. */}
 
 {/* TODO: re-enable the "## 3. Install the VS Code Extension (Optional)" section once the iii-lsp extension is more thoroughly tested across VS Code, Cursor, Windsurf, and VSCodium. The Frame demo also needs `/images/lsp.mp4` to be captured and committed before the section is re-added. Before re-enabling, move the capability description (what completions/hover/diagnostics the extension provides) to an overview/explanation page for the extension and link to it from a single-sentence description here. ## 3. Install the VS Code Extension (Optional) The iii Language Server extension adds iii-aware editor support. See the extension overview for details. <Frame> <video autoPlay loop muted playsInline src="/images/lsp.mp4" alt="iii Language Server extension" /> </Frame> Open the Extensions panel and search for `iii-lsp`, or install from the terminal: <Tabs> <Tab title="VS Code"> code --install-extension iii-hq.iii-lsp </Tab> <Tab title="Cursor"> cursor --install-extension iii-hq.iii-lsp </Tab> <Tab title="Windsurf"> windsurf --install-extension iii-hq.iii-lsp </Tab> <Tab title="VSCodium"> codium --install-extension iii-hq.iii-lsp </Tab> </Tabs> */}
 
@@ -181,7 +186,7 @@ $env:III_NON_INTERACTIVE = '1'; irm https://iii.dev/registry/install/iii/latest.
   <Card title="Quickstart" href="./quickstart" icon="terminal">
     Follow the Quickstart and explore a live iii application.
   </Card>
-  <Card title="Use iii" href="./using-iii" icon="table-layout">
+  <Card title="Use iii" href="./using-iii/workers" icon="table-layout">
     Learn how to use iii in production.
   </Card>
 </CardGroup>

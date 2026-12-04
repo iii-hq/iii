@@ -1,0 +1,49 @@
+version: 1
+containers:
+  http:
+    worker: package://api.workers.iii.dev/http
+    requested: latest
+    resolved:
+      name: http
+      version: 0.23.7
+      type: binary
+      artifacts:
+        aarch64-apple-darwin:
+          sha256: b1bce0f065bc66ffaf423a676efb0a628766f6a25406c5d5bd84f5acde8f3e22
+          url: https://api.workers.iii.dev/download/http/0.23.7/aarch64-apple-darwin
+        aarch64-pc-windows-msvc:
+          sha256: 3db1c59a7f968d9cbeca974fefaaf44baab27a6cd68accf2e1bc818b120cf394
+          url: https://api.workers.iii.dev/download/http/0.23.7/aarch64-pc-windows-msvc
+        aarch64-unknown-linux-gnu:
+          sha256: a5f0ceff890ea67d8626f5799cce6b972c2cc1a9418cdd76b8d02f85e2aaad57
+          url: https://api.workers.iii.dev/download/http/0.23.7/aarch64-unknown-linux-gnu
+        armv7-unknown-linux-gnueabihf:
+          sha256: 593bf02131a9bd5a7589b93a983538a51d407a0fae07f0380a0044f4a159db1d
+          url: https://api.workers.iii.dev/download/http/0.23.7/armv7-unknown-linux-gnueabihf
+        x86_64-apple-darwin:
+          sha256: 7583828a29906544cb78f83979373fbb7c88eed2e53f5b1461eaa462542ccde8
+          url: https://api.workers.iii.dev/download/http/0.23.7/x86_64-apple-darwin
+        x86_64-pc-windows-msvc:
+          sha256: 8f09e62d928fdc888fdf2a157e9993f30b74b2d7caefaa43792977b4d663f34d
+          url: https://api.workers.iii.dev/download/http/0.23.7/x86_64-pc-windows-msvc
+        x86_64-unknown-linux-gnu:
+          sha256: 57a94456a1de41236b381667f431877e6f869f223c494526c3951c8c0477b92d
+          url: https://api.workers.iii.dev/download/http/0.23.7/x86_64-unknown-linux-gnu
+        x86_64-unknown-linux-musl:
+          sha256: 76ea0eb08eef0694f8407f894cae1072b631e6b9d8b5f46ab122881f645ebf55
+          url: https://api.workers.iii.dev/download/http/0.23.7/x86_64-unknown-linux-musl
+      default_config:
+        concurrency_request_limit: 1024
+        cors:
+          allowed_methods:
+          - GET
+          - POST
+          - PUT
+          - DELETE
+          - OPTIONS
+          allowed_origins:
+          - '*'
+        default_timeout: 30000
+        host: 0.0.0.0
+        port: 3111
+        webhook_listener: null

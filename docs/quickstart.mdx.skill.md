@@ -271,7 +271,7 @@ running system.
   <Card title="Real-world tutorial" href="./tutorials/linkly/overview" icon="graduation-cap">
     Go beyond the basics and explore the full power of iii by building a real-world application.
   </Card>
-  <Card title="Use iii" href="./using-iii" icon="table-layout">
+  <Card title="Use iii" href="./using-iii/workers" icon="table-layout">
     Learn how to use iii in production.
   </Card>
   <Card title="Understanding iii" href="./understanding-iii" icon="table-layout">

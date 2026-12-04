@@ -74,6 +74,8 @@ test("the KVS route map covers exactly the extensionless marketing pages and tex
     { Key: "/benchmarks", Value: "/benchmarks.html" },
     { Key: "/cloud-beta", Value: "/cloud-beta.html" },
     { Key: "/cloud-beta-confirm", Value: "/cloud-beta-confirm.html" },
+    // The docs home; pages under /docs/ keep Mintlify's extensionless URLs (docs/next/install.html serves /docs/next/install; the edge function adds the .html)
+    { Key: "/docs", Value: "/docs.html" },
     { Key: "/manifesto", Value: "/manifesto.html" },
     { Key: "/privacy-policy", Value: "/privacy-policy.html" },
     { Key: "/subscribe-confirm", Value: "/subscribe-confirm.html" },

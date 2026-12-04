@@ -1,0 +1,13 @@
+id: http
+name: HTTP
+description: HTTP server settings — host/port binding, CORS, request timeout, concurrency limit, and global middleware.
+metadata:
+  ui_form: http
+value:
+  concurrency_request_limit: 1024
+  cors: null
+  default_timeout: 30000
+  host: 0.0.0.0
+  middleware: []
+  port: 3111
+  webhook_listener: null

@@ -72,10 +72,13 @@ export function trackCta(id: string, location: string, extra?: AnalyticsParams) 
   track('cta_click', { cta_id: id, cta_location: location, ...extra })
 }
 
-const INSTALL_COMMAND_RE =
+const INSTALL_URL_RE =
   /https?:\/\/(?:iii\.dev\/registry\/install\/iii|install\.iii\.dev\/iii)\/[^\s'"`|)]+\.(?:sh|ps1)/i
+const POWERSHELL_INSTALL_LINE_RE =
+  /(?:^|\n)\s*(?:(?:\$env:[A-Za-z0-9_]+\s*=\s*['"]?[^;\n]+['"]?\s*;\s*)?(?:irm|Invoke-RestMethod)\b[^\n]*\.ps1\b[^\n]*\|\s*(?:iex|Invoke-Expression)\b)/i
+const CURL_SH_INSTALL_LINE_RE = /(?:^|\n)\s*(?:\$\s*)?curl\b[^\n]*\.sh\b[^\n]*\|\s*(?:[A-Z0-9_]+=\S+\s+)*(?:ba|z)?sh\b/i
 
-export type InstallCommandType = 'curl' | 'curl_ci' | 'powershell'
+export type InstallCommandType = 'curl' | 'curl_ci' | 'powershell' | 'unknown'
 
 /**
  * Classify copied text if it contains an iii installer command (single-line or multi-line recipe such as the
@@ -85,10 +88,12 @@ export type InstallCommandType = 'curl' | 'curl_ci' | 'powershell'
  */
 export function detectInstallCommandType(text: string): InstallCommandType | null {
   const normalized = text.trim()
-  if (!normalized || !INSTALL_COMMAND_RE.test(normalized)) return null
-  if (/\.ps1\b/i.test(normalized) || /\b(?:irm|Invoke-RestMethod)\b/i.test(normalized)) return 'powershell'
-  if (/--non-interactive\b|\bIII_NON_INTERACTIVE\b/.test(normalized)) return 'curl_ci'
-  return 'curl'
+  if (!normalized || !INSTALL_URL_RE.test(normalized)) return null
+  if (POWERSHELL_INSTALL_LINE_RE.test(normalized)) return 'powershell'
+  if (CURL_SH_INSTALL_LINE_RE.test(normalized)) {
+    return /--non-interactive\b|\bIII_NON_INTERACTIVE\b/.test(normalized) ? 'curl_ci' : 'curl'
+  }
+  return 'unknown'
 }
 
 /** Track an install command copy from an explicit copy control or a text selection. */

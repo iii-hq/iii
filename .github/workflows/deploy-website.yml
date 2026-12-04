@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - 'website/**'
+      # The docs site is built from docs/ (MDX pages, docs.json nav and
+      # redirects), so a docs edit or a release's version rotation deploys.
+      - 'docs/**'
       - 'tech-specs/**'
       - 'infra/terraform/website/**'
       - '.github/workflows/deploy-website.yml'

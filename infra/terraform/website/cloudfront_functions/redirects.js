@@ -156,6 +156,45 @@ async function handler(event) {
     }
   }
 
+  // Docs: the static export, /docs/<page> → <page>.html, plus <page>.md.
+  // docs.json and Mintlify folder redirects are KVS 'redirect:<to>' values; a
+  // '<prefix>/*' key covers the prefix and below, the rest going to <to>'s '*'.
+  // As on Mintlify: paths are lowercased, <dir>/index is <dir>, and a .md twin
+  // follows its page's redirect.
+  if (uri === '/docs' || uri.indexOf('/docs/') === 0) {
+    var qs = serializeQuerystring(request.querystring)
+    var origin = 'https://' + redirectHost
+    if (uri.charAt(uri.length - 1) === '/') return redirect(origin + uri.replace(/\/+$/, '') + qs)
+    if (uri.indexOf('/docs/_llms/') === 0) return redirect(origin + '/docs/llms.txt' + qs)
+    var md = /\.md$/.test(uri)
+    var page = md ? uri.slice(0, -3) : uri
+    if (!md && page.substring(page.lastIndexOf('/') + 1).indexOf('.') !== -1) return request
+    if (page !== page.toLowerCase()) return redirect(origin + page.toLowerCase() + (md ? '.md' : '') + qs)
+    if (/\/index$/.test(page)) {
+      page = page.slice(0, -6)
+      if (!md) return redirect(origin + page + qs)
+    }
+    var target = null
+    try {
+      target = await routes.get(page)
+    } catch (err) {}
+    for (var at = page.length; target === null && at > 5; at = page.lastIndexOf('/', at - 1)) {
+      try {
+        var wild = await routes.get(page.substring(0, at) + '/*')
+        var rest = page.substring(at).replace(/^\//, '')
+        // A callback, so '$&' and the like in the path stay literal text
+        target = wild.replace('*', () => rest)
+      } catch (err) {}
+    }
+    var mdOf = (p) => (p === '/docs' ? '/docs/index' : p) + '.md'
+    if (target !== null && target.indexOf('redirect:') === 0) {
+      var to = target.substring(9).replace(/\/+$/, '')
+      return redirect(origin + (md ? mdOf(to) : to) + qs)
+    }
+    request.uri = md ? mdOf(page) : target !== null ? target : page + '.html'
+    return request
+  }
+
   // Extensionless top-level paths resolve to a pretty page via the KVS route
   // map (e.g. /privacy-policy → /privacy-policy.html), or return a real 404.
   // Previously the map was hardcoded here, so a new page needed a `terraform

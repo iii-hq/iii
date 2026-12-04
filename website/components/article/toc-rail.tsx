@@ -58,7 +58,16 @@ function thread(entries: Entry[]): string {
  * changes. The track fades in once when the page opens. The OS reduced-motion setting turns the glide and
  * the draw-in into plain jumps.
  */
-export function TocRail({ title = 'On this page', groups }: { title?: string; groups: TocGroup[] }) {
+export function TocRail({
+  title = 'On this page',
+  groups,
+  className,
+}: {
+  title?: string
+  groups: TocGroup[]
+  /** Extra class on the <nav>; the docs, whose rail column already sticks and scrolls, unset the sticky here */
+  className?: string
+}) {
   const key = groups.flatMap((g) => g.items.map((i) => i.id)).join('\n')
   const listRef = useRef<HTMLDivElement>(null)
   const pathRef = useRef<SVGPathElement>(null)
@@ -153,7 +162,7 @@ export function TocRail({ title = 'On this page', groups }: { title?: string; gr
   const end = entries[entries.length - 1]
 
   return (
-    <nav aria-label={title} className={styles.toc}>
+    <nav aria-label={title} className={className ? `${styles.toc} ${className}` : styles.toc}>
       <p className={styles.tocTitle}>
         <AlignLeftIcon aria-hidden strokeWidth={1.75} className={styles.tocIcon} />
         <span>{title}</span>

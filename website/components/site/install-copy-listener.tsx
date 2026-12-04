@@ -10,15 +10,17 @@ function inferCopyLocation(target: EventTarget | null): string {
   if (explicit) return explicit
   const sectionId = el?.closest('section[id]')?.getAttribute('id')
   if (sectionId) return sectionId
-  if (el?.closest('article')) return `article:${window.location.pathname}`
-  return `page:${window.location.pathname}`
+  const path = window.location.pathname
+  if (path === '/docs' || path.startsWith('/docs/')) return `docs:${path}`
+  if (el?.closest('article')) return `article:${path}`
+  return `page:${path}`
 }
 
 /**
  * Listens for native `copy` events (`Cmd+C` / right-click Copy) anywhere on the site so highlighting and copying an
- * install command from the hero, a blog post, or any future section records `install_command_copied` without needing
- * per-block wiring. Explicit copy buttons call `navigator.clipboard.writeText(...)` (which does not fire a DOM `copy`
- * event), so the two paths never double-count.
+ * install command from the hero, a blog post, `/docs`, or any future section records `install_command_copied` without
+ * needing per-block wiring. Explicit copy buttons call `navigator.clipboard.writeText(...)` (which does not fire a DOM
+ * `copy` event), so the two paths never double-count.
  */
 export function InstallCopyListener() {
   useEffect(() => {
