@@ -55,6 +55,9 @@ export const PAGE_RESERVE = 3
  * still win a question that names an API.
  */
 const PAGE_KIND_WEIGHTS: [RegExp, number][] = [
+  // The registry's CLI page says "registry" throughout, which stems like "register": weighed down, it stops
+  // answering "how do I register a function"
+  [/\/registry\/executables\//, 0.4],
   [/\/reference\//, 0.6],
   [/\/(changelog|upgrading)\//, 0.5],
 ]

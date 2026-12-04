@@ -4,6 +4,8 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { DEFAULT_REGISTRY_BASE } from './registry'
+
 /** The package root (`website/docs-ai`), whatever the working directory. */
 export const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -36,6 +38,10 @@ export type Config = {
   indexBase: string
   /** How long a loaded index stays cached before it is fetched again. */
   indexTtlMs: number
+  /** The worker registry (holds `llms.txt` and a brief per worker) searched with the Latest and Next docs; null: off. */
+  registryBase: string | null
+  /** How long the registry's briefs are kept before they are fetched again (in the background). */
+  registryTtlMs: number
   /** Approximate token budget for the excerpts sent with each question. */
   contextTokens: number
   /** Most excerpts sent with each question. */
@@ -122,6 +128,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const rawBase = env.DOCS_AI_INDEX_BASE?.trim() || '../public/docs/_ai'
   const indexBase = /^https?:\/\//.test(rawBase) ? rawBase.replace(/\/$/, '') : path.resolve(PACKAGE_ROOT, rawBase)
 
+  const rawRegistry = env.DOCS_AI_REGISTRY_BASE?.trim() || DEFAULT_REGISTRY_BASE
+  const registryBase = ['off', 'false', '0', 'none'].includes(rawRegistry.toLowerCase())
+    ? null
+    : setting('DOCS_AI_REGISTRY_BASE', () => {
+        if (!/^https?:\/\//.test(rawRegistry)) throw new Error(`expected an http(s) URL or "off", got "${rawRegistry}"`)
+        return rawRegistry.replace(/\/$/, '')
+      })
+
   const provider = (env.DOCS_AI_PROVIDER?.trim() || 'anthropic') as Provider
   if (provider !== 'anthropic' && provider !== 'openai')
     throw new Error('DOCS_AI_PROVIDER must be "anthropic" or "openai"')
@@ -142,6 +156,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowedOrigins: list(env.DOCS_AI_ALLOWED_ORIGINS, DEFAULT_ALLOWED_ORIGINS),
     indexBase,
     indexTtlMs: int(env.DOCS_AI_INDEX_TTL_MS, 10 * 60_000),
+    registryBase,
+    registryTtlMs: int(env.DOCS_AI_REGISTRY_TTL_MS, 60 * 60_000),
     contextTokens: int(env.DOCS_AI_CONTEXT_TOKENS, 6000),
     maxChunks: int(env.DOCS_AI_MAX_CHUNKS, 8),
     stream: bool(env.DOCS_AI_STREAM, true),

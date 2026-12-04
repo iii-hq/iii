@@ -1,10 +1,11 @@
 // Loads `<version>.json` chunk indexes from a directory or an https base URL
-// and keeps one Retriever per version in memory.
+// and keeps one Retriever per version in memory, with any extra chunks (the
+// worker registry) searched alongside the docs.
 
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 
-import { assertChunkIndex, Retriever } from './retrieval'
+import { assertChunkIndex, type Chunk, type ChunkIndex, Retriever } from './retrieval'
 
 /** The version names no index: a 404, not a 500. */
 export class UnknownVersionError extends Error {
@@ -13,7 +14,16 @@ export class UnknownVersionError extends Error {
   }
 }
 
-type Entry = { retriever: Promise<Retriever>; loadedAt: number }
+/**
+ * Chunks to search with a version's docs. Must not reject, and must return the same array until its chunks change:
+ * a new array rebuilds the version's search index.
+ */
+export type ExtraChunks = (version: string) => Promise<Chunk[]>
+
+const NONE: Chunk[] = []
+const noExtra: ExtraChunks = () => Promise.resolve(NONE)
+
+type Entry = { index: Promise<ChunkIndex>; loadedAt: number; extra?: Chunk[]; retriever?: Promise<Retriever> }
 
 export class IndexStore {
   private readonly cache = new Map<string, Entry>()
@@ -24,20 +34,36 @@ export class IndexStore {
     private readonly ttlMs: number,
     private readonly fetchImpl: typeof fetch = globalThis.fetch,
     private readonly now: () => number = Date.now,
+    private readonly extra: ExtraChunks = noExtra,
   ) {}
 
   /** The retriever of `version`, loading (or reloading after the TTL) its index. */
-  get(version: string): Promise<Retriever> {
-    const hit = this.cache.get(version)
-    if (hit && (this.ttlMs === 0 || this.now() - hit.loadedAt < this.ttlMs)) return hit.retriever
+  async get(version: string): Promise<Retriever> {
+    const extra = await this.extra(version).catch(() => NONE)
 
-    const retriever = this.load(version).then((index) => Retriever.create(index))
-    // A failed load is not cached: the next question tries again. A failed reload keeps nothing stale either.
-    retriever.catch(() => {
-      if (this.cache.get(version)?.retriever === retriever) this.cache.delete(version)
+    let entry = this.cache.get(version)
+    if (!entry || (this.ttlMs !== 0 && this.now() - entry.loadedAt >= this.ttlMs)) {
+      const index = this.load(version)
+      const fresh: Entry = { index, loadedAt: this.now() }
+      // A failed load is not cached: the next question tries again. A failed reload keeps nothing stale either.
+      index.catch(() => {
+        if (this.cache.get(version) === fresh) this.cache.delete(version)
+      })
+      this.cache.set(version, fresh)
+      entry = fresh
+    }
+
+    if (entry.retriever && entry.extra === extra) return entry.retriever
+    const built = entry.index.then((index) =>
+      Retriever.create(extra.length ? { ...index, chunks: [...index.chunks, ...extra] } : index),
+    )
+    const owner = entry
+    built.catch(() => {
+      if (owner.retriever === built) owner.retriever = undefined
     })
-    this.cache.set(version, { retriever, loadedAt: this.now() })
-    return retriever
+    entry.extra = extra
+    entry.retriever = built
+    return built
   }
 
   private async load(version: string) {

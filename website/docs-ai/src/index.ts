@@ -11,6 +11,8 @@ import { IndexStore } from './index-store'
 import { isOpenRouter, KeyMonitor } from './key-check'
 import { type AnswerModel, ClaudeAnswerModel } from './model'
 import { OpenAICompatibleAnswerModel } from './model-openai'
+import { RegistryStore } from './registry'
+import type { Chunk } from './retrieval'
 
 // Last line of defence: one bad request must never take the worker (and every reader's answers) down
 process.on('unhandledRejection', (reason) => console.error('[docs-ai] unhandled rejection:', reason))
@@ -20,7 +22,15 @@ const config = loadConfig()
 if (config.provider === 'anthropic' && !process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_AUTH_TOKEN) {
   console.warn('[docs-ai] ANTHROPIC_API_KEY is not set: answers fail unless the Anthropic SDK finds another credential')
 }
-const store = new IndexStore(config.indexBase, config.indexTtlMs)
+const registry = config.registryBase ? new RegistryStore(config.registryBase, config.registryTtlMs) : null
+// The registry describes the workers as they are now: it is searched with the current docs, not archived versions
+const REGISTRY_VERSIONS = new Set(['latest', 'next'])
+const NO_CHUNKS: Chunk[] = []
+const store = new IndexStore(config.indexBase, config.indexTtlMs, undefined, undefined, (version) =>
+  registry && REGISTRY_VERSIONS.has(version) ? registry.get() : Promise.resolve(NO_CHUNKS),
+)
+// Start loading the registry now, so the first question does not wait for it
+void registry?.get()
 const alerter = new SlackAlerter({
   webhookUrl: config.alertSlackWebhookUrl,
   cooldownMs: config.alertCooldownMs,
@@ -51,7 +61,8 @@ await route.ready()
 
 console.log(
   `[docs-ai] POST /docs-ai/ask ready (${config.provider} ${config.model}, index ${config.indexBase}, ` +
-    `${config.stream ? 'streaming SSE' : 'buffered JSON'}, alerts ${config.alertSlackWebhookUrl ? 'to Slack' : 'in the log only'})`,
+    `registry ${config.registryBase ?? 'off'}, ${config.stream ? 'streaming SSE' : 'buffered JSON'}, ` +
+    `alerts ${config.alertSlackWebhookUrl ? 'to Slack' : 'in the log only'})`,
 )
 
 const shutdown = async () => {
