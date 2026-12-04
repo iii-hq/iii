@@ -438,22 +438,6 @@ pub(crate) async fn prepare_metadata_with_versions(
 /// Without it, adding the sandbox adapter to a project that has no lock yet
 /// resolved every container twice. Selected versions take precedence over the lock on disk,
 /// including selections outside `force` that an earlier phase of this operation made.
-pub(crate) async fn prepare_metadata_reusing(
-    compose: &mut ComposeFile,
-    force: &BTreeSet<String>,
-    selected_versions: &BTreeMap<String, String>,
-    earlier: &PreparedLock,
-) -> Result<PreparedLock> {
-    prepare_metadata_reusing_selections(
-        compose,
-        force,
-        selected_versions,
-        earlier,
-        &BTreeMap::new(),
-    )
-    .await
-}
-
 pub(crate) async fn prepare_metadata_reusing_selections(
     compose: &mut ComposeFile,
     force: &BTreeSet<String>,
@@ -2072,10 +2056,15 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let reused =
-                prepare_metadata_reusing(&mut compose, &BTreeSet::new(), &versions, &earlier)
-                    .await
-                    .unwrap();
+            let reused = prepare_metadata_reusing_selections(
+                &mut compose,
+                &BTreeSet::new(),
+                &versions,
+                &earlier,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
             assert_eq!(reused.lock, earlier.lock);
             assert_eq!(reused.package_changes, earlier.package_changes);
             assert!(reused.changed());

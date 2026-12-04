@@ -1421,12 +1421,7 @@ impl From<&ResolvedPackage> for Node {
     }
 }
 
-pub(crate) async fn resolve_node(container: &str, reference: &str, range: &str) -> Result<Node> {
-    resolve_node_on(container, reference, range, Platform::Host).await
-}
-
-/// [`resolve_node`] for a container that runs on `platform`: the registry is asked for a build of
-/// [`Platform::targets`].
+/// Resolves a graph node using the registry targets for the container's platform.
 pub(crate) async fn resolve_node_on(
     container: &str,
     reference: &str,

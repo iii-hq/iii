@@ -702,18 +702,6 @@ fn is_generated_adapter(text: &str, file: &ComposeFile, key: &str) -> Result<boo
 /// (`allow_remove`) the one Compose generated. An operator's adapter, of any
 /// key, version or source, written by hand or asked for by name, is never
 /// touched. `file` must be lock-attached.
-pub(crate) async fn adapter_change(
-    text: &str,
-    file: &ComposeFile,
-    project_namespace: &str,
-    refresh: bool,
-    allow_remove: bool,
-) -> Result<Option<AdapterChange>> {
-    selected_adapter_change(text, file, project_namespace, refresh, allow_remove)
-        .await
-        .map(|selected| selected.map(|(change, _)| change))
-}
-
 async fn selected_adapter_change(
     text: &str,
     file: &ComposeFile,
@@ -760,7 +748,7 @@ pub(crate) struct Migration {
 /// Spec 7.2 and 7.3, run before [`apply_adapter_change`]: updates a generated adapter outside
 /// [`ADAPTER_RANGE`] to the newest release in range (7.2), then rewrites the containers 0.26 ran
 /// in a VM (7.3). Also adds the adapter container when a container it rewrites needs one and
-/// none is declared, as [`adapter_change`] would; [`apply_adapter_change`] keeps re-resolving
+/// none is declared, as [`selected_adapter_change`] would; [`apply_adapter_change`] keeps re-resolving
 /// (`refresh`) and removing (`allow_remove`) it. Edits `edited`, `file` and `prepared` in place
 /// and logs each rewrite; writes nothing and acquires nothing: when `adapter` is `Some`, the
 /// caller runs `PreparedLock::install`, then writes the file and the lock, as after
@@ -1019,7 +1007,7 @@ async fn reprepare(
     Ok(())
 }
 
-/// Applies [`adapter_change`] to `edited` and `current`, then prepares the lock
+/// Applies [`selected_adapter_change`] to `edited` and `current`, then prepares the lock
 /// again: the adapter at its exact version, every other entry at the version
 /// the first pass chose, so nothing else resolves differently. Only the adapter
 /// reaches the registry: the rest reuse what the first pass resolved. Call it
@@ -1987,6 +1975,18 @@ pub(crate) mod tests {
             calls.push((suffix, payload["instance"].as_u64()));
         }
         calls
+    }
+
+    async fn adapter_change(
+        text: &str,
+        file: &ComposeFile,
+        project_namespace: &str,
+        refresh: bool,
+        allow_remove: bool,
+    ) -> Result<Option<AdapterChange>> {
+        selected_adapter_change(text, file, project_namespace, refresh, allow_remove)
+            .await
+            .map(|selected| selected.map(|(change, _)| change))
     }
 
     fn parse(dir: &Path, text: &str) -> ComposeFile {
