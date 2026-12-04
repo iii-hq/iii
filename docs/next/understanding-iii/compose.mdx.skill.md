@@ -628,9 +628,11 @@ container then runs on its current build. A change of `source` is a package upda
 
 ### How `compose::build` runs
 
-- It is asynchronous. It answers `{ operation_id, status: "accepted", requested }`, holds the
-  project's mutation lock while it runs, and reports progress per container (`building`, `built`,
-  `failed`) through `compose::on-operation-progress`.
+- It is asynchronous. Without a `stderr` stream, it answers
+  `{ operation_id, status: "accepted", requested }` at once. From `iii call`, it prints its progress
+  and build lines and answers with the build's `results` once it finished. It holds the project's
+  mutation lock while it runs, and reports progress per container (`building`, `built`, `failed`)
+  through `compose::on-operation-progress`.
 - A container whose `scripts.build` is `""` is reported as `skipped`, named or not.
 - It starts the adapter first when the project is down, as `compose::remove` does.
 - It never restarts a container. A running container keeps its current build until it restarts.

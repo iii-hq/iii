@@ -902,11 +902,12 @@ To rebuild a container from a shell, ask Compose, which runs the container's `sc
 
 ```bash
 iii call compose::build worker=link
-iii compose logs link --follow
 ```
 
-`compose::build` is an asynchronous operation: it answers at once, and `iii compose logs --follow` shows
-the build output. See [Compose / Building workers](../using-iii/compose#building-workers). Run by hand,
+From `iii call`, `compose::build` prints each line of the build as it comes and exits with how the
+build ended. Without a stream, as from an SDK or `iii call --no-follow`, it answers at once and
+`iii compose logs --follow` shows the build output. See
+[Compose / Building workers](../using-iii/compose#building-workers). Run by hand,
 outside Compose, `sandbox::build` takes every field of its request as an argument:
 `iii call sandbox::build --help` lists them.
 
