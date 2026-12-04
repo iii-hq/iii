@@ -172,6 +172,13 @@ fake model and a fake response stream.
 
 ## Deploying
 
-The worker depends on `iii-sdk` from the workspace (`workspace:*`), so it runs from a checkout of
-this repo. To run it in an iii-managed sandbox or on iii Cloud, which see only this directory, pin
-`iii-sdk` to a published version and add an `iii.worker.yaml` (see `services/subscribe` for one).
+iii Cloud runs `worker-compose.yaml` (the http worker and this directory as a `path://` worker, on
+Bun per `iii.worker.yaml`). The build sees only this directory, so `iii-sdk` is a published version
+and `bun.lock` pins the install: after changing `dependencies`, run `bun install` here as well as
+`pnpm install`. The index comes from `https://iii.dev/docs/_ai`, which the website deploy publishes.
+
+The iii Cloud environment holds two secrets, `ANTHROPIC_API_KEY` and `DOCS_AI_HISTORY_SECRET` (a
+long random string). The browser calls the environment's address directly, not through CloudFront:
+iii Cloud's ingress puts the caller's address in `X-Forwarded-For`, which is what the per-client
+limits key on (`DOCS_AI_TRUSTED_PROXY_HOPS=1`). The website build reads that address, plus
+`/docs-ai/ask`, from the GitHub variable `NEXT_PUBLIC_DOCS_AI_URL` (environment `iii-website-prod`).

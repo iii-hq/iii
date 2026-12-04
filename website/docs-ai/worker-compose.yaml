@@ -1,0 +1,24 @@
+# Ask iii on iii Cloud. ANTHROPIC_API_KEY and DOCS_AI_HISTORY_SECRET are secrets of the iii Cloud
+# environment, never values in this file. Local development uses ./dev (see README).
+startup_timeout: 60s
+stop_timeout: 10s
+containers:
+  http:
+    worker: package://http
+    version: "0.23.7"
+    config_override:
+      # Streamed answers can outlast the http worker's 30s default.
+      default_timeout: 60000
+  docs-ai:
+    worker: path://.
+    start_after: [http]
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      DOCS_AI_HISTORY_SECRET: ${DOCS_AI_HISTORY_SECRET}
+      # Haiku: answers from given excerpts need no more, at a fraction of Opus's price. Haiku has no
+      # server-side fallback, so the fallbacks beta stays off.
+      DOCS_AI_MODEL: claude-haiku-5-5
+      DOCS_AI_FALLBACKS: "false"
+      # The website build publishes the index at /docs/_ai/<version>.json.
+      DOCS_AI_INDEX_BASE: https://iii.dev/docs/_ai
+      DOCS_AI_ALLOWED_ORIGINS: https://iii.dev,https://www.iii.dev,https://iii-preview.iii.dev
