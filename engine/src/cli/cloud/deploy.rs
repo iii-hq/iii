@@ -511,7 +511,7 @@ pub async fn run(args: &DeployArgs) -> Result<i32, CliError> {
         run
     });
     let remote = git(&dir, &["remote", "get-url", "origin"]);
-    let cloud = Cloud::connect(&args.cloud.cloud_url).await?;
+    let cloud = Cloud::connect(&args.cloud.cloud_url, args.env.as_deref()).await?;
     execute(&cloud, &out, args, code, run, remote.as_deref(), PACE).await
 }
 

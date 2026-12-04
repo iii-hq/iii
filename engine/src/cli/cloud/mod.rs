@@ -15,6 +15,7 @@
 mod ci;
 mod deploy;
 mod login;
+mod oidc;
 mod out;
 mod pack;
 mod session;
@@ -66,8 +67,9 @@ pub struct CloudArgs {
 pub enum CloudCommand {
     /// Sign in to iii cloud: prints a code to approve in the console
     ///
-    /// In CI, set `III_TOKEN` to an iii cloud API key (`iii_…`) instead. The session lasts 90
-    /// days and is saved in `~/.iii/cloud.toml`, readable only by you.
+    /// In CI, set `III_TOKEN` to an iii cloud API key (`iii_…`) instead, or, in GitHub Actions,
+    /// give the job `permissions: id-token: write` to sign in with GitHub's OIDC token. The
+    /// session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
     Login(CloudUrlArgs),
 
     /// Forget the saved iii cloud session
@@ -86,8 +88,11 @@ pub enum CloudCommand {
     /// the project's GitHub repository instead. In a CI, the run that asks (GitHub Actions,
     /// GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another) goes with it.
     ///
-    /// `III_TOKEN` (an API key, `iii_…`) names the environment; without it, sign in with
-    /// `iii cloud login` and pass `--env`.
+    /// `III_TOKEN` (an API key, `iii_…`) names the environment. In GitHub Actions without it, a
+    /// job with `permissions: id-token: write` signs in with GitHub's OIDC token, which the
+    /// environment's GitHub Actions key (created in the console) trusts; `--env` picks one when
+    /// several environments deploy the branch. Otherwise, sign in with `iii cloud login` and pass
+    /// `--env`.
     ///
     /// Exit codes: 0 live (without --wait: created), 1 failed, canceled or replaced, or the API
     /// failed, 2 bad usage, code iii cloud can't take, or a credential that is missing, not valid
@@ -145,7 +150,7 @@ fn logout(cloud_url: &str) -> Result<i32, CliError> {
 
 async fn whoami(args: &WhoamiArgs) -> Result<i32, CliError> {
     let out = Out::from_env(args.json);
-    let cloud = Cloud::connect(&args.cloud.cloud_url).await?;
+    let cloud = Cloud::connect(&args.cloud.cloud_url, None).await?;
     if cloud.source == Source::Env {
         // An API key belongs to one environment and cannot ask who it is: ask what it is for.
         let answer = cloud.call("keys::current", serde_json::json!({})).await?;
@@ -269,10 +274,34 @@ struct Cloud {
 }
 
 impl Cloud {
-    async fn connect(cloud_url: &str) -> Result<Self, CliError> {
+    /// The credential: `III_TOKEN` when it is an API key; else, in a GitHub Actions job that may
+    /// ask for an OIDC token, the token of the environment's GitHub Actions key (`environment`,
+    /// `--env`, picks one when several trust the branch); else the saved session.
+    async fn connect(cloud_url: &str, environment: Option<&str>) -> Result<Self, CliError> {
         let url = cloud_url.trim_end_matches('/').to_string();
-        let (source, token) =
-            session::credential(&session::path()?, &url, std::env::var(TOKEN_ENV).ok())?;
+        // A token goes to the cloud only over https, or http to a loopback host.
+        engine_address(&url)?;
+        let env_token = std::env::var(TOKEN_ENV).ok();
+        let key = env_token
+            .as_deref()
+            .is_some_and(|t| t.trim().starts_with("iii_"));
+        let (source, token) = if !key
+            && let Some(token) =
+                oidc::exchange(&url, environment, &|name| std::env::var(name).ok()).await?
+        {
+            (Source::Env, token)
+        } else {
+            session::credential(&session::path()?, &url, env_token).map_err(|e| {
+                if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+                    CliError::usage(format!(
+                        "{}; or give the job `permissions: id-token: write` to sign in with GitHub's OIDC token",
+                        e.message
+                    ))
+                } else {
+                    e
+                }
+            })?
+        };
         Self::connect_with(url, source, &token).await
     }
 
