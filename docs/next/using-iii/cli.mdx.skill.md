@@ -37,7 +37,7 @@ iii compose --namespace dev --up --file worker-compose.yaml
 
 ## Managing iii Cloud deployments
 
-`iii cloud login` signs in with a code you approve in the console; `iii cloud whoami` shows who is signed in, and `iii cloud logout` forgets the session. In CI, set `III_TOKEN` to an API key of the environment (`iii_…`, permission `deploy`, plus `read` to follow the deployment with `--wait`). Any other `III_TOKEN` value is ignored.
+`iii cloud login` signs in with a code you approve in the console; `iii cloud whoami` shows who is signed in, and `iii cloud logout` forgets the session. In CI, set `III_TOKEN` to an API key of the environment (`iii_…`, permission `deploy`, plus `read` to follow the deployment with `--wait`). Any other `III_TOKEN` value is ignored. In GitHub Actions, a job with `permissions: id-token: write` needs no secret: without `III_TOKEN`, the CLI asks GitHub for an OIDC token and iii cloud exchanges it for a short-lived token of the environment's GitHub Actions key. A person creates that key once in the console, and it trusts the workflows of the project's repository on the environment's branch.
 
 `iii cloud deploy` sends the code of the folder it runs in (`--dir <path>` for another one), and iii cloud deploys it. It sends the folder's files except `.git/`, `.iii/` and what its `.gitignore` files or a `.iiicloudignore` at its root (gitignore syntax) leave out, at most 100 MB packed. iii cloud keeps code it receives for 24 hours: that is the time to approve a deployment that waits for you. With `--commit <sha>`, iii cloud deploys that commit of the project's GitHub repository instead, and nothing is sent. A project without a repository deploys only code that was sent. In a CI, the run that asks for the deployment goes with it (GitHub Actions, GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another), and the console shows it. An API key names its own environment, so `--env` is not needed with one; with a session, pass `--env <name>`.
 
@@ -61,6 +61,18 @@ The console's "Connect your CI" page gives this GitHub Actions workflow for a pr
 - run: iii cloud deploy --commit "$GITHUB_SHA" --wait
   env:
     III_TOKEN: ${{ secrets.III_TOKEN }}
+```
+
+With a GitHub Actions key for the environment, the same workflow needs no secret:
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+steps:
+  - uses: actions/checkout@v4
+  - run: curl -fsSL https://install.iii.dev/iii/main/install.sh | sh && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+  - run: iii cloud deploy --wait
 ```
 
 In any other CI, or to deploy the code the job checked out, run `iii cloud deploy --wait` without `--commit`. To deploy published workers, run `iii build --publish` before it:

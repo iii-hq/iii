@@ -33,7 +33,8 @@ pnpm dev:docs                     # docs dev server (Mintlify)
 pnpm dev:website                  # website dev server
 
 # Cloud
-iii cloud login                   # sign in to iii cloud (device code; in CI set III_TOKEN to an API key, iii_...)
+iii cloud login                   # sign in to iii cloud (device code; in CI set III_TOKEN to an API key, iii_...,
+                                  # or in GitHub Actions give the job id-token: write: GitHub's OIDC token)
 iii cloud whoami [--json]         # who is signed in and their teams; with III_TOKEN, what the key is for
 iii cloud logout                  # forget the saved session (~/.iii/cloud.toml)
 iii build [-f <compose>] [--publish]

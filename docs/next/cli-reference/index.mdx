@@ -101,7 +101,7 @@ Send the folder's code and deploy it to an iii cloud environment, or deploy a co
 
 Without `--commit`, the code of the folder (`--dir`, else the current one) is sent and deployed: its files but `.git/`, `.iii/` and what its `.gitignore` files or a `.iiicloudignore` at its root (gitignore syntax) leave out, at most 100 MB packed. The compose file and lock `iii build --publish` wrote to `.iii/cloud/` are sent in place of the ones they were built from. With `--commit <sha>`, iii cloud deploys that commit of the project's GitHub repository instead. In a CI, the run that asks (GitHub Actions, GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another) goes with it.
 
-`III_TOKEN` (an API key, `iii_…`) names the environment; without it, sign in with `iii cloud login` and pass `--env`.
+`III_TOKEN` (an API key, `iii_…`) names the environment. In GitHub Actions without it, a job with `permissions: id-token: write` signs in with GitHub's OIDC token, which the environment's GitHub Actions key (created in the console) trusts; `--env` picks one when several environments deploy the branch. Otherwise, sign in with `iii cloud login` and pass `--env`.
 
 Exit codes: 0 live (without `--wait`: created), 1 failed, canceled or replaced, or the API failed, 2 bad usage, code iii cloud can't take, or a credential that is missing, not valid or lacks a permission, 3 needs your action (the console URL is printed), 4 `--wait` timed out.
 
@@ -126,7 +126,7 @@ iii cloud deploy [OPTIONS]
 
 Sign in to iii cloud: prints a code to approve in the console
 
-In CI, set `III_TOKEN` to an iii cloud API key (`iii_…`) instead. The session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
+In CI, set `III_TOKEN` to an iii cloud API key (`iii_…`) instead, or, in GitHub Actions, give the job `permissions: id-token: write` to sign in with GitHub's OIDC token. The session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
 
 ```text
 iii cloud login [OPTIONS]
