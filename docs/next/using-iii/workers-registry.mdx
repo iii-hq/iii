@@ -62,7 +62,8 @@ name: "@acme/ade"
 ```
 
 A new name under the handle starts private on its first publish. To publish a new one as public, add
-`--access public`:
+`--access public`. `--artifacts` takes the folder of a binary worker's archives, as below, or the
+`.tar.gz` file of a bundle:
 
 ```bash
 registry publish --artifacts ./dist                  # private, when new
