@@ -60,6 +60,9 @@ jobs:
           # Lifts the 60 requests/hour unauthenticated GitHub API limit (shared
           # per runner IP) for scripts/generate-contributors.ts.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Ask iii's endpoint (website/docs-ai on iii Cloud). Unset, the docs'
+          # Ask panel offers Open in Claude / ChatGPT instead.
+          NEXT_PUBLIC_DOCS_AI_URL: ${{ vars.NEXT_PUBLIC_DOCS_AI_URL }}
 
       - name: Configure AWS credentials (GitHub OIDC)
         uses: aws-actions/configure-aws-credentials@v4
