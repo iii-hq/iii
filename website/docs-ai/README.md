@@ -112,6 +112,23 @@ http worker's own `cors` settings apply on top and answer preflights, so keep it
 `cors.allowed_origins` in line with `DOCS_AI_ALLOWED_ORIGINS` (with its default CORS settings it
 sends `*`).
 
+## Alerts
+
+The worker tells the team when Ask iii stops answering, or is about to, for a reason only a person can fix. It
+posts to the Slack incoming webhook in `DOCS_AI_ALERT_SLACK_WEBHOOK_URL` and always writes `[docs-ai] ALERT ...`
+to the log (`src/alert.ts`, `src/key-check.ts`):
+
+| When | Alert |
+| --- | --- |
+| The provider rejects the key (HTTP 401: invalid, disabled or expired) | `key-rejected` |
+| The provider refuses for credit (402), or a 403 that names a limit or budget | `out-of-credit` |
+| OpenRouter only, at start and then daily (`GET /api/v1/key`): 20% or less of the key's spend limit left | `limit-low` |
+| OpenRouter only, the same check: the key expires within 30, 14, 7, 3 or 1 days (once per step) | `key-expiring` |
+
+Each kind is sent at most once per `DOCS_AI_ALERT_COOLDOWN_MS` (an hour), so an outage posts one message, not one
+per question. Rate limits (429), provider outages and a moderation flag on one reader's question do not alert. An
+alert never changes what the reader sees.
+
 ## Environment
 
 | Variable                        | Default                                   | Meaning                                                                                            |
@@ -138,6 +155,9 @@ sends `*`).
 | `DOCS_AI_TRUSTED_PROXY_HOPS`    | `1`                                       | Proxies that append to `X-Forwarded-For`: the client is the entry this many from the right; `0` trusts the leftmost |
 | `DOCS_AI_MIN_SCORE`             | `8`                                       | Relevance pre-gate: best BM25 match below this is refused without a model call (page-scoped questions skip it); must be a number ≥ 0 |
 | `DOCS_AI_HISTORY_SECRET`        | random per start                          | HMAC key that signs answers sent back as history; set it in production                             |
+| `DOCS_AI_ALERT_SLACK_WEBHOOK_URL` | (none)                                  | Slack incoming webhook for alerts (see "Alerts"); unset: alerts only go to the log                 |
+| `DOCS_AI_ALERT_COOLDOWN_MS`     | `3600000`                                 | Least time between two alerts of the same kind                                                     |
+| `DOCS_AI_KEY_CHECK_INTERVAL_MS` | `86400000`                                | How often to read the OpenRouter key's remaining limit and expiry (`0`: only at start)             |
 
 In production, set `DOCS_AI_INDEX_BASE=https://iii.dev/docs/_ai` so a docs deploy reaches the worker
 within `DOCS_AI_INDEX_TTL_MS`.
@@ -177,9 +197,9 @@ Bun per `iii.worker.yaml`). The build sees only this directory, so `iii-sdk` is 
 and `bun.lock` pins the install: after changing `dependencies`, run `bun install` here as well as
 `pnpm install`. The index comes from `https://iii.dev/docs/_ai`, which the website deploy publishes.
 
-The iii Cloud environment holds two secrets, `OPENROUTER_API_KEY` (passed to the worker as
-`DOCS_AI_OPENAI_API_KEY`; the model is `deepseek/deepseek-v4.1-flash-1017` through OpenRouter) and
-`DOCS_AI_HISTORY_SECRET` (a long random string). The browser calls the environment's address directly, not through CloudFront:
+The iii Cloud environment holds three secrets: `OPENROUTER_API_KEY` (passed to the worker as
+`DOCS_AI_OPENAI_API_KEY`; the model is `deepseek/deepseek-v4.1-flash-1017` through OpenRouter),
+`DOCS_AI_HISTORY_SECRET` (a long random string) and `DOCS_AI_ALERT_SLACK_WEBHOOK_URL` (see "Alerts"). The browser calls the environment's address directly, not through CloudFront:
 iii Cloud's ingress puts the caller's address in `X-Forwarded-For`, which is what the per-client
 limits key on (`DOCS_AI_TRUSTED_PROXY_HOPS=1`). The website build reads that address, plus
 `/docs-ai/ask`, from the GitHub variable `NEXT_PUBLIC_DOCS_AI_URL` (environment `iii-website-prod`).

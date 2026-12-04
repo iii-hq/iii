@@ -2,6 +2,7 @@
 // Gemini's OpenAI endpoint, a local Ollama or vLLM). Same AnswerModel contract as Claude, same system prompt and
 // excerpts, so the guards in guard.ts apply unchanged. No tools are ever sent: the model can only write text.
 
+import { type Alerter, providerAlert } from './alert'
 import type { Config } from './config'
 import { AnswerError, type AnswerInput, type AnswerModel } from './model'
 import { SYSTEM_PROMPT } from './prompt'
@@ -15,6 +16,8 @@ export class OpenAICompatibleAnswerModel implements AnswerModel {
   constructor(
     private readonly config: Pick<Config, 'model' | 'maxTokens' | 'openai'>,
     private readonly fetchImpl: typeof fetch = fetch,
+    /** Told when the provider rejects the key or refuses for credit (see alert.ts); unset: nothing is reported. */
+    private readonly alerter?: Alerter,
   ) {
     if (!config.openai.apiKey && !/^https?:\/\/(localhost|127\.0\.0\.1)/.test(config.openai.baseUrl)) {
       console.warn('[docs-ai] DOCS_AI_OPENAI_API_KEY is not set: the provider will reject requests')
@@ -58,6 +61,9 @@ export class OpenAICompatibleAnswerModel implements AnswerModel {
     if (!res.ok || !res.body) {
       const detail = await res.text().catch(() => '')
       console.error(`[docs-ai] provider error ${res.status}:`, detail.slice(0, 500))
+      const alert = providerAlert(new URL(this.config.openai.baseUrl).hostname, res.status, detail)
+      if (alert && this.alerter) void this.alerter.notify(alert.kind, alert.text)
+      if (res.status === 402) throw new AnswerError('The assistant is not available right now.')
       if (res.status === 429) throw new AnswerError('The assistant is busy right now. Try again in a minute.')
       if (res.status === 401 || res.status === 403) throw new AnswerError('The assistant is not available right now.')
       throw new AnswerError('The assistant could not answer this question.')

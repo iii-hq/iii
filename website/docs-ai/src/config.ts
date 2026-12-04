@@ -60,6 +60,12 @@ export type Config = {
   minScore: number
   /** HMAC key that signs answers the browser sends back as history. Random per start when unset. */
   historySecret?: string
+  /** Slack incoming webhook told when the provider key or its credit stops working (see alert.ts). */
+  alertSlackWebhookUrl?: string
+  /** Least time between two alerts of the same kind. */
+  alertCooldownMs: number
+  /** How often to read the OpenRouter key's remaining limit and expiry (0: never; see key-check.ts). */
+  keyCheckIntervalMs: number
 }
 
 function int(value: string | undefined, fallback: number): number {
@@ -97,6 +103,14 @@ function list(value: string | undefined, fallback: string[]): string[] {
     .split(',')
     .map((s) => s.trim().replace(/\/$/, ''))
     .filter(Boolean)
+}
+
+/** An https URL, so a typo fails at start instead of silently dropping every alert. */
+function webhook(value: string | undefined): string | undefined {
+  const url = value?.trim()
+  if (!url) return undefined
+  if (!/^https:\/\/\S+$/.test(url)) throw new Error('expected an https:// URL')
+  return url
 }
 
 const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -137,5 +151,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     trustedProxyHops: int(env.DOCS_AI_TRUSTED_PROXY_HOPS, 1),
     minScore: setting('DOCS_AI_MIN_SCORE', () => num(env.DOCS_AI_MIN_SCORE, 8)),
     historySecret: env.DOCS_AI_HISTORY_SECRET?.trim() || undefined,
+    alertSlackWebhookUrl: setting('DOCS_AI_ALERT_SLACK_WEBHOOK_URL', () =>
+      webhook(env.DOCS_AI_ALERT_SLACK_WEBHOOK_URL),
+    ),
+    alertCooldownMs: setting('DOCS_AI_ALERT_COOLDOWN_MS', () => int(env.DOCS_AI_ALERT_COOLDOWN_MS, 60 * 60_000)),
+    keyCheckIntervalMs: setting('DOCS_AI_KEY_CHECK_INTERVAL_MS', () =>
+      int(env.DOCS_AI_KEY_CHECK_INTERVAL_MS, 24 * 60 * 60_000),
+    ),
   }
 }
