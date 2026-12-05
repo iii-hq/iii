@@ -12,25 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use iii_clap_docs::{Delegated, PageMeta};
-
-/// The `cloud` subcommand is a passthrough stub here (a bare `Vec<String>`);
-/// its real command tree lives in the dispatched binary, which this page does
-/// not document. List it in the subcommands table without a link instead of
-/// rendering an empty `[ARGS]...` section.
-fn delegated() -> BTreeMap<String, Delegated> {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "cloud".to_string(),
-        Delegated {
-            note: "Manage iii Cloud deployments. Dispatches to the external `iii-cloud` binary, \
-                   which is temporarily maintained outside this repository; run `iii cloud --help` for its \
-                   current surface."
-                .to_string(),
-        },
-    );
-    map
-}
+use iii_clap_docs::PageMeta;
 
 /// Docs-only callouts appended to specific command sections (keyed by full
 /// command path). For text that should ALSO show in terminal `--help`, set
@@ -72,7 +54,7 @@ pub fn run(cmd: clap::Command, out: Option<&Path>) -> anyhow::Result<()> {
                 `iii --help` and `iii <subcommand> --help`. For a guided overview, see \
                 [CLI](../using-iii/cli)."
             .to_string(),
-        delegated: delegated(),
+        delegated: BTreeMap::new(),
         mdx_only_notes: mdx_only_notes(),
     };
     iii_clap_docs::write_page(cmd, &meta, out)?;

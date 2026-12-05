@@ -310,14 +310,7 @@ mod tests {
 
     #[test]
     fn test_platform_support_check() {
-        use crate::cli::registry::REGISTRY;
-        // iii-cloud supports all major platforms
-        let cloud = REGISTRY
-            .iter()
-            .find(|spec| spec.name == "iii-cloud")
-            .expect("iii-cloud is a managed binary");
-        let result = check_platform_support(cloud);
-        assert!(result.is_ok());
+        assert!(check_platform_support(&crate::cli::registry::SELF_SPEC).is_ok());
     }
 
     #[cfg(not(target_os = "windows"))]

@@ -57,9 +57,11 @@ pub mod telemetry;
 pub mod vm_binary;
 pub mod vm_call;
 
+pub use build_step::run_host_build;
 pub use cli::{BuildCli, ComposeCli, ComposeCommand, ComposeLogsCli, ComposeSubcommand};
 pub use config::{ComposeFile, Container, EngineSpec, RestartConfig, RestartPolicy, WorkerSource};
 pub use error::{ComposeError, Result};
+pub use lockfile::lock_published;
 pub use manifest::{StartSpec, ValidationReport};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
