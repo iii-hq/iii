@@ -559,26 +559,17 @@ impl ObserverRegistry {
             None => Filter::match_all(),
         };
 
-        // What depends on the function's registration is checked now when it
-        // is registered, and when it registers otherwise.
-        let mut warnings = Vec::new();
         let formats = self.function_formats(&function);
-        match &formats {
-            Some((request_format, response_format)) => {
-                let options = self.function_entry(&function).and_then(|e| e.options());
-                check_options(options.as_ref(), &function, &args)?;
-                warnings = filter
-                    .check_schema_paths(request_format.as_ref(), response_format.as_ref())
-                    .map_err(|err| reject(err.code.as_str(), err.message))?;
-            }
-            None => {
-                warnings.push(format!(
-                    "`{}` is not registered yet: its args and filter paths are checked when it \
-                     registers",
-                    function.1
-                ));
-            }
-        }
+        let warnings = if let Some((request_format, response_format)) = &formats {
+            let options = self.function_entry(&function).and_then(|e| e.options());
+            check_options(options.as_ref(), &function, &args)?;
+            filter
+                .check_schema_paths(request_format.as_ref(), response_format.as_ref())
+                .map_err(|err| reject(err.code.as_str(), err.message))?
+        } else {
+            // A missing source is a pending state. Validation runs when it registers.
+            Vec::new()
+        };
 
         let config = self.config();
         let owned = self
