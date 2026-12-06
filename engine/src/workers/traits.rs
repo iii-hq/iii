@@ -83,7 +83,7 @@ pub trait Worker: Send + Sync {
     /// Registers functions to the engine
     #[allow(unused_variables)]
     fn register_functions(&self, engine: Arc<Engine>) {
-        // blank implementation since it going to be overriden by the macros
+        // blank implementation since it going to be overridden by the macros
     }
 
     /// The engine-hosted sources this worker registers when it initializes
