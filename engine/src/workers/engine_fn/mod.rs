@@ -1536,8 +1536,9 @@ impl EngineFunctionsWorker {
         // `register_worker_metadata` will store it, so the lease key matches what
         // `cleanup_worker` later releases. A worker that sends no usable name
         // cannot collide, so it skips the claim. A CLI command's marked name
-        // (`iii-cli:call`) is shared by every invocation of that command and
-        // names no worker, so concurrent invocations skip the claim too.
+        // (`iii-cli:call`, `iii-cli:observe`) is shared by every invocation of
+        // that command and names no worker, so concurrent invocations skip the
+        // claim too.
         let worker_name = input.name.clone().and_then(sanitize_worker_text);
         // A lease a `Reattach` moved to this connection goes, before the claim
         // (which may wait), unless it is the one this register claims: the

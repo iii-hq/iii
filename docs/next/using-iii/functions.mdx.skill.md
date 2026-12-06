@@ -376,6 +376,19 @@ Only the function the entry names, in the namespace it is written under, receive
 function id in another namespace is another handler and receives nothing. A value that is not a JSON object fails the call
 with exit code `2`, and the message quotes nothing of the value.
 
+### Observe from the CLI
+
+A shell can also observe a function. `iii observe` prints each successful call of the function to
+standard output as one line of JSON, the [payload](./observers#the-payload) an observer's target
+receives, until `Ctrl+C`. `--filter` selects calls with the same operators as an observer's
+filters, `--once` exits after the first line, and `--timeout-ms` stops after that many
+milliseconds. While no worker hosts the function, the command says so and waits. It removes its
+observer when it exits.
+
+```bash
+iii observe state::on-changed --filter '{"input.scope":{"$eq":"run"}}' --once
+```
+
 ## Common functions
 
 A handful of functions ship with the iii engine and the standard workers. You'll likely call them

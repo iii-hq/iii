@@ -12,6 +12,7 @@ use std::{
 
 use iii::EngineBuilder;
 use iii_helpers::observability::OtelConfig;
+use iii_sdk::protocol::CallRequest;
 use iii_sdk::runtime::{FunctionRef, WorkerMetadata};
 use iii_sdk::{
     Error, IIIClient, InitOptions, InputStream, OutputStream, RegisterFunction, WorkerIdentityMode,
@@ -330,8 +331,8 @@ fn iii_call(url: &str, cwd: &std::path::Path, args: &[&str]) -> Command {
 async fn output(mut command: Command) -> std::process::Output {
     tokio::time::timeout(WAIT, command.output())
         .await
-        .expect("iii call ended")
-        .expect("iii call ran")
+        .expect("the command ended")
+        .expect("the command ran")
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -624,6 +625,247 @@ async fn usage_errors_exit_with_2_before_any_call() {
             "{stderr}"
         );
     }
+}
+
+/// `iii observe` with `args`, against `url`, from an empty directory and without `III_URL`, its
+/// stdout and stderr piped.
+fn iii_observe(url: &str, cwd: &std::path::Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_iii"));
+    command
+        .arg("observe")
+        .args(args)
+        .args(["--engine", url])
+        .current_dir(cwd)
+        .env_remove("III_URL")
+        .env_remove("III_NAMESPACE")
+        .env("III_TELEMETRY_ENABLED", "false")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+/// The stderr of `iii observe`, line by line.
+type Stderr = tokio::io::Lines<BufReader<tokio::process::ChildStderr>>;
+
+/// Waits for the line `iii observe` writes to stderr once its observer is active, and hands the
+/// reader back: dropped, it would close the pipe the command still writes its errors into.
+async fn observing(child: &mut tokio::process::Child) -> Stderr {
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let line = tokio::time::timeout(WAIT, stderr.next_line())
+        .await
+        .expect("the observer became active")
+        .unwrap()
+        .unwrap_or_default();
+    assert!(line.starts_with("Observing cli-streams::payload"), "{line}");
+    stderr
+}
+
+/// What `iii observe` wrote to stderr after the line [`observing`] read, once it exited.
+async fn rest(mut stderr: Stderr) -> String {
+    let mut rest = String::new();
+    while let Some(line) = tokio::time::timeout(WAIT, stderr.next_line())
+        .await
+        .expect("stderr ended")
+        .unwrap()
+    {
+        rest.push_str(&line);
+        rest.push('\n');
+    }
+    rest
+}
+
+/// How many observers `cli-streams::payload` has.
+async fn observers(engine: &TestEngine) -> usize {
+    engine
+        ._sdk
+        .call(CallRequest::new(
+            "engine::observers::list",
+            json!({ "function_id": "cli-streams::payload" }),
+        ))
+        .await
+        .unwrap()["observers"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+/// `iii observe --once` prints the call it observed as one JSON line, exits 0 and leaves no
+/// observer behind; a reader that stops reading ends a plain `iii observe` with 0 as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_prints_one_json_line_per_call_and_removes_its_observer() {
+    let engine = start().await;
+    let cwd = tempfile::tempdir().unwrap();
+    let call = || {
+        engine
+            ._sdk
+            .call(CallRequest::new("cli-streams::payload", json!({ "n": 1 })))
+    };
+
+    let mut child = iii_observe(
+        &engine.url,
+        cwd.path(),
+        &["cli-streams::payload", "--once", "--timeout-ms", "10000"],
+    )
+    .spawn()
+    .unwrap();
+    let stderr = observing(&mut child).await;
+    assert_eq!(observers(&engine).await, 1);
+    call().await.unwrap();
+    let out = tokio::time::timeout(WAIT, child.wait_with_output())
+        .await
+        .expect("iii observe --once exited")
+        .unwrap();
+    let stderr = rest(stderr).await;
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let stdout = text(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    let observed: Value = serde_json::from_str(lines[0]).expect("one JSON line");
+    assert_eq!(
+        observed["function_id"], "cli-streams::payload",
+        "{observed}"
+    );
+    assert_eq!(observed["input"], json!({ "n": 1 }), "{observed}");
+    assert_eq!(
+        observed["output"]["payload"],
+        json!({ "n": 1 }),
+        "{observed}"
+    );
+    assert_eq!(
+        observers(&engine).await,
+        0,
+        "the observer outlived the command"
+    );
+
+    // `iii observe ... | head -1`: the reader is gone, and the next observation ends the command.
+    let mut child = iii_observe(&engine.url, cwd.path(), &["cli-streams::payload"])
+        .spawn()
+        .unwrap();
+    let stderr = observing(&mut child).await;
+    drop(child.stdout.take());
+    call().await.unwrap();
+    let status = tokio::time::timeout(WAIT, child.wait())
+        .await
+        .expect("iii observe exited once its reader left")
+        .unwrap();
+    let stderr = rest(stderr).await;
+    assert_eq!(status.code(), Some(0), "exited with {status}: {stderr}");
+    assert_eq!(
+        observers(&engine).await,
+        0,
+        "the observer outlived the command"
+    );
+}
+
+/// The ways `iii observe` ends without printing: `--once` that saw nothing by `--timeout-ms`
+/// exits 124, an observer the engine refuses exits 1 with the engine's code, and so does an engine
+/// nobody listens on.
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_that_prints_nothing_exits_non_zero() {
+    let engine = start().await;
+    let cwd = tempfile::tempdir().unwrap();
+
+    let out = output(iii_observe(
+        &engine.url,
+        cwd.path(),
+        &["cli-streams::payload", "--once", "--timeout-ms", "2000"],
+    ))
+    .await;
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(124), "{stderr}");
+    assert_eq!(text(&out.stdout), "");
+    assert!(
+        stderr.contains("no call of cli-streams::payload was observed within 2000 ms"),
+        "{stderr}"
+    );
+
+    let out = output(iii_observe(
+        &engine.url,
+        cwd.path(),
+        &[
+            "cli-streams::payload",
+            "--filter",
+            r#"{"input.n":{"$unknown":1}}"#,
+        ],
+    ))
+    .await;
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Error: INVALID_FILTER"), "{stderr}");
+
+    // Free when it was picked, and nobody listens on it.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let out = output(iii_observe(
+        &format!("ws://127.0.0.1:{port}"),
+        cwd.path(),
+        &["cli-streams::payload", "--timeout-ms", "500"],
+    ))
+    .await;
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("could not reach the engine"), "{stderr}");
+}
+
+/// SIGTERM ends `iii observe` with 143, and the observer goes with it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_ends_observe_with_143_and_removes_its_observer() {
+    let engine = start().await;
+    let cwd = tempfile::tempdir().unwrap();
+    let mut child = iii_observe(&engine.url, cwd.path(), &["cli-streams::payload"])
+        .spawn()
+        .unwrap();
+    let stderr = observing(&mut child).await;
+    assert_eq!(observers(&engine).await, 1);
+
+    let pid = child.id().unwrap().to_string();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = tokio::time::timeout(WAIT, child.wait())
+        .await
+        .expect("iii observe exited")
+        .unwrap();
+    let stderr = rest(stderr).await;
+    assert_eq!(status.code(), Some(143), "exited with {status}: {stderr}");
+    assert_eq!(
+        observers(&engine).await,
+        0,
+        "the observer outlived the command"
+    );
+}
+
+/// A function nobody hosts: `iii observe` says it waits for a worker to register it, and
+/// `--timeout-ms` still ends it with 0. The notice comes 2 s after the engine answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_waits_for_a_function_nobody_hosts() {
+    let engine = start().await;
+    let cwd = tempfile::tempdir().unwrap();
+    let out = output(iii_observe(
+        &engine.url,
+        cwd.path(),
+        &["cli-streams::nobody", "--timeout-ms", "5000"],
+    ))
+    .await;
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(text(&out.stdout), "");
+    assert!(
+        stderr.contains(
+            "No worker hosts cli-streams::nobody in namespace default yet; \
+             waiting for one to register it"
+        ),
+        "{stderr}"
+    );
 }
 
 /// The first SIGTERM closes the streams, the function sees its writes fail and answers, and

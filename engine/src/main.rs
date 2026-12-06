@@ -6,6 +6,7 @@
 
 mod cli;
 mod cli_call;
+mod cli_observe;
 mod missing_function_hints;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -157,6 +158,28 @@ enum Commands {
     #[command(visible_aliases = ["trigger", "t"])]
     Call(CallArgs),
 
+    /// Observe a function on a running iii engine, printing each call as JSON
+    ///
+    /// Every successful call of FUNCTION_PATH that `--filter` matches is
+    /// printed to stdout as one line of compact JSON, the observation as the
+    /// engine delivers it: the call's input, output and caller, its ids and
+    /// timings. Each line is flushed at once, and messages go to stderr, so a
+    /// pipe reads observations only. While no worker hosts the function, the
+    /// command says so on stderr and waits for one to register it.
+    ///
+    /// It runs until Ctrl+C or SIGTERM (exit 128 plus the signal's number),
+    /// until `--timeout-ms` runs out (exit 0), or with `--once` until the first
+    /// observation is printed (exit 0; 124 when `--timeout-ms` ran out first).
+    /// An observer the engine refuses, such as one with an invalid filter,
+    /// exits 1. The observer is removed on every way out.
+    ///
+    /// `iii observe state::on-changed --filter '{"input.scope":{"$eq":"run"}}'`
+    /// prints each change of a state scope.
+    ///
+    /// `iii observe cron::on-tick --args '{"expression":"0 */5 * * * * *"}' --once`
+    /// waits for the next five-minute tick and exits.
+    Observe(cli_observe::ObserveArgs),
+
     /// Manage iii Cloud deployments
     #[command(
         trailing_var_arg = true,
@@ -247,6 +270,7 @@ fn cli_usage_command_path(cli: &Cli) -> String {
     match &cli.command {
         // Every form (`call`, `trigger`, `t`) is counted as `call`.
         Some(Commands::Call(_)) => "call".to_string(),
+        Some(Commands::Observe(_)) => "observe".to_string(),
         Some(Commands::Cloud { args }) => passthrough_command_path("cloud", args),
         Some(Commands::Project(args)) => match args.action {
             cli::project::ProjectAction::Init(_) => "project init".to_string(),
@@ -542,6 +566,7 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
             Err(cli_call::CallCliError::Interrupted(signal)) => std::process::exit(128 + signal),
             Err(cli_call::CallCliError::Other(e)) => Err(e),
         },
+        Some(Commands::Observe(args)) => std::process::exit(cli_observe::run(args).await),
         Some(Commands::Cloud { args }) => {
             let exit_code =
                 cli::handle_dispatch("cloud", args, cli_args.no_update_check, &[]).await;
@@ -728,6 +753,75 @@ mod tests {
     fn call_legacy_payload_flag_rejected() {
         let result = Cli::try_parse_from(["iii", "call", "my::fn", "--payload", r#"{"a":1}"#]);
         assert!(result.is_err(), "--payload should fail to parse");
+    }
+
+    #[test]
+    fn observe_parses_its_flags() {
+        let cli = Cli::try_parse_from([
+            "iii",
+            "observe",
+            "state::on-changed",
+            "--args",
+            r#"{"scope":"run"}"#,
+            "--filter",
+            r#"{"input.scope":{"$eq":"run"}}"#,
+            "--once",
+            "--timeout-ms",
+            "500",
+            "--engine",
+            "ws://127.0.0.1:4300",
+            "-n",
+            "dev",
+        ])
+        .expect("should parse observe with every flag");
+        assert_eq!(cli_usage_command_path(&cli), "observe");
+        match cli.command {
+            Some(Commands::Observe(args)) => {
+                assert_eq!(args.function_path, "state::on-changed");
+                assert_eq!(args.args, Some(serde_json::json!({ "scope": "run" })));
+                assert_eq!(
+                    args.filter,
+                    Some(serde_json::json!({ "input.scope": { "$eq": "run" } }))
+                );
+                assert!(args.once);
+                assert_eq!(args.timeout_ms, Some(500));
+                assert_eq!(args.engine.as_deref(), Some("ws://127.0.0.1:4300"));
+                assert_eq!(args.namespace.as_deref(), Some("dev"));
+            }
+            _ => panic!("expected Observe subcommand"),
+        }
+    }
+
+    #[test]
+    fn observe_without_flags_runs_until_stopped() {
+        let cli = Cli::try_parse_from(["iii", "observe", "cron::on-tick"])
+            .expect("should parse observe with a function path only");
+        match cli.command {
+            Some(Commands::Observe(args)) => {
+                assert_eq!(args.function_path, "cron::on-tick");
+                assert!(args.args.is_none() && args.filter.is_none());
+                assert!(!args.once);
+                assert_eq!(args.timeout_ms, None);
+                assert!(args.engine.is_none() && args.namespace.is_none());
+            }
+            _ => panic!("expected Observe subcommand"),
+        }
+    }
+
+    /// Each is refused by clap before anything connects, with its usage exit
+    /// code 2. `--address` and `--port` are deprecated on `call` and were never
+    /// offered here.
+    #[test]
+    fn observe_usage_errors_exit_2() {
+        for argv in [
+            &["iii", "observe"][..],
+            &["iii", "observe", "a::b", "--args", "{not json"],
+            &["iii", "observe", "a::b", "--filter", "[1]"],
+            &["iii", "observe", "a::b", "--port", "49134"],
+        ] {
+            let error = Cli::try_parse_from(argv).expect_err("should not parse");
+            assert_eq!(error.exit_code(), 2, "{argv:?}: {error}");
+        }
     }
 
     #[test]

@@ -326,18 +326,30 @@ fn resolve_endpoint(
     ))
 }
 
+/// The engine a CLI command talks to, read from the flags, `III_URL` and the
+/// working directory's compose file as [`resolve_endpoint`] orders them.
+/// `iii observe` resolves its engine here too, so both commands reach the same
+/// one.
+pub(crate) fn endpoint(
+    address: Option<&str>,
+    port: Option<u16>,
+    engine_flag: Option<&str>,
+) -> anyhow::Result<(String, u16)> {
+    let engine_url = std::env::var("III_URL").ok();
+    let compose_url = compose_file_engine_url()?;
+    resolve_endpoint(
+        address,
+        port,
+        engine_flag,
+        engine_url.as_deref(),
+        compose_url.as_deref(),
+    )
+}
+
 impl CallArgs {
     /// The engine this invocation talks to.
     fn endpoint(&self) -> anyhow::Result<(String, u16)> {
-        let engine_url = std::env::var("III_URL").ok();
-        let compose_url = compose_file_engine_url()?;
-        resolve_endpoint(
-            self.address.as_deref(),
-            self.port,
-            self.engine.as_deref(),
-            engine_url.as_deref(),
-            compose_url.as_deref(),
-        )
+        endpoint(self.address.as_deref(), self.port, self.engine.as_deref())
     }
 
     /// Warns once when the call used the superseded flags.
