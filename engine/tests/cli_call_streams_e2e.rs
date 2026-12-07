@@ -1108,6 +1108,9 @@ async fn observe_ends_on_time_while_calls_stream_in() {
                     let _ = sdk
                         .call(CallRequest::new("cli-streams::payload", json!({ "n": 1 })))
                         .await;
+                    // The call runs in this process and may never wait: without this the
+                    // callers hold every runtime thread and the deadline below never fires.
+                    tokio::task::yield_now().await;
                 }
             })
         })
