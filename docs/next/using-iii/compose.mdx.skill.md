@@ -551,6 +551,12 @@ the running one. An older release is installed only when you name it, and only f
 | `workers`      | Optional list of specs to move with the engine. By default, every `update` worker of a fresh check, by name, so each keeps the selector it declares. There is no singular `worker` field. |
 | `file`         | Optional. Only the file whose engine this daemon manages, by any path that leads to it, a symlink included.                                                                               |
 
+A worker named in `workers` still moves only forward. One that is not declared, whose status is
+`incompatible` or `unknown`, or that is named at a version below its locked one is refused with
+`INVALID_WORKER_SPEC`, and the message names each one; nothing starts. A range or tag that resolves
+below the locked version fails the update the same way, before anything restarts. To move a worker
+back, use `compose::update`.
+
 It answers `{ operation_id, status: "accepted", requested }` at once, and goes on through these
 phases:
 
@@ -570,7 +576,8 @@ phases:
 6. `verifying`: the new daemon brings the project up, then waits up to 120 seconds for every worker
    that was `ready` before the update and is not `incompatible`, with a `ready` event as each one
    connects. The 120 seconds start once the project is up; bringing it up may take up to 15 minutes.
-   A worker that exits with code 0 after it was ready passes, with a `stopped` event. One that
+   A worker that exits with code 0 after it connected to the new engine passes, with a `stopped`
+   event; one that exits before it connected fails the update, whatever it did before it. One that
    fails, or is not ready in time, fails the update. A worker that was already failed or stopped is
    not waited for.
 7. `complete`: `succeeded`, with `results` `{ engine: { from, to }, workers: [{ key, from, to }] }`.
@@ -601,15 +608,37 @@ them. The operation then sends `rolling-back` and ends `failed`, with the detail
 The guard rolls back a new binary that dies before it can, and stops one that hangs: one that does
 not start within 90 seconds, does not verify its workers in time, takes more than 15 minutes to
 bring its project up, or stops reporting progress for 60 seconds while it does. It stops a process
-only while it is still the daemon it watches, by its process id and start time. When nothing else
-will, it starts the old daemon itself.
+only while it is still the daemon it watches, by its process id and start time, and takes a daemon
+for gone only once two looks in a row saw it gone; a look that cannot tell counts as neither. After
+a rollback it starts the old daemon itself only when no supervisor runs it and nobody stopped it.
+Under systemd or launchd it starts nothing: it puts the old binary, file, and lock back and ends the
+update in its record, and the supervisor starts the old binary, or the daemon stays stopped.
 
 An unproven binary never stays, and nothing starts a daemon its operator stopped. A stop, by a
 signal or `compose::stop`, before the new engine verified its workers puts the old binary, file, and
 lock back, ends the update `failed` with
 `rolled back to <from>: the engine was stopped while the update was being checked`, and the daemon
 exits. Neither it nor the guard starts it again. A stop before the restart ends the update the same
-way, with `the engine was stopped before the update restarted it`.
+way, with `the engine was stopped before the update restarted it`. A second Ctrl+C, which ends the
+daemon at once, still counts as a stop: the first one already wrote it into the update's record.
+
+`kill -9` writes nothing, so it cannot be told from a crash, and counts as one: with no supervisor,
+the guard starts the old daemon again. During an update, stop the daemon with Ctrl+C, `kill`,
+`systemctl stop`, or `compose::stop`.
+
+If the old binary cannot be put back in place (a read-only directory, a full disk), the old engine
+starts from its saved copy, `engine-update/iii.old` in the project's state directory, which then
+stays; the update ends `failed` with that said after the reason. The next start runs the binary at
+the daemon's own path, which is still the new one: put the old one back by hand to keep it.
+
+The new binary keeps its deadlines in the record as wall-clock times: a clock set forward during the
+update ends it early, in a rollback, and one set back does not extend them. The guard keeps its own
+on a monotonic clock. If the guard itself dies and no supervisor runs the daemon, the update still
+ends at the next start: the new binary counts its attempt and goes on verifying, or rolls back past
+its attempts or its deadlines, and the old binary ends it as rolled back.
+
+The guard runs as `iii.old`, from the project's state directory: `iii ps` does not list it, and
+`iii kill --compose` does not stop it. It leaves once the update ends, or after 30 minutes.
 
 While the update runs, other project changes (`compose::add`, `update`, `remove`, `up`, `down`,
 `restart`, and `build`) are refused with `ENGINE_UPDATE_RUNNING`, and so is a second daemon started
@@ -624,16 +653,18 @@ file, and lock back, and ends the update `failed` with
 | `ENGINE_UP_TO_DATE`          | The daemon already runs that release.                                                                                                                                                                                                                                                                                    |
 | `ENGINE_VERSION_NOT_FOUND`   | No release has that version, or it is not a version.                                                                                                                                                                                                                                                                     |
 | `ENGINE_VERSION_UNSUPPORTED` | The release is older than the first that can update itself (0.28.0), so it could not finish the update after the restart.                                                                                                                                                                                                |
-| `ENGINE_RELEASE_UNAVAILABLE` | The releases could not be reached, or the release has no build with a checksum for this machine.                                                                                                                                                                                                                         |
+| `ENGINE_RELEASE_UNAVAILABLE` | The releases could not be reached, the release has no build with a checksum for this machine, or more releases were published than are read to find the latest: name the version.                                                                                                                                        |
 | `ENGINE_UPDATE_FAILED`       | The update ended before it restarted anything: the new binary failed its checks, the guard did not start, or a file could not be written. The daemon runs on as it was.                                                                                                                                                  |
 | `MUTATION_IN_PROGRESS`       | Another change to a project is running.                                                                                                                                                                                                                                                                                  |
 | `ENGINE_UPDATE_RUNNING`      | An engine update is already running, or another daemon is updating this project's engine.                                                                                                                                                                                                                                |
+| `INVALID_WORKER_SPEC`        | A worker named in `workers` that the update does not move: not declared, `incompatible`, `unknown`, or a move backwards.                                                                                                                                                                                                 |
 
 <Note>
   Under systemd, the guard must outlive the daemon's service. With `KillMode=process` it does. With
   another `KillMode`, the daemon starts the guard in a scope of its own with `systemd-run --scope`,
-  which a user unit can always do and a system unit only as root. When it cannot,
-  `compose::engine-check` answers `can_update: false`, with a reason that names the unit: add
+  which a user unit can always do and a system unit only as root. When it cannot, or `systemctl`
+  cannot answer for the unit (no bus), `compose::engine-check` answers `can_update: false`, with a
+  reason that names the unit, before anything is downloaded. For a `KillMode`: add
   `KillMode=process` to its `[Service]` section, run `systemctl daemon-reload` (with `--user` for a
   user unit), and restart it. Under a supervisor, a new binary that keeps crashing rolls back by
   itself on its fourth start.
