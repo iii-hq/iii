@@ -168,8 +168,10 @@ async fn latest_release_by_prefix_at(
     }
 
     // Fallback (monorepo edge case): list every release, page by page, and keep the highest
-    // published, final version tagged `{prefix}/v*`. The list is ordered by date, not version.
+    // published, final version tagged `{prefix}/v*`. The list is ordered by date, not version,
+    // so a list cut short could miss the highest: past the last page read it fails instead.
     let mut best: Option<Release> = None;
+    let mut read_all = false;
     for page in 1..=RELEASE_LIST_PAGES {
         let list_url = format!(
             "{base}/repos/{}/releases?per_page={RELEASE_LIST_PAGE_SIZE}&page={page}",
@@ -190,8 +192,17 @@ async fn latest_release_by_prefix_at(
         let last_page = releases.len() < RELEASE_LIST_PAGE_SIZE;
         best = highest_release(best.into_iter().chain(releases), prefix);
         if last_page {
+            read_all = true;
             break;
         }
+    }
+    if !read_all {
+        return Err(IiiGithubError::Registry(
+            RegistryError::ReleaseListTooLong {
+                binary: spec.name.to_string(),
+                read: RELEASE_LIST_PAGES * RELEASE_LIST_PAGE_SIZE,
+            },
+        ));
     }
     best.ok_or_else(|| {
         IiiGithubError::Registry(RegistryError::NoReleasesAvailable {
@@ -481,6 +492,54 @@ mod tests {
             .filter(|request| request.url.path() == "/repos/iii-hq/iii/releases")
             .count();
         assert_eq!(pages, 2, "a short page ends the list");
+    }
+
+    /// Every page full up to the last one read: the highest might be further on, so the
+    /// lookup fails rather than answer the best of what it read.
+    #[tokio::test]
+    async fn a_list_longer_than_the_pages_read_is_an_error_not_a_guess() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        let full: Vec<_> = (0..RELEASE_LIST_PAGE_SIZE)
+            .map(|n| {
+                serde_json::json!({"tag_name": format!("iii/v0.1.{n}"), "prerelease": false,
+                    "draft": false, "assets": []})
+            })
+            .collect();
+        Mock::given(matchers::path("/repos/iii-hq/iii/releases/latest"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(matchers::path("/repos/iii-hq/iii/releases"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(full))
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let error = latest_release_by_prefix_at(
+            &client,
+            &server.uri(),
+            &super::super::registry::SELF_SPEC,
+            "iii",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                IiiGithubError::Registry(RegistryError::ReleaseListTooLong { read, .. })
+                    if *read == RELEASE_LIST_PAGES * RELEASE_LIST_PAGE_SIZE
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("Name the version"), "{error}");
+        let pages = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/repos/iii-hq/iii/releases")
+            .count();
+        assert_eq!(pages, RELEASE_LIST_PAGES);
     }
 
     #[test]
