@@ -151,10 +151,15 @@ impl Admission {
             Ok(Err(_)) => return Ok(()),
             Err(_) => {
                 if self.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
-                    eprintln!(
-                        "Warning: stdout is not read fast enough; observations that wait {} s are dropped",
-                        ADMIT_WAIT.as_secs()
-                    );
+                    // Off the runtime: stderr is often the same unread pipe or
+                    // tty, and a blocked worker would hold up the deadline and
+                    // the signals. The exit does not wait for this thread.
+                    tokio::task::spawn_blocking(|| {
+                        eprintln!(
+                            "Warning: stdout is not read fast enough; observations that wait {} s are dropped",
+                            ADMIT_WAIT.as_secs()
+                        );
+                    });
                 }
                 return Err(iii_sdk::Error::Handler(
                     "iii observe dropped the observation: its stdout is not read fast enough"
@@ -173,6 +178,14 @@ impl Admission {
     fn close(&self) {
         *self.open.lock().unwrap_or_else(PoisonError::into_inner) = false;
     }
+}
+
+/// The cutoff on the way out: admission closes first, then the printer is
+/// told to stop. Closed here, not when the printer gets to `stop`, so a write
+/// in progress lets nothing in.
+fn cut_off(admission: &Admission, stop: tokio::sync::oneshot::Sender<()>) {
+    admission.close();
+    let _ = stop.send(());
 }
 
 /// Writes each observation to `out` as one line of compact JSON, flushed at
@@ -384,10 +397,8 @@ pub async fn run(args: &ObserveArgs) -> i32 {
 
     // The printer writes what the sink already accepted while the observer
     // goes, both within the grace: a write into a pipe nobody reads never
-    // returns, so the printer is aborted after it. Admission closes here, not
-    // when the printer gets to it, so a write in progress lets nothing in.
-    admission.close();
-    let _ = stop.send(());
+    // returns, so the printer is aborted after it.
+    cut_off(&admission, stop);
     let drain = async {
         if printer_done {
             None
@@ -467,7 +478,11 @@ mod tests {
         admission.admit(json!(0)).await.unwrap();
         for n in 1..=2 {
             let started = tokio::time::Instant::now();
-            assert!(admission.admit(json!(n)).await.is_err(), "{n}");
+            // A wait without a bound would leave paused time still: fail, not hang.
+            let admitted = tokio::time::timeout(ADMIT_WAIT * 2, admission.admit(json!(n)))
+                .await
+                .expect("the wait is bounded");
+            assert!(admitted.is_err(), "{n}");
             assert_eq!(started.elapsed(), ADMIT_WAIT, "{n}");
         }
         assert_eq!(admission.dropped.load(Ordering::Relaxed), 2);
@@ -494,8 +509,7 @@ mod tests {
         let mut first = [0u8; 1];
         reader.read_exact(&mut first).await.unwrap();
         admission.admit(json!({ "n": 1 })).await.unwrap();
-        admission.close();
-        stop.send(()).unwrap();
+        cut_off(&admission, stop);
         admission.admit(json!({ "n": 2 })).await.unwrap();
 
         let mut rest = Vec::new();
