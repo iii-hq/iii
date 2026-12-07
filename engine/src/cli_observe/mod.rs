@@ -174,6 +174,9 @@ const ADMIT_WAIT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 struct Admission {
     queue: tokio::sync::mpsc::Sender<Value>,
+    /// One permit per delivery that may wait for room: as many as the queue
+    /// holds. The bound is the command's own, whatever the engine's timeout.
+    waiting: Arc<tokio::sync::Semaphore>,
     /// Shut by [`Self::close`]. Held while a delivery enters the queue, so
     /// none enters once `close` returned.
     open: Arc<Mutex<bool>>,
@@ -186,6 +189,7 @@ impl Admission {
         let (queue, observations) = tokio::sync::mpsc::channel(capacity);
         let admission = Self {
             queue,
+            waiting: Arc::new(tokio::sync::Semaphore::new(capacity)),
             open: Arc::new(Mutex::new(true)),
             dropped: Arc::default(),
             notices,
@@ -194,17 +198,24 @@ impl Admission {
     }
 
     /// Queues one observation for the printer. One that finds no room within
-    /// [`ADMIT_WAIT`] is dropped and fails, so the engine counts it; the first
+    /// [`ADMIT_WAIT`], or finds as many deliveries already waiting as the
+    /// queue holds, is dropped and fails, so the engine counts it; the first
     /// drop is said on stderr. After [`Self::close`] it is let go.
     async fn admit(&self, observation: Value) -> Result<(), iii_sdk::Error> {
-        let permit = match tokio::time::timeout(ADMIT_WAIT, self.queue.reserve()).await {
-            Ok(Ok(permit)) => permit,
+        let room = match self.waiting.try_acquire() {
+            Ok(_waiting) => tokio::time::timeout(ADMIT_WAIT, self.queue.reserve())
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        let permit = match room {
+            Some(Ok(permit)) => permit,
             // The printer is done: the command is ending.
-            Ok(Err(_)) => return Ok(()),
-            Err(_) => {
+            Some(Err(_)) => return Ok(()),
+            None => {
                 if self.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
                     self.notices.say(format!(
-                        "Warning: stdout is not read fast enough; observations that wait {} s are dropped",
+                        "Warning: stdout is not read fast enough; observations that wait {} s, or find too many waiting, are dropped",
                         ADMIT_WAIT.as_secs()
                     ));
                 }
@@ -589,6 +600,27 @@ mod tests {
             assert!(admitted.is_err(), "{n}");
             assert_eq!(started.elapsed(), ADMIT_WAIT, "{n}");
         }
+        assert_eq!(admission.dropped.load(Ordering::Relaxed), 2);
+    }
+
+    /// However soon the engine frees a slot, no more deliveries wait than the
+    /// queue holds: the next one is dropped at once.
+    #[tokio::test(start_paused = true)]
+    async fn no_more_deliveries_wait_than_the_queue_holds() {
+        let (admission, _observations) = Admission::new(1, quiet());
+        admission.admit(json!(0)).await.unwrap();
+        let waiter = tokio::spawn({
+            let admission = admission.clone();
+            async move { admission.admit(json!(1)).await }
+        });
+        tokio::task::yield_now().await;
+
+        let started = tokio::time::Instant::now();
+        assert!(admission.admit(json!(2)).await.is_err());
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        assert!(waiter.await.unwrap().is_err());
+        assert_eq!(started.elapsed(), ADMIT_WAIT);
         assert_eq!(admission.dropped.load(Ordering::Relaxed), 2);
     }
 
