@@ -1070,7 +1070,9 @@ async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
     std::fs::write(case.path("slow-on"), format!("{OLD}\n6\n")).unwrap();
     let waiting = case.path("slow-on.waiting");
     let _ = std::fs::remove_file(&waiting);
-    let restart = case.call("compose::restart", json!({ "container": "api" }));
+    // `compose::status` answers before the daemon registers the change functions, which come
+    // once the project is up.
+    let restart = case.call_registered("compose::restart", json!({ "container": "api" }));
     let refused = async {
         // Once `api` waits on its restart, the restart holds the project's mutation lock until
         // it connects. (`compose::status` waits for the restart too, so it cannot tell.)
