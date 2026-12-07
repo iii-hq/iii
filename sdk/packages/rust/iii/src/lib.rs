@@ -8,6 +8,7 @@ pub mod error;
 #[cfg(test)]
 #[path = "../../../../../crates/iii-filter/tests/support/gen.rs"]
 mod filter_gen;
+pub mod fx;
 pub mod helpers;
 pub mod hooks;
 pub mod iii;
