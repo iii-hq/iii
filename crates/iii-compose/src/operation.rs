@@ -62,13 +62,13 @@ pub(crate) fn downloads() -> Option<Arc<Operation>> {
 
 /// Lets one `downloading` event through per [`DOWNLOAD_EVENT_INTERVAL`].
 #[derive(Debug, Default)]
-pub(crate) struct DownloadThrottle {
+struct DownloadThrottle {
     last: Option<Instant>,
 }
 
 impl DownloadThrottle {
     /// Whether an event at `now` goes out; one that does starts the next interval.
-    pub(crate) fn admit(&mut self, now: Instant) -> bool {
+    fn admit(&mut self, now: Instant) -> bool {
         if self
             .last
             .is_some_and(|last| now.saturating_duration_since(last) < DOWNLOAD_EVENT_INTERVAL)
@@ -76,6 +76,40 @@ impl DownloadThrottle {
             return false;
         }
         self.last = Some(now);
+        true
+    }
+}
+
+/// What one artifact's download sent its operation, across every attempt at it.
+///
+/// A retry counts its bytes from 0 again, but a caller drawing a bar must never see it go back:
+/// nothing at or below the highest `current` sent goes out again, the start of a retry
+/// included.
+#[derive(Debug, Default)]
+pub(crate) struct DownloadReport {
+    throttle: DownloadThrottle,
+    sent: Option<(u64, Option<u64>)>,
+}
+
+impl DownloadReport {
+    /// Whether `(current, total)`, seen at `now`, goes out: above what was sent, and once per
+    /// [`DOWNLOAD_EVENT_INTERVAL`].
+    pub(crate) fn admit(&mut self, current: u64, total: Option<u64>, now: Instant) -> bool {
+        if self.sent.is_some_and(|(sent, _)| current <= sent) || !self.throttle.admit(now) {
+            return false;
+        }
+        self.sent = Some((current, total));
+        true
+    }
+
+    /// Whether the last event, `downloaded` of `downloaded`, still has to go out: not when the
+    /// last chunk already said exactly that.
+    pub(crate) fn finish(&mut self, downloaded: u64) -> bool {
+        let last = (downloaded, Some(downloaded));
+        if self.sent == Some(last) {
+            return false;
+        }
+        self.sent = Some(last);
         true
     }
 }
@@ -398,6 +432,11 @@ impl Operation {
     ) {
         let event = {
             let mut state = self.state.write().await;
+            // Nothing follows the terminal event: a late download or warning would land after
+            // the stream its subscribers read has ended, under a sequence they never see.
+            if state.status != OperationStatus::Running {
+                return;
+            }
             state.phase = phase.into();
             state.sequence += 1;
             let event = ProgressEvent {
@@ -611,6 +650,70 @@ mod tests {
         assert!(throttle.admit(start + DOWNLOAD_EVENT_INTERVAL));
         assert!(!throttle.admit(start + Duration::from_millis(400)));
         assert!(throttle.admit(start + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn a_retried_download_never_reports_fewer_bytes_than_it_already_did() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut report = DownloadReport::default();
+        assert!(
+            report.admit(0, Some(100), at(0)),
+            "the first start goes out"
+        );
+        assert!(report.admit(80, Some(100), at(300)));
+        // The retry starts again from 0, and counts up through what was already sent.
+        assert!(
+            !report.admit(0, Some(100), at(900)),
+            "a retry's start does not"
+        );
+        assert!(!report.admit(40, Some(100), at(1200)));
+        assert!(
+            !report.admit(80, Some(100), at(1500)),
+            "nor the same count again"
+        );
+        assert!(report.admit(90, Some(100), at(1800)));
+        assert!(report.finish(100), "the last event goes out once");
+        assert!(!report.finish(100));
+    }
+
+    #[test]
+    fn the_last_event_is_not_sent_twice() {
+        let start = Instant::now();
+        let mut report = DownloadReport::default();
+        assert!(report.admit(0, Some(100), start));
+        assert!(report.admit(100, Some(100), start + DOWNLOAD_EVENT_INTERVAL));
+        assert!(
+            !report.finish(100),
+            "the last chunk already said 100 of 100"
+        );
+
+        // An empty body: its start is already its end.
+        let mut empty = DownloadReport::default();
+        assert!(empty.admit(0, Some(0), start));
+        assert!(!empty.finish(0));
+
+        // Without a length, the last chunk did not say the total: the last event does.
+        let mut unsized_body = DownloadReport::default();
+        assert!(unsized_body.admit(0, None, start));
+        assert!(unsized_body.admit(100, None, start + DOWNLOAD_EVENT_INTERVAL));
+        assert!(unsized_body.finish(100));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_emitted_after_the_terminal_event() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = OperationManager::new(&client).create(1).await;
+        operation
+            .finish(OperationStatus::Succeeded, "done".to_string())
+            .await;
+        let finished = operation.snapshot().await.last_sequence;
+        operation.emit_download("api", 10, Some(10)).await;
+        operation.emit(None, "warning", "late").await;
+        let snapshot = operation.snapshot().await;
+        assert_eq!(snapshot.last_sequence, finished);
+        assert_eq!(snapshot.phase, "complete");
+        client.shutdown_async().await;
     }
 
     #[tokio::test]

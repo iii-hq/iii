@@ -2410,6 +2410,8 @@ async fn download_and_extract(
         .map_err(|err| download_error(container, &artifact.url, &err.to_string()))?;
 
     let mut attempt = 1;
+    // One for every attempt: a retry must not take the operation's bytes back.
+    let mut report = crate::operation::DownloadReport::default();
     let iii_registry::artifact::Fetched {
         bytes,
         sha256: digest,
@@ -2417,7 +2419,15 @@ async fn download_and_extract(
     } = loop {
         // On the heap: with its progress events, a fetch is too big to sit inline in every
         // mutation's future.
-        match Box::pin(fetch_artifact(&client, container, &artifact.url, &auth)).await {
+        match Box::pin(fetch_artifact(
+            &client,
+            container,
+            &artifact.url,
+            &auth,
+            &mut report,
+        ))
+        .await
+        {
             Ok(fetched) => break fetched,
             Err(failure) if failure.retry && attempt < DOWNLOAD_ATTEMPTS => {
                 attempt += 1;
@@ -2451,9 +2461,6 @@ async fn download_and_extract(
         });
     }
     crate::report::download_finished(container, downloaded);
-    if let Some(operation) = crate::operation::downloads() {
-        Box::pin(operation.emit_download(container, downloaded, Some(downloaded))).await;
-    }
 
     let install_dir = install_dir.to_path_buf();
     let archive_sha256 = archive_sha256.to_string();
@@ -2461,7 +2468,15 @@ async fn download_and_extract(
         let _lock = lock;
         extract_and_publish(bytes, &install_dir, &archive_sha256, &cancel)
     })
-    .await
+    .await?;
+    // Sent once the cache lock is released: a slow engine must not hold every other download of
+    // this package waiting on the event.
+    if let Some(operation) = crate::operation::downloads()
+        && report.finish(downloaded)
+    {
+        Box::pin(operation.emit_download(container, downloaded, Some(downloaded))).await;
+    }
+    Ok(())
 }
 
 /// The client artefact fetches go through: see [`iii_registry::artifact::download_client`].
@@ -2472,20 +2487,21 @@ fn artifact_client(ci: bool) -> reqwest::Result<iii_registry::http::Client> {
 /// One GET of an artefact for `container`, its progress reported as it arrives: see
 /// [`iii_registry::artifact::fetch`]. The console draws every chunk. The operation of this task
 /// (see [`crate::operation::reporting_downloads`]) gets a `downloading` event when the answer
-/// arrives and then at most one per [`crate::operation::DOWNLOAD_EVENT_INTERVAL`]; the caller
-/// sends the last one once the digest matched.
+/// arrives and then at most one per [`crate::operation::DOWNLOAD_EVENT_INTERVAL`], never at or
+/// below what `report` says an earlier attempt sent; the caller sends the last one once the
+/// archive is in place.
 async fn fetch_artifact(
     client: &iii_registry::http::Client,
     container: &str,
     url: &str,
     auth: &RegistryAuth,
+    report: &mut crate::operation::DownloadReport,
 ) -> std::result::Result<iii_registry::artifact::Fetched, iii_registry::artifact::FetchFailure> {
     let operation = crate::operation::downloads();
     let reporting = operation.is_some();
     // The fetch reports from a plain callback, so its events go out from beside it, in order.
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     let fetch = async move {
-        let mut throttle = crate::operation::DownloadThrottle::default();
         let mut total = None;
         let fetched = iii_registry::artifact::fetch(
             client,
@@ -2504,7 +2520,7 @@ async fn fetch_artifact(
                         downloaded
                     }
                 };
-                if reporting && throttle.admit(std::time::Instant::now()) {
+                if reporting && report.admit(current, total, std::time::Instant::now()) {
                     let _ = events.send((current, total));
                 }
             },
@@ -2991,9 +3007,15 @@ mod tests {
 
         for ci in [true, false] {
             let client = artifact_client(ci).unwrap();
-            fetch_artifact(&client, "shell", &url, &RegistryAuth::default())
-                .await
-                .unwrap();
+            fetch_artifact(
+                &client,
+                "shell",
+                &url,
+                &RegistryAuth::default(),
+                &mut crate::operation::DownloadReport::default(),
+            )
+            .await
+            .unwrap();
         }
 
         let requests = server.received_requests().await.unwrap();
@@ -3064,13 +3086,42 @@ mod tests {
     /// A host that answers every request with `body`, its length announced, in `parts` writes
     /// `pause` apart: an artefact that takes a while to arrive.
     async fn trickling(body: Vec<u8>, parts: usize, pause: Duration) -> String {
+        serving(
+            body,
+            Trickle {
+                parts,
+                pause,
+                announce_length: true,
+                first_answer_ends_after: None,
+            },
+        )
+        .await
+    }
+
+    /// How [`serving`] sends its body.
+    struct Trickle {
+        parts: usize,
+        pause: Duration,
+        /// Whether the answer carries a `Content-Length`. Without one, the body ends when the
+        /// connection closes.
+        announce_length: bool,
+        /// The first answer closes the connection after this many bytes of the body, as a host
+        /// that drops a download half way does. Every later one sends all of it.
+        first_answer_ends_after: Option<usize>,
+    }
+
+    async fn serving(body: Vec<u8>, trickle: Trickle) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let trickle = Arc::new(trickle);
+        let answers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let body = body.clone();
+                let trickle = Arc::clone(&trickle);
+                let answer = answers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0_u8; 4096];
@@ -3080,23 +3131,75 @@ mod tests {
                             Ok(read) => request.extend_from_slice(&buffer[..read]),
                         }
                     }
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
+                    let length = if trickle.announce_length {
+                        format!("Content-Length: {}\r\n", body.len())
+                    } else {
+                        String::new()
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n");
                     if stream.write_all(head.as_bytes()).await.is_err() {
                         return;
                     }
-                    for part in body.chunks(body.len().div_ceil(parts)) {
+                    let sent = match trickle.first_answer_ends_after {
+                        Some(cut) if answer == 0 => &body[..cut],
+                        _ => &body[..],
+                    };
+                    for part in sent.chunks(body.len().div_ceil(trickle.parts)) {
                         if stream.write_all(part).await.is_err() || stream.flush().await.is_err() {
                             return;
                         }
-                        tokio::time::sleep(pause).await;
+                        tokio::time::sleep(trickle.pause).await;
                     }
                 });
             }
         });
         format!("http://{address}/artifact")
+    }
+
+    /// A lock entry for `archive`, served at `url`.
+    fn served_package(archive: &[u8], url: String) -> ResolvedPackage {
+        ResolvedPackage {
+            name: "kanban".to_string(),
+            alias_of: None,
+            registry: DEFAULT_REGISTRY.to_string(),
+            version: "1.0.0".to_string(),
+            kind: "binary".to_string(),
+            artifacts: BTreeMap::from([(
+                host_target().to_string(),
+                RegistryArtifact {
+                    sha256: hex::encode(Sha256::digest(archive)),
+                    url,
+                },
+            )]),
+            default_config: None,
+        }
+    }
+
+    /// The `downloading` events of installing `resolved` into an empty cache.
+    async fn download_events(resolved: &ResolvedPackage) -> Vec<crate::operation::ProgressEvent> {
+        let client = iii_sdk::IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = crate::operation::OperationManager::new(&client)
+            .create(1)
+            .await;
+        let subscription = operation.subscribe();
+        let cache = tempfile::tempdir().unwrap();
+        let installed = crate::operation::reporting_downloads(
+            Some(Arc::clone(&operation)),
+            install_resolved("kanban", resolved, cache.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed.status, InstallStatus::Downloaded);
+        let events = downloads_of(&operation, subscription).await;
+        client.shutdown_async().await;
+        events
+    }
+
+    /// Two events in a row that say the same, as a last event sent twice would.
+    fn repeated(events: &[crate::operation::ProgressEvent]) -> bool {
+        events
+            .windows(2)
+            .any(|pair| (pair[0].current, pair[0].total) == (pair[1].current, pair[1].total))
     }
 
     /// The `downloading` events `operation` sent, once it is finished.
@@ -3123,21 +3226,7 @@ mod tests {
         let archive = executable_archive(&noise(256 * 1024));
         let length = archive.len() as u64;
         let url = trickling(archive.clone(), 16, Duration::from_millis(60)).await;
-        let resolved = ResolvedPackage {
-            name: "kanban".to_string(),
-            alias_of: None,
-            registry: DEFAULT_REGISTRY.to_string(),
-            version: "1.0.0".to_string(),
-            kind: "binary".to_string(),
-            artifacts: BTreeMap::from([(
-                host_target().to_string(),
-                RegistryArtifact {
-                    sha256: hex::encode(Sha256::digest(&archive)),
-                    url,
-                },
-            )]),
-            default_config: None,
-        };
+        let resolved = served_package(&archive, url);
         let client = iii_sdk::IIIClient::new("ws://127.0.0.1:1/ws");
         let operation = crate::operation::OperationManager::new(&client)
             .create(1)
@@ -3179,6 +3268,7 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].current <= pair[1].current)
         );
+        assert!(!repeated(&events), "{events:#?}");
         // The answer, then one per 250 ms at most while the bytes arrive, then the last one.
         let most = 2 + (took.as_millis() / 250) as usize;
         assert!(
@@ -3187,6 +3277,97 @@ mod tests {
             events.len()
         );
         client.shutdown_async().await;
+    }
+
+    #[tokio::test]
+    async fn the_last_chunk_and_the_last_event_say_every_byte_arrived_once() {
+        // Two small writes, the second well past the interval: the chunk that ends the body
+        // passes the throttle with every byte, and the last event must not say it again.
+        let archive = executable_archive(&noise(4 * 1024));
+        let length = archive.len() as u64;
+        let url = serving(
+            archive.clone(),
+            Trickle {
+                parts: 2,
+                pause: Duration::from_millis(400),
+                announce_length: true,
+                first_answer_ends_after: None,
+            },
+        )
+        .await;
+        let events = download_events(&served_package(&archive, url)).await;
+        let said = events
+            .iter()
+            .map(|event| (event.current, event.total))
+            .collect::<Vec<_>>();
+        assert_eq!(said.last(), Some(&(Some(length), Some(length))));
+        assert_eq!(
+            said.iter()
+                .filter(|said| **said == (Some(length), Some(length)))
+                .count(),
+            1,
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_without_a_length_says_its_total_only_at_the_end() {
+        let archive = executable_archive(&noise(128 * 1024));
+        let length = archive.len() as u64;
+        let url = serving(
+            archive.clone(),
+            Trickle {
+                parts: 6,
+                pause: Duration::from_millis(100),
+                announce_length: false,
+                first_answer_ends_after: None,
+            },
+        )
+        .await;
+        let events = download_events(&served_package(&archive, url)).await;
+
+        let (last, arriving) = events.split_last().expect("events");
+        assert!(arriving.len() >= 2, "{events:#?}");
+        assert!(
+            arriving.iter().all(|event| event.total.is_none()),
+            "no length while it arrives: {events:#?}"
+        );
+        assert_eq!((last.current, last.total), (Some(length), Some(length)));
+        assert!(!repeated(&events), "{events:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_retried_download_never_takes_its_bytes_back() {
+        // The first answer stops at 3/4 of the body, slowly enough for events to report most of
+        // it; the retry then counts from 0 again.
+        let archive = executable_archive(&noise(256 * 1024));
+        let length = archive.len() as u64;
+        let url = serving(
+            archive.clone(),
+            Trickle {
+                parts: 8,
+                pause: Duration::from_millis(80),
+                announce_length: true,
+                first_answer_ends_after: Some(archive.len() * 3 / 4),
+            },
+        )
+        .await;
+        let events = download_events(&served_package(&archive, url)).await;
+
+        let currents = events
+            .iter()
+            .filter_map(|event| event.current)
+            .collect::<Vec<_>>();
+        assert!(
+            currents.iter().any(|current| *current > length / 2),
+            "the first attempt reported most of the body: {currents:?}"
+        );
+        assert!(
+            currents.windows(2).all(|pair| pair[0] < pair[1]),
+            "every event says more than the one before: {currents:?}"
+        );
+        assert_eq!(currents.first(), Some(&0), "one start, the first attempt's");
+        assert_eq!(currents.last(), Some(&length));
     }
 
     #[test]
