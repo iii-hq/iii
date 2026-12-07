@@ -43,8 +43,12 @@ type: "reference"
   [How compose::add edits a project](/next/understanding-iii/compose#how-composeadd-edits-a-project).
 
   - An `add`, `update`, or `remove` that changes nothing now ends its operation with the line that
-    says so, such as `every requested worker was already declared; nothing changed`, as `iii call`
-    already showed it. `up`, `down`, and `restart` end as before.
+    says so, as `iii call` already showed it:
+    `every requested worker was already declared; nothing changed` for `add`,
+    `everything already up to date` for `update`, and
+    `no requested worker was declared; nothing changed` for `remove`. Before, a client following
+    the operation read the success line, such as `all requested workers are ready`. `up`, `down`,
+    and `restart` end as before.
 </Update>
 
 <Update label="0.27.1" description="December 2026">

@@ -533,3 +533,75 @@ async fn a_cancelled_add_rolls_back_the_workers_it_started() {
 
     daemon.shutdown().await;
 }
+
+/// `add b c` where both wait for `a`, which runs, and `c`, required, fails beside `b`: the add
+/// fails and rolls back `b`, which it started, but not `a`, which ran before it.
+#[tokio::test]
+async fn a_rollback_leaves_running_the_dependencies_the_add_did_not_start() {
+    use crate::operation::OperationStatus;
+    use crate::state::ChildStatus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let cache = tempfile::tempdir().unwrap();
+    let registry = MockServer::start().await;
+    let daemon = daemon_on_pid_engine(&root, "add-rollback-dependency").await;
+    for key in ["a", "b", "c"] {
+        std::fs::create_dir(root.join(key)).unwrap();
+    }
+    let path = root.join("worker-compose.yaml");
+    let dir_name = root.display();
+    std::fs::write(
+        &path,
+        format!(
+            "startup_timeout: 30s\nstop_timeout: 100ms\ncontainers:\n  a:\n    worker: path://./a\n    scripts:\n      run: echo $$$$ > {dir_name}/a/pid; exec sleep 60\n  b:\n    worker: path://./b\n    start_after: [a]\n    scripts:\n      run: echo $$$$ > {dir_name}/b/spawned; cp {dir_name}/b/spawned {dir_name}/b/pid; exec sleep 60\n  c:\n    worker: path://./c\n    required: true\n    start_after: [a]\n    scripts:\n      run: if [ -e {dir_name}/crash ]; then exit 3; fi; echo $$$$ > {dir_name}/c/pid; exec sleep 60\n"
+        ),
+    )
+    .unwrap();
+    let up = crate::state::TEST_PACKAGE_CACHE
+        .scope(
+            cache.path().to_path_buf(),
+            daemon.up(Some(&path), None, "first-up".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status, crate::lifecycle::OpStatus::Ok);
+    for container in ["b", "c"] {
+        let down = daemon
+            .down(Some(&path), Some(container), format!("stop-{container}"))
+            .await
+            .unwrap();
+        assert_eq!(down.status, crate::lifecycle::OpStatus::Ok);
+    }
+    std::fs::remove_file(root.join("b/spawned")).unwrap();
+    let a_pid = std::fs::read_to_string(root.join("a/pid")).unwrap();
+    assert!(runs(&root.join("a/pid")));
+    let declared = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(root.join("crash"), "").unwrap();
+
+    let (outcome, end) = add(
+        &daemon,
+        &path,
+        cache.path(),
+        &registry.uri(),
+        &["./b", "./c"],
+    )
+    .await;
+    let outcome = outcome.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), declared);
+    assert!(outcome.is_failed());
+    assert_eq!(end.status, OperationStatus::Failed);
+    assert_eq!(state(&daemon, &path, "c").await, Some(ChildStatus::Failed));
+    assert!(root.join("b/spawned").exists(), "b started beside c");
+    assert!(!runs(&root.join("b/spawned")), "b was rolled back");
+    assert_ne!(state(&daemon, &path, "b").await, Some(ChildStatus::Ready));
+    assert_eq!(
+        std::fs::read_to_string(root.join("a/pid")).unwrap(),
+        a_pid,
+        "a was not restarted"
+    );
+    assert!(runs(&root.join("a/pid")), "a still runs");
+    assert_eq!(state(&daemon, &path, "a").await, Some(ChildStatus::Ready));
+
+    daemon.shutdown().await;
+}

@@ -2514,11 +2514,23 @@ impl Daemon {
         requested: &[String],
         version: Option<String>,
     ) -> Result<Option<MutationOutcome>> {
-        let loaded = self.loaded_project(path).await;
+        let cancelled = || ComposeError::OperationCancelled {
+            operation_id: operation_id.to_string(),
+        };
+        // Waited through: `is_running` waits for the project, which a crash restart holds until
+        // it ends, and a cancel of the add should not wait for that.
+        let shutdown = self.cancellation(operation_id);
+        let loaded = shutdown
+            .run(self.loaded_project(path))
+            .await
+            .ok_or_else(cancelled)?;
         let mut not_running = Vec::new();
         for key in requested {
             let running = match &loaded {
-                Some(project) => project.is_running(key).await,
+                Some(project) => shutdown
+                    .run(project.is_running(key))
+                    .await
+                    .ok_or_else(cancelled)?,
                 None => false,
             };
             if !running && !not_running.contains(key) {
@@ -2535,10 +2547,6 @@ impl Daemon {
             ),
             false,
         );
-        let cancelled = || ComposeError::OperationCancelled {
-            operation_id: operation_id.to_string(),
-        };
-        let shutdown = self.cancellation(operation_id);
         // The preparation `compose::up container=<key>` makes, the whole file's: its packages, its
         // sandbox migration and adapter, and the lock the loaded project holds. The add has just
         // resolved and installed the whole file's packages too, so a broken one failed it already.
