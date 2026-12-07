@@ -2415,7 +2415,9 @@ async fn download_and_extract(
         sha256: digest,
         downloaded,
     } = loop {
-        match fetch_artifact(&client, container, &artifact.url, &auth).await {
+        // On the heap: with its progress events, a fetch is too big to sit inline in every
+        // mutation's future.
+        match Box::pin(fetch_artifact(&client, container, &artifact.url, &auth)).await {
             Ok(fetched) => break fetched,
             Err(failure) if failure.retry && attempt < DOWNLOAD_ATTEMPTS => {
                 attempt += 1;
@@ -2449,6 +2451,9 @@ async fn download_and_extract(
         });
     }
     crate::report::download_finished(container, downloaded);
+    if let Some(operation) = crate::operation::downloads() {
+        Box::pin(operation.emit_download(container, downloaded, Some(downloaded))).await;
+    }
 
     let install_dir = install_dir.to_path_buf();
     let archive_sha256 = archive_sha256.to_string();
@@ -2465,22 +2470,58 @@ fn artifact_client(ci: bool) -> reqwest::Result<iii_registry::http::Client> {
 }
 
 /// One GET of an artefact for `container`, its progress reported as it arrives: see
-/// [`iii_registry::artifact::fetch`].
+/// [`iii_registry::artifact::fetch`]. The console draws every chunk. The operation of this task
+/// (see [`crate::operation::reporting_downloads`]) gets a `downloading` event when the answer
+/// arrives and then at most one per [`crate::operation::DOWNLOAD_EVENT_INTERVAL`]; the caller
+/// sends the last one once the digest matched.
 async fn fetch_artifact(
     client: &iii_registry::http::Client,
     container: &str,
     url: &str,
     auth: &RegistryAuth,
 ) -> std::result::Result<iii_registry::artifact::Fetched, iii_registry::artifact::FetchFailure> {
-    iii_registry::artifact::fetch(client, url, auth, DOWNLOAD_HEADERS_TIMEOUT, |progress| {
-        match progress {
-            FetchProgress::Started(length) => crate::report::download_started(container, length),
-            FetchProgress::Received(downloaded) => {
-                crate::report::download_progress(container, downloaded)
+    let operation = crate::operation::downloads();
+    let reporting = operation.is_some();
+    // The fetch reports from a plain callback, so its events go out from beside it, in order.
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let fetch = async move {
+        let mut throttle = crate::operation::DownloadThrottle::default();
+        let mut total = None;
+        let fetched = iii_registry::artifact::fetch(
+            client,
+            url,
+            auth,
+            DOWNLOAD_HEADERS_TIMEOUT,
+            |progress| {
+                let current = match progress {
+                    FetchProgress::Started(length) => {
+                        crate::report::download_started(container, length);
+                        total = length;
+                        0
+                    }
+                    FetchProgress::Received(downloaded) => {
+                        crate::report::download_progress(container, downloaded);
+                        downloaded
+                    }
+                };
+                if reporting && throttle.admit(std::time::Instant::now()) {
+                    let _ = events.send((current, total));
+                }
+            },
+        )
+        .await;
+        // Ends the forwarding below once it sent what is queued.
+        drop(events);
+        fetched
+    };
+    let forward = async {
+        while let Some((current, total)) = received.recv().await {
+            if let Some(operation) = &operation {
+                operation.emit_download(container, current, total).await;
             }
         }
-    })
-    .await
+    };
+    tokio::join!(fetch, forward).0
 }
 
 /// Checks between chunks of one large archive entry, not only between files.
@@ -3005,6 +3046,147 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(artifact_requests(&server).await, 1);
+    }
+
+    /// Bytes gzip cannot shrink, so an archive of them is about as long as they are.
+    fn noise(length: usize) -> Vec<u8> {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        (0..length)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// A host that answers every request with `body`, its length announced, in `parts` writes
+    /// `pause` apart: an artefact that takes a while to arrive.
+    async fn trickling(body: Vec<u8>, parts: usize, pause: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                        match stream.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if stream.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for part in body.chunks(body.len().div_ceil(parts)) {
+                        if stream.write_all(part).await.is_err() || stream.flush().await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(pause).await;
+                    }
+                });
+            }
+        });
+        format!("http://{address}/artifact")
+    }
+
+    /// The `downloading` events `operation` sent, once it is finished.
+    async fn downloads_of(
+        operation: &crate::operation::Operation,
+        mut subscription: crate::operation::Subscription,
+    ) -> Vec<crate::operation::ProgressEvent> {
+        operation
+            .finish(crate::operation::OperationStatus::Succeeded, "done")
+            .await;
+        let mut events = Vec::new();
+        while let Some(delivery) = subscription.recv().await {
+            if let crate::operation::Delivery::Event(event) = delivery
+                && event.phase == crate::operation::DOWNLOADING_PHASE
+            {
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn a_download_reports_its_bytes_to_its_operation_at_most_every_250ms() {
+        let archive = executable_archive(&noise(256 * 1024));
+        let length = archive.len() as u64;
+        let url = trickling(archive.clone(), 16, Duration::from_millis(60)).await;
+        let resolved = ResolvedPackage {
+            name: "kanban".to_string(),
+            alias_of: None,
+            registry: DEFAULT_REGISTRY.to_string(),
+            version: "1.0.0".to_string(),
+            kind: "binary".to_string(),
+            artifacts: BTreeMap::from([(
+                host_target().to_string(),
+                RegistryArtifact {
+                    sha256: hex::encode(Sha256::digest(&archive)),
+                    url,
+                },
+            )]),
+            default_config: None,
+        };
+        let client = iii_sdk::IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = crate::operation::OperationManager::new(&client)
+            .create(1)
+            .await;
+        let subscription = operation.subscribe();
+        let cache = tempfile::tempdir().unwrap();
+        let install = || {
+            crate::operation::reporting_downloads(
+                Some(Arc::clone(&operation)),
+                install_resolved("kanban", &resolved, cache.path()),
+            )
+        };
+
+        let began = std::time::Instant::now();
+        let installed = install().await.unwrap();
+        let took = began.elapsed();
+        assert_eq!(installed.status, InstallStatus::Downloaded);
+        // A cache hit downloads nothing, so it says nothing.
+        assert_eq!(install().await.unwrap().status, InstallStatus::Cached);
+        let events = downloads_of(&operation, subscription).await;
+
+        assert!(
+            events
+                .iter()
+                .all(|event| event.container.as_deref() == Some("kanban")
+                    && event.detail == "Downloading kanban"
+                    && event.total == Some(length)
+                    && !event.terminal),
+            "{events:#?}"
+        );
+        assert_eq!(events.first().and_then(|event| event.current), Some(0));
+        assert_eq!(
+            events.last().and_then(|event| event.current),
+            Some(length),
+            "the last one says every byte arrived"
+        );
+        assert!(
+            events
+                .windows(2)
+                .all(|pair| pair[0].current <= pair[1].current)
+        );
+        // The answer, then one per 250 ms at most while the bytes arrive, then the last one.
+        let most = 2 + (took.as_millis() / 250) as usize;
+        assert!(
+            (3..=most).contains(&events.len()),
+            "{} events in {took:?}: {events:#?}",
+            events.len()
+        );
+        client.shutdown_async().await;
     }
 
     #[test]

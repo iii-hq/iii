@@ -16,7 +16,7 @@ use std::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use iii_sdk::{
@@ -30,6 +30,55 @@ use tokio::sync::{RwLock, mpsc, watch};
 /// `input.operation_id` to follow one operation and on `input.terminal` for
 /// its final success or failure.
 pub const PROGRESS_FUNCTION_ID: &str = "compose::on-operation-progress";
+
+/// The phase of a registry artifact's download: `current` bytes of `total` (absent when the
+/// server sent no length), per container.
+pub const DOWNLOADING_PHASE: &str = "downloading";
+
+/// The least time between two `downloading` events of one container. The last one, where
+/// `current` equals `total`, is sent whatever the time.
+pub const DOWNLOAD_EVENT_INTERVAL: Duration = Duration::from_millis(250);
+
+tokio::task_local! {
+    /// The operation the registry downloads of this task report their bytes to.
+    static DOWNLOADS: Option<Arc<Operation>>;
+}
+
+/// Runs `future` with the registry downloads it makes reporting their bytes to `operation` as
+/// [`DOWNLOADING_PHASE`] events. Without an operation, they report nothing.
+///
+/// No `async fn`: its state would hold `future` twice, and a mutation's future is already large.
+pub(crate) fn reporting_downloads<F: std::future::Future>(
+    operation: Option<Arc<Operation>>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    DOWNLOADS.scope(operation, future)
+}
+
+/// The operation the downloads of this task report to: see [`reporting_downloads`].
+pub(crate) fn downloads() -> Option<Arc<Operation>> {
+    DOWNLOADS.try_with(Clone::clone).ok().flatten()
+}
+
+/// Lets one `downloading` event through per [`DOWNLOAD_EVENT_INTERVAL`].
+#[derive(Debug, Default)]
+pub(crate) struct DownloadThrottle {
+    last: Option<Instant>,
+}
+
+impl DownloadThrottle {
+    /// Whether an event at `now` goes out; one that does starts the next interval.
+    pub(crate) fn admit(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < DOWNLOAD_EVENT_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ProgressEvent {
@@ -374,6 +423,19 @@ impl Operation {
             .await;
     }
 
+    /// `container`'s registry artifact: `current` bytes of `total` received so far.
+    pub async fn emit_download(&self, container: &str, current: u64, total: Option<u64>) {
+        self.emit_progress(
+            Some(container),
+            DOWNLOADING_PHASE,
+            format!("Downloading {container}"),
+            Some(current),
+            total,
+            false,
+        )
+        .await;
+    }
+
     pub(crate) async fn warn_once(&self, key: String, container: &str, detail: String) {
         if !self.state.write().await.warnings.insert(key) {
             return;
@@ -536,6 +598,33 @@ mod tests {
         assert_eq!(lines, OUTPUT_BACKLOG, "the backlog bounds what is held");
         assert_eq!(omitted, 5, "and says what it did not hold");
         assert!(terminal, "the terminal event still arrives, last");
+        client.shutdown_async().await;
+    }
+
+    #[test]
+    fn the_download_throttle_lets_one_event_through_per_interval() {
+        let start = Instant::now();
+        let mut throttle = DownloadThrottle::default();
+        assert!(throttle.admit(start), "the first event goes out");
+        assert!(!throttle.admit(start + Duration::from_millis(100)));
+        assert!(!throttle.admit(start + Duration::from_millis(249)));
+        assert!(throttle.admit(start + DOWNLOAD_EVENT_INTERVAL));
+        assert!(!throttle.admit(start + Duration::from_millis(400)));
+        assert!(throttle.admit(start + Duration::from_millis(500)));
+    }
+
+    #[tokio::test]
+    async fn downloads_report_to_the_operation_of_their_scope_only() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = OperationManager::new(&client).create(1).await;
+        assert!(downloads().is_none());
+        let inside = reporting_downloads(Some(Arc::clone(&operation)), async { downloads() }).await;
+        assert!(inside.is_some_and(|inside| Arc::ptr_eq(&inside, &operation)));
+        assert!(
+            reporting_downloads(None, async { downloads() })
+                .await
+                .is_none()
+        );
         client.shutdown_async().await;
     }
 
