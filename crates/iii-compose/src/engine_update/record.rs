@@ -242,23 +242,28 @@ impl Supervision {
 /// a crash of the new binary on trial must be started again, or nothing would serve.
 /// `on-failure` and `always` restart after any crash; `always` also after the exit 0 that ends
 /// a stopped update, which then serves the old engine (as launchd's `KeepAlive=true` does).
+/// `RestartPreventExitStatus=` is not read: a unit that lists a crash's exit code there is not
+/// restarted after that crash. The sentence reaches the app as it is, so it names the commands.
 pub fn systemd_restart_refusal(unit: &SystemdUnit, restart: Option<&str>) -> Option<String> {
-    const SET: &str = "set Restart=on-failure in its [Service] section, reload it, and restart \
-                       it, to update it";
+    let set = format!(
+        "set Restart=on-failure in the [Service] section of {}, {}",
+        unit.name,
+        reload_and_restart(unit)
+    );
     match restart {
         Some("on-failure" | "always") => None,
         Some("no") => Some(format!(
-            "The engine's service {} doesn't restart it after a crash (Restart=no): {SET}.",
+            "The engine's service {} doesn't restart it after a crash (Restart=no): {set}.",
             unit.name
         )),
         Some(policy) => Some(format!(
             "The engine's service {} doesn't restart it after every crash (Restart={policy}): \
-             {SET}.",
+             {set}.",
             unit.name
         )),
         None => Some(format!(
             "iii could not read whether the engine's service {} restarts it after a crash \
-             (systemctl named no Restart): {SET}.",
+             (systemctl named no Restart): {set}.",
             unit.name
         )),
     }
@@ -266,7 +271,9 @@ pub fn systemd_restart_refusal(unit: &SystemdUnit, restart: Option<&str>) -> Opt
 
 /// Why launchd job `label`'s `KeepAlive` (`None`: not set), or the error reading it, does not
 /// suit an update. `true` restarts the job after any exit; a dictionary with `SuccessfulExit`
-/// false after any but a clean one. Anything else would leave a crashed trial down.
+/// false after any but a clean one. Anything else would leave a crashed trial down. It is read
+/// from the job's plist on disk, which may differ from the job launchd loaded until it is
+/// loaded again.
 pub fn launchd_keep_alive_refusal(
     label: &str,
     keep_alive: std::result::Result<Option<serde_json::Value>, String>,
@@ -282,9 +289,13 @@ pub fn launchd_keep_alive_refusal(
         {
             None
         }
-        Ok(None | Some(Value::Bool(false))) => Some(format!(
+        Ok(None) => Some(format!(
             "The engine's launchd job {label} doesn't restart it after a crash (no KeepAlive): \
              {SET}."
+        )),
+        Ok(Some(Value::Bool(false))) => Some(format!(
+            "The engine's launchd job {label} doesn't restart it after a crash (KeepAlive is \
+             off): {SET}."
         )),
         Ok(Some(_)) => Some(format!(
             "The engine's launchd job {label} doesn't restart it after every crash (its \
@@ -297,8 +308,8 @@ pub fn launchd_keep_alive_refusal(
     }
 }
 
-/// The `KeepAlive` of launchd job `label`, from the plist `launchctl print` names, in the
-/// user's GUI domain, then the user's, then the system's.
+/// The `KeepAlive` of launchd job `label`, from the plist on disk that `launchctl print` names
+/// (not the loaded job), in the user's GUI domain, then the user's, then the system's.
 #[cfg(target_os = "macos")]
 fn launchd_keep_alive(label: &str) -> std::result::Result<Option<serde_json::Value>, String> {
     let uid = nix::unistd::getuid().as_raw();
@@ -318,22 +329,20 @@ fn launchd_keep_alive(label: &str) -> std::result::Result<Option<serde_json::Val
         let Some(plist) = plist_path_of(&String::from_utf8_lossy(&printed.stdout)) else {
             return Err(format!("launchctl print {target} names no plist"));
         };
-        let converted = std::process::Command::new("plutil")
-            .args(["-convert", "json", "-o", "-"])
+        // Only that key: a plist holding a date or data converts to no JSON as a whole. As XML,
+        // which holds a lone true or false too.
+        let extracted = std::process::Command::new("plutil")
+            .args(["-extract", "KeepAlive", "xml1", "-o", "-"])
             .arg(&plist)
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|error| format!("plutil did not run: {error}"))?;
-        if !converted.status.success() {
-            return Err(format!(
-                "plutil could not read {}: {}",
-                plist.display(),
-                String::from_utf8_lossy(&converted.stderr).trim()
-            ));
-        }
-        let job: serde_json::Value = serde_json::from_slice(&converted.stdout)
-            .map_err(|error| format!("{} is not a plist iii can read: {error}", plist.display()))?;
-        return Ok(job.get("KeepAlive").cloned());
+        return keep_alive_of(
+            extracted.status.success(),
+            &String::from_utf8_lossy(&extracted.stdout),
+            &String::from_utf8_lossy(&extracted.stderr),
+        )
+        .map_err(|why| format!("{}: {why}", plist.display()));
     }
     Err(format!("launchctl knows no job {label}"))
 }
@@ -341,6 +350,78 @@ fn launchd_keep_alive(label: &str) -> std::result::Result<Option<serde_json::Val
 #[cfg(not(target_os = "macos"))]
 fn launchd_keep_alive(label: &str) -> std::result::Result<Option<serde_json::Value>, String> {
     Err(format!("launchd job {label} on a system without launchctl"))
+}
+
+/// What `plutil -extract KeepAlive xml1 -o - <plist>` answered: the value, as a JSON value with
+/// the keys of a dictionary (each `true`, `false`, or `null` for anything else), `None` when the
+/// plist has no such key, or why it failed.
+pub fn keep_alive_of(
+    succeeded: bool,
+    stdout: &str,
+    stderr: &str,
+) -> std::result::Result<Option<serde_json::Value>, String> {
+    use serde_json::Value;
+
+    if !succeeded {
+        let said = format!("{} {}", stdout.trim(), stderr.trim());
+        if said.contains("No value at that key path") {
+            return Ok(None);
+        }
+        return Err(format!(
+            "plutil could not read its KeepAlive: {}",
+            said.trim()
+        ));
+    }
+    // The tags inside `<plist …>`, whitespace dropped.
+    let body = stdout
+        .split_once("<plist")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| "plutil answered no plist".to_string())?;
+    let tags = body
+        .split('<')
+        .filter_map(|piece| piece.split_once('>'))
+        .map(|(tag, text)| (tag.trim(), text.trim()))
+        .collect::<Vec<_>>();
+    match tags.first().map(|(tag, _)| *tag) {
+        Some("true/") => Ok(Some(Value::Bool(true))),
+        Some("false/") => Ok(Some(Value::Bool(false))),
+        Some("dict/") => Ok(Some(Value::Object(Default::default()))),
+        Some("dict") => {
+            let mut conditions = serde_json::Map::new();
+            let mut depth = 0usize;
+            let mut key = None;
+            for (tag, text) in &tags {
+                match *tag {
+                    "dict" | "array" => {
+                        if depth == 1
+                            && let Some(key) = key.take()
+                        {
+                            conditions.insert(key, Value::Null);
+                        }
+                        depth += 1;
+                    }
+                    "/dict" | "/array" => depth = depth.saturating_sub(1),
+                    "key" if depth == 1 => key = Some(text.to_string()),
+                    "/key" => {}
+                    value if depth == 1 => {
+                        if let Some(key) = key.take() {
+                            let value = match value {
+                                "true/" => Value::Bool(true),
+                                "false/" => Value::Bool(false),
+                                _ => Value::Null,
+                            };
+                            conditions.insert(key, value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Some(Value::Object(conditions)))
+        }
+        Some(other) => Ok(Some(Value::String(other.to_string()))),
+        None => Err("plutil answered an empty plist".to_string()),
+    }
 }
 
 /// The plist `launchctl print` names for a job: its top-level `path = …` line.
@@ -444,9 +525,25 @@ pub fn guard_launch(
     }
     GuardLaunch::Impossible(format!(
         "The engine's service {} stops the update's safety guard along with the engine: set \
-         KillMode=process in its [Service] section, reload it, and restart it.",
-        unit.name
+         KillMode=process in the [Service] section of {}, {}.",
+        unit.name,
+        unit.name,
+        reload_and_restart(unit)
     ))
+}
+
+/// What to run once `unit`'s file is edited, as a refusal tells it: the reload and the restart,
+/// with `--user` for a unit of the user's manager.
+fn reload_and_restart(unit: &SystemdUnit) -> String {
+    let manager = if unit.user {
+        "systemctl --user"
+    } else {
+        "systemctl"
+    };
+    format!(
+        "run {manager} daemon-reload, then restart it ({manager} restart {}), to update it",
+        unit.name
+    )
 }
 
 /// The systemd service whose control group holds this process, from `/proc/self/cgroup`:
@@ -961,10 +1058,11 @@ pub fn same_content(a: &Path, b: &Path) -> bool {
 
 /// Records that the operator stopped the daemon during update `operation_id`: a file of its own
 /// beside the record, created only if none is there (`O_CREAT|O_EXCL`), holding the operation's
-/// id. It takes no lock, which a rollback may hold for as long as a binary takes to copy, and no
-/// fsync: it is there or not, and one left empty by a crash still counts (see [`stop_marked`]).
-/// A marker another operation left is replaced. Best effort: a stop that cannot be written
-/// counts as a crash.
+/// id and a line end, which says the write was whole. It takes no lock, which a rollback may
+/// hold for as long as a binary takes to copy, and no fsync: it is there or not, and one a crash
+/// left empty, cut short or full of zeros still counts (see [`stop_marked`]). A marker another
+/// operation left whole is replaced. Best effort: a stop that cannot be written counts as a
+/// crash.
 pub fn mark_stop(paths: &Paths, operation_id: &str) {
     use std::io::Write;
 
@@ -975,7 +1073,7 @@ pub fn mark_stop(paths: &Paths, operation_id: &str) {
             .open(paths.stop())
         {
             Ok(mut file) => {
-                let _ = file.write_all(operation_id.as_bytes());
+                let _ = file.write_all(format!("{operation_id}\n").as_bytes());
                 return;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -989,25 +1087,31 @@ pub fn mark_stop(paths: &Paths, operation_id: &str) {
     }
 }
 
-/// Whether the operator stopped the daemon during update `operation_id` ([`mark_stop`]): the
-/// marker names exactly that update. One that names nothing (empty, or not text) counts as a
-/// stop of `operation_id` too, on purpose. Every caller passes the update the record names now,
-/// and every update removes the marker before it writes its first record, so a marker with no
-/// name is this update's, left empty by a crash between its creation and its one small write.
-/// Counting it is fail-safe: a stop rolls back and starts nothing, and never keeps an unproven
-/// binary. A marker naming anything else (another update, or a part of a name) is no stop of
-/// this one.
+/// Whether the operator stopped the daemon during update `operation_id` ([`mark_stop`]). Only a
+/// whole marker of another operation is no stop of this one: one line of text, not blank, with
+/// no control character, ended by its line end, naming another id. Anything else counts as a stop of
+/// `operation_id`, on purpose: the marker for it, and one a crash left empty, cut short, full of
+/// zeros (a block allocated before its data reached the disk) or otherwise unreadable as a name.
+/// Every caller passes the update the record names now, and every update removes the marker
+/// before it writes its first record, so a marker that names no other update can only be this
+/// one's. Counting it is fail-safe: a stop rolls back and starts nothing, and never keeps an
+/// unproven binary.
 pub fn stop_marked(paths: &Paths, operation_id: &str) -> bool {
     match std::fs::read(paths.stop()) {
-        Ok(bytes) => match std::str::from_utf8(&bytes) {
-            Ok(text) => {
-                let text = text.trim();
-                text.is_empty() || text == operation_id
-            }
-            Err(_) => true,
-        },
+        Ok(bytes) => !names_another_operation(&bytes, operation_id),
         Err(_) => false,
     }
+}
+
+/// Whether marker `bytes` were written whole for an operation other than `operation_id`.
+fn names_another_operation(bytes: &[u8], operation_id: &str) -> bool {
+    let Some(name) = bytes.strip_suffix(b"\n") else {
+        return false;
+    };
+    let Ok(name) = std::str::from_utf8(name) else {
+        return false;
+    };
+    !name.trim().is_empty() && !name.chars().any(char::is_control) && name != operation_id
 }
 
 /// Removes the stop marker, once the update it belongs to is settled, or before a new one.
@@ -1470,9 +1574,27 @@ pub(crate) mod tests {
             no.refusal(),
             Some(
                 "The engine's service iii.service doesn't restart it after a crash (Restart=no): \
-                 set Restart=on-failure in its [Service] section, reload it, and restart it, to \
+                 set Restart=on-failure in the [Service] section of iii.service, run systemctl \
+                 --user daemon-reload, then restart it (systemctl --user restart iii.service), to \
                  update it."
             )
+        );
+        // A unit of the system's manager: the commands have no --user.
+        let system = Supervision::under_systemd(
+            Ok(Some(SystemdUnit {
+                name: "iii-engine.service".into(),
+                user: false,
+            })),
+            |_| shown("KillMode=process\nMainPID=42\nRestart=no\n"),
+            42,
+            |_| false,
+        )
+        .unwrap();
+        let why = system.refusal().unwrap();
+        assert!(
+            why.contains("run systemctl daemon-reload, then restart it (systemctl restart iii-engine.service)")
+                && !why.contains("--user"),
+            "{why}"
         );
         let abnormal = under("KillMode=process\nMainPID=42\nRestart=on-abnormal\n", 42);
         assert!(
@@ -1567,6 +1689,62 @@ pub(crate) mod tests {
             ))
         );
         assert_eq!(plist_path_of("gui/501/x = {\n\tstate = running\n}\n"), None);
+        // What a Mac's launchctl really prints (macOS, `launchctl print gui/501/com.apple.Finder`
+        // over ssh; one value redacted).
+        assert_eq!(
+            plist_path_of(include_str!("testdata/launchctl-print-finder.txt")),
+            Some(PathBuf::from(
+                "/System/Library/LaunchAgents/com.apple.Finder.plist"
+            ))
+        );
+
+        // `plutil -extract KeepAlive xml1 -o - <plist>`, as XML: a lone value, or a dictionary.
+        let xml = |body: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \
+                 \"-//Apple//DTD PLIST 1.0//EN\" \
+                 \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist \
+                 version=\"1.0\">\n{body}\n</plist>\n"
+            )
+        };
+        assert_eq!(
+            keep_alive_of(true, &xml("<true/>"), ""),
+            Ok(Some(json!(true)))
+        );
+        assert_eq!(
+            keep_alive_of(true, &xml("<false/>"), ""),
+            Ok(Some(json!(false)))
+        );
+        assert_eq!(
+            keep_alive_of(
+                true,
+                &xml(
+                    "<dict>\n\t<key>PathState</key>\n\t<dict>\n\t\t<key>/tmp/x</key>\n\t\t\
+                     <true/>\n\t</dict>\n\t<key>SuccessfulExit</key>\n\t<false/>\n</dict>"
+                ),
+                ""
+            ),
+            Ok(Some(json!({"PathState": null, "SuccessfulExit": false})))
+        );
+        assert_eq!(
+            keep_alive_of(true, &xml("<dict/>"), ""),
+            Ok(Some(json!({})))
+        );
+        // No such key: no KeepAlive. Any other failure is an error.
+        assert_eq!(
+            keep_alive_of(
+                false,
+                "",
+                "/Library/LaunchAgents/x.plist: Could not extract value, error: No value at that \
+                 key path or invalid key path: KeepAlive\n"
+            ),
+            Ok(None)
+        );
+        assert!(
+            keep_alive_of(false, "", "file does not exist or is not readable")
+                .is_err_and(|why| why.contains("file does not exist"))
+        );
+        assert!(keep_alive_of(true, "", "").is_err());
 
         let started = |keep_alive: std::result::Result<Option<serde_json::Value>, String>| {
             Supervision::under_launchd("dev.iii.engine", Some(1), move |_| keep_alive)
@@ -1578,7 +1756,7 @@ pub(crate) mod tests {
         }
         for (keep_alive, says) in [
             (None, "(no KeepAlive)"),
-            (Some(json!(false)), "(no KeepAlive)"),
+            (Some(json!(false)), "(KeepAlive is off)"),
             (Some(json!({"Crashed": true})), "after every crash"),
             (Some(json!({"SuccessfulExit": true})), "after every crash"),
         ] {
@@ -1625,16 +1803,34 @@ pub(crate) mod tests {
         // One another update left is replaced.
         mark_stop(&paths, "op-2");
         assert!(stop_marked(&paths, "op-2") && !stop_marked(&paths, "op-1"));
-        // Only the whole name counts: a part of it, or another one with it, is no stop of it.
-        for text in ["op", "op-", "compose:", "op-30"] {
-            std::fs::write(paths.stop(), text).unwrap();
-            assert!(!stop_marked(&paths, "op-3"), "{text:?}");
-        }
-        std::fs::write(paths.stop(), "op-3\n").unwrap();
-        assert!(stop_marked(&paths, "op-3") && !stop_marked(&paths, "op-30"));
-        // One that names nothing, left by a crash between its creation and its write, counts
-        // for the update asking (fail-safe).
-        for bytes in [&b""[..], b" \n", b"\xff\xfe"] {
+        // As written: the id and a line end.
+        assert_eq!(std::fs::read(paths.stop()).unwrap(), b"op-2\n");
+        // Only a whole marker of another operation is no stop of this one.
+        std::fs::write(paths.stop(), "op-30\n").unwrap();
+        assert!(!stop_marked(&paths, "op-3") && stop_marked(&paths, "op-30"));
+        std::fs::write(
+            paths.stop(),
+            "compose:5e8c2f0a-1b2c-4d5e-8f90-123456789abc\n",
+        )
+        .unwrap();
+        assert!(!stop_marked(&paths, "op-3"));
+        // Anything a crash can leave counts as a stop of the update asking (fail-safe): empty,
+        // cut short (no line end, even a whole id), zeros, garbage, more than one line.
+        for bytes in [
+            &b""[..],
+            b"op",
+            b"compose:",
+            b"op-30",
+            b"\0\0\0\0\0\0",
+            b"op-3\0\0\0",
+            b"\0\0\0\0\n",
+            b"op-30\0\n",
+            b"\xff\xfe\n",
+            b" \n",
+            b"\n",
+            b"op-30\r\n",
+            b"op-30\nop-31\n",
+        ] {
             std::fs::write(paths.stop(), bytes).unwrap();
             assert!(stop_marked(&paths, "op-3"), "{bytes:?}");
         }

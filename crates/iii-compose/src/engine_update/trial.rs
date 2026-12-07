@@ -415,8 +415,10 @@ fn put_back(locked: &Locked, paths: &Paths, record: &mut Record) -> std::path::P
 }
 
 /// Ends an update this start cannot take up as failed, for `compose::operation`, and drops its
-/// saved files, unless its old binary could not be put back: the saved copy may then be the only
-/// good one left ([`drop_backup`]), and the record that says so stays with it.
+/// saved files, unless the old binary is not back at the daemon's path: a rollback that could
+/// not put it back, one a dead guard never got to, or another binary put there meanwhile. The
+/// saved copy is then the only one of it, so it stays, with the record that says so
+/// (`restore_failed`, as [`drop_backup`] and `restore_pending` read it).
 fn abandon(
     locked: &Locked,
     paths: &Paths,
@@ -424,7 +426,24 @@ fn abandon(
     reason: String,
     now: u64,
 ) -> Result<()> {
-    let detail = format!("abandoned: {reason}");
+    let old = paths.old_binary();
+    if record.restore_failed.is_none()
+        && old.is_file()
+        && !record::same_content(&old, &record.exe_path)
+    {
+        record.restore_failed = Some(format!(
+            "iii {} was not back at {} when iii {} started there, so its saved copy {} is kept \
+             until it is",
+            record.from,
+            record.exe_path.display(),
+            current_version(),
+            old.display()
+        ));
+    }
+    let mut detail = format!("abandoned: {reason}");
+    if let Some(why) = &record.restore_failed {
+        detail = format!("{detail}; {why}");
+    }
     record.phase = Phase::Failed;
     record.reason = Some(reason);
     record.finished_at = Some(now);
@@ -2071,12 +2090,54 @@ mod tests {
         );
         assert_eq!(std::fs::read(&case.exe).unwrap(), b"third binary");
 
-        // With no restore pending, abandoning drops the saved files as before.
+        // A rollback recorded but never carried out: the guard died before it put anything
+        // back, so iii 0.0.1 is only in its saved copy. `decide` abandons for a third version,
+        // and the copy stays, with a record that says why.
+        assert!(matches!(
+            decide(&case.record(Phase::RollingBack, "0.0.1", "0.0.2"), "0.0.3", NOW),
+            Decision::Abandon(reason) if reason.contains("started instead of iii 0.0.1 or iii 0.0.2")
+        ));
         let case = Stopped::new(b"third binary");
-        let mut verifying = case.record(Phase::Verifying, "0.0.1", "0.0.2");
-        verifying.attempts = 1;
-        case.write(&verifying);
+        let mut unrestored = case.record(Phase::RollingBack, "0.0.1", "0.0.2");
+        unrestored.attempts = 1;
+        unrestored.reason = Some("api failed".into());
+        case.write(&unrestored);
         assert!(on_startup(&case.file, true, || false).unwrap().is_none());
+        let ended = case.read();
+        assert_eq!(ended.phase, Phase::Failed);
+        let why = ended.restore_failed.clone().unwrap();
+        assert!(
+            why.starts_with("iii 0.0.1 was not back at") && why.contains("is kept until it is"),
+            "{why}"
+        );
+        assert!(ended.outcome.unwrap().detail.ends_with(&why));
+        assert_eq!(
+            std::fs::read(case.paths.old_binary()).unwrap(),
+            b"old binary"
+        );
+        // The record and the copy stay past a day while that binary is not back...
+        let mut old_enough = case.read();
+        old_enough.finished_at = Some(1);
+        case.write(&old_enough);
+        assert!(matches!(
+            on_startup(&case.file, true, || false).unwrap(),
+            Some(Resume::Finished { .. })
+        ));
+        assert!(case.paths.old_binary().is_file());
+        // ... and go once it is.
+        std::fs::write(&case.exe, b"old binary").unwrap();
+        assert!(on_startup(&case.file, true, || false).unwrap().is_none());
+        assert!(!case.paths.record.exists() && !case.paths.backup.exists());
+
+        // The old binary is back at the path (a rollback that finished its install): nothing to
+        // keep, and abandoning drops the saved files as before.
+        let case = Stopped::new(b"old binary");
+        let mut rolled = case.record(Phase::RollingBack, "0.0.1", "0.0.2");
+        rolled.attempts = 1;
+        rolled.reason = Some("api failed".into());
+        case.write(&rolled);
+        assert!(on_startup(&case.file, true, || false).unwrap().is_none());
+        assert_eq!(case.read().restore_failed, None);
         assert!(!case.paths.backup.exists());
     }
 }

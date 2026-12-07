@@ -631,9 +631,12 @@ An update needs a supervisor that starts the engine again after a crash, or none
 binary may crash on trial, and only a start brings the old one back. Under systemd that is
 `Restart=on-failure` or `Restart=always`; under launchd, `KeepAlive` set to true, or to a dictionary
 with `SuccessfulExit` set to false. With any other policy, or one iii cannot read, the update is
-refused, and `compose::engine-check` answers `can_update: false` with what to set. It is refused too
-when systemd's `INVOCATION_ID` is set but iii cannot tell which service it runs in: systemd might
-start a daemon beside the one the guard starts.
+refused, and `compose::engine-check` answers `can_update: false` with what to set and the commands
+to run. It is refused too when systemd's `INVOCATION_ID` is set but iii cannot tell which service it
+runs in: systemd might start a daemon beside the one the guard starts. iii reads `KeepAlive` from
+the job's plist on disk, not from the job launchd loaded: load the job again after you change it. It
+does not read systemd's `RestartPreventExitStatus=`; a unit that lists a crash's exit code there
+does not restart the engine after that crash.
 
 An unproven binary never stays, and nothing serves after its operator stopped it. A stop, by a
 signal or `compose::stop`, before the new engine verified its workers puts the old binary, file, and
@@ -662,10 +665,11 @@ the guard starts the old daemon again. During an update, stop the daemon with Ct
 
 If the old binary cannot be put back in place (a full disk), the old engine runs from its saved
 copy, `engine-update/iii.old` in the project's state directory. The update ends `failed`, with that
-said after the reason. The saved copy and the record stay while the new binary is at the daemon's
-path. Every start of that new binary first tries again to put the old one back, and otherwise runs
-the saved copy. While the engine runs from the saved copy, `compose::engine-check` answers
-`managed: false` and asks for `iii` to be reinstalled.
+said after the reason. The saved copy and the record stay while another binary is at the daemon's
+path: the new one, or one installed there before the old one was back. Every start of the new binary
+first tries again to put the old one back, and otherwise runs the saved copy. While the engine runs
+from the saved copy, `compose::engine-check` answers `managed: false` and asks for `iii` to be
+reinstalled.
 
 The new binary keeps its deadlines in the record as wall-clock times: a clock set forward during the
 update ends it early, in a rollback, and one set back does not extend them. The guard keeps its own
