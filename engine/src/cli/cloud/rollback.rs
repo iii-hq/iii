@@ -156,7 +156,7 @@ async fn execute(
             let id = deployment["id"].as_str().unwrap_or_default().to_owned();
             match preview(cloud, &target, &id).await? {
                 Ok(preview) => (deployment, preview),
-                Err(refused) => return Err(CliError::usage(refused)),
+                Err(refused) => return Err(CliError::usage(refused.said())),
             }
         }
         None => earliest(cloud, out, &target).await?,
@@ -280,7 +280,8 @@ async fn earliest(cloud: &Cloud, out: &Out, target: &Target) -> Result<(Value, V
             tries += 1;
             match preview(cloud, target, id).await? {
                 Ok(preview) => return Ok((d, preview)),
-                Err(refused) => out.line(&format!("{refused} Looking further back.")),
+                // The fix ("roll back to an earlier deployment...") is what happens next.
+                Err(refused) => out.line(&format!("{} Looking further back.", refused.why)),
             }
         }
         match next {
@@ -291,14 +292,30 @@ async fn earliest(cloud: &Cloud, out: &Out, target: &Target) -> Result<(Value, V
     Err(none())
 }
 
-/// The preview of a rollback to `deployment`, or iii cloud's refusal of it as a target, in its
-/// words: the preview declares no 409, so a target the rule refuses is a 404 that says why
-/// (never Ready, the current one, no images), and the fix.
+/// iii cloud's refusal of a target, in its words: why (never Ready, the current one, no images),
+/// and the fix.
+struct Refused {
+    why: String,
+    fix: Option<String>,
+}
+
+impl Refused {
+    /// Why, then the fix.
+    fn said(&self) -> String {
+        match &self.fix {
+            Some(fix) => format!("{} {fix}", self.why),
+            None => self.why.clone(),
+        }
+    }
+}
+
+/// The preview of a rollback to `deployment`, or iii cloud's refusal of it as a target: the
+/// preview declares no 409, so a target the rule refuses is a 404 that says why.
 async fn preview(
     cloud: &Cloud,
     target: &Target,
     deployment: &str,
-) -> Result<Result<Value, String>, CliError> {
+) -> Result<Result<Value, Refused>, CliError> {
     let input = json!({
         "team_id": target.team_id,
         "environment_id": target.environment_id,
@@ -317,10 +334,9 @@ async fn preview(
         Err(error) => match http_answer(&error) {
             Some((404, body)) if body["message"].is_string() => {
                 let text = |key: &str| body[key].as_str().filter(|s| !s.is_empty());
-                let message = text("message").unwrap_or_default();
-                Ok(Err(match text("fix") {
-                    Some(fix) => format!("{message} {fix}"),
-                    None => message.to_owned(),
+                Ok(Err(Refused {
+                    why: text("message").unwrap_or_default().to_owned(),
+                    fix: text("fix").map(str::to_owned),
                 }))
             }
             _ => Err(api_error(error)),
