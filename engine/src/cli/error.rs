@@ -22,9 +22,6 @@ pub enum IiiCliError {
     Storage(#[from] StorageError),
 
     #[error(transparent)]
-    Exec(#[from] ExecError),
-
-    #[error(transparent)]
     Registry(#[from] RegistryError),
 
     #[error(transparent)]
@@ -95,22 +92,7 @@ pub enum StorageError {
 }
 
 #[derive(Error, Debug)]
-pub enum ExecError {
-    #[error("Failed to execute binary {binary}: {source}")]
-    SpawnFailed {
-        binary: String,
-        source: std::io::Error,
-    },
-
-    #[error("Binary not found at {path}. Try running the command again to re-download.")]
-    BinaryNotFound { path: String },
-}
-
-#[derive(Error, Debug)]
 pub enum RegistryError {
-    #[error("Unknown command: '{command}'. Run 'iii --help' to see available commands.")]
-    UnknownCommand { command: String },
-
     #[error("{binary} is not available for {platform}. Supported platforms: {supported}")]
     UnsupportedPlatform {
         binary: String,
