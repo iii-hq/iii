@@ -10,6 +10,8 @@
 //! An observer's target has to be a registered function, so the command
 //! registers a sink of its own on its connection and points the observer at it.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use iii::protocol::DEFAULT_NAMESPACE;
@@ -108,19 +110,84 @@ fn exit_code(end: End, once: bool) -> i32 {
     }
 }
 
-/// Writes each observation to stdout as one line of compact JSON, flushed at
+/// Observations the printer holds while stdout is behind.
+const QUEUE: usize = 64;
+
+/// How long a delivery waits for room in the queue before it is dropped.
+/// Below the engine's 30 s activation timeout, so the sink's answer frees the
+/// engine's in-flight slot, and the engine's own queue holds the rest. The
+/// engine does not stop a handler it timed out, so an unbounded wait would
+/// pile handlers up in memory.
+const ADMIT_WAIT: Duration = Duration::from_secs(10);
+
+/// The sink's way into the printer's queue.
+#[derive(Clone)]
+struct Admission {
+    queue: tokio::sync::mpsc::Sender<Value>,
+    /// Shut by [`Self::close`]. Held while a delivery enters the queue, so
+    /// none enters once `close` returned.
+    open: Arc<Mutex<bool>>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Admission {
+    fn new(capacity: usize) -> (Self, tokio::sync::mpsc::Receiver<Value>) {
+        let (queue, observations) = tokio::sync::mpsc::channel(capacity);
+        let admission = Self {
+            queue,
+            open: Arc::new(Mutex::new(true)),
+            dropped: Arc::default(),
+        };
+        (admission, observations)
+    }
+
+    /// Queues one observation for the printer. One that finds no room within
+    /// [`ADMIT_WAIT`] is dropped and fails, so the engine counts it; the first
+    /// drop is said on stderr. After [`Self::close`] it is let go.
+    async fn admit(&self, observation: Value) -> Result<(), iii_sdk::Error> {
+        let permit = match tokio::time::timeout(ADMIT_WAIT, self.queue.reserve()).await {
+            Ok(Ok(permit)) => permit,
+            // The printer is done: the command is ending.
+            Ok(Err(_)) => return Ok(()),
+            Err(_) => {
+                if self.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                    eprintln!(
+                        "Warning: stdout is not read fast enough; observations that wait {} s are dropped",
+                        ADMIT_WAIT.as_secs()
+                    );
+                }
+                return Err(iii_sdk::Error::Handler(
+                    "iii observe dropped the observation: its stdout is not read fast enough"
+                        .to_string(),
+                ));
+            }
+        };
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if *open {
+            permit.send(observation);
+        }
+        Ok(())
+    }
+
+    /// Admits nothing more: the printer writes only what entered before.
+    fn close(&self) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+}
+
+/// Writes each observation to `out` as one line of compact JSON, flushed at
 /// once so a pipe or a background reader sees it; with `once`, the first
 /// only. A task of its own: a reader that stops reading blocks the write, and
 /// that must not hold up `--timeout-ms` or a signal. `stop` takes no new
 /// observations and writes the ones already accepted. Says whether it wrote a
 /// line.
 fn print_lines(
+    mut out: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
     mut observations: tokio::sync::mpsc::Receiver<Value>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
     once: bool,
 ) -> tokio::task::JoinHandle<std::io::Result<bool>> {
     tokio::spawn(async move {
-        let mut out = tokio::io::stdout();
         let mut stopping = false;
         let mut printed = false;
         loop {
@@ -188,18 +255,19 @@ pub async fn run(args: &ObserveArgs) -> i32 {
         },
     );
 
-    // Bounded, and awaited by the sink: while stdout is behind, deliveries
-    // wait and the engine's in-flight limit holds the rest.
-    let (deliver, observations) = tokio::sync::mpsc::channel::<Value>(64);
+    // Bounded: while stdout is behind, deliveries wait for room a while, and
+    // the engine's in-flight limit and queue hold the rest.
+    let (admission, observations) = Admission::new(QUEUE);
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let mut printer = print_lines(observations, stopped, args.once);
+    let mut printer = print_lines(tokio::io::stdout(), observations, stopped, args.once);
     let mut printer_done = false;
+    let deliver = admission.clone();
     let sink = iii.register_function(
         format!("cli::observe::{}", uuid::Uuid::new_v4()),
         RegisterFunction::new_async(move |observation: Value| {
             let deliver = deliver.clone();
             async move {
-                let _ = deliver.send(observation).await;
+                deliver.admit(observation).await?;
                 Ok::<_, iii_sdk::Error>(Value::Null)
             }
         })
@@ -316,7 +384,9 @@ pub async fn run(args: &ObserveArgs) -> i32 {
 
     // The printer writes what the sink already accepted while the observer
     // goes, both within the grace: a write into a pipe nobody reads never
-    // returns, so the printer is aborted after it.
+    // returns, so the printer is aborted after it. Admission closes here, not
+    // when the printer gets to it, so a write in progress lets nothing in.
+    admission.close();
     let _ = stop.send(());
     let drain = async {
         if printer_done {
@@ -387,6 +457,62 @@ mod tests {
         }
         let error = json_object("{not json").unwrap_err();
         assert!(error.starts_with("invalid JSON"), "{error}");
+    }
+
+    /// A stdout that is not read: a delivery that finds the queue full is
+    /// dropped once it waited, and fails, instead of waiting for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_delivery_that_finds_no_room_in_time_is_dropped_and_fails() {
+        let (admission, _observations) = Admission::new(1);
+        admission.admit(json!(0)).await.unwrap();
+        for n in 1..=2 {
+            let started = tokio::time::Instant::now();
+            assert!(admission.admit(json!(n)).await.is_err(), "{n}");
+            assert_eq!(started.elapsed(), ADMIT_WAIT, "{n}");
+        }
+        assert_eq!(admission.dropped.load(Ordering::Relaxed), 2);
+    }
+
+    /// The way out: what entered before the cutoff is written, the line in
+    /// progress and the one queued behind it, and nothing that comes after,
+    /// though the printer was in a write when the cutoff came.
+    #[tokio::test]
+    async fn the_way_out_writes_what_was_admitted_before_the_cutoff_only() {
+        use tokio::io::AsyncReadExt;
+
+        // Far smaller than one line: the first write blocks until read.
+        let (mut reader, writer) = tokio::io::duplex(8);
+        let (admission, observations) = Admission::new(QUEUE);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let printer = print_lines(writer, observations, stopped, false);
+
+        admission
+            .admit(json!({ "n": 0, "fill": "x".repeat(64) }))
+            .await
+            .unwrap();
+        // One byte read says the printer is in the write of the first line.
+        let mut first = [0u8; 1];
+        reader.read_exact(&mut first).await.unwrap();
+        admission.admit(json!({ "n": 1 })).await.unwrap();
+        admission.close();
+        stop.send(()).unwrap();
+        admission.admit(json!({ "n": 2 })).await.unwrap();
+
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        let mut written = first.to_vec();
+        written.extend(rest);
+        let written: Vec<u64> = String::from_utf8(written)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["n"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(written, [0, 1]);
+        assert!(printer.await.unwrap().unwrap(), "it wrote lines");
     }
 
     #[test]
