@@ -248,7 +248,8 @@ fn explicit_port(raw: &str) -> Option<u16> {
 /// absence of a compose file is never an error.
 ///
 /// A file that does name an address but cannot be read for one is a different
-/// case, and it fails the call. Reporting no address there would send the
+/// case, and it fails the call when the file is the source (no `--engine`, no
+/// `III_URL`). Reporting no address there would send the
 /// invocation to `localhost:49134` while the operator believed it went where
 /// the file says, which is the bug this resolution order exists to close.
 /// Only `engine.url` is parsed, so an unsupported worker name or an
