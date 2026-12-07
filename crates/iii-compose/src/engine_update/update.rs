@@ -144,8 +144,19 @@ pub(crate) async fn accept(
             (row.key.clone(), (row.version.clone(), why))
         })
         .collect();
-    accepted.workers = match workers {
-        Some(workers) => named_workers(workers, &rows, &accepted.to)?,
+    accepted.workers = moved_workers(workers, &rows, &accepted.to)?;
+    Ok(accepted)
+}
+
+/// The workers an update moves: those the caller named, none for an empty list (the engine
+/// alone), or without a list every `update` row.
+fn moved_workers(
+    named: Option<Vec<String>>,
+    rows: &[WorkerCheck],
+    target: &str,
+) -> Result<Vec<String>> {
+    Ok(match named {
+        Some(named) => named_workers(named, rows, target)?,
         // By key: the update resolves each one's declared selector for the target, which
         // keeps a `latest` declared as it is. Only the forward moves the target needs.
         None => rows
@@ -153,8 +164,7 @@ pub(crate) async fn accept(
             .filter(|row| row.status == WorkerStatus::Update)
             .map(|row| row.key.clone())
             .collect(),
-    };
-    Ok(accepted)
+    })
 }
 
 /// The workers the caller named, as `name` or `name@version`: still never moved backwards, so
@@ -414,6 +424,7 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         accepted_at_ms: record::now_ms().saturating_sub(operation.elapsed().as_millis() as u64),
         last_sequence: snapshot.last_sequence,
         last_event: None,
+        events: Vec::new(),
         reason: None,
         rollback_announced: false,
         finished_at: None,
@@ -444,9 +455,10 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         operation
             .emit(None, phase::RESTARTING, format!("Restarting on iii {to}"))
             .await;
-        let snapshot = operation.snapshot().await;
+        let snapshot = operation.snapshot_with_events().await;
         record.last_sequence = snapshot.last_sequence;
         record.last_event = snapshot.last_event;
+        record.events = snapshot.events.unwrap_or_default();
         locked.write(&record)
     }
     .await;
@@ -741,6 +753,29 @@ mod tests {
             target_version: None,
             message: None,
         }
+    }
+
+    #[test]
+    fn an_empty_list_moves_no_worker_and_no_list_moves_every_update() {
+        let rows = [
+            row("kanban", Some("0.2.0"), WorkerStatus::Update),
+            row("state", Some("1.4.0"), WorkerStatus::Compatible),
+            row("queue", Some("0.5.0"), WorkerStatus::Update),
+        ];
+        assert_eq!(
+            moved_workers(None, &rows, "0.28.1").unwrap(),
+            ["kanban", "queue"]
+        );
+        // The engine alone.
+        assert!(
+            moved_workers(Some(Vec::new()), &rows, "0.28.1")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            moved_workers(Some(vec!["queue".to_string()]), &rows, "0.28.1").unwrap(),
+            ["queue"]
+        );
     }
 
     #[test]

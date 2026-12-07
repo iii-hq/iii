@@ -650,6 +650,7 @@ fn settled_damaged(operation: &Salvaged, exe_path: std::path::PathBuf, file: &Pa
         accepted_at_ms: record::now_ms(),
         last_sequence: operation.last_sequence + 1,
         last_event: None,
+        events: Vec::new(),
         reason: Some(reason.clone()),
         rollback_announced: true,
         finished_at: Some(record::now_secs()),
@@ -737,7 +738,7 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
                     record.verify.clone(),
                 )
                 .await;
-            let snapshot = operation.snapshot().await;
+            let snapshot = operation.snapshot_with_events().await;
             let up = timeouts().up;
             let (task_paths, task_record) = (paths.clone(), record.clone());
             on_record(move || {
@@ -747,6 +748,7 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
                     }
                     current.last_sequence = snapshot.last_sequence;
                     current.last_event = snapshot.last_event;
+                    current.events = snapshot.events.unwrap_or_default();
                     if current.phase == Phase::Restarting {
                         current.phase = Phase::Verifying;
                         // The project's up may take long; the verification sets its own
@@ -782,7 +784,7 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
                         format!("Rolling back to iii {}: {}", record.from, reason(record)),
                     )
                     .await;
-                let snapshot = operation.snapshot().await;
+                let snapshot = operation.snapshot_with_events().await;
                 let (task_paths, task_record) = (paths.clone(), record.clone());
                 on_record(move || {
                     restart::update_or(&task_paths, &task_record, |current| {
@@ -790,6 +792,7 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
                             current.rollback_announced = true;
                             current.last_sequence = snapshot.last_sequence;
                             current.last_event = snapshot.last_event;
+                            current.events = snapshot.events.unwrap_or_default();
                         }
                     })
                 })
@@ -859,6 +862,7 @@ fn resumed(record: &Record, phase: &str, back: u64) -> Resumed {
         } else {
             None
         },
+        events: record.events.clone(),
     }
 }
 
@@ -1112,7 +1116,9 @@ async fn states(daemon: &Daemon, file: &Path) -> Result<BTreeMap<String, ChildSt
 async fn complete(daemon: &Daemon, operation: &Operation, paths: &Paths, record: &Record) {
     let detail = format!("updated iii {} to {}", record.from, record.to);
     let results = results(record, true);
-    let sequence = operation.snapshot().await.last_sequence + 1;
+    let snapshot = operation.snapshot_with_events().await;
+    let sequence = snapshot.last_sequence + 1;
+    let events = snapshot.events.unwrap_or_default();
     // The record says it first: from here neither a restart nor the guard rolls it back. A
     // record that cannot be read cannot say it: the update then rolls back.
     let (task_paths, task_record) = (paths.clone(), record.clone());
@@ -1128,6 +1134,7 @@ async fn complete(daemon: &Daemon, operation: &Operation, paths: &Paths, record:
         current.phase = Phase::Complete;
         current.finished_at = Some(record::now_secs());
         current.last_sequence = sequence;
+        current.events = events;
         current.verified = task_record.verified.clone();
         current.outcome = Some(Outcome {
             succeeded: true,
@@ -1179,7 +1186,7 @@ async fn fail(
             format!("Rolling back to iii {}: {reason}", record.from),
         )
         .await;
-    let snapshot = operation.snapshot().await;
+    let snapshot = operation.snapshot_with_events().await;
     let (task_paths, task_record, task_reason) =
         (paths.clone(), record.clone(), reason.to_string());
     let rolled = on_record(move || {
@@ -1190,6 +1197,7 @@ async fn fail(
         current.rollback_announced = true;
         current.last_sequence = snapshot.last_sequence;
         current.last_event = snapshot.last_event.clone();
+        current.events = snapshot.events.clone().unwrap_or_default();
         let rolled = restart::roll_back_locked(&locked, &mut current, &task_reason, true);
         if let Err(error) = &rolled {
             // Nothing could go back: this engine keeps running rather than none, and the

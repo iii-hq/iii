@@ -196,7 +196,10 @@ Each step of an `add`, `update`, `remove`, `build`, or `engine-update` is a call
 `compose::on-operation-progress`. Observe it with a filter on `input.operation_id` to follow one
 operation, and on `input.terminal` for its end alone. Pass your own `operation_id` in the request to
 observe before you call. After a reconnect, `compose::operation operation_id=<id>` answers the
-operation's `status` and its `last_event`.
+operation's `status` and its `last_event`. With `events=true` it also answers `events`, the events
+the operation sent so far, oldest first: at most the latest 128, with each worker's downloads as
+their latest count. A client that was away reads there what it missed, warnings included; a first
+`sequence` above 1 says older ones are gone.
 
 | Field              | Description                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -562,12 +565,12 @@ installs. The registry questions about each worker are asked on every check.
 
 `compose::engine-update` takes:
 
-| Field          | Description                                                                                                                                                                               |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`      | The release to install, as `compose::engine-check` named it in `target`.                                                                                                                  |
-| `operation_id` | Optional, as for any operation.                                                                                                                                                           |
-| `workers`      | Optional list of specs to move with the engine. By default, every `update` worker of a fresh check, by name, so each keeps the selector it declares. There is no singular `worker` field. |
-| `file`         | Optional. Only the file whose engine this daemon manages, by any path that leads to it, a symlink included.                                                                               |
+| Field          | Description                                                                                                                                                                                                                                  |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`      | The release to install, as `compose::engine-check` named it in `target`.                                                                                                                                                                     |
+| `operation_id` | Optional, as for any operation.                                                                                                                                                                                                              |
+| `workers`      | Optional list of specs to move with the engine. By default, every `update` worker of a fresh check, by name, so each keeps the selector it declares. An empty list, `[]`, moves none: the engine alone. There is no singular `worker` field. |
+| `file`         | Optional. Only the file whose engine this daemon manages, by any path that leads to it, a symlink included.                                                                                                                                  |
 
 A worker named in `workers` still moves only forward. One that is not declared, whose status is
 `incompatible` or `unknown`, or that is named at a version below its locked one is refused with
@@ -619,7 +622,8 @@ the update, after each restart a client:
 3. Reads `compose::operation` once. `status`, `last_sequence`, and `last_event` say where the
    operation is; the events that follow have a higher `sequence` and come through the observer, not
    always in that order: sort them by `sequence`. Once `status` is no longer `running`, `last_event`
-   is the terminal event.
+   is the terminal event. With `events=true`, the answer also holds the events it missed: an engine
+   update's trail goes across its restarts, the old binary's events first.
 
 A finished update still answers for 24 hours, across later restarts too.
 

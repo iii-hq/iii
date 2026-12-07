@@ -72,6 +72,10 @@ type: "reference"
   - `compose::engine-check` looks the latest stable release up at most once every 10 minutes for
     all its callers, so apps on several devices stay within GitHub's 60 unauthenticated lookups an
     hour. `fresh: true` looks it up again now; a named `version` is always looked up.
+  - `compose::engine-update` with `workers: []` moves no worker: the engine alone.
+  - `compose::operation` with `events: true` also answers the operation's latest events (at most
+    128), so a client that was away reads what it missed; an engine update's go across its
+    restarts.
   - When the old binary cannot be put back, the old engine runs from its saved copy, and every start
     of the new binary at that path puts it back first, or runs the copy.
   - A worker never moves backwards, named in `workers` or not, and one the registry cannot answer

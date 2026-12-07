@@ -273,7 +273,35 @@ pub struct OperationSnapshot {
     /// What the finished operation reports per container, such as `compose::build`'s results.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<serde_json::Value>,
+    /// With `events: true`: the operation's events so far, oldest first, at most
+    /// [`TRAIL_LIMIT`] of them, each worker's `downloading` events as its latest one. An engine
+    /// update's reach across its restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<ProgressEvent>>,
 }
+
+/// The most events an operation keeps for `compose::operation` with `events: true`: the
+/// latest ones. A client tells that older ones are gone by the first `sequence` above 1.
+pub const TRAIL_LIMIT: usize = 128;
+
+/// Adds `event` to `trail`: a `downloading` event replaces the one before it for the same
+/// worker, since only its latest count says anything, and the oldest event goes past
+/// [`TRAIL_LIMIT`].
+fn keep(trail: &mut std::collections::VecDeque<ProgressEvent>, event: &ProgressEvent) {
+    if event.phase == DOWNLOADING_PHASE
+        && let Some(last) = trail.back_mut()
+        && last.phase == DOWNLOADING_PHASE
+        && last.container == event.container
+    {
+        *last = event.clone();
+        return;
+    }
+    trail.push_back(event.clone());
+    while trail.len() > TRAIL_LIMIT {
+        trail.pop_front();
+    }
+}
+
 fn active_operations() -> &'static Mutex<BTreeMap<String, Weak<Operation>>> {
     static ACTIVE: OnceLock<Mutex<BTreeMap<String, Weak<Operation>>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -304,6 +332,8 @@ struct State {
     completed: usize,
     sequence: u64,
     last_event: Option<ProgressEvent>,
+    /// The events so far, for `compose::operation` with `events: true` ([`keep`]).
+    trail: std::collections::VecDeque<ProgressEvent>,
     warnings: BTreeSet<String>,
     results: Option<serde_json::Value>,
 }
@@ -334,6 +364,8 @@ pub struct Resumed {
     pub elapsed: Duration,
     /// The last event sent before the restart, which `compose::operation` shows until the next.
     pub last_event: Option<ProgressEvent>,
+    /// The events sent before the restart, oldest first: the ones up to `last_sequence` are kept.
+    pub events: Vec<ProgressEvent>,
 }
 
 impl Operation {
@@ -348,6 +380,7 @@ impl Operation {
                 last_sequence: 0,
                 elapsed: Duration::ZERO,
                 last_event: None,
+                events: Vec::new(),
             },
             emitter,
         )
@@ -356,6 +389,15 @@ impl Operation {
     fn resumed(id: String, from: Resumed, emitter: ProgressEmitter) -> Arc<Self> {
         let (cancel, _) = watch::channel(false);
         let now = Instant::now();
+        // An event past `last_sequence` is sent again, under its own sequence.
+        let mut trail = std::collections::VecDeque::new();
+        for event in from
+            .events
+            .iter()
+            .filter(|event| event.sequence <= from.last_sequence)
+        {
+            keep(&mut trail, event);
+        }
         Arc::new(Self {
             id,
             began: now.checked_sub(from.elapsed).unwrap_or(now),
@@ -367,6 +409,7 @@ impl Operation {
                 completed: from.completed,
                 sequence: from.last_sequence,
                 last_event: from.last_event,
+                trail,
                 warnings: BTreeSet::new(),
                 results: None,
             }),
@@ -495,6 +538,7 @@ impl Operation {
                 terminal: false,
                 results: None,
             };
+            keep(&mut state.trail, &event);
             state.last_event = Some(event.clone());
             self.deliver(&event);
             event
@@ -611,6 +655,7 @@ impl Operation {
             terminal: true,
             results,
         };
+        keep(&mut state.trail, &event);
         state.last_event = Some(event.clone());
         self.deliver(&event);
         event
@@ -627,7 +672,20 @@ impl Operation {
             last_sequence: s.sequence,
             last_event: s.last_event.clone(),
             results: s.results.clone(),
+            events: None,
         }
+    }
+
+    /// [`Self::snapshot`] with the operation's events so far.
+    pub async fn snapshot_with_events(&self) -> OperationSnapshot {
+        let mut snapshot = self.snapshot().await;
+        snapshot.events = Some(self.events().await);
+        snapshot
+    }
+
+    /// The events so far, oldest first ([`TRAIL_LIMIT`]).
+    pub async fn events(&self) -> Vec<ProgressEvent> {
+        self.state.read().await.trail.iter().cloned().collect()
     }
 }
 
@@ -804,6 +862,96 @@ mod tests {
         assert!(unsized_body.admit(0, None, start));
         assert!(unsized_body.admit(100, None, start + DOWNLOAD_EVENT_INTERVAL));
         assert!(unsized_body.finish(100));
+    }
+
+    #[tokio::test]
+    async fn an_operation_keeps_its_latest_events_for_a_client_that_was_away() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let manager = OperationManager::new(&client);
+        let operation = manager.create(1).await;
+        operation.emit(None, "resolving", "resolving").await;
+        // A worker's downloads count as their latest event; another worker's stay apart.
+        operation.emit_download("api", 10, Some(30)).await;
+        operation.emit_download("api", 30, Some(30)).await;
+        operation.emit_download("db", 5, None).await;
+        operation
+            .emit(None, "warning", "demo must be brought up again")
+            .await;
+        operation.finish(OperationStatus::Succeeded, "done").await;
+
+        assert_eq!(operation.snapshot().await.events, None, "only when asked");
+        let snapshot = operation.snapshot_with_events().await;
+        let events = snapshot.events.unwrap();
+        let seen = events
+            .iter()
+            .map(|event| {
+                (
+                    event.sequence,
+                    event.phase.as_str(),
+                    event.container.as_deref(),
+                    event.current,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                (1, "resolving", None, None),
+                (3, "downloading", Some("api"), Some(30)),
+                (4, "downloading", Some("db"), Some(5)),
+                (5, "warning", None, None),
+                (6, "complete", None, Some(0)),
+            ]
+        );
+        assert_eq!(events.last(), snapshot.last_event.as_ref());
+
+        // Past the limit, the oldest go: a client tells by the first sequence above 1.
+        let busy = manager.create(1).await;
+        for index in 0..TRAIL_LIMIT + 10 {
+            busy.emit(Some("api"), "waiting", index.to_string()).await;
+        }
+        let kept = busy.events().await;
+        assert_eq!(kept.len(), TRAIL_LIMIT);
+        assert_eq!(kept[0].sequence, 11);
+        assert_eq!(kept.last().unwrap().sequence, (TRAIL_LIMIT + 10) as u64);
+
+        // Resumed after a restart, it keeps the events up to where it picks up; one past that
+        // is sent again under its own sequence.
+        let resumed = manager
+            .resume(
+                "compose:resumed".to_string(),
+                Resumed {
+                    phase: "restarting".to_string(),
+                    requested: 1,
+                    total: 0,
+                    completed: 0,
+                    last_sequence: 5,
+                    elapsed: Duration::from_secs(3),
+                    last_event: events.get(3).cloned(),
+                    events: events.clone(),
+                },
+            )
+            .await;
+        resumed
+            .emit(None, "verifying", "waiting for 1 worker")
+            .await;
+        let sequences = resumed
+            .events()
+            .await
+            .iter()
+            .map(|event| (event.sequence, event.phase.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sequences,
+            [
+                (1, "resolving".to_string()),
+                (3, "downloading".to_string()),
+                (4, "downloading".to_string()),
+                (5, "warning".to_string()),
+                (6, "verifying".to_string()),
+            ]
+        );
+        client.shutdown_async().await;
     }
 
     #[tokio::test]

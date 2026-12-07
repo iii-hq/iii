@@ -783,6 +783,11 @@ pub struct Record {
     /// The event `last_sequence` numbers, shown by `compose::operation` across the restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event: Option<crate::operation::ProgressEvent>,
+    /// The operation's events up to there, oldest first and at most
+    /// [`crate::operation::TRAIL_LIMIT`]: `compose::operation` with `events: true` shows them
+    /// across the restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<crate::operation::ProgressEvent>,
     /// Why it rolled back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -1368,6 +1373,7 @@ pub(crate) mod tests {
             accepted_at_ms: now_ms(),
             last_sequence: 7,
             last_event: None,
+            events: Vec::new(),
             reason: None,
             rollback_announced: false,
             finished_at: None,

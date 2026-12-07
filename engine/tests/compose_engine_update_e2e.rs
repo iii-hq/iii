@@ -980,6 +980,39 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
         snapshot["last_sequence"], terminal["sequence"],
         "{snapshot}"
     );
+    // A client that was away reads the run's events after the fact, across the restart: those
+    // the old binary sent, then the new one's, in order and none twice.
+    let trail = case
+        .call(
+            "compose::operation",
+            json!({ "operation_id": operation_id, "events": true }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("operation: {error}"));
+    let trail = trail["events"].as_array().cloned().unwrap_or_default();
+    let phases = trail
+        .iter()
+        .map(|event| event["phase"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let at = |phase: &str| {
+        phases
+            .iter()
+            .position(|seen| *seen == phase)
+            .unwrap_or_else(|| panic!("no {phase} event: {trail:#?}"))
+    };
+    assert_eq!(at("accepted"), 0, "{trail:#?}");
+    assert!(at("restarting") < at("verifying"), "{trail:#?}");
+    assert!(at("verifying") < at("ready"), "{trail:#?}");
+    assert_eq!(at("complete"), trail.len() - 1, "{trail:#?}");
+    let sequences = trail
+        .iter()
+        .map(|event| event["sequence"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        sequences.windows(2).all(|pair| pair[0] < pair[1]),
+        "{sequences:?}"
+    );
+    assert_eq!(trail.last(), Some(&snapshot["last_event"]));
     assert_eq!(case.exe_version(), NEW);
     assert!(running(pid), "the daemon keeps its pid across the restart");
     assert!(
