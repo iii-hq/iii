@@ -2474,7 +2474,9 @@ async fn download_and_extract(
     if let Some(operation) = crate::operation::downloads()
         && report.finish(downloaded)
     {
-        Box::pin(operation.emit_download(container, downloaded, Some(downloaded))).await;
+        operation
+            .emit_download(container, downloaded, Some(downloaded))
+            .await;
     }
     Ok(())
 }

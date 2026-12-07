@@ -463,16 +463,24 @@ impl Operation {
     }
 
     /// `container`'s registry artifact: `current` bytes of `total` received so far.
-    pub async fn emit_download(&self, container: &str, current: u64, total: Option<u64>) {
-        self.emit_progress(
+    ///
+    /// A boxed `dyn` future: a download emits from deep inside a mutation's future, and the type
+    /// of the engine call behind the event would otherwise nest in it, past the depth the trait
+    /// solver follows when it proves that mutation `Send` (E0275 on rustc 1.100).
+    pub fn emit_download<'a>(
+        &'a self,
+        container: &'a str,
+        current: u64,
+        total: Option<u64>,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(self.emit_progress(
             Some(container),
             DOWNLOADING_PHASE,
             format!("Downloading {container}"),
             Some(current),
             total,
             false,
-        )
-        .await;
+        ))
     }
 
     pub(crate) async fn warn_once(&self, key: String, container: &str, detail: String) {
