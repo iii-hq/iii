@@ -291,12 +291,12 @@ impl Case {
         // `slow-on` holds a version and seconds: on that version, `api` waits that long before
         // it connects. `fail-on` holds a version `api` refuses to run on. `hold-on` holds a
         // version on which `api` ignores SIGTERM, so stopping it takes the whole stop timeout;
-        // it writes `hold-on.held` once it does.
+        // it writes its pid into `hold-on.held` once it does.
         let worker = project.join("api.sh");
         std::fs::write(
             &worker,
             format!(
-                "#!/bin/sh\nEXE='{exe}'\nSLOW_ON='{slow}'\nFAIL_ON='{fail}'\nHOLD_ON='{hold}'\nVERSION=\"$(\"$EXE\" --version)\"\nif [ -f \"$HOLD_ON\" ] && [ \"$VERSION\" = \"$(cat \"$HOLD_ON\")\" ]; then\n  trap '' TERM\n  : > \"$HOLD_ON.held\"\nfi\nif [ -f \"$SLOW_ON\" ] && [ \"$VERSION\" = \"$(sed -n 1p \"$SLOW_ON\")\" ]; then\n  sleep \"$(sed -n 2p \"$SLOW_ON\")\"\nfi\nif [ -f \"$FAIL_ON\" ] && [ \"$VERSION\" = \"$(cat \"$FAIL_ON\")\" ]; then\n  echo \"api: refusing to run on iii $VERSION\" >&2\n  exit 1\nfi\nexec '{test}' --ignored --exact engine_update_worker_fixture --nocapture\n",
+                "#!/bin/sh\nEXE='{exe}'\nSLOW_ON='{slow}'\nFAIL_ON='{fail}'\nHOLD_ON='{hold}'\nVERSION=\"$(\"$EXE\" --version)\"\nif [ -f \"$HOLD_ON\" ] && [ \"$VERSION\" = \"$(cat \"$HOLD_ON\")\" ]; then\n  trap '' TERM\n  echo $$ > \"$HOLD_ON.held\"\nfi\nif [ -f \"$SLOW_ON\" ] && [ \"$VERSION\" = \"$(sed -n 1p \"$SLOW_ON\")\" ]; then\n  sleep \"$(sed -n 2p \"$SLOW_ON\")\"\nfi\nif [ -f \"$FAIL_ON\" ] && [ \"$VERSION\" = \"$(cat \"$FAIL_ON\")\" ]; then\n  echo \"api: refusing to run on iii $VERSION\" >&2\n  exit 1\nfi\nexec '{test}' --ignored --exact engine_update_worker_fixture --nocapture\n",
                 exe = bin.join("iii").display(),
                 slow = root.path().join("slow-on").display(),
                 fail = root.path().join("fail-on").display(),
@@ -356,6 +356,31 @@ impl Case {
 
     fn backup(&self) -> PathBuf {
         self.record_path().with_file_name("engine-update")
+    }
+
+    fn stop_marker(&self) -> PathBuf {
+        self.record_path().with_file_name("engine-update.stop")
+    }
+
+    /// Waits until `api` ignores SIGTERM (`hold-on`): a stop before it did would be over at
+    /// once. Its pid, which leads its process group.
+    async fn wait_held(&self) -> i32 {
+        let held = self.path("hold-on.held");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(&held)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "api never started\n{}",
+                self.output()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     fn guard_log(&self) -> String {
@@ -1439,17 +1464,7 @@ async fn a_double_ctrl_c_during_the_trial_restores_the_old_build_and_starts_noth
     let operation_id = case.update().await;
     case.wait_record("verifying", |record| record["phase"] == "verifying")
         .await;
-    // `api` ignores SIGTERM from here on: a stop before it did would be over at once.
-    let held = case.path("hold-on.held");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !held.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "api never started\n{}",
-            case.output()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let api = case.wait_held().await;
     let interrupt = || {
         nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(pid as i32),
@@ -1500,6 +1515,16 @@ async fn a_double_ctrl_c_during_the_trial_restores_the_old_build_and_starts_noth
         "{}",
         case.guard_log()
     );
+    assert!(
+        !case.stop_marker().exists(),
+        "the stop's marker went with it"
+    );
+    // `api` ignored SIGTERM; the daemon's reaper kills its group past the stop grace.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while group_alive(api) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!group_alive(api), "api (pid {api}) outlived the daemon");
 
     // Started again by hand, the old build answers for the update.
     case.start();
@@ -1507,4 +1532,91 @@ async fn a_double_ctrl_c_during_the_trial_restores_the_old_build_and_starts_noth
     let snapshot = case.wait_finished(&operation_id).await;
     assert_eq!(snapshot["status"], "failed", "{snapshot}");
     assert_eq!(snapshot["last_event"]["detail"], detail, "{snapshot}");
+}
+
+/// The same double Ctrl+C under a supervisor (`Restart=on-failure`): the 130 it exits with is a
+/// failure, so the supervisor starts the daemon again at once. That start finds the stop, puts
+/// the old build, file and lock back, ends the update, and exits 0 without serving, which the
+/// supervisor leaves stopped. The guard starts nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(engine_update)]
+async fn a_double_ctrl_c_under_a_supervisor_ends_the_update_on_its_restart_and_serves_nothing() {
+    let mut case = Case::new("double-stop-supervised", &builds().new)
+        .with_env("III_TEST_ENGINE_UPDATE_EDIT", "1")
+        .with_env("III_TEST_ENGINE_UPDATE_FAST", "1")
+        .with_env("III_TEST_ENGINE_UPDATE_SUPERVISOR", "systemd");
+    std::fs::write(case.path("slow-on"), format!("{NEW}\n60\n")).unwrap();
+    std::fs::write(case.path("hold-on"), NEW).unwrap();
+    case.start();
+    case.wait_ready().await;
+    let pid = case.daemon_pid();
+    let before = case.files();
+
+    let operation_id = case.update().await;
+    case.wait_record("verifying", |record| record["phase"] == "verifying")
+        .await;
+    case.wait_held().await;
+    let interrupt = || {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGINT,
+        )
+    };
+    interrupt().unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    interrupt().unwrap();
+    let status = case.wait_exit().await;
+    assert_eq!(status.code(), Some(130), "{status:?}\n{}", case.output());
+
+    // As systemd does, about 100 ms later, with whatever binary is at the path.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    case.start();
+    let status = case.wait_exit().await;
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the restart serves nothing: {status:?}\n{}",
+        case.output()
+    );
+    assert!(
+        case.output().contains("nothing started"),
+        "{}",
+        case.output()
+    );
+    let ended = case.record().unwrap();
+    assert_eq!(ended["phase"], "failed", "{ended}");
+    assert_eq!(ended["no_restart"], true, "{ended}");
+    assert_eq!(
+        ended["outcome"]["detail"],
+        format!("rolled back to {OLD}: the engine was stopped while the update was being checked"),
+        "{ended}"
+    );
+    assert_eq!(case.exe_version(), OLD, "the old build is back");
+    assert_eq!(case.files(), before);
+    assert!(!case.backup().exists());
+    assert!(!case.stop_marker().exists());
+    // The guard leaves without starting anything.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !case.guard_log().contains("leaving") && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(case.guard_log().contains("leaving"), "{}", case.guard_log());
+    assert!(
+        !case.guard_log().contains("started iii"),
+        "{}",
+        case.guard_log()
+    );
+    assert!(case.daemons().is_empty(), "{:?}", case.daemons());
+
+    // The next start serves the old build, which answers for the update.
+    case.start();
+    case.wait_ready().await;
+    let snapshot = case.wait_finished(&operation_id).await;
+    assert_eq!(snapshot["status"], "failed", "{snapshot}");
+}
+
+/// Whether the process `pid` runs, or any of the group it leads.
+fn group_alive(pid: i32) -> bool {
+    use nix::{sys::signal, unistd::Pid};
+    running(pid as u32) || signal::killpg(Pid::from_raw(pid), None).is_ok()
 }
