@@ -868,6 +868,180 @@ async fn observe_waits_for_a_function_nobody_hosts() {
     );
 }
 
+/// A reader that keeps stdout open and stops reading does not hold up the end: `--timeout-ms`
+/// and SIGTERM end `iii observe` on time though its write into the full pipe never returns, and
+/// the observer goes with it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_ends_on_time_while_its_output_is_blocked() {
+    let engine = start().await;
+    let cwd = tempfile::tempdir().unwrap();
+    // One line far bigger than a pipe holds.
+    let fill = "x".repeat(256 << 10);
+    for (args, signal, code) in [
+        (
+            &["cli-streams::payload", "--timeout-ms", "4000"][..],
+            false,
+            0,
+        ),
+        (&["cli-streams::payload"][..], true, 143),
+    ] {
+        let mut child = iii_observe(&engine.url, cwd.path(), args).spawn().unwrap();
+        let stderr = observing(&mut child).await;
+        engine
+            ._sdk
+            .call(CallRequest::new(
+                "cli-streams::payload",
+                json!({ "fill": fill }),
+            ))
+            .await
+            .unwrap();
+        // One byte read says the line is being written; the rest stays unread and the write blocks.
+        let mut unread = child.stdout.take().unwrap();
+        let mut first = [0u8; 1];
+        tokio::time::timeout(
+            WAIT,
+            tokio::io::AsyncReadExt::read_exact(&mut unread, &mut first),
+        )
+        .await
+        .expect("the observation was written")
+        .unwrap();
+        if signal {
+            let pid = child.id().unwrap().to_string();
+            assert!(
+                std::process::Command::new("kill")
+                    .args(["-TERM", &pid])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let status = tokio::time::timeout(WAIT, child.wait())
+            .await
+            .expect("iii observe waited for a blocked write")
+            .unwrap();
+        let stderr = rest(stderr).await;
+        assert_eq!(status.code(), Some(code), "exited with {status}: {stderr}");
+        assert_eq!(
+            observers(&engine).await,
+            0,
+            "the observer outlived the command"
+        );
+        drop(unread);
+    }
+}
+
+/// Calls that keep coming do not hold up `--timeout-ms`: the deadline is served while
+/// observations wait to be printed, here for a reader slower than the calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_ends_on_time_while_calls_stream_in() {
+    let engine = start().await;
+    let cwd = tempfile::tempdir().unwrap();
+    let mut child = iii_observe(
+        &engine.url,
+        cwd.path(),
+        &["cli-streams::payload", "--timeout-ms", "3000"],
+    )
+    .spawn()
+    .unwrap();
+    let stderr = observing(&mut child).await;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let printed = tokio::spawn(async move {
+        let mut printed = 0usize;
+        while let Ok(Some(_)) = lines.next_line().await {
+            printed += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        printed
+    });
+    let calling = Arc::new(AtomicBool::new(true));
+    let callers: Vec<_> = (0..16)
+        .map(|_| {
+            let sdk = engine._sdk.clone();
+            let calling = calling.clone();
+            tokio::spawn(async move {
+                while calling.load(Ordering::SeqCst) {
+                    let _ = sdk
+                        .call(CallRequest::new("cli-streams::payload", json!({ "n": 1 })))
+                        .await;
+                }
+            })
+        })
+        .collect();
+    let status = tokio::time::timeout(WAIT, child.wait()).await;
+    calling.store(false, Ordering::SeqCst);
+    for caller in callers {
+        caller.await.unwrap();
+    }
+    let status = status
+        .expect("iii observe ran past its deadline while calls came in")
+        .unwrap();
+    let stderr = rest(stderr).await;
+    assert_eq!(status.code(), Some(0), "exited with {status}: {stderr}");
+    assert!(printed.await.unwrap() > 0, "nothing was observed");
+}
+
+/// A function that loses its last host: the observer waits for another one, and `iii observe`
+/// says so again.
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_says_again_that_it_waits_once_the_host_is_gone() {
+    let engine = start().await;
+    let cwd = tempfile::tempdir().unwrap();
+    let host = register_worker(
+        &engine.url,
+        InitOptions {
+            metadata: Some(WorkerMetadata {
+                name: "cli-streams-leaving".to_string(),
+                ..WorkerMetadata::default()
+            }),
+            otel: Some(OtelConfig {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+            identity: WorkerIdentityMode::Explicit,
+            ..Default::default()
+        },
+    );
+    host.wait_until_registered(WAIT)
+        .await
+        .expect("engine reachable");
+    let leaving = host.register_function(
+        "cli-streams::leaving",
+        RegisterFunction::new_async(|req: Value| async move { Ok::<_, Error>(req) }),
+    );
+    ready(&leaving).await;
+
+    let mut child = iii_observe(
+        &engine.url,
+        cwd.path(),
+        &["cli-streams::leaving", "--timeout-ms", "8000"],
+    )
+    .spawn()
+    .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let line = tokio::time::timeout(WAIT, stderr.next_line())
+        .await
+        .expect("the observer became active")
+        .unwrap()
+        .unwrap_or_default();
+    assert!(line.starts_with("Observing cli-streams::leaving"), "{line}");
+
+    host.shutdown_async().await;
+    let status = tokio::time::timeout(WAIT, child.wait())
+        .await
+        .expect("iii observe exited")
+        .unwrap();
+    let stderr = rest(stderr).await;
+    assert_eq!(status.code(), Some(0), "exited with {status}: {stderr}");
+    assert!(
+        stderr.contains(
+            "No worker hosts cli-streams::leaving in namespace default yet; \
+             waiting for one to register it"
+        ),
+        "{stderr}"
+    );
+}
+
 /// The first SIGTERM closes the streams, the function sees its writes fail and answers, and
 /// `iii call` exits with that answer.
 #[cfg(unix)]

@@ -170,8 +170,10 @@ enum Commands {
     /// It runs until Ctrl+C or SIGTERM (exit 128 plus the signal's number),
     /// until `--timeout-ms` runs out (exit 0), or with `--once` until the first
     /// observation is printed (exit 0; 124 when `--timeout-ms` ran out first).
-    /// An observer the engine refuses, such as one with an invalid filter,
-    /// exits 1. The observer is removed on every way out.
+    /// These timeout codes apply once the engine was reached. An engine that
+    /// cannot be reached exits 1, also when `--timeout-ms` runs out first. An
+    /// observer the engine refuses, such as one with an invalid filter, exits
+    /// 1. The observer is removed on every way out.
     ///
     /// `iii observe state::on-changed --filter '{"input.scope":{"$eq":"run"}}'`
     /// prints each change of a state scope.

@@ -10,7 +10,6 @@
 //! An observer's target has to be a registered function, so the command
 //! registers a sink of its own on its connection and points the observer at it.
 
-use std::io::Write;
 use std::time::Duration;
 
 use iii::protocol::DEFAULT_NAMESPACE;
@@ -19,6 +18,7 @@ use iii_sdk::{
     InitOptions, ObserverReason, ObserverState, RegisterFunction, Source, register_worker,
 };
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 
 use crate::cli_call::{exec, streams::Interrupt};
 
@@ -45,7 +45,8 @@ pub struct ObserveArgs {
     pub once: bool,
 
     /// Stop after this many milliseconds. Without `--once` that is a normal
-    /// end (exit 0); with `--once` and no observation yet it exits 124.
+    /// end (exit 0); with `--once` and no observation yet it exits 124. An
+    /// engine not reached by then exits 1.
     #[arg(long, value_name = "MS")]
     pub timeout_ms: Option<u64>,
 
@@ -107,12 +108,25 @@ fn exit_code(end: End, once: bool) -> i32 {
     }
 }
 
-/// Writes `observation` as one line of compact JSON, flushed at once so a
-/// pipe or a background reader sees it.
-fn print_line(observation: &Value) -> std::io::Result<()> {
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "{observation}")?;
-    out.flush()
+/// Writes each observation to stdout as one line of compact JSON, flushed at
+/// once so a pipe or a background reader sees it; with `once`, the first
+/// only. A task of its own: a reader that stops reading blocks the write, and
+/// that must not hold up `--timeout-ms` or a signal.
+fn print_lines(
+    mut observations: tokio::sync::mpsc::Receiver<Value>,
+    once: bool,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    tokio::spawn(async move {
+        let mut out = tokio::io::stdout();
+        while let Some(observation) = observations.recv().await {
+            out.write_all(format!("{observation}\n").as_bytes()).await?;
+            out.flush().await?;
+            if once {
+                break;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Runs `iii observe` and returns its exit code.
@@ -149,7 +163,8 @@ pub async fn run(args: &ObserveArgs) -> i32 {
 
     // Bounded, and awaited by the sink: while stdout is behind, deliveries
     // wait and the engine's in-flight limit holds the rest.
-    let (deliver, mut observations) = tokio::sync::mpsc::channel::<Value>(64);
+    let (deliver, observations) = tokio::sync::mpsc::channel::<Value>(64);
+    let mut printer = print_lines(observations, args.once);
     let sink = iii.register_function(
         format!("cli::observe::{}", uuid::Uuid::new_v4()),
         RegisterFunction::new_async(move |observation: Value| {
@@ -206,19 +221,21 @@ pub async fn run(args: &ObserveArgs) -> i32 {
     tokio::pin!(waiting);
     let end = loop {
         tokio::select! {
-            // In order: an observation already received is printed before a
-            // timeout or a signal that came with it ends the command.
+            // The printer first: `--once` whose line is written wins over a
+            // timeout that came with it. It ends once, so it starves nothing.
             biased;
-            Some(observation) = observations.recv() => match print_line(&observation) {
-                Ok(()) if args.once => break End::Done,
-                Ok(()) => {}
-                // `iii observe ... | head -1`: the reader has what it wanted.
-                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => break End::Done,
-                Err(error) => {
-                    eprintln!("Error: could not write to stdout: {error}");
-                    break End::Failed;
-                }
-            },
+            printed = &mut printer => {
+                let printed = printed.unwrap_or_else(|error| Err(std::io::Error::other(error)));
+                break match printed {
+                    Ok(()) => End::Done,
+                    // `iii observe ... | head -1`: the reader has what it wanted.
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => End::Done,
+                    Err(error) => {
+                        eprintln!("Error: could not write to stdout: {error}");
+                        End::Failed
+                    }
+                };
+            }
             Some((state, reason)) = states.recv() => match state {
                 ObserverState::Active if !active => {
                     active = true;
@@ -227,6 +244,15 @@ pub async fn run(args: &ObserveArgs) -> i32 {
                         args.function_path,
                         observer.id()
                     );
+                }
+                // The function lost its last host: wait for another one, and
+                // say so again in time.
+                ObserverState::Pending if active => {
+                    active = false;
+                    said_waiting = false;
+                    waiting
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + WAITING_NOTICE);
                 }
                 ObserverState::Error | ObserverState::Disposed => {
                     report(&state, reason);
@@ -262,8 +288,9 @@ pub async fn run(args: &ObserveArgs) -> i32 {
         }
     };
 
-    // A delivery waiting for room in the channel returns at once.
-    drop(observations);
+    // Not waited for: a write into a pipe nobody reads never returns. Its
+    // channel goes with it, so a delivery waiting for room returns at once.
+    printer.abort();
     let _ = tokio::time::timeout(CLEANUP_GRACE, observer.dispose()).await;
     sink.unregister();
     iii.shutdown_async().await;
