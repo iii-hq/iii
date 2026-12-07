@@ -9,9 +9,14 @@
 //! dies before it reads the record, or one that hangs.
 //!
 //! It leads a session of its own, so the end of the daemon's process group (a terminal that
-//! closes, launchd cleaning up a job) does not end it. Under systemd it lives only as long as the
-//! unit's control group does: with `KillMode=process` it outlives a crash of the daemon, with the
-//! default `control-group` it dies with it, and the trial counter alone rolls a crash loop back.
+//! closes, launchd cleaning up a job) does not end it. Under a systemd service that would kill it
+//! with the daemon (`KillMode=control-group`), it runs in a transient scope of its own.
+//!
+//! It acts only on a daemon two looks in a row saw gone ([`DEAD_LOOKS`]), and never starts one a
+//! supervisor runs or its operator stopped: under systemd or launchd it puts the old files back
+//! and ends the update in the record, and the supervisor starts the old binary, or nothing does.
+//! Without a supervisor it starts the old daemon only when no stop was recorded. A `kill -9`
+//! records nothing, so it counts as a crash.
 
 use std::{
     path::{Path, PathBuf},
@@ -19,8 +24,8 @@ use std::{
 };
 
 use super::{
-    record::{self, Held, Loaded, Locked, Paths, Phase, Record, Supervisor, now_secs},
-    restart, timeouts,
+    record::{self, Held, Liveness, Loaded, Locked, Paths, Phase, Record, Supervisor, now_secs},
+    restart, timeouts, trial,
 };
 
 /// Present in the environment of the process that should run [`run`], naming the record.
@@ -29,6 +34,10 @@ pub const ENV: &str = "III_COMPOSE_ENGINE_UPDATE_GUARD";
 /// Long past any update's own deadlines: a restart (90 s), an up (15 min), a verification
 /// (2 min) and a supervisor's start (1 min) come to under 20 minutes.
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+/// How many looks in a row must see the daemon gone before the guard acts on it: one look that
+/// raced its exit, or could not read it, is no death.
+pub(crate) const DEAD_LOOKS: u32 = 2;
 
 /// The record this process was started to guard, if it was started as the guard.
 pub fn requested() -> Option<PathBuf> {
@@ -46,15 +55,21 @@ pub(crate) enum Action {
         reason: String,
         kill: bool,
     },
-    /// Start the old daemon: nothing else will.
+    /// Start the old daemon: no supervisor runs it, and nobody stopped it.
     Start,
+    /// End the rolled-back update in the record and leave, starting nothing: the operator
+    /// stopped the daemon, or its supervisor starts it (or does not).
+    Settle(String),
 }
 
 /// What the guard saw on one poll, each deadline already measured on its own clock.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Seen {
+    /// This look saw the daemon run.
     pub alive: bool,
-    /// How long the daemon has been seen dead.
+    /// How many looks in a row saw it gone; `0` when the last one saw it, or could not tell.
+    pub dead_looks: u32,
+    /// How long since the first of those looks.
     pub dead_for: Option<Duration>,
     pub restart_expired: bool,
     /// Past the verification's deadline and the slack after it.
@@ -83,9 +98,16 @@ pub(crate) fn decide(record: Option<&Record>, operation_id: &str, seen: Seen) ->
     }
     let limits = timeouts();
     let supervised = record.supervisor != Supervisor::None;
-    let dead_for =
-        |length: Duration| !seen.alive && seen.dead_for.is_some_and(|dead| dead >= length);
-    let grace = if supervised {
+    let stopped = record.no_restart;
+    // Gone by `DEAD_LOOKS` looks in a row, the first of them `length` ago.
+    let dead_for = |length: Duration| {
+        seen.dead_looks >= DEAD_LOOKS && seen.dead_for.is_some_and(|dead| dead >= length)
+    };
+    // A hung daemon is stopped unless a look saw it gone; `stop` signals only the very process
+    // the record names, so a look that could not tell does no harm.
+    let kill = seen.dead_looks == 0;
+    // A supervisor gets time to start it again, unless the operator stopped it.
+    let grace = if supervised && !stopped {
         limits.supervised_grace
     } else {
         Duration::ZERO
@@ -97,39 +119,41 @@ pub(crate) fn decide(record: Option<&Record>, operation_id: &str, seen: Seen) ->
                 "iii {to} did not start within {}s",
                 limits.restart.as_secs()
             ),
-            kill: seen.alive,
+            kill,
         },
         Phase::Verifying if seen.verify_expired => Action::RollBack {
             reason: format!("iii {to} did not verify its workers in time"),
-            kill: seen.alive,
+            kill,
         },
         Phase::Verifying if seen.up_expired => Action::RollBack {
             reason: format!(
                 "iii {to} did not bring the project up within {}s",
                 limits.up.as_secs()
             ),
-            kill: seen.alive,
+            kill,
         },
         Phase::Verifying if seen.stalled && seen.alive => Action::RollBack {
             reason: format!("iii {to} stopped responding while its project started"),
             kill: true,
         },
         Phase::Restarting | Phase::Verifying if dead_for(grace) => Action::RollBack {
-            reason: format!("iii {to} stopped before its workers were verified"),
+            reason: if stopped {
+                restart::STOPPED_ON_TRIAL.to_string()
+            } else {
+                format!("iii {to} stopped before its workers were verified")
+            },
             kill: false,
         },
-        Phase::RollingBack if record.no_restart && !seen.alive => Action::Exit(
+        // The old daemon runs: it ends the update itself.
+        Phase::RollingBack if seen.alive => Action::Wait,
+        Phase::RollingBack if stopped && dead_for(Duration::ZERO) => Action::Settle(
             "the daemon was stopped by its operator: nothing starts it again".to_string(),
         ),
-        Phase::RollingBack
-            if dead_for(if supervised {
-                limits.supervised_start
-            } else {
-                Duration::ZERO
-            }) =>
-        {
-            Action::Start
-        }
+        Phase::RollingBack if supervised && dead_for(limits.supervised_start) => Action::Settle(
+            "its supervisor did not start it again; the guard starts no supervised daemon"
+                .to_string(),
+        ),
+        Phase::RollingBack if !supervised && !stopped && dead_for(Duration::ZERO) => Action::Start,
         _ => Action::Wait,
     }
 }
@@ -188,6 +212,10 @@ pub fn run(record: &Path) -> i32 {
     let limits = timeouts();
     // The last record read whole: it stands in for one damaged on disk, so the guard still
     // rolls back what it knows of.
+    //
+    // This first lock waits, unlike every later one: the old daemon is waiting for this guard to
+    // write its pid and holds nothing meanwhile. A guard that cannot take it never reports, and
+    // the old daemon then gives the update up before it swaps anything (fail-closed).
     let mut known = {
         let Some(locked) = Locked::existing(&paths).ok().flatten() else {
             log("no engine update to guard");
@@ -219,6 +247,7 @@ pub fn run(record: &Path) -> i32 {
     ));
     let started = Instant::now();
     let mut dead_since: Option<Instant> = None;
+    let mut dead_looks = 0_u32;
     let (mut restart_at, mut verify_at, mut up_at) =
         (Anchor::default(), Anchor::default(), Anchor::default());
     let mut beat = Beat {
@@ -264,18 +293,23 @@ pub fn run(record: &Path) -> i32 {
                 continue;
             }
         };
-        let alive = record.as_ref().is_some_and(Record::daemon_alive);
-        dead_since = if alive {
-            None
+        let look = record.as_ref().map(Record::daemon_liveness);
+        let alive = look == Some(Liveness::Alive);
+        if look == Some(Liveness::Dead) {
+            dead_looks += 1;
+            dead_since = dead_since.or(Some(Instant::now()));
         } else {
-            dead_since.or(Some(Instant::now()))
-        };
+            // Seen, or not known this time: the count starts again.
+            dead_looks = 0;
+            dead_since = None;
+        }
         let seen = match &record {
             Some(current) => {
                 let starting =
                     current.phase == Phase::Verifying && current.verify_deadline.is_none();
                 Seen {
                     alive,
+                    dead_looks,
                     dead_for: dead_since.map(|since| since.elapsed()),
                     restart_expired: current.phase == Phase::Restarting
                         && restart_at.expired(
@@ -332,11 +366,29 @@ pub fn run(record: &Path) -> i32 {
             }
             (Action::Start, Some(record)) => {
                 drop(locked);
-                match start(record) {
+                match start(&paths, record) {
                     Ok(pid) => log(&format!("started iii {} again (pid {pid})", record.from)),
                     Err(error) => log(&format!("could not start iii {}: {error}", record.from)),
                 }
                 return 0;
+            }
+            (Action::Settle(why), Some(record)) => {
+                let sequence = record.last_sequence + 1;
+                let settled = trial::settle_locked(&locked, record, sequence);
+                drop(locked);
+                match settled {
+                    Ok(_) => {
+                        trial::drop_backup(&paths, record);
+                        log(&format!(
+                            "ended the update as rolled back, starting nothing: {why}"
+                        ));
+                        return 0;
+                    }
+                    Err(error) => {
+                        log(&format!("could not end the update in its record: {error}"));
+                        return 1;
+                    }
+                }
             }
             (Action::Exit(why), _) => {
                 log(&format!("leaving: {why}"));
@@ -390,8 +442,9 @@ fn stop(record: &Record) {
     }
 }
 
-/// Starts the old daemon as it was started, writing where it wrote.
-fn start(record: &Record) -> std::io::Result<u32> {
+/// Starts the old daemon as it was started, writing where it wrote: from its saved copy when
+/// the rollback could not put it back in place.
+fn start(paths: &Paths, record: &Record) -> std::io::Result<u32> {
     use std::process::{Command, Stdio};
 
     let output = |path: &Option<PathBuf>| {
@@ -400,7 +453,7 @@ fn start(record: &Record) -> std::io::Result<u32> {
             .map_or_else(Stdio::inherit, Stdio::from)
     };
     let mut argv = record.argv.iter();
-    let mut command = Command::new(&record.exe_path);
+    let mut command = Command::new(restart::rollback_binary(paths, record));
     #[cfg(unix)]
     if let Some(arg0) = argv.next() {
         use std::os::unix::process::CommandExt;
@@ -431,45 +484,82 @@ mod tests {
         record
     }
 
-    fn seen(alive: bool, dead_for: Option<u64>) -> Seen {
+    /// One look: alive, or gone for `looks` looks in a row, the first `secs` ago.
+    fn seen(alive: bool, dead: Option<(u32, u64)>) -> Seen {
         Seen {
             alive,
-            dead_for: dead_for.map(Duration::from_secs),
+            dead_looks: dead.map_or(0, |(looks, _)| looks),
+            dead_for: dead.map(|(_, secs)| Duration::from_secs(secs)),
             ..Seen::default()
         }
     }
 
+    /// The decision table of a daemon found gone: supervised or not, a stop recorded or not,
+    /// one look or two, during the trial and after the rollback.
     #[test]
-    fn a_new_binary_that_dies_unsupervised_is_rolled_back_and_the_old_one_started() {
-        let restarting = at(Phase::Restarting, Supervisor::None);
-        assert_eq!(
-            decide(Some(&restarting), "op", seen(true, None)),
-            Action::Wait
-        );
-        assert!(matches!(
-            decide(Some(&restarting), "op", seen(false, Some(0))),
-            Action::RollBack { kill: false, reason } if reason.contains("stopped before")
-        ));
-        let rolling = at(Phase::RollingBack, Supervisor::None);
-        assert_eq!(
-            decide(Some(&rolling), "op", seen(false, Some(2))),
-            Action::Start
-        );
-        assert_eq!(decide(Some(&rolling), "op", seen(true, None)), Action::Wait);
+    fn the_guard_acts_on_a_death_two_looks_saw_and_starts_only_an_unsupervised_unstopped_daemon() {
+        let limits = timeouts();
+        // Long enough past any grace or supervisor wait.
+        let long = limits
+            .supervised_grace
+            .max(limits.supervised_start)
+            .as_secs();
+        for supervisor in [Supervisor::None, Supervisor::Systemd, Supervisor::Launchd] {
+            let supervised = supervisor != Supervisor::None;
+            for stopped in [false, true] {
+                for looks in [1, 2] {
+                    let case = format!("{supervisor:?}, stopped {stopped}, {looks} look(s)");
+                    let gone = seen(false, Some((looks, long)));
+                    for phase in [Phase::Restarting, Phase::Verifying] {
+                        let mut trial = at(phase, supervisor);
+                        trial.no_restart = stopped;
+                        let action = decide(Some(&trial), "op", gone);
+                        if looks < DEAD_LOOKS {
+                            assert_eq!(action, Action::Wait, "{phase:?}, {case}");
+                        } else {
+                            assert!(
+                                matches!(&action, Action::RollBack { kill: false, reason }
+                                    if reason.contains("stopped") ),
+                                "{phase:?}, {case}: {action:?}"
+                            );
+                        }
+                    }
+                    let mut rolled = at(Phase::RollingBack, supervisor);
+                    rolled.no_restart = stopped;
+                    let action = decide(Some(&rolled), "op", gone);
+                    let expected = match (looks >= DEAD_LOOKS, supervised, stopped) {
+                        (false, _, _) => "wait",
+                        (true, false, false) => "start",
+                        (true, _, _) => "settle",
+                    };
+                    match (expected, &action) {
+                        ("wait", Action::Wait) | ("start", Action::Start) => {}
+                        ("settle", Action::Settle(_)) => {}
+                        _ => panic!("after the rollback, {case}: {action:?}, not {expected}"),
+                    }
+                    // Seen running: the old daemon ends the update itself.
+                    assert_eq!(
+                        decide(Some(&rolled), "op", seen(true, None)),
+                        Action::Wait,
+                        "{case}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn nothing_starts_a_daemon_its_operator_stopped() {
-        let mut stopped = at(Phase::RollingBack, Supervisor::None);
+    fn a_stop_recorded_during_the_trial_is_the_rollbacks_reason() {
+        let mut stopped = at(Phase::Verifying, Supervisor::None);
         stopped.no_restart = true;
         assert!(matches!(
-            decide(Some(&stopped), "op", seen(false, Some(600))),
-            Action::Exit(why) if why.contains("operator")
+            decide(Some(&stopped), "op", seen(false, Some((2, 0)))),
+            Action::RollBack { reason, .. } if reason == restart::STOPPED_ON_TRIAL
         ));
-        stopped.supervisor = Supervisor::Systemd;
+        let crashed = at(Phase::Verifying, Supervisor::None);
         assert!(matches!(
-            decide(Some(&stopped), "op", seen(false, Some(600))),
-            Action::Exit(_)
+            decide(Some(&crashed), "op", seen(false, Some((2, 0)))),
+            Action::RollBack { reason, .. } if reason.contains("stopped before its workers")
         ));
     }
 
@@ -478,15 +568,22 @@ mod tests {
         let limits = timeouts();
         let restarting = at(Phase::Restarting, Supervisor::Systemd);
         assert_eq!(
-            decide(Some(&restarting), "op", seen(false, Some(1))),
+            decide(Some(&restarting), "op", seen(false, Some((2, 1)))),
             Action::Wait
         );
         assert!(matches!(
             decide(
                 Some(&restarting),
                 "op",
-                seen(false, Some(limits.supervised_grace.as_secs()))
+                seen(false, Some((2, limits.supervised_grace.as_secs())))
             ),
+            Action::RollBack { .. }
+        ));
+        // Stopped by its operator: no grace, its supervisor will not start it.
+        let mut stopped = restarting.clone();
+        stopped.no_restart = true;
+        assert!(matches!(
+            decide(Some(&stopped), "op", seen(false, Some((2, 0)))),
             Action::RollBack { .. }
         ));
         let rolling = at(Phase::RollingBack, Supervisor::Launchd);
@@ -494,18 +591,37 @@ mod tests {
             decide(
                 Some(&rolling),
                 "op",
-                seen(false, Some(limits.supervised_grace.as_secs()))
+                seen(false, Some((2, limits.supervised_grace.as_secs())))
             ),
             Action::Wait
         );
-        assert_eq!(
+        assert!(matches!(
             decide(
                 Some(&rolling),
                 "op",
-                seen(false, Some(limits.supervised_start.as_secs()))
+                seen(false, Some((2, limits.supervised_start.as_secs())))
             ),
-            Action::Start
-        );
+            Action::Settle(_)
+        ));
+    }
+
+    #[test]
+    fn a_look_that_cannot_tell_is_neither_alive_nor_dead() {
+        // What the loop makes of an unreadable look: not alive, and no look seen gone.
+        let unknown = seen(false, None);
+        let rolling = at(Phase::RollingBack, Supervisor::None);
+        assert_eq!(decide(Some(&rolling), "op", unknown), Action::Wait);
+        let verifying = at(Phase::Verifying, Supervisor::None);
+        assert_eq!(decide(Some(&verifying), "op", unknown), Action::Wait);
+        // Past a deadline it still rolls back, and `stop` checks who it signals.
+        let late = Seen {
+            verify_expired: true,
+            ..unknown
+        };
+        assert!(matches!(
+            decide(Some(&verifying), "op", late),
+            Action::RollBack { kill: true, .. }
+        ));
     }
 
     #[test]
@@ -553,17 +669,17 @@ mod tests {
         for phase in [Phase::Complete, Phase::Failed] {
             let done = at(phase, Supervisor::None);
             assert!(matches!(
-                decide(Some(&done), "op", seen(false, Some(99))),
+                decide(Some(&done), "op", seen(false, Some((2, 99)))),
                 Action::Exit(_)
             ));
         }
         let other = at(Phase::Restarting, Supervisor::None);
         assert!(matches!(
-            decide(Some(&other), "another", seen(false, Some(9))),
+            decide(Some(&other), "another", seen(false, Some((2, 9)))),
             Action::Exit(_)
         ));
         assert!(matches!(
-            decide(None, "op", seen(false, Some(9))),
+            decide(None, "op", seen(false, Some((2, 9)))),
             Action::Exit(_)
         ));
         let old = Seen {

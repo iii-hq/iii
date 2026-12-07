@@ -116,7 +116,8 @@ impl Supervision {
         if std::env::var_os("INVOCATION_ID").is_some()
             && let Some(unit) = systemd_unit()
         {
-            let guard = guard_launch(&unit, kill_mode(&unit).as_deref());
+            let can_scope = which("systemd-run").is_some() && (unit.user || is_root());
+            let guard = guard_launch(&unit, kill_mode(&unit), can_scope);
             return Self {
                 supervisor: Supervisor::Systemd,
                 guard,
@@ -141,12 +142,31 @@ impl Supervision {
     }
 }
 
-/// How the guard survives `unit`, whose `KillMode` is `kill_mode` (unknown when `None`).
-pub fn guard_launch(unit: &SystemdUnit, kill_mode: Option<&str>) -> GuardLaunch {
-    if matches!(kill_mode, Some("process" | "none")) {
+/// How the guard survives `unit`. `kill_mode` is the unit's `KillMode` as its manager answered
+/// (`None` when the answer named none), or why it could not be asked; `can_scope` says whether
+/// `systemd-run` can put the guard in a scope of that manager (installed, and a user unit or
+/// root). A manager that cannot be asked refuses the update before anything is downloaded: a
+/// guard the service may kill, or one placed through a bus that is not there, guards nothing.
+pub fn guard_launch(
+    unit: &SystemdUnit,
+    kill_mode: std::result::Result<Option<String>, String>,
+    can_scope: bool,
+) -> GuardLaunch {
+    let kill_mode = match kill_mode {
+        Ok(kill_mode) => kill_mode,
+        Err(reason) => {
+            return GuardLaunch::Impossible(format!(
+                "iii cannot ask systemd how it stops the engine's service {} ({reason}), so it \
+                 cannot keep the update's safety guard running: start the engine from a shell, \
+                 or fix systemd's bus, to update it.",
+                unit.name
+            ));
+        }
+    };
+    if matches!(kill_mode.as_deref(), Some("process" | "none")) {
         return GuardLaunch::Direct;
     }
-    let can_scope = which("systemd-run").is_some() && (unit.user || is_root());
+    // `control-group`, `mixed`, or none named (systemd's default is `control-group`).
     if can_scope {
         return GuardLaunch::Scope { user: unit.user };
     }
@@ -194,8 +214,8 @@ pub fn unit_of_cgroup(text: &str) -> Option<SystemdUnit> {
     })
 }
 
-/// `KillMode` of `unit`, as its manager says.
-fn kill_mode(unit: &SystemdUnit) -> Option<String> {
+/// `KillMode` of `unit`, as its manager says, or why it could not be asked.
+fn kill_mode(unit: &SystemdUnit) -> std::result::Result<Option<String>, String> {
     let mut command = std::process::Command::new("systemctl");
     if unit.user {
         command.arg("--user");
@@ -203,16 +223,35 @@ fn kill_mode(unit: &SystemdUnit) -> Option<String> {
     let output = command
         .args(["show", "--property=KillMode", "--", &unit.name])
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+        .map_err(|error| format!("systemctl did not run: {error}"))?;
+    kill_mode_of(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// What `systemctl show --property=KillMode` answered: the mode, `None` when it named none, or
+/// why it failed.
+pub fn kill_mode_of(
+    succeeded: bool,
+    stdout: &str,
+    stderr: &str,
+) -> std::result::Result<Option<String>, String> {
+    if !succeeded {
+        let said = stderr.trim();
+        return Err(if said.is_empty() {
+            "systemctl show failed".to_string()
+        } else {
+            format!("systemctl show failed: {said}")
+        });
     }
-    String::from_utf8_lossy(&output.stdout)
+    Ok(stdout
         .lines()
         .find_map(|line| line.strip_prefix("KillMode="))
         .map(|mode| mode.trim().to_string())
+        .filter(|mode| !mode.is_empty()))
 }
 
 /// `program` on `PATH`, or in `/usr/bin` and `/bin` when `PATH` misses it.
@@ -302,6 +341,10 @@ pub struct Record {
     /// it again.
     #[serde(default)]
     pub no_restart: bool,
+    /// Why the old binary could not be put back at [`Self::exe_path`] (a read-only directory, a
+    /// full disk). The old engine then runs from the saved copy until it restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_failed: Option<String>,
     pub requested: usize,
     /// When the operation was accepted, in Unix milliseconds.
     pub accepted_at_ms: u64,
@@ -439,6 +482,20 @@ impl Locked {
         })))
     }
 
+    /// [`Self::try_existing`], tried again for up to `wait` while somebody holds the lock: `None`
+    /// once the project's state is gone, or the lock is still held after `wait`.
+    pub fn existing_within(paths: &Paths, wait: Duration) -> Result<Option<Self>> {
+        let until = std::time::Instant::now() + wait;
+        loop {
+            match Self::try_existing(paths)? {
+                Some(Held::Locked(locked)) => return Ok(Some(locked)),
+                None => return Ok(None),
+                Some(Held::Busy) if std::time::Instant::now() >= until => return Ok(None),
+                Some(Held::Busy) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
     /// The record as it is on disk: missing, damaged (torn, or of another schema), or found.
     pub fn load(&self) -> Result<Loaded> {
         load_unlocked(&self.paths)
@@ -516,27 +573,56 @@ impl Record {
         self.pid_birth = Some(crate::process::birth_identity(self.pid));
     }
 
-    /// Whether the daemon the record names still runs: alive, not a zombie, and the same
-    /// process that wrote it, not one that got its pid since.
-    pub fn daemon_alive(&self) -> bool {
-        process_alive(self.pid, self.pid_birth.as_ref())
+    /// What one look says of the daemon the record names: it runs (alive, not a zombie, the
+    /// same process that wrote it, not one that got its pid since), it is gone, or this look
+    /// could not tell.
+    pub fn daemon_liveness(&self) -> Liveness {
+        liveness(self.pid, self.pid_birth.as_ref())
     }
 }
 
-/// Whether `pid` runs, as the process `birth` describes when it is known. A zombie does not
-/// run; a pid whose start time differs is another process. Without a start time to compare
-/// (an unsupported platform, or a record without one), a running pid counts as alive: the
-/// caller then waits rather than acts.
-pub fn process_alive(pid: u32, birth: Option<&BirthIdentity>) -> bool {
+/// What one look at a recorded daemon says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    Alive,
+    /// Gone: no such process, a zombie, or another process with its pid.
+    Dead,
+    /// It runs, but its start time could not be read this time, so whether it is the process
+    /// the record names is not known. Never taken for dead: nothing is rolled back or started
+    /// on it.
+    Unknown,
+}
+
+/// How long apart the two looks of [`confirmed_dead`] are.
+pub const DEAD_RECHECK: Duration = Duration::from_millis(200);
+
+/// [`Liveness`] of `pid`, as the process `birth` describes when it is known. Without a start
+/// time to compare (an unsupported platform, or a record without one), a running pid counts as
+/// alive: the caller then waits rather than acts.
+pub fn liveness(pid: u32, birth: Option<&BirthIdentity>) -> Liveness {
     if pid == 0 || !running(pid) {
-        return false;
+        return Liveness::Dead;
     }
     match birth {
-        Some(recorded @ BirthIdentity::StartTime(_)) => {
-            recorded.matches(&crate::process::birth_identity(pid))
-        }
-        Some(BirthIdentity::Unavailable) | None => true,
+        Some(BirthIdentity::StartTime(recorded)) => match crate::process::birth_identity(pid) {
+            BirthIdentity::StartTime(current) if current == *recorded => Liveness::Alive,
+            BirthIdentity::StartTime(_) => Liveness::Dead,
+            // Unreadable: gone since the first look, or its `/proc` entry not readable now.
+            BirthIdentity::Unavailable if running(pid) => Liveness::Unknown,
+            BirthIdentity::Unavailable => Liveness::Dead,
+        },
+        Some(BirthIdentity::Unavailable) | None => Liveness::Alive,
     }
+}
+
+/// Whether `pid` is gone by two looks [`DEAD_RECHECK`] apart that both say so: one look that
+/// could not tell, or that saw it, is not enough.
+pub fn confirmed_dead(pid: u32, birth: Option<&BirthIdentity>) -> bool {
+    if liveness(pid, birth) != Liveness::Dead {
+        return false;
+    }
+    std::thread::sleep(DEAD_RECHECK);
+    liveness(pid, birth) == Liveness::Dead
 }
 
 /// Whether `pid` may be signalled as the process `birth` describes: only on a verified match.
@@ -745,6 +831,7 @@ pub(crate) mod tests {
             up_deadline: None,
             heartbeat: None,
             no_restart: false,
+            restore_failed: None,
             requested: 1,
             accepted_at_ms: now_ms(),
             last_sequence: 7,
@@ -854,18 +941,69 @@ pub(crate) mod tests {
 
     #[test]
     fn the_guard_escapes_a_service_that_would_kill_it() {
+        let user = SystemdUnit {
+            name: "iii.service".into(),
+            user: true,
+        };
+        let shown = |stdout: &str| kill_mode_of(true, stdout, "");
+        for (stdout, can_scope, expected) in [
+            ("KillMode=process\n", false, GuardLaunch::Direct),
+            ("KillMode=none\n", false, GuardLaunch::Direct),
+            (
+                "KillMode=control-group\n",
+                true,
+                GuardLaunch::Scope { user: true },
+            ),
+            ("KillMode=mixed\n", true, GuardLaunch::Scope { user: true }),
+            // No KillMode named: systemd's default, control-group.
+            ("", true, GuardLaunch::Scope { user: true }),
+            ("Id=iii.service\n", true, GuardLaunch::Scope { user: true }),
+        ] {
+            assert_eq!(
+                guard_launch(&user, shown(stdout), can_scope),
+                expected,
+                "{stdout:?}"
+            );
+        }
+        // A system unit not running as root cannot have a scope of the system's manager.
+        let system = SystemdUnit {
+            name: "iii-engine.service".into(),
+            user: false,
+        };
+        for stdout in ["KillMode=control-group\n", ""] {
+            let launch = guard_launch(&system, shown(stdout), false);
+            assert!(
+                matches!(&launch, GuardLaunch::Impossible(reason)
+                    if reason.contains("KillMode=process") && reason.contains("iii-engine.service")),
+                "{stdout:?}: {launch:?}"
+            );
+        }
+        assert_eq!(
+            guard_launch(&system, shown("KillMode=process\n"), false),
+            GuardLaunch::Direct
+        );
+    }
+
+    #[test]
+    fn a_manager_that_cannot_be_asked_refuses_the_update() {
         let unit = SystemdUnit {
             name: "iii.service".into(),
             user: true,
         };
-        assert_eq!(guard_launch(&unit, Some("process")), GuardLaunch::Direct);
-        assert_eq!(guard_launch(&unit, Some("none")), GuardLaunch::Direct);
-        let launch = guard_launch(&unit, Some("control-group"));
-        if which("systemd-run").is_some() {
-            assert_eq!(launch, GuardLaunch::Scope { user: true });
-        } else {
+        let failed = kill_mode_of(false, "", "Failed to connect to bus: No medium found\n");
+        assert_eq!(
+            failed,
+            Err("systemctl show failed: Failed to connect to bus: No medium found".to_string())
+        );
+        assert_eq!(
+            kill_mode_of(false, "", "  "),
+            Err("systemctl show failed".to_string())
+        );
+        for can_scope in [true, false] {
+            let launch = guard_launch(&unit, failed.clone(), can_scope);
             assert!(
-                matches!(&launch, GuardLaunch::Impossible(reason) if reason.contains("KillMode=process")),
+                matches!(&launch, GuardLaunch::Impossible(reason)
+                    if reason.contains("No medium found") && reason.contains("iii.service")),
                 "{launch:?}"
             );
         }
@@ -875,15 +1013,17 @@ pub(crate) mod tests {
     fn a_daemon_is_alive_only_as_the_process_that_wrote_the_record() {
         let me = std::process::id();
         let birth = crate::process::birth_identity(me);
-        assert!(process_alive(me, Some(&birth)));
-        assert!(
-            process_alive(me, None),
+        assert_eq!(liveness(me, Some(&birth)), Liveness::Alive);
+        assert_eq!(
+            liveness(me, None),
+            Liveness::Alive,
             "unknown start: a running pid counts"
         );
         if matches!(birth, BirthIdentity::StartTime(_)) {
             let other = BirthIdentity::StartTime(1);
-            assert!(
-                !process_alive(me, Some(&other)),
+            assert_eq!(
+                liveness(me, Some(&other)),
+                Liveness::Dead,
                 "a recycled pid is another process"
             );
             assert!(!same_process(me, Some(&other)));
@@ -893,7 +1033,9 @@ pub(crate) mod tests {
             !same_process(me, None),
             "never signalled without a start time"
         );
-        assert!(!process_alive(0, None));
+        assert_eq!(liveness(0, None), Liveness::Dead);
+        assert!(!confirmed_dead(me, Some(&birth)));
+        assert!(confirmed_dead(0, None));
     }
 
     #[cfg(target_os = "linux")]
@@ -907,7 +1049,7 @@ pub(crate) mod tests {
         while running(pid) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(!process_alive(pid, Some(&birth)));
+        assert_eq!(liveness(pid, Some(&birth)), Liveness::Dead);
         assert!(!same_process(pid, Some(&birth)));
         child.wait().unwrap();
     }

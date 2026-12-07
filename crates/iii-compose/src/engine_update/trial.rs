@@ -41,6 +41,9 @@ pub(crate) enum Resume {
     RolledBack { paths: Paths, record: Record },
     /// The update ended before this start: `compose::operation` still answers for it.
     Finished { record: Record },
+    /// The operator stopped the daemon as it restarted onto the new binary: the update is
+    /// rolled back and ended, and this start serves nothing.
+    Stopped,
 }
 
 /// What a start does with the record it found.
@@ -60,6 +63,9 @@ enum Decision {
     Abandon(String),
 }
 
+/// The deadlines it compares are Unix seconds another process wrote, so they are wall-clock: a
+/// clock set forward makes them pass early, and the update rolls back (fail-closed); one set back
+/// cannot push them away, see [`reanchor`]. The guard keeps its own on a monotonic clock.
 fn decide(record: &Record, me: &str, now: u64) -> Decision {
     if record.phase.finished() {
         return match record.finished_at {
@@ -168,7 +174,11 @@ pub(crate) fn on_startup(file: &Path, start: bool) -> Result<Option<Resume>> {
         return Ok(None);
     }
     let me = std::process::id();
-    if !record.phase.finished() && record.pid != me && record.daemon_alive() {
+    // Taken up only from a daemon two looks saw gone: a look that could not tell refuses.
+    if !record.phase.finished()
+        && record.pid != me
+        && !record::confirmed_dead(record.pid, record.pid_birth.as_ref())
+    {
         return Err(ComposeError::EngineUpdateInProgress {
             pid: record.pid,
             operation_id: record.operation_id,
@@ -176,7 +186,29 @@ pub(crate) fn on_startup(file: &Path, start: bool) -> Result<Option<Resume>> {
     }
     let now = record::now_secs();
     reanchor(&mut record, now);
-    match decide(&record, &current_version(), now) {
+    let version = current_version();
+    let mut decision = decide(&record, &version, now);
+    if record.no_restart && !record.phase.finished() && version == record.to {
+        // The operator stopped the daemon and the stop reached the record, not the process:
+        // it `exec`ed into this binary in that instant (the same process: its pid and start
+        // time). Nothing starts; the old files go back and the update ends.
+        if record.pid == me && record::same_process(me, record.pid_birth.as_ref()) {
+            let reason = restart::STOPPED_BEFORE_SWAP;
+            crate::report::daemon_line(&format!("engine update: rolling back: {reason}"), true);
+            restart::roll_back_locked(&locked, &mut record, reason, false)?;
+            let sequence = record.last_sequence + 1;
+            settle_locked(&locked, &record, sequence)?;
+            drop(locked);
+            drop_backup(&paths, &record);
+            return Ok(Some(Resume::Stopped));
+        }
+        // Started again since, by hand or by a supervisor: the update the operator stopped
+        // never stays. The old binary goes back and serves.
+        if decision == Decision::Continue {
+            decision = Decision::RollBack(restart::STOPPED_ON_TRIAL.to_string());
+        }
+    }
+    match decision {
         Decision::Forget => {
             let _ = std::fs::remove_file(&paths.record);
             Ok(None)
@@ -187,6 +219,7 @@ pub(crate) fn on_startup(file: &Path, start: bool) -> Result<Option<Resume>> {
             record.attempts += 1;
             record.claim();
             locked.write(&record)?;
+            restart::watch(&paths, &record.operation_id);
             crash_for_tests("after-hook");
             Ok(Some(Resume::Trial { paths, record }))
         }
@@ -217,6 +250,7 @@ pub(crate) fn on_startup(file: &Path, start: bool) -> Result<Option<Resume>> {
             restart::restore_project(&paths, &record)?;
             record.claim();
             locked.write(&record)?;
+            restart::watch(&paths, &record.operation_id);
             Ok(Some(Resume::RolledBack { paths, record }))
         }
         Decision::Abandon(reason) => {
@@ -269,27 +303,52 @@ fn recover_damaged(locked: Locked, file: &Path, exe: &Path) -> Result<Option<Res
         let _ = std::fs::rename(&paths.record, paths.record.with_extension("json.damaged"));
         return Ok(None);
     };
+    let settled = |operation: &Salvaged| Record {
+        restore_failed: recovery.restore_failed.clone(),
+        ..settled_damaged(operation, recovery.exe_path.clone(), file)
+    };
     match &recovery.operation {
         Some(operation) => {
-            locked.write(&settled_damaged(operation, recovery.exe_path.clone(), file))?
+            let mut record = settled(operation);
+            if let (Some(outcome), Some(why)) = (&mut record.outcome, &recovery.restore_failed) {
+                outcome.detail = format!("{}; {why}", outcome.detail);
+            }
+            locked.write(&record)?
         }
         None => {
             let _ = std::fs::rename(&paths.record, paths.record.with_extension("json.damaged"));
         }
     }
-    let _ = std::fs::remove_dir_all(&paths.backup);
+    // The saved binary is what runs next when it could not be put back: it stays.
+    if recovery.restore_failed.is_none() {
+        let _ = std::fs::remove_dir_all(&paths.backup);
+    }
     drop(locked);
     crate::report::daemon_line(
-        "engine update: its record was damaged; the saved binary, file and lock are back",
+        &match &recovery.restore_failed {
+            None => {
+                "engine update: its record was damaged; the saved binary, file and lock are back"
+                    .to_string()
+            }
+            Some(why) => format!(
+                "engine update: its record was damaged; the saved file and lock are back, and {why}"
+            ),
+        },
         true,
     );
     if recovery.binary_changed {
-        // This was the new binary: start the old one in its place, as this one was started.
+        // This was the new binary: start the old one in its place, as this one was started,
+        // from its saved copy when it could not be put back.
         let argv = std::env::args().collect::<Vec<_>>();
+        let exe_path = if recovery.restore_failed.is_some() {
+            paths.old_binary()
+        } else {
+            recovery.exe_path
+        };
         let record = Record {
             argv,
             cwd: std::env::current_dir().unwrap_or_else(|_| "/".into()),
-            exe_path: recovery.exe_path,
+            exe_path,
             ..settled_damaged(
                 &recovery.operation.unwrap_or_default(),
                 Default::default(),
@@ -313,6 +372,8 @@ struct Recovery {
     exe_path: std::path::PathBuf,
     /// The running binary was not the saved one: it was replaced, and must be left.
     binary_changed: bool,
+    /// Why the saved binary could not be put back over it: it then runs from its saved copy.
+    restore_failed: Option<String>,
     /// What could still be read of the damaged record: its operation, versions and sequence.
     operation: Option<Salvaged>,
 }
@@ -334,9 +395,19 @@ fn recover_files(paths: &Paths, file: &Path, exe: &Path) -> Result<Option<Recove
     }
     let exe_path = exe.to_path_buf();
     let binary_changed = !same_content(&exe_path, &old_binary);
-    if binary_changed {
-        restart::install(&old_binary, &exe_path).map_err(record::io(&exe_path))?;
-    }
+    // A binary that cannot be put back (a read-only directory, a full disk) must not fail every
+    // start the same way: the old one runs from its saved copy instead.
+    let restore_failed = binary_changed
+        .then(|| restart::install(&old_binary, &exe_path).err())
+        .flatten()
+        .map(|error| {
+            format!(
+                "iii could not put its binary back at {} ({error}), so the old one runs from its \
+                 saved copy {} until it restarts; the next start runs the binary at that path",
+                exe_path.display(),
+                old_binary.display()
+            )
+        });
     let record = Record {
         lock_existed: paths.old_lock().is_file(),
         ..settled_damaged(&Salvaged::default(), exe_path.clone(), file)
@@ -346,6 +417,7 @@ fn recover_files(paths: &Paths, file: &Path, exe: &Path) -> Result<Option<Recove
     Ok(Some(Recovery {
         exe_path,
         binary_changed,
+        restore_failed,
         operation,
     }))
 }
@@ -421,6 +493,7 @@ fn settled_damaged(operation: &Salvaged, exe_path: std::path::PathBuf, file: &Pa
         up_deadline: None,
         heartbeat: None,
         no_restart: true,
+        restore_failed: None,
         requested: 0,
         accepted_at_ms: record::now_ms(),
         last_sequence: operation.last_sequence + 1,
@@ -482,6 +555,9 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
                 .await;
             Ok(operation)
         }
+        Resume::Stopped => Err(ComposeError::EngineUpdateFailed {
+            reason: "the engine was stopped during its update".to_string(),
+        }),
         Resume::Trial { paths, record } => {
             daemon.set_engine_update_running(true);
             let operation = daemon
@@ -499,21 +575,26 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
             operation.emit(None, phase::VERIFYING, detail).await;
             let snapshot = operation.snapshot().await;
             let up = timeouts().up;
-            restart::update_or(paths, record, |current| {
-                if current.operation_id != record.operation_id {
-                    return;
-                }
-                current.last_sequence = snapshot.last_sequence;
-                current.last_event = snapshot.last_event;
-                if current.phase == Phase::Restarting {
-                    current.phase = Phase::Verifying;
-                    // The project's up may take long; the verification sets its own deadline
-                    // once it is up. Until then a heartbeat says this process still moves.
-                    current.verify_deadline = None;
-                    current.up_deadline = Some(record::deadline(up));
-                    current.heartbeat = Some(record::now_secs());
-                }
-            })?;
+            let (task_paths, task_record) = (paths.clone(), record.clone());
+            on_record(move || {
+                restart::update_or(&task_paths, &task_record, |current| {
+                    if current.operation_id != task_record.operation_id {
+                        return;
+                    }
+                    current.last_sequence = snapshot.last_sequence;
+                    current.last_event = snapshot.last_event;
+                    if current.phase == Phase::Restarting {
+                        current.phase = Phase::Verifying;
+                        // The project's up may take long; the verification sets its own
+                        // deadline once it is up. Until then a heartbeat says this process
+                        // still moves.
+                        current.verify_deadline = None;
+                        current.up_deadline = Some(record::deadline(up));
+                        current.heartbeat = Some(record::now_secs());
+                    }
+                })
+            })
+            .await?;
             tokio::spawn(heartbeat(paths.clone(), record.operation_id.clone()));
             crash_for_tests("stop-in-up");
             Ok(operation)
@@ -536,13 +617,17 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
                     )
                     .await;
                 let snapshot = operation.snapshot().await;
-                restart::update_or(paths, record, |current| {
-                    if current.operation_id == record.operation_id {
-                        current.rollback_announced = true;
-                        current.last_sequence = snapshot.last_sequence;
-                        current.last_event = snapshot.last_event;
-                    }
-                })?;
+                let (task_paths, task_record) = (paths.clone(), record.clone());
+                on_record(move || {
+                    restart::update_or(&task_paths, &task_record, |current| {
+                        if current.operation_id == task_record.operation_id {
+                            current.rollback_announced = true;
+                            current.last_sequence = snapshot.last_sequence;
+                            current.last_event = snapshot.last_event;
+                        }
+                    })
+                })
+                .await?;
             }
             Ok(operation)
         }
@@ -555,14 +640,18 @@ async fn heartbeat(paths: Paths, operation_id: String) {
     let every = timeouts().heartbeat;
     loop {
         tokio::time::sleep(every).await;
-        let beating = restart::update(&paths, |current| {
-            if current.operation_id == operation_id
-                && current.phase == Phase::Verifying
-                && current.verify_deadline.is_none()
-            {
-                current.heartbeat = Some(record::now_secs());
-            }
+        let (task_paths, task_operation) = (paths.clone(), operation_id.clone());
+        let beating = on_record(move || {
+            restart::update(&task_paths, |current| {
+                if current.operation_id == task_operation
+                    && current.phase == Phase::Verifying
+                    && current.verify_deadline.is_none()
+                {
+                    current.heartbeat = Some(record::now_secs());
+                }
+            })
         })
+        .await
         .is_ok_and(|current| {
             current.operation_id == operation_id
                 && current.phase == Phase::Verifying
@@ -571,6 +660,20 @@ async fn heartbeat(paths: Paths, operation_id: String) {
         if !beating {
             return;
         }
+    }
+}
+
+/// Runs `work` on the record, whose lock it may wait for, on a blocking thread: never on the
+/// runtime's own.
+async fn on_record<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => Err(ComposeError::EngineUpdateFailed {
+            reason: format!("the engine update's record could not be written: {error}"),
+        }),
     }
 }
 
@@ -619,14 +722,32 @@ fn results(record: &Record, stayed: bool) -> serde_json::Value {
 }
 
 /// Starts waiting for the workers that ran before, once the project is up on the new engine.
-pub(crate) fn spawn_verification(daemon: &Arc<Daemon>, operation: Arc<Operation>, resume: &Resume) {
+/// `ready_in_up` are the workers the up saw register with this engine: one of them that exited
+/// cleanly since counts as verified.
+pub(crate) fn spawn_verification(
+    daemon: &Arc<Daemon>,
+    operation: Arc<Operation>,
+    resume: &Resume,
+    ready_in_up: BTreeSet<String>,
+) {
     let Resume::Trial { paths, record } = resume else {
         return;
     };
     let daemon = Arc::clone(daemon);
     let paths = paths.clone();
     let record = record.clone();
-    tokio::spawn(async move { verify(daemon, operation, paths, record).await });
+    tokio::spawn(async move { verify(daemon, operation, paths, record, ready_in_up).await });
+}
+
+/// The workers `result`'s up saw register with the engine: `ready` in it means they did,
+/// whether this up started them or found them running.
+pub(crate) fn ready_in(result: &crate::lifecycle::OpResult) -> BTreeSet<String> {
+    result
+        .containers
+        .iter()
+        .filter(|container| container.state == ChildStatus::Ready)
+        .map(|container| container.container.clone())
+        .collect()
 }
 
 /// How the verification ended.
@@ -649,27 +770,55 @@ enum Standing {
     Failed(String),
 }
 
-async fn verify(daemon: Arc<Daemon>, operation: Arc<Operation>, paths: Paths, record: Record) {
+async fn verify(
+    daemon: Arc<Daemon>,
+    operation: Arc<Operation>,
+    paths: Paths,
+    record: Record,
+    ready_in_up: BTreeSet<String>,
+) {
     let limit = timeouts().verify;
     // The verification's own deadline starts now, once the project is up.
     let deadline = tokio::time::Instant::now() + limit;
-    let _ = restart::update_or(&paths, &record, |current| {
-        if current.operation_id == record.operation_id && current.phase == Phase::Verifying {
-            current.verify_deadline = Some(record::deadline(limit));
-        }
-    });
+    let (task_paths, task_record) = (paths.clone(), record.clone());
+    let _ = on_record(move || {
+        restart::update_or(&task_paths, &task_record, |current| {
+            if current.operation_id == task_record.operation_id && current.phase == Phase::Verifying
+            {
+                current.verify_deadline = Some(record::deadline(limit));
+            }
+        })
+    })
+    .await;
     let mut waiting = record.verify.iter().cloned().collect::<BTreeSet<_>>();
+    // Seen registered with this engine, by the up or by a look here.
+    let mut seen_ready = ready_in_up;
     let verified = loop {
         if daemon.stop_requested() {
             break Verified::Stopping;
         }
-        if rolled_back_elsewhere(&paths, &record) {
+        let (task_paths, task_record) = (paths.clone(), record.clone());
+        if on_record(move || Ok(rolled_back_elsewhere(&task_paths, &task_record)))
+            .await
+            .unwrap_or(false)
+        {
             break Verified::RolledBack;
         }
         if let Ok(states) = states(&daemon, &record.compose_file).await {
+            seen_ready.extend(
+                states
+                    .iter()
+                    .filter(|(_, state)| **state == ChildStatus::Ready)
+                    .map(|(key, _)| key.clone()),
+            );
             let mut failed = None;
             for key in waiting.clone() {
-                match standing(&key, states.get(&key), &record.to) {
+                match standing(
+                    &key,
+                    states.get(&key),
+                    seen_ready.contains(&key),
+                    &record.to,
+                ) {
                     Standing::Waiting => {}
                     Standing::Done => {
                         waiting.remove(&key);
@@ -719,14 +868,20 @@ async fn verify(daemon: Arc<Daemon>, operation: Arc<Operation>, paths: Paths, re
     }
 }
 
-/// Where one worker the update waits for stands, from its state. A worker fails only when it
-/// failed (a non-zero exit, out of restarts) or left the project; one that exited cleanly did
-/// so after its start, which the project's up waited for, and is done.
-fn standing(key: &str, state: Option<&ChildStatus>, target: &str) -> Standing {
+/// Where one worker the update waits for stands, from its state and whether it was seen
+/// registered with this engine (`seen_ready`: by the project's up, or by a look of the
+/// verification). A worker fails when it failed (a non-zero exit, out of restarts), left the
+/// project, or exited before it ever connected; one that exited cleanly after it connected is
+/// done.
+fn standing(key: &str, state: Option<&ChildStatus>, seen_ready: bool, target: &str) -> Standing {
     match state {
         None => Standing::Failed(format!("{key} is no longer in the project")),
         Some(ChildStatus::Failed) => Standing::Failed(format!("{key} failed on iii {target}")),
-        Some(ChildStatus::Ready | ChildStatus::Stopped) => Standing::Done,
+        Some(ChildStatus::Ready) => Standing::Done,
+        Some(ChildStatus::Stopped) if seen_ready => Standing::Done,
+        Some(ChildStatus::Stopped) => {
+            Standing::Failed(format!("{key} exited before it connected to iii {target}"))
+        }
         Some(ChildStatus::Starting | ChildStatus::Restarting) => Standing::Waiting,
     }
 }
@@ -758,11 +913,14 @@ async fn complete(daemon: &Daemon, operation: &Operation, paths: &Paths, record:
     let sequence = operation.snapshot().await.last_sequence + 1;
     // The record says it first: from here neither a restart nor the guard rolls it back. A
     // record that cannot be read cannot say it: the update then rolls back.
-    let written = Locked::acquire(paths).and_then(|locked| {
+    let (task_paths, task_record) = (paths.clone(), record.clone());
+    let (task_detail, task_results) = (detail.clone(), results.clone());
+    let written = on_record(move || {
+        let locked = Locked::acquire(&task_paths)?;
         let Some(mut current) = locked.read()? else {
             return Ok(false);
         };
-        if current.operation_id != record.operation_id || current.phase != Phase::Verifying {
+        if current.operation_id != task_record.operation_id || current.phase != Phase::Verifying {
             return Ok(false);
         }
         current.phase = Phase::Complete;
@@ -770,14 +928,16 @@ async fn complete(daemon: &Daemon, operation: &Operation, paths: &Paths, record:
         current.last_sequence = sequence;
         current.outcome = Some(Outcome {
             succeeded: true,
-            detail: detail.clone(),
-            results: results.clone(),
+            detail: task_detail,
+            results: task_results,
         });
         locked.write(&current)?;
         Ok(true)
-    });
+    })
+    .await;
     match written {
         Ok(true) => {
+            restart::unwatch();
             operation
                 .finish_with_results(OperationStatus::Succeeded, detail, Some(results))
                 .await;
@@ -816,16 +976,21 @@ async fn fail(
         )
         .await;
     let snapshot = operation.snapshot().await;
-    let rolled = Locked::acquire(paths).and_then(|locked| {
-        let mut current = locked.read_or(record)?.unwrap_or_else(|| record.clone());
+    let (task_paths, task_record, task_reason) =
+        (paths.clone(), record.clone(), reason.to_string());
+    let rolled = on_record(move || {
+        let locked = Locked::acquire(&task_paths)?;
+        let mut current = locked
+            .read_or(&task_record)?
+            .unwrap_or_else(|| task_record.clone());
         current.rollback_announced = true;
         current.last_sequence = snapshot.last_sequence;
         current.last_event = snapshot.last_event.clone();
-        let rolled = restart::roll_back_locked(&locked, &mut current, reason, true);
+        let rolled = restart::roll_back_locked(&locked, &mut current, &task_reason, true);
         if let Err(error) = &rolled {
-            // The old binary could not go back: this engine keeps running rather than none,
-            // and the record says the update ended, so nothing rolls it back later.
-            let detail = format!("could not roll back to iii {}: {error}", record.from);
+            // Nothing could go back: this engine keeps running rather than none, and the
+            // record says the update ended, so nothing rolls it back later.
+            let detail = format!("could not roll back to iii {}: {error}", task_record.from);
             current.phase = Phase::Failed;
             current.finished_at = Some(record::now_secs());
             current.last_sequence = snapshot.last_sequence + 1;
@@ -837,7 +1002,8 @@ async fn fail(
             let _ = locked.write(&current);
         }
         rolled.map(|()| current)
-    });
+    })
+    .await;
     match rolled {
         Ok(current) => {
             restart::request(RestartPlan::Rollback {
@@ -849,6 +1015,7 @@ async fn fail(
         Err(error) => {
             let detail = format!("could not roll back to iii {}: {error}", record.from);
             crate::report::daemon_line(&format!("engine update: {detail}"), true);
+            restart::unwatch();
             operation.finish(OperationStatus::Failed, detail).await;
             daemon.set_engine_update_running(false);
         }
@@ -861,7 +1028,10 @@ pub(crate) async fn finish_rolled_back(daemon: &Daemon, operation: &Operation, r
         return;
     };
     let sequence = operation.snapshot().await.last_sequence + 1;
-    match settle(paths, record, sequence) {
+    let (task_paths, task_record) = (paths.clone(), record.clone());
+    let settled = on_record(move || settle(&task_paths, &task_record, sequence)).await;
+    restart::unwatch();
+    match settled {
         Ok(Some(outcome)) => {
             operation
                 .finish_with_results(
@@ -898,15 +1068,34 @@ pub(crate) fn settle_rolled_back(paths: &Paths, record: &Record) -> Result<()> {
 /// Ends a rollback in the record, once: the outcome, when it was still rolling back.
 fn settle(paths: &Paths, fallback: &Record, sequence: u64) -> Result<Option<Outcome>> {
     let locked = Locked::acquire(paths)?;
+    let settled = settle_locked(&locked, fallback, sequence)?;
+    drop(locked);
+    if let Some((_, record)) = &settled {
+        drop_backup(paths, record);
+    }
+    Ok(settled.map(|(outcome, _)| outcome))
+}
+
+/// [`settle`], under a lock the caller holds, leaving the saved files for the caller to drop
+/// ([`drop_backup`]). Answers the outcome and the record as written.
+pub(crate) fn settle_locked(
+    locked: &Locked,
+    fallback: &Record,
+    sequence: u64,
+) -> Result<Option<(Outcome, Record)>> {
     let Some(mut record) = locked.read_or(fallback)? else {
         return Ok(None);
     };
     if record.operation_id != fallback.operation_id || record.phase != Phase::RollingBack {
         return Ok(None);
     }
+    let mut detail = format!("rolled back to {}: {}", record.from, reason(&record));
+    if let Some(why) = &record.restore_failed {
+        detail = format!("{detail}; {why}");
+    }
     let outcome = Outcome {
         succeeded: false,
-        detail: format!("rolled back to {}: {}", record.from, reason(&record)),
+        detail,
         results: results(&record, false),
     };
     record.phase = Phase::Failed;
@@ -914,9 +1103,15 @@ fn settle(paths: &Paths, fallback: &Record, sequence: u64) -> Result<Option<Outc
     record.last_sequence = sequence;
     record.outcome = Some(outcome.clone());
     locked.write(&record)?;
-    drop(locked);
-    let _ = std::fs::remove_dir_all(&paths.backup);
-    Ok(Some(outcome))
+    Ok(Some((outcome, record)))
+}
+
+/// Drops the files an ended update saved, unless its binary could not be put back: the saved
+/// copy is then the only old binary left, and may be what runs.
+pub(crate) fn drop_backup(paths: &Paths, record: &Record) {
+    if record.restore_failed.is_none() {
+        let _ = std::fs::remove_dir_all(&paths.backup);
+    }
 }
 
 #[cfg(test)]
@@ -1002,33 +1197,67 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_fails_only_by_failing_or_leaving_and_a_clean_exit_is_no_failure() {
+    fn a_worker_fails_by_failing_leaving_or_exiting_before_it_connected() {
         let target = "0.28.1";
+        for seen_ready in [false, true] {
+            assert_eq!(
+                standing("api", Some(&ChildStatus::Starting), seen_ready, target),
+                Standing::Waiting
+            );
+            assert_eq!(
+                standing("api", Some(&ChildStatus::Restarting), seen_ready, target),
+                Standing::Waiting
+            );
+            assert_eq!(
+                standing("api", Some(&ChildStatus::Ready), seen_ready, target),
+                Standing::Done
+            );
+            assert_eq!(
+                standing("api", Some(&ChildStatus::Failed), seen_ready, target),
+                Standing::Failed("api failed on iii 0.28.1".into())
+            );
+            assert_eq!(
+                standing("api", None, seen_ready, target),
+                Standing::Failed("api is no longer in the project".into())
+            );
+        }
         assert_eq!(
-            standing("api", Some(&ChildStatus::Starting), target),
-            Standing::Waiting
-        );
-        assert_eq!(
-            standing("api", Some(&ChildStatus::Restarting), target),
-            Standing::Waiting
-        );
-        assert_eq!(
-            standing("api", Some(&ChildStatus::Ready), target),
-            Standing::Done
-        );
-        assert_eq!(
-            standing("api", Some(&ChildStatus::Stopped), target),
+            standing("api", Some(&ChildStatus::Stopped), true, target),
             Standing::Done,
-            "an exit 0 after its start is not a failure"
+            "an exit 0 after it connected to this engine is not a failure"
         );
         assert_eq!(
-            standing("api", Some(&ChildStatus::Failed), target),
-            Standing::Failed("api failed on iii 0.28.1".into())
+            standing("api", Some(&ChildStatus::Stopped), false, target),
+            Standing::Failed("api exited before it connected to iii 0.28.1".into()),
+            "ready before the update proves nothing about this engine"
         );
-        assert_eq!(
-            standing("api", None, target),
-            Standing::Failed("api is no longer in the project".into())
-        );
+    }
+
+    /// `ready` in the up's results means the worker registered with this engine: `project.up`
+    /// reports it only after the registration it waited for, or for one it found running.
+    #[test]
+    fn the_ups_ready_workers_count_as_connected() {
+        use crate::lifecycle::{ContainerResult, OpResult, OpStatus};
+        let result = OpResult {
+            operation_id: "up".into(),
+            status: OpStatus::Failed,
+            changed: true,
+            containers: [
+                ("api", ChildStatus::Ready),
+                ("job", ChildStatus::Failed),
+                ("web", ChildStatus::Stopped),
+            ]
+            .into_iter()
+            .map(|(key, state)| ContainerResult {
+                container: key.into(),
+                state,
+                changed: true,
+                error: None,
+            })
+            .collect(),
+            primary_error: None,
+        };
+        assert_eq!(ready_in(&result), BTreeSet::from(["api".to_string()]));
     }
 
     #[test]
@@ -1208,5 +1437,120 @@ mod tests {
             results(&stayed, true)["workers"],
             serde_json::json!([{"key": "api", "from": "1.0.0", "to": "1.1.0"}])
         );
+    }
+
+    /// A stop that reached the record as the old daemon `exec`ed into the new binary (the same
+    /// pid): the new binary puts the old files back, ends the update, and serves nothing.
+    #[test]
+    fn a_stop_that_reached_only_the_record_ends_the_update_on_the_next_binary() {
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join("worker-compose.yaml");
+        std::fs::write(&file, "new compose\n").unwrap();
+        let file = file.canonicalize().unwrap();
+        let lock = crate::lockfile::lock_path(&file);
+        std::fs::write(&lock, "new lock\n").unwrap();
+        let exe = project.path().join("iii");
+        std::fs::write(&exe, b"new binary").unwrap();
+        let paths = Paths::for_project(&file);
+        std::fs::create_dir_all(&paths.backup).unwrap();
+        std::fs::write(paths.old_binary(), b"old binary").unwrap();
+        std::fs::write(paths.old_compose(), "old compose\n").unwrap();
+        std::fs::write(paths.old_lock(), "old lock\n").unwrap();
+        let mut stopped = at(Phase::Restarting);
+        stopped.restart_deadline = record::deadline(Duration::from_secs(60));
+        stopped.compose_file = file.clone();
+        stopped.lock_file = lock.clone();
+        stopped.exe_path = exe.clone();
+        stopped.from = "0.0.1".into();
+        stopped.to = current_version();
+        stopped.claim();
+        stopped.no_restart = true;
+        Locked::acquire(&paths).unwrap().write(&stopped).unwrap();
+
+        let resumed = on_startup(&file, true).unwrap();
+        assert!(matches!(resumed, Some(Resume::Stopped)), "{resumed:?}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old binary");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old compose\n");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "old lock\n");
+        let ended = Locked::acquire(&paths).unwrap().read().unwrap().unwrap();
+        assert_eq!(ended.phase, Phase::Failed);
+        assert_eq!(
+            ended.outcome.unwrap().detail,
+            format!("rolled back to 0.0.1: {}", restart::STOPPED_BEFORE_SWAP)
+        );
+        assert!(!paths.backup.exists());
+        let _ = std::fs::remove_dir_all(project.path().join(".iii"));
+    }
+
+    /// A binary that cannot be put back (here a read-only directory) does not fail every start:
+    /// the file and lock go back, and the old engine runs from its saved copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_binary_that_cannot_be_put_back_runs_from_its_saved_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // root writes into a read-only directory
+        }
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join("worker-compose.yaml");
+        std::fs::write(&file, "new compose\n").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(state.path());
+        std::fs::create_dir_all(&paths.backup).unwrap();
+        std::fs::write(paths.old_binary(), b"old binary").unwrap();
+        std::fs::write(paths.old_compose(), "old compose\n").unwrap();
+        let bin = project.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let exe = bin.join("iii");
+        std::fs::write(&exe, b"new binary").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // On the way back from a failed trial.
+        let mut written = at(Phase::Verifying);
+        written.exe_path = exe.clone();
+        written.compose_file = file.clone();
+        written.lock_file = project.path().join("worker-compose.lock");
+        written.lock_existed = false;
+        let locked = Locked::acquire(&paths).unwrap();
+        locked.write(&written).unwrap();
+        let mut record = written.clone();
+        restart::roll_back_locked(&locked, &mut record, "api failed on iii 0.28.1", false).unwrap();
+        assert_eq!(
+            std::fs::read(&exe).unwrap(),
+            b"new binary",
+            "the directory is read-only"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old compose\n");
+        let why = record
+            .restore_failed
+            .clone()
+            .expect("the reason is recorded");
+        assert!(why.contains("runs from its saved copy"), "{why}");
+        assert_eq!(
+            restart::rollback_binary(&paths, &record),
+            paths.old_binary()
+        );
+        let (outcome, _) = settle_locked(&locked, &record, 9).unwrap().unwrap();
+        assert!(
+            outcome
+                .detail
+                .starts_with("rolled back to 0.28.0: api failed on iii 0.28.1; iii could not"),
+            "{}",
+            outcome.detail
+        );
+        drop(locked);
+        drop_backup(&paths, &record);
+        assert!(
+            paths.old_binary().is_file(),
+            "the only old binary left stays"
+        );
+
+        // A damaged record on the new binary: the same, from what was saved.
+        std::fs::write(&file, "new compose\n").unwrap();
+        let recovery = recover_files(&paths, &file, &exe).unwrap().unwrap();
+        assert!(recovery.binary_changed);
+        assert!(recovery.restore_failed.is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old compose\n");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

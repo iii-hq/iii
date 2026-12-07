@@ -474,6 +474,10 @@ async fn serve(
         .await;
     }
     let resume = engine_update::on_startup(&file, start)?;
+    // Stopped as it restarted onto a new engine: rolled back, and nothing to serve.
+    if matches!(resume, Some(engine_update::Resume::Stopped)) {
+        return Ok(());
+    }
     let result = serve_project(
         explicit_engine_url,
         explicit_daemon_namespace,
@@ -877,6 +881,9 @@ async fn serve_daemon(
     // foreground renderer owns the initial startup tree.
     remote::register_controls(&daemon);
 
+    // The workers the initial up saw register with the engine: on a new engine, those the
+    // update's verification takes for connected even if they have exited cleanly since.
+    let mut ready_in_up = std::collections::BTreeSet::new();
     // A failed initial project still ends the command. Cancellation rolls its
     // partial startup back but leaves the daemon available for later calls.
     if let (Some(project), Some(operation)) = (&mut start, startup_operation) {
@@ -994,6 +1001,7 @@ async fn serve_daemon(
             // verification rolls back when one of those failed, and nothing else does. The
             // startup is not the one to settle, so it does not end as failed: the update does.
             Ok(Some(result)) if result.status == lifecycle::OpStatus::Failed && on_trial => {
+                ready_in_up = engine_update::ready_in(&result);
                 project.progress.finish(false, "Failed");
                 let error = ComposeError::ProjectDidNotStart { path: file.clone() };
                 report_up(
@@ -1050,6 +1058,7 @@ async fn serve_daemon(
                 return Err(error);
             }
             Ok(Some(result)) => {
+                ready_in_up = engine_update::ready_in(&result);
                 project.progress.finish(true, "Ready");
                 report_up(
                     project,
@@ -1089,7 +1098,7 @@ async fn serve_daemon(
         }
     }
     if let (Some(resume), Some(update)) = (resume, update_operation) {
-        engine_update::spawn_verification(&daemon, update, resume);
+        engine_update::spawn_verification(&daemon, update, resume, ready_in_up);
     }
     // Publish project mutations only after the foreground startup tree is complete.
     // The renderer intentionally owns one global in-place block; admitting a

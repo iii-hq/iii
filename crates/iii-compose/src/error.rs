@@ -824,6 +824,16 @@ pub enum ComposeError {
     /// An engine update that stopped before it restarted anything.
     #[error("{reason}")]
     EngineUpdateFailed { reason: String },
+
+    /// Workers named for an engine update that it does not move: it never moves one back, nor
+    /// one the target does not run or that it cannot tell about.
+    #[error(
+        "the engine update does not move {}: {}. It moves a worker only forward, to a version \
+         that runs on the new engine; to move one back, use compose::update",
+        if refused.len() == 1 { "this worker" } else { "these workers" },
+        refused.join("; ")
+    )]
+    EngineUpdateWorkersRefused { refused: Vec<String> },
 }
 
 impl ComposeError {
@@ -953,6 +963,7 @@ impl ComposeError {
                 "ENGINE_UPDATE_RUNNING"
             }
             Self::EngineUpdateFailed { .. } => "ENGINE_UPDATE_FAILED",
+            Self::EngineUpdateWorkersRefused { .. } => "INVALID_WORKER_SPEC",
         }
     }
 }

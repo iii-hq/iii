@@ -13,9 +13,9 @@ use std::{
 };
 
 use super::{
-    ENGINE_CONTAINER, Management, ReleaseAsset, WorkerStatus,
+    ENGINE_CONTAINER, Management, ReleaseAsset, WorkerCheck, WorkerStatus,
     check::{lookup, owner_for, unavailable, workers_on},
-    current_version, phase,
+    current_version, parse_version, phase,
     record::{self, Locked, Paths, Phase, Record, WorkerMove},
     refusal, release,
     restart::{self, RestartPlan},
@@ -145,7 +145,7 @@ pub(crate) async fn accept(
         })
         .collect();
     accepted.workers = match workers {
-        Some(workers) => workers,
+        Some(workers) => named_workers(workers, &rows, &accepted.to)?,
         // By key: the update resolves each one's declared selector for the target, which
         // keeps a `latest` declared as it is. Only the forward moves the target needs.
         None => rows
@@ -155,6 +155,74 @@ pub(crate) async fn accept(
             .collect(),
     };
     Ok(accepted)
+}
+
+/// The workers the caller named, as `name` or `name@version`: still never moved backwards, so
+/// each must be declared, its row `compatible` or `update` on the target (not `incompatible`,
+/// which nothing in its selector fixes, nor `unknown`, which the registry could not tell), and
+/// any version it names no lower than the locked one. All the refused ones are named at once.
+fn named_workers(named: Vec<String>, rows: &[WorkerCheck], target: &str) -> Result<Vec<String>> {
+    let mut refused = Vec::new();
+    for spec in &named {
+        let parsed = crate::edit::WorkerInput::Spec(spec.clone()).parse()?;
+        let Some(row) = rows.iter().find(|row| row.key == parsed.key) else {
+            refused.push(format!("{spec} (no worker {} is declared)", parsed.key));
+            continue;
+        };
+        let said = |fallback: String| row.message.clone().unwrap_or(fallback);
+        match row.status {
+            WorkerStatus::Incompatible => {
+                refused.push(format!(
+                    "{spec} ({})",
+                    said(format!("no version of it runs on iii {target}"))
+                ));
+                continue;
+            }
+            WorkerStatus::Unknown => {
+                refused.push(format!(
+                    "{spec} (whether it runs on iii {target} is not known: {})",
+                    said("the registry could not say".to_string())
+                ));
+                continue;
+            }
+            WorkerStatus::Compatible | WorkerStatus::Update => {}
+        }
+        if let crate::edit::Source::Package {
+            version: Some(asked),
+            ..
+        } = &parsed.source
+            && let (Some(wanted), Some(locked)) = (
+                parse_version(asked),
+                row.version.as_deref().and_then(parse_version),
+            )
+            && wanted.cmp_precedence(&locked).is_lt()
+        {
+            refused.push(format!(
+                "{spec} ({} is locked at {locked}; {wanted} would move it back)",
+                row.key
+            ));
+        }
+    }
+    if refused.is_empty() {
+        Ok(named)
+    } else {
+        Err(ComposeError::EngineUpdateWorkersRefused { refused })
+    }
+}
+
+/// The moves a staged update would make that go back: a range or a tag the caller named can
+/// resolve below the locked version.
+fn backward_moves(changed: &BTreeMap<String, (Option<String>, String)>) -> Vec<String> {
+    changed
+        .iter()
+        .filter_map(|(key, (was, now))| {
+            let was = was.as_deref()?;
+            let backward = parse_version(now)?
+                .cmp_precedence(&parse_version(was)?)
+                .is_lt();
+            backward.then(|| format!("{key} ({now} would move it back from {was})"))
+        })
+        .collect()
 }
 
 /// Runs an accepted update up to its restart. On success it never returns: it holds the
@@ -288,6 +356,10 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         )
         .await?;
         if let Some(staged) = &staged {
+            let backward = backward_moves(&staged.changed_versions);
+            if !backward.is_empty() {
+                return Err(ComposeError::EngineUpdateWorkersRefused { refused: backward });
+            }
             for (key, (was, now)) in &staged.changed_versions {
                 operation
                     .emit(Some(key), phase::UPDATED, format!("Prepared for iii {to}"))
@@ -332,6 +404,7 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         up_deadline: None,
         heartbeat: None,
         no_restart: false,
+        restore_failed: None,
         requested: snapshot.requested,
         accepted_at_ms: record::now_ms().saturating_sub(operation.elapsed().as_millis() as u64),
         last_sequence: snapshot.last_sequence,
@@ -343,7 +416,14 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
     };
     record.claim();
     let locked = Locked::acquire(paths)?;
-    locked.write(&record)?;
+    if let Err(error) = locked.write(&record) {
+        // The rename may have landed before the error (the directory's sync): no record of an
+        // update that never restarted stays for a later start to read.
+        let _ = std::fs::remove_file(&paths.record);
+        return Err(error);
+    }
+    // A stop from here on is written into the record, so nothing restarts what was stopped.
+    restart::watch(paths, &record.operation_id);
     // From the first write on, a failure takes the record and the new file back out, so no
     // later start reads an update that never restarted.
     let written: Result<()> = async {
@@ -373,6 +453,7 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
             );
         }
         let _ = std::fs::remove_file(&paths.record);
+        restart::unwatch();
         return Err(error);
     }
     drop(locked);
@@ -577,5 +658,89 @@ fn output_file(fd: u32) -> Option<PathBuf> {
     {
         let _ = fd;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(key: &str, version: Option<&str>, status: WorkerStatus) -> WorkerCheck {
+        WorkerCheck {
+            key: key.into(),
+            name: key.into(),
+            version: version.map(str::to_string),
+            requested: Some("latest".into()),
+            status,
+            target_version: None,
+            message: None,
+        }
+    }
+
+    #[test]
+    fn a_named_worker_is_still_moved_only_forward_and_only_when_it_is_known() {
+        let rows = [
+            row("kanban", Some("0.2.0"), WorkerStatus::Update),
+            row("state", Some("1.4.0"), WorkerStatus::Compatible),
+            WorkerCheck {
+                message: Some("No db version within latest runs on iii 0.28.1".into()),
+                ..row("db", Some("0.3.0"), WorkerStatus::Incompatible)
+            },
+            row("api", Some("local"), WorkerStatus::Unknown),
+        ];
+        let named = |specs: &[&str]| {
+            named_workers(
+                specs.iter().map(|spec| spec.to_string()).collect(),
+                &rows,
+                "0.28.1",
+            )
+        };
+        assert_eq!(
+            named(&["kanban", "kanban@0.3.0", "state@1.4.0", "state"]).unwrap(),
+            ["kanban", "kanban@0.3.0", "state@1.4.0", "state"]
+        );
+
+        let refused = named(&["kanban@0.1.9", "db", "api", "queue", "state"]).unwrap_err();
+        assert_eq!(refused.code(), "INVALID_WORKER_SPEC");
+        let ComposeError::EngineUpdateWorkersRefused {
+            refused: named_ones,
+        } = &refused
+        else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(
+            named_ones,
+            &[
+                "kanban@0.1.9 (kanban is locked at 0.2.0; 0.1.9 would move it back)",
+                "db (No db version within latest runs on iii 0.28.1)",
+                "api (whether it runs on iii 0.28.1 is not known: the registry could not say)",
+                "queue (no worker queue is declared)",
+            ]
+        );
+        let message = refused.to_string();
+        assert!(
+            message.starts_with("the engine update does not move these workers: kanban@0.1.9")
+                && message.ends_with("to move one back, use compose::update"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_staged_move_backwards_is_refused() {
+        let changed = BTreeMap::from([
+            (
+                "kanban".to_string(),
+                (Some("0.2.0".to_string()), "0.1.0".to_string()),
+            ),
+            (
+                "state".to_string(),
+                (Some("1.4.0".to_string()), "1.5.0".to_string()),
+            ),
+            ("queue".to_string(), (None, "0.1.0".to_string())),
+        ]);
+        assert_eq!(
+            backward_moves(&changed),
+            ["kanban (0.1.0 would move it back from 0.2.0)"]
+        );
     }
 }

@@ -430,7 +430,9 @@ struct EngineUpdateOptions {
     /// Caller-selected operation id used to bind progress before submission.
     operation_id: Option<String>,
     /// The workers to move with the engine, as `name` or `name@version` specs. Defaults to
-    /// every `update` row of a fresh `compose::engine-check`.
+    /// every `update` row of a fresh `compose::engine-check`. Each named one must be declared,
+    /// `compatible` or `update` on the target, and never at a version below its locked one:
+    /// otherwise `INVALID_WORKER_SPEC` names it. To move a worker back, use `compose::update`.
     workers: Option<Vec<String>>,
 }
 

@@ -20,8 +20,9 @@
 //!    for every worker that was ready before the update.
 //! 4. Any failure puts the old binary, file and lock back and `exec`s the old binary, which
 //!    finishes the operation as rolled back. The guard does the same for a new binary that dies
-//!    before it reads the record, or hangs, and starts the old daemon itself when nothing else
-//!    will.
+//!    before it reads the record, or hangs. It starts the old daemon itself only when no
+//!    supervisor runs it and nobody stopped it; otherwise it ends the update in the record and
+//!    leaves the daemon to its supervisor, or stopped.
 
 mod check;
 mod guard;
@@ -40,8 +41,10 @@ pub use check::{EngineCheck, WorkerCheck, WorkerStatus};
 pub use guard::{ENV as GUARD_ENV, requested as guard_requested, run as run_guard};
 pub use release::{EngineRelease, ReleaseAsset, ReleaseError, ReleaseSource, set_release_source};
 pub(crate) use restart::after_serve;
-pub use restart::{note_user_stop, release_stop_signals};
-pub(crate) use trial::{Resume, finish_rolled_back, on_startup, resume, spawn_verification};
+pub use restart::{note_forced_exit, note_user_stop, release_stop_signals};
+pub(crate) use trial::{
+    Resume, finish_rolled_back, on_startup, ready_in, resume, spawn_verification,
+};
 pub use update::{SELFTEST_ENV, SELFTEST_OK};
 pub(crate) use update::{accept, run};
 
@@ -79,7 +82,9 @@ pub(crate) struct Timeouts {
     /// How long a supervised daemon may stay dead before the guard rolls back: longer than
     /// systemd's `RestartSec` and launchd's throttle.
     pub supervised_grace: Duration,
-    /// How long a supervised daemon may stay dead after a rollback before the guard starts it.
+    /// How long a supervised daemon may stay dead after a rollback before the guard ends the
+    /// update in its record without it. The guard never starts a supervised daemon: its
+    /// supervisor does, or it stays stopped.
     pub supervised_start: Duration,
     /// How far past the verification deadline the guard waits for the daemon to decide.
     pub verify_slack: Duration,
