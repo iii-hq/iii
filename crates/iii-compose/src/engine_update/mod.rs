@@ -163,10 +163,12 @@ impl Management {
                     .to_string(),
             );
         }
+        // A guard the service would kill, a manager that would not start a crashed trial
+        // again, or one iii cannot read.
         if management.unmanaged.is_none()
-            && let record::GuardLaunch::Impossible(reason) = &management.supervision.guard
+            && let Some(reason) = management.supervision.refusal()
         {
-            management.unmanaged = Some(reason.clone());
+            management.unmanaged = Some(reason.to_string());
         }
         management
     }

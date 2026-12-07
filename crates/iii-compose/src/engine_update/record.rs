@@ -77,6 +77,11 @@ pub struct Supervision {
     /// Why a daemon a service manager seems to run is not counted as supervised: it is not the
     /// manager's own process, so nothing would start it again.
     pub note: Option<String>,
+    /// Why no update may run under this supervision, apart from the guard's launch: a manager
+    /// that would not start the engine again after a crash (a crashing trial would leave
+    /// nothing serving), one whose policy cannot be read, or a service iii cannot name (its
+    /// manager and the guard could both start a daemon).
+    pub refused: Option<String>,
 }
 
 /// How the guard is started so that the end of the daemon does not end it.
@@ -100,7 +105,23 @@ pub struct SystemdUnit {
     pub user: bool,
 }
 
+/// What `systemctl show` answered for a unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitShow {
+    pub succeeded: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 impl Supervision {
+    /// Why the update is refused under this supervision, if it is.
+    pub fn refusal(&self) -> Option<&str> {
+        match &self.guard {
+            GuardLaunch::Impossible(reason) => Some(reason),
+            _ => self.refused.as_deref(),
+        }
+    }
+
     pub fn detect() -> Self {
         #[cfg(debug_assertions)]
         if let Ok(kind) = std::env::var("III_TEST_ENGINE_UPDATE_SUPERVISOR") {
@@ -114,26 +135,19 @@ impl Supervision {
                 supervisor,
                 guard: GuardLaunch::Direct,
                 note: None,
+                refused: None,
             };
         }
         // systemd sets it for the processes of a service, and a service may pass it on to a
         // terminal or a shell it starts: only a process in a service's control group is in it,
         // and only the service's main process is the one systemd starts again.
         if std::env::var_os("INVOCATION_ID").is_some()
-            && let Some(unit) = systemd_unit()
+            && let Some(supervision) =
+                Self::under_systemd(systemd_unit(), show_unit, std::process::id(), |unit| {
+                    which("systemd-run").is_some() && (unit.user || is_root())
+                })
         {
-            let can_scope = which("systemd-run").is_some() && (unit.user || is_root());
-            let (kill_mode, main_pid) = match unit_properties(&unit) {
-                Ok((kill_mode, main_pid)) => (Ok(kill_mode), main_pid),
-                Err(why) => (Err(why), None),
-            };
-            let guard = guard_launch(&unit, kill_mode, can_scope);
-            let (supervisor, note) = systemd_supervisor(&unit, main_pid, std::process::id());
-            return Self {
-                supervisor,
-                guard,
-                note,
-            };
+            return supervision;
         }
         // launchd names the job; Terminal names its own windows `application.*`, and a shell
         // outside any of them says `0`. A process the job started passes it on, so only one
@@ -143,19 +157,200 @@ impl Supervision {
             && service != "0"
             && !service.starts_with("application.")
         {
-            let (supervisor, note) = launchd_supervisor(&service, parent_at_start());
-            return Self {
-                supervisor,
-                guard: GuardLaunch::Direct,
-                note,
-            };
+            return Self::under_launchd(&service, parent_at_start(), launchd_keep_alive);
         }
         Self {
             supervisor: Supervisor::None,
             guard: GuardLaunch::Direct,
             note: None,
+            refused: None,
         }
     }
+
+    /// The supervision of a process systemd's `INVOCATION_ID` marks, from the service its
+    /// control group names (`unit`, [`systemd_unit`]) and what `show` answers for it. `None`
+    /// when the control group is no service's (a terminal's scope, a login session): nothing
+    /// starts it again. A control group iii cannot read refuses the update: whether systemd
+    /// starts this process again is unknown, and the guard starting one too would make two.
+    pub fn under_systemd(
+        unit: std::result::Result<Option<SystemdUnit>, String>,
+        show: impl FnOnce(&SystemdUnit) -> std::result::Result<UnitShow, String>,
+        me: u32,
+        can_scope: impl FnOnce(&SystemdUnit) -> bool,
+    ) -> Option<Self> {
+        let unit = match unit {
+            Ok(unit) => unit?,
+            Err(why) => {
+                return Some(Self {
+                    supervisor: Supervisor::None,
+                    guard: GuardLaunch::Direct,
+                    note: None,
+                    refused: Some(format!(
+                        "systemd started iii (INVOCATION_ID is set), but iii cannot tell which \
+                         service it runs in ({why}), so it cannot tell whether systemd would \
+                         start it again beside the update's guard: run the engine as a systemd \
+                         service, or from a shell, to update it."
+                    )),
+                });
+            }
+        };
+        let shown = show(&unit);
+        let (kill_mode, main_pid, restart) = match &shown {
+            Ok(show) => (
+                kill_mode_of(show.succeeded, &show.stdout, &show.stderr),
+                main_pid_of(&show.stdout),
+                property_of(&show.stdout, "Restart"),
+            ),
+            Err(why) => (Err(why.clone()), None, None),
+        };
+        let guard = guard_launch(&unit, kill_mode, can_scope(&unit));
+        let (supervisor, note) = systemd_supervisor(&unit, main_pid, me);
+        let refused = match supervisor {
+            Supervisor::Systemd => systemd_restart_refusal(&unit, restart.as_deref()),
+            _ => None,
+        };
+        Some(Self {
+            supervisor,
+            guard,
+            note,
+            refused,
+        })
+    }
+
+    /// The supervision of a process `XPC_SERVICE_NAME` names launchd job `service` of, started
+    /// by `parent`; `keep_alive` reads the job's `KeepAlive` when launchd runs it.
+    pub fn under_launchd(
+        service: &str,
+        parent: Option<u32>,
+        keep_alive: impl FnOnce(&str) -> std::result::Result<Option<serde_json::Value>, String>,
+    ) -> Self {
+        let (supervisor, note) = launchd_supervisor(service, parent);
+        let refused = match supervisor {
+            Supervisor::Launchd => launchd_keep_alive_refusal(service, keep_alive(service)),
+            _ => None,
+        };
+        Self {
+            supervisor,
+            guard: GuardLaunch::Direct,
+            note,
+            refused,
+        }
+    }
+}
+
+/// Why systemd's `Restart=` policy for `unit` (`None`: it named none) does not suit an update:
+/// a crash of the new binary on trial must be started again, or nothing would serve.
+/// `on-failure` and `always` restart after any crash; `always` also after the exit 0 that ends
+/// a stopped update, which then serves the old engine (as launchd's `KeepAlive=true` does).
+pub fn systemd_restart_refusal(unit: &SystemdUnit, restart: Option<&str>) -> Option<String> {
+    const SET: &str = "set Restart=on-failure in its [Service] section, reload it, and restart \
+                       it, to update it";
+    match restart {
+        Some("on-failure" | "always") => None,
+        Some("no") => Some(format!(
+            "The engine's service {} doesn't restart it after a crash (Restart=no): {SET}.",
+            unit.name
+        )),
+        Some(policy) => Some(format!(
+            "The engine's service {} doesn't restart it after every crash (Restart={policy}): \
+             {SET}.",
+            unit.name
+        )),
+        None => Some(format!(
+            "iii could not read whether the engine's service {} restarts it after a crash \
+             (systemctl named no Restart): {SET}.",
+            unit.name
+        )),
+    }
+}
+
+/// Why launchd job `label`'s `KeepAlive` (`None`: not set), or the error reading it, does not
+/// suit an update. `true` restarts the job after any exit; a dictionary with `SuccessfulExit`
+/// false after any but a clean one. Anything else would leave a crashed trial down.
+pub fn launchd_keep_alive_refusal(
+    label: &str,
+    keep_alive: std::result::Result<Option<serde_json::Value>, String>,
+) -> Option<String> {
+    use serde_json::Value;
+
+    const SET: &str = "set KeepAlive to true, or to a dictionary with SuccessfulExit false, in \
+                       its plist, then unload and load it again, to update it";
+    match keep_alive {
+        Ok(Some(Value::Bool(true))) => None,
+        Ok(Some(Value::Object(conditions)))
+            if conditions.get("SuccessfulExit") == Some(&Value::Bool(false)) =>
+        {
+            None
+        }
+        Ok(None | Some(Value::Bool(false))) => Some(format!(
+            "The engine's launchd job {label} doesn't restart it after a crash (no KeepAlive): \
+             {SET}."
+        )),
+        Ok(Some(_)) => Some(format!(
+            "The engine's launchd job {label} doesn't restart it after every crash (its \
+             KeepAlive does not set SuccessfulExit to false): {SET}."
+        )),
+        Err(why) => Some(format!(
+            "iii could not read whether the engine's launchd job {label} restarts it after a \
+             crash ({why}): {SET}."
+        )),
+    }
+}
+
+/// The `KeepAlive` of launchd job `label`, from the plist `launchctl print` names, in the
+/// user's GUI domain, then the user's, then the system's.
+#[cfg(target_os = "macos")]
+fn launchd_keep_alive(label: &str) -> std::result::Result<Option<serde_json::Value>, String> {
+    let uid = nix::unistd::getuid().as_raw();
+    for target in [
+        format!("gui/{uid}/{label}"),
+        format!("user/{uid}/{label}"),
+        format!("system/{label}"),
+    ] {
+        let printed = std::process::Command::new("launchctl")
+            .args(["print", &target])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("launchctl did not run: {error}"))?;
+        if !printed.status.success() {
+            continue;
+        }
+        let Some(plist) = plist_path_of(&String::from_utf8_lossy(&printed.stdout)) else {
+            return Err(format!("launchctl print {target} names no plist"));
+        };
+        let converted = std::process::Command::new("plutil")
+            .args(["-convert", "json", "-o", "-"])
+            .arg(&plist)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("plutil did not run: {error}"))?;
+        if !converted.status.success() {
+            return Err(format!(
+                "plutil could not read {}: {}",
+                plist.display(),
+                String::from_utf8_lossy(&converted.stderr).trim()
+            ));
+        }
+        let job: serde_json::Value = serde_json::from_slice(&converted.stdout)
+            .map_err(|error| format!("{} is not a plist iii can read: {error}", plist.display()))?;
+        return Ok(job.get("KeepAlive").cloned());
+    }
+    Err(format!("launchctl knows no job {label}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn launchd_keep_alive(label: &str) -> std::result::Result<Option<serde_json::Value>, String> {
+    Err(format!("launchd job {label} on a system without launchctl"))
+}
+
+/// The plist `launchctl print` names for a job: its top-level `path = …` line.
+pub fn plist_path_of(printed: &str) -> Option<PathBuf> {
+    printed
+        .lines()
+        .find_map(|line| line.strip_prefix("\tpath = "))
+        .map(str::trim)
+        .filter(|path| path.starts_with('/'))
+        .map(PathBuf::from)
 }
 
 /// Whether systemd starts this process again: only when it is `unit`'s main process.
@@ -254,47 +449,59 @@ pub fn guard_launch(
     ))
 }
 
-/// The systemd service whose control group holds this process, from `/proc/self/cgroup`.
-pub fn systemd_unit() -> Option<SystemdUnit> {
+/// The systemd service whose control group holds this process, from `/proc/self/cgroup`:
+/// `None` when it is no service's, an error when that cannot be read.
+pub fn systemd_unit() -> std::result::Result<Option<SystemdUnit>, String> {
     #[cfg(target_os = "linux")]
     {
-        let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let text = std::fs::read_to_string("/proc/self/cgroup")
+            .map_err(|error| format!("/proc/self/cgroup could not be read: {error}"))?;
         unit_of_cgroup(&text)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        None
+        // No systemd here, whatever the environment says.
+        Ok(None)
     }
 }
 
-/// The service a `/proc/<pid>/cgroup` text names, on the unified hierarchy or systemd's own.
-pub fn unit_of_cgroup(text: &str) -> Option<SystemdUnit> {
-    let path = text.lines().find_map(|line| {
+/// The service a `/proc/<pid>/cgroup` text names, on the unified hierarchy or systemd's own:
+/// the innermost `.service` on the path (a scope or a group under it is part of it), `None` when
+/// that is none or the user's manager itself (a terminal's scope, a login session), and an
+/// error when the text names no systemd hierarchy or only its root (a container's namespace).
+pub fn unit_of_cgroup(text: &str) -> std::result::Result<Option<SystemdUnit>, String> {
+    let Some(path) = text.lines().find_map(|line| {
         let mut fields = line.splitn(3, ':');
         let (_, controllers, path) = (fields.next()?, fields.next()?, fields.next()?);
         (controllers.is_empty() || controllers == "name=systemd").then_some(path)
-    })?;
+    }) else {
+        return Err("/proc/self/cgroup names no systemd hierarchy".to_string());
+    };
     let parts = path
         .split('/')
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
-    let leaf = *parts.last()?;
-    if !leaf.ends_with(".service") || leaf.starts_with("user@") {
-        return None;
+    if parts.is_empty() {
+        return Err("/proc/self/cgroup names only the root of its hierarchy".to_string());
     }
-    let user = parts
+    let Some(at) = parts.iter().rposition(|part| part.ends_with(".service")) else {
+        return Ok(None);
+    };
+    if parts[at].starts_with("user@") {
+        return Ok(None);
+    }
+    let user = parts[..at]
         .iter()
         .any(|part| part.starts_with("user@") && part.ends_with(".service"));
-    Some(SystemdUnit {
-        name: leaf.to_string(),
+    Ok(Some(SystemdUnit {
+        name: parts[at].to_string(),
         user,
-    })
+    }))
 }
 
-/// `KillMode` and `MainPID` of `unit`, as its manager says, or why it could not be asked.
-type UnitProperties = (Option<String>, Option<u32>);
-
-fn unit_properties(unit: &SystemdUnit) -> std::result::Result<UnitProperties, String> {
+/// `KillMode`, `MainPID` and `Restart` of `unit`, as its manager answers, or why it could not be
+/// asked.
+fn show_unit(unit: &SystemdUnit) -> std::result::Result<UnitShow, String> {
     let mut command = std::process::Command::new("systemctl");
     if unit.user {
         command.arg("--user");
@@ -304,27 +511,33 @@ fn unit_properties(unit: &SystemdUnit) -> std::result::Result<UnitProperties, St
             "show",
             "--property=KillMode",
             "--property=MainPID",
+            "--property=Restart",
             "--",
             &unit.name,
         ])
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| format!("systemctl did not run: {error}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let kill_mode = kill_mode_of(
-        output.status.success(),
-        &stdout,
-        &String::from_utf8_lossy(&output.stderr),
-    )?;
-    Ok((kill_mode, main_pid_of(&stdout)))
+    Ok(UnitShow {
+        succeeded: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
 }
 
 /// The `MainPID` `systemctl show` answered; `None` when it named none.
 pub fn main_pid_of(stdout: &str) -> Option<u32> {
+    property_of(stdout, "MainPID").and_then(|pid| pid.parse().ok())
+}
+
+/// The value `systemctl show` answered for `property`; `None` when it named none or left it
+/// empty.
+pub fn property_of(stdout: &str, property: &str) -> Option<String> {
     stdout
         .lines()
-        .find_map(|line| line.strip_prefix("MainPID="))
-        .and_then(|pid| pid.trim().parse().ok())
+        .find_map(|line| line.strip_prefix(property)?.strip_prefix('='))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// What `systemctl show --property=KillMode` answered: the mode, `None` when it named none, or
@@ -749,9 +962,9 @@ pub fn same_content(a: &Path, b: &Path) -> bool {
 /// Records that the operator stopped the daemon during update `operation_id`: a file of its own
 /// beside the record, created only if none is there (`O_CREAT|O_EXCL`), holding the operation's
 /// id. It takes no lock, which a rollback may hold for as long as a binary takes to copy, and no
-/// fsync: it is there or not, and a torn write still names no other operation (see
-/// [`stop_marked`]). A marker another operation left is replaced. Best effort: a stop that cannot
-/// be written counts as a crash.
+/// fsync: it is there or not, and one left empty by a crash still counts (see [`stop_marked`]).
+/// A marker another operation left is replaced. Best effort: a stop that cannot be written
+/// counts as a crash.
 pub fn mark_stop(paths: &Paths, operation_id: &str) {
     use std::io::Write;
 
@@ -776,15 +989,23 @@ pub fn mark_stop(paths: &Paths, operation_id: &str) {
     }
 }
 
-/// Whether the operator stopped the daemon during update `operation_id` ([`mark_stop`]). An empty
-/// or torn marker counts: it is there, and names no other operation.
+/// Whether the operator stopped the daemon during update `operation_id` ([`mark_stop`]): the
+/// marker names exactly that update. One that names nothing (empty, or not text) counts as a
+/// stop of `operation_id` too, on purpose. Every caller passes the update the record names now,
+/// and every update removes the marker before it writes its first record, so a marker with no
+/// name is this update's, left empty by a crash between its creation and its one small write.
+/// Counting it is fail-safe: a stop rolls back and starts nothing, and never keeps an unproven
+/// binary. A marker naming anything else (another update, or a part of a name) is no stop of
+/// this one.
 pub fn stop_marked(paths: &Paths, operation_id: &str) -> bool {
     match std::fs::read(paths.stop()) {
-        Ok(text) => {
-            let text = String::from_utf8_lossy(&text);
-            let text = text.trim();
-            text == operation_id || operation_id.starts_with(text)
-        }
+        Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(text) => {
+                let text = text.trim();
+                text.is_empty() || text == operation_id
+            }
+            Err(_) => true,
+        },
         Err(_) => false,
     }
 }
@@ -1097,25 +1318,38 @@ pub(crate) mod tests {
         let user = unit_of_cgroup(
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/iii.service\n",
         )
+        .unwrap()
         .unwrap();
         assert_eq!(user.name, "iii.service");
         assert!(user.user);
-        let system = unit_of_cgroup("0::/system.slice/iii-engine.service\n").unwrap();
+        let system = unit_of_cgroup("0::/system.slice/iii-engine.service\n")
+            .unwrap()
+            .unwrap();
         assert_eq!(system.name, "iii-engine.service");
         assert!(!system.user);
-        let v1 = unit_of_cgroup("12:cpu:/\n1:name=systemd:/system.slice/iii.service\n").unwrap();
+        let v1 = unit_of_cgroup("12:cpu:/\n1:name=systemd:/system.slice/iii.service\n")
+            .unwrap()
+            .unwrap();
         assert_eq!(v1.name, "iii.service");
-        // A terminal's scope, or the user manager itself, is no service of ours.
-        assert_eq!(
-            unit_of_cgroup(
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-1.scope\n"
-            ),
-            None
-        );
-        assert_eq!(
-            unit_of_cgroup("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n"),
-            None
-        );
+        // A group a service made under its own (Delegate=) is still that service's.
+        let delegated = unit_of_cgroup("0::/system.slice/iii.service/payload\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(delegated.name, "iii.service");
+        // A terminal's scope (tmux, a terminal app), a login session, or the user manager
+        // itself is no service: nothing starts it again.
+        for text in [
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-1.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-8.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/init.scope\n",
+            "0::/user.slice/user-1000.slice/session-2.scope\n",
+        ] {
+            assert_eq!(unit_of_cgroup(text), Ok(None), "{text}");
+        }
+        // No systemd hierarchy, or only its root (a container's namespace): unknown.
+        for text in ["12:cpu:/x\n", "0::/\n", ""] {
+            assert!(unit_of_cgroup(text).is_err(), "{text:?}");
+        }
     }
 
     #[test]
@@ -1204,6 +1438,174 @@ pub(crate) mod tests {
         }
     }
 
+    fn shown(stdout: &str) -> std::result::Result<UnitShow, String> {
+        Ok(UnitShow {
+            succeeded: true,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        })
+    }
+
+    #[test]
+    fn a_service_that_would_not_restart_a_crashed_trial_refuses_the_update() {
+        let unit = || {
+            Ok(Some(SystemdUnit {
+                name: "iii.service".into(),
+                user: true,
+            }))
+        };
+        let under = |stdout: &'static str, me: u32| {
+            Supervision::under_systemd(unit(), |_| shown(stdout), me, |_| true).unwrap()
+        };
+        for policy in ["on-failure", "always"] {
+            let stdout =
+                format!("KillMode=process\nMainPID=42\nRestart={policy}\nRestartUSec=5s\n");
+            let supervision =
+                Supervision::under_systemd(unit(), |_| shown(&stdout), 42, |_| true).unwrap();
+            assert_eq!(supervision.supervisor, Supervisor::Systemd, "{policy}");
+            assert_eq!(supervision.refusal(), None, "{policy}");
+        }
+        let no = under("KillMode=process\nMainPID=42\nRestart=no\n", 42);
+        assert_eq!(
+            no.refusal(),
+            Some(
+                "The engine's service iii.service doesn't restart it after a crash (Restart=no): \
+                 set Restart=on-failure in its [Service] section, reload it, and restart it, to \
+                 update it."
+            )
+        );
+        let abnormal = under("KillMode=process\nMainPID=42\nRestart=on-abnormal\n", 42);
+        assert!(
+            abnormal
+                .refusal()
+                .is_some_and(|why| why.contains("after every crash (Restart=on-abnormal)")),
+            "{abnormal:?}"
+        );
+        // Named none, or an empty one (`RestartSec` is another property).
+        for stdout in [
+            "KillMode=process\nMainPID=42\n",
+            "KillMode=process\nMainPID=42\nRestart=\nRestartSec=5\n",
+        ] {
+            let unread = under(stdout, 42);
+            assert!(
+                unread.refusal().is_some_and(|why| why.starts_with(
+                    "iii could not read whether the engine's service iii.service restarts it"
+                ) && why.contains("set Restart=on-failure")),
+                "{stdout:?}: {unread:?}"
+            );
+        }
+        // Not the main process: systemd starts it never, the guard does; its policy is moot.
+        let child = under("KillMode=process\nMainPID=17\nRestart=no\n", 42);
+        assert_eq!(child.supervisor, Supervisor::None);
+        assert_eq!(child.refusal(), None);
+        assert!(child.note.is_some());
+        // systemctl could not answer: refused through the guard's launch.
+        let failed = Supervision::under_systemd(
+            unit(),
+            |_| Err("systemctl did not run: not found".to_string()),
+            42,
+            |_| true,
+        )
+        .unwrap();
+        assert!(
+            failed
+                .refusal()
+                .is_some_and(|why| why.contains("systemctl did not run")),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn a_service_iii_cannot_name_refuses_the_update_and_no_service_is_unsupervised() {
+        let asked = std::cell::Cell::new(false);
+        let unknown = Supervision::under_systemd(
+            unit_of_cgroup("0::/\n"),
+            |_| {
+                asked.set(true);
+                shown("")
+            },
+            42,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(unknown.supervisor, Supervisor::None);
+        assert!(
+            unknown
+                .refusal()
+                .is_some_and(|why| why.contains("INVOCATION_ID")
+                    && why.contains("cannot tell which service")
+                    && why.contains("root of its hierarchy")),
+            "{unknown:?}"
+        );
+        // A terminal's scope: nothing to ask, and nothing refused (the shell rules apply).
+        let scope = Supervision::under_systemd(
+            unit_of_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-8.scope\n",
+            ),
+            |_| {
+                asked.set(true);
+                shown("")
+            },
+            42,
+            |_| true,
+        );
+        assert_eq!(scope, None);
+        assert!(!asked.get(), "systemctl is asked only about a service");
+    }
+
+    #[test]
+    fn a_launchd_job_that_would_not_restart_a_crashed_trial_refuses_the_update() {
+        use serde_json::json;
+
+        let printed = "gui/501/dev.iii.engine = {\n\tactive count = 1\n\tpath = \
+                       /Users/u/Library/LaunchAgents/dev.iii.engine.plist\n\ttype = LaunchAgent\n\
+                       \tendpoints = {\n\t\tpath = /tmp/elsewhere\n\t}\n}\n";
+        assert_eq!(
+            plist_path_of(printed),
+            Some(PathBuf::from(
+                "/Users/u/Library/LaunchAgents/dev.iii.engine.plist"
+            ))
+        );
+        assert_eq!(plist_path_of("gui/501/x = {\n\tstate = running\n}\n"), None);
+
+        let started = |keep_alive: std::result::Result<Option<serde_json::Value>, String>| {
+            Supervision::under_launchd("dev.iii.engine", Some(1), move |_| keep_alive)
+        };
+        for fits in [json!(true), json!({"SuccessfulExit": false})] {
+            let supervision = started(Ok(Some(fits.clone())));
+            assert_eq!(supervision.supervisor, Supervisor::Launchd);
+            assert_eq!(supervision.refusal(), None, "{fits}");
+        }
+        for (keep_alive, says) in [
+            (None, "(no KeepAlive)"),
+            (Some(json!(false)), "(no KeepAlive)"),
+            (Some(json!({"Crashed": true})), "after every crash"),
+            (Some(json!({"SuccessfulExit": true})), "after every crash"),
+        ] {
+            let supervision = started(Ok(keep_alive.clone()));
+            assert!(
+                supervision.refusal().is_some_and(|why| why.contains(says)
+                    && why.contains("dev.iii.engine")
+                    && why.contains("set KeepAlive")),
+                "{keep_alive:?}: {supervision:?}"
+            );
+        }
+        let unread = started(Err("launchctl knows no job dev.iii.engine".into()));
+        assert!(
+            unread
+                .refusal()
+                .is_some_and(|why| why.starts_with("iii could not read")
+                    && why.contains("launchctl knows no job")),
+            "{unread:?}"
+        );
+        // Not started by launchd: not supervised, and its job's policy is not asked.
+        let shell = Supervision::under_launchd("dev.iii.engine", Some(812), |_| {
+            panic!("asked a job that does not run this process")
+        });
+        assert_eq!(shell.supervisor, Supervisor::None);
+        assert_eq!(shell.refusal(), None);
+    }
+
     #[test]
     fn a_stop_is_marked_while_the_records_lock_is_held() {
         let state = tempfile::tempdir().unwrap();
@@ -1223,9 +1625,19 @@ pub(crate) mod tests {
         // One another update left is replaced.
         mark_stop(&paths, "op-2");
         assert!(stop_marked(&paths, "op-2") && !stop_marked(&paths, "op-1"));
-        // A torn write names no other update, so it counts.
-        std::fs::write(paths.stop(), "op").unwrap();
-        assert!(stop_marked(&paths, "op-3"));
+        // Only the whole name counts: a part of it, or another one with it, is no stop of it.
+        for text in ["op", "op-", "compose:", "op-30"] {
+            std::fs::write(paths.stop(), text).unwrap();
+            assert!(!stop_marked(&paths, "op-3"), "{text:?}");
+        }
+        std::fs::write(paths.stop(), "op-3\n").unwrap();
+        assert!(stop_marked(&paths, "op-3") && !stop_marked(&paths, "op-30"));
+        // One that names nothing, left by a crash between its creation and its write, counts
+        // for the update asking (fail-safe).
+        for bytes in [&b""[..], b" \n", b"\xff\xfe"] {
+            std::fs::write(paths.stop(), bytes).unwrap();
+            assert!(stop_marked(&paths, "op-3"), "{bytes:?}");
+        }
         clear_stop(&paths);
         assert!(!paths.stop().exists());
         assert!(!stop_marked(&paths, "op-2"));

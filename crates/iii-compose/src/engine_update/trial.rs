@@ -268,6 +268,10 @@ pub(crate) fn on_startup(
             }
             // This binary is already the old one; its file and lock go back with it.
             restart::restore_project(&paths, &record)?;
+            // Stopped while they went back: the stop stands, and nothing is served.
+            if stop_recorded(&paths, &record) || stop_requested() {
+                return end_stopped(locked, &paths, record, &version, now);
+            }
             record.claim();
             locked.write(&record)?;
             Ok(Some(Resume::RolledBack { paths, record }))
@@ -411,7 +415,8 @@ fn put_back(locked: &Locked, paths: &Paths, record: &mut Record) -> std::path::P
 }
 
 /// Ends an update this start cannot take up as failed, for `compose::operation`, and drops its
-/// saved files.
+/// saved files, unless its old binary could not be put back: the saved copy may then be the only
+/// good one left ([`drop_backup`]), and the record that says so stays with it.
 fn abandon(
     locked: &Locked,
     paths: &Paths,
@@ -431,7 +436,7 @@ fn abandon(
     });
     locked.write(&record)?;
     record::clear_stop(paths);
-    let _ = std::fs::remove_dir_all(&paths.backup);
+    drop_backup(paths, &record);
     Ok(())
 }
 
@@ -1765,10 +1770,16 @@ mod tests {
     fn a_recorded_stop_ends_the_update_on_any_start_without_serving() {
         let this = current_version();
         // This start is the new binary, or the old one; the stop is in the record, or only
-        // marked beside it; the update was restarting (counted once), verifying, or already
-        // rolling back. The daemon that was stopped is gone: this is another process.
+        // marked beside it; the update was restarting (before the new binary counted a start,
+        // or counted once), verifying, or already rolling back. The daemon that was stopped is
+        // gone: this is another process.
         for (from, to) in [("0.0.1", this.as_str()), (this.as_str(), "99.0.0")] {
-            for phase in [Phase::Restarting, Phase::Verifying, Phase::RollingBack] {
+            for (phase, attempts) in [
+                (Phase::Restarting, 0),
+                (Phase::Restarting, 1),
+                (Phase::Verifying, 1),
+                (Phase::RollingBack, 1),
+            ] {
                 for marked in [false, true] {
                     let new_binary = to == this;
                     let case = Stopped::new(if new_binary {
@@ -1777,7 +1788,7 @@ mod tests {
                         b"old binary"
                     });
                     let mut stopped = case.record(phase, from, to);
-                    stopped.attempts = 1;
+                    stopped.attempts = attempts;
                     if phase == Phase::RollingBack {
                         stopped.reason = Some("api failed".into());
                     }
@@ -1787,7 +1798,7 @@ mod tests {
                         stopped.no_restart = true;
                     }
                     case.write(&stopped);
-                    let label = format!("{from} -> {to}, {phase:?}, marked {marked}");
+                    let label = format!("{from} -> {to}, {phase:?} ({attempts}), marked {marked}");
 
                     let resumed = on_startup(&case.file, true, || false).unwrap();
                     assert!(
@@ -1808,10 +1819,10 @@ mod tests {
                     let ended = case.read();
                     assert_eq!(ended.phase, Phase::Failed, "{label}");
                     assert!(ended.no_restart, "{label}");
-                    let reason = if phase == Phase::RollingBack {
-                        "api failed"
-                    } else {
-                        restart::STOPPED_ON_TRIAL
+                    let reason = match (phase, attempts) {
+                        (Phase::RollingBack, _) => "api failed",
+                        (Phase::Restarting, 0) => restart::STOPPED_BEFORE_SWAP,
+                        _ => restart::STOPPED_ON_TRIAL,
                     };
                     assert_eq!(
                         ended.outcome.unwrap().detail,
@@ -1906,6 +1917,166 @@ mod tests {
         std::fs::write(&case.exe, b"old binary").unwrap();
         assert!(on_startup(&case.file, true, || false).unwrap().is_none());
         assert!(!case.paths.record.exists());
+        assert!(!case.paths.backup.exists());
+    }
+
+    #[test]
+    fn a_stop_on_the_old_binary_with_its_saved_copy_gone_puts_the_files_back_and_serves_nothing() {
+        let case = Stopped::new(b"old binary");
+        std::fs::remove_file(case.paths.old_binary()).unwrap();
+        let mut stopped = case.record(Phase::Verifying, &current_version(), "99.0.0");
+        stopped.attempts = 1;
+        stopped.no_restart = true;
+        case.write(&stopped);
+
+        let resumed = on_startup(&case.file, true, || false).unwrap();
+        assert!(matches!(resumed, Some(Resume::Stopped)), "{resumed:?}");
+        assert_eq!(std::fs::read(&case.exe).unwrap(), b"old binary");
+        assert_eq!(
+            std::fs::read_to_string(&case.file).unwrap(),
+            "old compose\n"
+        );
+        assert_eq!(std::fs::read_to_string(&case.lock).unwrap(), "old lock\n");
+        let ended = case.read();
+        assert_eq!(ended.phase, Phase::Failed);
+        assert!(ended.no_restart);
+        assert_eq!(
+            ended.outcome.unwrap().detail,
+            format!(
+                "rolled back to {}: {}",
+                current_version(),
+                restart::STOPPED_ON_TRIAL
+            )
+        );
+    }
+
+    #[test]
+    fn a_stop_while_the_old_binary_puts_its_files_back_serves_nothing() {
+        // The old binary finishes a rollback the guard recorded; the stop comes while it puts
+        // the file and the lock back, after the first look found none.
+        let case = Stopped::new(b"old binary");
+        let mut rolling = case.record(Phase::RollingBack, &current_version(), "99.0.0");
+        rolling.attempts = 1;
+        rolling.reason = Some("api failed".into());
+        case.write(&rolling);
+        let looks = std::cell::Cell::new(0);
+        let resumed = on_startup(&case.file, true, || {
+            looks.set(looks.get() + 1);
+            looks.get() > 1
+        })
+        .unwrap();
+        assert!(matches!(resumed, Some(Resume::Stopped)), "{resumed:?}");
+        assert_eq!(looks.get(), 2, "looked again once the files were back");
+        assert_eq!(
+            std::fs::read_to_string(&case.file).unwrap(),
+            "old compose\n"
+        );
+        assert_eq!(std::fs::read_to_string(&case.lock).unwrap(), "old lock\n");
+        let ended = case.read();
+        assert_eq!(ended.phase, Phase::Failed);
+        assert!(ended.no_restart);
+        assert_eq!(
+            ended.outcome.unwrap().detail,
+            format!("rolled back to {}: api failed", current_version())
+        );
+        assert!(!case.paths.backup.exists());
+    }
+
+    #[test]
+    fn the_old_binary_started_again_before_the_swap_puts_the_files_back_and_serves() {
+        // `kill -9` of the old daemon after the record and the new files, before the swap: a
+        // supervisor (or a start by hand) runs the old binary again, with no stop recorded.
+        let case = Stopped::new(b"old binary");
+        let restarting = case.record(Phase::Restarting, &current_version(), "99.0.0");
+        case.write(&restarting);
+        let resumed = on_startup(&case.file, true, || false).unwrap();
+        restart::unwatch();
+        let Some(Resume::RolledBack { record, .. }) = resumed else {
+            panic!("{resumed:?}");
+        };
+        assert_eq!(
+            record.reason.as_deref(),
+            Some(
+                format!(
+                    "iii {} started again before iii 99.0.0 was verified",
+                    current_version()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(&case.file).unwrap(),
+            "old compose\n"
+        );
+        assert_eq!(std::fs::read_to_string(&case.lock).unwrap(), "old lock\n");
+        let current = case.read();
+        assert_eq!(current.phase, Phase::RollingBack);
+        assert_eq!(
+            current.pid,
+            std::process::id(),
+            "this start serves and ends it"
+        );
+    }
+
+    #[test]
+    fn with_no_guard_the_next_start_takes_the_update_up() {
+        // The guard died and the new binary crashed: nothing rolled back. The next start of the
+        // new binary counts its attempt and goes on verifying...
+        let case = Stopped::new(b"new binary");
+        let mut crashed = case.record(Phase::Verifying, "0.0.1", &current_version());
+        crashed.attempts = 1;
+        crashed.verify_deadline = Some(record::deadline(Duration::from_secs(60)));
+        case.write(&crashed);
+        let resumed = on_startup(&case.file, true, || false).unwrap();
+        restart::unwatch();
+        assert!(
+            matches!(&resumed, Some(Resume::Trial { record, .. }) if record.attempts == 2),
+            "{resumed:?}"
+        );
+        assert_eq!(case.read().attempts, 2);
+        // ... and one past its attempts or its deadlines rolls back (and `exec`s the old one).
+        let mut spent = case.read();
+        spent.attempts = MAX_ATTEMPTS;
+        assert!(matches!(
+            decide(&spent, &current_version(), record::now_secs()),
+            Decision::RollBack(reason) if reason.contains("after 3 attempts")
+        ));
+        let mut late = case.read();
+        late.verify_deadline = Some(record::now_secs() - 1);
+        assert!(matches!(
+            decide(&late, &current_version(), record::now_secs()),
+            Decision::RollBack(reason) if reason.contains("in time")
+        ));
+    }
+
+    #[test]
+    fn a_start_that_abandons_the_update_keeps_a_saved_binary_that_is_the_only_good_one() {
+        // The rollback could not put the old binary back, and that daemon is gone; a third
+        // version is started at the daemon's path. The update is abandoned, but the saved copy
+        // stays with the record that says why.
+        let case = Stopped::new(b"third binary");
+        let mut rolling = case.record(Phase::RollingBack, "0.0.1", "0.0.2");
+        rolling.attempts = 1;
+        rolling.reason = Some("api failed".into());
+        rolling.restore_failed = Some("a full disk".into());
+        case.write(&rolling);
+        assert!(on_startup(&case.file, true, || false).unwrap().is_none());
+        let ended = case.read();
+        assert_eq!(ended.phase, Phase::Failed);
+        assert!(ended.outcome.unwrap().detail.starts_with("abandoned: "));
+        assert_eq!(ended.restore_failed.as_deref(), Some("a full disk"));
+        assert_eq!(
+            std::fs::read(case.paths.old_binary()).unwrap(),
+            b"old binary"
+        );
+        assert_eq!(std::fs::read(&case.exe).unwrap(), b"third binary");
+
+        // With no restore pending, abandoning drops the saved files as before.
+        let case = Stopped::new(b"third binary");
+        let mut verifying = case.record(Phase::Verifying, "0.0.1", "0.0.2");
+        verifying.attempts = 1;
+        case.write(&verifying);
+        assert!(on_startup(&case.file, true, || false).unwrap().is_none());
         assert!(!case.paths.backup.exists());
     }
 }
