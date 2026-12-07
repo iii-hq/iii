@@ -72,6 +72,11 @@
       "types": "./dist/protocol.d.ts",
       "import": "./dist/protocol.mjs",
       "require": "./dist/protocol.cjs"
+    },
+    "./fx": {
+      "types": "./dist/fx.d.ts",
+      "import": "./dist/fx.mjs",
+      "require": "./dist/fx.cjs"
     }
   },
   "dependencies": {
