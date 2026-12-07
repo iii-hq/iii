@@ -931,11 +931,12 @@ async fn observe_ends_on_time_while_its_output_is_blocked() {
     }
 }
 
-/// `--timeout-ms` writes what was observed before it ran out: a line still being written when
-/// the time runs out is finished, and the lines queued behind it are whole, for a reader that
-/// resumes reading in time. With `--once`, a line finished that way exits 0, not 124. Which
-/// queued observations reached the command before the cutoff is not fixed here: the unit tests
-/// of `cli_observe` pin that the way out writes exactly what was admitted.
+/// `--timeout-ms` with a line still being written when the time runs out: the command exits on
+/// time, removes its observer and writes whole JSON lines, the last one possibly cut off. A
+/// reader that resumes within the grace gets that line finished, and with `--once` the command
+/// then exits 0, not 124; a runner slow enough to resume after the grace sees it cut off. The
+/// unit tests of `cli_observe` pin the drain itself and that the way out writes exactly what was
+/// admitted.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn observe_writes_what_it_observed_before_the_timeout() {
@@ -969,8 +970,7 @@ async fn observe_writes_what_it_observed_before_the_timeout() {
         for n in 0..3 {
             call(json!({ "n": n })).await.unwrap();
         }
-        // The command disposes its observer at the deadline, while it still writes for 2 s: resume
-        // reading once the observer is gone, however long the start took.
+        // The command disposes its observer at the deadline: resume reading once it is gone.
         tokio::time::timeout(WAIT, async {
             while observers(&engine).await > 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -991,19 +991,25 @@ async fn observe_writes_what_it_observed_before_the_timeout() {
             .expect("iii observe exited")
             .unwrap();
         let stderr = rest(stderr).await;
-        assert_eq!(
-            status.code(),
-            Some(0),
-            "once={once}, exited with {status}: {stderr}"
-        );
         let mut written = first.to_vec();
         written.extend(rest_of_stdout);
         let written = text(&written);
-        let lines: Vec<Value> = written
+        // What follows the last newline is a line cut off at the end of the grace.
+        let whole = written.rsplit_once('\n').map_or("", |(whole, _)| whole);
+        let lines: Vec<Value> = whole
             .lines()
             .map(|line| serde_json::from_str(line).expect("whole JSON lines"))
             .collect();
-        assert_eq!(lines[0]["input"]["fill"], json!(fill), "once={once}");
+        let code = if once && lines.is_empty() { 124 } else { 0 };
+        assert_eq!(
+            status.code(),
+            Some(code),
+            "once={once}, exited with {status}: {stderr}"
+        );
+        let Some(first_line) = lines.first() else {
+            continue;
+        };
+        assert_eq!(first_line["input"]["fill"], json!(fill), "once={once}");
         // Deliveries reach the sink in no fixed order, and a call's answer does not say its
         // observation reached the sink before the cutoff: each one at most once.
         let mut queued: Vec<u64> = lines[1..]
@@ -1018,6 +1024,55 @@ async fn observe_writes_what_it_observed_before_the_timeout() {
             assert!(queued.is_empty(), "{queued:?}");
         }
     }
+}
+
+/// stdout and stderr on one pipe whose reader stopped: a large observation fills it, and
+/// `--once --timeout-ms` still exits 124 on time, its last message dropped instead of waited for.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_ends_on_time_while_stderr_shares_its_blocked_stdout() {
+    use std::io::BufRead;
+
+    let engine = start().await;
+    let cwd = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut command = iii_observe(
+        &engine.url,
+        cwd.path(),
+        &["cli-streams::payload", "--once", "--timeout-ms", "3000"],
+    );
+    command.stdout(writer.try_clone().unwrap()).stderr(writer);
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    // Read up to the line that says the observer is active, then stop reading.
+    let active = tokio::task::spawn_blocking(move || {
+        let mut reader = std::io::BufReader::new(reader);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 && !line.starts_with("Observing") {
+            line.clear();
+        }
+        (reader, line)
+    });
+    let (unread, line) = tokio::time::timeout(WAIT, active)
+        .await
+        .expect("the observer became active")
+        .unwrap();
+    assert!(line.starts_with("Observing cli-streams::payload"), "{line}");
+    // One line far bigger than a pipe holds.
+    engine
+        ._sdk
+        .call(CallRequest::new(
+            "cli-streams::payload",
+            json!({ "fill": "x".repeat(256 << 10) }),
+        ))
+        .await
+        .unwrap();
+    let status = tokio::time::timeout(WAIT, child.wait())
+        .await
+        .expect("iii observe waited for a blocked stderr")
+        .unwrap();
+    assert_eq!(status.code(), Some(124), "exited with {status}");
+    drop(unread);
 }
 
 /// Calls that keep coming do not hold up `--timeout-ms`: the deadline is served while

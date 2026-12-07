@@ -110,6 +110,56 @@ fn exit_code(end: End, once: bool) -> i32 {
     }
 }
 
+/// Messages the stderr writer holds while stderr is behind; more are dropped.
+const NOTICE_QUEUE: usize = 32;
+
+/// How long the exit waits for stderr to take the messages still queued.
+const NOTICE_WAIT: Duration = Duration::from_millis(250);
+
+enum Notice {
+    Line(String),
+    /// Answered once every message queued before it was written.
+    Flushed(tokio::sync::oneshot::Sender<()>),
+}
+
+/// The command's messages for stderr once it runs, written in order by a
+/// thread of their own: stderr is often the pipe stdout fills, and a write
+/// into it that never returns must not hold the deadline or a signal. A
+/// message that finds the queue full is dropped.
+#[derive(Clone)]
+struct Notices(std::sync::mpsc::SyncSender<Notice>);
+
+impl Notices {
+    fn spawn(mut out: impl std::io::Write + Send + 'static) -> Self {
+        let (notices, queue) = std::sync::mpsc::sync_channel(NOTICE_QUEUE);
+        std::thread::spawn(move || {
+            for notice in queue {
+                match notice {
+                    Notice::Line(line) => {
+                        let _ = out.write_all(format!("{line}\n").as_bytes());
+                    }
+                    Notice::Flushed(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        Self(notices)
+    }
+
+    fn say(&self, line: String) {
+        let _ = self.0.try_send(Notice::Line(line));
+    }
+
+    /// Waits [`NOTICE_WAIT`] at most for stderr to take what is queued.
+    async fn flush(&self) {
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        if self.0.try_send(Notice::Flushed(done)).is_ok() {
+            let _ = tokio::time::timeout(NOTICE_WAIT, flushed).await;
+        }
+    }
+}
+
 /// Observations the printer holds while stdout is behind.
 const QUEUE: usize = 64;
 
@@ -128,15 +178,17 @@ struct Admission {
     /// none enters once `close` returned.
     open: Arc<Mutex<bool>>,
     dropped: Arc<AtomicU64>,
+    notices: Notices,
 }
 
 impl Admission {
-    fn new(capacity: usize) -> (Self, tokio::sync::mpsc::Receiver<Value>) {
+    fn new(capacity: usize, notices: Notices) -> (Self, tokio::sync::mpsc::Receiver<Value>) {
         let (queue, observations) = tokio::sync::mpsc::channel(capacity);
         let admission = Self {
             queue,
             open: Arc::new(Mutex::new(true)),
             dropped: Arc::default(),
+            notices,
         };
         (admission, observations)
     }
@@ -151,15 +203,10 @@ impl Admission {
             Ok(Err(_)) => return Ok(()),
             Err(_) => {
                 if self.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
-                    // Off the runtime: stderr is often the same unread pipe or
-                    // tty, and a blocked worker would hold up the deadline and
-                    // the signals. The exit does not wait for this thread.
-                    tokio::task::spawn_blocking(|| {
-                        eprintln!(
-                            "Warning: stdout is not read fast enough; observations that wait {} s are dropped",
-                            ADMIT_WAIT.as_secs()
-                        );
-                    });
+                    self.notices.say(format!(
+                        "Warning: stdout is not read fast enough; observations that wait {} s are dropped",
+                        ADMIT_WAIT.as_secs()
+                    ));
                 }
                 return Err(iii_sdk::Error::Handler(
                     "iii observe dropped the observation: its stdout is not read fast enough"
@@ -236,6 +283,49 @@ fn printed(result: Result<std::io::Result<bool>, tokio::task::JoinError>) -> std
     }
 }
 
+/// The printer's part of the way out: it writes what the sink already
+/// accepted while `cleanup` runs, for [`CLEANUP_GRACE`] at most since a write
+/// into a pipe nobody reads never returns, and is aborted after both. A line
+/// it finished before the abort counts, also one finished after its grace
+/// while `cleanup` still ran. `None`: it was cut off.
+async fn drain(
+    mut printer: tokio::task::JoinHandle<std::io::Result<bool>>,
+    cleanup: impl std::future::Future,
+) -> Option<std::io::Result<bool>> {
+    let (drained, _) = tokio::join!(tokio::time::timeout(CLEANUP_GRACE, &mut printer), cleanup);
+    let result = match drained {
+        Ok(result) => result,
+        Err(_) => {
+            printer.abort();
+            // At once: the printer's own result if it ended first.
+            printer.await
+        }
+    };
+    match result {
+        Err(error) if error.is_cancelled() => None,
+        result => Some(printed(result)),
+    }
+}
+
+/// Runs `future` on a task of its own and stamps when it completed, however
+/// late the caller gets to it.
+fn stamped<F>(future: F) -> tokio::task::JoinHandle<(F::Output, tokio::time::Instant)>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(async move { (future.await, tokio::time::Instant::now()) })
+}
+
+/// How `--timeout-ms` ends the command: by when the engine was reached, not
+/// by when the loop got to it. Reached later or not at all is a failure.
+fn at_deadline(reached: Option<tokio::time::Instant>, deadline: tokio::time::Instant) -> End {
+    match reached {
+        Some(at) if at <= deadline => End::TimedOut,
+        _ => End::Failed,
+    }
+}
+
 /// Runs `iii observe` and returns its exit code.
 pub async fn run(args: &ObserveArgs) -> i32 {
     // Reads `--engine`, `III_URL` and the compose file, and connects nowhere:
@@ -257,6 +347,7 @@ pub async fn run(args: &ObserveArgs) -> i32 {
         }
     };
     interrupt.arm();
+    let notices = Notices::spawn(std::io::stderr());
 
     let url = format!("ws://{address}:{port}");
     let iii = register_worker(
@@ -270,7 +361,7 @@ pub async fn run(args: &ObserveArgs) -> i32 {
 
     // Bounded: while stdout is behind, deliveries wait for room a while, and
     // the engine's in-flight limit and queue hold the rest.
-    let (admission, observations) = Admission::new(QUEUE);
+    let (admission, observations) = Admission::new(QUEUE, notices.clone());
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let mut printer = print_lines(tokio::io::stdout(), observations, stopped, args.once);
     let mut printer_done = false;
@@ -313,12 +404,21 @@ pub async fn run(args: &ObserveArgs) -> i32 {
 
     // An engine that is not there leaves the observer pending for good: give
     // up after the same 30 s `iii call` waits for an answer.
-    let connected = iii.wait_until_registered(Duration::from_millis(exec::DEFAULT_TIMEOUT_MS));
-    tokio::pin!(connected);
-    let mut connecting = true;
+    let mut connected = stamped({
+        let iii = iii.clone();
+        async move {
+            iii.wait_until_registered(Duration::from_millis(exec::DEFAULT_TIMEOUT_MS))
+                .await
+        }
+    });
+    // When the engine answered the registration.
+    let mut reached = None;
+    let deadline_at = args
+        .timeout_ms
+        .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
     let deadline = async {
-        match args.timeout_ms {
-            Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+        match deadline_at {
+            Some(at) => tokio::time::sleep_until(at).await,
             None => std::future::pending().await,
         }
     };
@@ -338,7 +438,7 @@ pub async fn run(args: &ObserveArgs) -> i32 {
                 break match printed(result) {
                     Ok(_) => End::Done,
                     Err(error) => {
-                        eprintln!("Error: could not write to stdout: {error}");
+                        notices.say(format!("Error: could not write to stdout: {error}"));
                         End::Failed
                     }
                 };
@@ -346,11 +446,11 @@ pub async fn run(args: &ObserveArgs) -> i32 {
             Some((state, reason)) = states.recv() => match state {
                 ObserverState::Active if !active => {
                     active = true;
-                    eprintln!(
+                    notices.say(format!(
                         "Observing {} in namespace {namespace} (observer {})",
                         args.function_path,
                         observer.id()
-                    );
+                    ));
                 }
                 // The function lost its last host: wait for another one, and
                 // say so again in time.
@@ -362,82 +462,81 @@ pub async fn run(args: &ObserveArgs) -> i32 {
                         .reset(tokio::time::Instant::now() + WAITING_NOTICE);
                 }
                 ObserverState::Error | ObserverState::Disposed => {
-                    report(&state, reason);
+                    notices.say(refusal(&state, reason));
                     break End::Failed;
                 }
                 _ => {}
             },
-            result = &mut connected, if connecting => {
-                connecting = false;
+            joined = &mut connected, if reached.is_none() => {
+                let (result, at) = joined.unwrap_or_else(|error| {
+                    (Err(iii_sdk::Error::Handler(error.to_string())), tokio::time::Instant::now())
+                });
                 if let Err(error) = result {
-                    eprintln!("Error: could not reach the engine at {url}: {error}");
+                    notices.say(format!("Error: could not reach the engine at {url}: {error}"));
                     break End::Failed;
                 }
+                reached = Some(at);
                 waiting.as_mut().reset(tokio::time::Instant::now() + WAITING_NOTICE);
             }
             // The engine answers a pending observer without saying why, so the
             // notice goes by time: connected, and still not active.
-            () = &mut waiting, if !connecting && !active && !said_waiting => {
+            () = &mut waiting, if reached.is_some() && !active && !said_waiting => {
                 said_waiting = true;
-                eprintln!(
+                notices.say(format!(
                     "No worker hosts {} in namespace {namespace} yet; waiting for one to register it",
                     args.function_path
-                );
+                ));
             }
-            // No engine answered yet: that is not "nothing was observed".
-            () = &mut deadline => break if connecting {
-                eprintln!("Error: could not reach the engine at {url}");
-                End::Failed
-            } else {
-                End::TimedOut
-            },
+            // An engine not reached by then: that is not "nothing was observed".
+            () = &mut deadline => {
+                let end = deadline_at.map_or(End::Failed, |at| at_deadline(reached, at));
+                if end == End::Failed {
+                    notices.say(format!("Error: could not reach the engine at {url}"));
+                }
+                break end;
+            }
             signal = interrupt.requested() => break End::Interrupted(signal),
         }
     };
 
     // The printer writes what the sink already accepted while the observer
-    // goes, both within the grace: a write into a pipe nobody reads never
-    // returns, so the printer is aborted after it.
+    // goes, both within the grace.
     cut_off(&admission, stop);
-    let drain = async {
-        if printer_done {
-            None
-        } else {
-            tokio::time::timeout(CLEANUP_GRACE, &mut printer).await.ok()
-        }
+    let dispose = tokio::time::timeout(CLEANUP_GRACE, observer.dispose());
+    let drained = if printer_done {
+        let _ = dispose.await;
+        None
+    } else {
+        drain(printer, dispose).await
     };
-    let (drained, _) = tokio::join!(
-        drain,
-        tokio::time::timeout(CLEANUP_GRACE, observer.dispose())
-    );
-    printer.abort();
     sink.unregister();
     iii.shutdown_async().await;
 
     if end == End::TimedOut {
-        match drained.map(printed) {
+        match drained {
             // `--once` whose line was written as the time ran out.
             Some(Ok(true)) if args.once => end = End::Done,
             Some(Err(error)) => {
-                eprintln!("Error: could not write to stdout: {error}");
+                notices.say(format!("Error: could not write to stdout: {error}"));
                 end = End::Failed;
             }
             _ => {}
         }
     }
     if end == End::TimedOut && args.once {
-        eprintln!(
+        notices.say(format!(
             "Error: no call of {} was observed within {} ms",
             args.function_path,
             args.timeout_ms.unwrap_or_default()
-        );
+        ));
     }
+    notices.flush().await;
     exit_code(end, args.once)
 }
 
-/// Prints why the observer failed: the engine's code and message, or the
-/// SDK's own when the engine gave none.
-fn report(state: &ObserverState, reason: Option<ObserverReason>) {
+/// Why the observer failed: the engine's code and message, or the SDK's own
+/// when the engine gave none.
+fn refusal(state: &ObserverState, reason: Option<ObserverReason>) -> String {
     let reason = reason.unwrap_or_else(|| ObserverReason {
         code: if *state == ObserverState::Error {
             "OBSERVER_ERROR".to_string()
@@ -446,12 +545,17 @@ fn report(state: &ObserverState, reason: Option<ObserverReason>) {
         },
         message: format!("the observer is {state}"),
     });
-    eprintln!("Error: {}: {}", reason.code, reason.message);
+    format!("Error: {}: {}", reason.code, reason.message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+
+    fn quiet() -> Notices {
+        Notices::spawn(std::io::sink())
+    }
 
     #[test]
     fn args_and_filter_take_a_json_object_only() {
@@ -474,7 +578,7 @@ mod tests {
     /// dropped once it waited, and fails, instead of waiting for good.
     #[tokio::test(start_paused = true)]
     async fn a_delivery_that_finds_no_room_in_time_is_dropped_and_fails() {
-        let (admission, _observations) = Admission::new(1);
+        let (admission, _observations) = Admission::new(1, quiet());
         admission.admit(json!(0)).await.unwrap();
         for n in 1..=2 {
             let started = tokio::time::Instant::now();
@@ -493,11 +597,9 @@ mod tests {
     /// though the printer was in a write when the cutoff came.
     #[tokio::test]
     async fn the_way_out_writes_what_was_admitted_before_the_cutoff_only() {
-        use tokio::io::AsyncReadExt;
-
         // Far smaller than one line: the first write blocks until read.
         let (mut reader, writer) = tokio::io::duplex(8);
-        let (admission, observations) = Admission::new(QUEUE);
+        let (admission, observations) = Admission::new(QUEUE, quiet());
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let printer = print_lines(writer, observations, stopped, false);
 
@@ -538,5 +640,145 @@ mod tests {
         assert_eq!(exit_code(End::Interrupted(2), false), 130);
         assert_eq!(exit_code(End::Interrupted(15), true), 143);
         assert_eq!(exit_code(End::Failed, false), 1);
+    }
+
+    /// A `--once` printer in the write of a line its reader does not take,
+    /// with admission already cut off, and the reader that takes the rest.
+    async fn blocked_printer() -> (
+        tokio::task::JoinHandle<std::io::Result<bool>>,
+        tokio::io::DuplexStream,
+    ) {
+        // Far smaller than the line: the write blocks until read.
+        let (mut reader, writer) = tokio::io::duplex(8);
+        let (admission, observations) = Admission::new(QUEUE, quiet());
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let printer = print_lines(writer, observations, stopped, true);
+        admission
+            .admit(json!({ "fill": "x".repeat(64) }))
+            .await
+            .unwrap();
+        let mut first = [0u8; 1];
+        reader.read_exact(&mut first).await.unwrap();
+        cut_off(&admission, stop);
+        (printer, reader)
+    }
+
+    /// Reads all `reader` holds once `after` passed, and says whether that
+    /// ended a whole line.
+    fn read_after(
+        after: Duration,
+        mut reader: tokio::io::DuplexStream,
+    ) -> tokio::task::JoinHandle<bool> {
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.unwrap();
+            rest.ends_with(b"}\n")
+        })
+    }
+
+    /// A line blocked at the deadline whose reader resumes within the grace
+    /// is finished, and counts as written.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_blocked_at_the_deadline_is_finished_within_the_grace() {
+        let (printer, reader) = blocked_printer().await;
+        let read = read_after(CLEANUP_GRACE / 2, reader);
+        let cleanup = tokio::time::timeout(CLEANUP_GRACE, std::future::pending::<()>());
+        assert!(matches!(drain(printer, cleanup).await, Some(Ok(true))));
+        assert!(read.await.unwrap(), "the whole line was read");
+    }
+
+    /// A line finished after the printer's grace, while the rest of the way
+    /// out still ran, reached stdout whole: it counts as written.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_finished_while_the_cleanup_still_runs_counts() {
+        let (printer, reader) = blocked_printer().await;
+        let read = read_after(CLEANUP_GRACE + CLEANUP_GRACE / 4, reader);
+        let cleanup = tokio::time::sleep(CLEANUP_GRACE + CLEANUP_GRACE / 2);
+        assert!(matches!(drain(printer, cleanup).await, Some(Ok(true))));
+        assert!(read.await.unwrap(), "the whole line was read");
+    }
+
+    /// A reader that never resumes: the printer is cut off when the grace
+    /// ends, and nothing counts as written.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_never_read_is_cut_off_at_the_end_of_the_grace() {
+        let (printer, _reader) = blocked_printer().await;
+        let started = tokio::time::Instant::now();
+        let cleanup = tokio::time::timeout(CLEANUP_GRACE, std::future::pending::<()>());
+        assert!(drain(printer, cleanup).await.is_none());
+        assert_eq!(started.elapsed(), CLEANUP_GRACE);
+    }
+
+    /// The deadline judges the engine by when its registration completed:
+    /// in time counts as reached and later does not, both read by the loop
+    /// only after the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_judges_the_engine_by_when_it_was_reached() {
+        for (registered_after, end) in [
+            (Duration::from_millis(500), End::TimedOut),
+            (Duration::from_millis(1500), End::Failed),
+        ] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            let registered = stamped(tokio::time::sleep(registered_after));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let ((), at) = registered.await.unwrap();
+            assert_eq!(at_deadline(Some(at), deadline), end, "{registered_after:?}");
+        }
+        assert_eq!(at_deadline(None, tokio::time::Instant::now()), End::Failed);
+    }
+
+    /// A writer that never returns.
+    struct Stuck(std::sync::mpsc::Receiver<()>);
+
+    impl std::io::Write for Stuck {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A stderr that takes nothing holds up neither a message nor the exit:
+    /// what does not fit is dropped, and the last wait is bounded.
+    #[tokio::test(start_paused = true)]
+    async fn messages_for_a_stuck_stderr_are_dropped_and_the_exit_waits_a_bounded_time() {
+        let (_never, stuck) = std::sync::mpsc::channel();
+        let notices = Notices::spawn(Stuck(stuck));
+        notices.say("stuck".to_string());
+        let started = tokio::time::Instant::now();
+        notices.flush().await;
+        assert_eq!(started.elapsed(), NOTICE_WAIT);
+        for n in 0..NOTICE_QUEUE * 4 {
+            notices.say(format!("{n}"));
+        }
+        notices.flush().await;
+    }
+
+    /// A writable stderr gets every message, in order, by the time the exit's
+    /// wait returns.
+    #[tokio::test]
+    async fn messages_reach_a_writable_stderr_in_order() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let notices = Notices::spawn(Shared(written.clone()));
+        for n in 0..3 {
+            notices.say(format!("{n}"));
+        }
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        notices.0.send(Notice::Flushed(done)).unwrap();
+        flushed.await.unwrap();
+        assert_eq!(*written.lock().unwrap(), b"0\n1\n2\n");
     }
 }
