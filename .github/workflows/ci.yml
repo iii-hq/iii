@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/effects]
     paths-ignore:
       - "docs/**"
       - "skills/**"
@@ -12,7 +12,7 @@ on:
       - "**/*.mdx"
       - ".cursor/**"
   pull_request:
-    branches: [main]
+    branches: [main, feat/effects]
     paths-ignore:
       - "docs/**"
       - "skills/**"
