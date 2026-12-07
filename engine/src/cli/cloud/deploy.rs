@@ -8,7 +8,8 @@
 //! and creates a deployment of it (`cloud::deployments::create` with `upload`), or, with
 //! `--commit`, a deployment of that commit of the project's GitHub repository; either with the CI
 //! run that asks for it (`ci`). With `--wait`, the deployment's events until it ends. The same
-//! contract as `iii-cloud deploy` (iii-cloud's `crates/cli`).
+//! contract as `iii-cloud deploy` (iii-cloud's `crates/cli`). Where it goes ([`resolve`]) and how a
+//! deployment is followed once created ([`started`]) are `iii cloud rollback`'s too.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,8 +30,8 @@ pub struct DeployArgs {
     #[command(flatten)]
     pub cloud: CloudUrlArgs,
 
-    /// The environment to deploy, by name (`production`, `staging`...). Not needed with an API
-    /// key: the key is for one environment.
+    /// The environment to deploy, by name (`production`, `staging`...). With an API key, only for
+    /// a key of several environments: a key of one names it.
     #[arg(long, value_name = "NAME")]
     pub env: Option<String>,
 
@@ -76,6 +77,24 @@ pub struct DeployArgs {
     pub json: bool,
 }
 
+impl DeployArgs {
+    /// Where the deployment goes, as the command line asks, and what an API key needs for it.
+    fn ask(&self) -> Ask<'_> {
+        let mut needs = vec![("deploy", "to start a deployment")];
+        // Following a deployment reads it: a key with `deploy` alone can start one, not watch it.
+        if self.wait {
+            needs.push(("read", "to follow the deployment with --wait"));
+        }
+        Ask {
+            env: self.env.as_deref(),
+            project: self.project.as_deref(),
+            team: self.team.as_deref(),
+            action: "deploy",
+            needs,
+        }
+    }
+}
+
 /// A commit as `deployments.create` takes it: `^[0-9a-f]{7,40}$`, lowercased.
 fn commit(raw: &str) -> Result<String, String> {
     let sha = raw.trim().to_ascii_lowercase();
@@ -91,7 +110,7 @@ const LONGEST: u64 = 7 * 24 * 3600;
 
 /// `90s`, `30m`, `1h30m`, `2h`, or seconds alone (`600`): hours, minutes and seconds in that
 /// order, each once. The grammar of the `iii-cloud` CLI.
-fn duration(raw: &str) -> Result<Duration, String> {
+pub(super) fn duration(raw: &str) -> Result<Duration, String> {
     let text = raw.trim();
     let bad = || format!("`{text}` is not a duration: use h, m and s, such as 90s, 30m or 1h30m");
     if text.is_empty() {
@@ -179,7 +198,7 @@ struct Repository {
     full_name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Environment {
     pub id: String,
     pub name: String,
@@ -203,13 +222,28 @@ impl Environment {
     }
 }
 
-/// What `keys.current` answers: the key, and the one environment it acts in.
-#[derive(Debug, Deserialize)]
+/// What `keys.current` answers: the key, and the environments it acts in.
+#[derive(Debug)]
 pub struct KeyInfo {
     pub key: KeyMeta,
     pub team: Team,
     pub project: Project,
-    pub environment: Environment,
+    /// Every environment of the key, in the key's order (never empty).
+    pub environments: Vec<Environment>,
+}
+
+/// The answer of `keys.current` as iii cloud sends it. A key of several environments lists them in
+/// `environments` and has `environment: null`, so that an older CLI fails rather than act in one
+/// of them; an older iii cloud sends only `environment`.
+#[derive(Deserialize)]
+struct KeyAnswer {
+    key: KeyMeta,
+    team: Team,
+    project: Project,
+    #[serde(default)]
+    environment: Option<Environment>,
+    #[serde(default)]
+    environments: Option<Vec<Environment>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,10 +258,28 @@ pub struct KeyMeta {
 
 impl KeyInfo {
     pub fn read(answer: &Value) -> Result<Self, CliError> {
-        serde_json::from_value(answer.clone()).map_err(|e| {
+        let unexpected = |why: String| {
             CliError::failed(format!(
-                "iii cloud sent an unexpected `keys::current` answer ({e}): check --cloud-url, it is the address of iii cloud"
+                "iii cloud sent an unexpected `keys::current` answer ({why}): check --cloud-url, it is the address of iii cloud"
             ))
+        };
+        let KeyAnswer {
+            key,
+            team,
+            project,
+            environment,
+            environments,
+        } = serde_json::from_value(answer.clone()).map_err(|e| unexpected(e.to_string()))?;
+        let environments = match (environments, environment) {
+            (Some(all), _) if !all.is_empty() => all,
+            (_, Some(one)) => vec![one],
+            _ => return Err(unexpected("no environment".to_owned())),
+        };
+        Ok(Self {
+            key,
+            team,
+            project,
+            environments,
         })
     }
 }
@@ -516,88 +568,142 @@ pub async fn run(args: &DeployArgs) -> Result<i32, CliError> {
     execute(&cloud, &out, args, code, run, remote.as_deref(), PACE).await
 }
 
-/// Where a deployment goes, and the names its console URL is made of.
-struct Target {
-    team_id: String,
-    team_slug: String,
-    project_slug: String,
-    environment_id: String,
-    environment_name: String,
+/// Where a command acts, as its command line asks (`--env`, `--project`, `--team`), and what an
+/// API key needs for it.
+pub(super) struct Ask<'a> {
+    pub env: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub team: Option<&'a str>,
+    /// What the command does to the environment, for a session that names none: `deploy`.
+    pub action: &'static str,
+    /// The permissions an API key needs, each with what it needs it for.
+    pub needs: Vec<(&'static str, &'static str)>,
+}
+
+/// Where a command acts, and the names its console URL is made of.
+pub(super) struct Target {
+    pub team_id: String,
+    pub team_slug: String,
+    pub project_slug: String,
+    pub environment_id: String,
+    pub environment_name: String,
     /// `None` for an environment without a branch.
-    branch: Option<String>,
+    pub branch: Option<String>,
+    pub production: bool,
     /// `Acme / web / production`.
-    path: String,
+    pub path: String,
 }
 
-fn path(team: &Team, project: &Project, environment: &Environment) -> String {
-    let team = if team.name.is_empty() {
-        &team.slug
-    } else {
-        &team.name
-    };
-    format!("{team} / {} / {}", project.name, environment.name)
-}
+impl Target {
+    fn of(team: &Team, project: &Project, environment: &Environment) -> Self {
+        let shown = if team.name.is_empty() {
+            &team.slug
+        } else {
+            &team.name
+        };
+        Self {
+            team_id: team.id.clone(),
+            team_slug: team.slug.clone(),
+            project_slug: project.endpoint_slug.clone(),
+            environment_id: environment.id.clone(),
+            environment_name: environment.name.clone(),
+            branch: environment.branch.clone(),
+            production: environment.production,
+            path: format!("{shown} / {} / {}", project.name, environment.name),
+        }
+    }
 
-/// An API key is for one environment: `--team/--project/--env`, when given, must name it, and the
-/// key must hold what the command needs.
-fn key_target(args: &DeployArgs, key: KeyInfo) -> Result<Target, CliError> {
-    let differs = |given: &Option<String>, names: &[&str]| {
-        given.as_deref().is_some_and(|g| !names.contains(&g))
-    };
-    let (team, project, environment) = (&key.team, &key.project, &key.environment);
-    if differs(&args.team, &[&team.slug, &team.id])
-        || differs(
-            &args.project,
-            &[&project.name, &project.endpoint_slug, &project.id],
+    /// The environment's Deployments page in the console of `cloud_url`.
+    pub fn deployments_url(&self, cloud_url: &str) -> String {
+        format!(
+            "{cloud_url}/{}/{}/{}/deployments",
+            self.team_slug, self.project_slug, self.environment_name
         )
-        || differs(&args.env, &[&environment.name, &environment.id])
-    {
-        return Err(CliError::usage(format!(
-            "this API key is for environment `{}` of project `{}` in team `{}`: drop --team/--project/--env, or use a key for the environment you mean",
-            environment.name, project.name, team.slug
-        )));
     }
-    key.key.needs("deploy", "to start a deployment")?;
-    // Following a deployment reads it: a key with `deploy` alone can start one, not watch it.
-    if args.wait {
-        key.key
-            .needs("read", "to follow the deployment with --wait")?;
-    }
-    Ok(Target {
-        path: path(&key.team, &key.project, &key.environment),
-        team_id: key.team.id,
-        team_slug: key.team.slug,
-        project_slug: key.project.endpoint_slug,
-        environment_id: key.environment.id,
-        environment_name: key.environment.name,
-        branch: key.environment.branch,
-    })
 }
 
-/// With an API key, the key says it. With a session, the team, project and environment are
-/// chosen from what the person can see.
-async fn resolve(
+/// An API key names its environment, or, for a key of several, `--env` picks one of them:
+/// without it, or with one that is not the key's, the command is refused. `--team/--project`,
+/// when given, must name the key's, as `--env` must for a key of one environment. The key must
+/// hold what the command needs.
+fn key_target(ask: &Ask, key: KeyInfo) -> Result<Target, CliError> {
+    let differs = |given: Option<&str>, names: &[&str]| given.is_some_and(|g| !names.contains(&g));
+    let (team, project) = (&key.team, &key.project);
+    let elsewhere = differs(ask.team, &[&team.slug, &team.id])
+        || differs(
+            ask.project,
+            &[&project.name, &project.endpoint_slug, &project.id],
+        );
+    let environment = match key.environments.as_slice() {
+        [one] => {
+            if elsewhere || differs(ask.env, &[&one.name, &one.id]) {
+                return Err(CliError::usage(format!(
+                    "this API key is for environment `{}` of project `{}` in team `{}`: drop --team/--project/--env, or use a key for the environment you mean",
+                    one.name, project.name, team.slug
+                )));
+            }
+            one
+        }
+        several => {
+            let names = several
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if elsewhere {
+                return Err(CliError::usage(format!(
+                    "this API key is for environments {names} of project `{}` in team `{}`: drop --team/--project, or use a key for the project you mean",
+                    project.name, team.slug
+                )));
+            }
+            let Some(wanted) = ask.env else {
+                return Err(CliError::usage(format!(
+                    "This key is for several environments ({names}): pass --env <name>."
+                )));
+            };
+            several
+                .iter()
+                .find(|e| e.name == wanted || e.id == wanted)
+                .ok_or_else(|| {
+                    CliError::usage(format!(
+                        "This key is for several environments ({names}), not `{wanted}`: pass --env with one of them."
+                    ))
+                })?
+        }
+    };
+    for (permission, purpose) in &ask.needs {
+        key.key.needs(permission, purpose)?;
+    }
+    Ok(Target::of(team, project, environment))
+}
+
+/// With an API key, the key says it (`--env` picks one of a key's several). With a session, the
+/// team, project and environment are chosen from what the person can see.
+pub(super) async fn resolve(
     cloud: &Cloud,
-    args: &DeployArgs,
+    ask: &Ask<'_>,
     remote: Option<&str>,
 ) -> Result<Target, CliError> {
     if cloud.source == Source::Env {
         let key = cloud.call("keys::current", json!({})).await?;
-        return key_target(args, KeyInfo::read(&key)?);
+        return key_target(ask, KeyInfo::read(&key)?);
     }
-    let wanted = args.env.as_deref().ok_or_else(|| {
-        CliError::usage("pass --env with the environment to deploy (production, staging...)")
+    let wanted = ask.env.ok_or_else(|| {
+        CliError::usage(format!(
+            "pass --env with the environment to {} (production, staging...)",
+            ask.action
+        ))
     })?;
     let me = cloud.call("identity::me", json!({})).await?;
     let teams: Vec<Team> = list(&me, "teams")?;
-    let team = pick_team(&teams, args.team.as_deref())?;
+    let team = pick_team(&teams, ask.team)?;
     let projects: Vec<Project> = list(
         &cloud
             .call("projects::list", json!({ "team_id": team.id }))
             .await?,
         "projects",
     )?;
-    let project = pick_project(&projects, args.project.as_deref(), remote)?;
+    let project = pick_project(&projects, ask.project, remote)?;
     let environments: Vec<Environment> = list(
         &cloud
             .call(
@@ -608,25 +714,17 @@ async fn resolve(
         "environments",
     )?;
     let environment = pick_environment(&environments, wanted)?;
-    Ok(Target {
-        team_id: team.id.clone(),
-        team_slug: team.slug.clone(),
-        project_slug: project.endpoint_slug.clone(),
-        environment_id: environment.id.clone(),
-        environment_name: environment.name.clone(),
-        branch: environment.branch.clone(),
-        path: path(team, project, environment),
-    })
+    Ok(Target::of(team, project, environment))
 }
 
 /// How long to wait: with no event, and between polls once the stream is given up.
 #[derive(Clone, Copy)]
-struct Pace {
-    idle: Duration,
-    poll: Duration,
+pub(super) struct Pace {
+    pub idle: Duration,
+    pub poll: Duration,
 }
 
-const PACE: Pace = Pace {
+pub(super) const PACE: Pace = Pace {
     idle: Duration::from_secs(60),
     poll: Duration::from_secs(5),
 };
@@ -642,7 +740,7 @@ async fn execute(
     remote: Option<&str>,
     pace: Pace,
 ) -> Result<i32, CliError> {
-    let target = resolve(cloud, args, remote).await?;
+    let target = resolve(cloud, &args.ask(), remote).await?;
     out.line(&match (&code, &target.branch) {
         (Code::Commit(sha), Some(branch)) => {
             format!("Deploying {sha} of {branch} to {}", target.path)
@@ -708,6 +806,37 @@ async fn execute(
             Duration::from_secs(330),
         )
         .await?;
+    let follow = Follow {
+        wait: args.wait.then_some(args.timeout),
+        confirmed: args.confirm,
+        pace,
+    };
+    started(cloud, out, &target, created, None, result, follow).await
+}
+
+/// How a created deployment is seen to its end.
+pub(super) struct Follow {
+    /// `--wait`, for at most this long (`--timeout`); `None` without `--wait`.
+    pub wait: Option<Duration>,
+    /// Whatever the deployment creates or overrides was approved when it was asked for
+    /// (`--confirm`), so the console is the only place left to approve it.
+    pub confirmed: bool,
+    pub pace: Pace,
+}
+
+/// What follows the creation of a deployment, `deploy`'s or `rollback`'s: its console link, then,
+/// without `--wait`, the answer of the create decides; with it, the deployment is followed until
+/// it settles, for at most the timeout. `rollback_to` is the number of the deployment a rollback
+/// goes back to; `result` is what `--json` prints beside the deployment.
+pub(super) async fn started(
+    cloud: &Cloud,
+    out: &Out,
+    target: &Target,
+    created: Value,
+    rollback_to: Option<u64>,
+    mut result: Value,
+    follow_it: Follow,
+) -> Result<i32, CliError> {
     let (Some(id), Some(number)) = (
         created["id"].as_str().map(str::to_owned),
         created["number"].as_u64(),
@@ -716,16 +845,17 @@ async fn execute(
             "iii cloud created a deployment but did not say its id and number: look for it on the environment's Deployments page",
         ));
     };
-    let url = format!(
-        "{}/{}/{}/{}/deployments/{number}",
-        cloud.url, target.team_slug, target.project_slug, target.environment_name
-    );
-    out.line(&format!("Deployment #{number} started: {url}"));
+    let url = format!("{}/{number}", target.deployments_url(&cloud.url));
+    out.line(&match rollback_to {
+        Some(to) => format!("Rollback #{number} to #{to} started: {url}"),
+        None => format!("Deployment #{number} started: {url}"),
+    });
     result["url"] = json!(url);
-    if !args.wait {
+    let confirmed = follow_it.confirmed;
+    let Some(timeout) = follow_it.wait else {
         // The answer of the create decides: a plan with blocking issues, or resources to approve, already waits.
-        return Ok(conclude(out, &created, number, &url, args.confirm, &result));
-    }
+        return Ok(conclude(out, &created, number, &url, confirmed, &result));
+    };
     if let Some(detail) = waiting(&created) {
         out.line(&format!("  Queued: {detail}"));
     }
@@ -735,17 +865,22 @@ async fn execute(
         target.environment_id.as_str(),
         id.as_str(),
     );
-    match tokio::time::timeout(args.timeout, follow(cloud, out, ids, &mut latest, pace)).await {
+    match tokio::time::timeout(
+        timeout,
+        follow(cloud, out, ids, &mut latest, follow_it.pace),
+    )
+    .await
+    {
         Ok(followed) => {
             followed?;
-            Ok(conclude(out, &latest, number, &url, args.confirm, &result))
+            Ok(conclude(out, &latest, number, &url, confirmed, &result))
         }
         Err(_) => {
             out.json(&result_json(&result, &latest, true));
             out.fail(
                 &format!(
                     "Stopped waiting after {}: deployment #{number} is still {}. It goes on without the CLI.",
-                    show_duration(args.timeout),
+                    show_duration(timeout),
                     still(&latest)
                 ),
                 &[format!("  {url}")],
@@ -1243,7 +1378,7 @@ mod tests {
     fn a_key_without_deploy_is_refused_before_anything_is_created() {
         let mut reader = key("staging");
         reader.key.permissions = vec!["read".into()];
-        let error = key_target(&args(None), reader).err().unwrap();
+        let error = key_target(&args(None).ask(), reader).err().unwrap();
         assert_eq!(error.code, 2);
         assert!(
             error.message.contains("`deploy`") && error.message.contains("it has read"),
@@ -1254,7 +1389,7 @@ mod tests {
 
     #[test]
     fn an_api_key_names_its_environment_and_a_different_flag_is_a_usage_error() {
-        let target = key_target(&args(None), key("staging")).unwrap();
+        let target = key_target(&args(None).ask(), key("staging")).unwrap();
         assert_eq!(
             (
                 target.team_id.as_str(),
@@ -1264,10 +1399,10 @@ mod tests {
             ("t1", "web-x1", "e1")
         );
         // The same environment, by name or id, is fine.
-        assert!(key_target(&args(Some("staging")), key("staging")).is_ok());
-        assert!(key_target(&args(Some("e1")), key("staging")).is_ok());
+        assert!(key_target(&args(Some("staging")).ask(), key("staging")).is_ok());
+        assert!(key_target(&args(Some("e1")).ask(), key("staging")).is_ok());
         let mut other = args(Some("production"));
-        let error = key_target(&other, key("staging")).err().unwrap();
+        let error = key_target(&other.ask(), key("staging")).err().unwrap();
         assert_eq!(error.code, 2);
         assert!(
             error.message.contains("environment `staging`"),
@@ -1276,22 +1411,42 @@ mod tests {
         );
         other.env = None;
         other.team = Some("other".into());
-        assert!(key_target(&other, key("staging")).is_err());
+        assert!(key_target(&other.ask(), key("staging")).is_err());
         other.team = Some("acme".into());
         other.project = Some("nope".into());
-        assert!(key_target(&other, key("staging")).is_err());
+        assert!(key_target(&other.ask(), key("staging")).is_err());
     }
 
     #[test]
     fn wait_with_a_key_that_cannot_read_is_refused_before_anything_is_created() {
         let mut wait = args(None);
         wait.wait = true;
-        let error = key_target(&wait, key("staging")).err().unwrap();
+        let error = key_target(&wait.ask(), key("staging")).err().unwrap();
         assert_eq!(error.code, 2);
         assert!(error.message.contains("`read`"), "{}", error.message);
         let mut reader = key("staging");
         reader.key.permissions.push("read".into());
-        assert!(key_target(&wait, reader).is_ok());
+        assert!(key_target(&wait.ask(), reader).is_ok());
+    }
+
+    #[test]
+    fn a_key_lists_its_environments_or_the_one_an_older_iii_cloud_names() {
+        use crate::cli::cloud::fake::{Key, key_answer};
+        let names = |key: Key| {
+            KeyInfo::read(&key_answer(key, &["deploy"]))
+                .unwrap()
+                .environments
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(Key::Older), ["staging"]);
+        assert_eq!(names(Key::One), ["staging"]);
+        assert_eq!(names(Key::Two), ["staging", "production"]);
+        // Neither: not an answer of iii cloud.
+        let mut neither = key_answer(Key::Two, &["deploy"]);
+        neither["environments"] = json!([]);
+        assert_eq!(KeyInfo::read(&neither).unwrap_err().code, 1);
     }
 
     fn git_in(dir: &Path, args: &[&str]) {
@@ -1396,124 +1551,31 @@ mod tests {
         assert!(built_files(root).unwrap().is_empty());
     }
 
-    /// The real client against an in-process engine that registers fake `cloud::*` functions.
-    /// The engine serves its workers at `/`, iii cloud under `/_iii/ws` (channels at
-    /// `/_iii/ws/ws/channels/..`): a small proxy drops the prefix, and answers `uploads.create`
-    /// (plain HTTP) itself.
+    /// The real client against an in-process engine that registers fake `cloud::*` functions
+    /// ([`crate::cli::cloud::fake`]).
     mod against_a_fake_cloud {
         use super::super::*;
         use super::{args, write};
+        use crate::cli::cloud::fake::{FakeCloud, Key, Received, Uploads, key_answer};
         use crate::cli::cloud::out::Out;
         use crate::cli::cloud::session::{Session, Source};
         use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        /// An upload as the fake received it.
-        #[derive(Debug, Clone)]
-        struct Received {
-            head: String,
-            size: usize,
-        }
-
-        /// Answers an `uploads.create` whose first bytes are `first`: 429 while `busy` says so,
-        /// then 201 with the stored upload.
-        async fn upload(
-            client: &mut tokio::net::TcpStream,
-            mut first: Vec<u8>,
-            uploads: &Mutex<Vec<Received>>,
-            busy: &Mutex<u8>,
-        ) {
-            let end = loop {
-                if let Some(at) = first.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break at + 4;
-                }
-                let mut more = vec![0; 8192];
-                let n = client.read(&mut more).await.unwrap();
-                first.extend_from_slice(&more[..n]);
-            };
-            let head = String::from_utf8_lossy(&first[..end]).to_ascii_lowercase();
-            let length: usize = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .map_or(0, |v| v.trim().parse().unwrap());
-            let mut body = first[end..].to_vec();
-            while body.len() < length {
-                let mut more = vec![0; 65536];
-                let n = client.read(&mut more).await.unwrap();
-                body.extend_from_slice(&more[..n]);
-            }
-            uploads.lock().unwrap().push(Received {
-                head: head.clone(),
-                size: body.len(),
-            });
-            let busy_now = {
-                let mut left = busy.lock().unwrap();
-                let now = *left > 0;
-                *left = left.saturating_sub(1);
-                now
-            };
-            let (status, extra, answer) = if busy_now {
-                (
-                    "429 Too Many Requests",
-                    "Retry-After: 1\r\n",
-                    json!({"code": "RATE_LIMITED", "message": "iii cloud is receiving other archives."}),
-                )
-            } else {
-                (
-                    "201 Created",
-                    "",
-                    json!({"id": "u1", "size": body.len(), "files": 1, "expires_at": "2026-12-05T12:00:00Z"}),
-                )
-            };
-            let answer = answer.to_string();
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                answer.len()
-            );
-            client.write_all(response.as_bytes()).await.unwrap();
-            let _ = client.shutdown().await;
-        }
-
-        async fn proxy(engine_port: u16, uploads: Arc<Mutex<Vec<Received>>>, busy: u8) -> u16 {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let busy = Arc::new(Mutex::new(busy));
-            tokio::spawn(async move {
-                while let Ok((mut client, _)) = listener.accept().await {
-                    let (uploads, busy) = (uploads.clone(), busy.clone());
-                    tokio::spawn(async move {
-                        let mut first = vec![0; 8192];
-                        let n = client.read(&mut first).await.unwrap();
-                        if first[..n].starts_with(b"POST /api/v1/") {
-                            first.truncate(n);
-                            upload(&mut client, first, &uploads, &busy).await;
-                            return;
-                        }
-                        let head = String::from_utf8_lossy(&first[..n]).replacen(
-                            "GET /_iii/ws",
-                            "GET ",
-                            1,
-                        );
-                        let head = head.replacen("GET  ", "GET / ", 1);
-                        let mut engine = tokio::net::TcpStream::connect(("127.0.0.1", engine_port))
-                            .await
-                            .unwrap();
-                        tokio::io::AsyncWriteExt::write_all(&mut engine, head.as_bytes())
-                            .await
-                            .unwrap();
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut engine).await;
-                    });
-                }
-            });
-            port
-        }
 
         struct Fake {
             cloud: Cloud,
-            created: Arc<Mutex<Vec<Value>>>,
-            called: Arc<Mutex<Vec<String>>>,
-            uploads: Arc<Mutex<Vec<Received>>>,
-            _alive: Vec<Box<dyn std::any::Any>>,
+            uploads: Uploads,
+            fake: FakeCloud,
+        }
+
+        impl Fake {
+            /// The inputs of `deployments.create`.
+            fn created(&self) -> Vec<Value> {
+                self.fake.inputs("cloud::deployments::create")
+            }
+
+            fn called(&self) -> Vec<String> {
+                self.fake.called()
+            }
         }
 
         /// What the fake cloud does.
@@ -1530,6 +1592,8 @@ mod tests {
             revoked: bool,
             /// How many uploads are answered 429 before one is stored.
             busy: u8,
+            /// The key `keys.current` describes.
+            key: Key,
         }
 
         const NORMAL: Behavior = Behavior {
@@ -1538,6 +1602,7 @@ mod tests {
             status: "ready",
             revoked: false,
             busy: 0,
+            key: Key::Older,
         };
 
         async fn fake(dir: &Path, source: Source, behavior: Behavior) -> Fake {
@@ -1547,162 +1612,79 @@ mod tests {
                 status: final_status,
                 revoked,
                 busy,
+                key,
             } = behavior;
-            let engine_port = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let engine = iii::EngineBuilder::new()
-                .add_worker(
-                    "configuration",
-                    Some(json!({"adapter":{"name":"fs","config":{"directory":dir}}})),
-                )
-                .add_worker(
-                    "iii-worker-manager",
-                    Some(json!({"host":"127.0.0.1","port":engine_port})),
-                )
-                .build()
-                .await
-                .unwrap();
-            for worker in engine.running() {
-                worker
-                    .worker
-                    .start_background_tasks(
-                        worker.shutdown_tx.subscribe(),
-                        worker.shutdown_tx.clone(),
-                    )
-                    .await
-                    .unwrap();
-            }
-
-            let fake = iii_sdk::register_worker(
-                &format!("ws://127.0.0.1:{engine_port}"),
-                iii_sdk::InitOptions {
-                    identity: iii_sdk::WorkerIdentityMode::Explicit,
-                    ..Default::default()
-                },
-            );
-            let created = Arc::new(Mutex::new(Vec::<Value>::new()));
-            let called = Arc::new(Mutex::new(Vec::<String>::new()));
-            let mut alive: Vec<Box<dyn std::any::Any>> = vec![Box::new(engine)];
-            let mut answer = |id: &'static str, value: Value| {
-                let called = called.clone();
-                alive.push(Box::new(fake.register_function(
-                    id,
-                    iii_sdk::RegisterFunction::new_async(move |_: Value| {
-                        let (value, called) = (value.clone(), called.clone());
-                        async move {
-                            called.lock().unwrap().push(id.to_string());
-                            Ok::<_, iii_sdk::Error>(value)
-                        }
-                    }),
-                )));
-            };
-            answer(
+            let mut fake = FakeCloud::start(dir).await;
+            fake.answer(
                 "cloud::identity::me",
                 json!({"user": {"email": "a@b.c"}, "teams": [{"id": "t1", "slug": "acme", "name": "Acme", "role": "owner"}]}),
             );
-            answer(
+            fake.answer(
                 "cloud::projects::list",
                 json!({"projects": [{"id": "p1", "name": "web", "endpoint_slug": "web-x1", "repository": {"full_name": "acme/web"}}]}),
             );
-            answer(
+            fake.answer(
                 "cloud::environments::list",
                 json!({"environments": [{"id": "e1", "name": "staging"}]}),
             );
             if revoked {
-                alive.push(Box::new(fake.register_function(
-                    "cloud::keys::current",
-                    iii_sdk::RegisterFunction::new_async(move |_: Value| async move {
-                        Err::<Value, _>(iii_sdk::Error::Remote {
-                            code: "UNAUTHENTICATED".into(),
-                            message: "This API key was revoked.".into(),
-                            stacktrace: Some(r#"{"status":401,"body":{}}"#.into()),
-                        })
-                    }),
-                )));
+                fake.function("cloud::keys::current", |_| async {
+                    Err(iii_sdk::Error::Remote {
+                        code: "UNAUTHENTICATED".into(),
+                        message: "This API key was revoked.".into(),
+                        stacktrace: Some(r#"{"status":401,"body":{}}"#.into()),
+                    })
+                });
             } else {
-                answer(
-                    "cloud::keys::current",
-                    json!({"key": {"key_id": "k1", "name": "ci", "permissions": ["deploy", "read"], "expires_at": null}, "team": {"id": "t1", "name": "Acme", "slug": "acme"}, "project": {"id": "p1", "name": "web", "endpoint_slug": "web-x1"}, "environment": {"id": "e1", "name": "staging", "production": false, "branch": "main"}}),
-                );
+                fake.answer("cloud::keys::current", key_answer(key, &["deploy", "read"]));
             }
             let gets = Arc::new(Mutex::new(0));
-            let (get_called, seen_gets) = (called.clone(), gets.clone());
-            alive.push(Box::new(fake.register_function(
-                "cloud::deployments::get",
-                iii_sdk::RegisterFunction::new_async(move |_: Value| {
-                    let (called, gets) = (get_called.clone(), seen_gets.clone());
-                    async move {
-                        called
-                            .lock()
-                            .unwrap()
-                            .push("cloud::deployments::get".into());
-                        let mut n = gets.lock().unwrap();
-                        *n += 1;
-                        let status = if stuck || (quiet && *n == 1) {
-                            "in_progress"
-                        } else {
-                            final_status
-                        };
-                        Ok::<_, iii_sdk::Error>(json!({"status": status, "error": null}))
-                    }
-                }),
-            )));
-            let seen = created.clone();
-            alive.push(Box::new(fake.register_function(
+            fake.function("cloud::deployments::get", move |_| {
+                let gets = gets.clone();
+                async move {
+                    let mut n = gets.lock().unwrap();
+                    *n += 1;
+                    let status = if stuck || (quiet && *n == 1) {
+                        "in_progress"
+                    } else {
+                        final_status
+                    };
+                    Ok(json!({"status": status, "error": null}))
+                }
+            });
+            fake.answer(
                 "cloud::deployments::create",
-                iii_sdk::RegisterFunction::new_async(move |input: Value| {
-                    let seen = seen.clone();
-                    async move {
-                        seen.lock().unwrap().push(input);
-                        Ok::<_, iii_sdk::Error>(json!({"id": "d1", "number": 7}))
-                    }
-                }),
-            )));
-            let writer = fake.clone();
-            alive.push(Box::new(fake.register_function(
-                "cloud::deployments::events",
-                iii_sdk::RegisterFunction::new_async(move |_: Value| {
-                    let writer = writer.clone();
-                    async move {
-                        let pipe = writer.pipe().await?;
-                        tokio::spawn(async move {
-                            if quiet {
-                                // Open and silent, longer than the test lasts.
-                                tokio::time::sleep(Duration::from_secs(30)).await;
-                                let _ = pipe.output.close().await;
-                                return;
-                            }
-                            for (id, data) in [
-                                ("1", json!({"type": "stage", "stage": {"name": "build", "status": "running", "detail": null}})),
-                                ("2", json!({"type": "stage", "stage": {"name": "build", "status": "passed", "detail": null}})),
-                                ("3", json!({"type": "status", "status": "ready"})),
-                            ] {
-                                let _ = pipe.output.send(&json!({"event": data["type"], "id": id, "data": data})).await;
-                            }
+                json!({"id": "d1", "number": 7}),
+            );
+            let writer = fake.worker.clone();
+            fake.function("cloud::deployments::events", move |_| {
+                let writer = writer.clone();
+                async move {
+                    let pipe = writer.pipe().await?;
+                    tokio::spawn(async move {
+                        if quiet {
+                            // Open and silent, longer than the test lasts.
+                            tokio::time::sleep(Duration::from_secs(30)).await;
                             let _ = pipe.output.close().await;
-                        });
-                        Ok::<_, iii_sdk::Error>(json!({"events": pipe.input}))
-                    }
-                }),
-            )));
-            alive.push(Box::new(fake));
-            tokio::time::sleep(Duration::from_millis(300)).await;
-
-            let uploads = Arc::new(Mutex::new(Vec::new()));
-            let port = proxy(engine_port, uploads.clone(), busy).await;
-            let cloud = Cloud::connect_with(format!("http://127.0.0.1:{port}"), source, "a-key")
-                .await
-                .unwrap();
-            called.lock().unwrap().clear();
+                            return;
+                        }
+                        for (id, data) in [
+                            ("1", json!({"type": "stage", "stage": {"name": "build", "status": "running", "detail": null}})),
+                            ("2", json!({"type": "stage", "stage": {"name": "build", "status": "passed", "detail": null}})),
+                            ("3", json!({"type": "status", "status": "ready"})),
+                        ] {
+                            let _ = pipe.output.send(&json!({"event": data["type"], "id": id, "data": data})).await;
+                        }
+                        let _ = pipe.output.close().await;
+                    });
+                    Ok(json!({"events": pipe.input}))
+                }
+            });
+            let (cloud, uploads) = fake.connect(source, busy).await;
             Fake {
                 cloud,
-                created,
-                called,
                 uploads,
-                _alive: alive,
+                fake,
             }
         }
 
@@ -1761,7 +1743,7 @@ mod tests {
             assert!(head.contains("authorization: bearer a-key"), "{head}");
             assert!(head.contains("idempotency-key: "), "{head}");
             assert!(uploads[0].size > 0);
-            let sent = fake.created.lock().unwrap();
+            let sent = fake.created();
             assert_eq!(sent[0]["team_id"], "t1");
             assert_eq!(sent[0]["environment_id"], "e1");
             assert!(sent[0]["idempotency_key"].as_str().unwrap().len() >= 32);
@@ -1770,13 +1752,7 @@ mod tests {
             assert!(sent[0]["body"].get("ci").is_none(), "outside a CI");
             assert_eq!(sent[0]["body"]["confirm_resources"], true);
             assert_eq!(sent[0]["body"]["confirm_overrides"], true);
-            assert!(
-                !fake
-                    .called
-                    .lock()
-                    .unwrap()
-                    .contains(&"cloud::keys::current".into())
-            );
+            assert!(!fake.called().contains(&"cloud::keys::current".into()));
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -1796,14 +1772,14 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(code, 0);
-            assert_eq!(fake.created.lock().unwrap()[0]["environment_id"], "e1");
+            assert_eq!(fake.created()[0]["environment_id"], "e1");
             assert_eq!(
-                *fake.called.lock().unwrap(),
-                ["cloud::keys::current"],
+                fake.called(),
+                ["cloud::keys::current", "cloud::deployments::create"],
                 "only keys::current before create"
             );
             // A different --env is refused before create.
-            let before = fake.created.lock().unwrap().len();
+            let before = fake.created().len();
             let error = execute(
                 &fake.cloud,
                 &Out::plain(),
@@ -1816,7 +1792,80 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(error.code, 2);
-            assert_eq!(fake.created.lock().unwrap().len(), before);
+            assert_eq!(fake.created().len(), before);
+        }
+
+        async fn deploy_to(fake: &Fake, env: Option<&str>) -> Result<i32, CliError> {
+            execute(
+                &fake.cloud,
+                &Out::plain(),
+                &args(env),
+                commit(),
+                None,
+                None,
+                PACE,
+            )
+            .await
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_key_of_several_environments_deploys_only_to_the_one_env_names() {
+            let dir = tempfile::tempdir().unwrap();
+            let two = Behavior {
+                key: Key::Two,
+                ..NORMAL
+            };
+            let fake = fake(dir.path(), Source::Env, two).await;
+            let error = deploy_to(&fake, None).await.unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "This key is for several environments (staging, production): pass --env <name>."
+                )
+            );
+            let error = deploy_to(&fake, Some("qa")).await.unwrap_err();
+            assert_eq!(error.code, 2);
+            assert!(
+                error.message.contains("(staging, production), not `qa`"),
+                "{}",
+                error.message
+            );
+            assert!(fake.created().is_empty(), "nothing without a right --env");
+            // By name or id, the environment named, and nothing else is asked for.
+            assert_eq!(deploy_to(&fake, Some("production")).await, Ok(0));
+            assert_eq!(deploy_to(&fake, Some("e1")).await, Ok(0));
+            let created = fake.created();
+            assert_eq!(
+                (&created[0]["team_id"], &created[0]["environment_id"]),
+                (&json!("t1"), &json!("e2"))
+            );
+            assert_eq!(created[1]["environment_id"], "e1");
+            assert!(
+                fake.called()
+                    .iter()
+                    .all(|c| c == "cloud::keys::current" || c == "cloud::deployments::create"),
+                "{:?}",
+                fake.called()
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_key_of_one_environment_is_the_same_whether_iii_cloud_lists_it_or_not() {
+            for key in [Key::Older, Key::One] {
+                let dir = tempfile::tempdir().unwrap();
+                let fake = fake(dir.path(), Source::Env, Behavior { key, ..NORMAL }).await;
+                assert_eq!(deploy_to(&fake, None).await, Ok(0), "{key:?}");
+                assert_eq!(deploy_to(&fake, Some("staging")).await, Ok(0), "{key:?}");
+                let error = deploy_to(&fake, Some("production")).await.unwrap_err();
+                assert_eq!(error.code, 2, "{key:?}");
+                assert!(
+                    error.message.contains("environment `staging`"),
+                    "{}",
+                    error.message
+                );
+                assert_eq!(fake.created().len(), 2);
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -1854,9 +1903,7 @@ mod tests {
             .unwrap();
             assert_eq!(code, 0);
             let gets = fake
-                .called
-                .lock()
-                .unwrap()
+                .called()
                 .iter()
                 .filter(|c| *c == "cloud::deployments::get")
                 .count();
@@ -1907,7 +1954,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(code, 0);
-            let sent = fake.created.lock().unwrap();
+            let sent = fake.created();
             assert_eq!(
                 sent[0]["body"],
                 json!({"commit": "abc1234", "ci": {"provider": "gitlab", "run_id": "4512", "commit": "abc1234", "message": "Add billing"}})
@@ -1939,7 +1986,7 @@ mod tests {
             };
             assert_eq!(key(&uploads[0]), key(&uploads[1]), "one upload at most");
             assert_eq!(uploads[0].size, uploads[1].size);
-            assert_eq!(fake.created.lock().unwrap()[0]["body"]["upload"], "u1");
+            assert_eq!(fake.created()[0]["body"]["upload"], "u1");
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -2000,7 +2047,7 @@ mod tests {
                 (error.code, error.message.as_str()),
                 (2, "This API key was revoked.")
             );
-            assert!(fake.created.lock().unwrap().is_empty());
+            assert!(fake.created().is_empty());
         }
     }
 }

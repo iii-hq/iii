@@ -43,9 +43,15 @@ iii build [-f <compose>] [--publish]
 iii cloud deploy [--env <name>] [--dir <path> | --commit <sha>] [--wait [--timeout <dur>]] [--confirm] [--json]
                                   # sends the folder's code (uploads.create; .gitignore/.iiicloudignore, 100 MB,
                                   # .iii/cloud/ files in place of their sources) or deploys a commit (--commit),
-                                  # with the CI run; with an API key (III_TOKEN) the key names the environment.
+                                  # with the CI run; with an API key (III_TOKEN) the key names the environment
+                                  # (a key for several environments needs --env).
                                   # Exit: 0 live, 1 failed/canceled/replaced, 2 usage, code refused or key,
                                   # 3 needs action, 4 --wait timed out
+iii cloud rollback [<number>] [--env <name>] [--wait [--timeout <dur>]] [--json] [--yes]
+                                  # rolls back to deployment #<number>, else the newest earlier one iii cloud
+                                  # takes (rollback_preview of each); prints the preview, asks on a TTY
+                                  # (--yes in CI or with --json), then deployments.rollback, followed as
+                                  # deploy follows; deploy's exit codes (1 also: not confirmed)
 ```
 
 ## Project Map
