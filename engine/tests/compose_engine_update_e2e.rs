@@ -289,15 +289,18 @@ impl Case {
         let project = root.path().join("project");
         std::fs::create_dir_all(project.join("home")).unwrap();
         // `slow-on` holds a version and seconds: on that version, `api` waits that long before
-        // it connects. `fail-on` holds a version `api` refuses to run on.
+        // it connects. `fail-on` holds a version `api` refuses to run on. `hold-on` holds a
+        // version on which `api` ignores SIGTERM, so stopping it takes the whole stop timeout;
+        // it writes `hold-on.held` once it does.
         let worker = project.join("api.sh");
         std::fs::write(
             &worker,
             format!(
-                "#!/bin/sh\nEXE='{exe}'\nSLOW_ON='{slow}'\nFAIL_ON='{fail}'\nVERSION=\"$(\"$EXE\" --version)\"\nif [ -f \"$SLOW_ON\" ] && [ \"$VERSION\" = \"$(sed -n 1p \"$SLOW_ON\")\" ]; then\n  sleep \"$(sed -n 2p \"$SLOW_ON\")\"\nfi\nif [ -f \"$FAIL_ON\" ] && [ \"$VERSION\" = \"$(cat \"$FAIL_ON\")\" ]; then\n  echo \"api: refusing to run on iii $VERSION\" >&2\n  exit 1\nfi\nexec '{test}' --ignored --exact engine_update_worker_fixture --nocapture\n",
+                "#!/bin/sh\nEXE='{exe}'\nSLOW_ON='{slow}'\nFAIL_ON='{fail}'\nHOLD_ON='{hold}'\nVERSION=\"$(\"$EXE\" --version)\"\nif [ -f \"$HOLD_ON\" ] && [ \"$VERSION\" = \"$(cat \"$HOLD_ON\")\" ]; then\n  trap '' TERM\n  : > \"$HOLD_ON.held\"\nfi\nif [ -f \"$SLOW_ON\" ] && [ \"$VERSION\" = \"$(sed -n 1p \"$SLOW_ON\")\" ]; then\n  sleep \"$(sed -n 2p \"$SLOW_ON\")\"\nfi\nif [ -f \"$FAIL_ON\" ] && [ \"$VERSION\" = \"$(cat \"$FAIL_ON\")\" ]; then\n  echo \"api: refusing to run on iii $VERSION\" >&2\n  exit 1\nfi\nexec '{test}' --ignored --exact engine_update_worker_fixture --nocapture\n",
                 exe = bin.join("iii").display(),
                 slow = root.path().join("slow-on").display(),
                 fail = root.path().join("fail-on").display(),
+                hold = root.path().join("hold-on").display(),
                 test = std::env::current_exe().unwrap().display(),
             ),
         )
@@ -1395,6 +1398,97 @@ async fn a_stop_during_the_trial_rolls_back_and_starts_nothing() {
     }
     assert!(case.guard_log().contains("leaving"), "{}", case.output());
     tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        case.daemons().is_empty(),
+        "nothing started the daemon again: {:?}\n{}",
+        case.daemons(),
+        case.output()
+    );
+    assert!(
+        !case.guard_log().contains("started iii"),
+        "{}",
+        case.guard_log()
+    );
+
+    // Started again by hand, the old build answers for the update.
+    case.start();
+    case.wait_ready().await;
+    let snapshot = case.wait_finished(&operation_id).await;
+    assert_eq!(snapshot["status"], "failed", "{snapshot}");
+    assert_eq!(snapshot["last_event"]["detail"], detail, "{snapshot}");
+}
+
+/// A double Ctrl+C during the trial, with no supervisor: the second signal ends the daemon at
+/// once, past its teardown, but the first already wrote the stop into the record. The guard
+/// puts the old build, file and lock back, ends the update, and starts nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(engine_update)]
+async fn a_double_ctrl_c_during_the_trial_restores_the_old_build_and_starts_nothing() {
+    let mut case = Case::new("double-stop", &builds().new)
+        .with_env("III_TEST_ENGINE_UPDATE_EDIT", "1")
+        .with_env("III_TEST_ENGINE_UPDATE_FAST", "1");
+    // On the new build `api` waits before it connects, and ignores SIGTERM: the teardown the
+    // first Ctrl+C starts takes the whole stop timeout, so the second one ends it early.
+    std::fs::write(case.path("slow-on"), format!("{NEW}\n60\n")).unwrap();
+    std::fs::write(case.path("hold-on"), NEW).unwrap();
+    case.start();
+    case.wait_ready().await;
+    let pid = case.daemon_pid();
+    let before = case.files();
+
+    let operation_id = case.update().await;
+    case.wait_record("verifying", |record| record["phase"] == "verifying")
+        .await;
+    // `api` ignores SIGTERM from here on: a stop before it did would be over at once.
+    let held = case.path("hold-on.held");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !held.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "api never started\n{}",
+            case.output()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let interrupt = || {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGINT,
+        )
+    };
+    interrupt().unwrap();
+    // Past the window in which a repeat counts as the same press.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    interrupt().unwrap();
+    let status = case.wait_exit().await;
+    // 130: the forced exit, not the end of an orderly teardown.
+    assert_eq!(status.code(), Some(130), "{status:?}\n{}", case.output());
+
+    let detail =
+        format!("rolled back to {OLD}: the engine was stopped while the update was being checked");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let ended = loop {
+        if let Some(record) = case.record()
+            && record["phase"] == "failed"
+        {
+            break record;
+        }
+        assert!(Instant::now() < deadline, "never ended\n{}", case.output());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(ended["no_restart"], true, "{ended}");
+    assert_eq!(ended["outcome"]["detail"], detail, "{ended}");
+    assert!(
+        case.guard_log()
+            .contains("ended the update as rolled back, starting nothing"),
+        "{}",
+        case.output()
+    );
+    assert_eq!(case.exe_version(), OLD, "the old build is back");
+    assert_eq!(case.files(), before);
+    assert!(!case.backup().exists());
+    // Nothing starts it again.
+    tokio::time::sleep(Duration::from_secs(4)).await;
     assert!(
         case.daemons().is_empty(),
         "nothing started the daemon again: {:?}\n{}",
