@@ -1525,6 +1525,17 @@ impl Daemon {
             {
                 return Ok(outcome);
             }
+            if let Some(outcome) = Box::pin(self.start_requested_not_running(
+                path,
+                &operation_id,
+                &container,
+                &requested,
+                version.clone(),
+            ))
+            .await?
+            {
+                return Ok(outcome);
+            }
             return Ok(MutationOutcome::from_operations(
                 OpStatus::Ok,
                 false,
@@ -2483,6 +2494,82 @@ impl Daemon {
                 .iter()
                 .chain(restarted.iter())
                 .chain(std::iter::once(&up)),
+        )))
+    }
+
+    /// An add of workers the file already declares, retried after one of them failed to start or
+    /// was stopped: the requested workers that do not run start, with the workers they depend on,
+    /// as `compose::up container=<key>` starts each, and the outcome is theirs. Adding a worker asks
+    /// for it to run: answering that nothing changed would leave it down. `None` when every
+    /// requested worker already runs. The caller holds the mutation lock.
+    ///
+    /// They start in one plan, as one `compose::up` of several containers would: the progress
+    /// counts each once, a required worker that fails stops the starts not yet begun and rolls
+    /// back what this start began, and so does a cancel.
+    async fn start_requested_not_running(
+        &self,
+        path: &Path,
+        operation_id: &str,
+        primary: &str,
+        requested: &[String],
+        version: Option<String>,
+    ) -> Result<Option<MutationOutcome>> {
+        let loaded = self.loaded_project(path).await;
+        let mut not_running = Vec::new();
+        for key in requested {
+            let running = match &loaded {
+                Some(project) => project.is_running(key).await,
+                None => false,
+            };
+            if !running && !not_running.contains(key) {
+                not_running.push(key.clone());
+            }
+        }
+        if not_running.is_empty() {
+            return Ok(None);
+        }
+        crate::report::daemon_line(
+            &format!(
+                "{}: declared but not running; starting as compose::up would",
+                not_running.join(", ")
+            ),
+            false,
+        );
+        let cancelled = || ComposeError::OperationCancelled {
+            operation_id: operation_id.to_string(),
+        };
+        let shutdown = self.cancellation(operation_id);
+        // The preparation `compose::up container=<key>` makes, the whole file's: its packages, its
+        // sandbox migration and adapter, and the lock the loaded project holds. The add has just
+        // resolved and installed the whole file's packages too, so a broken one failed it already.
+        // On top, this loads the project when it is not loaded and puts back a package gone from
+        // the cache; like `compose::up`, the outcome counts none of that as a change.
+        let project = self.prepare_start_project(path, false, &shutdown).await;
+        if shutdown.requested() {
+            return Err(cancelled());
+        }
+        let project = project?;
+        crate::report::containers_starting();
+        let Some(up) = project
+            .up_targets_until_shutdown(&not_running, format!("{operation_id}-up"), shutdown)
+            .await
+        else {
+            return Err(cancelled());
+        };
+        // A start that failed still changed the project: it ran what the worker's start runs up to
+        // the failure (its build, its `pre_run` hook, its process) and recorded the failure.
+        let changed = up.changed
+            || up
+                .containers
+                .iter()
+                .any(|result| result.state == crate::state::ChildStatus::Failed);
+        Ok(Some(MutationOutcome::from_operations(
+            up.status,
+            changed,
+            Some(primary),
+            Some(requested),
+            version,
+            std::iter::once(&up),
         )))
     }
 

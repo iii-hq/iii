@@ -1058,6 +1058,34 @@ impl Project {
         operation_id: String,
         shutdown: crate::shutdown::ShutdownSignal,
     ) -> Option<OpResult> {
+        self.up_planned_until_shutdown(
+            target.as_ref().map(std::slice::from_ref),
+            operation_id,
+            shutdown,
+        )
+        .await
+    }
+
+    /// Starts `targets` with the containers they depend on, in one plan: see
+    /// [`lifecycle::up_targets_until_shutdown`].
+    pub(crate) async fn up_targets_until_shutdown(
+        &self,
+        targets: &[String],
+        operation_id: String,
+        shutdown: crate::shutdown::ShutdownSignal,
+    ) -> Option<OpResult> {
+        let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+        self.up_planned_until_shutdown(Some(&targets), operation_id, shutdown)
+            .await
+    }
+
+    /// `up` of `targets` and what they depend on, or of the whole graph.
+    async fn up_planned_until_shutdown(
+        &self,
+        targets: Option<&[&str]>,
+        operation_id: String,
+        shutdown: crate::shutdown::ShutdownSignal,
+    ) -> Option<OpResult> {
         let shutdown = shutdown.or(self.shutdown.signal());
         let package_cache = self.package_cache();
         let empty_env_diagnostics = crate::config::EmptyEnvDiagnostics::default();
@@ -1068,7 +1096,14 @@ impl Project {
                 return None;
             }
         };
-        inner.restarts.operator_took_control(target);
+        match targets {
+            Some(targets) => {
+                for target in targets {
+                    inner.restarts.operator_took_control(Some(target));
+                }
+            }
+            None => inner.restarts.operator_took_control(None),
+        }
         let Inner {
             children, state, ..
         } = &mut *inner;
@@ -1097,15 +1132,30 @@ impl Project {
             legacy_vms: &self.legacy_vms,
         };
 
-        let result = lifecycle::up_until_shutdown(
-            &ctx,
-            children,
-            &mut state.containers,
-            target,
-            operation_id,
-            shutdown,
-        )
-        .await;
+        let result = match targets {
+            Some(targets) => {
+                lifecycle::up_targets_until_shutdown(
+                    &ctx,
+                    children,
+                    &mut state.containers,
+                    targets,
+                    operation_id,
+                    shutdown,
+                )
+                .await
+            }
+            None => {
+                lifecycle::up_until_shutdown(
+                    &ctx,
+                    children,
+                    &mut state.containers,
+                    None,
+                    operation_id,
+                    shutdown,
+                )
+                .await
+            }
+        };
 
         let snapshot = state.clone();
         drop(inner);

@@ -3549,5 +3549,8 @@ mod tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod add_tests;
+
 #[cfg(test)]
 mod timeout_tests;

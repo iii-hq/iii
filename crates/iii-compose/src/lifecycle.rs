@@ -295,7 +295,7 @@ pub async fn up(
         ctx,
         children,
         records,
-        target,
+        target.as_ref().map(std::slice::from_ref),
         operation_id.clone(),
         Some(ctx.shutdown.signal()),
     )
@@ -317,7 +317,29 @@ pub(crate) async fn up_until_shutdown(
         ctx,
         children,
         records,
-        target,
+        target.as_ref().map(std::slice::from_ref),
+        operation_id,
+        Some(shutdown.or(ctx.shutdown.signal())),
+    )
+    .await
+}
+
+/// [`up_until_shutdown`] of several targets at once: one plan of `targets` and the containers
+/// they depend on, so a required failure stops the starts not yet begun and rolls back what this
+/// operation started, as a cancel does, whichever target it came from.
+pub(crate) async fn up_targets_until_shutdown(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    targets: &[&str],
+    operation_id: String,
+    shutdown: crate::shutdown::ShutdownSignal,
+) -> Option<OpResult> {
+    up_inner(
+        ctx,
+        children,
+        records,
+        Some(targets),
         operation_id,
         Some(shutdown.or(ctx.shutdown.signal())),
     )
@@ -328,13 +350,13 @@ async fn up_inner(
     ctx: &LifecycleCtx<'_>,
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
-    target: Option<&str>,
+    targets: Option<&[&str]>,
     operation_id: String,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
 ) -> Option<OpResult> {
     report::in_project_scope(
         &ctx.file.path,
-        up_scoped(ctx, children, records, target, operation_id, shutdown),
+        up_scoped(ctx, children, records, targets, operation_id, shutdown),
     )
     .await
 }
@@ -343,15 +365,19 @@ async fn up_scoped(
     ctx: &LifecycleCtx<'_>,
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
-    target: Option<&str>,
+    targets: Option<&[&str]>,
     operation_id: String,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
 ) -> Option<OpResult> {
     let began = Instant::now();
-    let order = match plan_targets(ctx.file, target) {
+    let order = match plan_target_set(ctx.file, targets) {
         Ok(order) => order,
         Err(error) => {
             report::summary_failed("up", error.code(), began.elapsed());
+            let target = match targets {
+                Some([target]) => Some(*target),
+                _ => None,
+            };
             return Some(failed_op(operation_id, target, &error));
         }
     };
@@ -367,7 +393,7 @@ async fn up_scoped(
     // Everything this operation will touch, drawn before any of it moves, so an
     // operator sees the shape rather than a line at a time.
     let versions = version_labels(ctx.file, order.iter().map(String::as_str));
-    if target.is_none() {
+    if targets.is_none() {
         report::plan_full_labeled(&dag::outline(ctx.file, &order), &versions);
     } else {
         report::plan_labeled(&dag::outline(ctx.file, &order), &versions);
@@ -1919,17 +1945,24 @@ fn is_running(children: &Children, key: &str) -> bool {
 /// Containers to act on, in dependency order: the whole graph, or the target
 /// plus everything it depends on.
 fn plan_targets(file: &ComposeFile, target: Option<&str>) -> Result<Vec<String>> {
+    plan_target_set(file, target.as_ref().map(std::slice::from_ref))
+}
+
+/// The start order of `targets` and every container they depend on, or of the whole file.
+fn plan_target_set(file: &ComposeFile, targets: Option<&[&str]>) -> Result<Vec<String>> {
     let order = file.start_order()?;
-    let Some(target) = target else {
+    let Some(targets) = targets else {
         return Ok(order);
     };
-    if !file.containers.contains_key(target) {
-        return Err(ComposeError::UnknownContainer {
-            container: target.to_string(),
-        });
+    let mut closure = std::collections::HashSet::new();
+    for target in targets {
+        if !file.containers.contains_key(*target) {
+            return Err(ComposeError::UnknownContainer {
+                container: (*target).to_string(),
+            });
+        }
+        closure.extend(dag::dependency_closure(file, target));
     }
-
-    let closure = dag::dependency_closure(file, target);
     Ok(order
         .into_iter()
         .filter(|key| closure.contains(key))
@@ -2097,6 +2130,18 @@ containers:
     fn an_unknown_target_is_rejected_before_anything_starts() {
         let err = plan_targets(&file(), Some("ghost")).unwrap_err();
         assert_eq!(err.code(), "UNKNOWN_CONTAINER");
+        let err = plan_target_set(&file(), Some(&["lonely", "ghost"])).unwrap_err();
+        assert_eq!(err.code(), "UNKNOWN_CONTAINER");
+    }
+
+    #[test]
+    fn several_targets_plan_once_what_each_needs_in_dependency_order() {
+        // `api` needs `database`; `lonely` needs nothing; `web` is not asked for.
+        let plan = plan_target_set(&file(), Some(&["lonely", "api"])).unwrap();
+        assert_eq!(plan, vec!["database", "lonely", "api"]);
+        // A dependency named as a target too is planned once.
+        let plan = plan_target_set(&file(), Some(&["api", "database"])).unwrap();
+        assert_eq!(plan, vec!["database", "api"]);
     }
 
     fn yaml(text: &str) -> serde_yaml::Value {
