@@ -336,12 +336,32 @@ pub(crate) fn endpoint(
     engine_flag: Option<&str>,
 ) -> anyhow::Result<(String, u16)> {
     let engine_url = std::env::var("III_URL").ok();
-    let compose_url = compose_file_engine_url()?;
-    resolve_endpoint(
+    endpoint_from(
         address,
         port,
         engine_flag,
         engine_url.as_deref(),
+        compose_file_engine_url,
+    )
+}
+
+/// [`endpoint`] with `III_URL` and the compose file as arguments. The file is
+/// read only when it is the source: a broken one must not fail a command that
+/// `--engine` or `III_URL` already points at an engine.
+fn endpoint_from(
+    address: Option<&str>,
+    port: Option<u16>,
+    engine_flag: Option<&str>,
+    engine_url: Option<&str>,
+    compose_url: impl FnOnce() -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<(String, u16)> {
+    let named = engine_flag.is_some() || engine_url.is_some_and(|url| !url.trim().is_empty());
+    let compose_url = if named { None } else { compose_url()? };
+    resolve_endpoint(
+        address,
+        port,
+        engine_flag,
+        engine_url,
         compose_url.as_deref(),
     )
 }
@@ -694,6 +714,34 @@ mod tests {
             err.starts_with("worker-compose.yaml engine.url"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn a_broken_compose_file_is_not_read_when_another_source_names_the_engine() {
+        let broken = || {
+            Err(anyhow::anyhow!(
+                "worker-compose.yaml engine.url is unusable"
+            ))
+        };
+        assert_eq!(
+            endpoint_from(None, None, Some("ws://flag.test:4300"), None, broken).unwrap(),
+            ("flag.test".to_string(), 4300)
+        );
+        assert_eq!(
+            endpoint_from(None, None, None, Some("ws://env.test:4400"), broken).unwrap(),
+            ("env.test".to_string(), 4400)
+        );
+        // The file is the source here, so its error stands; a blank `III_URL`
+        // is unset.
+        for engine_url in [None, Some("  ")] {
+            let err = endpoint_from(None, None, None, engine_url, broken)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("worker-compose.yaml engine.url"),
+                "{engine_url:?}: {err}"
+            );
+        }
     }
 
     #[test]
