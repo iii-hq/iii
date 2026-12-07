@@ -54,9 +54,13 @@ type: "reference"
     `rolled back to <from>: <reason>`. A guard process, started from the saved binary before
     anything is replaced, rolls back a new binary that dies, and stops one that hangs.
   - A stop during the update never leaves the new binary in place: the old one, the file, and the
-    lock go back, and nothing starts the daemon again, a second Ctrl+C included. The guard starts the
-    old daemon only when no supervisor runs it and nobody stopped it, and only once two looks in a
-    row saw it gone; `kill -9` counts as a crash.
+    lock go back, and nothing serves again until the daemon is started once more, a second Ctrl+C
+    included. A start that a supervisor makes after such a stop ends the update and exits 0 without
+    serving. The guard starts the old daemon only when no supervisor runs it and nobody stopped it,
+    and only once two looks in a row saw it gone; `kill -9` counts as a crash. A daemon counts as
+    supervised only when it is the process systemd or launchd itself starts again.
+  - When the old binary cannot be put back, the old engine runs from its saved copy, and every start
+    of the new binary at that path puts it back first, or runs the copy.
   - A worker never moves backwards, named in `workers` or not, and one the registry cannot answer
     for is left as it is. An older release is installed only when `version` names it.
   - Only a daemon that started its engine updates it. A binary installed by Homebrew, Nix, or a
