@@ -91,14 +91,34 @@ pub async fn download_reporting(
     url: &str,
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<Vec<u8>, DownloadError> {
+    download_capped(client, url, MAX_REPORTED_DOWNLOAD, progress).await
+}
+
+/// The largest archive [`download_reporting`] keeps in memory. An iii release is a few tens of
+/// MiB; a server that sends more is refused rather than allowed to fill the memory.
+const MAX_REPORTED_DOWNLOAD: u64 = 512 * 1024 * 1024;
+
+async fn download_capped(
+    client: &reqwest::Client,
+    url: &str,
+    limit: u64,
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<Vec<u8>, DownloadError> {
+    let too_large = || DownloadError::Failed(format!("the download is larger than {limit} bytes"));
     let response = client.get(url).send().await?.error_for_status()?;
     let total = response.content_length();
+    if total.is_some_and(|total| total > limit) {
+        return Err(too_large());
+    }
     progress(0, total);
-    let capacity = total.unwrap_or_default().min(256 * 1024 * 1024) as usize;
-    let mut bytes = Vec::with_capacity(capacity);
+    let mut bytes = Vec::with_capacity(total.unwrap_or_default() as usize);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        bytes.extend_from_slice(&chunk?);
+        let chunk = chunk?;
+        if (bytes.len() + chunk.len()) as u64 > limit {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
         progress(bytes.len() as u64, total);
     }
     Ok(bytes)
@@ -111,7 +131,8 @@ pub async fn verify_checksum(
     data: &[u8],
     asset_name: &str,
 ) -> Result<(), DownloadError> {
-    let checksum_response = client.get(checksum_url).send().await?;
+    // An error page is no checksum: a 404 or a 500 fails here rather than as a mismatch.
+    let checksum_response = client.get(checksum_url).send().await?.error_for_status()?;
     let checksum_text = checksum_response
         .text()
         .await
@@ -295,6 +316,48 @@ mod tests {
             archive.write_all(body).unwrap();
         }
         archive.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn a_checksum_that_is_an_error_page_fails_as_an_error_not_a_mismatch() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        Mock::given(matchers::path("/iii.sha256"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+        let error = verify_checksum(
+            &reqwest::Client::new(),
+            &format!("{}/iii.sha256", server.uri()),
+            b"archive",
+            "iii.tar.gz",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, DownloadError::Http(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_download_larger_than_the_cap_is_refused() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        Mock::given(matchers::path("/big"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 4096]))
+            .mount(&server)
+            .await;
+        let url = format!("{}/big", server.uri());
+        let client = reqwest::Client::new();
+        let error = download_capped(&client, &url, 1024, &mut |_, _| {})
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("larger than 1024 bytes"),
+            "{error}"
+        );
+        let fits = download_capped(&client, &url, 4096, &mut |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(fits.len(), 4096);
     }
 
     #[test]

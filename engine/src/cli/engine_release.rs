@@ -14,6 +14,7 @@ use super::{download, github, platform, registry::SELF_SPEC};
 pub struct GithubReleases;
 
 impl GithubReleases {
+    /// The client for the archive and its checksum: it never carries the GitHub token.
     fn client() -> Result<reqwest::Client, ReleaseError> {
         github::build_streaming_client()
             .map_err(|error| ReleaseError::Unavailable(format!("no HTTP client: {error}")))
@@ -35,7 +36,13 @@ impl ReleaseSource for GithubReleases {
                     .await
                     .map_err(|error| ReleaseError::Unavailable(error.to_string()))?,
                 Some(version) => {
-                    let version = version.trim().trim_start_matches('v');
+                    // Only a version goes into the release URL.
+                    let version = semver::Version::parse(version.trim().trim_start_matches('v'))
+                        .map_err(|_| {
+                            ReleaseError::NotFound(format!("{version} is not an iii version"))
+                        })?
+                        .to_string();
+                    let version = version.as_str();
                     github::fetch_release_by_version(&client, &SELF_SPEC, version)
                         .await
                         .map_err(|error| ReleaseError::Unavailable(error.to_string()))?
