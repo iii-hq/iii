@@ -250,6 +250,9 @@ fn help_sections(meta: &Value) -> Vec<String> {
             "\n**Parameters:**\n\n  *(no request schema published)*\n".to_string()
         }));
     }
+    if let Some(effects) = effects_md(meta) {
+        sections.push(effects);
+    }
 
     if !is_observable(meta) {
         sections.push("\n**Not observable:** observing it fails with `NOT_OBSERVABLE`.\n".into());
@@ -271,6 +274,52 @@ fn help_sections(meta: &Value) -> Vec<String> {
         ));
     }
     sections
+}
+
+/// The effects that the function registered (iii fx): its grade, the laws
+/// that its author states, and one row per item. `None` when the function
+/// registered none, as with an engine without iii fx.
+fn effects_md(meta: &Value) -> Option<String> {
+    let effects = meta.get("effects").filter(|v| v.is_object())?;
+    let text = |value: Option<&Value>| cell(value.and_then(Value::as_str).unwrap_or(""));
+
+    let mut md = format!("\n**Effects:** grade `{}`", text(effects.get("grade")));
+    let laws: Vec<String> = effects
+        .get("laws")
+        .and_then(Value::as_array)
+        .map(|laws| laws.iter().map(|law| text(Some(law))).collect())
+        .unwrap_or_default();
+    if !laws.is_empty() {
+        md.push_str(&format!(" · {} (stated)", laws.join(", ")));
+    }
+    md.push('\n');
+
+    let list = effects.get("list").and_then(Value::as_array);
+    let Some(list) = list.filter(|list| !list.is_empty()) else {
+        md.push_str("\n  *(no effects)*\n");
+        return Some(md);
+    };
+    md.push_str("|:-:|:-:|:-:|:-:|\n|kind|on|grade|from|\n|:-|:-|:-|:-|\n");
+    for item in list {
+        // A resource or a host has a `name`; a call names its `function`.
+        let on = item.get("name").or_else(|| item.get("function"));
+        let from = item.get("from").and_then(|from| from.get("function"));
+        md.push_str(&format!(
+            "|{}|`{}`|{}|{}|\n",
+            text(item.get("kind")),
+            text(on),
+            text(item.get("grade")),
+            from.map(|from| format!("`{}`", text(Some(from))))
+                .unwrap_or_default(),
+        ));
+    }
+    md.push_str("|-\n");
+    Some(md)
+}
+
+/// A worker-controlled string as one markdown table cell.
+fn cell(s: &str) -> String {
+    sanitize_cell(s).replace('|', "\\|")
 }
 
 /// `functions::info` names the field `request_schema`; the legacy
@@ -547,6 +596,68 @@ mod tests {
         assert!(help.contains("**Not observable:**"), "{help}");
         assert!(!help.contains("**Observer args"), "{help}");
         assert!(!help.contains("**Observers:**"), "{help}");
+    }
+
+    #[test]
+    fn the_effects_show_the_grade_the_laws_and_each_item() {
+        let meta = json!({
+            "function_id": "notes::save",
+            "effects": {
+                "list": [
+                    { "kind": "write", "name": "notes:Notes", "grade": "ran" },
+                    { "kind": "call", "function": "state::get", "grade": "seen" },
+                    { "kind": "read", "name": "state:file_path",
+                      "from": { "function": "state::get", "grade": "confirmed" } }
+                ],
+                "grade": "confirmed",
+                "laws": ["idempotent", "commutative"]
+            }
+        });
+        let help = rendered(&meta);
+        assert!(
+            help.contains("**Effects:** grade `confirmed` · idempotent, commutative (stated)"),
+            "{help}"
+        );
+        assert!(help.contains("|kind|on|grade|from|"), "{help}");
+        assert!(help.contains("|write|`notes:Notes`|ran||"), "{help}");
+        assert!(help.contains("|call|`state::get`|seen||"), "{help}");
+        assert!(
+            help.contains("|read|`state:file_path`||`state::get`|"),
+            "{help}"
+        );
+
+        // Not observable: the effects are still shown.
+        let mut hidden = meta.clone();
+        hidden["observable"] = json!(false);
+        assert!(rendered(&hidden).contains("**Effects:**"));
+    }
+
+    #[test]
+    fn effects_without_items_say_so_and_no_effects_show_nothing() {
+        let meta = json!({ "effects": { "list": [], "grade": "declared", "laws": [] } });
+        let help = rendered(&meta);
+        assert!(help.contains("**Effects:** grade `declared`\n"), "{help}");
+        assert!(help.contains("*(no effects)*"), "{help}");
+
+        assert!(!rendered(&json!({ "function_id": "a::b" })).contains("**Effects"));
+    }
+
+    #[test]
+    fn worker_controlled_effects_are_sanitized() {
+        let meta = json!({
+            "effects": {
+                "list": [{ "kind": "write\u{1b}[31m", "name": "a|b\nc", "grade": "ran" }],
+                "grade": "con\u{202e}firmed",
+                "laws": ["idem\u{7f}potent"]
+            }
+        });
+        let help = rendered(&meta);
+        assert!(!help.contains('\u{1b}') && !help.contains('\u{202e}') && !help.contains('\u{7f}'));
+        assert!(help.contains("|write[31m|`a\\|b c`|ran||"), "{help}");
+        assert!(
+            help.contains("grade `confirmed` · idempotent (stated)"),
+            "{help}"
+        );
     }
 
     #[test]

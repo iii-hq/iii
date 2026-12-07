@@ -20,6 +20,7 @@ export type {
   ObserverRemovedMessage,
   ObserverStateChangedMessage,
   ObserveSourceWire,
+  RegisterFunctionEffects,
   RegisterFunctionFormat,
   RegisterFunctionMessage,
   RegistrationRejectedMessage,

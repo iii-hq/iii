@@ -11,6 +11,7 @@ pub(crate) mod deprecation;
 pub mod engine;
 pub mod event_formats;
 pub mod function;
+pub mod fx;
 pub mod invocation;
 pub mod logging;
 pub mod memory;

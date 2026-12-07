@@ -611,6 +611,7 @@ async fn adapter_swapped_during_missing_op_grace_answers_s302() {
         request_format: None,
         response_format: None,
         metadata: None,
+        effects: None,
     };
     engine
         .functions

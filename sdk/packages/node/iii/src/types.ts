@@ -92,14 +92,14 @@ export type RemoteServiceFunctionData = {
   handler: RemoteFunctionHandler
 }
 
-export type RegisterFunctionInput = Omit<RegisterFunctionMessage, 'message_type'>
+export type RegisterFunctionInput = Omit<RegisterFunctionMessage, 'message_type' | 'effects'>
 /**
  * Options of {@link IIIClient.registerFunction}: what describes the function
  * to the engine (description, formats, metadata, `args_format`, `private`,
  * `observable`), and what the SDK does with it (`localDispatch`).
  * What the worker does when the function is observed is set with hooks.
  */
-export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_type' | 'id'> & {
+export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_type' | 'id' | 'effects'> & {
   /**
    * Calls this worker makes to its own function run in-process once the
    * engine confirmed it (default `true`). Set `false` for a handler that must
