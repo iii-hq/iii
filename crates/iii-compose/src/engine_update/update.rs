@@ -270,7 +270,7 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         )
         .await;
     let lock_file = crate::lockfile::lock_path(&accepted.owner);
-    let lock_existed = save(accepted, paths, &lock_file)?;
+    let lock_existed = save(&accepted.exe_path, &accepted.owner, paths, &lock_file)?;
     let before = states(daemon, &accepted.owner).await?;
     let verify = before
         .iter()
@@ -416,6 +416,8 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
     };
     record.claim();
     let locked = Locked::acquire(paths)?;
+    // A stop marked for an earlier update is no stop of this one.
+    record::clear_stop(paths);
     if let Err(error) = locked.write(&record) {
         // The rename may have landed before the error (the directory's sync): no record of an
         // update that never restarted stays for a later start to read.
@@ -486,21 +488,29 @@ fn edit_for_tests(owner: &Path) -> Result<()> {
 }
 
 /// Saves the binary, the compose file and its lock into a fresh backup directory. Whether the
-/// lock existed.
-fn save(accepted: &Accepted, paths: &Paths, lock_file: &Path) -> Result<bool> {
-    match std::fs::remove_dir_all(&paths.backup) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(record::io(&paths.backup)(error)),
-    }
-    std::fs::create_dir_all(&paths.backup).map_err(record::io(&paths.backup))?;
-    std::fs::copy(&accepted.exe_path, paths.old_binary())
-        .map_err(record::io(&accepted.exe_path))?;
-    std::fs::copy(&accepted.owner, paths.old_compose()).map_err(record::io(&accepted.owner))?;
+/// lock existed. The copies are made beside it first, and only then replace an earlier backup:
+/// its `iii.old` may be the binary that runs.
+fn save(exe_path: &Path, owner: &Path, paths: &Paths, lock_file: &Path) -> Result<bool> {
+    let saving = paths.backup.with_extension("saving");
+    let fresh = |dir: &Path| match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(record::io(dir)(error)),
+    };
+    fresh(&saving)?;
+    std::fs::create_dir_all(&saving).map_err(record::io(&saving))?;
+    let staged = Paths {
+        backup: saving.clone(),
+        ..paths.clone()
+    };
+    std::fs::copy(exe_path, staged.old_binary()).map_err(record::io(exe_path))?;
+    std::fs::copy(owner, staged.old_compose()).map_err(record::io(owner))?;
     let existed = lock_file.exists();
     if existed {
-        std::fs::copy(lock_file, paths.old_lock()).map_err(record::io(lock_file))?;
+        std::fs::copy(lock_file, staged.old_lock()).map_err(record::io(lock_file))?;
     }
+    fresh(&paths.backup)?;
+    std::fs::rename(&saving, &paths.backup).map_err(record::io(&paths.backup))?;
     Ok(existed)
 }
 
@@ -664,6 +674,32 @@ fn output_file(fd: u32) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_again_copies_before_it_removes_the_earlier_backup() {
+        let state = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(state.path());
+        std::fs::create_dir_all(&paths.backup).unwrap();
+        // The engine runs from an earlier update's saved copy, the only good binary left.
+        std::fs::write(paths.old_binary(), b"old binary").unwrap();
+        std::fs::write(paths.old_compose(), b"stale").unwrap();
+        let owner = project.path().join("worker-compose.yaml");
+        std::fs::write(&owner, b"compose").unwrap();
+        let lock = project.path().join("worker-compose.lock");
+
+        let existed = save(&paths.old_binary(), &owner, &paths, &lock).unwrap();
+        assert!(!existed);
+        assert_eq!(std::fs::read(paths.old_binary()).unwrap(), b"old binary");
+        assert_eq!(std::fs::read(paths.old_compose()).unwrap(), b"compose");
+        assert!(!paths.old_lock().exists());
+        assert!(!paths.backup.with_extension("saving").exists());
+
+        // A copy that fails leaves the earlier backup as it was.
+        let gone = project.path().join("gone");
+        assert!(save(&gone, &owner, &paths, &lock).is_err());
+        assert_eq!(std::fs::read(paths.old_binary()).unwrap(), b"old binary");
+    }
 
     fn row(key: &str, version: Option<&str>, status: WorkerStatus) -> WorkerCheck {
         WorkerCheck {

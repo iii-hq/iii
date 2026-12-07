@@ -147,7 +147,20 @@ fn reanchor(record: &mut Record, now: u64) {
 /// attempt here, so a crash loop under a supervisor rolls back by itself; out of attempts or
 /// time, it puts the old binary back and `exec`s it, and does not return. A record that another
 /// daemon, still running, holds is left alone, and this start refused.
-pub(crate) fn on_startup(file: &Path, start: bool) -> Result<Option<Resume>> {
+///
+/// Two rules come first, whatever binary this is. An update the operator stopped is never taken
+/// up: the old binary, file and lock go back, the update ends as rolled back, and this start
+/// serves nothing ([`Resume::Stopped`], exit 0, which `Restart=on-failure` leaves stopped). And
+/// the new binary never serves at the daemon's path after a rollback that could not put the old
+/// one back there: it tries again, then `exec`s the old one.
+///
+/// `stop_requested` says whether this process was asked to stop since its handlers were
+/// installed, before the update was watched (a stop after that is marked beside the record).
+pub(crate) fn on_startup(
+    file: &Path,
+    start: bool,
+    stop_requested: impl Fn() -> bool,
+) -> Result<Option<Resume>> {
     if !start {
         return Ok(None);
     }
@@ -187,39 +200,41 @@ pub(crate) fn on_startup(file: &Path, start: bool) -> Result<Option<Resume>> {
     let now = record::now_secs();
     reanchor(&mut record, now);
     let version = current_version();
-    let mut decision = decide(&record, &version, now);
-    if record.no_restart && !record.phase.finished() && version == record.to {
-        // The operator stopped the daemon and the stop reached the record, not the process:
-        // it `exec`ed into this binary in that instant (the same process: its pid and start
-        // time). Nothing starts; the old files go back and the update ends.
-        if record.pid == me && record::same_process(me, record.pid_birth.as_ref()) {
-            let reason = restart::STOPPED_BEFORE_SWAP;
-            crate::report::daemon_line(&format!("engine update: rolling back: {reason}"), true);
-            restart::roll_back_locked(&locked, &mut record, reason, false)?;
-            let sequence = record.last_sequence + 1;
-            settle_locked(&locked, &record, sequence)?;
-            drop(locked);
-            drop_backup(&paths, &record);
-            return Ok(Some(Resume::Stopped));
+    if record.phase.finished() {
+        if record.restore_failed.is_some() && version == record.to && paths.old_binary().is_file() {
+            return Err(put_back_and_exec(locked, &paths, record));
         }
-        // Started again since, by hand or by a supervisor: the update the operator stopped
-        // never stays. The old binary goes back and serves.
-        if decision == Decision::Continue {
-            decision = Decision::RollBack(restart::STOPPED_ON_TRIAL.to_string());
-        }
+        return Ok(match decide(&record, &version, now) {
+            // The saved binary is the only old one left: the record that says so stays.
+            Decision::Forget if restore_pending(&paths, &record) => {
+                Some(Resume::Finished { record })
+            }
+            Decision::Forget => {
+                let _ = std::fs::remove_file(&paths.record);
+                record::clear_stop(&paths);
+                if record.restore_failed.is_some() {
+                    let _ = std::fs::remove_dir_all(&paths.backup);
+                }
+                None
+            }
+            _ => Some(Resume::Finished { record }),
+        });
     }
-    match decision {
-        Decision::Forget => {
-            let _ = std::fs::remove_file(&paths.record);
+    // From here a stop of this process is marked for this update, and ends it.
+    restart::watch(&paths, &record.operation_id);
+    if stop_recorded(&paths, &record) || stop_requested() {
+        return end_stopped(locked, &paths, record, &version, now);
+    }
+    match decide(&record, &version, now) {
+        Decision::Forget | Decision::Finished => {
+            restart::unwatch();
             Ok(None)
         }
-        Decision::Finished => Ok(Some(Resume::Finished { record })),
         Decision::Continue => {
             crash_for_tests("stop-before-hook");
             record.attempts += 1;
             record.claim();
             locked.write(&record)?;
-            restart::watch(&paths, &record.operation_id);
             crash_for_tests("after-hook");
             Ok(Some(Resume::Trial { paths, record }))
         }
@@ -231,11 +246,16 @@ pub(crate) fn on_startup(file: &Path, start: bool) -> Result<Option<Resume>> {
             );
             crate::report::daemon_line(&format!("engine update: {reason}"), true);
             abandon(&locked, &paths, record, reason, now)?;
+            restart::unwatch();
             Ok(None)
         }
         Decision::RollBack(reason) => {
             crate::report::daemon_line(&format!("engine update: rolling back: {reason}"), true);
             restart::roll_back_locked(&locked, &mut record, &reason, false)?;
+            // Stopped while the old binary went back: it is not started.
+            if stop_recorded(&paths, &record) || stop_requested() {
+                return end_stopped(locked, &paths, record, &version, now);
+            }
             drop(locked);
             Err(restart::exec_recorded(&paths, &record))
         }
@@ -250,13 +270,142 @@ pub(crate) fn on_startup(file: &Path, start: bool) -> Result<Option<Resume>> {
             restart::restore_project(&paths, &record)?;
             record.claim();
             locked.write(&record)?;
-            restart::watch(&paths, &record.operation_id);
             Ok(Some(Resume::RolledBack { paths, record }))
         }
         Decision::Abandon(reason) => {
             crate::report::daemon_line(&format!("engine update abandoned: {reason}"), true);
             abandon(&locked, &paths, record, reason, now)?;
+            restart::unwatch();
             Ok(None)
+        }
+    }
+}
+
+/// Whether the operator stopped the daemon during `record`'s update: recorded in it, or marked
+/// beside it.
+fn stop_recorded(paths: &Paths, record: &Record) -> bool {
+    record.no_restart || record::stop_marked(paths, &record.operation_id)
+}
+
+/// The operator stopped the daemon during the update, and this start is the first to find out:
+/// by a supervisor that starts it again (`kill -INT` twice ends it with 130, which
+/// `Restart=on-failure` restarts), by hand, or in the instant of its own `exec`. The old binary,
+/// file and lock go back, the update ends as rolled back, and nothing is served: the stop stands.
+/// This answers [`Resume::Stopped`], which ends the start with exit 0.
+fn end_stopped(
+    locked: Locked,
+    paths: &Paths,
+    mut record: Record,
+    version: &str,
+    now: u64,
+) -> Result<Option<Resume>> {
+    let reason = restart::stop_reason(&record);
+    record.no_restart = true;
+    if !paths.old_binary().is_file() && version != record.from {
+        // Nothing to roll back to, and this is not the old binary: the update ends, and this
+        // binary does not run either.
+        let why = format!(
+            "could not roll back to iii {}: its saved binary is gone ({reason})",
+            record.from
+        );
+        crate::report::daemon_line(&format!("engine update: {why}; nothing started"), true);
+        abandon(&locked, paths, record, why, now)?;
+        restart::unwatch();
+        return Ok(Some(Resume::Stopped));
+    }
+    if paths.old_binary().is_file() {
+        restart::roll_back_locked(&locked, &mut record, reason, false)?;
+    } else {
+        // The old binary itself, its saved copy gone: the file and the lock still go back.
+        if record.phase != Phase::RollingBack {
+            record.reason = Some(reason.to_string());
+            record.phase = Phase::RollingBack;
+        }
+        locked.write(&record)?;
+        restart::restore_project(paths, &record)?;
+    }
+    let sequence = record.last_sequence + 1;
+    let settled = settle_locked(&locked, &record, sequence)?;
+    drop(locked);
+    if let Some((_, settled)) = &settled {
+        drop_backup(paths, settled);
+    }
+    restart::unwatch();
+    crate::report::daemon_line(
+        &format!(
+            "engine update: rolled back to iii {}: {}. The engine was stopped, so nothing \
+             started; start it again to serve.",
+            record.from,
+            self::reason(&record)
+        ),
+        true,
+    );
+    Ok(Some(Resume::Stopped))
+}
+
+/// Whether the saved old binary is the only good one left: it could not be put back, and the
+/// daemon's path still holds another.
+fn restore_pending(paths: &Paths, record: &Record) -> bool {
+    record.restore_failed.is_some()
+        && paths.old_binary().is_file()
+        && !record::same_content(&record.exe_path, &paths.old_binary())
+}
+
+/// This is the new binary at the daemon's path, after a rollback that could not put the old one
+/// back there: it tries again, then `exec`s the old binary, from that path or from its saved
+/// copy, as this one was started. Returns only the error of that `exec`.
+fn put_back_and_exec(locked: Locked, paths: &Paths, mut record: Record) -> ComposeError {
+    let binary = put_back(&locked, paths, &mut record);
+    drop(locked);
+    crate::report::daemon_line(
+        &format!(
+            "engine update: iii {} was rolled back, so iii {} starts instead, from {}",
+            record.to,
+            record.from,
+            binary.display()
+        ),
+        true,
+    );
+    let target = Record {
+        argv: std::env::args().collect(),
+        cwd: std::env::current_dir().unwrap_or_else(|_| "/".into()),
+        exe_path: binary,
+        ..record
+    };
+    ComposeError::EngineUpdateFailed {
+        reason: format!(
+            "could not start {}: {}",
+            target.exe_path.display(),
+            restart::exec(&target)
+        ),
+    }
+}
+
+/// Tries again to put the saved old binary back at the daemon's path. Answers the binary to
+/// start: that path once it holds the old bytes (the saved files are then dropped), else the
+/// saved copy. The record says which.
+fn put_back(locked: &Locked, paths: &Paths, record: &mut Record) -> std::path::PathBuf {
+    let old = paths.old_binary();
+    let installed = if record::same_content(&old, &record.exe_path) {
+        Ok(())
+    } else {
+        restart::install(&old, &record.exe_path)
+    };
+    match installed {
+        Ok(()) => {
+            record.restore_failed = None;
+            if let Err(error) = locked.write(record) {
+                crate::report::daemon_line(&format!("engine update: {error}"), true);
+            }
+            let _ = std::fs::remove_dir_all(&paths.backup);
+            record.exe_path.clone()
+        }
+        Err(error) => {
+            record.restore_failed = Some(restart::unrestored(record, &old, &error));
+            if let Err(error) = locked.write(record) {
+                crate::report::daemon_line(&format!("engine update: {error}"), true);
+            }
+            old
         }
     }
 }
@@ -281,6 +430,7 @@ fn abandon(
         results: results(&record, false),
     });
     locked.write(&record)?;
+    record::clear_stop(paths);
     let _ = std::fs::remove_dir_all(&paths.backup);
     Ok(())
 }
@@ -319,6 +469,7 @@ fn recover_damaged(locked: Locked, file: &Path, exe: &Path) -> Result<Option<Res
             let _ = std::fs::rename(&paths.record, paths.record.with_extension("json.damaged"));
         }
     }
+    record::clear_stop(&paths);
     // The saved binary is what runs next when it could not be put back: it stays.
     if recovery.restore_failed.is_none() {
         let _ = std::fs::remove_dir_all(&paths.backup);
@@ -394,7 +545,7 @@ fn recover_files(paths: &Paths, file: &Path, exe: &Path) -> Result<Option<Recove
         return Ok(None);
     }
     let exe_path = exe.to_path_buf();
-    let binary_changed = !same_content(&exe_path, &old_binary);
+    let binary_changed = !record::same_content(&exe_path, &old_binary);
     // A binary that cannot be put back (a read-only directory, a full disk) must not fail every
     // start the same way: the old one runs from its saved copy instead.
     let restore_failed = binary_changed
@@ -420,31 +571,6 @@ fn recover_files(paths: &Paths, file: &Path, exe: &Path) -> Result<Option<Recove
         restore_failed,
         operation,
     }))
-}
-
-/// Whether two files hold the same bytes, read a piece at a time.
-fn same_content(a: &Path, b: &Path) -> bool {
-    use std::io::Read;
-
-    let (Ok(mut a), Ok(mut b)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
-        return false;
-    };
-    match (a.metadata(), b.metadata()) {
-        (Ok(left), Ok(right)) if left.len() == right.len() => {}
-        _ => return false,
-    }
-    let (mut left, mut right) = (vec![0_u8; 1 << 16], vec![0_u8; 1 << 16]);
-    loop {
-        let Ok(read) = a.read(&mut left) else {
-            return false;
-        };
-        if read == 0 {
-            return true;
-        }
-        if b.read_exact(&mut right[..read]).is_err() || left[..read] != right[..read] {
-            return false;
-        }
-    }
 }
 
 /// The operation a damaged record still names, when its text holds that much.
@@ -932,6 +1058,7 @@ async fn complete(daemon: &Daemon, operation: &Operation, paths: &Paths, record:
             results: task_results,
         });
         locked.write(&current)?;
+        record::clear_stop(&task_paths);
         Ok(true)
     })
     .await;
@@ -999,7 +1126,15 @@ async fn fail(
                 detail,
                 results: results(&current, true),
             });
-            let _ = locked.write(&current);
+            if let Err(error) = locked.write(&current) {
+                // Left saying `rolling-back`, the record would have the guard or a later start
+                // take this binary for the old one: without it, nothing acts on the update.
+                crate::report::daemon_line(
+                    &format!("engine update: could not end the update in its record: {error}"),
+                    true,
+                );
+                let _ = std::fs::remove_file(&task_paths.record);
+            }
         }
         rolled.map(|()| current)
     })
@@ -1102,7 +1237,11 @@ pub(crate) fn settle_locked(
     record.finished_at = Some(record::now_secs());
     record.last_sequence = sequence;
     record.outcome = Some(outcome.clone());
+    if record::stop_marked(locked.paths(), &record.operation_id) {
+        record.no_restart = true;
+    }
     locked.write(&record)?;
+    record::clear_stop(locked.paths());
     Ok(Some((outcome, record)))
 }
 
@@ -1318,7 +1457,7 @@ mod tests {
         other.pid_birth = Some(crate::process::birth_identity(other.pid));
         Locked::acquire(&paths).unwrap().write(&other).unwrap();
         let before_other = std::fs::read(&paths.record).unwrap();
-        let refused = on_startup(&file, true).unwrap_err();
+        let refused = on_startup(&file, true, || false).unwrap_err();
         assert_eq!(refused.code(), "ENGINE_UPDATE_RUNNING", "{refused}");
         assert_eq!(
             std::fs::read(&paths.record).unwrap(),
@@ -1329,7 +1468,7 @@ mod tests {
         // Once that process is gone, the record is this start's to take up.
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
-        let resumed = on_startup(&file, true).unwrap();
+        let resumed = on_startup(&file, true, || false).unwrap();
         assert!(matches!(resumed, Some(Resume::Trial { .. })), "{resumed:?}");
         let _ = before;
         let _ = std::fs::remove_dir_all(project.path().join(".iii"));
@@ -1467,7 +1606,7 @@ mod tests {
         stopped.no_restart = true;
         Locked::acquire(&paths).unwrap().write(&stopped).unwrap();
 
-        let resumed = on_startup(&file, true).unwrap();
+        let resumed = on_startup(&file, true, || false).unwrap();
         assert!(matches!(resumed, Some(Resume::Stopped)), "{resumed:?}");
         assert_eq!(std::fs::read(&exe).unwrap(), b"old binary");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "old compose\n");
@@ -1552,5 +1691,221 @@ mod tests {
         assert!(recovery.restore_failed.is_some());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "old compose\n");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A project whose update saved `old` binary, file and lock, with `exe` and the files as
+    /// the update left them.
+    struct Stopped {
+        _project: tempfile::TempDir,
+        file: std::path::PathBuf,
+        lock: std::path::PathBuf,
+        exe: std::path::PathBuf,
+        paths: Paths,
+    }
+
+    impl Stopped {
+        fn new(exe_bytes: &[u8]) -> Self {
+            let project = tempfile::tempdir().unwrap();
+            let file = project.path().join("worker-compose.yaml");
+            std::fs::write(&file, "new compose\n").unwrap();
+            let file = file.canonicalize().unwrap();
+            let lock = crate::lockfile::lock_path(&file);
+            std::fs::write(&lock, "new lock\n").unwrap();
+            let exe = project.path().join("iii");
+            std::fs::write(&exe, exe_bytes).unwrap();
+            let paths = Paths::for_project(&file);
+            std::fs::create_dir_all(&paths.backup).unwrap();
+            std::fs::write(paths.old_binary(), b"old binary").unwrap();
+            std::fs::write(paths.old_compose(), "old compose\n").unwrap();
+            std::fs::write(paths.old_lock(), "old lock\n").unwrap();
+            Self {
+                _project: project,
+                file,
+                lock,
+                exe,
+                paths,
+            }
+        }
+
+        /// A record of this project's update, its daemon gone (pid 0: never alive).
+        fn record(&self, phase: Phase, from: &str, to: &str) -> Record {
+            let mut record = at(phase);
+            record.restart_deadline = record::deadline(Duration::from_secs(60));
+            record.compose_file = self.file.clone();
+            record.lock_file = self.lock.clone();
+            record.lock_existed = true;
+            record.exe_path = self.exe.clone();
+            record.from = from.into();
+            record.to = to.into();
+            record.pid = 0;
+            record.pid_birth = None;
+            record
+        }
+
+        fn write(&self, record: &Record) {
+            Locked::acquire(&self.paths).unwrap().write(record).unwrap();
+        }
+
+        fn read(&self) -> Record {
+            Locked::acquire(&self.paths)
+                .unwrap()
+                .read()
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self._project.path().join(".iii"));
+        }
+    }
+
+    #[test]
+    fn a_recorded_stop_ends_the_update_on_any_start_without_serving() {
+        let this = current_version();
+        // This start is the new binary, or the old one; the stop is in the record, or only
+        // marked beside it; the update was restarting (counted once), verifying, or already
+        // rolling back. The daemon that was stopped is gone: this is another process.
+        for (from, to) in [("0.0.1", this.as_str()), (this.as_str(), "99.0.0")] {
+            for phase in [Phase::Restarting, Phase::Verifying, Phase::RollingBack] {
+                for marked in [false, true] {
+                    let new_binary = to == this;
+                    let case = Stopped::new(if new_binary {
+                        b"new binary"
+                    } else {
+                        b"old binary"
+                    });
+                    let mut stopped = case.record(phase, from, to);
+                    stopped.attempts = 1;
+                    if phase == Phase::RollingBack {
+                        stopped.reason = Some("api failed".into());
+                    }
+                    if marked {
+                        record::mark_stop(&case.paths, &stopped.operation_id);
+                    } else {
+                        stopped.no_restart = true;
+                    }
+                    case.write(&stopped);
+                    let label = format!("{from} -> {to}, {phase:?}, marked {marked}");
+
+                    let resumed = on_startup(&case.file, true, || false).unwrap();
+                    assert!(
+                        matches!(resumed, Some(Resume::Stopped)),
+                        "{label}: {resumed:?}"
+                    );
+                    assert_eq!(std::fs::read(&case.exe).unwrap(), b"old binary", "{label}");
+                    assert_eq!(
+                        std::fs::read_to_string(&case.file).unwrap(),
+                        "old compose\n",
+                        "{label}"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&case.lock).unwrap(),
+                        "old lock\n",
+                        "{label}"
+                    );
+                    let ended = case.read();
+                    assert_eq!(ended.phase, Phase::Failed, "{label}");
+                    assert!(ended.no_restart, "{label}");
+                    let reason = if phase == Phase::RollingBack {
+                        "api failed"
+                    } else {
+                        restart::STOPPED_ON_TRIAL
+                    };
+                    assert_eq!(
+                        ended.outcome.unwrap().detail,
+                        format!("rolled back to {from}: {reason}"),
+                        "{label}"
+                    );
+                    assert!(!case.paths.backup.exists(), "{label}");
+                    assert!(!case.paths.stop().exists(), "{label}: the marker is gone");
+                    // The next start finds the update ended, and serves.
+                    let next = on_startup(&case.file, true, || false).unwrap();
+                    assert!(matches!(next, Some(Resume::Finished { .. })), "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_with_no_saved_binary_starts_the_new_one_neither() {
+        let case = Stopped::new(b"new binary");
+        std::fs::remove_file(case.paths.old_binary()).unwrap();
+        let mut stopped = case.record(Phase::Verifying, "0.0.1", &current_version());
+        stopped.attempts = 1;
+        stopped.no_restart = true;
+        case.write(&stopped);
+
+        let resumed = on_startup(&case.file, true, || false).unwrap();
+        assert!(matches!(resumed, Some(Resume::Stopped)), "{resumed:?}");
+        let ended = case.read();
+        assert_eq!(ended.phase, Phase::Failed);
+        assert!(
+            ended.outcome.unwrap().detail.starts_with(
+                "abandoned: could not roll back to iii 0.0.1: its saved binary is gone"
+            )
+        );
+    }
+
+    #[test]
+    fn a_binary_left_unrestored_is_put_back_by_the_next_start() {
+        // Writable now: the old binary goes back at the daemon's path, which starts.
+        let case = Stopped::new(b"new binary");
+        let mut ended = case.record(Phase::Failed, "0.0.1", "0.0.2");
+        ended.restore_failed = Some("a full disk".into());
+        case.write(&ended);
+        let locked = Locked::acquire(&case.paths).unwrap();
+        let mut record = ended.clone();
+        assert_eq!(put_back(&locked, &case.paths, &mut record), case.exe);
+        drop(locked);
+        assert_eq!(std::fs::read(&case.exe).unwrap(), b"old binary");
+        assert_eq!(case.read().restore_failed, None);
+        assert!(!case.paths.backup.exists());
+
+        // Still not writable: the saved copy starts, and stays.
+        #[cfg(unix)]
+        if !nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            let case = Stopped::new(b"new binary");
+            let mut ended = case.record(Phase::Failed, "0.0.1", "0.0.2");
+            ended.restore_failed = Some("a full disk".into());
+            case.write(&ended);
+            let dir = case.exe.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let locked = Locked::acquire(&case.paths).unwrap();
+            let mut record = ended.clone();
+            let binary = put_back(&locked, &case.paths, &mut record);
+            drop(locked);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(binary, case.paths.old_binary());
+            assert_eq!(std::fs::read(&case.exe).unwrap(), b"new binary");
+            let why = case.read().restore_failed.unwrap();
+            assert!(why.contains("kept until iii 0.0.1 is back there"), "{why}");
+            assert!(case.paths.old_binary().is_file());
+        }
+    }
+
+    #[test]
+    fn a_saved_binary_that_is_the_only_good_one_is_kept() {
+        // Long ended, rolled back, the old binary never put back: this start (the old version,
+        // from its saved copy) keeps the record and the copy while the new binary is at the path.
+        let case = Stopped::new(b"new binary");
+        let mut ended = case.record(Phase::Failed, &current_version(), "99.0.0");
+        ended.finished_at = Some(1);
+        ended.restore_failed = Some("a full disk".into());
+        case.write(&ended);
+        let resumed = on_startup(&case.file, true, || false).unwrap();
+        assert!(
+            matches!(resumed, Some(Resume::Finished { .. })),
+            "{resumed:?}"
+        );
+        assert!(case.paths.record.exists() && case.paths.old_binary().is_file());
+
+        // Put back by hand since: both go.
+        std::fs::write(&case.exe, b"old binary").unwrap();
+        assert!(on_startup(&case.file, true, || false).unwrap().is_none());
+        assert!(!case.paths.record.exists());
+        assert!(!case.paths.backup.exists());
     }
 }

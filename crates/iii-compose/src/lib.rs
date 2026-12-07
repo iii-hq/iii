@@ -470,10 +470,16 @@ async fn serve(
             start,
             frozen,
             None,
+            None,
         )
         .await;
     }
-    let resume = engine_update::on_startup(&file, start)?;
+    // The stop handlers come first: a stop while the hook below puts an old binary back is
+    // marked for the update rather than killing this process half way, and ends it.
+    let shutdown = shutdown::ShutdownSignal::install()?;
+    // An engine update's `exec` holds the stop signals back until the handlers above exist.
+    engine_update::release_stop_signals();
+    let resume = engine_update::on_startup(&file, start, || shutdown.requested())?;
     // Stopped as it restarted onto a new engine: rolled back, and nothing to serve.
     if matches!(resume, Some(engine_update::Resume::Stopped)) {
         return Ok(());
@@ -485,6 +491,7 @@ async fn serve(
         start,
         frozen,
         resume.as_ref(),
+        Some(shutdown),
     )
     .await;
     engine_update::after_serve(resume.as_ref(), result)
@@ -497,6 +504,7 @@ async fn serve_project(
     start: bool,
     frozen: bool,
     resume: Option<&engine_update::Resume>,
+    shutdown: Option<shutdown::ShutdownSignal>,
 ) -> Result<()> {
     use colored::Colorize;
 
@@ -559,10 +567,13 @@ async fn serve_project(
         return Ok(());
     }
 
-    // Install this before the first owned process starts. Signal delivery uses
-    // separate process groups, so compose must stay alive long enough to stop
-    // each child itself.
-    let shutdown = shutdown::ShutdownSignal::install()?;
+    // Installed before the first owned process starts (by `serve`, before an engine update's
+    // startup hook). Signal delivery uses separate process groups, so compose must stay alive
+    // long enough to stop each child itself.
+    let shutdown = match shutdown {
+        Some(shutdown) => shutdown,
+        None => shutdown::ShutdownSignal::install()?,
+    };
     // An engine update's `exec` holds the stop signals back until the handlers above exist.
     engine_update::release_stop_signals();
 

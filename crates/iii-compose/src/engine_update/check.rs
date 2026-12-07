@@ -42,6 +42,12 @@ pub struct EngineCheck {
     pub manual_command: Option<String>,
     /// Where the running iii binary is.
     pub exe_path: Option<String>,
+    /// Why the update counts on no supervisor although a service manager's environment is
+    /// there (systemd's `INVOCATION_ID`, launchd's `XPC_SERVICE_NAME`): this process is not the
+    /// one the manager starts again, so after a crash the update's guard starts the old daemon
+    /// itself. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supervision_note: Option<String>,
     /// Every declared worker, and what it does on the target.
     pub workers: Vec<WorkerCheck>,
 }
@@ -184,6 +190,7 @@ pub(crate) async fn check(
         exe_path: management
             .exe_path
             .map(|path| path.to_string_lossy().into_owned()),
+        supervision_note: management.supervision.note,
         workers,
     })
 }

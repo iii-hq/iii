@@ -196,6 +196,11 @@ impl Management {
         } else {
             match (&exe_path, installer) {
                 (None, _) => Some("This daemon cannot tell where its iii binary is.".to_string()),
+                (Some(path), _) if record::is_saved_binary(path) => Some(format!(
+                    "iii is running from an engine update's backup ({}), because that update \
+                     could not put it back in place; reinstall iii.",
+                    path.display()
+                )),
                 (Some(_), Some(Installer::Homebrew)) => Some(
                     "iii was installed by Homebrew; update it with brew upgrade iii.".to_string(),
                 ),
@@ -284,8 +289,10 @@ fn same_file_as_running(path: &std::path::Path) -> bool {
 #[cfg(all(unix, not(target_os = "linux")))]
 static STARTED_FROM: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
 
-/// Remembers the file this process started from, where the platform cannot name it later.
+/// Remembers the file this process started from, where the platform cannot name it later, and
+/// its parent then ([`record::remember_parent`]).
 pub fn remember_running_binary() {
+    record::remember_parent();
     #[cfg(all(unix, not(target_os = "linux")))]
     if let Ok(path) = std::env::current_exe()
         && let Ok(metadata) = std::fs::metadata(path)
@@ -430,6 +437,22 @@ mod tests {
                 .contains("/usr/local/bin/iii, which this user cannot replace")
         );
         assert_eq!(root.manual_command, None, "a custom path has no command");
+    }
+
+    #[test]
+    fn a_daemon_running_from_the_updates_backup_is_not_managed() {
+        let saved = record::Paths::in_dir(Path::new("/home/u/project/.iii/compose")).old_binary();
+        let management = Management::classify(Some(saved.clone()), true, |_| true);
+        let reason = management.unmanaged.unwrap();
+        assert!(
+            reason.contains("backup") && reason.contains("reinstall iii"),
+            "{reason}"
+        );
+        assert!(record::is_saved_binary(&saved));
+        assert!(!record::is_saved_binary(Path::new("/home/u/bin/iii")));
+        assert!(!record::is_saved_binary(Path::new(
+            "/home/u/engine-update/iii"
+        )));
     }
 
     #[test]

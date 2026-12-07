@@ -51,10 +51,6 @@ static USER_STOP: AtomicBool = AtomicBool::new(false);
 /// its record.
 static WATCHED: Mutex<Option<(Paths, String)>> = Mutex::new(None);
 
-/// How long a stop waits for the record's lock to write that the operator stopped the daemon.
-/// Past it the stop goes on without: the guard then takes the exit for a crash.
-const STOP_RECORD_WAIT: Duration = Duration::from_millis(500);
-
 pub(crate) fn request(plan: RestartPlan) {
     *PLAN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(plan);
 }
@@ -66,24 +62,19 @@ fn take_restart() -> Option<RestartPlan> {
 }
 
 /// The operator asked the daemon to stop: a signal, or `compose::stop`. An update in progress
-/// then restarts nothing: this process does not, and its record says so at once (on a thread of
-/// its own, within [`STOP_RECORD_WAIT`]), so neither does the guard if the process is killed
-/// before it rolls back.
+/// then restarts nothing: this process does not, and the stop is marked beside its record at
+/// once ([`record::mark_stop`]: no lock, no fsync), so neither the guard nor any later start does
+/// if the process ends before it rolled back.
 pub fn note_user_stop() {
     USER_STOP.store(true, Ordering::SeqCst);
-    if watched().is_some() {
-        let _ = std::thread::Builder::new()
-            .name("engine-update-stop".into())
-            .spawn(|| record_stop(STOP_RECORD_WAIT));
-    }
+    mark_watched();
 }
 
-/// A second signal ends the process now: the record says first that the operator stopped it,
-/// waiting at most [`STOP_RECORD_WAIT`] for its lock. Past that the process exits anyway, and
-/// the guard takes the exit for a crash.
+/// A second signal ends the process now: the stop is marked first, as [`note_user_stop`] does.
+/// A mark that cannot be written leaves an exit the guard takes for a crash.
 pub fn note_forced_exit() {
     USER_STOP.store(true, Ordering::SeqCst);
-    record_stop(STOP_RECORD_WAIT);
+    mark_watched();
 }
 
 /// From now on a stop of this process is written into the record of `paths` for `operation_id`.
@@ -108,27 +99,26 @@ fn watched() -> Option<(Paths, String)> {
         .clone()
 }
 
-/// Writes `no_restart` into the watched record, unless its update ended. Gives up when the lock
-/// stays taken for `wait`.
-fn record_stop(wait: Duration) {
-    let Some((paths, operation_id)) = watched() else {
-        return;
-    };
-    let Ok(Some(locked)) = Locked::existing_within(&paths, wait) else {
-        return;
-    };
-    if let Ok(Loaded::Found(mut current)) = locked.load()
-        && current.operation_id == operation_id
-        && !current.phase.finished()
-        && !current.no_restart
-    {
-        current.no_restart = true;
-        let _ = locked.write(&current);
+/// Marks a stop for the watched update, if one is.
+fn mark_watched() {
+    if let Some((paths, operation_id)) = watched() {
+        record::mark_stop(&paths, &operation_id);
     }
 }
 
-fn user_stopped() -> bool {
+/// Whether the operator stopped this process.
+pub(crate) fn user_stopped() -> bool {
     USER_STOP.load(Ordering::SeqCst)
+}
+
+/// Why an update the operator stopped ended: before the new binary ever counted a start, or
+/// while it was on trial.
+pub(crate) fn stop_reason(record: &Record) -> &'static str {
+    if record.phase == Phase::Restarting && record.attempts == 0 {
+        STOPPED_BEFORE_SWAP
+    } else {
+        STOPPED_ON_TRIAL
+    }
 }
 
 /// Called once the daemon stopped its project and its engine. A restart it was asked for
@@ -246,10 +236,10 @@ fn swap_and_exec(paths: &Paths, fallback: &Record, result: Result<()>) -> Result
         return Err(roll_back_and_exec(paths, &record, &reason, false));
     }
     // A stop during the install: the old binary goes back, and nothing starts. A signal another
-    // thread takes in the instant between this check and the `exec` still reaches the record
-    // (`note_user_stop` writes it on a thread of its own), and the new binary then ends the update
-    // without starting anything (`trial::on_startup`). Only an `exec` that comes before that
-    // write misses it: the new engine then runs its trial, and the next stop rolls it back.
+    // thread's handler takes in the instant between this check and the `exec` is lost with that
+    // thread, unless its marker was written first (`note_user_stop`, on the runtime's signal
+    // task): the new engine then runs its trial, and the next stop rolls it back. Signals that
+    // arrive once `exec` began wait, blocked, for the next binary's handlers.
     if user_stopped() {
         return stopped(paths, &record, STOPPED_BEFORE_SWAP, result);
     }
@@ -290,10 +280,11 @@ pub(crate) fn roll_back(
 /// anywhere in between leaves a record that says to finish the rollback. The first reason
 /// stays: a second rollback only repeats the first.
 ///
-/// A binary that cannot be put back (a read-only directory, a full disk) does not stop the
-/// rollback, which would fail the same way on every start: the record says why, the file and
-/// lock still go back, and the old engine is started from its saved copy
-/// ([`Paths::old_binary`]) instead, until it restarts.
+/// A binary already in place (the swap never happened, or a rollback repeated) is not copied
+/// again. One that cannot be put back (a full disk) does not stop the rollback, which would fail
+/// the same way on every start: the record says why, the file and lock still go back, and the
+/// old engine runs from its saved copy ([`Paths::old_binary`]), kept until a start of the new
+/// binary there puts it back ([`super::trial`]).
 pub(crate) fn roll_back_locked(
     locked: &Locked,
     record: &mut Record,
@@ -306,21 +297,36 @@ pub(crate) fn roll_back_locked(
         record.phase = Phase::RollingBack;
     }
     locked.write(record)?;
-    if let Err(error) = install(&locked.paths().old_binary(), &record.exe_path) {
-        if !locked.paths().old_binary().is_file() {
+    let old_binary = locked.paths().old_binary();
+    if record::same_content(&old_binary, &record.exe_path) {
+        if record.restore_failed.take().is_some() {
+            locked.write(record)?;
+        }
+    } else if let Err(error) = install(&old_binary, &record.exe_path) {
+        if !old_binary.is_file() {
             return Err(record::io(&record.exe_path)(error));
         }
-        let why = format!(
-            "iii could not put its binary back at {} ({error}), so iii {} runs from its saved \
-             copy until it restarts; the next start runs the binary at that path",
-            record.exe_path.display(),
-            record.from
-        );
+        let why = unrestored(record, &old_binary, &error);
         crate::report::daemon_line(&format!("engine update: {why}"), true);
         record.restore_failed = Some(why);
         locked.write(record)?;
+    } else if record.restore_failed.take().is_some() {
+        locked.write(record)?;
     }
     restore_project(locked.paths(), record)
+}
+
+/// What the record says of an old binary that could not be put back at its path.
+pub(crate) fn unrestored(record: &Record, old_binary: &Path, error: &std::io::Error) -> String {
+    format!(
+        "iii could not put its binary back at {} ({error}), so iii {} runs from its saved copy {}, \
+         kept until iii {} is back there: every start of the new binary there puts it back first, \
+         or runs the saved copy",
+        record.exe_path.display(),
+        record.from,
+        old_binary.display(),
+        record.from
+    )
 }
 
 /// The binary a rollback starts: the one put back in place, or its saved copy when it could not
@@ -664,34 +670,44 @@ mod tests {
     /// A stop writes `no_restart` into the update this process takes part in, and only while
     /// it may still roll back; a lock held too long leaves it unwritten (a crash, to the guard).
     #[test]
-    fn a_stop_is_written_into_the_watched_record() {
+    fn a_binary_already_in_place_is_not_copied_again() {
+        let project = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let paths = Paths::in_dir(state.path());
+        std::fs::create_dir_all(&paths.backup).unwrap();
+        let exe = project.path().join("iii");
+        std::fs::write(paths.old_binary(), b"old binary").unwrap();
+        // The swap never happened: the old bytes are still at the daemon's path, in a directory
+        // nothing can be written to. Putting them back is not needed, so it cannot fail.
+        std::fs::write(&exe, b"old binary").unwrap();
         let mut written = super::super::record::tests::record();
-        written.operation_id = "op-stop".into();
-        written.phase = Phase::Verifying;
+        written.exe_path = exe.clone();
+        written.compose_file = project.path().join("worker-compose.yaml");
+        written.lock_file = project.path().join("worker-compose.lock");
+        written.restore_failed = Some("an earlier try".into());
         Locked::acquire(&paths).unwrap().write(&written).unwrap();
-        let read = || Locked::acquire(&paths).unwrap().read().unwrap().unwrap();
+        #[cfg(unix)]
+        let read_only = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(project.path(), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            // Root writes anyway: the copy would then succeed, and prove nothing.
+            std::fs::write(project.path().join("probe"), b"").is_err()
+        };
+        #[cfg(not(unix))]
+        let read_only = true;
 
-        // Held by somebody else past the wait: nothing is written.
-        let held = Locked::acquire(&paths).unwrap();
-        watch(&paths, "op-stop");
-        record_stop(Duration::from_millis(100));
-        drop(held);
-        assert!(!read().no_restart);
-
-        record_stop(Duration::from_millis(100));
-        assert!(read().no_restart);
-
-        // Another update, or one that ended: untouched.
-        let mut ended = written.clone();
-        ended.phase = Phase::Complete;
-        Locked::acquire(&paths).unwrap().write(&ended).unwrap();
-        record_stop(Duration::from_millis(100));
-        assert!(!read().no_restart);
-        unwatch();
-        Locked::acquire(&paths).unwrap().write(&written).unwrap();
-        record_stop(Duration::from_millis(100));
-        assert!(!read().no_restart, "nothing is watched");
+        let record = roll_back(&paths, &written, "stopped", false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(project.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        if read_only {
+            assert_eq!(record.restore_failed, None, "the old bytes are in place");
+            assert_eq!(rollback_binary(&paths, &record), exe);
+        }
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old binary");
     }
 }

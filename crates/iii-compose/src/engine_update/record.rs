@@ -29,6 +29,7 @@ const RECORD: &str = "engine-update.json";
 const LOCK: &str = "engine-update.lock";
 const BACKUP: &str = "engine-update";
 const GUARD_LOG: &str = "engine-update-guard.log";
+const STOP: &str = "engine-update.stop";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -73,6 +74,9 @@ impl Supervisor {
 pub struct Supervision {
     pub supervisor: Supervisor,
     pub guard: GuardLaunch,
+    /// Why a daemon a service manager seems to run is not counted as supervised: it is not the
+    /// manager's own process, so nothing would start it again.
+    pub note: Option<String>,
 }
 
 /// How the guard is started so that the end of the daemon does not end it.
@@ -109,37 +113,110 @@ impl Supervision {
             return Self {
                 supervisor,
                 guard: GuardLaunch::Direct,
+                note: None,
             };
         }
         // systemd sets it for the processes of a service, and a service may pass it on to a
-        // terminal or a shell it starts: only a process in a service's control group is one.
+        // terminal or a shell it starts: only a process in a service's control group is in it,
+        // and only the service's main process is the one systemd starts again.
         if std::env::var_os("INVOCATION_ID").is_some()
             && let Some(unit) = systemd_unit()
         {
             let can_scope = which("systemd-run").is_some() && (unit.user || is_root());
-            let guard = guard_launch(&unit, kill_mode(&unit), can_scope);
+            let (kill_mode, main_pid) = match unit_properties(&unit) {
+                Ok((kill_mode, main_pid)) => (Ok(kill_mode), main_pid),
+                Err(why) => (Err(why), None),
+            };
+            let guard = guard_launch(&unit, kill_mode, can_scope);
+            let (supervisor, note) = systemd_supervisor(&unit, main_pid, std::process::id());
             return Self {
-                supervisor: Supervisor::Systemd,
+                supervisor,
                 guard,
+                note,
             };
         }
         // launchd names the job; Terminal names its own windows `application.*`, and a shell
-        // outside any of them says `0`.
+        // outside any of them says `0`. A process the job started passes it on, so only one
+        // launchd itself started (its parent when it started) is the job's.
         if let Ok(service) = std::env::var("XPC_SERVICE_NAME")
             && !service.is_empty()
             && service != "0"
             && !service.starts_with("application.")
         {
+            let (supervisor, note) = launchd_supervisor(&service, parent_at_start());
             return Self {
-                supervisor: Supervisor::Launchd,
+                supervisor,
                 guard: GuardLaunch::Direct,
+                note,
             };
         }
         Self {
             supervisor: Supervisor::None,
             guard: GuardLaunch::Direct,
+            note: None,
         }
     }
+}
+
+/// Whether systemd starts this process again: only when it is `unit`'s main process.
+pub fn systemd_supervisor(
+    unit: &SystemdUnit,
+    main_pid: Option<u32>,
+    me: u32,
+) -> (Supervisor, Option<String>) {
+    const UNSUPERVISED: &str = "so the update counts on no supervisor: after a crash its guard \
+                                starts the old daemon itself";
+    match main_pid {
+        Some(pid) if pid == me => (Supervisor::Systemd, None),
+        Some(pid) if pid != 0 => (
+            Supervisor::None,
+            Some(format!(
+                "iii runs in the systemd service {} but is not its main process (pid {pid} is), \
+                 {UNSUPERVISED}.",
+                unit.name
+            )),
+        ),
+        _ => (
+            Supervisor::None,
+            Some(format!(
+                "systemd did not say which process is the main one of {}, {UNSUPERVISED}.",
+                unit.name
+            )),
+        ),
+    }
+}
+
+/// Whether launchd starts this process again as job `service`: only when launchd (pid 1) was
+/// its parent when it started.
+pub fn launchd_supervisor(service: &str, parent: Option<u32>) -> (Supervisor, Option<String>) {
+    match parent {
+        Some(1) => (Supervisor::Launchd, None),
+        parent => (
+            Supervisor::None,
+            Some(format!(
+                "XPC_SERVICE_NAME names the launchd job {service}, but launchd did not start this \
+                 process ({}), so the update counts on no supervisor: after a crash its guard \
+                 starts the old daemon itself.",
+                match parent {
+                    Some(pid) => format!("its parent was pid {pid}"),
+                    None => "its parent is not known".to_string(),
+                }
+            )),
+        ),
+    }
+}
+
+static PARENT_AT_START: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Remembers this process's parent as it started: a parent that exits later hands it to pid 1,
+/// which must not be taken for launchd starting it.
+pub fn remember_parent() {
+    #[cfg(unix)]
+    let _ = PARENT_AT_START.set(nix::unistd::getppid().as_raw() as u32);
+}
+
+fn parent_at_start() -> Option<u32> {
+    PARENT_AT_START.get().copied()
 }
 
 /// How the guard survives `unit`. `kill_mode` is the unit's `KillMode` as its manager answered
@@ -214,22 +291,40 @@ pub fn unit_of_cgroup(text: &str) -> Option<SystemdUnit> {
     })
 }
 
-/// `KillMode` of `unit`, as its manager says, or why it could not be asked.
-fn kill_mode(unit: &SystemdUnit) -> std::result::Result<Option<String>, String> {
+/// `KillMode` and `MainPID` of `unit`, as its manager says, or why it could not be asked.
+type UnitProperties = (Option<String>, Option<u32>);
+
+fn unit_properties(unit: &SystemdUnit) -> std::result::Result<UnitProperties, String> {
     let mut command = std::process::Command::new("systemctl");
     if unit.user {
         command.arg("--user");
     }
     let output = command
-        .args(["show", "--property=KillMode", "--", &unit.name])
+        .args([
+            "show",
+            "--property=KillMode",
+            "--property=MainPID",
+            "--",
+            &unit.name,
+        ])
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| format!("systemctl did not run: {error}"))?;
-    kill_mode_of(
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let kill_mode = kill_mode_of(
         output.status.success(),
-        &String::from_utf8_lossy(&output.stdout),
+        &stdout,
         &String::from_utf8_lossy(&output.stderr),
-    )
+    )?;
+    Ok((kill_mode, main_pid_of(&stdout)))
+}
+
+/// The `MainPID` `systemctl show` answered; `None` when it named none.
+pub fn main_pid_of(stdout: &str) -> Option<u32> {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("MainPID="))
+        .and_then(|pid| pid.trim().parse().ok())
 }
 
 /// What `systemctl show --property=KillMode` answered: the mode, `None` when it named none, or
@@ -418,10 +513,23 @@ impl Paths {
         self.record.with_file_name(GUARD_LOG)
     }
 
+    /// The operator's stop during an update ([`mark_stop`]), beside the record and apart from its
+    /// lock: the lock may be held for as long as a binary takes to copy.
+    pub fn stop(&self) -> PathBuf {
+        self.record.with_file_name(STOP)
+    }
+
     /// The paths of the project whose record is `record`.
     pub fn of_record(record: &Path) -> Self {
         Self::in_dir(record.parent().unwrap_or_else(|| Path::new(".")))
     }
+}
+
+/// Whether `path` is an update's saved copy of the old binary ([`Paths::old_binary`]): a daemon
+/// that runs from it after a rollback that could not put it back.
+pub fn is_saved_binary(path: &Path) -> bool {
+    path.file_name() == Some(std::ffi::OsStr::new("iii.old"))
+        && path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(BACKUP))
 }
 
 /// The record lock, held while it lives.
@@ -480,20 +588,6 @@ impl Locked {
             _lock: lock,
             paths: paths.clone(),
         })))
-    }
-
-    /// [`Self::try_existing`], tried again for up to `wait` while somebody holds the lock: `None`
-    /// once the project's state is gone, or the lock is still held after `wait`.
-    pub fn existing_within(paths: &Paths, wait: Duration) -> Result<Option<Self>> {
-        let until = std::time::Instant::now() + wait;
-        loop {
-            match Self::try_existing(paths)? {
-                Some(Held::Locked(locked)) => return Ok(Some(locked)),
-                None => return Ok(None),
-                Some(Held::Busy) if std::time::Instant::now() >= until => return Ok(None),
-                Some(Held::Busy) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
     }
 
     /// The record as it is on disk: missing, damaged (torn, or of another schema), or found.
@@ -598,7 +692,9 @@ pub const DEAD_RECHECK: Duration = Duration::from_millis(200);
 
 /// [`Liveness`] of `pid`, as the process `birth` describes when it is known. Without a start
 /// time to compare (an unsupported platform, or a record without one), a running pid counts as
-/// alive: the caller then waits rather than acts.
+/// alive: the caller then waits rather than acts. A pid the system gave to another process since
+/// then counts as alive too, for as long as that process runs: the guard waits on it until its
+/// lifetime ends, and never signals it ([`same_process`] needs a start time).
 pub fn liveness(pid: u32, birth: Option<&BirthIdentity>) -> Liveness {
     if pid == 0 || !running(pid) {
         return Liveness::Dead;
@@ -623,6 +719,89 @@ pub fn confirmed_dead(pid: u32, birth: Option<&BirthIdentity>) -> bool {
     }
     std::thread::sleep(DEAD_RECHECK);
     liveness(pid, birth) == Liveness::Dead
+}
+
+/// Whether two files hold the same bytes, read a piece at a time.
+pub fn same_content(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+
+    let (Ok(mut a), Ok(mut b)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    match (a.metadata(), b.metadata()) {
+        (Ok(left), Ok(right)) if left.len() == right.len() => {}
+        _ => return false,
+    }
+    let (mut left, mut right) = (vec![0_u8; 1 << 16], vec![0_u8; 1 << 16]);
+    loop {
+        let Ok(read) = a.read(&mut left) else {
+            return false;
+        };
+        if read == 0 {
+            return true;
+        }
+        if b.read_exact(&mut right[..read]).is_err() || left[..read] != right[..read] {
+            return false;
+        }
+    }
+}
+
+/// Records that the operator stopped the daemon during update `operation_id`: a file of its own
+/// beside the record, created only if none is there (`O_CREAT|O_EXCL`), holding the operation's
+/// id. It takes no lock, which a rollback may hold for as long as a binary takes to copy, and no
+/// fsync: it is there or not, and a torn write still names no other operation (see
+/// [`stop_marked`]). A marker another operation left is replaced. Best effort: a stop that cannot
+/// be written counts as a crash.
+pub fn mark_stop(paths: &Paths, operation_id: &str) {
+    use std::io::Write;
+
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(paths.stop())
+        {
+            Ok(mut file) => {
+                let _ = file.write_all(operation_id.as_bytes());
+                return;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if stop_marked(paths, operation_id) {
+                    return;
+                }
+                let _ = std::fs::remove_file(paths.stop());
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Whether the operator stopped the daemon during update `operation_id` ([`mark_stop`]). An empty
+/// or torn marker counts: it is there, and names no other operation.
+pub fn stop_marked(paths: &Paths, operation_id: &str) -> bool {
+    match std::fs::read(paths.stop()) {
+        Ok(text) => {
+            let text = String::from_utf8_lossy(&text);
+            let text = text.trim();
+            text == operation_id || operation_id.starts_with(text)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Removes the stop marker, once the update it belongs to is settled, or before a new one.
+pub fn clear_stop(paths: &Paths) {
+    match std::fs::remove_file(paths.stop()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => crate::report::daemon_line(
+            &format!(
+                "engine update: could not remove {}: {error}",
+                paths.stop().display()
+            ),
+            true,
+        ),
+    }
 }
 
 /// Whether `pid` may be signalled as the process `birth` describes: only on a verified match.
@@ -982,6 +1161,75 @@ pub(crate) mod tests {
             guard_launch(&system, shown("KillMode=process\n"), false),
             GuardLaunch::Direct
         );
+    }
+
+    #[test]
+    fn systemd_supervises_only_its_main_process() {
+        let unit = SystemdUnit {
+            name: "iii.service".into(),
+            user: true,
+        };
+        assert_eq!(main_pid_of("KillMode=process\nMainPID=4242\n"), Some(4242));
+        assert_eq!(main_pid_of("KillMode=process\n"), None);
+        assert_eq!(
+            systemd_supervisor(&unit, Some(4242), 4242),
+            (Supervisor::Systemd, None)
+        );
+        // A shell, tmux or nohup started from the service inherits its environment and its
+        // control group, but systemd starts only the main process again.
+        let (supervisor, note) = systemd_supervisor(&unit, Some(17), 4242);
+        assert_eq!(supervisor, Supervisor::None);
+        let note = note.unwrap();
+        assert!(
+            note.contains("iii.service") && note.contains("not its main process"),
+            "{note}"
+        );
+        for unknown in [None, Some(0)] {
+            let (supervisor, note) = systemd_supervisor(&unit, unknown, 4242);
+            assert_eq!(supervisor, Supervisor::None);
+            assert!(note.unwrap().contains("did not say"));
+        }
+    }
+
+    #[test]
+    fn launchd_supervises_only_a_process_it_started() {
+        assert_eq!(
+            launchd_supervisor("dev.iii.engine", Some(1)),
+            (Supervisor::Launchd, None)
+        );
+        for parent in [Some(812), None] {
+            let (supervisor, note) = launchd_supervisor("dev.iii.engine", parent);
+            assert_eq!(supervisor, Supervisor::None);
+            assert!(note.unwrap().contains("dev.iii.engine"));
+        }
+    }
+
+    #[test]
+    fn a_stop_is_marked_while_the_records_lock_is_held() {
+        let state = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(state.path());
+        Locked::acquire(&paths).unwrap().write(&record()).unwrap();
+        // A rollback copying a binary holds the lock: the stop is written all the same, at once.
+        let held = Locked::acquire(&paths).unwrap();
+        let started = std::time::Instant::now();
+        mark_stop(&paths, "op-1");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(stop_marked(&paths, "op-1"));
+        assert!(!stop_marked(&paths, "op-2"), "it names its own update only");
+        drop(held);
+        // Marked again: it stays.
+        mark_stop(&paths, "op-1");
+        assert!(stop_marked(&paths, "op-1"));
+        // One another update left is replaced.
+        mark_stop(&paths, "op-2");
+        assert!(stop_marked(&paths, "op-2") && !stop_marked(&paths, "op-1"));
+        // A torn write names no other update, so it counts.
+        std::fs::write(paths.stop(), "op").unwrap();
+        assert!(stop_marked(&paths, "op-3"));
+        clear_stop(&paths);
+        assert!(!paths.stop().exists());
+        assert!(!stop_marked(&paths, "op-2"));
+        clear_stop(&paths);
     }
 
     #[test]

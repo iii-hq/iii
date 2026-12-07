@@ -13,10 +13,12 @@
 //! with the daemon (`KillMode=control-group`), it runs in a transient scope of its own.
 //!
 //! It acts only on a daemon two looks in a row saw gone ([`DEAD_LOOKS`]), and never starts one a
-//! supervisor runs or its operator stopped: under systemd or launchd it puts the old files back
-//! and ends the update in the record, and the supervisor starts the old binary, or nothing does.
-//! Without a supervisor it starts the old daemon only when no stop was recorded. A `kill -9`
-//! records nothing, so it counts as a crash.
+//! supervisor runs or its operator stopped. Under systemd or launchd it puts the old files back
+//! and leaves the start to the supervisor: a start after a stop ends the update itself and
+//! serves nothing, any other serves the old binary, and with none for a minute the guard ends the
+//! update in the record. Without a supervisor it starts the old daemon only when no stop was
+//! recorded, and ends a stopped one's update at once. A stop is read from the record and from the
+//! marker beside it ([`record::mark_stop`]). A `kill -9` records nothing, so it counts as a crash.
 
 use std::{
     path::{Path, PathBuf},
@@ -38,6 +40,11 @@ const LIFETIME: Duration = Duration::from_secs(30 * 60);
 /// How many looks in a row must see the daemon gone before the guard acts on it: one look that
 /// raced its exit, or could not read it, is no death.
 pub(crate) const DEAD_LOOKS: u32 = 2;
+
+/// Why the guard ends a rolled-back update without starting anything.
+const SETTLE_STOPPED: &str = "the daemon was stopped by its operator: nothing starts it again";
+const SETTLE_SUPERVISED: &str =
+    "its supervisor did not start it again; the guard starts no supervised daemon";
 
 /// The record this process was started to guard, if it was started as the guard.
 pub fn requested() -> Option<PathBuf> {
@@ -138,7 +145,7 @@ pub(crate) fn decide(record: Option<&Record>, operation_id: &str, seen: Seen) ->
         },
         Phase::Restarting | Phase::Verifying if dead_for(grace) => Action::RollBack {
             reason: if stopped {
-                restart::STOPPED_ON_TRIAL.to_string()
+                restart::stop_reason(record).to_string()
             } else {
                 format!("iii {to} stopped before its workers were verified")
             },
@@ -146,12 +153,20 @@ pub(crate) fn decide(record: Option<&Record>, operation_id: &str, seen: Seen) ->
         },
         // The old daemon runs: it ends the update itself.
         Phase::RollingBack if seen.alive => Action::Wait,
-        Phase::RollingBack if stopped && dead_for(Duration::ZERO) => Action::Settle(
-            "the daemon was stopped by its operator: nothing starts it again".to_string(),
-        ),
+        // Stopped with nothing to start it again: ended at once, so a later start serves.
+        Phase::RollingBack if stopped && !supervised && dead_for(Duration::ZERO) => {
+            Action::Settle(SETTLE_STOPPED.to_string())
+        }
+        // A supervisor restarts a daemon that a second stop ended (exit 130 is a failure to
+        // `Restart=on-failure`): that start ends the update itself and serves nothing. Past the
+        // wait none came (an explicit stop): ended here, so a later start serves.
         Phase::RollingBack if supervised && dead_for(limits.supervised_start) => Action::Settle(
-            "its supervisor did not start it again; the guard starts no supervised daemon"
-                .to_string(),
+            if stopped {
+                SETTLE_STOPPED
+            } else {
+                SETTLE_SUPERVISED
+            }
+            .to_string(),
         ),
         Phase::RollingBack if !supervised && !stopped && dead_for(Duration::ZERO) => Action::Start,
         _ => Action::Wait,
@@ -256,6 +271,11 @@ pub fn run(record: &Path) -> i32 {
     };
     loop {
         std::thread::sleep(limits.guard_poll);
+        // Whatever goes wrong below, a guard never outlives its update by long.
+        if started.elapsed() > LIFETIME {
+            log("leaving: past its lifetime");
+            return 1;
+        }
         // Never waits for the lock: a daemon that hangs while it holds it would hold the guard
         // too. While it is held, the guard reads without it, and only stops a daemon that hangs.
         let locked = match Locked::try_existing(&paths) {
@@ -268,9 +288,6 @@ pub fn run(record: &Path) -> i32 {
             }
             Err(error) => {
                 log(&format!("cannot lock the record: {error}"));
-                if started.elapsed() > LIFETIME {
-                    return 1;
-                }
                 continue;
             }
         };
@@ -293,6 +310,10 @@ pub fn run(record: &Path) -> i32 {
                 continue;
             }
         };
+        // A stop marked beside the record counts as one written in it.
+        if let Some(current) = record.as_mut() {
+            note_marked_stop(&paths, current);
+        }
         let look = record.as_ref().map(Record::daemon_liveness);
         let alive = look == Some(Liveness::Alive);
         if look == Some(Liveness::Dead) {
@@ -365,11 +386,15 @@ pub fn run(record: &Path) -> i32 {
                 }
             }
             (Action::Start, Some(record)) => {
-                drop(locked);
+                // Under the lock until it runs, and only if no stop was marked meanwhile.
+                if note_marked_stop(&paths, record) {
+                    continue;
+                }
                 match start(&paths, record) {
                     Ok(pid) => log(&format!("started iii {} again (pid {pid})", record.from)),
                     Err(error) => log(&format!("could not start iii {}: {error}", record.from)),
                 }
+                drop(locked);
                 return 0;
             }
             (Action::Settle(why), Some(record)) => {
@@ -400,6 +425,15 @@ pub fn run(record: &Path) -> i32 {
             }
         }
     }
+}
+
+/// Takes a stop marked beside the record ([`record::mark_stop`]) for one written in it. Whether
+/// one is.
+fn note_marked_stop(paths: &Paths, record: &mut Record) -> bool {
+    if !record.no_restart && record::stop_marked(paths, &record.operation_id) {
+        record.no_restart = true;
+    }
+    record.no_restart
 }
 
 /// The paths of the update `record` names, refusing anything but a compose state record: the
@@ -517,10 +551,19 @@ mod tests {
                         if looks < DEAD_LOOKS {
                             assert_eq!(action, Action::Wait, "{phase:?}, {case}");
                         } else {
-                            assert!(
-                                matches!(&action, Action::RollBack { kill: false, reason }
-                                    if reason.contains("stopped") ),
-                                "{phase:?}, {case}: {action:?}"
+                            // A stop and a crash are told apart, word for word.
+                            let reason = if stopped {
+                                restart::stop_reason(&trial).to_string()
+                            } else {
+                                format!("iii {} stopped before its workers were verified", trial.to)
+                            };
+                            assert_eq!(
+                                action,
+                                Action::RollBack {
+                                    reason,
+                                    kill: false
+                                },
+                                "{phase:?}, {case}"
                             );
                         }
                     }
@@ -528,15 +571,21 @@ mod tests {
                     rolled.no_restart = stopped;
                     let action = decide(Some(&rolled), "op", gone);
                     let expected = match (looks >= DEAD_LOOKS, supervised, stopped) {
-                        (false, _, _) => "wait",
-                        (true, false, false) => "start",
-                        (true, _, _) => "settle",
+                        (false, _, _) => Action::Wait,
+                        (true, false, false) => Action::Start,
+                        (true, _, true) => Action::Settle(SETTLE_STOPPED.to_string()),
+                        (true, true, false) => Action::Settle(SETTLE_SUPERVISED.to_string()),
                     };
-                    match (expected, &action) {
-                        ("wait", Action::Wait) | ("start", Action::Start) => {}
-                        ("settle", Action::Settle(_)) => {}
-                        _ => panic!("after the rollback, {case}: {action:?}, not {expected}"),
-                    }
+                    assert_eq!(action, expected, "after the rollback, {case}");
+                    // Just gone: a supervisor gets its time to start it again, stopped or not;
+                    // with none, a stopped daemon's update ends at once.
+                    let just = decide(Some(&rolled), "op", seen(false, Some((looks, 0))));
+                    let expected = match (looks >= DEAD_LOOKS, supervised, stopped) {
+                        (true, false, true) => Action::Settle(SETTLE_STOPPED.to_string()),
+                        (true, false, false) => Action::Start,
+                        _ => Action::Wait,
+                    };
+                    assert_eq!(just, expected, "just gone after the rollback, {case}");
                     // Seen running: the old daemon ends the update itself.
                     assert_eq!(
                         decide(Some(&rolled), "op", seen(true, None)),
@@ -556,6 +605,20 @@ mod tests {
             decide(Some(&stopped), "op", seen(false, Some((2, 0)))),
             Action::RollBack { reason, .. } if reason == restart::STOPPED_ON_TRIAL
         ));
+        // Stopped before the new binary ever counted a start: said so.
+        let mut early = at(Phase::Restarting, Supervisor::None);
+        early.no_restart = true;
+        assert!(matches!(
+            decide(Some(&early), "op", seen(false, Some((2, 0)))),
+            Action::RollBack { reason, .. } if reason == restart::STOPPED_BEFORE_SWAP
+        ));
+        // A stop marked beside the record, not in it, is one.
+        let state = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(state.path());
+        let mut marked = at(Phase::Verifying, Supervisor::None);
+        assert!(!note_marked_stop(&paths, &mut marked));
+        record::mark_stop(&paths, &marked.operation_id);
+        assert!(note_marked_stop(&paths, &mut marked) && marked.no_restart);
         let crashed = at(Phase::Verifying, Supervisor::None);
         assert!(matches!(
             decide(Some(&crashed), "op", seen(false, Some((2, 0)))),
