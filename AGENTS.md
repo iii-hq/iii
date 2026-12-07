@@ -33,10 +33,19 @@ pnpm dev:docs                     # docs dev server (Mintlify)
 pnpm dev:website                  # website dev server
 
 # Cloud
-iii cloud deploy --config <path>  # deploy to iii Cloud
-iii cloud list                    # list deployments
-iii cloud update <deployment-id>  # update a deployment
-iii cloud delete <deployment-id>  # delete a deployment
+iii cloud login                   # sign in to iii cloud (device code; in CI set III_TOKEN to an API key, iii_...,
+                                  # or in GitHub Actions give the job id-token: write: GitHub's OIDC token)
+iii cloud whoami [--json]         # who is signed in and their teams; with III_TOKEN, what the key is for
+iii cloud logout                  # forget the saved session (~/.iii/cloud.toml)
+iii build [-f <compose>] [--publish]
+                                  # pack path:// containers as bundles; --publish: private registry workers
+                                  # + .iii/cloud/worker-compose.yaml and .lock
+iii cloud deploy [--env <name>] [--dir <path> | --commit <sha>] [--wait [--timeout <dur>]] [--confirm] [--json]
+                                  # sends the folder's code (uploads.create; .gitignore/.iiicloudignore, 100 MB,
+                                  # .iii/cloud/ files in place of their sources) or deploys a commit (--commit),
+                                  # with the CI run; with an API key (III_TOKEN) the key names the environment.
+                                  # Exit: 0 live, 1 failed/canceled/replaced, 2 usage, code refused or key,
+                                  # 3 needs action, 4 --wait timed out
 ```
 
 ## Project Map

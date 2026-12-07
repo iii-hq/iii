@@ -43,8 +43,8 @@ The [install guide](https://iii.dev/docs/install) has all installer options.
 | `iii call <function> key=value` | Call a function on the running engine |
 | `iii call compose::add worker=<name>` | Add a worker from the registry to the project |
 | `iii ps` / `iii kill` | List or stop iii processes on this machine |
-| `iii update` | Update iii and its managed binaries |
-| `iii cloud` | Manage iii Cloud deployments |
+| `iii update` | Update iii |
+| `iii login` / `iii whoami` / `iii cloud deploy` | Sign in to iii cloud and deploy to an environment |
 
 Run `iii --help` or `iii <command> --help` for all flags. The full reference is at [iii.dev/docs](https://iii.dev/docs).
 

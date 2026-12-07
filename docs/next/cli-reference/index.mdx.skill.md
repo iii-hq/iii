@@ -19,21 +19,36 @@ iii [OPTIONS] [COMMAND]
 | ------ | ----------- |
 | `-c, --config <CONFIG>` | Path to the config file [default: config.yaml]. When the file does not exist, `iii` offers to create it with an empty workers list (and creates it without asking in non-interactive sessions) |
 | `-v, --version` | Print version and exit |
-| `--no-update-check` | Disable background update and security advisory checks |
 
 **Subcommands:**
 
 | Command | Description |
 | ------- | ----------- |
+| [`build`](#iii-build) | Build the `path://` containers of a compose file as bundles, and publish them |
 | [`call`](#iii-call) | Call a function on a running iii engine |
-| `cloud` | Manage iii Cloud deployments. Dispatches to the external `iii-cloud` binary, which is temporarily maintained outside this repository; run `iii cloud --help` for its current surface. |
+| [`cloud`](#iii-cloud) | iii cloud: sign in, and deploy (`iii cloud login \| logout \| whoami \| deploy`) |
 | [`compose`](#iii-compose) | Serve worker-compose projects or prepare their registry packages |
 | [`kill`](#iii-kill) | Stop iii processes by engine port, by compose project, or every orphaned worker |
 | [`observe`](#iii-observe) | Observe a function on a running iii engine, printing each call as JSON |
 | [`project`](#iii-project) | Manage iii projects (init, generate-docker) |
 | [`ps`](#iii-ps) | List iii processes on this machine: engines, compose daemons and workers, with the compose project each belongs to |
 | [`registry`](#iii-registry) | Sign in to a worker registry, so Compose can install its private workers |
-| [`update`](#iii-update) | Update iii and managed binaries to their latest versions |
+| [`update`](#iii-update) | Update iii to its latest version |
+
+### `iii build`
+
+Build the `path://` containers of a compose file as bundles, and publish them
+
+Each container's `scripts.build` runs on this machine, then its directory is packed (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and `.iii/`) into `.iii/build/<container>.tar.gz`. With `--publish` the bundles go to the registry as private workers and `.iii/cloud/` gets the compose file and lock `iii cloud deploy` sends.
+
+```text
+iii build [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `-f, --file <COMPOSE>` | The compose file. Default: `worker-compose.yaml` |
+| `--publish` | Publish each bundle as a private registry worker, and write the compose file and lock iii cloud deploys to `.iii/cloud/` |
 
 ### `iii call`
 
@@ -70,6 +85,80 @@ iii call [OPTIONS] [FUNCTION_PATH] [KV]...
 <Note>
   `iii call <function> --help` also queries a running engine for the function's description, request schema and observer args, and says when the function is private (observed, not called). That output depends on which workers are registered and is not part of this page; see [Creating Workers / Functions](../creating-workers/functions#attach-request-and-response-schemas).
 </Note>
+
+### `iii cloud`
+
+iii cloud: sign in, and deploy (`iii cloud login | logout | whoami | deploy`)
+
+```text
+iii cloud <COMMAND>
+```
+
+#### `iii cloud deploy`
+
+Send the folder's code and deploy it to an iii cloud environment, or deploy a commit
+
+Without `--commit`, the code of the folder (`--dir`, else the current one) is sent and deployed: its files but `.git/`, `.iii/` and what its `.gitignore` files or a `.iiicloudignore` at its root (gitignore syntax) leave out, at most 100 MB packed. The compose file and lock `iii build --publish` wrote to `.iii/cloud/` are sent in place of the ones they were built from. With `--commit <sha>`, iii cloud deploys that commit of the project's GitHub repository instead. In a CI, the run that asks (GitHub Actions, GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another) goes with it.
+
+`III_TOKEN` (an API key, `iii_…`) names the environment. In GitHub Actions without it, a job with `permissions: id-token: write` signs in with GitHub's OIDC token, which the environment's GitHub Actions key (created in the console) trusts; `--env` picks one when several environments deploy the branch. Otherwise, sign in with `iii cloud login` and pass `--env`.
+
+Exit codes: 0 live (without `--wait`: created), 1 failed, canceled or replaced, or the API failed, 2 bad usage, code iii cloud can't take, or a credential that is missing, not valid or lacks a permission, 3 needs your action (the console URL is printed), 4 `--wait` timed out.
+
+```text
+iii cloud deploy [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+| `--env <NAME>` | The environment to deploy, by name (`production`, `staging`...). Not needed with an API key: the key is for one environment |
+| `--project <NAME>` | The project, by name. Default: the project of this repository's `origin` remote |
+| `--team <SLUG\|ID>` | The team, by slug or id. Default: your only team |
+| `--dir <PATH>` | The folder to send and deploy: its files but what .gitignore and .iiicloudignore leave out [default: the current folder] |
+| `--commit <SHA>` | Deploy this commit of the project's GitHub repository (7 to 40 hexadecimal characters, on the environment's branch) instead of sending a folder |
+| `--wait` | Follow the deployment, one line per stage, until it is live, fails or needs your action |
+| `--timeout <DURATION>` | How long `--wait` follows the deployment, such as 90s, 30m or 1h30m [default: 30m] |
+| `--confirm` | Approve a plan that creates resources or overrides settings changed in the console |
+| `--json` | Print the result as JSON on stdout (`url`, `deployment`, the code sent as `upload`, and `timed_out` on a timeout); the progress lines go to stderr |
+
+#### `iii cloud login`
+
+Sign in to iii cloud: prints a code to approve in the console
+
+In CI, set `III_TOKEN` to an iii cloud API key (`iii_…`) instead, or, in GitHub Actions, give the job `permissions: id-token: write` to sign in with GitHub's OIDC token. The session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
+
+```text
+iii cloud login [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+
+#### `iii cloud logout`
+
+Sign out of iii cloud: ends the saved session and forgets it
+
+```text
+iii cloud logout [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+
+#### `iii cloud whoami`
+
+Show who is signed in to iii cloud, or what the API key in `III_TOKEN` is for
+
+```text
+iii cloud whoami [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+| `--json` | Print the answer as JSON on stdout; the lines go to stderr |
 
 ### `iii compose`
 
@@ -280,7 +369,7 @@ iii registry whoami [OPTIONS]
 
 ### `iii update`
 
-Update iii and managed binaries to their latest versions
+Update iii to its latest version
 
 ```text
 iii update [OPTIONS] [COMMAND]
@@ -288,7 +377,7 @@ iii update [OPTIONS] [COMMAND]
 
 | Argument | Description |
 | -------- | ----------- |
-| `[COMMAND]` | Specific command or binary to update (e.g., "cloud", "self"). Use "self" or "iii" to update only iii. If omitted, updates iii and all installed binaries |
+| `[COMMAND]` | What to update: "self" or "iii". Omitted, iii is updated |
 
 | Option | Description |
 | ------ | ----------- |

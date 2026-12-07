@@ -129,6 +129,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 rusqlite = { version = "0.41.1", features = ["bundled", "hooks"] }
 schemars = "0.8"
 serde_yaml = "0.9"
+toml = "1"
 url = { workspace = true }
 
 anyhow = "1.0.100"
@@ -142,7 +143,7 @@ arc-swap = "1"
 iii-filter = { workspace = true }
 indexmap = { version = "2", features = ["serde"] }
 redis = { version = "1.0.1", features = ["tokio-comp", "connection-manager"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
 async-trait = "0.1.89"
 colored = "3.0.0"
 once_cell = "1.21.3"
@@ -163,7 +164,7 @@ jsonschema = { version = "0.47", default-features = false }
 inventory = "0.3"
 rand = "0.8"
 rkyv = "0.8.12"
-nix = { version = "0.30.1", features = ["signal", "process", "term"] }
+nix = { version = "0.30.1", features = ["signal", "process", "term", "hostname"] }
 libc = "0.2"
 winapi = { version = "0.3.9", features = ["minwindef", "wincon", "winbase", "consoleapi", "handleapi"] }
 dirs = "6"
@@ -177,6 +178,10 @@ indicatif = "0.18"
 semver = { version = "1", features = ["serde"] }
 flate2 = "1"
 tar = "0.4"
+# `iii cloud deploy`: the .gitignore rules of the folder it sends (ripgrep's matcher), and the
+# archive sent again without a copy.
+ignore = "0.4"
+bytes = "1"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 thiserror = "2"
 tokio-tungstenite = "0.28"
