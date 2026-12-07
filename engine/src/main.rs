@@ -172,8 +172,10 @@ enum Commands {
     /// observation is printed (exit 0; 124 when `--timeout-ms` ran out first).
     /// These timeout codes apply once the engine was reached. An engine that
     /// cannot be reached exits 1, also when `--timeout-ms` runs out first. An
-    /// observer the engine refuses, such as one with an invalid filter, exits
-    /// 1. The observer is removed on every way out.
+    /// observer the engine refuses, such as one with an invalid filter,
+    /// exits 1. The observer is removed on every way out. On the way out,
+    /// lines already observed are still written for up to 2 s. A reader that
+    /// stopped reading can lose them, and the last line can be cut off.
     ///
     /// `iii observe state::on-changed --filter '{"input.scope":{"$eq":"run"}}'`
     /// prints each change of a state scope.
