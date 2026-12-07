@@ -521,37 +521,41 @@ iii call compose::engine-update version=0.28.1 operation_id=engine-1
 iii call compose::operation operation_id=engine-1
 ```
 
+`version` is a version, such as `0.28.1` or `v0.28.1`; anything else is `ENGINE_VERSION_NOT_FOUND`.
+Without it, `compose::engine-check` offers the latest stable release, and only when it is newer than
+the running one. An older release is installed only when you name it, and only from 0.28.0 on.
+
 `compose::engine-check` answers:
 
-| Field              | Description                                                                                                             |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| `current`          | The version this daemon runs.                                                                                           |
-| `target`           | The latest stable release, or the one `version` names.                                                                  |
-| `up_to_date`       | Nothing newer to install.                                                                                               |
-| `can_update`       | Whether `compose::engine-update` would accept `target` here.                                                            |
-| `reason`           | Why not, in one sentence; `null` when it can.                                                                           |
-| `release_url`      | The release's page.                                                                                                     |
-| `managed`          | Whether this daemon can replace and restart its engine.                                                                 |
-| `unmanaged_reason` | Why not, in one sentence; `null` when it can.                                                                           |
-| `manual_command`   | How to update by hand: `iii update` for `~/.local/bin/iii`, `brew upgrade iii` for Homebrew, `null` for any other path. |
-| `exe_path`         | Where the running `iii` binary is.                                                                                      |
-| `workers`          | Every declared worker, with its `key`, `name`, `version`, `requested` selector, and `status` on `target`.               |
+| Field              | Description                                                                                                                                           |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `current`          | The version this daemon runs.                                                                                                                         |
+| `target`           | The latest stable release, or the one `version` names.                                                                                                |
+| `up_to_date`       | Nothing newer to install.                                                                                                                             |
+| `can_update`       | Whether `compose::engine-update` would accept `target` here.                                                                                          |
+| `reason`           | Why not, in one sentence; `null` when it can.                                                                                                         |
+| `release_url`      | The release's page.                                                                                                                                   |
+| `managed`          | Whether this daemon can replace and restart its engine.                                                                                               |
+| `unmanaged_reason` | Why not, in one sentence; `null` when it can.                                                                                                         |
+| `manual_command`   | How to update by hand: `iii update` for `~/.local/bin/iii`, `brew upgrade iii` for Homebrew, `null` for any other path.                               |
+| `exe_path`         | Where the running `iii` binary is.                                                                                                                    |
+| `workers`          | Every declared worker, with its `key`, `name`, `version`, `requested` selector, and `status` on `target`. Empty when the compose file does not exist. |
 
-| Worker `status` | Meaning                                                                                                                                              |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `compatible`    | Its locked version runs on `target`.                                                                                                                 |
-| `update`        | It does not, but `target_version`, within the selector the file declares, does. An engine update moves it.                                           |
-| `incompatible`  | No version within its selector runs on `target`. An engine update leaves it as it is, warns about it, and does not wait for it: it may stop working. |
-| `unknown`       | A `path://` worker, or the registry could not say. `message` says which.                                                                             |
+| Worker `status` | Meaning                                                                                                                                                                                                                                 |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compatible`    | Its locked version runs on `target`.                                                                                                                                                                                                    |
+| `update`        | Its locked version does not, but a newer version within the selector the file declares, `target_version`, does. An engine update moves it.                                                                                              |
+| `incompatible`  | The registry answers that no version within its selector runs on `target`, or only an older one does: a worker never moves backwards. An engine update leaves it as it is and warns about it: it may stop working.                      |
+| `unknown`       | A `path://` worker, a worker without a locked version, or one the registry could not answer for (unreachable, or any other error). `message` says which. An engine update leaves it as it is, and still waits for it if it was `ready`. |
 
 `compose::engine-update` takes:
 
-| Field          | Description                                                                                                                                  |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`      | The release to install, as `compose::engine-check` named it in `target`.                                                                     |
-| `operation_id` | Optional, as for any operation.                                                                                                              |
-| `workers`      | Optional specs to move with the engine. By default, every `update` worker of a fresh check, by name, so each keeps the selector it declares. |
-| `file`         | Optional. Only the file whose engine this daemon manages.                                                                                    |
+| Field          | Description                                                                                                                                                                               |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`      | The release to install, as `compose::engine-check` named it in `target`.                                                                                                                  |
+| `operation_id` | Optional, as for any operation.                                                                                                                                                           |
+| `workers`      | Optional list of specs to move with the engine. By default, every `update` worker of a fresh check, by name, so each keeps the selector it declares. There is no singular `worker` field. |
+| `file`         | Optional. Only the file whose engine this daemon manages, by any path that leads to it, a symlink included.                                                                               |
 
 It answers `{ operation_id, status: "accepted", requested }` at once, and goes on through these
 phases:
@@ -560,46 +564,85 @@ phases:
    `incompatible` worker, and each other project the daemon holds: only the `--up` project comes
    back after the restart.
 2. `downloading`, with `container` set to `iii`: the release archive's bytes.
-3. `verifying-download`: the archive's SHA-256 against the release's `.sha256`, then `iii --version`
-   of the new binary.
+3. `verifying-download`: the archive's SHA-256 against the release's `.sha256`. Then the new binary
+   runs twice, before anything stops: `iii --version` must name the release, and a self-test with
+   the daemon's own command line must read the project as a start does, without binding a port or
+   starting anything. A binary that fails either ends the update `failed`, with nothing changed.
 4. `updating`: the workers that need a new version are downloaded and installed for the new engine,
    each ending in `updated` with `Prepared for iii <target>`. Nothing restarts yet.
-5. `restarting`: the new file and lock are written, the project and its engine stop, the binary is
-   replaced in place, and the daemon starts again on it under the same process id.
-6. `verifying`: the new daemon starts the project and waits up to 120 seconds for every worker that
-   was `ready` before the update and is not `incompatible`, with a `ready` event as each one
-   connects. A worker that was already failed or stopped is not waited for.
+5. `restarting`: a guard process starts from the saved binary, apart from the daemon; nothing is
+   replaced unless it runs. Then the new file and lock are written, the project and its engine stop,
+   the binary is replaced in place, and the daemon starts again on it under the same process id.
+6. `verifying`: the new daemon brings the project up, then waits up to 120 seconds for every worker
+   that was `ready` before the update and is not `incompatible`, with a `ready` event as each one
+   connects. The 120 seconds start once the project is up; bringing it up may take up to 15 minutes.
+   A worker that exits with code 0 after it was ready passes, with a `stopped` event. One that
+   fails, or is not ready in time, fails the update. A worker that was already failed or stopped is
+   not waited for.
 7. `complete`: `succeeded`, with `results` `{ engine: { from, to }, workers: [{ key, from, to }] }`.
 
-The operation outlives the restart: `compose::operation` answers for it under the same
-`operation_id`, and its events go on with the next `sequence`. Reconnect and read it again. A
-finished update still answers for 24 hours, across later restarts too.
+#### Following the update across the restart
+
+The operation outlives the restart, and a rollback restarts the daemon once more. Each restart drops
+the engine's connections, and the events sent while a client was away are not sent again. To follow
+the update, after each restart a client:
+
+1. Connects again, until the engine answers.
+2. Observes `compose::on-operation-progress` again, in the daemon's namespace, filtered on
+   `input.operation_id`.
+3. Reads `compose::operation` once. `status`, `last_sequence`, and `last_event` say where the
+   operation is; the events that follow have a higher `sequence` and come through the observer, not
+   always in that order: sort them by `sequence`. Once `status` is no longer `running`, `last_event`
+   is the terminal event.
+
+A finished update still answers for 24 hours, across later restarts too.
+
+#### Rollback
 
 If the new binary does not start, stops before its workers are verified, or a worker it waits for
 fails or does not connect in time, the daemon puts the old binary, file, and lock back and starts on
 them. The operation then sends `rolling-back` and ends `failed`, with the detail
-`rolled back to <from>: <reason>` and an empty `results.workers`. A small guard process, started
-from the saved binary, rolls back a new binary that dies before it starts or hangs, and starts the
-old daemon itself when nothing else will.
+`rolled back to <from>: <reason>` and an empty `results.workers`.
+
+The guard rolls back a new binary that dies before it can, and stops one that hangs: one that does
+not start within 90 seconds, does not verify its workers in time, takes more than 15 minutes to
+bring its project up, or stops reporting progress for 60 seconds while it does. It stops a process
+only while it is still the daemon it watches, by its process id and start time. When nothing else
+will, it starts the old daemon itself.
+
+An unproven binary never stays, and nothing starts a daemon its operator stopped. A stop, by a
+signal or `compose::stop`, before the new engine verified its workers puts the old binary, file, and
+lock back, ends the update `failed` with
+`rolled back to <from>: the engine was stopped while the update was being checked`, and the daemon
+exits. Neither it nor the guard starts it again. A stop before the restart ends the update the same
+way, with `the engine was stopped before the update restarted it`.
 
 While the update runs, other project changes (`compose::add`, `update`, `remove`, `up`, `down`,
-`restart`, and `build`) are refused with `ENGINE_UPDATE_RUNNING`.
+`restart`, and `build`) are refused with `ENGINE_UPDATE_RUNNING`, and so is a second daemon started
+for the same project. If the update's record (`engine-update.json`, in the project's state
+directory) cannot be read, the next start does not take it for no update: it puts the saved binary,
+file, and lock back, and ends the update `failed` with
+`rolled back to <from>: the update's record was damaged`.
 
-| Error                        | Meaning                                                                                                                                                                |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ENGINE_NOT_MANAGED`         | This daemon cannot replace its engine: it did not start it, Homebrew or Nix installed `iii`, its directory is not writable, or the host runs Windows. Nothing changed. |
-| `ENGINE_UP_TO_DATE`          | The daemon already runs that release.                                                                                                                                  |
-| `ENGINE_VERSION_NOT_FOUND`   | No release has that version.                                                                                                                                           |
-| `ENGINE_VERSION_UNSUPPORTED` | The release is older than the first that can update itself (0.28.0), so it could not finish the update after the restart.                                              |
-| `ENGINE_RELEASE_UNAVAILABLE` | The releases could not be reached, or the release has no build with a checksum for this machine.                                                                       |
-| `MUTATION_IN_PROGRESS`       | Another change to a project is running.                                                                                                                                |
-| `ENGINE_UPDATE_RUNNING`      | An engine update is already running.                                                                                                                                   |
+| Error                        | Meaning                                                                                                                                                                                                                                                                                                                  |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ENGINE_NOT_MANAGED`         | This daemon cannot replace its engine: it did not start it; Homebrew, Nix, or a system package (`/usr/bin`) installed `iii`; its directory is not writable; `iii` was replaced on disk since the daemon started (restart it first); its systemd service would stop the guard; or the host runs Windows. Nothing changed. |
+| `ENGINE_UP_TO_DATE`          | The daemon already runs that release.                                                                                                                                                                                                                                                                                    |
+| `ENGINE_VERSION_NOT_FOUND`   | No release has that version, or it is not a version.                                                                                                                                                                                                                                                                     |
+| `ENGINE_VERSION_UNSUPPORTED` | The release is older than the first that can update itself (0.28.0), so it could not finish the update after the restart.                                                                                                                                                                                                |
+| `ENGINE_RELEASE_UNAVAILABLE` | The releases could not be reached, or the release has no build with a checksum for this machine.                                                                                                                                                                                                                         |
+| `ENGINE_UPDATE_FAILED`       | The update ended before it restarted anything: the new binary failed its checks, the guard did not start, or a file could not be written. The daemon runs on as it was.                                                                                                                                                  |
+| `MUTATION_IN_PROGRESS`       | Another change to a project is running.                                                                                                                                                                                                                                                                                  |
+| `ENGINE_UPDATE_RUNNING`      | An engine update is already running, or another daemon is updating this project's engine.                                                                                                                                                                                                                                |
 
 <Note>
-  Under systemd, give the unit `KillMode=process`, so that a crash of the new binary does not also
-  stop the guard. Without it, a new binary that keeps crashing still rolls back by itself on its
-  fourth start. Releases are looked up at `III_RELEASE_API_URL` instead of `https://api.github.com`
-  when it is set, as `iii update` does.
+  Under systemd, the guard must outlive the daemon's service. With `KillMode=process` it does. With
+  another `KillMode`, the daemon starts the guard in a scope of its own with `systemd-run --scope`,
+  which a user unit can always do and a system unit only as root. When it cannot,
+  `compose::engine-check` answers `can_update: false`, with a reason that names the unit: add
+  `KillMode=process` to its `[Service]` section, run `systemctl daemon-reload` (with `--user` for a
+  user unit), and restart it. Under a supervisor, a new binary that keeps crashing rolls back by
+  itself on its fourth start.
 </Note>
 
 ### Building workers
