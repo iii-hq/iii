@@ -218,6 +218,9 @@ reconnect, `compose::operation operation_id=<id>` answers the operation's `statu
 | `warning`                                                                      | Something to look at that does not fail the operation, such as an alias.                                                                                                                                                                                                                                                  |
 | `complete`                                                                     | The terminal event: `compose::operation` then reports `succeeded`, `failed`, or `cancelled`.                                                                                                                                                                                                                              |
 
+Each event is a call of its own, so events can arrive out of order: sort them by `sequence`. The
+terminal event is final: a non-terminal event that arrives after it does not reopen the operation.
+
 ### Starting a project
 
 ```bash
