@@ -37,7 +37,7 @@ pub struct ObserveArgs {
     pub args: Option<Value>,
 
     /// Which calls are printed, a JSON object of explicit operators on the
-    /// call's `input`, `output`, `error`, `caller` and `metadata`
+    /// call's `input`, `output`, `caller` and `metadata`
     /// (`--filter '{"input.scope":{"$eq":"run"}}'`). Omit to print every call.
     #[arg(long, value_name = "JSON", value_parser = json_object)]
     pub filter: Option<Value>,
@@ -47,8 +47,8 @@ pub struct ObserveArgs {
     pub once: bool,
 
     /// Stop after this many milliseconds. Without `--once` that is a normal
-    /// end (exit 0); with `--once` and no observation yet it exits 124. An
-    /// engine not reached by then exits 1.
+    /// end (exit 0); with `--once` and no observation written by the end it
+    /// exits 124. An engine not reached by then exits 1.
     #[arg(long, value_name = "MS")]
     pub timeout_ms: Option<u64>,
 

@@ -238,9 +238,11 @@ iii kill [OPTIONS] <--port <PORT>|--compose [<PATH>]|--orphans>
 
 Observe a function on a running iii engine, printing each call as JSON
 
-Every successful call of FUNCTION_PATH that `--filter` matches is printed to stdout as one line of compact JSON, the observation as the engine delivers it: the call's input, output and caller, its ids and timings. Each line is flushed at once, and messages go to stderr, so a pipe reads observations only. While no worker hosts the function, the command says so on stderr and waits for one to register it.
+The engine delivers an observation for each successful call of FUNCTION_PATH that `--filter` matches. Each delivered observation is printed to stdout as one line of compact JSON: the call's input, output and caller, its ids and timings. Each line is flushed at once, and messages go to stderr, so a pipe reads observations only. While no worker hosts the function, the command says so on stderr and waits for one to register it.
 
-It runs until Ctrl+C or SIGTERM (exit 128 plus the signal's number), until `--timeout-ms` runs out (exit 0), or with `--once` until the first observation is printed (exit 0; 124 when `--timeout-ms` ran out first). These timeout codes apply once the engine was reached. An engine that cannot be reached exits 1, also when `--timeout-ms` runs out first. An observer the engine refuses, such as one with an invalid filter, exits 1. The observer is removed on every way out. On the way out, lines already observed are still written for up to 2 s. A reader that stopped reading can lose them, and the last line can be cut off.
+Delivery is best effort. When stdout is not read fast enough, an observation that waits 10 s for room is dropped, and the command says so once on stderr. Under load the engine can drop observations too.
+
+It runs until Ctrl+C or SIGTERM (exit 128 plus the signal's number), until `--timeout-ms` runs out (exit 0), or with `--once` until the first observation is printed (exit 0). With `--once`, it exits 124 when `--timeout-ms` ran out and no observation was written before the command ended. These timeout codes apply once the engine was reached. An engine that cannot be reached exits 1, also when `--timeout-ms` runs out first. An observer the engine refuses, such as one with an invalid filter, exits 1. The observer is removed on every way out. On the way out, lines already observed are still written for up to 2 s. A reader that stopped reading can lose them, and the last line can be cut off.
 
 `iii observe state::on-changed --filter '{"input.scope":{"$eq":"run"}}'` prints each change of a state scope.
 
@@ -257,9 +259,9 @@ iii observe [OPTIONS] <FUNCTION_PATH>
 | Option | Description |
 | ------ | ----------- |
 | `--args <JSON>` | Observer args, a JSON object for the worker that hosts the function (`--args '{"expression":"0 */5 * * * * *"}'` for `cron::on-tick`). `iii call <FUNCTION_PATH> --help` lists what the function takes |
-| `--filter <JSON>` | Which calls are printed, a JSON object of explicit operators on the call's `input`, `output`, `error`, `caller` and `metadata` (`--filter '{"input.scope":{"$eq":"run"}}'`). Omit to print every call |
+| `--filter <JSON>` | Which calls are printed, a JSON object of explicit operators on the call's `input`, `output`, `caller` and `metadata` (`--filter '{"input.scope":{"$eq":"run"}}'`). Omit to print every call |
 | `--once` | Exit 0 once the first observation is printed |
-| `--timeout-ms <MS>` | Stop after this many milliseconds. Without `--once` that is a normal end (exit 0); with `--once` and no observation yet it exits 124. An engine not reached by then exits 1 |
+| `--timeout-ms <MS>` | Stop after this many milliseconds. Without `--once` that is a normal end (exit 0); with `--once` and no observation written by the end it exits 124. An engine not reached by then exits 1 |
 | `--engine <URL>` | Engine WebSocket address (`ws://host:port`). Overrides `III_URL` and the working directory's compose file. The local default is used when none of them supplies a URL. Encrypted (`wss://`) connections are not supported |
 | `-n, --namespace <NS>` | Namespace the function is hosted in. Omit for the engine's `default` namespace, also in a process with `III_NAMESPACE` set, as `iii call` resolves |
 

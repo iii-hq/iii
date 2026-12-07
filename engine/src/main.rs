@@ -161,17 +161,23 @@ enum Commands {
 
     /// Observe a function on a running iii engine, printing each call as JSON
     ///
-    /// Every successful call of FUNCTION_PATH that `--filter` matches is
-    /// printed to stdout as one line of compact JSON, the observation as the
-    /// engine delivers it: the call's input, output and caller, its ids and
-    /// timings. Each line is flushed at once, and messages go to stderr, so a
-    /// pipe reads observations only. While no worker hosts the function, the
-    /// command says so on stderr and waits for one to register it.
+    /// The engine delivers an observation for each successful call of
+    /// FUNCTION_PATH that `--filter` matches. Each delivered observation is
+    /// printed to stdout as one line of compact JSON: the call's input, output
+    /// and caller, its ids and timings. Each line is flushed at once, and
+    /// messages go to stderr, so a pipe reads observations only. While no
+    /// worker hosts the function, the command says so on stderr and waits for
+    /// one to register it.
+    ///
+    /// Delivery is best effort. When stdout is not read fast enough, an
+    /// observation that waits 10 s for room is dropped, and the command says so
+    /// once on stderr. Under load the engine can drop observations too.
     ///
     /// It runs until Ctrl+C or SIGTERM (exit 128 plus the signal's number),
     /// until `--timeout-ms` runs out (exit 0), or with `--once` until the first
-    /// observation is printed (exit 0; 124 when `--timeout-ms` ran out first).
-    /// These timeout codes apply once the engine was reached. An engine that
+    /// observation is printed (exit 0). With `--once`, it exits 124 when
+    /// `--timeout-ms` ran out and no observation was written before the command
+    /// ended. These timeout codes apply once the engine was reached. An engine that
     /// cannot be reached exits 1, also when `--timeout-ms` runs out first. An
     /// observer the engine refuses, such as one with an invalid filter,
     /// exits 1. The observer is removed on every way out. On the way out,
