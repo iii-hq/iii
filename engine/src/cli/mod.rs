@@ -7,6 +7,7 @@
 pub mod build;
 pub mod cloud;
 pub mod download;
+pub mod engine_release;
 pub mod error;
 pub mod gen_docs;
 pub mod github;

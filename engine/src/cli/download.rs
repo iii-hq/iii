@@ -83,8 +83,29 @@ async fn download_with_progress(
     Ok(bytes)
 }
 
+/// Downloads `url` into memory without drawing anything, telling `progress` the bytes received so
+/// far and the length the server announced, if any. The engine update of `iii compose` reports
+/// them as operation events.
+pub async fn download_reporting(
+    client: &reqwest::Client,
+    url: &str,
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<Vec<u8>, DownloadError> {
+    let response = client.get(url).send().await?.error_for_status()?;
+    let total = response.content_length();
+    progress(0, total);
+    let capacity = total.unwrap_or_default().min(256 * 1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        bytes.extend_from_slice(&chunk?);
+        progress(bytes.len() as u64, total);
+    }
+    Ok(bytes)
+}
+
 /// Verify SHA256 checksum against a sidecar file.
-async fn verify_checksum(
+pub async fn verify_checksum(
     client: &reqwest::Client,
     checksum_url: &str,
     data: &[u8],
@@ -119,7 +140,7 @@ async fn verify_checksum(
 }
 
 /// Extract a binary from a tar.gz archive.
-fn extract_binary(binary_name: &str, archive_bytes: &[u8]) -> Result<Vec<u8>, ExtractError> {
+pub fn extract_binary(binary_name: &str, archive_bytes: &[u8]) -> Result<Vec<u8>, ExtractError> {
     #[cfg(not(target_os = "windows"))]
     {
         extract_from_targz(binary_name, archive_bytes)

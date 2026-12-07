@@ -36,6 +36,31 @@ type: "reference"
   is retried. An artifact already in the package cache sends none. See
   [Following an operation](/next/using-iii/compose#following-an-operation).
 
+  ## Compose updates its own engine
+
+  `compose::engine-check` tells what the latest stable `iii` release, or the one `version` names,
+  would change: whether this daemon can install it, and whether each worker runs on it, needs a
+  newer version, or has none that does. `compose::engine-update version=<v>` downloads that release,
+  checks its SHA-256 and its `--version`, prepares the workers that need a newer version, then
+  replaces the `iii` binary in place and restarts the daemon on it under the same process id. The
+  operation goes on after the restart with `verifying` until every worker that was `ready` before
+  connects again, and `compose::operation` answers for it across the restart. See
+  [Updating the engine](/next/using-iii/compose#updating-the-engine).
+
+  - When the new binary does not start, stops, or a worker it waits for fails or does not connect
+    within 120 seconds, the daemon puts the old binary, `worker-compose.yaml`, and its lock back,
+    and the operation ends `failed` with `rolled back to <from>: <reason>`. A guard process started
+    from the saved binary covers a new binary that dies before it starts or hangs.
+  - Only a daemon that started its engine updates it. A binary installed by Homebrew or Nix, or in a
+    directory the user cannot write, answers `ENGINE_NOT_MANAGED` with the command to run instead.
+    Releases before 0.28.0 cannot finish an update, so they are refused with
+    `ENGINE_VERSION_UNSUPPORTED`.
+  - While the update runs, other project changes are refused with `ENGINE_UPDATE_RUNNING`.
+  - Under systemd, give the unit `KillMode=process` so that the guard outlives a crash of the new
+    binary.
+  - `III_RELEASE_API_URL` replaces `https://api.github.com` for release lookups, in `iii update`
+    too. The GitHub token is sent only to GitHub.
+
   ## `iii call` draws for its terminal
 
   - When a stream is bound, a request field marked `x-iii-terminal` gets what `iii call` knows of

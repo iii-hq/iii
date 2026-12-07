@@ -316,20 +316,53 @@ pub struct Operation {
     subscribers: Mutex<Subscribers>,
 }
 
+/// Where an operation a previous process of this daemon ran picks up after the restart: an
+/// engine update outlives the binary that started it.
+#[derive(Debug, Clone)]
+pub struct Resumed {
+    pub phase: String,
+    pub requested: usize,
+    pub total: usize,
+    pub completed: usize,
+    /// The last event sent before the restart: the next one follows it.
+    pub last_sequence: u64,
+    /// How long ago the operation was accepted.
+    pub elapsed: Duration,
+    /// The last event sent before the restart, which `compose::operation` shows until the next.
+    pub last_event: Option<ProgressEvent>,
+}
+
 impl Operation {
     fn new(id: String, requested: usize, emitter: ProgressEmitter) -> Arc<Self> {
-        let (cancel, _) = watch::channel(false);
-        Arc::new(Self {
+        Self::resumed(
             id,
-            began: Instant::now(),
-            state: RwLock::new(State {
-                status: OperationStatus::Running,
+            Resumed {
                 phase: "accepted".into(),
                 requested,
                 total: 0,
                 completed: 0,
-                sequence: 0,
+                last_sequence: 0,
+                elapsed: Duration::ZERO,
                 last_event: None,
+            },
+            emitter,
+        )
+    }
+
+    fn resumed(id: String, from: Resumed, emitter: ProgressEmitter) -> Arc<Self> {
+        let (cancel, _) = watch::channel(false);
+        let now = Instant::now();
+        Arc::new(Self {
+            id,
+            began: now.checked_sub(from.elapsed).unwrap_or(now),
+            state: RwLock::new(State {
+                status: OperationStatus::Running,
+                phase: from.phase,
+                requested: from.requested,
+                total: from.total,
+                completed: from.completed,
+                sequence: from.last_sequence,
+                last_event: from.last_event,
                 warnings: BTreeSet::new(),
                 results: None,
             }),
@@ -337,6 +370,11 @@ impl Operation {
             emitter,
             subscribers: Mutex::new(Subscribers::default()),
         })
+    }
+
+    /// How long ago the operation was accepted.
+    pub fn elapsed(&self) -> Duration {
+        self.began.elapsed()
     }
     pub fn id(&self) -> &str {
         &self.id
@@ -507,29 +545,47 @@ impl Operation {
         detail: impl Into<String>,
         results: Option<serde_json::Value>,
     ) {
-        let event = {
-            let mut state = self.state.write().await;
-            state.status = status;
-            state.results.clone_from(&results);
-            state.phase = "complete".into();
-            state.sequence += 1;
-            let event = ProgressEvent {
-                sequence: state.sequence,
-                operation_id: self.id.clone(),
-                container: None,
-                phase: "complete".into(),
-                detail: detail.into(),
-                current: Some(state.completed as u64),
-                total: Some(state.total as u64),
-                elapsed_ms: self.began.elapsed().as_millis() as u64,
-                terminal: true,
-                results,
-            };
-            state.last_event = Some(event.clone());
-            self.deliver(&event);
-            event
-        };
+        let event = self.end(status, detail.into(), results).await;
         self.emitter.publish(&event).await;
+    }
+
+    /// Ends the operation as a previous process of this daemon already did, without sending
+    /// the terminal event again: `compose::operation` answers for it, and nobody hears it twice.
+    pub(crate) async fn settle(
+        &self,
+        status: OperationStatus,
+        detail: impl Into<String>,
+        results: Option<serde_json::Value>,
+    ) {
+        let _ = self.end(status, detail.into(), results).await;
+    }
+
+    async fn end(
+        &self,
+        status: OperationStatus,
+        detail: String,
+        results: Option<serde_json::Value>,
+    ) -> ProgressEvent {
+        let mut state = self.state.write().await;
+        state.status = status;
+        state.results.clone_from(&results);
+        state.phase = "complete".into();
+        state.sequence += 1;
+        let event = ProgressEvent {
+            sequence: state.sequence,
+            operation_id: self.id.clone(),
+            container: None,
+            phase: "complete".into(),
+            detail,
+            current: Some(state.completed as u64),
+            total: Some(state.total as u64),
+            elapsed_ms: self.began.elapsed().as_millis() as u64,
+            terminal: true,
+            results,
+        };
+        state.last_event = Some(event.clone());
+        self.deliver(&event);
+        event
     }
     pub async fn snapshot(&self) -> OperationSnapshot {
         let s = self.state.read().await;
@@ -599,6 +655,20 @@ impl OperationManager {
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, Arc::downgrade(&op));
         Ok(op)
+    }
+    /// Takes up operation `id` where a previous process of this daemon left it, under the same
+    /// id: `compose::operation` answers for it, and its events continue its sequence.
+    pub async fn resume(&self, id: String, from: Resumed) -> Arc<Operation> {
+        let op = Operation::resumed(id.clone(), from, self.emitter.clone());
+        self.operations
+            .write()
+            .await
+            .insert(id.clone(), Arc::clone(&op));
+        active_operations()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, Arc::downgrade(&op));
+        op
     }
     pub async fn get(&self, id: &str) -> Option<Arc<Operation>> {
         self.operations.read().await.get(id).cloned()

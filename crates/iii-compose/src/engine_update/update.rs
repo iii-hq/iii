@@ -1,0 +1,503 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! `compose::engine-update` on the engine it replaces: everything up to the restart.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use super::{
+    ENGINE_CONTAINER, Management, RESTART_TIMEOUT, ReleaseAsset, WorkerStatus,
+    check::{lookup, project_file, unavailable, workers_on},
+    current_version, phase,
+    record::{self, Locked, Paths, Phase, Record, Supervisor, WorkerMove},
+    refusal, release,
+    restart::{self, RestartPlan},
+};
+use crate::{
+    daemon::Daemon,
+    error::{ComposeError, Result},
+    operation::{Operation, OperationStatus},
+};
+
+/// An engine update the daemon accepted: the release is there, this daemon can install it, and
+/// it holds every project's mutation lock. Dropped, it lets other operations run again.
+pub(crate) struct Accepted {
+    daemon: Arc<Daemon>,
+    owner: PathBuf,
+    from: String,
+    to: String,
+    archive: ReleaseAsset,
+    checksum: ReleaseAsset,
+    exe_path: PathBuf,
+    argv: Vec<String>,
+    /// What the update moves: the `update` rows of a fresh check, or what the caller named.
+    workers: Vec<String>,
+    /// Workers no version of which runs on the target: left as they are, never verified.
+    incompatible: BTreeMap<String, Option<String>>,
+    _mutations: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        self.daemon.set_engine_update_running(false);
+    }
+}
+
+impl Accepted {
+    /// How many workers the update moves, for the accepted outcome.
+    pub fn requested(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub fn detail(&self) -> String {
+        format!("updating iii {} to {}", self.from, self.to)
+    }
+}
+
+/// Checks everything the update needs before it is accepted: each refusal leaves the daemon as
+/// it was.
+pub(crate) async fn accept(
+    daemon: &Arc<Daemon>,
+    file: Option<&Path>,
+    version: &str,
+    workers: Option<Vec<String>>,
+) -> Result<Accepted> {
+    let management = Management::of(daemon);
+    if let Some(reason) = management.unmanaged {
+        return Err(ComposeError::EngineNotManaged { reason });
+    }
+    let Some(exe_path) = management.exe_path else {
+        return Err(ComposeError::EngineNotManaged {
+            reason: "This daemon cannot tell where its iii binary is.".to_string(),
+        });
+    };
+    let owner = project_file(daemon, file).await?;
+    if let Some(file) = file {
+        let named = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let owned = owner.canonicalize().unwrap_or_else(|_| owner.clone());
+        if named != owned {
+            return Err(ComposeError::EngineNotManaged {
+                reason: format!(
+                    "This daemon's engine belongs to {}; name that file, or none.",
+                    owned.display()
+                ),
+            });
+        }
+    }
+    let Some(argv) = std::env::args_os()
+        .map(|arg| arg.into_string().ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Err(ComposeError::EngineNotManaged {
+            reason: "This daemon's command line is not text, so it cannot be started again."
+                .to_string(),
+        });
+    };
+
+    let release = lookup(Some(version)).await?;
+    let from = current_version();
+    if let Some(refused) = refusal(&from, &release.version, true) {
+        return Err(refused);
+    }
+    let (Some(archive), Some(checksum)) = (release.archive, release.checksum) else {
+        return Err(ComposeError::EngineReleaseUnavailable {
+            reason: format!(
+                "iii {} has no build with a checksum for this machine",
+                release.version
+            ),
+        });
+    };
+
+    if !daemon.set_engine_update_running(true) {
+        return Err(ComposeError::EngineUpdateRunning);
+    }
+    // From here a refusal must clear the flag again: `Accepted` does it when dropped.
+    let mutations = match daemon.try_lock_every_mutation(&owner).await {
+        Ok(mutations) => mutations,
+        Err(error) => {
+            daemon.set_engine_update_running(false);
+            return Err(error);
+        }
+    };
+    let mut accepted = Accepted {
+        daemon: Arc::clone(daemon),
+        owner,
+        from,
+        to: release.version,
+        archive,
+        checksum,
+        exe_path,
+        argv,
+        workers: Vec::new(),
+        incompatible: BTreeMap::new(),
+        _mutations: mutations,
+    };
+    let rows = workers_on(&accepted.owner, &accepted.to).await?;
+    accepted.incompatible = rows
+        .iter()
+        .filter(|row| row.status == WorkerStatus::Incompatible)
+        .map(|row| (row.key.clone(), row.version.clone()))
+        .collect();
+    accepted.workers = match workers {
+        Some(workers) => workers,
+        // By key: the update resolves each one's declared selector for the target, which
+        // keeps a `latest` declared as it is.
+        None => rows
+            .iter()
+            .filter(|row| row.status == WorkerStatus::Update)
+            .map(|row| row.key.clone())
+            .collect(),
+    };
+    Ok(accepted)
+}
+
+/// Runs an accepted update up to its restart. On success it never returns: it holds the
+/// mutation locks until the daemon `exec`s the new binary.
+pub(crate) async fn run(operation: Arc<Operation>, accepted: Accepted) {
+    let paths = Paths::for_project(&accepted.owner);
+    match prepare(&operation, &accepted, &paths).await {
+        Ok(()) => std::future::pending::<()>().await,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&paths.backup);
+            let status = if matches!(error, ComposeError::OperationCancelled { .. }) {
+                OperationStatus::Cancelled
+            } else {
+                OperationStatus::Failed
+            };
+            crate::report::daemon_line(&format!("engine update failed: {error}"), true);
+            operation.finish(status, error.to_string()).await;
+        }
+    }
+}
+
+async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths) -> Result<()> {
+    let daemon = &accepted.daemon;
+    let (from, to) = (accepted.from.as_str(), accepted.to.as_str());
+    let cancelled = || -> Result<()> {
+        if operation.is_cancelled() {
+            return Err(ComposeError::OperationCancelled {
+                operation_id: operation.id().to_string(),
+            });
+        }
+        Ok(())
+    };
+
+    // saving
+    let file_name = accepted
+        .owner
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    operation
+        .emit(
+            None,
+            phase::SAVING,
+            format!("Saving iii {from}, {file_name} and its lock"),
+        )
+        .await;
+    let lock_file = crate::lockfile::lock_path(&accepted.owner);
+    let lock_existed = save(accepted, paths, &lock_file)?;
+    let before = states(daemon, &accepted.owner).await?;
+    let verify = before
+        .iter()
+        .filter(|(key, state)| *state == "ready" && !accepted.incompatible.contains_key(*key))
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    for (key, version) in &accepted.incompatible {
+        let version = version.as_deref().unwrap_or("its locked version");
+        operation
+            .emit(
+                Some(key),
+                phase::WARNING,
+                format!(
+                    "{key} {version}: no version runs on iii {to} yet. It may stop working or \
+                     misbehave after the update."
+                ),
+            )
+            .await;
+    }
+    let owner = accepted
+        .owner
+        .canonicalize()
+        .unwrap_or_else(|_| accepted.owner.clone());
+    for other in daemon.project_files().await {
+        if other.canonicalize().unwrap_or_else(|_| other.clone()) != owner {
+            operation
+                .emit(
+                    None,
+                    phase::WARNING,
+                    format!(
+                        "{} must be brought up again after the restart: only {} comes back with \
+                         the engine.",
+                        other.display(),
+                        owner.display()
+                    ),
+                )
+                .await;
+        }
+    }
+    cancelled()?;
+
+    // downloading
+    let source = release::source().map_err(unavailable)?;
+    let archive = download(operation, source, &accepted.archive).await?;
+    cancelled()?;
+
+    // verifying-download
+    operation
+        .emit(
+            Some(ENGINE_CONTAINER),
+            phase::VERIFYING_DOWNLOAD,
+            format!("Checking the SHA-256 of {}", accepted.archive.name),
+        )
+        .await;
+    source
+        .verify(&accepted.archive.name, &accepted.checksum, &archive)
+        .await
+        .map_err(failed)?;
+    let binary = source.extract(&archive).map_err(failed)?;
+    install_staged(&paths.new_binary(), &binary)?;
+    preflight(&paths.new_binary(), to).await?;
+    cancelled()?;
+
+    // updating
+    let mut moves = Vec::new();
+    let staged = if accepted.workers.is_empty() {
+        operation
+            .emit(
+                None,
+                phase::UPDATING,
+                format!("Every worker runs on iii {to} as it is"),
+            )
+            .await;
+        None
+    } else {
+        let staged = iii_registry::for_engine_version(
+            to,
+            daemon.stage_update(
+                &accepted.owner,
+                &accepted.workers,
+                operation.id().to_string(),
+            ),
+        )
+        .await?;
+        if let Some(staged) = &staged {
+            for (key, (was, now)) in &staged.changed_versions {
+                operation
+                    .emit(Some(key), phase::UPDATED, format!("Prepared for iii {to}"))
+                    .await;
+                moves.push(WorkerMove {
+                    key: key.clone(),
+                    from: was.clone(),
+                    to: now.clone(),
+                });
+            }
+        }
+        staged
+    };
+    cancelled()?;
+
+    // restarting: the record goes first, so a crash from here on is rolled back.
+    let snapshot = operation.snapshot().await;
+    let mut record = Record {
+        schema: Record::schema(),
+        operation_id: operation.id().to_string(),
+        from: from.to_string(),
+        to: to.to_string(),
+        phase: Phase::Restarting,
+        exe_path: accepted.exe_path.clone(),
+        argv: accepted.argv.clone(),
+        cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+        stdout: output_file(1),
+        stderr: output_file(2),
+        compose_file: accepted.owner.clone(),
+        lock_file,
+        lock_existed,
+        before,
+        verify,
+        moves,
+        attempts: 0,
+        restart_deadline: record::deadline(RESTART_TIMEOUT),
+        verify_deadline: None,
+        pid: std::process::id(),
+        supervisor: Supervisor::detect(),
+        requested: snapshot.requested,
+        accepted_at_ms: record::now_ms().saturating_sub(operation.elapsed().as_millis() as u64),
+        last_sequence: snapshot.last_sequence,
+        last_event: None,
+        reason: None,
+        rollback_announced: false,
+        finished_at: None,
+        outcome: None,
+    };
+    let locked = Locked::acquire(paths)?;
+    locked.write(&record)?;
+    if let Some(staged) = &staged
+        && let Err(error) = staged.persist()
+    {
+        let _ = std::fs::remove_file(&paths.record);
+        return Err(error);
+    }
+    operation
+        .emit(None, phase::RESTARTING, format!("Restarting on iii {to}"))
+        .await;
+    let snapshot = operation.snapshot().await;
+    record.last_sequence = snapshot.last_sequence;
+    record.last_event = snapshot.last_event;
+    locked.write(&record)?;
+    drop(locked);
+
+    crate::report::daemon_line(&format!("restarting on iii {to}"), false);
+    restart::request(RestartPlan::Swap {
+        paths: paths.clone(),
+    });
+    daemon.request_restart().await;
+    Ok(())
+}
+
+/// Saves the binary, the compose file and its lock into a fresh backup directory. Whether the
+/// lock existed.
+fn save(accepted: &Accepted, paths: &Paths, lock_file: &Path) -> Result<bool> {
+    match std::fs::remove_dir_all(&paths.backup) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(record::io(&paths.backup)(error)),
+    }
+    std::fs::create_dir_all(&paths.backup).map_err(record::io(&paths.backup))?;
+    std::fs::copy(&accepted.exe_path, paths.old_binary())
+        .map_err(record::io(&accepted.exe_path))?;
+    std::fs::copy(&accepted.owner, paths.old_compose()).map_err(record::io(&accepted.owner))?;
+    let existed = lock_file.exists();
+    if existed {
+        std::fs::copy(lock_file, paths.old_lock()).map_err(record::io(lock_file))?;
+    }
+    Ok(existed)
+}
+
+/// The state of every container of `file`, as `compose::status` says it.
+async fn states(daemon: &Daemon, file: &Path) -> Result<BTreeMap<String, String>> {
+    let project = daemon.project(file).await?;
+    Ok(project
+        .status()
+        .await?
+        .into_iter()
+        .map(|status| {
+            let state = serde_json::to_value(status.state)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default();
+            (status.container, state)
+        })
+        .collect())
+}
+
+/// Downloads the release archive, its bytes reported as `downloading` events for `iii`.
+async fn download(
+    operation: &Arc<Operation>,
+    source: &dyn release::ReleaseSource,
+    archive: &ReleaseAsset,
+) -> Result<Vec<u8>> {
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let fetch = async move {
+        let mut report = crate::operation::DownloadReport::default();
+        let fetched = {
+            let mut progress = |current: u64, total: Option<u64>| {
+                if report.admit(current, total, std::time::Instant::now()) {
+                    let _ = events.send((current, total));
+                }
+            };
+            source.download(archive, &mut progress).await
+        };
+        drop(events);
+        (fetched, report)
+    };
+    let forward = async {
+        while let Some((current, total)) = received.recv().await {
+            operation
+                .emit_download(ENGINE_CONTAINER, current, total)
+                .await;
+        }
+    };
+    let ((fetched, mut report), ()) = tokio::join!(fetch, forward);
+    let bytes = fetched.map_err(failed)?;
+    let length = bytes.len() as u64;
+    if report.finish(length) {
+        operation
+            .emit_download(ENGINE_CONTAINER, length, Some(length))
+            .await;
+    }
+    Ok(bytes)
+}
+
+fn failed(error: release::ReleaseError) -> ComposeError {
+    ComposeError::EngineUpdateFailed {
+        reason: error.to_string(),
+    }
+}
+
+/// Writes the new binary where the swap takes it from, executable.
+fn install_staged(path: &Path, binary: &[u8]) -> Result<()> {
+    record::write_atomically(path, binary)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .map_err(record::io(path))?;
+    }
+    Ok(())
+}
+
+/// Runs `binary --version` before anything stops: a build for another machine, or a damaged one,
+/// fails here and not after the swap.
+async fn preflight(binary: &Path, target: &str) -> Result<()> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(binary)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| ComposeError::EngineUpdateFailed {
+        reason: format!("the downloaded iii {target} did not answer --version within 10s"),
+    })?
+    .map_err(|error| ComposeError::EngineUpdateFailed {
+        reason: format!("the downloaded iii {target} does not run here: {error}"),
+    })?;
+    let says = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || says != target {
+        return Err(ComposeError::EngineUpdateFailed {
+            reason: format!(
+                "the downloaded iii says it is '{says}', not {target} ({})",
+                output.status
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The file descriptor `fd` writes to, when it is a regular file: a daemon started again writes
+/// there too.
+fn output_file(fd: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let target = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+        std::fs::metadata(&target)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|_| target)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+        None
+    }
+}

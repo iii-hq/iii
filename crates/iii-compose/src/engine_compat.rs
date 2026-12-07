@@ -55,9 +55,12 @@ pub fn check_iii_engine_requirement(
 }
 
 /// The engine version Compose checks manifests against: the binary hosting
-/// it, which is the engine that runs the workers. `None` outside an engine.
+/// it, which is the engine that runs the workers, or the engine an update
+/// prepares them for (`iii_registry::for_engine_version`). `None` outside an
+/// engine.
 pub fn running_engine_version() -> Option<Version> {
-    crate::host_version().and_then(|raw| Version::parse(raw.trim().trim_start_matches('v')).ok())
+    iii_registry::engine_version()
+        .and_then(|raw| Version::parse(raw.trim().trim_start_matches('v')).ok())
 }
 
 /// One `VersionReq` per `||` set, or `None` when `range` is outside the grammar.

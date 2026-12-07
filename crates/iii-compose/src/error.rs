@@ -775,6 +775,37 @@ pub enum ComposeError {
          file=<PATH> to name one"
     )]
     ComposeFileAmbiguous { loaded: String },
+
+    /// `compose::engine-update` on a daemon that cannot replace and restart its engine: the
+    /// sentence says why, and what to do instead.
+    #[error("{reason}")]
+    EngineNotManaged { reason: String },
+
+    #[error("iii {version} is already running")]
+    EngineUpToDate { version: String },
+
+    #[error("iii has no release {version}")]
+    EngineVersionNotFound { version: String },
+
+    /// The release could not be looked up, or has no build or checksum for this machine.
+    #[error("{reason}")]
+    EngineReleaseUnavailable { reason: String },
+
+    #[error(
+        "iii {version} can't be installed from here: it predates self-update, which came with \
+         iii {minimum}. Update iii by hand"
+    )]
+    EngineVersionUnsupported { version: String, minimum: String },
+
+    #[error("another add, update or remove is running on {path}; try again once it finished")]
+    MutationInProgress { path: PathBuf },
+
+    #[error("an engine update is running; try again once it finished")]
+    EngineUpdateRunning,
+
+    /// An engine update that stopped before it restarted anything.
+    #[error("{reason}")]
+    EngineUpdateFailed { reason: String },
 }
 
 impl ComposeError {
@@ -892,6 +923,14 @@ impl ComposeError {
             Self::StateDirUnavailable => "STATE_DIR_UNAVAILABLE",
             Self::NoComposeFileHere { .. } => "NO_COMPOSE_FILE",
             Self::ComposeFileAmbiguous { .. } => "COMPOSE_FILE_AMBIGUOUS",
+            Self::EngineNotManaged { .. } => "ENGINE_NOT_MANAGED",
+            Self::EngineUpToDate { .. } => "ENGINE_UP_TO_DATE",
+            Self::EngineVersionNotFound { .. } => "ENGINE_VERSION_NOT_FOUND",
+            Self::EngineReleaseUnavailable { .. } => "ENGINE_RELEASE_UNAVAILABLE",
+            Self::EngineVersionUnsupported { .. } => "ENGINE_VERSION_UNSUPPORTED",
+            Self::MutationInProgress { .. } => "MUTATION_IN_PROGRESS",
+            Self::EngineUpdateRunning => "ENGINE_UPDATE_RUNNING",
+            Self::EngineUpdateFailed { .. } => "ENGINE_UPDATE_FAILED",
         }
     }
 }

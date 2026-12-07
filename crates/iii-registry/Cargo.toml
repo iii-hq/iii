@@ -29,7 +29,7 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 sha2 = "0.10"
 hex = "0.4"
-tokio = { workspace = true, features = ["io-util", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 # `user`: the uid a refused credentials file or directory is compared with.

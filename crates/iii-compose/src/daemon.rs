@@ -616,6 +616,9 @@ pub struct Daemon {
     supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The `compose::build` operations of each project, which `down` cancels and waits for.
     builds: Mutex<BTreeMap<PathBuf, Arc<BuildGate>>>,
+    /// Set while an engine update runs, here or resumed after its restart: add, update, remove
+    /// and build are refused rather than queued, since the restart would cancel them.
+    engine_update_running: std::sync::atomic::AtomicBool,
 }
 
 /// Admission and cancellation for builds, including callers queued for mutation.
@@ -879,6 +882,7 @@ impl Daemon {
             shutdown,
             supervisor: Mutex::new(None),
             builds: Mutex::new(BTreeMap::new()),
+            engine_update_running: std::sync::atomic::AtomicBool::new(false),
         });
 
         *daemon.supervisor.try_lock().expect("new supervisor slot") =
@@ -1702,7 +1706,7 @@ impl Daemon {
         let path = path.as_path();
         let result = crate::report::in_project_scope(
             path,
-            self.update_scoped(Some(path), workers, operation_id.clone()),
+            self.update_scoped(Some(path), workers, operation_id.clone(), None),
         )
         .await;
         if let Err(error) = &result {
@@ -1711,17 +1715,43 @@ impl Daemon {
         result
     }
 
+    /// What `compose::update` of `workers` would write, with their packages already in the cache,
+    /// without writing it or restarting anything: an engine update prepares the workers of the
+    /// engine it installs while this one still runs them, and writes this just before it
+    /// restarts. `None` when nothing would change. The caller holds `file`'s mutation lock.
+    pub(crate) async fn stage_update(
+        &self,
+        file: &Path,
+        workers: &[String],
+        operation_id: String,
+    ) -> Result<Option<StagedUpdate>> {
+        let mut staged = None;
+        Box::pin(crate::report::in_project_scope(
+            file,
+            self.update_scoped(Some(file), workers, operation_id, Some(&mut staged)),
+        ))
+        .await?;
+        Ok(staged)
+    }
+
     async fn update_scoped(
         &self,
         file: Option<&Path>,
         workers: &[String],
         operation_id: String,
+        stage: Option<&mut Option<StagedUpdate>>,
     ) -> Result<MutationOutcome> {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
-        let _mutation = self
-            .prepare(&operation_id, self.lock_mutation(path))
-            .await?;
+        let staging = stage.is_some();
+        let _mutation = if staging {
+            None
+        } else {
+            Some(
+                self.prepare(&operation_id, self.lock_mutation(path))
+                    .await?,
+            )
+        };
         let text = std::fs::read_to_string(path).map_err(|source| ComposeError::Io {
             path: path.to_path_buf(),
             source,
@@ -1779,16 +1809,18 @@ impl Daemon {
                     .get(primary)
                     .and_then(|container| container.version.clone())
             });
-            // A retry finishes what a failed rebuild left (spec 5.3).
-            if let Some(outcome) = Box::pin(self.finish_pending_rebuilds(
-                path,
-                "update",
-                &operation_id,
-                primary,
-                &requested,
-                version.clone(),
-            ))
-            .await?
+            // A retry finishes what a failed rebuild left (spec 5.3). Not while staging: that
+            // would rebuild and restart on the engine about to be replaced.
+            if !staging
+                && let Some(outcome) = Box::pin(self.finish_pending_rebuilds(
+                    path,
+                    "update",
+                    &operation_id,
+                    primary,
+                    &requested,
+                    version.clone(),
+                ))
+                .await?
             {
                 return Ok(outcome);
             }
@@ -1979,16 +2011,17 @@ impl Daemon {
             .map(str::to_string);
 
         if !yaml_changed && !prepared.changed() {
-            // A retry finishes what a failed rebuild left (spec 5.3).
-            if let Some(outcome) = Box::pin(self.finish_pending_rebuilds(
-                path,
-                "update",
-                &operation_id,
-                primary,
-                &requested,
-                version.clone(),
-            ))
-            .await?
+            // A retry finishes what a failed rebuild left (spec 5.3), but not while staging.
+            if !staging
+                && let Some(outcome) = Box::pin(self.finish_pending_rebuilds(
+                    path,
+                    "update",
+                    &operation_id,
+                    primary,
+                    &requested,
+                    version.clone(),
+                ))
+                .await?
             {
                 return Ok(outcome);
             }
@@ -2012,6 +2045,23 @@ impl Daemon {
         }
 
         self.prepare(&operation_id, std::future::ready(())).await?;
+        if let Some(stage) = stage {
+            *stage = Some(StagedUpdate {
+                path: path.to_path_buf(),
+                text,
+                edited,
+                prepared,
+                changed_versions,
+            });
+            return Ok(MutationOutcome::from_operations(
+                OpStatus::Ok,
+                true,
+                primary,
+                Some(&requested),
+                version,
+                std::iter::empty::<&OpResult>(),
+            ));
+        }
         crate::lifecycle::materialize_packages(path, &package_cache, &prepared).await?;
         persist_mutation(path, &text, &edited, &prepared)?;
 
@@ -2344,6 +2394,61 @@ impl Daemon {
         let guard = lock.lock_owned().await;
         crate::report::mutation_begin(file);
         guard
+    }
+
+    /// Every project's mutation lock, taken now or not at all: an engine update holds them all
+    /// until its restart, and refuses to start behind another edit.
+    pub(crate) async fn try_lock_every_mutation(
+        &self,
+        owner: &Path,
+    ) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+        let mut files = self.project_files().await;
+        files.push(owner.to_path_buf());
+        let mut guards = Vec::new();
+        for file in files {
+            let key = file.canonicalize().unwrap_or_else(|_| file.clone());
+            let lock = {
+                let mut mutations = self.mutations.lock().await;
+                Arc::clone(
+                    mutations
+                        .entry(key.clone())
+                        .or_insert_with(|| Arc::new(Mutex::new(()))),
+                )
+            };
+            if guards
+                .iter()
+                .any(|(held, _): &(PathBuf, tokio::sync::OwnedMutexGuard<()>)| *held == key)
+            {
+                continue;
+            }
+            match lock.try_lock_owned() {
+                Ok(guard) => guards.push((key, guard)),
+                Err(_) => return Err(ComposeError::MutationInProgress { path: key }),
+            }
+        }
+        Ok(guards.into_iter().map(|(_, guard)| guard).collect())
+    }
+
+    pub(crate) fn engine_policy(&self) -> &EnginePolicy {
+        &self.engine_policy
+    }
+
+    /// Marks an engine update as running, or no longer; `false` when one already was.
+    pub(crate) fn set_engine_update_running(&self, running: bool) -> bool {
+        self.engine_update_running
+            .swap(running, std::sync::atomic::Ordering::SeqCst)
+            != running
+    }
+
+    /// `ENGINE_UPDATE_RUNNING` while an engine update runs.
+    pub(crate) fn refuse_during_engine_update(&self) -> Result<()> {
+        if self
+            .engine_update_running
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ComposeError::EngineUpdateRunning);
+        }
+        Ok(())
     }
 
     /// Spec 5.3 for an `operation` (`add` or `update`) that changed packages: rebuilds `keys` while
@@ -2907,6 +3012,15 @@ impl Daemon {
         })
     }
 
+    /// Asks the serve loop to stop the daemon as `compose::stop` does, without cancelling the
+    /// operations it answers for: an engine update restarts the process, and its operation
+    /// continues there.
+    pub(crate) async fn request_restart(&self) {
+        self.shutdown.cancel();
+        self.stop_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn stop_requested(&self) -> bool {
         self.stop_requested
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -3283,6 +3397,24 @@ fn rebuild_retry(operation: &str, cascaded: bool) -> String {
 ///
 /// The lock writer is atomic by itself. If it fails after the compose file was
 /// replaced, restore the previous compose text while the mutation lock is held.
+/// An update resolved and installed into the package cache, not yet written: see
+/// [`Daemon::stage_update`].
+pub(crate) struct StagedUpdate {
+    path: PathBuf,
+    text: String,
+    edited: String,
+    prepared: crate::lockfile::PreparedLock,
+    /// Each worker that moves, from the version it had (if known) to the one it gets.
+    pub(crate) changed_versions: BTreeMap<String, (Option<String>, String)>,
+}
+
+impl StagedUpdate {
+    /// Writes the file and the lock it prepared. The project picks them up when it next starts.
+    pub(crate) fn persist(&self) -> Result<()> {
+        persist_mutation(&self.path, &self.text, &self.edited, &self.prepared)
+    }
+}
+
 pub(crate) fn persist_mutation(
     path: &Path,
     previous: &str,

@@ -106,6 +106,8 @@ pub struct ComposeRequest {
     pub follow: Option<bool>,
     /// What `iii call` says of its terminal, so the progress is drawn for it.
     pub terminal: Option<CallerTerminal>,
+    /// `compose::engine-check` and `compose::engine-update`: an iii release, such as `0.28.1`.
+    pub version: Option<String>,
 }
 
 /// The stream a call draws its progress into, and the terminal it reaches.
@@ -401,6 +403,37 @@ struct SchemaEntry {
     idempotent: bool,
 }
 
+/// Request fields of `compose::engine-check`.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct EngineCheckOptions {
+    /// Optional daemon guard. Use the `iii call --namespace` flag to route.
+    namespace: Option<String>,
+    /// Compose file on the daemon host. Defaults to the project whose engine this daemon
+    /// manages.
+    file: Option<String>,
+    /// The release to check, such as `0.28.1`; a pre-release only when named. Defaults to the
+    /// latest stable release.
+    version: Option<String>,
+}
+
+/// Request fields of `compose::engine-update`.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct EngineUpdateOptions {
+    /// Optional daemon guard. Use the `iii call --namespace` flag to route.
+    namespace: Option<String>,
+    /// Compose file on the daemon host. Only the project whose engine this daemon manages.
+    file: Option<String>,
+    /// The release to install, as `compose::engine-check` named it in `target`.
+    version: String,
+    /// Caller-selected operation id used to bind progress before submission.
+    operation_id: Option<String>,
+    /// The workers to move with the engine, as `name` or `name@version` specs. Defaults to
+    /// every `update` row of a fresh `compose::engine-check`.
+    workers: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 struct SchemaResponse {
     schemas: Vec<SchemaEntry>,
@@ -468,6 +501,8 @@ enum Operation {
     Schema,
     Snapshot,
     Cancel,
+    EngineCheck,
+    EngineUpdate,
 }
 
 /// The name one call reports under, or `None` for a call that reports
@@ -532,6 +567,7 @@ impl Operation {
                 | Self::Restart
                 | Self::Update
                 | Self::Build
+                | Self::EngineUpdate
         )
     }
 }
@@ -601,6 +637,8 @@ const REGISTERED_OPERATIONS: &[(&str, Operation)] = &[
     ("schema", Operation::Schema),
     ("operation", Operation::Snapshot),
     ("cancel", Operation::Cancel),
+    ("engine-check", Operation::EngineCheck),
+    ("engine-update", Operation::EngineUpdate),
 ];
 
 async fn dispatch(
@@ -624,6 +662,14 @@ async fn dispatch(
             ),
             stacktrace: None,
         });
+    }
+
+    // An engine update holds every project until its restart, and verifies them after it:
+    // nothing else changes them meanwhile.
+    if operation.is_mutation() && !matches!(operation, Operation::EngineUpdate) {
+        daemon
+            .refuse_during_engine_update()
+            .map_err(|error| compose_error(&error))?;
     }
 
     let file = request.file.as_ref().map(std::path::PathBuf::from);
@@ -1130,6 +1176,40 @@ async fn dispatch(
                 .or(request.operation_id)
                 .ok_or_else(|| Error::Handler("operation_id is required".into()))?;
             Ok(json!({ "operation_id": id, "cancelled": daemon.operations.cancel(&id).await }))
+        }
+        Operation::EngineCheck => {
+            crate::engine_update::engine_check(&daemon, file.as_deref(), request.version.as_deref())
+                .await
+                .map(|check| to_value(&check))
+                .map_err(|error| compose_error(&error))
+        }
+        Operation::EngineUpdate => {
+            let version = request
+                .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|version| !version.is_empty())
+                .ok_or_else(|| Error::Handler("version is required".into()))?
+                .to_string();
+            let workers = if request.workers.is_some() || request.worker.is_some() {
+                Some(requested_specs(request.workers, request.worker)?)
+            } else {
+                None
+            };
+            let accepted =
+                crate::engine_update::accept(&daemon, file.as_deref(), &version, workers)
+                    .await
+                    .map_err(|error| compose_error(&error))?;
+            // Refused here, `accepted` is dropped: the locks and the flag go with it.
+            let (operation, outcome) = admit_mutation(
+                &daemon,
+                request.operation_id,
+                accepted.requested(),
+                accepted.detail(),
+            )
+            .await?;
+            tokio::spawn(crate::engine_update::run(operation, accepted));
+            Ok(to_value(&outcome))
         }
     }
 }
@@ -2091,6 +2171,21 @@ fn op_description(function_id: &str) -> &'static str {
             "Return the latest snapshot for reconnecting to a pushed Compose operation."
         }
         "compose::cancel" => "Request cancellation of a running Compose operation.",
+        "compose::engine-check" => {
+            "Look up the latest stable iii release, or the one `version` names, and report \
+             whether this daemon can update the engine it manages to it (`can_update`, and \
+             `reason` when not), how to update it by hand, and what each declared worker does on \
+             it: compatible, update (a newer version within its selector runs there), \
+             incompatible, or unknown."
+        }
+        "compose::engine-update" => {
+            "Accept an observable operation that updates the iii binary this daemon runs, and the \
+             engine it manages, to `version`. It saves the binary, the compose file and the lock, \
+             downloads and checks the release, prepares the workers that need a new version, \
+             restarts on the new binary, then waits for every worker that was ready before. Any \
+             failure puts the old binary, file and lock back and restarts on them. Other project \
+             changes are refused with ENGINE_UPDATE_RUNNING until it ends."
+        }
         _ => "",
     }
 }
@@ -2113,6 +2208,8 @@ fn op_metadata(function_id: &str) -> (u64, bool) {
         "compose::build" => (10_000, false),
         "compose::schema" | "worker-compose.yaml" => (10_000, true),
         "compose::operation" | "compose::cancel" => (10_000, true),
+        "compose::engine-check" => (60_000, true),
+        "compose::engine-update" => (60_000, false),
         _ => (30_000, false),
     }
 }
@@ -2203,6 +2300,16 @@ fn schema_table() -> &'static [SchemaTriple] {
                 "compose::cancel",
                 schema_for_value::<OperationOptions>(),
                 schema_for_value::<CancelOutcome>(),
+            ),
+            (
+                "compose::engine-check",
+                schema_for_value::<EngineCheckOptions>(),
+                schema_for_value::<crate::engine_update::EngineCheck>(),
+            ),
+            (
+                "compose::engine-update",
+                schema_for_value::<EngineUpdateOptions>(),
+                schema_for_value::<OperationAcceptedOutcome>(),
             ),
             (
                 "worker-compose.yaml",
