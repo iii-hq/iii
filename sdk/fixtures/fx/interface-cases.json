@@ -222,6 +222,66 @@
       }
     },
     {
+      "name": "a number too big for a double makes the file invalid: the engine could not read the registration",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": "{\"functions\":[{\"id\":\"notes::save\",\"effects\":1e400,\"grade\":\"declared\",\"laws\":null},{\"id\":\"notes::list\",\"effects\":[],\"grade\":\"declared\",\"laws\":null}]}"
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::list"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null,
+          "notes::list": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "an integer too big for a double makes the file invalid",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": "{\"functions\":[{\"id\":\"notes::save\",\"effects\":10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,\"grade\":\"declared\",\"laws\":null},{\"id\":\"notes::list\",\"effects\":[],\"grade\":\"declared\",\"laws\":null}]}"
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::list"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null,
+          "notes::list": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "NaN is not JSON: the file is invalid",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": "{\"functions\":[{\"id\":\"notes::save\",\"effects\":NaN,\"grade\":\"declared\",\"laws\":null},{\"id\":\"notes::list\",\"effects\":[],\"grade\":\"declared\",\"laws\":null}]}"
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::list"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null,
+          "notes::list": null
+        },
+        "warned": []
+      }
+    },
+    {
       "name": "a file without a functions list is invalid",
       "files": {
         "notes/iii.worker.yaml": "name: notes\n",

@@ -63,9 +63,17 @@ function programDir(): string | undefined {
   }
 }
 
+/** The engine cannot read a number that a double does not hold. */
+function finite(_key: string, value: unknown): unknown {
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw new Error('a number of the file is out of range')
+  }
+  return value
+}
+
 /** The entry of each function as the engine reads it. The SDK checks only the file; the engine checks each entry. */
 function parse(text: string): Map<string, RegisterFunctionEffects> {
-  const file = JSON.parse(text) as { functions?: unknown } | null
+  const file = JSON.parse(text, finite) as { functions?: unknown } | null
   if (typeof file !== 'object' || file === null || !Array.isArray(file.functions)) {
     throw new Error('the file has no `functions` list')
   }

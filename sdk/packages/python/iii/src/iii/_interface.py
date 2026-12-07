@@ -13,12 +13,13 @@ first folder with ``interface.json`` or ``iii.worker.yaml``.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 #: The path of the file. Compose sets it for each worker that it starts.
 INTERFACE_ENV = "III_INTERFACE"
@@ -65,12 +66,37 @@ def _program_dir() -> Path | None:
     return Path(main).resolve().parent
 
 
+def _out_of_range(text: str) -> NoReturn:
+    raise ValueError(f"the number {text[:20]} is out of range")
+
+
+def _float(text: str) -> float:
+    # The engine cannot read a number that a double does not hold.
+    value = float(text)
+    if math.isinf(value):
+        _out_of_range(text)
+    return value
+
+
+def _int(text: str) -> int:
+    value = int(text)
+    try:
+        float(value)
+    except OverflowError:
+        _out_of_range(text)
+    return value
+
+
+def _not_json(name: str) -> NoReturn:
+    raise ValueError(f"{name} is not JSON")
+
+
 def _parse(text: str) -> dict[str, dict[str, Any]]:
     """The entry of each function as the engine reads it: ``{list, grade, laws}``.
 
     The SDK checks only the file; the engine checks each entry.
     """
-    file = json.loads(text)
+    file = json.loads(text, parse_float=_float, parse_int=_int, parse_constant=_not_json)
     entries = file.get("functions") if isinstance(file, dict) else None
     if not isinstance(entries, list):
         raise ValueError("the file has no `functions` list")
@@ -114,7 +140,8 @@ class Interface:
             except FileNotFoundError:
                 raise ValueError(f"{INTERFACE_ENV} names a file that does not exist") from None
             return cls(_parse(text)), None
-        except (OSError, ValueError) as error:
+        # A file nested too deep is too deep for the parser.
+        except (OSError, ValueError, RecursionError) as error:
             return cls(), (
                 f"fx: {located.path} is not a valid interface ({error}); the functions register without effects"
             )

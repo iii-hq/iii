@@ -989,7 +989,8 @@ environment, credentials included. See
 | `III_CONFIG_NAME`       | The explicit configuration id or `<namespace>-<container-key>`, always present. |
 | `III_INTERFACE`         | The worker directory's `interface.json` (iii fx), empty when it has none.       |
 
-Compose does not set `III_INTERFACE` for a VM container, or for a worker without a directory on
+Compose sets `III_INTERFACE` for the worker's process only, after its build and `pre_run`, so a file
+they write counts. It does not set it for a VM container, or for a worker without a directory on
 this machine. Its SDK then looks for `interface.json` from the folder of its program.
 
 Declaring a reserved variable in `environment` or an `env_file` fails with `RESERVED_ENV_OVERRIDE`.

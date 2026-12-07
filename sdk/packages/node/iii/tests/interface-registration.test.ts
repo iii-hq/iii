@@ -3,12 +3,20 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import type { IIIClient } from '../src/types'
+
+// Records the frames sent, and turns terminate() into 'close' so a reconnect can run.
+const sockets: MockWebSocket[] = []
 
 class MockWebSocket extends EventEmitter {
   static readonly OPEN = 1
   readyState = 0
-  send(_data: string, callback?: (error?: Error) => void): void {
+  readonly sent: string[] = []
+  constructor() {
+    super()
+    sockets.push(this)
+  }
+  send(data: string, callback?: (error?: Error) => void): void {
+    this.sent.push(data)
     callback?.()
   }
   ping(): void {
@@ -18,7 +26,18 @@ class MockWebSocket extends EventEmitter {
     this.readyState = 3
   }
   terminate(): void {
+    if (this.readyState === 3) return
     this.readyState = 3
+    this.emit('close')
+  }
+  simulateOpen(): void {
+    this.readyState = MockWebSocket.OPEN
+    this.emit('open')
+  }
+  registration(id: string): Record<string, unknown> | undefined {
+    return this.sent
+      .map((frame) => JSON.parse(frame) as Record<string, unknown>)
+      .find((frame) => frame.type === 'registerfunction' && frame.id === id)
   }
 }
 
@@ -50,29 +69,42 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-type Internal = IIIClient & { functions: Map<string, { message: Record<string, unknown> }> }
-
 describe('a registration takes its entry of interface.json', () => {
-  it('sends the entry, and keeps it in the message that a reconnect sends', async () => {
+  it('sends the entry, and sends it again on a reconnect', async () => {
+    vi.useFakeTimers()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const sdk = registerWorker('ws://fx.test', {
       otel: { enabled: false },
       enableMetricsReporting: false,
-      reconnectionConfig: { maxRetries: 0 },
-    }) as Internal
+      reconnectionConfig: { initialDelayMs: 10, jitterFactor: 0 },
+    })
+    const entry = {
+      list: [{ kind: 'write', name: 'notes:Notes' }],
+      grade: 'confirmed',
+      laws: ['idempotent'],
+    }
     try {
       sdk.registerFunction('notes::save', async () => ({}))
       sdk.registerFunction('notes::other', async () => ({}))
 
-      expect(sdk.functions.get('notes::save')?.message.effects).toEqual({
-        list: [{ kind: 'write', name: 'notes:Notes' }],
-        grade: 'confirmed',
-        laws: ['idempotent'],
-      })
-      expect(sdk.functions.get('notes::other')?.message).not.toHaveProperty('effects')
+      const first = sockets[0]
+      first.simulateOpen()
+      expect(first.registration('notes::save')?.effects).toEqual(entry)
+      expect(first.registration('notes::other')).toBeDefined()
+      expect(first.registration('notes::other')).not.toHaveProperty('effects')
+
+      first.terminate()
+      await vi.advanceTimersByTimeAsync(50)
+      const second = sockets[1]
+      expect(second).toBeDefined()
+      second.simulateOpen()
+      expect(second.registration('notes::save')?.effects).toEqual(entry)
+      expect(second.registration('notes::other')).not.toHaveProperty('effects')
+
       expect(warn.mock.calls.filter(([text]) => String(text).includes('notes::other'))).toHaveLength(1)
     } finally {
       warn.mockRestore()
+      vi.useRealTimers()
       await sdk.shutdown()
     }
   })

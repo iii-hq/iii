@@ -55,6 +55,18 @@ def test_shared_case(case: dict[str, Any], tmp_path: Path) -> None:
     assert warned == case["expect"]["warned"]
 
 
+def test_a_file_nested_too_deep_is_invalid(tmp_path: Path) -> None:
+    # Deeper than the recursion limit of the parser: one warning, not an error.
+    file = tmp_path / "interface.json"
+    depth = 100_000
+    file.write_text('{"functions":[{"id":"notes::save","effects":' + "[" * depth + "]" * depth + "}]}")
+
+    interface, warning = Interface.load(locate(str(file), tmp_path))
+
+    assert warning is not None
+    assert interface.effects("notes::save") == (None, None)
+
+
 def test_a_registration_takes_its_entry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     file = tmp_path / "interface.json"
     file.write_text(

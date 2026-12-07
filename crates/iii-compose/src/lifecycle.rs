@@ -1505,7 +1505,15 @@ async fn start_one_until_shutdown(
         })?;
     }
 
-    let plan = spawn_plan(&spawn_ctx);
+    // iii fx: chosen now, as the build or `pre_run` can write `interface.json`.
+    let mut run_env = user_env.clone();
+    if let Some(interface) = interface_env(&ctx.file.path, key, container) {
+        run_env.insert(crate::spawn::INTERFACE_ENV.to_string(), interface);
+    }
+    let plan = spawn_plan(&SpawnCtx {
+        user_env: &run_env,
+        ..spawn_ctx.clone()
+    });
     let Some(command) = plan.command() else {
         return Err(ComposeError::SpawnFailed {
             container: key.to_string(),
@@ -1707,9 +1715,6 @@ pub(crate) fn container_env(
         ctx.project_namespace,
         &mut user_env,
     )?;
-    if let Some(interface) = interface_env(&ctx.file.path, key, container) {
-        user_env.insert(crate::spawn::INTERFACE_ENV.to_string(), interface);
-    }
     Ok(user_env)
 }
 

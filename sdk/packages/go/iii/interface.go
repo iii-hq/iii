@@ -115,6 +115,11 @@ func loadInterface(at located) (*fxInterface, string) {
 // parseInterface gives the entry of each function as the engine reads it:
 // {list, grade, laws}. The SDK checks only the file; the engine checks each entry.
 func parseInterface(text []byte) (map[string]json.RawMessage, error) {
+	// The entries go raw. The engine cannot read a number that a float64 does not hold.
+	var numbers any
+	if err := json.Unmarshal(text, &numbers); err != nil {
+		return nil, err
+	}
 	var file struct {
 		Functions *[]json.RawMessage `json:"functions"`
 	}
