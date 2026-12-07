@@ -627,6 +627,14 @@ when it is the service's main process (`MainPID`); under launchd, when launchd s
 `tmux`, or `nohup` started from a service inherits the service's environment, but nothing restarts
 it, so the guard does. `compose::engine-check` then says why in `supervision_note`.
 
+An update needs a supervisor that starts the engine again after a crash, or none at all: the new
+binary may crash on trial, and only a start brings the old one back. Under systemd that is
+`Restart=on-failure` or `Restart=always`; under launchd, `KeepAlive` set to true, or to a dictionary
+with `SuccessfulExit` set to false. With any other policy, or one iii cannot read, the update is
+refused, and `compose::engine-check` answers `can_update: false` with what to set. It is refused too
+when systemd's `INVOCATION_ID` is set but iii cannot tell which service it runs in: systemd might
+start a daemon beside the one the guard starts.
+
 An unproven binary never stays, and nothing serves after its operator stopped it. A stop, by a
 signal or `compose::stop`, before the new engine verified its workers puts the old binary, file, and
 lock back, ends the update `failed` with
@@ -635,13 +643,18 @@ exits. Neither it nor the guard starts it again. A stop before the restart ends 
 way, with `the engine was stopped before the update restarted it`.
 
 Each stop is marked at once in `engine-update.stop`, beside the update's record, with no lock to
-wait for. A second Ctrl+C, which ends the daemon at once, still counts as a stop. Under systemd with
-`Restart=on-failure`, the exit code 130 of that second Ctrl+C is a failure, so systemd starts the
-daemon again. Any start that finds a stop marked for an unfinished update puts the old binary, file,
-and lock back, ends the update, prints that nothing started, and exits 0 without serving. Exit 0
-keeps `Restart=on-failure` from starting it again. Start it once more to serve the old engine. Under
-launchd with `KeepAlive=true`, launchd starts the job again after any exit, so the next start serves
-the old engine; to keep it stopped, unload the job.
+wait for. A second Ctrl+C, which ends the daemon at once, still counts as a stop; one within 200 ms
+of the first is the same stop, since a single key press can reach the daemon twice. Under systemd
+with `Restart=on-failure`, the exit code 130 of that second Ctrl+C is a failure, so systemd starts
+the daemon again. Any start that finds a stop marked for an unfinished update puts the old binary,
+file, and lock back, ends the update, prints that nothing started, and exits 0 without serving. Exit
+0 keeps `Restart=on-failure` from starting it again. Start it once more to serve the old engine.
+Under systemd with `Restart=always`, or launchd with `KeepAlive=true`, the manager starts the engine
+again after any exit, so the next start serves the old engine; to keep it stopped, use
+`systemctl stop`, or unload the job.
+
+A stop in the moment after the update wrote its record and before it asked for the restart ends the
+daemon with the new compose file and lock still in place. The next start puts them back, as above.
 
 `kill -9` writes nothing, so it cannot be told from a crash, and counts as one: with no supervisor,
 the guard starts the old daemon again. During an update, stop the daemon with Ctrl+C, `kill`,
@@ -680,17 +693,17 @@ directory) cannot be read, the next start does not take it for no update: it put
 file, and lock back, and ends the update `failed` with
 `rolled back to <from>: the update's record was damaged`.
 
-| Error                        | Meaning                                                                                                                                                                                                                                                                                                                                                                         |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ENGINE_NOT_MANAGED`         | This daemon cannot replace its engine: it did not start it; Homebrew, Nix, or a system package (`/usr/bin`) installed `iii`; its directory is not writable; `iii` was replaced on disk since the daemon started (restart it first); its systemd service would stop the guard; it runs from an update's saved copy (reinstall `iii`); or the host runs Windows. Nothing changed. |
-| `ENGINE_UP_TO_DATE`          | The daemon already runs that release.                                                                                                                                                                                                                                                                                                                                           |
-| `ENGINE_VERSION_NOT_FOUND`   | No release has that version, or it is not a version.                                                                                                                                                                                                                                                                                                                            |
-| `ENGINE_VERSION_UNSUPPORTED` | The release is older than the first that can update itself (0.28.0), so it could not finish the update after the restart.                                                                                                                                                                                                                                                       |
-| `ENGINE_RELEASE_UNAVAILABLE` | The releases could not be reached, the release has no build with a checksum for this machine, or more releases were published than are read to find the latest: name the version.                                                                                                                                                                                               |
-| `ENGINE_UPDATE_FAILED`       | The update ended before it restarted anything: the new binary failed its checks, the guard did not start, or a file could not be written. The daemon runs on as it was.                                                                                                                                                                                                         |
-| `MUTATION_IN_PROGRESS`       | Another change to a project is running.                                                                                                                                                                                                                                                                                                                                         |
-| `ENGINE_UPDATE_RUNNING`      | An engine update is already running, or another daemon is updating this project's engine.                                                                                                                                                                                                                                                                                       |
-| `INVALID_WORKER_SPEC`        | A worker named in `workers` that the update does not move: not declared, `incompatible`, `unknown`, or a move backwards.                                                                                                                                                                                                                                                        |
+| Error                        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ENGINE_NOT_MANAGED`         | This daemon cannot replace its engine: it did not start it; Homebrew, Nix, or a system package (`/usr/bin`) installed `iii`; its directory is not writable; `iii` was replaced on disk since the daemon started (restart it first); its service manager would stop the guard, would not start it again after a crash, or cannot be read; it runs from an update's saved copy (reinstall `iii`); or the host runs Windows. Nothing changed. |
+| `ENGINE_UP_TO_DATE`          | The daemon already runs that release.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `ENGINE_VERSION_NOT_FOUND`   | No release has that version, or it is not a version.                                                                                                                                                                                                                                                                                                                                                                                       |
+| `ENGINE_VERSION_UNSUPPORTED` | The release is older than the first that can update itself (0.28.0), so it could not finish the update after the restart.                                                                                                                                                                                                                                                                                                                  |
+| `ENGINE_RELEASE_UNAVAILABLE` | The releases could not be reached, the release has no build with a checksum for this machine, or more releases were published than are read to find the latest: name the version.                                                                                                                                                                                                                                                          |
+| `ENGINE_UPDATE_FAILED`       | The update ended before it restarted anything: the new binary failed its checks, the guard did not start, or a file could not be written. The daemon runs on as it was.                                                                                                                                                                                                                                                                    |
+| `MUTATION_IN_PROGRESS`       | Another change to a project is running.                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `ENGINE_UPDATE_RUNNING`      | An engine update is already running, or another daemon is updating this project's engine.                                                                                                                                                                                                                                                                                                                                                  |
+| `INVALID_WORKER_SPEC`        | A worker named in `workers` that the update does not move: not declared, `incompatible`, `unknown`, or a move backwards.                                                                                                                                                                                                                                                                                                                   |
 
 <Note>
   Under systemd, the guard must outlive the daemon's service. With `KillMode=process` it does. With
@@ -700,7 +713,9 @@ file, and lock back, and ends the update `failed` with
   reason that names the unit, before anything is downloaded. For a `KillMode`: add
   `KillMode=process` to its `[Service]` section, run `systemctl daemon-reload` (with `--user` for a
   user unit), and restart it. Under a supervisor, a new binary that keeps crashing rolls back by
-  itself on its fourth start.
+  itself on its fourth start. That takes three restarts, within systemd's default start limit
+  (`StartLimitBurst=5` in `StartLimitIntervalSec=10s`). A unit with a lower limit can give up first:
+  the guard then puts the old binary back, ends the update after a minute, and starts nothing.
 </Note>
 
 ### Building workers

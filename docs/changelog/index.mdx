@@ -58,7 +58,9 @@ type: "reference"
     included. A start that a supervisor makes after such a stop ends the update and exits 0 without
     serving. The guard starts the old daemon only when no supervisor runs it and nobody stopped it,
     and only once two looks in a row saw it gone; `kill -9` counts as a crash. A daemon counts as
-    supervised only when it is the process systemd or launchd itself starts again.
+    supervised only when it is the process systemd or launchd itself starts again, and an update
+    runs only under a supervisor that starts it again after a crash (`Restart=on-failure` or
+    `always`, `KeepAlive`), or under none.
   - When the old binary cannot be put back, the old engine runs from its saved copy, and every start
     of the new binary at that path puts it back first, or runs the copy.
   - A worker never moves backwards, named in `workers` or not, and one the registry cannot answer
