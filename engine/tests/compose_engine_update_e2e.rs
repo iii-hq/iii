@@ -180,6 +180,13 @@ fn answer(stream: TcpStream, dir: &Path, (release, list): &(String, String), nam
         }
     }
     let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+    // While `hold` exists beside the assets, a download waits: the update stays in it.
+    if path.starts_with("/assets/") {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while dir.join("hold").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     let mut stream = stream;
     let send = |stream: &mut TcpStream, status: &str, kind: &str, length: u64| {
         write!(
@@ -289,14 +296,14 @@ impl Case {
         let project = root.path().join("project");
         std::fs::create_dir_all(project.join("home")).unwrap();
         // `slow-on` holds a version and seconds: on that version, `api` waits that long before
-        // it connects. `fail-on` holds a version `api` refuses to run on. `hold-on` holds a
+        // it connects, and writes its pid into `slow-on.waiting` first. `fail-on` holds a version `api` refuses to run on. `hold-on` holds a
         // version on which `api` ignores SIGTERM, so stopping it takes the whole stop timeout;
         // it writes its pid into `hold-on.held` once it does.
         let worker = project.join("api.sh");
         std::fs::write(
             &worker,
             format!(
-                "#!/bin/sh\nEXE='{exe}'\nSLOW_ON='{slow}'\nFAIL_ON='{fail}'\nHOLD_ON='{hold}'\nVERSION=\"$(\"$EXE\" --version)\"\nif [ -f \"$HOLD_ON\" ] && [ \"$VERSION\" = \"$(cat \"$HOLD_ON\")\" ]; then\n  trap '' TERM\n  echo $$ > \"$HOLD_ON.held\"\nfi\nif [ -f \"$SLOW_ON\" ] && [ \"$VERSION\" = \"$(sed -n 1p \"$SLOW_ON\")\" ]; then\n  sleep \"$(sed -n 2p \"$SLOW_ON\")\"\nfi\nif [ -f \"$FAIL_ON\" ] && [ \"$VERSION\" = \"$(cat \"$FAIL_ON\")\" ]; then\n  echo \"api: refusing to run on iii $VERSION\" >&2\n  exit 1\nfi\nexec '{test}' --ignored --exact engine_update_worker_fixture --nocapture\n",
+                "#!/bin/sh\nEXE='{exe}'\nSLOW_ON='{slow}'\nFAIL_ON='{fail}'\nHOLD_ON='{hold}'\nVERSION=\"$(\"$EXE\" --version)\"\nif [ -f \"$HOLD_ON\" ] && [ \"$VERSION\" = \"$(cat \"$HOLD_ON\")\" ]; then\n  trap '' TERM\n  echo $$ > \"$HOLD_ON.held\"\nfi\nif [ -f \"$SLOW_ON\" ] && [ \"$VERSION\" = \"$(sed -n 1p \"$SLOW_ON\")\" ]; then\n  echo $$ > \"$SLOW_ON.waiting\"\n  sleep \"$(sed -n 2p \"$SLOW_ON\")\"\nfi\nif [ -f \"$FAIL_ON\" ] && [ \"$VERSION\" = \"$(cat \"$FAIL_ON\")\" ]; then\n  echo \"api: refusing to run on iii $VERSION\" >&2\n  exit 1\nfi\nexec '{test}' --ignored --exact engine_update_worker_fixture --nocapture\n",
                 exe = bin.join("iii").display(),
                 slow = root.path().join("slow-on").display(),
                 fail = root.path().join("fail-on").display(),
@@ -865,6 +872,8 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
     assert_eq!(check["workers"][0]["status"], "unknown", "{check}");
 
     let operation_id = format!("compose:engine-update-{}", uuid::Uuid::new_v4());
+    // Held in its download until another client tried a change.
+    std::fs::write(case.path("release/hold"), "").unwrap();
     let accepted = case
         .call_registered(
             "compose::engine-update",
@@ -877,6 +886,23 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
         .await
         .unwrap_or_else(|error| panic!("engine-update: {error}\n{}", case.output()));
     assert_eq!(accepted["status"], "accepted", "{accepted}");
+    // Another client's change is refused, naming the update it can follow instead: the code is
+    // the error's own field, the operation is in the message.
+    let refused = case
+        .call(
+            "compose::remove",
+            json!({ "workers": ["api"], "file": link.to_string_lossy() }),
+        )
+        .await
+        .expect_err("a change during the update");
+    std::fs::remove_file(case.path("release/hold")).unwrap();
+    assert_eq!(
+        refused,
+        format!(
+            "remote error (ENGINE_UPDATE_RUNNING): an engine update is running (operation \
+             {operation_id}); try again once it finished"
+        )
+    );
 
     // Across the restart, a client connects again, observes again, and reads where the
     // operation is: on trial, with the sequence carried on.
@@ -888,6 +914,14 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
     assert_eq!(
         snapshot["last_event"]["detail"],
         format!("iii {NEW} is up; waiting for 1 worker"),
+        "{snapshot}"
+    );
+    // The same count, as fields: none verified yet, of one, and which one it waits for.
+    assert_eq!(snapshot["last_event"]["current"], 0, "{snapshot}");
+    assert_eq!(snapshot["last_event"]["total"], 1, "{snapshot}");
+    assert_eq!(
+        snapshot["last_event"]["awaiting"],
+        json!(["api"]),
         "{snapshot}"
     );
     let mut events = follower
@@ -904,6 +938,11 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
     assert_eq!(
         ready["detail"],
         format!("Connected to iii {NEW}"),
+        "{ready}"
+    );
+    assert_eq!(
+        (&ready["current"], &ready["total"], &ready["awaiting"]),
+        (&json!(1), &json!(1), &json!([])),
         "{ready}"
     );
     let terminal = events.last().unwrap();
@@ -929,7 +968,12 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
     );
     assert_eq!(
         snapshot["results"],
-        json!({ "engine": { "from": OLD, "to": NEW }, "workers": [] }),
+        json!({
+            "engine": { "from": OLD, "to": NEW },
+            "workers": [],
+            "verified": ["api"],
+            "excluded": [],
+        }),
         "{snapshot}"
     );
     assert_eq!(
@@ -986,6 +1030,47 @@ async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
     std::fs::write(case.path("slow-on"), format!("{NEW}\n6\n")).unwrap();
     case.start();
     case.wait_ready().await;
+
+    // A change that holds the project refuses the update, which names it and starts nothing.
+    // A restart called without a progress stream is no operation a client can follow: it is
+    // named by its function only.
+    std::fs::write(case.path("slow-on"), format!("{OLD}\n6\n")).unwrap();
+    let waiting = case.path("slow-on.waiting");
+    let _ = std::fs::remove_file(&waiting);
+    let restart = case.call("compose::restart", json!({ "container": "api" }));
+    let refused = async {
+        // Once `api` waits on its restart, the restart holds the project's mutation lock until
+        // it connects. (`compose::status` waits for the restart too, so it cannot tell.)
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !waiting.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "api never restarted\n{}",
+                case.output()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        case.call("compose::engine-update", json!({ "version": NEW }))
+            .await
+    };
+    let (restarted, refused) = tokio::join!(restart, refused);
+    restarted.unwrap_or_else(|error| panic!("restart: {error}\n{}", case.output()));
+    let project = case
+        .path("project/compose.real.yaml")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        refused.expect_err("an update behind a restart"),
+        format!(
+            "remote error (MUTATION_IN_PROGRESS): compose::restart is running on {}; try again \
+             once it finished",
+            project.display()
+        )
+    );
+    assert!(case.record().is_none(), "no update began");
+    std::fs::write(case.path("slow-on"), format!("{NEW}\n6\n")).unwrap();
+    case.wait_ready().await;
+
     let pid = case.daemon_pid();
     let before = case.files();
     assert_eq!(
@@ -1024,9 +1109,15 @@ async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
         format!("rolled back to {OLD}: api failed on iii {NEW}"),
         "{snapshot}"
     );
+    // Failed too, the same fields: nothing verified before api failed.
     assert_eq!(
         snapshot["results"],
-        json!({ "engine": { "from": OLD, "to": NEW }, "workers": [] }),
+        json!({
+            "engine": { "from": OLD, "to": NEW },
+            "workers": [],
+            "verified": [],
+            "excluded": [],
+        }),
         "{snapshot}"
     );
     assert_eq!(case.exe_version(), OLD, "the old build is back");

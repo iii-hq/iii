@@ -126,6 +126,10 @@ pub struct ProgressEvent {
     pub current: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    /// The workers an engine update still waits for, on its `verifying` event and each `ready`
+    /// or `stopped` event that follows it: all of them first, then fewer, `[]` once none is left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting: Option<Vec<String>>,
     pub elapsed_ms: u64,
     pub terminal: bool,
     /// What a finished operation reports per container, such as `compose::build`'s results.
@@ -454,7 +458,7 @@ impl Operation {
             detail,
             None,
             Some(depth as u64),
-            false,
+            None,
         )
         .await;
     }
@@ -466,7 +470,7 @@ impl Operation {
         detail: impl Into<String>,
         current: Option<u64>,
         total: Option<u64>,
-        terminal: bool,
+        awaiting: Option<Vec<String>>,
     ) {
         let event = {
             let mut state = self.state.write().await;
@@ -485,8 +489,10 @@ impl Operation {
                 detail: detail.into(),
                 current,
                 total,
+                awaiting,
                 elapsed_ms: self.began.elapsed().as_millis() as u64,
-                terminal,
+                // The terminal event is sent apart, as the operation ends.
+                terminal: false,
                 results: None,
             };
             state.last_event = Some(event.clone());
@@ -496,8 +502,29 @@ impl Operation {
         self.emitter.publish(&event).await;
     }
     pub async fn emit(&self, container: Option<&str>, phase: &str, detail: impl Into<String>) {
-        self.emit_progress(container, phase, detail, None, None, false)
+        self.emit_progress(container, phase, detail, None, None, None)
             .await;
+    }
+
+    /// An engine update's verification event: `current` of `total` workers verified, and the
+    /// ones it still waits for.
+    pub(crate) async fn emit_count(
+        &self,
+        container: Option<&str>,
+        phase: &str,
+        detail: impl Into<String>,
+        (current, total): (u64, u64),
+        awaiting: Vec<String>,
+    ) {
+        self.emit_progress(
+            container,
+            phase,
+            detail,
+            Some(current),
+            Some(total),
+            Some(awaiting),
+        )
+        .await;
     }
 
     /// `container`'s registry artifact: `current` bytes of `total` received so far.
@@ -517,7 +544,7 @@ impl Operation {
             format!("Downloading {container}"),
             Some(current),
             total,
-            false,
+            None,
         ))
     }
 
@@ -579,6 +606,7 @@ impl Operation {
             detail,
             current: Some(state.completed as u64),
             total: Some(state.total as u64),
+            awaiting: None,
             elapsed_ms: self.began.elapsed().as_millis() as u64,
             terminal: true,
             results,
@@ -914,6 +942,7 @@ mod tests {
             detail: "resolving".into(),
             current: None,
             total: None,
+            awaiting: None,
             elapsed_ms: 0,
             terminal: false,
             results: None,

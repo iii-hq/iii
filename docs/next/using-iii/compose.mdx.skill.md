@@ -192,17 +192,18 @@ operation, and on `input.terminal` for its end alone. Pass your own `operation_i
 observe before you call. After a reconnect, `compose::operation operation_id=<id>` answers the
 operation's `status` and its `last_event`.
 
-| Field              | Description                                                                                                                                                                                                                                                              |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `operation_id`     | The operation.                                                                                                                                                                                                                                                           |
-| `sequence`         | The event's place in the operation, from `1`.                                                                                                                                                                                                                            |
-| `container`        | The worker the event is about. Absent for the operation as a whole.                                                                                                                                                                                                      |
-| `phase`            | What the worker or the operation is doing: see the next table.                                                                                                                                                                                                           |
-| `detail`           | One line that says it.                                                                                                                                                                                                                                                   |
-| `current`, `total` | For `downloading`, the bytes received and the artifact's length. While it downloads, `total` is absent when the server sends no length; the last event carries `total` equal to `current`, the bytes received. In the terminal event, the workers completed and planned. |
-| `elapsed_ms`       | Milliseconds since the operation was accepted.                                                                                                                                                                                                                           |
-| `terminal`         | `true` in the last event, whose phase is `complete`.                                                                                                                                                                                                                     |
-| `results`          | In the terminal event: `compose::build`'s results, or an engine update's `engine` and `workers`.                                                                                                                                                                         |
+| Field              | Description                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `operation_id`     | The operation.                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `sequence`         | The event's place in the operation, from `1`.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `container`        | The worker the event is about. Absent for the operation as a whole.                                                                                                                                                                                                                                                                                                                                                               |
+| `phase`            | What the worker or the operation is doing: see the next table.                                                                                                                                                                                                                                                                                                                                                                    |
+| `detail`           | One line that says it.                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `current`, `total` | For `downloading`, the bytes received and the artifact's length. While it downloads, `total` is absent when the server sends no length; the last event carries `total` equal to `current`, the bytes received. For an engine update's `verifying` event, and each `ready` or `stopped` event that follows it, the workers verified so far and the workers it waits for. In the terminal event, the workers completed and planned. |
+| `awaiting`         | For an engine update's `verifying` event, and each `ready` or `stopped` event that follows it, the keys of the workers it still waits for: all of them first, then fewer, `[]` once none is left.                                                                                                                                                                                                                                 |
+| `elapsed_ms`       | Milliseconds since the operation was accepted.                                                                                                                                                                                                                                                                                                                                                                                    |
+| `terminal`         | `true` in the last event, whose phase is `complete`.                                                                                                                                                                                                                                                                                                                                                                              |
+| `results`          | In the terminal event: `compose::build`'s results, or an engine update's `engine`, `workers`, `verified`, and `excluded`.                                                                                                                                                                                                                                                                                                         |
 
 | Phase                                                                          | Meaning                                                                                                                                                                                                                                                                                                                   |
 | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -576,12 +577,19 @@ phases:
    the binary is replaced in place, and the daemon starts again on it under the same process id.
 6. `verifying`: the new daemon brings the project up, then waits up to 120 seconds for every worker
    that was `ready` before the update and is not `incompatible`, with a `ready` event as each one
-   connects. The 120 seconds start once the project is up; bringing it up may take up to 15 minutes.
-   A worker that exits with code 0 after it connected to the new engine passes, with a `stopped`
-   event; one that exits before it connected fails the update, whatever it did before it. One that
-   fails, or is not ready in time, fails the update. A worker that was already failed or stopped is
-   not waited for.
-7. `complete`: `succeeded`, with `results` `{ engine: { from, to }, workers: [{ key, from, to }] }`.
+   connects. These events count in `current` and `total`: the workers verified so far, of those it
+   waits for, and name in `awaiting` the ones it still waits for, so a client that comes back after
+   the restart reads them in `last_event`. The 120 seconds start once the project is up; bringing it
+   up may take up to 15 minutes. A worker that exits with code 0 after it connected to the new
+   engine passes, with a `stopped` event; one that exits before it connected fails the update,
+   whatever it did before it. One that fails, or is not ready in time, fails the update. A worker
+   that was already failed or stopped is not waited for.
+7. `complete`: `succeeded`, with `results`
+   `{ engine: { from, to }, workers: [{ key, from, to }], verified: [key], excluded: [{ key, reason, detail }] }`.
+   `verified` names the workers the new engine verified, in that order. `excluded` names the
+   project's other workers, left out of the verification: `reason` is `incompatible` (no version
+   runs on the new engine; it stays as it is) or `not-ready` (it was not `ready` before the update),
+   and `detail` says it in a sentence. A failed update carries the same fields.
 
 #### Following the update across the restart
 
@@ -604,7 +612,8 @@ A finished update still answers for 24 hours, across later restarts too.
 If the new binary does not start, stops before its workers are verified, or a worker it waits for
 fails or does not connect in time, the daemon puts the old binary, file, and lock back and starts on
 them. The operation then sends `rolling-back` and ends `failed`, with the detail
-`rolled back to <from>: <reason>` and an empty `results.workers`.
+`rolled back to <from>: <reason>` and an empty `results.workers`; `results.verified` names the
+workers verified before it failed, and `results.excluded` is as it would have been on success.
 
 The guard rolls back a new binary that dies before it can, and stops one that hangs: one that does
 not start within 90 seconds, does not verify its workers in time, takes more than 15 minutes to
@@ -686,7 +695,16 @@ What the update cannot guard:
 
 While the update runs, other project changes (`compose::add`, `update`, `remove`, `up`, `down`,
 `restart`, and `build`) are refused with `ENGINE_UPDATE_RUNNING`, and so is a second daemon started
-for the same project. If the update's record (`engine-update.json`, in the project's state
+for the same project. The refusal names the update's operation, as
+`an engine update is running (operation <id>); try again once it finished`, so a client can follow
+it with `compose::operation` and the progress events instead of trying again. Only while the update
+is still being accepted, before it has an operation, is there none to name. After each restart, the
+daemon registers its change functions only once it has brought the project up again: until then a
+change answers `function_not_found` instead. The other way round, an update that finds a change
+already running on one of the daemon's projects is refused with `MUTATION_IN_PROGRESS`, naming that
+change: `compose::update is running on <file> (operation <id>); try again once it finished`. An
+`up`, `down`, or `restart` called without a progress stream is no operation a client can follow, and
+is named by its function only. If the update's record (`engine-update.json`, in the project's state
 directory) cannot be read, the next start does not take it for no update: it puts the saved binary,
 file, and lock back, and ends the update `failed` with
 `rolled back to <from>: the update's record was damaged`.
@@ -699,8 +717,8 @@ file, and lock back, and ends the update `failed` with
 | `ENGINE_VERSION_UNSUPPORTED` | The release is older than the first that can update itself (0.28.0), so it could not finish the update after the restart.                                                                                                                                                                                                                                                                                                                  |
 | `ENGINE_RELEASE_UNAVAILABLE` | The releases could not be reached, the release has no build with a checksum for this machine, or more releases were published than are read to find the latest: name the version.                                                                                                                                                                                                                                                          |
 | `ENGINE_UPDATE_FAILED`       | The update ended before it restarted anything: the new binary failed its checks, the guard did not start, or a file could not be written. The daemon runs on as it was.                                                                                                                                                                                                                                                                    |
-| `MUTATION_IN_PROGRESS`       | Another change to a project is running.                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `ENGINE_UPDATE_RUNNING`      | An engine update is already running, or another daemon is updating this project's engine.                                                                                                                                                                                                                                                                                                                                                  |
+| `MUTATION_IN_PROGRESS`       | Another change to a project is running: the message names its function and, when a client can follow it, its operation, as `(operation <id>)`.                                                                                                                                                                                                                                                                                             |
+| `ENGINE_UPDATE_RUNNING`      | An engine update is already running, or another daemon is updating this project's engine: the message names its operation, as `(operation <id>)`.                                                                                                                                                                                                                                                                                          |
 | `INVALID_WORKER_SPEC`        | A worker named in `workers` that the update does not move: not declared, `incompatible`, `unknown`, or a move backwards.                                                                                                                                                                                                                                                                                                                   |
 
 <Note>
@@ -1533,7 +1551,12 @@ engine port has no engine listening.
 
 ## Error codes
 
-Compose can output the following error codes:
+Compose can output the following error codes. A `compose::*` call that fails answers them in the
+error's own `code` field, beside its `message`: match on `code`, never on the message, whose words
+may change. `iii call` prints that error as `Error: {"code": …, "message": …}`; the SDKs hand it
+over with its code (`Error::Remote { code, message }` in Rust, an `InvocationError` with `code` in
+Node, Python, and Go). A request the handler cannot read at all, such as a call without a required
+argument, answers `invocation_failed` with a message that starts `handler error:` instead.
 
 | Area                | Codes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

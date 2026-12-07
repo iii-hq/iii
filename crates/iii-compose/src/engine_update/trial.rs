@@ -632,6 +632,8 @@ fn settled_damaged(operation: &Salvaged, exe_path: std::path::PathBuf, file: &Pa
         lock_existed: false,
         before: BTreeMap::new(),
         verify: Vec::new(),
+        excluded: Vec::new(),
+        verified: Vec::new(),
         moves: Vec::new(),
         attempts: 0,
         restart_deadline: 0,
@@ -717,12 +719,24 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
                     resumed(record, phase::RESTARTING, 0),
                 )
                 .await;
+            // Named once a client can follow it.
+            daemon.name_engine_update(&record.operation_id);
             let detail = match record.verify.len() {
                 0 => format!("iii {} is up; no worker to wait for", record.to),
                 1 => format!("iii {} is up; waiting for 1 worker", record.to),
                 n => format!("iii {} is up; waiting for {n} workers", record.to),
             };
-            operation.emit(None, phase::VERIFYING, detail).await;
+            // `current` of `total`: none verified yet, of the workers it waits for, all of them
+            // awaited.
+            operation
+                .emit_count(
+                    None,
+                    phase::VERIFYING,
+                    detail,
+                    (0, record.verify.len() as u64),
+                    record.verify.clone(),
+                )
+                .await;
             let snapshot = operation.snapshot().await;
             let up = timeouts().up;
             let (task_paths, task_record) = (paths.clone(), record.clone());
@@ -758,6 +772,8 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
                     resumed(record, phase::ROLLING_BACK, 0),
                 )
                 .await;
+            // Named once a client can follow it.
+            daemon.name_engine_update(&record.operation_id);
             if !record.rollback_announced {
                 operation
                     .emit(
@@ -868,6 +884,8 @@ fn results(record: &Record, stayed: bool) -> serde_json::Value {
     serde_json::json!({
         "engine": {"from": record.from, "to": record.to},
         "workers": workers,
+        "verified": record.verified,
+        "excluded": record.excluded,
     })
 }
 
@@ -936,14 +954,17 @@ async fn verify(
             if current.operation_id == task_record.operation_id && current.phase == Phase::Verifying
             {
                 current.verify_deadline = Some(record::deadline(limit));
+                // Each start verifies every worker again.
+                current.verified.clear();
             }
         })
     })
     .await;
     let mut waiting = record.verify.iter().cloned().collect::<BTreeSet<_>>();
+    let mut verified = Vec::<String>::new();
     // Seen registered with this engine, by the up or by a look here.
     let mut seen_ready = ready_in_up;
-    let verified = loop {
+    let outcome = loop {
         if daemon.stop_requested() {
             break Verified::Stopping;
         }
@@ -972,12 +993,37 @@ async fn verify(
                     Standing::Waiting => {}
                     Standing::Done => {
                         waiting.remove(&key);
+                        verified.push(key.clone());
+                        // In the record before the event: a rollback reports it too.
+                        let (task_paths, task_record, task_key) =
+                            (paths.clone(), record.clone(), key.clone());
+                        let _ = on_record(move || {
+                            restart::update_or(&task_paths, &task_record, |current| {
+                                if current.operation_id == task_record.operation_id
+                                    && current.phase == Phase::Verifying
+                                    && !current.verified.contains(&task_key)
+                                {
+                                    current.verified.push(task_key);
+                                }
+                            })
+                        })
+                        .await;
                         let (event, detail) = if states.get(&key) == Some(&ChildStatus::Ready) {
                             (phase::READY, format!("Connected to iii {}", record.to))
                         } else {
                             ("stopped", format!("Exited cleanly on iii {}", record.to))
                         };
-                        operation.emit(Some(&key), event, detail).await;
+                        // `current` of `total`: verified so far, of the workers it waits for,
+                        // and those it still awaits.
+                        operation
+                            .emit_count(
+                                Some(&key),
+                                event,
+                                detail,
+                                (verified.len() as u64, record.verify.len() as u64),
+                                waiting.iter().cloned().collect(),
+                            )
+                            .await;
                     }
                     Standing::Failed(reason) => {
                         failed = Some(reason);
@@ -1002,8 +1048,14 @@ async fn verify(
         }
         tokio::time::sleep(VERIFY_POLL).await;
     };
-    match verified {
-        Verified::Ready => complete(&daemon, &operation, &paths, &record).await,
+    match outcome {
+        Verified::Ready => {
+            let done = Record {
+                verified,
+                ..record.clone()
+            };
+            complete(&daemon, &operation, &paths, &done).await
+        }
         Verified::Failed(reason) => fail(&daemon, &operation, &paths, &record, &reason).await,
         Verified::RolledBack => {
             let reason = Locked::acquire(&paths)
@@ -1076,6 +1128,7 @@ async fn complete(daemon: &Daemon, operation: &Operation, paths: &Paths, record:
         current.phase = Phase::Complete;
         current.finished_at = Some(record::now_secs());
         current.last_sequence = sequence;
+        current.verified = task_record.verified.clone();
         current.outcome = Some(Outcome {
             succeeded: true,
             detail: task_detail,
@@ -1587,7 +1640,12 @@ mod tests {
         );
         assert_eq!(
             outcome.results,
-            serde_json::json!({"engine": {"from": "0.28.0", "to": "0.28.1"}, "workers": []})
+            serde_json::json!({
+                "engine": {"from": "0.28.0", "to": "0.28.1"},
+                "workers": [],
+                "verified": [],
+                "excluded": [],
+            })
         );
         let read = Locked::acquire(&paths).unwrap().read().unwrap().unwrap();
         assert_eq!(read.phase, Phase::Failed);
@@ -1600,6 +1658,59 @@ mod tests {
             results(&stayed, true)["workers"],
             serde_json::json!([{"key": "api", "from": "1.0.0", "to": "1.1.0"}])
         );
+    }
+
+    #[test]
+    fn the_results_name_the_workers_verified_and_those_left_out_on_either_ending() {
+        let state = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(state.path());
+        let mut rolling = at(Phase::RollingBack);
+        rolling.reason = Some("db failed on iii 0.28.1".into());
+        rolling.verify = vec!["api".into(), "db".into()];
+        rolling.verified = vec!["api".into()];
+        rolling.excluded = vec![
+            record::Excluded {
+                key: "cron".into(),
+                reason: record::ExcludedReason::NotReady,
+                detail: "cron was stopped before the update".into(),
+            },
+            record::Excluded {
+                key: "legacy".into(),
+                reason: record::ExcludedReason::Incompatible,
+                detail: "legacy stays as it is: no version runs on iii 0.28.1".into(),
+            },
+        ];
+        // Through the record, as a rollback another process settles reads it.
+        Locked::acquire(&paths).unwrap().write(&rolling).unwrap();
+        let read = Locked::acquire(&paths).unwrap().read().unwrap().unwrap();
+        assert_eq!(read.verified, rolling.verified);
+        assert_eq!(read.excluded, rolling.excluded);
+        let excluded = serde_json::json!([
+            {"key": "cron", "reason": "not-ready", "detail": "cron was stopped before the update"},
+            {
+                "key": "legacy",
+                "reason": "incompatible",
+                "detail": "legacy stays as it is: no version runs on iii 0.28.1",
+            },
+        ]);
+        let failed = settle(&paths, &rolling, 9).unwrap().unwrap();
+        assert_eq!(failed.results["verified"], serde_json::json!(["api"]));
+        assert_eq!(failed.results["excluded"], excluded);
+
+        let mut stayed = rolling.clone();
+        stayed.phase = Phase::Complete;
+        stayed.verified = vec!["db".into(), "api".into()];
+        let complete = results(&stayed, true);
+        assert_eq!(complete["verified"], serde_json::json!(["db", "api"]));
+        assert_eq!(complete["excluded"], excluded);
+
+        // A record written without them (an earlier build of this update) reads as none.
+        let mut bare = serde_json::to_value(at(Phase::Verifying)).unwrap();
+        let fields = bare.as_object_mut().unwrap();
+        assert!(!fields.contains_key("verified") && !fields.contains_key("excluded"));
+        let bare: Record = serde_json::from_value(bare).unwrap();
+        assert!(bare.verified.is_empty() && bare.excluded.is_empty());
+        assert_eq!(results(&bare, false)["verified"], serde_json::json!([]));
     }
 
     /// A stop that reached the record as the old daemon `exec`ed into the new binary (the same

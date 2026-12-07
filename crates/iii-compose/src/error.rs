@@ -808,11 +808,20 @@ pub enum ComposeError {
     )]
     EngineVersionUnsupported { version: String, minimum: String },
 
-    #[error("another add, update or remove is running on {path}; try again once it finished")]
-    MutationInProgress { path: PathBuf },
+    /// A project's mutation lock is held, so an engine update cannot take it: names what holds
+    /// it when that is known.
+    #[error("{}", mutation_in_progress(.path, .holder.as_ref()))]
+    MutationInProgress {
+        path: PathBuf,
+        holder: Option<MutationHolder>,
+    },
 
-    #[error("an engine update is running; try again once it finished")]
-    EngineUpdateRunning,
+    /// An engine update runs in this daemon: names its operation once it has one.
+    #[error(
+        "an engine update is running{}; try again once it finished",
+        named_operation(.operation_id.as_deref())
+    )]
+    EngineUpdateRunning { operation_id: Option<String> },
 
     /// Another daemon, still running, is in the middle of this project's engine update.
     #[error(
@@ -959,7 +968,7 @@ impl ComposeError {
             Self::EngineReleaseUnavailable { .. } => "ENGINE_RELEASE_UNAVAILABLE",
             Self::EngineVersionUnsupported { .. } => "ENGINE_VERSION_UNSUPPORTED",
             Self::MutationInProgress { .. } => "MUTATION_IN_PROGRESS",
-            Self::EngineUpdateRunning | Self::EngineUpdateInProgress { .. } => {
+            Self::EngineUpdateRunning { .. } | Self::EngineUpdateInProgress { .. } => {
                 "ENGINE_UPDATE_RUNNING"
             }
             Self::EngineUpdateFailed { .. } => "ENGINE_UPDATE_FAILED",
@@ -970,9 +979,85 @@ impl ComposeError {
 
 pub type Result<T> = std::result::Result<T, ComposeError>;
 
+/// What holds a project's mutation lock, as a `MUTATION_IN_PROGRESS` refusal names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationHolder {
+    /// The compose function holding it, such as `compose::update`.
+    pub kind: &'static str,
+    /// Its operation, when it is one a client can follow with `compose::operation`.
+    pub operation_id: Option<String>,
+}
+
+/// ` (operation <id>)`, the form every refusal names a running operation in, or nothing.
+fn named_operation(operation_id: Option<&str>) -> String {
+    operation_id
+        .map(|id| format!(" (operation {id})"))
+        .unwrap_or_default()
+}
+
+fn mutation_in_progress(path: &std::path::Path, holder: Option<&MutationHolder>) -> String {
+    match holder {
+        Some(holder) => format!(
+            "{} is running on {}{}; try again once it finished",
+            holder.kind,
+            path.display(),
+            named_operation(holder.operation_id.as_deref())
+        ),
+        None => format!(
+            "another add, update or remove is running on {}; try again once it finished",
+            path.display()
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_refusals_name_the_running_operation_when_they_know_it() {
+        let path = PathBuf::from("/srv/demo/iii.yaml");
+        let refused = |holder| ComposeError::MutationInProgress {
+            path: path.clone(),
+            holder,
+        };
+        assert_eq!(
+            refused(None).to_string(),
+            "another add, update or remove is running on /srv/demo/iii.yaml; try again once it \
+             finished"
+        );
+        assert_eq!(
+            refused(Some(MutationHolder {
+                kind: "compose::update",
+                operation_id: Some("compose:7f1c".to_string()),
+            }))
+            .to_string(),
+            "compose::update is running on /srv/demo/iii.yaml (operation compose:7f1c); try \
+             again once it finished"
+        );
+        assert_eq!(
+            refused(Some(MutationHolder {
+                kind: "compose::restart",
+                operation_id: None,
+            }))
+            .to_string(),
+            "compose::restart is running on /srv/demo/iii.yaml; try again once it finished"
+        );
+        assert_eq!(refused(None).code(), "MUTATION_IN_PROGRESS");
+
+        let running = |operation_id: Option<&str>| ComposeError::EngineUpdateRunning {
+            operation_id: operation_id.map(str::to_string),
+        };
+        assert_eq!(
+            running(Some("compose:9a2e")).to_string(),
+            "an engine update is running (operation compose:9a2e); try again once it finished"
+        );
+        assert_eq!(
+            running(None).to_string(),
+            "an engine update is running; try again once it finished"
+        );
+        assert_eq!(running(None).code(), "ENGINE_UPDATE_RUNNING");
+    }
 
     #[test]
     fn cancellation_message_does_not_expose_the_operation_id() {

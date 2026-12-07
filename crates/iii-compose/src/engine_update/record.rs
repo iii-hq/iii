@@ -679,6 +679,25 @@ fn is_root() -> bool {
     }
 }
 
+/// A worker the update does not wait for on the new engine: shown in the terminal event's
+/// results as `{ key, reason, detail }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Excluded {
+    pub key: String,
+    pub reason: ExcludedReason,
+    /// The sentence the app may show.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExcludedReason {
+    /// No version of it runs on the new engine: it stays as it is, and is not waited for.
+    Incompatible,
+    /// It was not ready before the update (stopped, failed, still starting).
+    NotReady,
+}
+
 /// One worker the update moves: shown in the terminal event's results.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerMove {
@@ -714,6 +733,13 @@ pub struct Record {
     /// The workers the new engine must run, each one ready before the update and able to run
     /// on the new engine.
     pub verify: Vec<String>,
+    /// The project's other workers, left out of the verification, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<Excluded>,
+    /// The workers of [`Self::verify`] the new engine verified so far, in that order: all of
+    /// them once the update stays, the ones before the failure when it rolls back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified: Vec<String>,
     pub moves: Vec<WorkerMove>,
     /// How many times the new binary started; past [`super::MAX_ATTEMPTS`] it rolls back.
     pub attempts: u32,
@@ -1324,6 +1350,8 @@ pub(crate) mod tests {
             lock_existed: true,
             before: BTreeMap::from([("api".into(), "ready".into())]),
             verify: vec!["api".into()],
+            excluded: Vec::new(),
+            verified: Vec::new(),
             moves: Vec::new(),
             attempts: 0,
             restart_deadline: deadline(Duration::from_secs(90)),

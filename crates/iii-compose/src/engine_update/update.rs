@@ -108,7 +108,7 @@ pub(crate) async fn accept(
     };
 
     if !daemon.set_engine_update_running(true) {
-        return Err(ComposeError::EngineUpdateRunning);
+        return Err(daemon.engine_update_running());
     }
     // From here a refusal must clear the flag again: `Accepted` does it when dropped.
     let mutations = match daemon.try_lock_every_mutation(&owner).await {
@@ -228,6 +228,8 @@ fn backward_moves(changed: &BTreeMap<String, (Option<String>, String)>) -> Vec<S
 /// Runs an accepted update up to its restart. On success it never returns: it holds the
 /// mutation locks until the daemon `exec`s the new binary.
 pub(crate) async fn run(operation: Arc<Operation>, accepted: Accepted) {
+    // The operation is registered by now: the refusals name it from here on.
+    accepted.daemon.name_engine_update(operation.id());
     let paths = Paths::for_project(&accepted.owner);
     match prepare(&operation, &accepted, &paths).await {
         Ok(()) => std::future::pending::<()>().await,
@@ -277,6 +279,7 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         .filter(|(key, state)| *state == "ready" && !accepted.incompatible.contains_key(*key))
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
+    let excluded = excluded(&before, &verify, &accepted.incompatible);
     for (key, (version, why)) in &accepted.incompatible {
         let version = version.as_deref().unwrap_or("its locked version");
         operation
@@ -393,6 +396,8 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         lock_existed,
         before,
         verify,
+        excluded,
+        verified: Vec::new(),
         moves,
         attempts: 0,
         restart_deadline: record::deadline(timeouts().restart),
@@ -467,6 +472,31 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
     });
     daemon.request_restart().await;
     Ok(())
+}
+
+/// The workers of `before` the update does not wait for, and why: `incompatible` ones (whatever
+/// their state), then those that were not ready.
+fn excluded(
+    before: &BTreeMap<String, String>,
+    verify: &[String],
+    incompatible: &BTreeMap<String, (Option<String>, String)>,
+) -> Vec<record::Excluded> {
+    before
+        .iter()
+        .filter(|(key, _)| !verify.contains(key))
+        .map(|(key, state)| match incompatible.get(key) {
+            Some((_, why)) => record::Excluded {
+                key: key.clone(),
+                reason: record::ExcludedReason::Incompatible,
+                detail: format!("{key} stays as it is: {why}"),
+            },
+            None => record::Excluded {
+                key: key.clone(),
+                reason: record::ExcludedReason::NotReady,
+                detail: format!("{key} was {state} before the update"),
+            },
+        })
+        .collect()
 }
 
 /// Debug builds only, with `III_TEST_ENGINE_UPDATE_EDIT=1`: a comment appended to the compose
@@ -777,6 +807,50 @@ mod tests {
         assert_eq!(
             backward_moves(&changed),
             ["kanban (0.1.0 would move it back from 0.2.0)"]
+        );
+    }
+
+    #[test]
+    fn the_workers_left_out_of_the_verification_say_why() {
+        let before = BTreeMap::from([
+            ("api".to_string(), "ready".to_string()),
+            ("cron".to_string(), "stopped".to_string()),
+            ("db".to_string(), "failed".to_string()),
+            ("legacy".to_string(), "ready".to_string()),
+            ("old".to_string(), "stopped".to_string()),
+        ]);
+        let incompatible = BTreeMap::from([
+            (
+                "legacy".to_string(),
+                (
+                    Some("1.0.0".to_string()),
+                    "no version runs on iii 0.28.1".to_string(),
+                ),
+            ),
+            (
+                "old".to_string(),
+                (None, "no version runs on iii 0.28.1".to_string()),
+            ),
+        ]);
+        let excluded = super::excluded(&before, &["api".to_string()], &incompatible);
+        let shown = serde_json::to_value(&excluded).unwrap();
+        assert_eq!(
+            shown,
+            serde_json::json!([
+                {"key": "cron", "reason": "not-ready", "detail": "cron was stopped before the update"},
+                {"key": "db", "reason": "not-ready", "detail": "db was failed before the update"},
+                {
+                    "key": "legacy",
+                    "reason": "incompatible",
+                    "detail": "legacy stays as it is: no version runs on iii 0.28.1",
+                },
+                // Incompatible whatever its state.
+                {
+                    "key": "old",
+                    "reason": "incompatible",
+                    "detail": "old stays as it is: no version runs on iii 0.28.1",
+                },
+            ])
         );
     }
 }

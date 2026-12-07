@@ -61,6 +61,14 @@ type: "reference"
     supervised only when it is the process systemd or launchd itself starts again, and an update
     runs only under a supervisor that starts it again after a crash (`Restart=on-failure` or
     `always`, `KeepAlive`), or under none.
+  - The final `results`, succeeded or failed, also list the workers the new engine verified
+    (`verified`) and those left out of the verification with why (`excluded`, each
+    `{ key, reason, detail }`, with `reason` `incompatible` or `not-ready`). The `verifying` event
+    and each worker's `ready` event count them in `current` and `total`, and name in `awaiting`
+    the workers still waited for.
+  - `ENGINE_UPDATE_RUNNING` names the running update's operation, `(operation <id>)`, so a client
+    can follow it; `MUTATION_IN_PROGRESS` names the change that holds the project, by its function
+    and, when a client can follow it, its operation.
   - When the old binary cannot be put back, the old engine runs from its saved copy, and every start
     of the new binary at that path puts it back first, or runs the copy.
   - A worker never moves backwards, named in `workers` or not, and one the registry cannot answer
