@@ -114,4 +114,8 @@ impl ReleaseSource for GithubReleases {
         download::extract_binary(SELF_SPEC.name, archive)
             .map_err(|error| ReleaseError::Unavailable(error.to_string()))
     }
+
+    fn api_base(&self) -> String {
+        github::api_base()
+    }
 }

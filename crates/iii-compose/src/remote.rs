@@ -108,6 +108,9 @@ pub struct ComposeRequest {
     pub terminal: Option<CallerTerminal>,
     /// `compose::engine-check` and `compose::engine-update`: an iii release, such as `0.28.1`.
     pub version: Option<String>,
+    /// `compose::engine-check` without `version`: look the latest release up again, rather than
+    /// answer with the one the daemon looked up in the last 10 minutes.
+    pub fresh: Option<bool>,
 }
 
 /// The stream a call draws its progress into, and the terminal it reaches.
@@ -415,6 +418,10 @@ struct EngineCheckOptions {
     /// The release to check, such as `0.28.1`; a pre-release only when named. Defaults to the
     /// latest stable release.
     version: Option<String>,
+    /// Look the latest stable release up again now. Without it, the daemon answers with the one
+    /// it looked up in the last 10 minutes, for every caller. A named `version` is always looked
+    /// up.
+    fresh: Option<bool>,
 }
 
 /// Request fields of `compose::engine-update`.
@@ -1179,12 +1186,15 @@ async fn dispatch(
                 .ok_or_else(|| Error::Handler("operation_id is required".into()))?;
             Ok(json!({ "operation_id": id, "cancelled": daemon.operations.cancel(&id).await }))
         }
-        Operation::EngineCheck => {
-            crate::engine_update::engine_check(&daemon, file.as_deref(), request.version.as_deref())
-                .await
-                .map(|check| to_value(&check))
-                .map_err(|error| compose_error(&error))
-        }
+        Operation::EngineCheck => crate::engine_update::engine_check(
+            &daemon,
+            file.as_deref(),
+            request.version.as_deref(),
+            request.fresh.unwrap_or(false),
+        )
+        .await
+        .map(|check| to_value(&check))
+        .map_err(|error| compose_error(&error)),
         Operation::EngineUpdate => {
             let version = request
                 .version
@@ -2179,7 +2189,8 @@ fn op_description(function_id: &str) -> &'static str {
         }
         "compose::cancel" => "Request cancellation of a running Compose operation.",
         "compose::engine-check" => {
-            "Look up the latest stable iii release, or the one `version` names, and report \
+            "Look up the latest stable iii release (at most every 10 minutes for all callers, \
+             unless `fresh`), or the one `version` names, and report \
              whether this daemon can update the engine it manages to it (`can_update`, and \
              `reason` when not), how to update it by hand, and what each declared worker does on \
              it: compatible, update (a newer version within its selector runs there), \

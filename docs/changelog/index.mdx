@@ -69,6 +69,9 @@ type: "reference"
   - `ENGINE_UPDATE_RUNNING` names the running update's operation, `(operation <id>)`, so a client
     can follow it; `MUTATION_IN_PROGRESS` names the change that holds the project, by its function
     and, when a client can follow it, its operation.
+  - `compose::engine-check` looks the latest stable release up at most once every 10 minutes for
+    all its callers, so apps on several devices stay within GitHub's 60 unauthenticated lookups an
+    hour. `fresh: true` looks it up again now; a named `version` is always looked up.
   - When the old binary cannot be put back, the old engine runs from its saved copy, and every start
     of the new binary at that path puts it back first, or runs the copy.
   - A worker never moves backwards, named in `workers` or not, and one the registry cannot answer

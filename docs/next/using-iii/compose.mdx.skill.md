@@ -144,7 +144,7 @@ iii call compose::stop    --namespace dev
 | `compose::restart`       | `file`, `container`, `stderr`                                                             | The `down` and the `up`, or one worker's restart; with `stderr`, its progress first.            |
 | `compose::update`        | `file`, `workers`, `stderr`                                                               | An accepted operation; with `stderr`, its progress, then its outcome.                           |
 | `compose::build`         | `file`, `worker`, `operation_id`, `stderr`                                                | An accepted operation; with `stderr`, its progress and build lines, then its results.           |
-| `compose::engine-check`  | `file`, `version`                                                                         | The release an update would install, whether this daemon can install it, and each worker on it. |
+| `compose::engine-check`  | `file`, `version`, `fresh`                                                                | The release an update would install, whether this daemon can install it, and each worker on it. |
 | `compose::engine-update` | `file`, `version`, `workers`, `operation_id`                                              | An accepted operation that updates the engine and restarts the daemon on it.                    |
 | `compose::stop`          | nothing                                                                                   | The daemon name, its pid, and the projects it is about to stop.                                 |
 | `compose::schema`        | `function_id`                                                                             | Request/response JSON Schemas, descriptions, timeouts, and retry safety.                        |
@@ -511,6 +511,9 @@ iii call compose::engine-check
 # The same for a given release. A pre-release is checked only when you name it.
 iii call compose::engine-check version=0.28.1
 
+# Look the latest release up again now, as a "Check for updates" button does.
+iii call compose::engine-check fresh=true
+
 # Update. It answers at once; follow the operation as any other.
 iii call compose::engine-update version=0.28.1 operation_id=engine-1
 iii call compose::operation operation_id=engine-1
@@ -519,6 +522,13 @@ iii call compose::operation operation_id=engine-1
 `version` is a version, such as `0.28.1` or `v0.28.1`; anything else is `ENGINE_VERSION_NOT_FOUND`.
 Without it, `compose::engine-check` offers the latest stable release, and only when it is newer than
 the running one. An older release is installed only when you name it, and only from 0.28.0 on.
+
+The daemon looks the latest stable release up at most once every 10 minutes, and answers every
+caller with that release meanwhile: apps on several devices that check one engine cost GitHub one
+lookup, and GitHub allows an address 60 unauthenticated lookups an hour. `fresh=true` looks it up
+again now, for an explicit check, and the callers after it get that answer. A failed lookup is never
+kept. A named `version` is always looked up, and so is the release `compose::engine-update`
+installs. The registry questions about each worker are asked on every check.
 
 `compose::engine-check` answers:
 

@@ -7,7 +7,11 @@
 //! `compose::engine-check`: the release an update would install, whether this daemon can
 //! install it, and what each worker does on it.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -101,6 +105,53 @@ pub(crate) async fn lookup(version: Option<&str>) -> Result<EngineRelease> {
     })
 }
 
+/// How long `compose::engine-check` answers with the latest stable release it looked up.
+pub(crate) const LATEST_RELEASE_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// The latest stable release each API base answered, and when. Several apps may check one
+/// engine, each from every device, and GitHub allows an address 60 unauthenticated lookups an
+/// hour: `compose::engine-check` without `version` looks it up at most once per
+/// [`LATEST_RELEASE_TTL`] for all of them, unless a call asks for `fresh`. Only answers are
+/// kept, never a failure.
+#[derive(Default)]
+pub(crate) struct LatestReleases {
+    /// Held across a lookup, so callers that arrive meanwhile take its answer.
+    looked_up: tokio::sync::Mutex<BTreeMap<String, (Instant, EngineRelease)>>,
+}
+
+impl LatestReleases {
+    /// The latest stable release: the one looked up less than [`LATEST_RELEASE_TTL`] ago, or,
+    /// past that or with `fresh`, a new lookup, which every later call then gets.
+    pub(crate) async fn latest(&self, fresh: bool) -> Result<EngineRelease> {
+        let base = release::source().map_err(unavailable)?.api_base();
+        self.latest_with(&base, fresh, Instant::now(), || lookup(None))
+            .await
+    }
+
+    async fn latest_with<F, Fut>(
+        &self,
+        base: &str,
+        fresh: bool,
+        now: Instant,
+        look_up: F,
+    ) -> Result<EngineRelease>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<EngineRelease>>,
+    {
+        let mut looked_up = self.looked_up.lock().await;
+        if !fresh
+            && let Some((at, release)) = looked_up.get(base)
+            && now.saturating_duration_since(*at) < LATEST_RELEASE_TTL
+        {
+            return Ok(release.clone());
+        }
+        let release = look_up().await?;
+        looked_up.insert(base.to_string(), (now, release.clone()));
+        Ok(release)
+    }
+}
+
 /// `version` when it is a version, `v` or not: nothing else goes into a release URL.
 pub(crate) fn valid_version(version: &str) -> Result<semver::Version> {
     super::parse_version(version).ok_or_else(|| ComposeError::EngineVersionNotFound {
@@ -146,12 +197,18 @@ pub(crate) fn canonical(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// `compose::engine-check`. A named `version` is always looked up; the latest stable release
+/// comes from [`LatestReleases`], looked up again with `fresh`.
 pub(crate) async fn check(
     daemon: &crate::daemon::Daemon,
     file: Option<&Path>,
     version: Option<&str>,
+    fresh: bool,
 ) -> Result<EngineCheck> {
-    let release = lookup(version).await?;
+    let release = match version {
+        Some(_) => lookup(version).await?,
+        None => daemon.latest_releases().latest(fresh).await?,
+    };
     let current = current_version();
     let management = Management::of(daemon);
     let workers = match owner_for(daemon, file).await {
@@ -525,6 +582,107 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_latest_release_is_looked_up_once_in_ten_minutes_unless_fresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let cache = LatestReleases::default();
+        let lookups = AtomicUsize::new(0);
+        let look_up = |version: &'static str| {
+            let lookups = &lookups;
+            move || async move {
+                lookups.fetch_add(1, SeqCst);
+                Ok::<_, ComposeError>(EngineRelease {
+                    version: version.to_string(),
+                    prerelease: false,
+                    page: String::new(),
+                    archive: None,
+                    checksum: None,
+                })
+            }
+        };
+        let latest = |base: &'static str, fresh: bool, now: Instant, answer: &'static str| {
+            let (cache, look_up) = (&cache, &look_up);
+            async move {
+                cache
+                    .latest_with(base, fresh, now, look_up(answer))
+                    .await
+                    .map(|release| release.version)
+            }
+        };
+        let github = "https://api.github.com";
+        let start = Instant::now();
+
+        assert_eq!(
+            latest(github, false, start, "0.28.1").await.unwrap(),
+            "0.28.1"
+        );
+        // Within ten minutes every caller gets that answer, whatever was published since.
+        let later = start + LATEST_RELEASE_TTL - Duration::from_secs(1);
+        assert_eq!(
+            latest(github, false, later, "0.28.2").await.unwrap(),
+            "0.28.1"
+        );
+        assert_eq!(lookups.load(SeqCst), 1);
+        // Another API base keeps its own.
+        let other = "http://127.0.0.1:49999";
+        assert_eq!(
+            latest(other, false, later, "0.29.0").await.unwrap(),
+            "0.29.0"
+        );
+        // `fresh` looks it up again, and the callers after it get that answer.
+        assert_eq!(
+            latest(github, true, later, "0.28.2").await.unwrap(),
+            "0.28.2"
+        );
+        assert_eq!(
+            latest(github, false, later, "0.28.3").await.unwrap(),
+            "0.28.2"
+        );
+        assert_eq!(lookups.load(SeqCst), 3);
+        // Ten minutes on, it is looked up again.
+        let expired = later + LATEST_RELEASE_TTL;
+        assert_eq!(
+            latest(github, false, expired, "0.28.3").await.unwrap(),
+            "0.28.3"
+        );
+        assert_eq!(lookups.load(SeqCst), 4);
+
+        // A failure is never kept: the answer before it stays, and the next lookup asks again.
+        let failed = cache
+            .latest_with(github, true, expired, || async {
+                Err(ComposeError::EngineReleaseUnavailable {
+                    reason: "offline".to_string(),
+                })
+            })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(
+            latest(github, false, expired, "0.28.4").await.unwrap(),
+            "0.28.3"
+        );
+        let past = expired + LATEST_RELEASE_TTL;
+        let empty = LatestReleases::default();
+        assert!(
+            empty
+                .latest_with(github, false, past, || async {
+                    Err(ComposeError::EngineReleaseUnavailable {
+                        reason: "offline".to_string(),
+                    })
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            empty
+                .latest_with(github, false, past, look_up("0.28.4"))
+                .await
+                .unwrap()
+                .version,
+            "0.28.4"
+        );
+        assert_eq!(lookups.load(SeqCst), 5);
     }
 
     /// A release source that records the versions it is asked for: 0.28.1 exists, 0.27.0 is

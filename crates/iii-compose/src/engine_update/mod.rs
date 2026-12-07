@@ -36,8 +36,8 @@ use std::{path::PathBuf, time::Duration};
 
 pub use record::{GuardLaunch, Supervision};
 
-pub(crate) use check::check as engine_check;
 pub use check::{EngineCheck, WorkerCheck, WorkerStatus};
+pub(crate) use check::{LatestReleases, check as engine_check};
 pub use guard::{ENV as GUARD_ENV, requested as guard_requested, run as run_guard};
 pub use release::{EngineRelease, ReleaseAsset, ReleaseError, ReleaseSource, set_release_source};
 pub(crate) use restart::after_serve;

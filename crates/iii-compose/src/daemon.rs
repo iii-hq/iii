@@ -621,6 +621,8 @@ pub struct Daemon {
     engine_update_running: std::sync::atomic::AtomicBool,
     /// The running engine update's operation, once it has one, for the refusals to name.
     engine_update_operation: std::sync::Mutex<Option<String>>,
+    /// The latest stable iii release `compose::engine-check` looked up, for its next callers.
+    latest_releases: crate::engine_update::LatestReleases,
 }
 
 /// One compose file's mutation lock, and what holds it: the compose function and its operation
@@ -911,6 +913,7 @@ impl Daemon {
             builds: Mutex::new(BTreeMap::new()),
             engine_update_running: std::sync::atomic::AtomicBool::new(false),
             engine_update_operation: std::sync::Mutex::new(None),
+            latest_releases: Default::default(),
         });
 
         *daemon.supervisor.try_lock().expect("new supervisor slot") =
@@ -2500,6 +2503,10 @@ impl Daemon {
 
     pub(crate) fn engine_policy(&self) -> &EnginePolicy {
         &self.engine_policy
+    }
+
+    pub(crate) fn latest_releases(&self) -> &crate::engine_update::LatestReleases {
+        &self.latest_releases
     }
 
     /// Marks an engine update as running, or no longer; `false` when one already was. No longer

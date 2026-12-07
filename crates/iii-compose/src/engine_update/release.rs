@@ -63,6 +63,12 @@ pub trait ReleaseSource: Send + Sync + 'static {
 
     /// The `iii` binary inside `archive`.
     fn extract(&self, archive: &[u8]) -> Result<Vec<u8>, ReleaseError>;
+
+    /// Where releases are looked up, such as `https://api.github.com`: what the daemon keeps
+    /// the latest stable release under. One place unless a source says otherwise.
+    fn api_base(&self) -> String {
+        String::new()
+    }
 }
 
 static SOURCE: OnceLock<Box<dyn ReleaseSource>> = OnceLock::new();
