@@ -56,7 +56,10 @@ use crate::manifest::StartSpec;
 /// - `III_BUILD_DIR`, `III_BUILD_TIMEOUT_MS`, `III_BUILD_COMPOSE_FILE`, `III_PACKAGE_DIR` and
 ///   `III_PACKAGE_NAME` are what `iii call sandbox::build` and `iii call sandbox::start` read (spec 8.3), and
 ///   what a bundle on the host is handed (spec 7.5): Compose sets them, never the file.
-pub const RESERVED_ENV: [&str; 18] = [
+/// - `III_INTERFACE` is the `interface.json` (iii fx) in the worker's directory, which the
+///   `worker:` source already declares. The SDK sends each function's effects from it, so a
+///   value from the machine would give every worker the effects of one.
+pub const RESERVED_ENV: [&str; 19] = [
     "III_URL",
     "III_NAMESPACE",
     "III_COMPOSE_NAMESPACE",
@@ -75,7 +78,11 @@ pub const RESERVED_ENV: [&str; 18] = [
     crate::vm_call::PACKAGE_NAME_ENV,
     crate::vm_call::PACKAGE_KIND_ENV,
     crate::vm_call::CALL_DEFAULTS_ENV,
+    INTERFACE_ENV,
 ];
+
+/// iii fx: the path of the worker's `interface.json`, for its SDK. Empty: no file.
+pub const INTERFACE_ENV: &str = "III_INTERFACE";
 
 /// The compose file as `III_COMPOSE_FILE` names it: canonical, else absolute, else as given.
 pub(crate) fn canonical_compose_file(path: &Path) -> PathBuf {

@@ -221,6 +221,9 @@ type Client struct {
 	connStateDelivering bool
 	// otel is the client's OpenTelemetry pipeline (otel_client.go).
 	otel otelState
+
+	// iface is the interface.json of the worker (iii fx), read once in New.
+	iface *fxInterface
 }
 
 // Handler is a registered function's implementation. data is the raw JSON the engine
@@ -429,6 +432,11 @@ func New(url string, opts ...Option) *Client {
 	if managedName := os.Getenv("III_WORKER_NAME"); managedName != "" {
 		c.name = managedName
 	}
+	iface, warning := interfaceFromEnv()
+	c.iface = iface
+	if warning != "" {
+		log.Print("iii: " + warning)
+	}
 	if c.namespaceSet {
 		// Refused rather than read as absent, and refused here so nothing is
 		// dialled: the mistake is in the program text, and every call and
@@ -594,6 +602,13 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 	if strings.TrimSpace(id) == "" {
 		return nil, fmt.Errorf("iii: %s: id is required", name)
 	}
+	// iii fx: the function's entry of interface.json, the only source of
+	// Effects. A reconnect sends this same message again.
+	effects, warning := c.iface.effects(id)
+	if warning != "" {
+		log.Print("iii: " + warning)
+	}
+	msg.Effects = effects
 	if _, err := prepareJSON(msg); err != nil {
 		return nil, err
 	}

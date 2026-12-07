@@ -987,6 +987,10 @@ environment, credentials included. See
 | `III_COMPOSE_DIR`       | Canonical directory that contains the owning compose file.                      |
 | `III_WORKER_NAME`       | The key under `containers`.                                                     |
 | `III_CONFIG_NAME`       | The explicit configuration id or `<namespace>-<container-key>`, always present. |
+| `III_INTERFACE`         | The worker directory's `interface.json` (iii fx), empty when it has none.       |
+
+Compose does not set `III_INTERFACE` for a VM container, or for a worker without a directory on
+this machine. Its SDK then looks for `interface.json` from the folder of its program.
 
 Declaring a reserved variable in `environment` or an `env_file` fails with `RESERVED_ENV_OVERRIDE`.
 

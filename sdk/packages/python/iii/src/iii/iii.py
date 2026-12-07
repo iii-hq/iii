@@ -38,6 +38,7 @@ from websockets.asyncio.client import ClientConnection
 from . import _wire_json
 from . import streams as _streams
 from ._channels import resolve_headers
+from ._interface import Interface
 from .errors import (
     InvocationError,
     ObserveRejection,
@@ -717,6 +718,10 @@ class III:
         self._observe_host = _ObserveHost(self)
         self._reporter = Reporter(self._observe_host)
         self._observe_host.reporter = self._reporter
+        # iii fx: the `interface.json` of the worker, read once at the start.
+        self._interface, interface_warning = Interface.from_env()
+        if interface_warning:
+            log.warning(interface_warning)
 
         # Background event loop thread
         self._loop = asyncio.new_event_loop()
@@ -2551,6 +2556,11 @@ class III:
         # Only what the engine reads travels: the defaults (`private: false`,
         # `observable: true`) are left out, and hooks and `local_dispatch`
         # stay in this SDK.
+        # iii fx: the function's entry of `interface.json`, the only source of
+        # `effects`. A reconnect sends this same message again.
+        effects, effects_warning = self._interface.effects(function_id)
+        if effects_warning:
+            log.warning(effects_warning)
         msg = RegisterFunctionMessage(
             id=func.id,
             invocation=handler_or_invocation if isinstance(handler_or_invocation, HttpInvocationConfig) else None,
@@ -2561,6 +2571,7 @@ class III:
             args_format=resolved_args_format,
             private=True if private else None,
             observable=None if observable else False,
+            effects=effects,
         )
         # Isolate retained JSON fields from later caller mutations.
         msg = msg.model_copy(deep=True)

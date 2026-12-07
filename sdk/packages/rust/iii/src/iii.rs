@@ -1932,6 +1932,8 @@ pub(crate) struct IIIInner {
     /// Observer hooks, by function id and for every function.
     pub(crate) hooks: HookStore,
     worker_metadata: Mutex<Option<WorkerMetadata>>,
+    /// iii fx: the `interface.json` of the worker, read once at the start.
+    interface: crate::interface::Interface,
     connection_state: Mutex<IIIConnectionState>,
     /// Set when the engine rejects registration (fatal, no reconnect).
     fatal_error: Mutex<Option<Error>>,
@@ -2012,8 +2014,21 @@ impl IIIClient {
     /// Create a client with explicit control over managed environment identity.
     pub(crate) fn with_identity(
         address: &str,
+        metadata: WorkerMetadata,
+        identity_mode: WorkerIdentityMode,
+    ) -> Self {
+        let (interface, warning) = crate::interface::Interface::from_env();
+        if let Some(warning) = warning {
+            tracing::warn!("{warning}");
+        }
+        Self::with_interface(address, metadata, identity_mode, interface)
+    }
+
+    fn with_interface(
+        address: &str,
         mut metadata: WorkerMetadata,
         identity_mode: WorkerIdentityMode,
+        interface: crate::interface::Interface,
     ) -> Self {
         if identity_mode == WorkerIdentityMode::Managed {
             apply_managed_identity_from_env(&mut metadata);
@@ -2057,6 +2072,7 @@ impl IIIClient {
             hook_timeout_ms: AtomicU64::new(crate::observable::HOOK_TIMEOUT.as_millis() as u64),
             held_frames: Mutex::new(Vec::new()),
             marker: Mutex::new(None),
+            interface,
         };
         let inner = Arc::new(inner);
         {
@@ -2460,7 +2476,7 @@ impl IIIClient {
 
     fn register_function_parts(&self, parts: RegistrationParts) -> FunctionRef {
         let RegistrationParts {
-            message,
+            mut message,
             handler,
             local_dispatch,
         } = parts;
@@ -2468,6 +2484,13 @@ impl IIIClient {
         if id.trim().is_empty() {
             panic!("id is required");
         }
+        // iii fx: the function's entry of `interface.json`. The file is the
+        // only source; a reconnect sends this same message again.
+        let (effects, warning) = self.inner.interface.effects(&id);
+        if let Some(warning) = warning {
+            tracing::warn!("{warning}");
+        }
+        message.effects = effects;
         let new_entry = |deliver: Option<Arc<dyn ErasedDeliverHook>>, matching: Option<Match>| {
             Arc::new(FunctionEntry::new(
                 id.clone(),
@@ -5234,6 +5257,57 @@ mod tests {
         assert_eq!(stored.message.description.as_deref(), Some("reshaped"));
         assert_eq!(stored.message.metadata, Some(json!({"owner": "sdk"})));
         assert!(stored.handler.is_some());
+    }
+
+    /// iii fx: each registration takes its function's entry of
+    /// `interface.json`, and keeps it in the message that a reconnect sends.
+    #[tokio::test]
+    async fn a_registration_takes_its_entry_of_interface_json() {
+        let dir = std::env::temp_dir().join(format!("iii-fx-client-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("interface.json");
+        std::fs::write(
+            &file,
+            r#"{"functions": [{"id": "notes::save", "grade": "confirmed", "laws": ["idempotent"],
+                "effects": [{"kind": "write", "name": "notes:Notes"}]}]}"#,
+        )
+        .unwrap();
+        let (interface, warning) =
+            crate::interface::Interface::load(&crate::interface::Located::Named(file));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(warning.is_none());
+
+        let iii = IIIClient::with_interface(
+            "ws://127.0.0.1:0",
+            WorkerMetadata::default(),
+            WorkerIdentityMode::Explicit,
+            interface,
+        );
+        let handler = || RegisterFunction::new_async(|input: Value| async move { Ok(input) });
+        iii.register_function("notes::save", handler());
+        iii.register_function("notes::other", handler());
+
+        let funcs = iii.inner.functions.lock().unwrap();
+        assert_eq!(
+            funcs["notes::save"].message.effects,
+            Some(json!({
+                "list": [{ "kind": "write", "name": "notes:Notes" }],
+                "grade": "confirmed",
+                "laws": ["idempotent"]
+            }))
+        );
+        assert_eq!(funcs["notes::other"].message.effects, None);
+        drop(funcs);
+        // A reconnect sends the messages kept in memory: the same list.
+        let replay: Vec<Value> = iii
+            .collect_registrations()
+            .iter()
+            .map(|envelope| serde_json::from_str(envelope.payload.as_str()).unwrap())
+            .collect();
+        let saved = replay.iter().find(|m| m["id"] == "notes::save").unwrap();
+        assert_eq!(saved["effects"]["list"][0]["name"], "notes:Notes");
+        let other = replay.iter().find(|m| m["id"] == "notes::other").unwrap();
+        assert!(other.get("effects").is_none());
     }
 
     #[tokio::test]
