@@ -80,3 +80,22 @@ resource "aws_route53_record" "www_aaaa" {
     evaluate_target_health = false
   }
 }
+
+# Ask iii (website/docs-ai) on iii Cloud: environment docs-ai of project iii.
+# The TXT record proves the domain to iii Cloud; the CNAME brings its traffic,
+# and the certificate's HTTP-01 challenge, to the environment's address.
+resource "aws_route53_record" "docs_ai_cname" {
+  zone_id = data.aws_route53_zone.iii_dev.zone_id
+  name    = "docs-ai.iii.dev"
+  type    = "CNAME"
+  ttl     = 300
+  records = ["iii-docs-ai.iii.cloud"]
+}
+
+resource "aws_route53_record" "docs_ai_verification" {
+  zone_id = data.aws_route53_zone.iii_dev.zone_id
+  name    = "_iii-cloud.docs-ai.iii.dev"
+  type    = "TXT"
+  ttl     = 300
+  records = ["iii-verify=5ce3a1c0977b4b859bad11360f923d28"]
+}
