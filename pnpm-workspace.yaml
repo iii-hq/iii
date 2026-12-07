@@ -12,7 +12,7 @@ packages:
 overrides:
   esbuild: ^0.28.1
   katex: ^0.18.2
-  minimatch: ^11.0.4
+  minimatch: ^11.0.10
   source-map-js: ^1.2.2
 
 patchedDependencies:
