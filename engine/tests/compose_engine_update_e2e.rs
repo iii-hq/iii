@@ -3,21 +3,29 @@
 //!
 //! One debug build plays both releases: each copy has its version written into the slot that
 //! debug builds carry (`iii::version`), so the copy it starts from says 0.28.0 and the one it
-//! installs says 0.28.1. Linux only: the slot is patched in an ELF file, and the daemon's
-//! restart is an `exec` of the binary it swapped in place.
-#![cfg(target_os = "linux")]
+//! installs says 0.28.1. Linux and debug builds only: the slot is patched in an ELF file, the
+//! daemon's restart is an `exec` of the binary it swapped in place, and the release server and
+//! the switches that make a build hang or crash on purpose exist in debug builds alone.
+//!
+//! Each project's compose file is a symlink to the real one, beside a lock, so every test also
+//! checks that an update writes through the link and keeps the files' modes.
+#![cfg(all(target_os = "linux", debug_assertions))]
 
 use std::{
+    hash::{Hash, Hasher},
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
-use iii_sdk::{InitOptions, protocol::CallRequest, register_worker};
+use iii_sdk::{
+    Capture, IIIClient, InitOptions, ObserverHandle, RegisterFunction, Source,
+    protocol::CallRequest, register_worker,
+};
 use serde_json::{Value, json};
 
 const OLD: &str = "0.28.0";
@@ -146,6 +154,8 @@ fn serve_release(dir: PathBuf, version: &str) -> u16 {
     })
     .to_string();
     let named = format!("/repos/iii-hq/iii/releases/tags/iii/v{version}");
+    // The listing, for the fallback that reads every page: this one release.
+    let release = (release.clone(), format!("[{release}]"));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (dir, release, named) = (dir.clone(), release.clone(), named.clone());
@@ -155,7 +165,7 @@ fn serve_release(dir: PathBuf, version: &str) -> u16 {
     port
 }
 
-fn answer(stream: TcpStream, dir: &Path, release: &str, named: &str) {
+fn answer(stream: TcpStream, dir: &Path, (release, list): &(String, String), named: &str) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request = String::new();
     if reader.read_line(&mut request).is_err() {
@@ -185,6 +195,14 @@ fn answer(stream: TcpStream, dir: &Path, release: &str, named: &str) {
             release.len() as u64,
         );
         let _ = stream.write_all(release.as_bytes());
+    } else if path.starts_with("/repos/iii-hq/iii/releases?") {
+        let list = if path.contains("page=1") || !path.contains("page=") {
+            list.as_str()
+        } else {
+            "[]"
+        };
+        let _ = send(&mut stream, "200 OK", "application/json", list.len() as u64);
+        let _ = stream.write_all(list.as_bytes());
     } else if let Some(name) = path.strip_prefix("/assets/")
         && let Ok(mut file) = std::fs::File::open(dir.join(name))
     {
@@ -227,7 +245,32 @@ struct Case {
     port: u16,
     release_port: u16,
     daemon: Option<Child>,
+    /// More variables for every start: the debug switches a test sets.
+    env: Vec<(&'static str, String)>,
 }
+
+/// The files an update replaces and a rollback puts back, as they are now.
+#[derive(Debug, PartialEq, Eq)]
+struct Files {
+    /// A hash of `bin/iii`: the binaries are too large to print.
+    binary: u64,
+    compose: String,
+    compose_mode: u32,
+    lock: String,
+    lock_mode: u32,
+    /// `worker-compose.yaml` is still a symlink to the real file.
+    linked: bool,
+}
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What the debug-only `III_TEST_ENGINE_UPDATE_EDIT=1` appends to the compose file and its lock
+/// during an update, where a worker that moves would write them.
+const EDITED: &str = "# edited by the engine update under test\n";
 
 impl Case {
     /// `release` is the `iii` the release server offers.
@@ -245,38 +288,57 @@ impl Case {
         let namespace = format!("eu-{name}");
         let project = root.path().join("project");
         std::fs::create_dir_all(project.join("home")).unwrap();
+        // `slow-on` holds a version and seconds: on that version, `api` waits that long before
+        // it connects. `fail-on` holds a version `api` refuses to run on.
         let worker = project.join("api.sh");
         std::fs::write(
             &worker,
             format!(
-                "#!/bin/sh\nEXE='{exe}'\nFAIL_ON='{fail}'\nif [ -f \"$FAIL_ON\" ] && [ \"$(\"$EXE\" --version)\" = \"$(cat \"$FAIL_ON\")\" ]; then\n  echo \"api: refusing to run on iii $(cat \"$FAIL_ON\")\" >&2\n  exit 1\nfi\nexec '{test}' --ignored --exact engine_update_worker_fixture --nocapture\n",
+                "#!/bin/sh\nEXE='{exe}'\nSLOW_ON='{slow}'\nFAIL_ON='{fail}'\nVERSION=\"$(\"$EXE\" --version)\"\nif [ -f \"$SLOW_ON\" ] && [ \"$VERSION\" = \"$(sed -n 1p \"$SLOW_ON\")\" ]; then\n  sleep \"$(sed -n 2p \"$SLOW_ON\")\"\nfi\nif [ -f \"$FAIL_ON\" ] && [ \"$VERSION\" = \"$(cat \"$FAIL_ON\")\" ]; then\n  echo \"api: refusing to run on iii $VERSION\" >&2\n  exit 1\nfi\nexec '{test}' --ignored --exact engine_update_worker_fixture --nocapture\n",
                 exe = bin.join("iii").display(),
+                slow = root.path().join("slow-on").display(),
                 fail = root.path().join("fail-on").display(),
                 test = std::env::current_exe().unwrap().display(),
             ),
         )
         .unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The real file and its lock, with modes of their own, and the name the daemon reads
+        // as a symlink to it.
+        let real = project.join("compose.real.yaml");
         std::fs::write(
-            project.join("worker-compose.yaml"),
+            &real,
             format!(
                 "namespace: {namespace}\nstartup_timeout: 60s\nstop_timeout: 5s\nengine:\n  url: ws://127.0.0.1:{port}\n  workers:\n    iii-worker-manager:\n      host: 127.0.0.1\n      port: {port}\ncontainers:\n  api:\n    worker: path://.\n    scripts:\n      run: ./api.sh\n"
             ),
         )
         .unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let lock = project.join("compose.real.lock");
+        std::fs::write(&lock, "version: 1\ncontainers: {}\n").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink("compose.real.yaml", project.join("worker-compose.yaml"))
+            .unwrap();
         Self {
             root,
             namespace,
             port,
             release_port,
             daemon: None,
+            env: Vec::new(),
         }
+    }
+
+    fn with_env(mut self, name: &'static str, value: &str) -> Self {
+        self.env.push((name, value.to_string()));
+        self
     }
 
     fn path(&self, name: &str) -> PathBuf {
         self.root.path().join(name)
     }
 
+    /// The real compose file, as the daemon names its project.
     fn compose_file(&self) -> PathBuf {
         self.path("project/worker-compose.yaml")
             .canonicalize()
@@ -289,16 +351,48 @@ impl Case {
             .join("engine-update.json")
     }
 
+    fn backup(&self) -> PathBuf {
+        self.record_path().with_file_name("engine-update")
+    }
+
+    fn guard_log(&self) -> String {
+        std::fs::read_to_string(self.record_path().with_file_name("engine-update-guard.log"))
+            .unwrap_or_default()
+    }
+
     fn record(&self) -> Option<Value> {
         let text = std::fs::read(self.record_path()).ok()?;
         serde_json::from_slice(&text).ok()
     }
 
-    /// Starts the daemon on the old build, its output in files as a `nohup` run's would be.
-    fn start(&mut self) {
-        let out = std::fs::File::create(self.path("daemon.out")).unwrap();
-        let err = std::fs::File::create(self.path("daemon.err")).unwrap();
-        let child = Command::new(self.path("bin/iii"))
+    fn files(&self) -> Files {
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let compose = self.path("project/compose.real.yaml");
+        let lock = self.path("project/compose.real.lock");
+        Files {
+            binary: hash_of(&std::fs::read(self.path("bin/iii")).unwrap()),
+            compose: std::fs::read_to_string(&compose).unwrap(),
+            compose_mode: mode(&compose),
+            lock: std::fs::read_to_string(&lock).unwrap(),
+            lock_mode: mode(&lock),
+            linked: std::fs::symlink_metadata(self.path("project/worker-compose.yaml"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+        }
+    }
+
+    /// The command that starts the daemon on whatever `bin/iii` is now, as a supervisor would.
+    fn command(&self) -> Command {
+        let append = |name: &str| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.path(name))
+                .unwrap()
+        };
+        let mut command = Command::new(self.path("bin/iii"));
+        command
             .current_dir(self.path("project"))
             .args(["compose", "--namespace", &self.namespace, "--up"])
             .env("HOME", self.path("project/home"))
@@ -316,21 +410,27 @@ impl Case {
             .env_remove("III_COMPOSE_NAMESPACE")
             .env_remove("III_GITHUB_TOKEN")
             .env_remove("GITHUB_TOKEN")
+            .envs(self.env.iter().map(|(name, value)| (*name, value.as_str())))
             .stdin(Stdio::null())
-            .stdout(out)
-            .stderr(err)
-            .spawn()
-            .unwrap();
-        self.daemon = Some(child);
+            .stdout(append("daemon.out"))
+            .stderr(append("daemon.err"));
+        command
+    }
+
+    /// Starts the daemon, its output in files as a `nohup` run's would be.
+    fn start(&mut self) {
+        self.daemon = Some(self.command().spawn().unwrap());
     }
 
     fn output(&self) -> String {
         let read = |name| std::fs::read_to_string(self.path(name)).unwrap_or_default();
         format!(
-            "--- daemon.out\n{}\n--- daemon.err\n{}\n--- guard.log\n{}",
+            "--- daemon.out\n{}\n--- daemon.err\n{}\n--- guard.log\n{}\n--- record\n{}",
             read("daemon.out"),
             read("daemon.err"),
-            std::fs::read_to_string(self.record_path().with_file_name("engine-update-guard.log"))
+            self.guard_log(),
+            self.record()
+                .map(|record| record.to_string())
                 .unwrap_or_default()
         )
     }
@@ -378,6 +478,20 @@ impl Case {
         }
     }
 
+    /// Starts an update to [`NEW`] and answers its operation id.
+    async fn update(&self) -> String {
+        let operation_id = format!("compose:engine-update-{}", uuid::Uuid::new_v4());
+        let accepted = self
+            .call_registered(
+                "compose::engine-update",
+                json!({ "version": NEW, "operation_id": operation_id }),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("engine-update: {error}\n{}", self.output()));
+        assert_eq!(accepted["status"], "accepted", "{accepted}");
+        operation_id
+    }
+
     /// Waits for `api` to run, as `compose::status` says.
     async fn wait_ready(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -413,6 +527,94 @@ impl Case {
         panic!("the update never finished\n{}", self.output());
     }
 
+    /// Waits until the record says `ready` of itself.
+    async fn wait_record(&mut self, what: &str, ready: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            self.reap();
+            if let Some(record) = self.record()
+                && ready(&record)
+            {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the record never said {what}\n{}", self.output());
+    }
+
+    /// Waits for the daemon the test started to exit.
+    async fn wait_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            if let Some(status) = self.daemon.as_mut().unwrap().try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the daemon never exited\n{}", self.output());
+    }
+
+    /// Follows the operation on whichever engine runs now, as a client does across the
+    /// restart: a new connection, a new observer filtered on the operation, then one read of
+    /// `compose::operation` for what came before it.
+    async fn follow(&self, operation_id: &str) -> (Follower, Value) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let client = register_worker(
+                &format!("ws://127.0.0.1:{}", self.port),
+                InitOptions {
+                    metadata: Some(iii_sdk::iii::WorkerMetadata {
+                        name: format!("engine-update-follower-{}", uuid::Uuid::new_v4()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            let (sender, events) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            let target = format!("test::engine-update-progress-{}", uuid::Uuid::new_v4());
+            client.register_function(
+                target.as_str(),
+                RegisterFunction::new(move |payload: Value| {
+                    let _ = sender.send(payload["input"].clone());
+                    Ok::<_, iii_sdk::Error>(Value::Null)
+                }),
+            );
+            let observer = client.observe(
+                Source::function(iii_compose::operation::PROGRESS_FUNCTION_ID)
+                    .namespace(&self.namespace)
+                    .filters(json!({ "input.operation_id": { "$eq": operation_id } }))
+                    .capture([Capture::Input]),
+                target.as_str(),
+            );
+            let ready = tokio::time::timeout(Duration::from_secs(5), observer.ready()).await;
+            if matches!(ready, Ok(Ok(()))) {
+                let follower = Follower {
+                    client,
+                    observer,
+                    events,
+                };
+                if let Ok(snapshot) = self
+                    .call(
+                        "compose::operation",
+                        json!({ "operation_id": operation_id }),
+                    )
+                    .await
+                {
+                    return (follower, snapshot);
+                }
+                follower.close().await;
+            } else {
+                client.shutdown_async().await;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "could not follow {operation_id}\n{}",
+                self.output()
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
     /// Waits for the original daemon process when it exited, so it is no zombie.
     fn reap(&mut self) {
         if let Some(daemon) = &mut self.daemon {
@@ -432,21 +634,86 @@ impl Case {
             .unwrap();
         String::from_utf8_lossy(&says.stdout).trim().to_string()
     }
+
+    /// The `iii compose` daemons of this case that run now, the guard not counted.
+    fn daemons(&self) -> Vec<u32> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| running(*pid) && is_ours(*pid, self.root.path()))
+            .filter(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+                    cmdline
+                        .split(|byte| *byte == 0)
+                        .any(|arg| arg == b"compose")
+                })
+            })
+            .collect()
+    }
+}
+
+/// An observer of one operation's progress, on one engine.
+struct Follower {
+    client: IIIClient,
+    observer: ObserverHandle,
+    events: tokio::sync::mpsc::UnboundedReceiver<Value>,
+}
+
+impl Follower {
+    /// The events received until one satisfies `last`, that one included.
+    async fn until(&mut self, what: &str, last: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                Ok(Some(event)) => {
+                    let done = last(&event);
+                    seen.push(event);
+                    if done {
+                        return seen;
+                    }
+                }
+                Ok(None) | Err(_) => panic!("no {what} event; got {seen:#?}"),
+            }
+        }
+    }
+
+    /// What else arrives within `wait`: events go through the engine one call each, so one
+    /// may come after a later one.
+    async fn drain(&mut self, wait: Duration) -> Vec<Value> {
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + wait;
+        while let Ok(Some(event)) = tokio::time::timeout_at(deadline, self.events.recv()).await {
+            seen.push(event);
+        }
+        seen
+    }
+
+    async fn close(self) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.observer.dispose()).await;
+        self.client.shutdown_async().await;
+    }
 }
 
 impl Drop for Case {
-    /// Stops whichever daemon runs the project now: the one the test started, or the one the
-    /// guard started.
+    /// Stops whichever daemon runs the project now: the one the test started, the one the
+    /// guard or a test started, and a guard still waiting.
     fn drop(&mut self) {
-        let mut pids = Vec::new();
+        let mut pids = self.daemons();
         if let Some(daemon) = &mut self.daemon
             && daemon.try_wait().ok().flatten().is_none()
         {
             pids.push(daemon.id());
         }
-        if let Some(pid) = self.record().and_then(|record| record["pid"].as_u64()) {
-            pids.push(pid as u32);
+        if let Some(record) = self.record() {
+            for key in ["pid", "guard_pid"] {
+                if let Some(pid) = record[key].as_u64() {
+                    pids.push(pid as u32);
+                }
+            }
         }
+        pids.sort_unstable();
         pids.dedup();
         for pid in &pids {
             if running(*pid) && is_ours(*pid, self.root.path()) {
@@ -457,7 +724,11 @@ impl Drop for Case {
             }
         }
         let deadline = Instant::now() + Duration::from_secs(30);
-        while pids.iter().any(|pid| running(*pid)) && Instant::now() < deadline {
+        while pids
+            .iter()
+            .any(|pid| running(*pid) && is_ours(*pid, self.root.path()))
+            && Instant::now() < deadline
+        {
             self.reap();
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -524,14 +795,22 @@ fn engine_update_worker_fixture() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(engine_update)]
 async fn an_update_restarts_on_the_new_build_and_keeps_it() {
-    let mut case = Case::new("keeps", &builds().new);
+    let mut case = Case::new("keeps", &builds().new).with_env("III_TEST_ENGINE_UPDATE_EDIT", "1");
+    // On the new build `api` takes a while, so a client can follow the trial.
+    std::fs::write(case.path("slow-on"), format!("{NEW}\n8\n")).unwrap();
     case.start();
     case.wait_ready().await;
     let pid = case.daemon_pid();
-    let compose_before = std::fs::read(case.compose_file()).unwrap();
+    let before = case.files();
+    assert!(before.linked);
 
+    // The file named as the symlink is the project's own file.
+    let link = case.path("project/worker-compose.yaml");
     let check = case
-        .call("compose::engine-check", json!({}))
+        .call(
+            "compose::engine-check",
+            json!({ "file": link.to_string_lossy() }),
+        )
         .await
         .unwrap_or_else(|error| panic!("engine-check: {error}\n{}", case.output()));
     assert_eq!(check["current"], OLD, "{check}");
@@ -561,11 +840,57 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
     let accepted = case
         .call_registered(
             "compose::engine-update",
-            json!({ "version": NEW, "operation_id": operation_id }),
+            json!({
+                "version": NEW,
+                "operation_id": operation_id,
+                "file": link.to_string_lossy(),
+            }),
         )
         .await
         .unwrap_or_else(|error| panic!("engine-update: {error}\n{}", case.output()));
     assert_eq!(accepted["status"], "accepted", "{accepted}");
+
+    // Across the restart, a client connects again, observes again, and reads where the
+    // operation is: on trial, with the sequence carried on.
+    case.wait_record("verifying", |record| record["phase"] == "verifying")
+        .await;
+    let (mut follower, snapshot) = case.follow(&operation_id).await;
+    assert_eq!(snapshot["status"], "running", "{snapshot}");
+    assert_eq!(snapshot["last_event"]["phase"], "verifying", "{snapshot}");
+    assert_eq!(
+        snapshot["last_event"]["detail"],
+        format!("iii {NEW} is up; waiting for 1 worker"),
+        "{snapshot}"
+    );
+    let mut events = follower
+        .until("terminal", |event| event["terminal"] == true)
+        .await;
+    events.extend(follower.drain(Duration::from_secs(3)).await);
+    follower.close().await;
+    events.sort_by_key(|event| event["sequence"].as_u64());
+    let ready = events
+        .iter()
+        .find(|event| event["phase"] == "ready")
+        .unwrap_or_else(|| panic!("no ready event: {events:#?}"));
+    assert_eq!(ready["container"], "api", "{ready}");
+    assert_eq!(
+        ready["detail"],
+        format!("Connected to iii {NEW}"),
+        "{ready}"
+    );
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["phase"], "complete", "{terminal}");
+    // Every event after the snapshot arrives, none twice: in order once sorted by `sequence`.
+    let sequences = events
+        .iter()
+        .map(|event| event["sequence"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    let first = snapshot["last_sequence"].as_u64().unwrap() + 1;
+    assert_eq!(
+        sequences,
+        (first..=terminal["sequence"].as_u64().unwrap()).collect::<Vec<_>>(),
+        "{events:#?}\nafter {snapshot}"
+    );
 
     let snapshot = case.wait_finished(&operation_id).await;
     assert_eq!(
@@ -579,9 +904,9 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
         json!({ "engine": { "from": OLD, "to": NEW }, "workers": [] }),
         "{snapshot}"
     );
-    assert!(
-        snapshot["last_sequence"].as_u64().unwrap() > 5,
-        "the new daemon carried the sequence on: {snapshot}"
+    assert_eq!(
+        snapshot["last_sequence"], terminal["sequence"],
+        "{snapshot}"
     );
     assert_eq!(case.exe_version(), NEW);
     assert!(running(pid), "the daemon keeps its pid across the restart");
@@ -591,14 +916,28 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
         case.output()
     );
     case.wait_ready().await;
-    assert_eq!(std::fs::read(case.compose_file()).unwrap(), compose_before);
+
+    // The update stays, and so do the file and the lock it wrote: through the link, with their
+    // modes.
+    let after = case.files();
+    assert_eq!(
+        after.binary,
+        hash_of(&std::fs::read(&builds().new).unwrap()),
+        "bin/iii is the new build"
+    );
+    assert_eq!(after.compose, format!("{}{EDITED}", before.compose));
+    assert_eq!(after.lock, format!("{}{EDITED}", before.lock));
+    assert_eq!(
+        (after.compose_mode, after.lock_mode, after.linked),
+        (0o640, 0o600, true)
+    );
     let record = case.record().expect("the record answers for a day");
     assert_eq!(record["phase"], "complete", "{record}");
     assert_eq!(record["verify"], json!(["api"]), "{record}");
     assert_eq!(record["before"]["api"], "ready", "{record}");
     assert_eq!(record["attempts"], 1, "{record}");
     assert!(
-        !case.record_path().with_file_name("engine-update").exists(),
+        !case.backup().exists(),
         "the saved binary and files go once the update stays"
     );
 
@@ -613,22 +952,37 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(engine_update)]
 async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
-    let mut case = Case::new("rolls", &builds().new);
-    // `api` refuses to run on the new build only.
+    let mut case = Case::new("rolls", &builds().new).with_env("III_TEST_ENGINE_UPDATE_EDIT", "1");
+    // `api` refuses to run on the new build only, after a while.
     std::fs::write(case.path("fail-on"), NEW).unwrap();
+    std::fs::write(case.path("slow-on"), format!("{NEW}\n6\n")).unwrap();
     case.start();
     case.wait_ready().await;
     let pid = case.daemon_pid();
-    let compose_before = std::fs::read(case.compose_file()).unwrap();
+    let before = case.files();
+    assert_eq!(
+        before.binary,
+        hash_of(&std::fs::read(&builds().old).unwrap())
+    );
 
-    let operation_id = format!("compose:engine-update-{}", uuid::Uuid::new_v4());
-    case.call_registered(
-        "compose::engine-update",
-        json!({ "version": NEW, "operation_id": operation_id }),
-    )
-    .await
-    .unwrap_or_else(|error| panic!("engine-update: {error}\n{}", case.output()));
+    let operation_id = case.update().await;
 
+    // The new engine announces the rollback before it restarts the old one.
+    case.wait_record("verifying", |record| record["phase"] == "verifying")
+        .await;
+    let (mut follower, snapshot) = case.follow(&operation_id).await;
+    assert_eq!(snapshot["status"], "running", "{snapshot}");
+    let events = follower
+        .until("rolling-back", |event| event["phase"] == "rolling-back")
+        .await;
+    follower.close().await;
+    assert_eq!(
+        events.last().unwrap()["detail"],
+        format!("Rolling back to iii {OLD}: api failed on iii {NEW}"),
+        "{events:#?}"
+    );
+
+    // Then the old engine: a client connects a second time, and reads the outcome.
     let snapshot = case.wait_finished(&operation_id).await;
     assert_eq!(
         snapshot["status"],
@@ -636,9 +990,9 @@ async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
         "{snapshot}\n{}",
         case.output()
     );
-    let detail = snapshot["last_event"]["detail"].as_str().unwrap();
+    assert_eq!(snapshot["last_event"]["terminal"], true, "{snapshot}");
     assert_eq!(
-        detail,
+        snapshot["last_event"]["detail"],
         format!("rolled back to {OLD}: api failed on iii {NEW}"),
         "{snapshot}"
     );
@@ -653,7 +1007,12 @@ async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
         "the daemon keeps its pid across both restarts"
     );
     case.wait_ready().await;
-    assert_eq!(std::fs::read(case.compose_file()).unwrap(), compose_before);
+    // The old binary, and the file and lock the update had changed, as they were.
+    assert_eq!(case.files(), before);
+    assert!(
+        !case.backup().exists(),
+        "the saved copies go with the update"
+    );
     let record = case.record().unwrap();
     assert_eq!(record["phase"], "failed", "{record}");
     assert_eq!(record["rollback_announced"], true, "{record}");
@@ -663,35 +1022,42 @@ async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
     assert_eq!(accepted["current"], OLD, "{accepted}");
 }
 
+/// A script that says it is the release and answers the self-test as `self_test` says, then
+/// does `rest` on anything else.
+fn fake_build(name: &str, self_test: &str, rest: &str) -> (tempfile::TempDir, PathBuf) {
+    let scratch = tempfile::Builder::new()
+        .prefix(&format!("engine-update-{name}-"))
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let script = scratch.path().join("iii");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {NEW}; exit 0; fi\nif [ -n \"$III_COMPOSE_ENGINE_UPDATE_SELFTEST\" ]; then\n{self_test}\nfi\n{rest}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (scratch, script)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(engine_update)]
 async fn a_new_build_that_dies_before_it_reads_the_record_is_rolled_back_by_the_guard() {
-    // It answers `--version` as the release, so the update installs it, and dies on anything
-    // else: nothing of the new binary ever runs.
-    let scratch = tempfile::Builder::new()
-        .prefix("engine-update-broken-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
-    let broken = scratch.path().join("iii");
-    std::fs::write(
-        &broken,
-        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {NEW}; exit 0; fi\nexit 1\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // It passes the checks before the swap, and dies on anything else: nothing of the new
+    // binary ever runs.
+    let (_scratch, broken) = fake_build(
+        "dies",
+        "echo 'engine-update selftest ok: a test build'; exit 0",
+        "exit 1",
+    );
     let mut case = Case::new("guard", &broken);
     case.start();
     case.wait_ready().await;
     let pid = case.daemon_pid();
-    let compose_before = std::fs::read(case.compose_file()).unwrap();
+    let before = case.files();
 
-    let operation_id = format!("compose:engine-update-{}", uuid::Uuid::new_v4());
-    case.call_registered(
-        "compose::engine-update",
-        json!({ "version": NEW, "operation_id": operation_id }),
-    )
-    .await
-    .unwrap_or_else(|error| panic!("engine-update: {error}\n{}", case.output()));
+    let operation_id = case.update().await;
 
     let snapshot = case.wait_finished(&operation_id).await;
     assert_eq!(
@@ -715,9 +1081,7 @@ async fn a_new_build_that_dies_before_it_reads_the_record_is_rolled_back_by_the_
     let restarted = record["pid"].as_u64().unwrap() as u32;
     assert_ne!(restarted, pid, "the guard started the old daemon itself");
     assert!(running(restarted));
-    let guard =
-        std::fs::read_to_string(case.record_path().with_file_name("engine-update-guard.log"))
-            .unwrap();
+    let guard = case.guard_log();
     assert!(
         guard.contains(&format!(
             "rolling back: iii {NEW} stopped before its workers were verified"
@@ -730,5 +1094,323 @@ async fn a_new_build_that_dies_before_it_reads_the_record_is_rolled_back_by_the_
     );
     assert_eq!(case.exe_version(), OLD, "the old build is back");
     case.wait_ready().await;
-    assert_eq!(std::fs::read(case.compose_file()).unwrap(), compose_before);
+    assert_eq!(case.files(), before);
+    assert!(!case.backup().exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(engine_update)]
+async fn a_new_build_that_fails_its_self_test_is_never_installed() {
+    let (_scratch, broken) = fake_build(
+        "selftest",
+        "echo 'error: this build cannot read worker-compose.yaml' >&2; exit 2",
+        "exit 1",
+    );
+    let mut case = Case::new("selftest", &broken);
+    case.start();
+    case.wait_ready().await;
+    let pid = case.daemon_pid();
+    let before = case.files();
+
+    let operation_id = case.update().await;
+    let snapshot = case.wait_finished(&operation_id).await;
+    assert_eq!(
+        snapshot["status"],
+        "failed",
+        "{snapshot}\n{}",
+        case.output()
+    );
+    assert_eq!(
+        snapshot["last_event"]["detail"],
+        format!(
+            "the downloaded iii {NEW} failed its self-test on this project (exit status: 2): \
+             error: this build cannot read worker-compose.yaml"
+        ),
+        "{snapshot}"
+    );
+    // Nothing stopped and nothing changed.
+    assert!(
+        case.daemon.as_mut().unwrap().try_wait().unwrap().is_none(),
+        "the daemon never restarted\n{}",
+        case.output()
+    );
+    assert_eq!(case.daemon_pid(), pid);
+    assert_eq!(case.files(), before);
+    assert!(case.record().is_none(), "no update was recorded");
+    assert!(!case.backup().exists());
+    assert!(
+        case.guard_log().is_empty(),
+        "no guard was started for an update that never swaps"
+    );
+    case.wait_ready().await;
+}
+
+/// The new build stops itself at `point` and stays stopped: the guard must kill it, put the old
+/// build back and start it, with `reason`.
+async fn a_new_build_that_hangs(name: &str, point: &str, reason: &str) {
+    let mut case = Case::new(name, &builds().new)
+        .with_env("III_TEST_ENGINE_UPDATE_FAST", "1")
+        .with_env("III_TEST_ENGINE_UPDATE_CRASH", point);
+    case.start();
+    case.wait_ready().await;
+    let pid = case.daemon_pid();
+    let before = case.files();
+
+    let operation_id = case.update().await;
+    let snapshot = case.wait_finished(&operation_id).await;
+    assert_eq!(
+        snapshot["status"],
+        "failed",
+        "{snapshot}\n{}",
+        case.output()
+    );
+    assert_eq!(
+        snapshot["last_event"]["detail"],
+        format!("rolled back to {OLD}: {reason}"),
+        "{snapshot}"
+    );
+    let status = case.wait_exit().await;
+    assert_eq!(
+        status.signal(),
+        Some(nix::sys::signal::Signal::SIGKILL as i32),
+        "the guard killed the hung build\n{}",
+        case.output()
+    );
+    let guard = case.guard_log();
+    assert!(
+        guard.contains(&format!("rolling back: {reason}")),
+        "{guard}"
+    );
+    assert!(
+        guard.contains(&format!("started iii {OLD} again")),
+        "{guard}"
+    );
+    let record = case.record().unwrap();
+    let restarted = record["pid"].as_u64().unwrap() as u32;
+    assert_ne!(restarted, pid);
+    assert!(running(restarted));
+    assert_eq!(case.exe_version(), OLD, "the old build is back");
+    case.wait_ready().await;
+    assert_eq!(case.files(), before);
+    assert!(!case.backup().exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(engine_update)]
+async fn a_new_build_that_hangs_before_it_counts_its_attempt_is_killed_and_rolled_back() {
+    // It hangs while it holds the record's lock: the guard must not wait for it.
+    a_new_build_that_hangs(
+        "hang-start",
+        "stop-before-hook",
+        &format!("iii {NEW} did not start within 15s"),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(engine_update)]
+async fn a_new_build_that_hangs_while_its_project_starts_is_killed_and_rolled_back() {
+    a_new_build_that_hangs(
+        "hang-up",
+        "stop-in-up",
+        &format!("iii {NEW} stopped responding while its project started"),
+    )
+    .await;
+}
+
+/// Plays systemd with `Restart=always`: starts the daemon again each time it exits, `times`
+/// times at most, and answers the exit statuses.
+async fn supervise(
+    case: &mut Case,
+    times: usize,
+    until: impl Fn(&Case) -> bool,
+) -> Vec<ExitStatus> {
+    let mut exits = Vec::new();
+    while exits.len() < times && !until(case) {
+        let status = case.wait_exit().await;
+        exits.push(status);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        case.start();
+    }
+    exits
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(engine_update)]
+async fn a_new_build_that_crashes_under_a_supervisor_is_rolled_back_after_three_attempts() {
+    let mut case = Case::new("crash-loop", &builds().new)
+        .with_env("III_TEST_ENGINE_UPDATE_FAST", "1")
+        .with_env("III_TEST_ENGINE_UPDATE_SUPERVISOR", "systemd")
+        .with_env("III_TEST_ENGINE_UPDATE_CRASH", "after-hook");
+    case.start();
+    case.wait_ready().await;
+    let before = case.files();
+
+    let operation_id = case.update().await;
+    let exits = supervise(&mut case, 3, |_| false).await;
+    assert!(
+        exits.iter().all(|status| status.code() == Some(70)),
+        "each start of the new build crashed after it counted itself: {exits:?}\n{}",
+        case.output()
+    );
+    // The fourth start is out of attempts: it puts the old build back and execs it.
+    let snapshot = case.wait_finished(&operation_id).await;
+    assert_eq!(
+        snapshot["status"],
+        "failed",
+        "{snapshot}\n{}",
+        case.output()
+    );
+    assert_eq!(
+        snapshot["last_event"]["detail"],
+        format!("rolled back to {OLD}: iii {NEW} did not start after 3 attempts"),
+        "{snapshot}"
+    );
+    let record = case.record().unwrap();
+    assert_eq!(record["attempts"], 3, "{record}");
+    assert_eq!(record["pid"].as_u64().unwrap() as u32, case.daemon_pid());
+    assert!(
+        case.daemon.as_mut().unwrap().try_wait().unwrap().is_none(),
+        "the fourth start runs on as the old build"
+    );
+    assert_eq!(case.exe_version(), OLD);
+    case.wait_ready().await;
+    assert_eq!(case.files(), before);
+    assert!(!case.backup().exists());
+    assert!(
+        !case.guard_log().contains("started iii"),
+        "under a supervisor the guard starts nothing itself: {}",
+        case.guard_log()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(engine_update)]
+async fn a_damaged_record_puts_the_old_build_back_and_ends_the_update() {
+    let mut case = Case::new("damaged", &builds().new)
+        .with_env("III_TEST_ENGINE_UPDATE_FAST", "1")
+        .with_env("III_TEST_ENGINE_UPDATE_SUPERVISOR", "systemd")
+        .with_env("III_TEST_ENGINE_UPDATE_CRASH", "after-hook");
+    case.start();
+    case.wait_ready().await;
+    let before = case.files();
+
+    let operation_id = case.update().await;
+    let status = case.wait_exit().await;
+    assert_eq!(status.code(), Some(70), "{}", case.output());
+    assert_eq!(case.exe_version(), NEW);
+    // The record no longer reads as one: valid JSON, of no phase there is.
+    let mut record = case.record().unwrap();
+    record["phase"] = json!("exploded");
+    let staged = case.record_path().with_extension("json.test");
+    std::fs::write(&staged, record.to_string()).unwrap();
+    std::fs::rename(&staged, case.record_path()).unwrap();
+    // The supervisor starts the new build again: it must not take the record for no update.
+    case.start();
+
+    let snapshot = case.wait_finished(&operation_id).await;
+    assert_eq!(
+        snapshot["status"],
+        "failed",
+        "{snapshot}\n{}",
+        case.output()
+    );
+    assert_eq!(
+        snapshot["last_event"]["detail"],
+        format!("rolled back to {OLD}: the update's record was damaged"),
+        "{snapshot}"
+    );
+    assert_eq!(case.exe_version(), OLD, "the old build is back");
+    case.wait_ready().await;
+    assert_eq!(case.files(), before);
+    assert!(!case.backup().exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(engine_update)]
+async fn a_stop_during_the_trial_rolls_back_and_starts_nothing() {
+    let mut case = Case::new("stopped", &builds().new).with_env("III_TEST_ENGINE_UPDATE_EDIT", "1");
+    // On the new build `api` takes long enough to stop the daemon while it waits.
+    std::fs::write(case.path("slow-on"), format!("{NEW}\n60\n")).unwrap();
+    case.start();
+    case.wait_ready().await;
+    let pid = case.daemon_pid();
+    let before = case.files();
+
+    let operation_id = case.update().await;
+    let trial = case
+        .wait_record("verifying", |record| record["phase"] == "verifying")
+        .await;
+    assert_eq!(trial["pid"].as_u64().unwrap() as u32, pid, "{trial}");
+
+    // A second start of the project is refused while this daemon runs the update, and changes
+    // nothing of it.
+    let second = case
+        .command()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!second.status.success(), "{second:?}");
+    let said = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        said.contains(&format!(
+            "iii process {pid} is updating this project's engine (operation {operation_id})"
+        )),
+        "{said}"
+    );
+    let now = case.record().unwrap();
+    for key in [
+        "operation_id",
+        "phase",
+        "pid",
+        "pid_birth",
+        "attempts",
+        "guard_pid",
+    ] {
+        assert_eq!(now[key], trial[key], "{key}: {now}");
+    }
+
+    // The operator stops the daemon: the old build, file and lock go back, and nothing starts.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    // It exits as any stopped daemon does.
+    case.wait_exit().await;
+    let record = case.record().unwrap();
+    assert_eq!(record["phase"], "failed", "{record}");
+    assert_eq!(record["no_restart"], true, "{record}");
+    let detail =
+        format!("rolled back to {OLD}: the engine was stopped while the update was being checked");
+    assert_eq!(record["outcome"]["detail"], detail, "{record}");
+    assert_eq!(case.exe_version(), OLD, "the old build is back");
+    assert_eq!(case.files(), before);
+    assert!(!case.backup().exists());
+    // The guard leaves without starting anything.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !case.guard_log().contains("leaving") && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(case.guard_log().contains("leaving"), "{}", case.output());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        case.daemons().is_empty(),
+        "nothing started the daemon again: {:?}\n{}",
+        case.daemons(),
+        case.output()
+    );
+    assert!(
+        !case.guard_log().contains("started iii"),
+        "{}",
+        case.guard_log()
+    );
+
+    // Started again by hand, the old build answers for the update.
+    case.start();
+    case.wait_ready().await;
+    let snapshot = case.wait_finished(&operation_id).await;
+    assert_eq!(snapshot["status"], "failed", "{snapshot}");
+    assert_eq!(snapshot["last_event"]["detail"], detail, "{snapshot}");
 }
