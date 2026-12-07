@@ -87,6 +87,7 @@ import {
   SDK_FEATURES,
   type StreamChannelRef,
 } from './iii-types'
+import { Interface } from './interface'
 import {
   type ActiveInvocation,
   currentContext,
@@ -496,6 +497,8 @@ class Sdk implements IIIClient {
   // Decision 22: a call to a private function this worker hosts freezes its input and result.
   private readonly freezePrivate = process.env.NODE_ENV === 'development'
   private readonly reporter: Reporter
+  /** iii fx: the `interface.json` of the worker, read once at the start. */
+  private readonly interface: Interface
   private readonly observeHost: ObserveHost
   private removeProcessMarker: () => void
 
@@ -547,6 +550,11 @@ class Sdk implements IIIClient {
       engineWsUrl: this.address,
       engineWsHeaders: resolveHeaders(options?.headers),
     })
+
+    // iii fx: the `interface.json` of the worker, read once.
+    const { iface, warning } = Interface.fromEnv()
+    this.interface = iface
+    if (warning) this.logWarn(warning)
 
     // Lets `iii ps` find this worker however it was started.
     this.removeProcessMarker = announceProcess(this.address, this.workerName)
@@ -611,14 +619,19 @@ class Sdk implements IIIClient {
     }
 
     const isHandler = typeof handlerOrInvocation === 'function'
+    // iii fx: the function's entry of `interface.json`, the only source of
+    // `effects`. A reconnect sends this same message again.
+    const { effects, warning } = this.interface.effects(functionId)
+    if (warning) this.logWarn(warning)
 
     const fullMessage: RegisterFunctionMessage = this.snapshotRegistration(
       isHandler
-        ? { ...registration, id: functionId, message_type: MessageType.RegisterFunction }
+        ? { ...registration, id: functionId, message_type: MessageType.RegisterFunction, effects }
         : {
             ...registration,
             id: functionId,
             message_type: MessageType.RegisterFunction,
+            effects,
             invocation: {
               url: handlerOrInvocation.url,
               method: handlerOrInvocation.method ?? 'POST',

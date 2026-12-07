@@ -1505,7 +1505,15 @@ async fn start_one_until_shutdown(
         })?;
     }
 
-    let plan = spawn_plan(&spawn_ctx);
+    // iii fx: chosen now, as the build or `pre_run` can write `interface.json`.
+    let mut run_env = user_env.clone();
+    if let Some(interface) = interface_env(&ctx.file.path, key, container) {
+        run_env.insert(crate::spawn::INTERFACE_ENV.to_string(), interface);
+    }
+    let plan = spawn_plan(&SpawnCtx {
+        user_env: &run_env,
+        ..spawn_ctx.clone()
+    });
     let Some(command) = plan.command() else {
         return Err(ComposeError::SpawnFailed {
             container: key.to_string(),
@@ -1708,6 +1716,29 @@ pub(crate) fn container_env(
         &mut user_env,
     )?;
     Ok(user_env)
+}
+
+/// iii fx: the `III_INTERFACE` of container `key`, the `interface.json` of its worker's
+/// directory, or empty when the directory has none. `None` leaves the SDK to find the file from
+/// its program: for a VM, whose guest has no host path, and for a worker with no directory here.
+pub(crate) fn interface_env(
+    compose_file: &std::path::Path,
+    key: &str,
+    container: &Container,
+) -> Option<String> {
+    if crate::sandbox::runs_in_vm(container) {
+        return None;
+    }
+    let dir = crate::build_step::worker_dir(compose_file, key, container);
+    if !dir.is_dir() {
+        return None;
+    }
+    let file = dir.join("interface.json");
+    if !file.is_file() {
+        return Some(String::new());
+    }
+    let file = file.canonicalize().unwrap_or(file);
+    Some(file.to_string_lossy().into_owned())
 }
 
 /// Where container `key` runs: its `working_dir`, else its worker's directory, which for a bundle
@@ -2000,6 +2031,40 @@ fn binary_start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// iii fx: a worker on this machine is handed the `interface.json` of its directory, or an
+    /// empty value when there is none; a VM and a worker with no directory here are not.
+    #[test]
+    fn a_worker_is_handed_the_interface_json_of_its_directory() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["with", "without", "vm"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        std::fs::write(root.path().join("with/interface.json"), "{}").unwrap();
+        std::fs::write(root.path().join("vm/interface.json"), "{}").unwrap();
+        let file = ComposeFile::parse(
+            r#"
+containers:
+  with: {worker: path://./with, scripts: {run: ./with}}
+  without: {worker: path://./without, scripts: {run: ./without}}
+  gone: {worker: path://./gone, scripts: {run: ./gone}}
+  vm: {worker: path://./vm, scripts: {run: iii call sandbox::start worker=vm}}
+"#,
+            root.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let env = |key: &str| interface_env(&file.path, key, &file.containers[key]);
+
+        let with = root
+            .path()
+            .join("with/interface.json")
+            .canonicalize()
+            .unwrap();
+        assert_eq!(env("with"), Some(with.to_string_lossy().into_owned()));
+        assert_eq!(env("without"), Some(String::new()));
+        assert_eq!(env("gone"), None);
+        assert_eq!(env("vm"), None);
+    }
 
     const PROJECT: &str = r#"
 namespace: orders

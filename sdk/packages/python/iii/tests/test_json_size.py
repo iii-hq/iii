@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 import websockets
 
+from iii._interface import Interface
 from iii.errors import InvocationError
 from iii.iii import (
     _JSON_FRAGMENT_BYTES,
@@ -43,6 +44,7 @@ def client():
     sdk._worker_added = sdk._worker_removed = None
     sdk._added_hooks, sdk._removed_hooks, sdk._match_hooks, sdk._deliver_hooks = {}, {}, {}, {}
     sdk._hook_queues = {}
+    sdk._interface = Interface()  # iii fx: no interface.json
     # A loop that never runs: registrations go out with the replay on connect.
     sdk._loop = SimpleNamespace(call_soon_threadsafe=lambda *args: None)
     return sdk
