@@ -939,10 +939,6 @@ async fn observe_ends_on_time_while_its_output_is_blocked() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn observe_writes_what_it_observed_before_the_timeout() {
-    // The command writes for up to 2 s after its deadline, then gives up on the write.
-    const GRACE: Duration = Duration::from_secs(2);
-    // How long after the deadline at the latest the reader resumes.
-    const LATE: Duration = Duration::from_millis(200);
     let engine = start().await;
     let cwd = tempfile::tempdir().unwrap();
     // One line far bigger than a pipe holds.
@@ -952,17 +948,8 @@ async fn observe_writes_what_it_observed_before_the_timeout() {
         if once {
             args.push("--once");
         }
-        let spawned = Instant::now();
         let mut child = iii_observe(&engine.url, cwd.path(), &args).spawn().unwrap();
         let stderr = observing(&mut child).await;
-        // The deadline was armed between the spawn and the marker, so resuming 3 s plus LATE after
-        // the marker is past it, and before the end of the grace while the marker came soon enough.
-        let marker = spawned.elapsed();
-        assert!(
-            marker + LATE < GRACE,
-            "the marker came {marker:?} after the spawn: too late to resume within the grace"
-        );
-        let timed_out = spawned + marker + Duration::from_millis(3000) + LATE;
         let call = |input: Value| {
             engine
                 ._sdk
@@ -982,7 +969,15 @@ async fn observe_writes_what_it_observed_before_the_timeout() {
         for n in 0..3 {
             call(json!({ "n": n })).await.unwrap();
         }
-        tokio::time::sleep_until(timed_out.into()).await;
+        // The command disposes its observer at the deadline, while it still writes for 2 s: resume
+        // reading once the observer is gone, however long the start took.
+        tokio::time::timeout(WAIT, async {
+            while observers(&engine).await > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the deadline disposed the observer");
         let mut rest_of_stdout = Vec::new();
         tokio::time::timeout(
             WAIT,
