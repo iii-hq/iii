@@ -82,6 +82,10 @@ pub enum WorkerStatus {
 
 /// The release `version` names, or the latest stable one.
 pub(crate) async fn lookup(version: Option<&str>) -> Result<EngineRelease> {
+    let version = version
+        .map(|version| valid_version(version).map(|parsed| parsed.to_string()))
+        .transpose()?;
+    let version = version.as_deref();
     let source = release::source().map_err(unavailable)?;
     source.release(version).await.map_err(|error| match error {
         ReleaseError::NotFound(_) => ComposeError::EngineVersionNotFound {
@@ -91,22 +95,49 @@ pub(crate) async fn lookup(version: Option<&str>) -> Result<EngineRelease> {
     })
 }
 
+/// `version` when it is a version, `v` or not: nothing else goes into a release URL.
+pub(crate) fn valid_version(version: &str) -> Result<semver::Version> {
+    super::parse_version(version).ok_or_else(|| ComposeError::EngineVersionNotFound {
+        version: version.to_string(),
+    })
+}
+
 pub(crate) fn unavailable(error: ReleaseError) -> ComposeError {
     ComposeError::EngineReleaseUnavailable {
         reason: error.to_string(),
     }
 }
 
-/// The compose file whose engine an update replaces: the managed engine's owner, else the one
-/// the call names, else the daemon's default.
-pub(crate) async fn project_file(
+/// The compose file whose engine an update replaces, canonical: the managed engine's owner,
+/// else the one the call names, else the daemon's default. A call that names another file than
+/// the managed engine's owner is refused, by the check and the update alike.
+pub(crate) async fn owner_for(
     daemon: &crate::daemon::Daemon,
     file: Option<&Path>,
 ) -> Result<PathBuf> {
-    if let crate::daemon::EnginePolicy::Managed { owner, .. } = daemon.engine_policy() {
-        return Ok(owner.clone());
+    let owner = match daemon.engine_policy() {
+        crate::daemon::EnginePolicy::Managed { owner, .. } => owner.clone(),
+        _ => daemon.resolve_file(file).await?,
+    };
+    let owner = canonical(&owner);
+    if let Some(file) = file
+        && canonical(file) != owner
+    {
+        return Err(ComposeError::EngineNotManaged {
+            reason: format!(
+                "This daemon's engine belongs to {}; name that file, or none.",
+                owner.display()
+            ),
+        });
     }
-    daemon.resolve_file(file).await
+    Ok(owner)
+}
+
+/// `path` as `ComposeFile::load` names a project: canonical when it exists, absolute when not.
+pub(crate) fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub(crate) async fn check(
@@ -117,8 +148,13 @@ pub(crate) async fn check(
     let release = lookup(version).await?;
     let current = current_version();
     let management = Management::of(daemon);
-    let file = project_file(daemon, file).await?;
-    let workers = workers_on(&file, &release.version).await?;
+    let workers = match owner_for(daemon, file).await {
+        Ok(owner) if owner.is_file() => workers_on(&owner, &release.version).await?,
+        // Named another file than the engine's: the update would refuse it too.
+        Err(error @ ComposeError::EngineNotManaged { .. }) => return Err(error),
+        // No compose file here: nothing to say about workers.
+        Ok(_) | Err(_) => Vec::new(),
+    };
     let refused = refusal(&current, &release.version, version.is_some());
     let up_to_date = matches!(refused, Some(ComposeError::EngineUpToDate { .. }));
     let reason = if up_to_date {
@@ -204,7 +240,9 @@ pub(crate) async fn workers_on(file: &Path, target: &str) -> Result<Vec<WorkerCh
 }
 
 /// Asks the registry for `reference` at its locked version, then within its selector, as iii
-/// `target` would.
+/// `target` would. Only the registry's own "no build for this engine" makes a worker
+/// incompatible; any other failure leaves it unknown. A worker never moves backwards, and one
+/// without a locked version never moves at all: what it runs now is not known.
 async fn on_target(
     key: &str,
     reference: &str,
@@ -214,34 +252,352 @@ async fn on_target(
     platform: crate::registry::Platform,
     target: &str,
 ) -> (WorkerStatus, Option<String>, Option<String>) {
-    if let Some(locked) = locked {
-        match crate::registry::resolve_package_on(key, reference, locked, platform).await {
-            Ok(_) => return (WorkerStatus::Compatible, None, None),
-            Err(error) if !runs_nowhere(&error) => {
-                return (WorkerStatus::Unknown, None, Some(error.to_string()));
-            }
-            Err(_) => {}
-        }
-    }
     let selector = requested.unwrap_or("*");
-    match crate::registry::resolve_package_on(key, reference, selector, platform).await {
-        Ok(found) if Some(found.version.as_str()) == locked => {
-            (WorkerStatus::Compatible, None, None)
+    let resolve = |range: String| async move {
+        crate::registry::resolve_package_on(key, reference, &range, platform).await
+    };
+    let none_runs = || {
+        Some(format!(
+            "No {name} version within {selector} runs on iii {target}"
+        ))
+    };
+    let Some(locked) = locked else {
+        return match resolve(selector.to_string()).await {
+            Ok(found) => (
+                WorkerStatus::Unknown,
+                None,
+                Some(format!(
+                    "Not locked, so the version it runs is not known; {name} {} runs on iii \
+                     {target}",
+                    found.version
+                )),
+            ),
+            Err(error) if engine_incompatible(&error) => {
+                (WorkerStatus::Incompatible, None, none_runs())
+            }
+            Err(error) => (WorkerStatus::Unknown, None, Some(error.to_string())),
+        };
+    };
+    match resolve(locked.to_string()).await {
+        Ok(_) => return (WorkerStatus::Compatible, None, None),
+        Err(error) if !engine_incompatible(&error) => {
+            return (WorkerStatus::Unknown, None, Some(error.to_string()));
         }
-        Ok(found) => (WorkerStatus::Update, Some(found.version), None),
-        Err(error) if runs_nowhere(&error) => (
-            WorkerStatus::Incompatible,
-            None,
-            Some(format!("No {name} version runs on iii {target}")),
-        ),
+        Err(_) => {}
+    }
+    match resolve(selector.to_string()).await {
+        Ok(found) => match newer(&found.version, locked) {
+            Some(true) => (WorkerStatus::Update, Some(found.version), None),
+            Some(false) => (
+                WorkerStatus::Incompatible,
+                None,
+                Some(format!(
+                    "{name} {locked} does not run on iii {target}, and {selector} offers no newer \
+                     version that does ({} would be a downgrade)",
+                    found.version
+                )),
+            ),
+            None => (
+                WorkerStatus::Unknown,
+                None,
+                Some(format!(
+                    "{name} {} and {locked} cannot be compared as versions",
+                    found.version
+                )),
+            ),
+        },
+        Err(error) if engine_incompatible(&error) => {
+            (WorkerStatus::Incompatible, None, none_runs())
+        }
         Err(error) => (WorkerStatus::Unknown, None, Some(error.to_string())),
     }
 }
 
-/// The registry answered, and has no build of the version asked for on this engine.
-fn runs_nowhere(error: &ComposeError) -> bool {
-    matches!(
-        error,
-        ComposeError::PackageNotResolved { .. } | ComposeError::UnsupportedPlatform { .. }
-    )
+/// Whether `found` is a newer version than `locked`; `None` when either is no version.
+fn newer(found: &str, locked: &str) -> Option<bool> {
+    let found = super::parse_version(found)?;
+    let locked = super::parse_version(locked)?;
+    Some(found.cmp_precedence(&locked).is_gt())
+}
+
+/// The registry answered that no build of that version runs on the target engine.
+fn engine_incompatible(error: &ComposeError) -> bool {
+    matches!(error, ComposeError::PackageEngineIncompatible { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+    const TARGET: &str = "0.28.1";
+
+    /// A registry that answers each version of `tool` with `answers`: a version it builds for
+    /// the target, `409 incompatible_engine`, or another status.
+    async fn registry(answers: &[(&str, Answer)]) -> MockServer {
+        let server = MockServer::start().await;
+        for (asked, answer) in answers {
+            let response = match answer {
+                Answer::Resolves(version) => {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "graph": [{"name": "tool", "version": version, "type": "binary",
+                                   "binaries": {(crate::registry::host_target()): {
+                                       "url": format!("{}/artifact", server.uri()),
+                                       "sha256": "0".repeat(64)}}}],
+                        "edges": []
+                    }))
+                }
+                Answer::NoBuildForEngine => {
+                    ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                        "error": {"code": "incompatible_engine",
+                                  "message": format!("tool requires another iii, running {TARGET}")}
+                    }))
+                }
+                Answer::Status(status) => ResponseTemplate::new(*status).set_body_json(
+                    serde_json::json!({"error": {"code": "unavailable", "message": "try later"}}),
+                ),
+            };
+            Mock::given(matchers::method("POST"))
+                .and(matchers::path("/resolve"))
+                .and(matchers::body_partial_json(serde_json::json!({
+                    "version": asked,
+                    "iii_version": TARGET,
+                })))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Resolves(&'static str),
+        NoBuildForEngine,
+        Status(u16),
+    }
+
+    async fn status_of(
+        answers: &[(&str, Answer)],
+        locked: Option<&str>,
+        requested: Option<&str>,
+    ) -> (WorkerStatus, Option<String>, Option<String>) {
+        let server = registry(answers).await;
+        crate::registry::TEST_REGISTRY
+            .scope(
+                server.uri(),
+                iii_registry::for_engine_version(
+                    TARGET,
+                    on_target(
+                        "tool",
+                        "tool",
+                        "tool",
+                        locked,
+                        requested,
+                        crate::registry::Platform::Host,
+                        TARGET,
+                    ),
+                ),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_locked_version_that_runs_on_the_target_is_compatible() {
+        let (status, target_version, _) = status_of(
+            &[("1.0.0", Answer::Resolves("1.0.0"))],
+            Some("1.0.0"),
+            Some("^1"),
+        )
+        .await;
+        assert_eq!(status, WorkerStatus::Compatible);
+        assert_eq!(target_version, None);
+    }
+
+    #[tokio::test]
+    async fn a_newer_version_within_the_selector_is_an_update() {
+        let (status, target_version, _) = status_of(
+            &[
+                ("1.0.0", Answer::NoBuildForEngine),
+                ("^1", Answer::Resolves("1.2.0")),
+            ],
+            Some("1.0.0"),
+            Some("^1"),
+        )
+        .await;
+        assert_eq!(status, WorkerStatus::Update);
+        assert_eq!(target_version.as_deref(), Some("1.2.0"));
+    }
+
+    #[tokio::test]
+    async fn an_older_version_within_the_selector_is_never_an_update() {
+        let (status, target_version, message) = status_of(
+            &[
+                ("1.5.0", Answer::NoBuildForEngine),
+                ("^1", Answer::Resolves("1.2.0")),
+            ],
+            Some("1.5.0"),
+            Some("^1"),
+        )
+        .await;
+        assert_eq!(status, WorkerStatus::Incompatible, "{message:?}");
+        assert_eq!(target_version, None);
+        assert!(message.unwrap().contains("downgrade"));
+    }
+
+    #[tokio::test]
+    async fn no_version_for_the_engine_is_incompatible() {
+        let (status, _, message) = status_of(
+            &[
+                ("1.0.0", Answer::NoBuildForEngine),
+                ("^1", Answer::NoBuildForEngine),
+            ],
+            Some("1.0.0"),
+            Some("^1"),
+        )
+        .await;
+        assert_eq!(status, WorkerStatus::Incompatible);
+        assert!(
+            message
+                .unwrap()
+                .contains("No tool version within ^1 runs on iii 0.28.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_fails_says_nothing_about_the_engine() {
+        for failure in [503, 429, 404, 500] {
+            let (status, _, message) = status_of(
+                &[("1.0.0", Answer::Status(failure))],
+                Some("1.0.0"),
+                Some("^1"),
+            )
+            .await;
+            assert_eq!(status, WorkerStatus::Unknown, "{failure}: {message:?}");
+            // And when only the selector's lookup fails.
+            let (status, _, _) = status_of(
+                &[
+                    ("1.0.0", Answer::NoBuildForEngine),
+                    ("^1", Answer::Status(failure)),
+                ],
+                Some("1.0.0"),
+                Some("^1"),
+            )
+            .await;
+            assert_eq!(status, WorkerStatus::Unknown, "{failure}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unlocked_worker_is_never_moved() {
+        let (status, target_version, message) =
+            status_of(&[("^1", Answer::Resolves("1.2.0"))], None, Some("^1")).await;
+        assert_eq!(status, WorkerStatus::Unknown, "{message:?}");
+        assert_eq!(target_version, None);
+        let (status, _, _) = status_of(&[("^1", Answer::NoBuildForEngine)], None, Some("^1")).await;
+        assert_eq!(status, WorkerStatus::Incompatible);
+    }
+
+    #[test]
+    fn only_a_semver_version_names_a_release() {
+        assert!(valid_version("0.28.1").is_ok());
+        assert!(valid_version("v0.28.1-rc.1").is_ok());
+        for bad in [
+            "latest",
+            "0.28",
+            "../../etc",
+            "0.28.1/../../x",
+            "0.28.1?x=1",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    valid_version(bad),
+                    Err(ComposeError::EngineVersionNotFound { .. })
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A release source that records the versions it is asked for: 0.28.1 exists, 0.27.0 is
+    /// gone, and anything else is unreachable.
+    struct FakeReleases;
+
+    static ASKED: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(Vec::new());
+
+    impl release::ReleaseSource for FakeReleases {
+        fn release<'a>(
+            &'a self,
+            version: Option<&'a str>,
+        ) -> release::ReleaseFuture<'a, EngineRelease> {
+            ASKED.lock().unwrap().push(version.map(str::to_string));
+            Box::pin(async move {
+                match version {
+                    None | Some("0.28.1") => Ok(EngineRelease {
+                        version: "0.28.1".to_string(),
+                        prerelease: false,
+                        page: "https://example.invalid/0.28.1".to_string(),
+                        archive: None,
+                        checksum: None,
+                    }),
+                    Some("0.27.0") => Err(ReleaseError::NotFound("gone".to_string())),
+                    Some(_) => Err(ReleaseError::Unavailable("offline".to_string())),
+                }
+            })
+        }
+
+        fn download<'a>(
+            &'a self,
+            _: &'a release::ReleaseAsset,
+            _: &'a mut (dyn FnMut(u64, Option<u64>) + Send),
+        ) -> release::ReleaseFuture<'a, Vec<u8>> {
+            Box::pin(async { Err(ReleaseError::Unavailable("not here".to_string())) })
+        }
+
+        fn verify<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a release::ReleaseAsset,
+            _: &'a [u8],
+        ) -> release::ReleaseFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn extract(&self, _: &[u8]) -> std::result::Result<Vec<u8>, ReleaseError> {
+            Err(ReleaseError::Unavailable("not here".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_release_is_asked_for_by_its_version_only() {
+        release::set_release_source(FakeReleases);
+        ASKED.lock().unwrap().clear();
+
+        assert_eq!(lookup(Some("v0.28.1")).await.unwrap().version, "0.28.1");
+        assert_eq!(lookup(None).await.unwrap().version, "0.28.1");
+        assert!(matches!(
+            lookup(Some("0.27.0")).await,
+            Err(ComposeError::EngineVersionNotFound { version }) if version == "0.27.0"
+        ));
+        assert!(matches!(
+            lookup(Some("0.26.0")).await,
+            Err(ComposeError::EngineReleaseUnavailable { .. })
+        ));
+        // Never asked: no release URL is made of it.
+        assert!(matches!(
+            lookup(Some("../../repos/other/x")).await,
+            Err(ComposeError::EngineVersionNotFound { .. })
+        ));
+        assert_eq!(
+            *ASKED.lock().unwrap(),
+            vec![
+                Some("0.28.1".to_string()),
+                None,
+                Some("0.27.0".to_string()),
+                Some("0.26.0".to_string()),
+            ],
+            "the source gets the version without its v, and nothing that is not one"
+        );
+    }
 }

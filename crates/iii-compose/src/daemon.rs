@@ -2999,6 +2999,7 @@ impl Daemon {
     /// down mid-reply would leave them holding a broken socket instead of an
     /// answer.
     pub async fn request_stop(&self) -> serde_json::Value {
+        crate::engine_update::note_user_stop();
         self.shutdown.cancel();
         self.operations.cancel_all().await;
         self.stop_requested
@@ -3393,10 +3394,6 @@ fn rebuild_retry(operation: &str, cascaded: bool) -> String {
     }
 }
 
-/// Persists one compose mutation while keeping its YAML and lock consistent.
-///
-/// The lock writer is atomic by itself. If it fails after the compose file was
-/// replaced, restore the previous compose text while the mutation lock is held.
 /// An update resolved and installed into the package cache, not yet written: see
 /// [`Daemon::stage_update`].
 pub(crate) struct StagedUpdate {
@@ -3415,6 +3412,10 @@ impl StagedUpdate {
     }
 }
 
+/// Persists one compose mutation while keeping its YAML and lock consistent.
+///
+/// The lock writer is atomic by itself. If it fails after the compose file was
+/// replaced, restore the previous compose text while the mutation lock is held.
 pub(crate) fn persist_mutation(
     path: &Path,
     previous: &str,

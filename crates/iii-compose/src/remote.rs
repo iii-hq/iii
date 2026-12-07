@@ -1191,10 +1191,15 @@ async fn dispatch(
                 .filter(|version| !version.is_empty())
                 .ok_or_else(|| Error::Handler("version is required".into()))?
                 .to_string();
-            let workers = if request.workers.is_some() || request.worker.is_some() {
-                Some(requested_specs(request.workers, request.worker)?)
-            } else {
-                None
+            // Only the list: `compose::engine-update` has no singular `worker` alias.
+            if request.worker.is_some() {
+                return Err(Error::Handler(
+                    "compose::engine-update takes `workers`, a list of worker specs".into(),
+                ));
+            }
+            let workers = match request.workers {
+                Some(workers) => Some(requested_specs(Some(workers), None)?),
+                None => None,
             };
             let accepted =
                 crate::engine_update::accept(&daemon, file.as_deref(), &version, workers)

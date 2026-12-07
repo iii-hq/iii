@@ -13,12 +13,13 @@ use std::{
 };
 
 use super::{
-    ENGINE_CONTAINER, Management, RESTART_TIMEOUT, ReleaseAsset, WorkerStatus,
-    check::{lookup, project_file, unavailable, workers_on},
+    ENGINE_CONTAINER, Management, ReleaseAsset, WorkerStatus,
+    check::{lookup, owner_for, unavailable, workers_on},
     current_version, phase,
-    record::{self, Locked, Paths, Phase, Record, Supervisor, WorkerMove},
+    record::{self, Locked, Paths, Phase, Record, WorkerMove},
     refusal, release,
     restart::{self, RestartPlan},
+    timeouts,
 };
 use crate::{
     daemon::Daemon,
@@ -39,8 +40,10 @@ pub(crate) struct Accepted {
     argv: Vec<String>,
     /// What the update moves: the `update` rows of a fresh check, or what the caller named.
     workers: Vec<String>,
-    /// Workers no version of which runs on the target: left as they are, never verified.
-    incompatible: BTreeMap<String, Option<String>>,
+    /// Workers no newer version of which runs on the target, with why: left as they are,
+    /// never verified.
+    incompatible: BTreeMap<String, (Option<String>, String)>,
+    supervision: record::Supervision,
     _mutations: Vec<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -78,19 +81,8 @@ pub(crate) async fn accept(
             reason: "This daemon cannot tell where its iii binary is.".to_string(),
         });
     };
-    let owner = project_file(daemon, file).await?;
-    if let Some(file) = file {
-        let named = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-        let owned = owner.canonicalize().unwrap_or_else(|_| owner.clone());
-        if named != owned {
-            return Err(ComposeError::EngineNotManaged {
-                reason: format!(
-                    "This daemon's engine belongs to {}; name that file, or none.",
-                    owned.display()
-                ),
-            });
-        }
-    }
+    // Canonical, as the restarted daemon names its project when it reads the record.
+    let owner = owner_for(daemon, file).await?;
     let Some(argv) = std::env::args_os()
         .map(|arg| arg.into_string().ok())
         .collect::<Option<Vec<_>>>()
@@ -137,18 +129,25 @@ pub(crate) async fn accept(
         argv,
         workers: Vec::new(),
         incompatible: BTreeMap::new(),
+        supervision: management.supervision,
         _mutations: mutations,
     };
     let rows = workers_on(&accepted.owner, &accepted.to).await?;
     accepted.incompatible = rows
         .iter()
         .filter(|row| row.status == WorkerStatus::Incompatible)
-        .map(|row| (row.key.clone(), row.version.clone()))
+        .map(|row| {
+            let why = row
+                .message
+                .clone()
+                .unwrap_or_else(|| format!("no version runs on iii {}", accepted.to));
+            (row.key.clone(), (row.version.clone(), why))
+        })
         .collect();
     accepted.workers = match workers {
         Some(workers) => workers,
         // By key: the update resolves each one's declared selector for the target, which
-        // keeps a `latest` declared as it is.
+        // keeps a `latest` declared as it is. Only the forward moves the target needs.
         None => rows
             .iter()
             .filter(|row| row.status == WorkerStatus::Update)
@@ -210,15 +209,15 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         .filter(|(key, state)| *state == "ready" && !accepted.incompatible.contains_key(*key))
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
-    for (key, version) in &accepted.incompatible {
+    for (key, (version, why)) in &accepted.incompatible {
         let version = version.as_deref().unwrap_or("its locked version");
         operation
             .emit(
                 Some(key),
                 phase::WARNING,
                 format!(
-                    "{key} {version}: no version runs on iii {to} yet. It may stop working or \
-                     misbehave after the update."
+                    "{key} {version} stays as it is: {why}. It may stop working or misbehave \
+                     after the update."
                 ),
             )
             .await;
@@ -264,7 +263,7 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         .map_err(failed)?;
     let binary = source.extract(&archive).map_err(failed)?;
     install_staged(&paths.new_binary(), &binary)?;
-    preflight(&paths.new_binary(), to).await?;
+    preflight(&paths.new_binary(), to, &accepted.argv).await?;
     cancelled()?;
 
     // updating
@@ -324,10 +323,15 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         verify,
         moves,
         attempts: 0,
-        restart_deadline: record::deadline(RESTART_TIMEOUT),
+        restart_deadline: record::deadline(timeouts().restart),
         verify_deadline: None,
         pid: std::process::id(),
-        supervisor: Supervisor::detect(),
+        pid_birth: None,
+        supervisor: accepted.supervision.supervisor,
+        guard_pid: None,
+        up_deadline: None,
+        heartbeat: None,
+        no_restart: false,
         requested: snapshot.requested,
         accepted_at_ms: record::now_ms().saturating_sub(operation.elapsed().as_millis() as u64),
         last_sequence: snapshot.last_sequence,
@@ -337,28 +341,66 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         finished_at: None,
         outcome: None,
     };
+    record.claim();
     let locked = Locked::acquire(paths)?;
     locked.write(&record)?;
-    if let Some(staged) = &staged
-        && let Err(error) = staged.persist()
-    {
+    // From the first write on, a failure takes the record and the new file back out, so no
+    // later start reads an update that never restarted.
+    let written: Result<()> = async {
+        if let Some(staged) = &staged {
+            staged.persist()?;
+        }
+        #[cfg(debug_assertions)]
+        if staged.is_none() {
+            edit_for_tests(&accepted.owner)?;
+        }
+        operation
+            .emit(None, phase::RESTARTING, format!("Restarting on iii {to}"))
+            .await;
+        let snapshot = operation.snapshot().await;
+        record.last_sequence = snapshot.last_sequence;
+        record.last_event = snapshot.last_event;
+        locked.write(&record)
+    }
+    .await;
+    if let Err(error) = written {
+        if staged.is_some()
+            && let Err(restore) = restart::restore_project(paths, &record)
+        {
+            crate::report::daemon_line(
+                &format!("engine update: could not put the project back: {restore}"),
+                true,
+            );
+        }
         let _ = std::fs::remove_file(&paths.record);
         return Err(error);
     }
-    operation
-        .emit(None, phase::RESTARTING, format!("Restarting on iii {to}"))
-        .await;
-    let snapshot = operation.snapshot().await;
-    record.last_sequence = snapshot.last_sequence;
-    record.last_event = snapshot.last_event;
-    locked.write(&record)?;
     drop(locked);
 
     crate::report::daemon_line(&format!("restarting on iii {to}"), false);
     restart::request(RestartPlan::Swap {
         paths: paths.clone(),
+        record: Box::new(record),
     });
     daemon.request_restart().await;
+    Ok(())
+}
+
+/// Debug builds only, with `III_TEST_ENGINE_UPDATE_EDIT=1`: a comment appended to the compose
+/// file and to its lock, where an update that moves workers writes them, so a test with only
+/// path workers sees what a rollback puts back and what an update that stays keeps.
+#[cfg(debug_assertions)]
+fn edit_for_tests(owner: &Path) -> Result<()> {
+    if std::env::var("III_TEST_ENGINE_UPDATE_EDIT").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    for path in [owner.to_path_buf(), crate::lockfile::lock_path(owner)] {
+        let Ok(mut bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        bytes.extend_from_slice(b"# edited by the engine update under test\n");
+        record::write_atomically_with_mode(&path, &bytes, None)?;
+    }
     Ok(())
 }
 
@@ -444,34 +486,48 @@ fn failed(error: release::ReleaseError) -> ComposeError {
 
 /// Writes the new binary where the swap takes it from, executable.
 fn install_staged(path: &Path, binary: &[u8]) -> Result<()> {
-    record::write_atomically(path, binary)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-            .map_err(record::io(path))?;
-    }
-    Ok(())
+    record::write_atomically_with_mode(path, binary, Some(0o755))
 }
 
-/// Runs `binary --version` before anything stops: a build for another machine, or a damaged one,
-/// fails here and not after the swap.
-async fn preflight(binary: &Path, target: &str) -> Result<()> {
+/// The variable that makes `iii compose` check what it would start, then exit: the update runs
+/// the downloaded binary with the daemon's own command line and this set, before anything stops.
+pub const SELFTEST_ENV: &str = "III_COMPOSE_ENGINE_UPDATE_SELFTEST";
+
+/// What the self-test prints once it read everything a start reads.
+pub const SELFTEST_OK: &str = "engine-update selftest ok";
+
+/// Runs the new binary before anything stops, twice: `--version` must name the target, and the
+/// daemon's own command line, as a self-test, must parse and read the project as the restart
+/// will, binding no port and starting nothing. A build for another machine, a damaged one, or
+/// one that cannot read this project fails here and not after the swap.
+async fn preflight(binary: &Path, target: &str, argv: &[String]) -> Result<()> {
+    let run = |args: &[String], selftest: bool| {
+        let mut command = tokio::process::Command::new(binary);
+        command
+            .args(args)
+            .env("III_TELEMETRY_ENABLED", "false")
+            .env_remove(super::guard::ENV)
+            .env_remove(crate::process::REAPER_ENV)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(debug_assertions)]
+        command.env_remove("III_TEST_ENGINE_UPDATE_CRASH");
+        if selftest {
+            command.env(SELFTEST_ENV, "1");
+        }
+        command.output()
+    };
+    let failed = |what: &str| ComposeError::EngineUpdateFailed {
+        reason: format!("the downloaded iii {target} {what}"),
+    };
+
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        tokio::process::Command::new(binary)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        run(&["--version".to_string()], false),
     )
     .await
-    .map_err(|_| ComposeError::EngineUpdateFailed {
-        reason: format!("the downloaded iii {target} did not answer --version within 10s"),
-    })?
-    .map_err(|error| ComposeError::EngineUpdateFailed {
-        reason: format!("the downloaded iii {target} does not run here: {error}"),
-    })?;
+    .map_err(|_| failed("did not answer --version within 10s"))?
+    .map_err(|error| failed(&format!("does not run here: {error}")))?;
     let says = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() || says != target {
         return Err(ComposeError::EngineUpdateFailed {
@@ -480,6 +536,28 @@ async fn preflight(binary: &Path, target: &str) -> Result<()> {
                 output.status
             ),
         });
+    }
+
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run(argv.get(1..).unwrap_or_default(), true),
+    )
+    .await
+    .map_err(|_| failed("did not finish its self-test within 30s"))?
+    .map_err(|error| failed(&format!("does not run here: {error}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() || !stdout.contains(SELFTEST_OK) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let said = stderr
+            .lines()
+            .chain(stdout.lines())
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .unwrap_or("nothing");
+        return Err(failed(&format!(
+            "failed its self-test on this project ({}): {said}",
+            output.status
+        )));
     }
     Ok(())
 }

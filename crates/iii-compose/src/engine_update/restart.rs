@@ -6,25 +6,47 @@
 
 //! Swapping the binary, putting the old one back, and `exec`ing whichever is in place, once the
 //! daemon has stopped its project and its engine.
+//!
+//! Two rules hold whatever stops the daemon. An unproven binary never stays: a stop before the
+//! new engine verified its workers puts the old binary, file and lock back. And nothing starts
+//! what the operator stopped: such a rollback is recorded as finished, or as one nobody restarts,
+//! and neither the guard nor this process starts a daemon again.
 
-use std::{path::Path, sync::Mutex};
+use std::{
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use super::{
-    RESTART_TIMEOUT, Resume,
-    record::{self, Locked, Paths, Phase, Record},
+    Resume,
+    record::{self, GuardLaunch, Loaded, Locked, Paths, Phase, Record},
+    timeouts,
 };
 use crate::error::{ComposeError, Result};
 
-/// What the daemon does once its serve loop stopped, instead of exiting.
+/// The reason of a rollback the operator caused by stopping the daemon on trial.
+pub(crate) const STOPPED_ON_TRIAL: &str =
+    "the engine was stopped while the update was being checked";
+/// The reason of an update stopped before the new binary ever ran.
+pub(crate) const STOPPED_BEFORE_SWAP: &str =
+    "the engine was stopped before the update restarted it";
+
+/// What the daemon does once its serve loop stopped, instead of exiting. Each carries the record
+/// as it was last written, which stands in for a record damaged on disk.
 #[derive(Debug, Clone)]
 pub(crate) enum RestartPlan {
     /// Install the new binary and start it.
-    Swap { paths: Paths },
+    Swap { paths: Paths, record: Box<Record> },
     /// The old binary, file and lock are back: start the old binary.
-    Rollback { paths: Paths },
+    Rollback { paths: Paths, record: Box<Record> },
 }
 
 static PLAN: Mutex<Option<RestartPlan>> = Mutex::new(None);
+static USER_STOP: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn request(plan: RestartPlan) {
     *PLAN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(plan);
@@ -36,123 +58,193 @@ fn take_restart() -> Option<RestartPlan> {
         .take()
 }
 
+/// The operator asked the daemon to stop: a signal, or `compose::stop`. An update in progress
+/// then restarts nothing.
+pub fn note_user_stop() {
+    USER_STOP.store(true, Ordering::SeqCst);
+}
+
+fn user_stopped() -> bool {
+    USER_STOP.load(Ordering::SeqCst)
+}
+
 /// Called once the daemon stopped its project and its engine. A restart it was asked for
-/// `exec`s and does not return. A new binary still on trial puts the old one back: it `exec`s it
-/// when it failed to come up, and records the update as rolled back when it was stopped. Anything
-/// else ends as `result` says.
+/// `exec`s and does not return, unless the operator stopped the daemon meanwhile. A new binary
+/// still on trial puts the old one back: it `exec`s it when it failed to come up, and records
+/// the update as rolled back without starting anything when it was stopped. Anything else ends
+/// as `result` says.
 pub(crate) fn after_serve(resume: Option<&Resume>, result: Result<()>) -> Result<()> {
     if let Some(plan) = take_restart() {
-        return Err(match plan {
-            RestartPlan::Swap { paths } => swap_and_exec(&paths),
-            RestartPlan::Rollback { paths } => exec_recorded(&paths),
-        });
+        return match plan {
+            RestartPlan::Swap { paths, record } if user_stopped() => {
+                stopped(&paths, &record, STOPPED_BEFORE_SWAP, result)
+            }
+            RestartPlan::Swap { paths, record } => swap_and_exec(&paths, &record, result),
+            RestartPlan::Rollback { paths, record } if user_stopped() => {
+                stopped(&paths, &record, STOPPED_ON_TRIAL, result)
+            }
+            RestartPlan::Rollback { paths, record } => Err(exec_recorded(&paths, &record)),
+        };
     }
     match resume {
-        Some(Resume::Trial { paths, record }) => after_trial(paths, &record.operation_id, result),
+        Some(Resume::Trial { paths, record }) => after_trial(paths, record, result),
         Some(Resume::RolledBack { paths, record }) => {
             // The old engine stopped before it could finish the operation: the record does, so
             // `compose::operation` still answers for it after the next start.
-            let _ = super::trial::settle_rolled_back(paths, &record.operation_id);
-            result
+            if user_stopped() {
+                return stopped(paths, record, STOPPED_ON_TRIAL, result);
+            }
+            settled(super::trial::settle_rolled_back(paths, record), result)
         }
         _ => result,
     }
 }
 
-fn after_trial(paths: &Paths, operation_id: &str, result: Result<()>) -> Result<()> {
-    let on_trial = Locked::acquire(paths)
-        .and_then(|locked| locked.read())
-        .ok()
-        .flatten()
-        .is_some_and(|record| {
-            record.operation_id == operation_id
-                && matches!(record.phase, Phase::Restarting | Phase::Verifying)
-        });
+fn after_trial(paths: &Paths, record: &Record, result: Result<()>) -> Result<()> {
+    let on_trial = match Locked::acquire(paths).and_then(|locked| locked.load()) {
+        Ok(Loaded::Found(current)) => {
+            current.operation_id == record.operation_id
+                && matches!(current.phase, Phase::Restarting | Phase::Verifying)
+        }
+        // Unreadable: still on trial, as far as this process knows.
+        Ok(Loaded::Damaged) | Err(_) => true,
+        Ok(Loaded::Missing) => false,
+    };
     if !on_trial {
         return result;
     }
-    match &result {
-        Err(error) => {
-            let reason = format!("iii could not start the project: {error}");
-            crate::report::daemon_line(&format!("rolling back: {reason}"), true);
-            Err(roll_back_and_exec(paths, &reason, false))
+    if user_stopped() {
+        return stopped(paths, record, STOPPED_ON_TRIAL, result);
+    }
+    let reason = match &result {
+        Err(error) => format!("iii could not start the project: {error}"),
+        Ok(()) => "the daemon stopped before the workers were verified".to_string(),
+    };
+    crate::report::daemon_line(&format!("rolling back: {reason}"), true);
+    Err(roll_back_and_exec(paths, record, &reason, false))
+}
+
+/// The operator stopped the daemon during the update: the old binary, file and lock go back,
+/// the update ends as rolled back, and nothing starts. When it cannot end here, the record says
+/// nobody restarts it, and the next start finishes it.
+fn stopped(paths: &Paths, record: &Record, reason: &str, result: Result<()>) -> Result<()> {
+    crate::report::daemon_line(&format!("engine update: rolling back: {reason}"), true);
+    let rolled = Locked::acquire(paths).and_then(|locked| {
+        let Some(mut current) = locked.read_or(record)? else {
+            return Ok(());
+        };
+        if current.operation_id != record.operation_id || current.phase.finished() {
+            return Ok(());
         }
-        // Stopped while it verified: the old binary, file and lock go back, and the update
-        // ends as rolled back without starting anything the operator just stopped.
-        Ok(()) => {
-            let reason = "the daemon was stopped before the workers were verified";
-            if let Err(error) = roll_back(paths, reason, false) {
-                crate::report::daemon_line(&format!("engine update: {error}"), true);
-                return result;
-            }
-            let _ = super::trial::settle_rolled_back(paths, operation_id);
-            result
+        current.no_restart = true;
+        roll_back_locked(&locked, &mut current, reason, false)
+    });
+    if let Err(error) = rolled {
+        return settled(Err(error), result);
+    }
+    settled(super::trial::settle_rolled_back(paths, record), result)
+}
+
+/// `result`, unless the rollback could not be recorded as finished: that is reported, and
+/// the exit says so.
+fn settled(settle: Result<()>, result: Result<()>) -> Result<()> {
+    match settle {
+        Ok(()) => result,
+        Err(error) => {
+            crate::report::daemon_line(
+                &format!("engine update: could not finish the rollback: {error}"),
+                true,
+            );
+            result.and(Err(error))
         }
     }
 }
 
-/// Installs the new binary and `exec`s it. Returns only when that failed, after it put back
-/// what it could.
-fn swap_and_exec(paths: &Paths) -> ComposeError {
-    let record = match update(paths, |record| {
-        record.restart_deadline = record::deadline(RESTART_TIMEOUT);
-        record.pid = std::process::id();
-    }) {
-        Ok(record) => record,
-        Err(error) => return error,
-    };
+/// Starts the guard, installs the new binary and `exec`s it. Returns only when it did not:
+/// stopped meanwhile, or after it put back what it could.
+fn swap_and_exec(paths: &Paths, fallback: &Record, result: Result<()>) -> Result<()> {
+    let restart = timeouts().restart;
+    let record = update_or(paths, fallback, |record| {
+        record.restart_deadline = record::deadline(restart);
+        record.claim();
+        record.guard_pid = None;
+    })?;
+    // Never swap unless a guard that survives the daemon runs: nothing has changed yet.
+    if let Err(error) = start_guard(paths, &record) {
+        let reason = format!("the update's guard did not start: {error}");
+        crate::report::daemon_line(&format!("engine update: {reason}"), true);
+        return Err(roll_back_and_exec(paths, &record, &reason, false));
+    }
+    if user_stopped() {
+        return stopped(paths, &record, STOPPED_BEFORE_SWAP, result);
+    }
     if let Err(error) = install(&paths.new_binary(), &record.exe_path) {
         let reason = format!("could not replace {}: {error}", record.exe_path.display());
-        return roll_back_and_exec(paths, &reason, false);
+        return Err(roll_back_and_exec(paths, &record, &reason, false));
     }
-    if let Err(error) = spawn_guard(paths) {
-        crate::report::daemon_line(&format!("engine update: no guard: {error}"), true);
+    // A stop during the install: the old binary goes back, and nothing starts. A signal another
+    // thread takes in the instant between this check and the `exec` is missed: the new engine
+    // then runs its trial, and the next stop rolls it back.
+    if user_stopped() {
+        return stopped(paths, &record, STOPPED_BEFORE_SWAP, result);
     }
     let error = exec(&record);
     let reason = format!("could not start iii {}: {error}", record.to);
-    roll_back_and_exec(paths, &reason, false)
+    Err(roll_back_and_exec(paths, &record, &reason, false))
 }
 
 /// Puts the old binary, file and lock back, records why, and `exec`s the old binary.
-pub(crate) fn roll_back_and_exec(paths: &Paths, reason: &str, announced: bool) -> ComposeError {
-    if let Err(error) = roll_back(paths, reason, announced) {
-        return error;
+pub(crate) fn roll_back_and_exec(
+    paths: &Paths,
+    fallback: &Record,
+    reason: &str,
+    announced: bool,
+) -> ComposeError {
+    match roll_back(paths, fallback, reason, announced) {
+        Ok(record) => exec_recorded(paths, &record),
+        Err(error) => error,
     }
-    exec_recorded(paths)
 }
 
 /// Puts the old binary, file and lock back and records why: the old engine finishes the
 /// operation when it starts.
-pub(crate) fn roll_back(paths: &Paths, reason: &str, announced: bool) -> Result<Record> {
+pub(crate) fn roll_back(
+    paths: &Paths,
+    fallback: &Record,
+    reason: &str,
+    announced: bool,
+) -> Result<Record> {
     let locked = Locked::acquire(paths)?;
-    let mut record = locked.read()?.ok_or_else(|| missing(paths))?;
+    let mut record = locked.read_or(fallback)?.ok_or_else(|| missing(paths))?;
     roll_back_locked(&locked, &mut record, reason, announced)?;
     Ok(record)
 }
 
 /// [`roll_back`], under a lock the caller already holds and with the record it read under it.
-/// The first reason stays: a second rollback only repeats the first.
+/// The phase is written first, then the files go back, each step safe to repeat: a crash
+/// anywhere in between leaves a record that says to finish the rollback. The first reason
+/// stays: a second rollback only repeats the first.
 pub(crate) fn roll_back_locked(
     locked: &Locked,
     record: &mut Record,
     reason: &str,
     announced: bool,
 ) -> Result<()> {
-    restore_binary(locked.paths(), record)?;
-    restore_project(locked.paths(), record)?;
     if record.phase != Phase::RollingBack {
         record.reason = Some(reason.to_string());
         record.rollback_announced = announced;
+        record.phase = Phase::RollingBack;
     }
-    record.phase = Phase::RollingBack;
-    locked.write(record)
+    locked.write(record)?;
+    restore_binary(locked.paths(), record)?;
+    restore_project(locked.paths(), record)
 }
 
 /// `exec`s the binary the record names, as the daemon was started.
-pub(crate) fn exec_recorded(paths: &Paths) -> ComposeError {
-    let record = match Locked::acquire(paths).and_then(|locked| locked.read()) {
+pub(crate) fn exec_recorded(paths: &Paths, fallback: &Record) -> ComposeError {
+    let record = match Locked::acquire(paths).and_then(|locked| locked.read_or(fallback)) {
         Ok(Some(record)) => record,
-        Ok(None) => return missing(paths),
+        Ok(None) => fallback.clone(),
         Err(error) => return error,
     };
     ComposeError::EngineUpdateFailed {
@@ -169,14 +261,13 @@ pub(crate) fn restore_binary(paths: &Paths, record: &Record) -> Result<()> {
     install(&paths.old_binary(), &record.exe_path).map_err(record::io(&record.exe_path))
 }
 
-/// Puts back the compose file and its lock saved before the update; removes a lock the update
-/// created.
+/// Puts back the compose file and its lock saved before the update, with the permissions they
+/// had; removes a lock the update created. A saved copy that is gone is passed over: the file
+/// then stays as it is, and the daemon still starts.
 pub(crate) fn restore_project(paths: &Paths, record: &Record) -> Result<()> {
-    let compose = std::fs::read(paths.old_compose()).map_err(record::io(&paths.old_compose()))?;
-    record::write_atomically(&record.compose_file, &compose)?;
+    restore_file(&paths.old_compose(), &record.compose_file)?;
     if record.lock_existed {
-        let lock = std::fs::read(paths.old_lock()).map_err(record::io(&paths.old_lock()))?;
-        record::write_atomically(&record.lock_file, &lock)?;
+        restore_file(&paths.old_lock(), &record.lock_file)?;
     } else {
         match std::fs::remove_file(&record.lock_file) {
             Ok(()) => {}
@@ -187,10 +278,51 @@ pub(crate) fn restore_project(paths: &Paths, record: &Record) -> Result<()> {
     Ok(())
 }
 
+fn restore_file(saved: &Path, target: &Path) -> Result<()> {
+    let bytes = match std::fs::read(saved) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::report::daemon_line(
+                &format!(
+                    "engine update: {} was not saved, so {} stays as it is",
+                    saved.display(),
+                    target.display()
+                ),
+                true,
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(record::io(saved)(error)),
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(saved)
+            .ok()
+            .map(|metadata| metadata.permissions().mode() & 0o7777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    record::write_atomically_with_mode(target, &bytes, mode)
+}
+
 /// Changes the record under its lock, and answers it as written.
 pub(crate) fn update(paths: &Paths, change: impl FnOnce(&mut Record)) -> Result<Record> {
     let locked = Locked::acquire(paths)?;
     let mut record = locked.read()?.ok_or_else(|| missing(paths))?;
+    change(&mut record);
+    locked.write(&record)?;
+    Ok(record)
+}
+
+/// [`update`], from `fallback` when the record on disk is damaged.
+pub(crate) fn update_or(
+    paths: &Paths,
+    fallback: &Record,
+    change: impl FnOnce(&mut Record),
+) -> Result<Record> {
+    let locked = Locked::acquire(paths)?;
+    let mut record = locked.read_or(fallback)?.ok_or_else(|| missing(paths))?;
     change(&mut record);
     locked.write(&record)?;
     Ok(record)
@@ -216,12 +348,37 @@ pub(crate) fn install(binary: &Path, target: &Path) -> std::io::Result<()> {
             std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
         }
         std::fs::File::open(&staged)?.sync_all()?;
-        std::fs::rename(&staged, target)
+        std::fs::rename(&staged, target)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
     })();
     if installed.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
     installed
+}
+
+/// The signals that stop a daemon.
+#[cfg(unix)]
+fn stop_signals() -> nix::sys::signal::SigSet {
+    use nix::sys::signal::{SigSet, Signal};
+    let mut signals = SigSet::empty();
+    for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+        signals.add(signal);
+    }
+    signals
+}
+
+/// Lets the stop signals in again. The `exec` of an update holds them back, so one that
+/// arrives while the next binary starts waits for its handlers rather than killing it before
+/// it can roll back: that binary calls this once its handlers are in place.
+pub fn release_stop_signals() {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{SigmaskHow, pthread_sigmask};
+        let _ = pthread_sigmask(SigmaskHow::SIG_UNBLOCK, Some(&stop_signals()), None);
+    }
 }
 
 /// Replaces this process with `record`'s binary and command line. Returns only on failure.
@@ -232,14 +389,43 @@ pub(crate) fn exec(record: &Record) -> std::io::Error {
     let _ = std::io::stderr().flush();
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
-        let mut argv = record.argv.iter();
-        let mut command = std::process::Command::new(&record.exe_path);
-        if let Some(arg0) = argv.next() {
-            command.arg0(arg0);
+        use nix::sys::signal::{SigSet, SigmaskHow, pthread_sigmask};
+
+        let text = |bytes: &[u8]| {
+            CString::new(bytes).map_err(|_| std::io::Error::other("a NUL in the command line"))
+        };
+        let program = match text(record.exe_path.as_os_str().as_bytes()) {
+            Ok(program) => program,
+            Err(error) => return error,
+        };
+        let argv = match record
+            .argv
+            .iter()
+            .map(|arg| text(arg.as_bytes()))
+            .collect::<std::io::Result<Vec<_>>>()
+        {
+            Ok(argv) if !argv.is_empty() => argv,
+            Ok(_) => vec![program.clone()],
+            Err(error) => return error,
+        };
+        if let Err(error) = std::env::set_current_dir(&record.cwd) {
+            return error;
         }
-        command.args(argv).current_dir(&record.cwd).exec()
+        // Not `Command::exec`: it would let every signal in again in the new image.
+        let mut previous = SigSet::empty();
+        let _ = pthread_sigmask(
+            SigmaskHow::SIG_BLOCK,
+            Some(&stop_signals()),
+            Some(&mut previous),
+        );
+        let error = match nix::unistd::execv(&program, &argv) {
+            Ok(never) => match never {},
+            Err(errno) => std::io::Error::from(errno),
+        };
+        let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&previous), None);
+        error
     }
     #[cfg(not(unix))]
     {
@@ -249,18 +435,44 @@ pub(crate) fn exec(record: &Record) -> std::io::Error {
 }
 
 /// Starts the guard from the saved copy of the old binary, outside this process's session and
-/// not as its child: it must outlive this process, and never wait as its zombie.
-fn spawn_guard(paths: &Paths) -> std::io::Result<()> {
+/// not as its child, then waits until it says, in the record, that it watches. It must outlive
+/// this process: under a systemd service that would kill it with the daemon, it runs in a scope
+/// of its own.
+fn start_guard(paths: &Paths, record: &Record) -> std::io::Result<()> {
+    let launch = record::Supervision::detect().guard;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(paths.guard_log())?;
     // `sh` starts it in the background and exits at once, so it is nobody's child here.
     let mut shell = std::process::Command::new("/bin/sh");
+    shell.arg("-c").arg("\"$0\" \"$@\" &");
+    match launch {
+        GuardLaunch::Direct => {
+            shell.arg(paths.old_binary());
+        }
+        GuardLaunch::Scope { user } => {
+            let systemd_run = record::which("systemd-run")
+                .ok_or_else(|| std::io::Error::other("systemd-run is not installed"))?;
+            shell.arg(systemd_run);
+            if user {
+                shell.arg("--user");
+            }
+            shell
+                .arg("--scope")
+                .arg("--quiet")
+                .arg("--collect")
+                .arg(format!(
+                    "--unit=iii-engine-update-guard-{}-{}",
+                    std::process::id(),
+                    record::now_ms()
+                ))
+                .arg("--")
+                .arg(paths.old_binary());
+        }
+        GuardLaunch::Impossible(reason) => return Err(std::io::Error::other(reason)),
+    }
     shell
-        .arg("-c")
-        .arg("\"$0\" &")
-        .arg(paths.old_binary())
         .env(super::guard::ENV, &paths.record)
         .env_remove(crate::process::REAPER_ENV)
         .stdin(std::process::Stdio::null())
@@ -270,7 +482,27 @@ fn spawn_guard(paths: &Paths) -> std::io::Result<()> {
     if !status.success() {
         return Err(std::io::Error::other(format!("sh answered {status}")));
     }
-    Ok(())
+    let deadline = Instant::now() + timeouts().guard_start;
+    loop {
+        let watching = Locked::acquire(paths)
+            .and_then(|locked| locked.read())
+            .ok()
+            .flatten()
+            .is_some_and(|current| {
+                current.operation_id == record.operation_id && current.guard_pid.is_some()
+            });
+        if watching {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::other(format!(
+                "it did not report within {}s; see {}",
+                timeouts().guard_start.as_secs(),
+                paths.guard_log().display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[cfg(test)]
@@ -326,7 +558,7 @@ mod tests {
         written.lock_existed = false;
         Locked::acquire(&paths).unwrap().write(&written).unwrap();
 
-        let record = roll_back(&paths, "it broke", false).unwrap();
+        let record = roll_back(&paths, &written, "it broke", false).unwrap();
         assert_eq!(record.phase, Phase::RollingBack);
         assert_eq!(record.reason.as_deref(), Some("it broke"));
         assert_eq!(std::fs::read(&exe).unwrap(), b"old binary");
@@ -334,7 +566,7 @@ mod tests {
         assert!(!lock.exists());
 
         // A second rollback keeps the first reason.
-        let again = roll_back(&paths, "something else", true).unwrap();
+        let again = roll_back(&paths, &written, "something else", true).unwrap();
         assert_eq!(again.reason.as_deref(), Some("it broke"));
         assert!(!again.rollback_announced);
     }

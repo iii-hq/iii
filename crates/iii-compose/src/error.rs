@@ -334,6 +334,17 @@ pub enum ComposeError {
         message: String,
     },
 
+    /// The registry's own answer that no build of the version asked for runs on the engine it
+    /// was asked for (`409 incompatible_engine`): reported as [`Self::PackageNotResolved`] is,
+    /// and told apart from every other refusal by the engine update.
+    #[error("container '{container}': no version of '{name}' satisfies '{range}'. {message}")]
+    PackageEngineIncompatible {
+        container: String,
+        name: String,
+        range: String,
+        message: String,
+    },
+
     /// The registry answered with a name or version compose will not put in a
     /// path. Everything installed lands in a directory built from these, so a
     /// value carrying a separator or `..` writes outside the cache.
@@ -803,6 +814,13 @@ pub enum ComposeError {
     #[error("an engine update is running; try again once it finished")]
     EngineUpdateRunning,
 
+    /// Another daemon, still running, is in the middle of this project's engine update.
+    #[error(
+        "iii process {pid} is updating this project's engine (operation {operation_id}); wait \
+         for it to finish, or stop that process first"
+    )]
+    EngineUpdateInProgress { pid: u32, operation_id: String },
+
     /// An engine update that stopped before it restarted anything.
     #[error("{reason}")]
     EngineUpdateFailed { reason: String },
@@ -866,7 +884,9 @@ impl ComposeError {
             Self::MissingWorkerDirectory { .. } => "MISSING_WORKER_DIRECTORY",
             Self::MissingEnvFile { .. } => "MISSING_ENV_FILE",
             Self::RegistryUnreachable { .. } => "REGISTRY_UNREACHABLE",
-            Self::PackageNotResolved { .. } => "PACKAGE_NOT_RESOLVED",
+            Self::PackageNotResolved { .. } | Self::PackageEngineIncompatible { .. } => {
+                "PACKAGE_NOT_RESOLVED"
+            }
             Self::RegistryNameRefused { .. } => "REGISTRY_NAME_REFUSED",
             Self::RegistryAuthFailed { .. } => "REGISTRY_AUTH_FAILED",
             Self::RegistryCredentialsInvalid { .. } => "REGISTRY_CREDENTIALS_INVALID",
@@ -929,7 +949,9 @@ impl ComposeError {
             Self::EngineReleaseUnavailable { .. } => "ENGINE_RELEASE_UNAVAILABLE",
             Self::EngineVersionUnsupported { .. } => "ENGINE_VERSION_UNSUPPORTED",
             Self::MutationInProgress { .. } => "MUTATION_IN_PROGRESS",
-            Self::EngineUpdateRunning => "ENGINE_UPDATE_RUNNING",
+            Self::EngineUpdateRunning | Self::EngineUpdateInProgress { .. } => {
+                "ENGINE_UPDATE_RUNNING"
+            }
             Self::EngineUpdateFailed { .. } => "ENGINE_UPDATE_FAILED",
         }
     }

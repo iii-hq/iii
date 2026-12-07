@@ -33,12 +33,16 @@ mod update;
 
 use std::{path::PathBuf, time::Duration};
 
+pub use record::{GuardLaunch, Supervision};
+
 pub(crate) use check::check as engine_check;
 pub use check::{EngineCheck, WorkerCheck, WorkerStatus};
 pub use guard::{ENV as GUARD_ENV, requested as guard_requested, run as run_guard};
 pub use release::{EngineRelease, ReleaseAsset, ReleaseError, ReleaseSource, set_release_source};
 pub(crate) use restart::after_serve;
+pub use restart::{note_user_stop, release_stop_signals};
 pub(crate) use trial::{Resume, finish_rolled_back, on_startup, resume, spawn_verification};
+pub use update::{SELFTEST_ENV, SELFTEST_OK};
 pub(crate) use update::{accept, run};
 
 /// The first iii that can update itself from here. An older target would not read the record
@@ -48,12 +52,70 @@ pub(crate) use update::{accept, run};
 /// answers `can_update: false`.
 pub const MINIMUM_SELF_UPDATE_VERSION: &str = "0.28.0";
 
-/// How long the new engine waits for the workers that ran before.
+/// How long the new engine waits for the workers that ran before, once its project is up.
 pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long the new binary has, from the swap, to start verifying.
+/// How long the new binary has, from the swap, to start its engine and take the update up.
 pub const RESTART_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long the new engine has to bring its project up, a slow start included. Past it, or
+/// past [`STALL_TIMEOUT`] without a sign of life, the guard takes it for hung.
+pub const UP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long the new daemon may go without a sign of life while its project starts.
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How many starts of the new binary a supervisor gets before it rolls back.
 pub const MAX_ATTEMPTS: u32 = 3;
+
+/// Every wait of an update. Debug builds shorten them all for tests that wait them out
+/// (`III_TEST_ENGINE_UPDATE_FAST=1`); release builds have no such switch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timeouts {
+    pub restart: Duration,
+    pub verify: Duration,
+    pub up: Duration,
+    pub stall: Duration,
+    /// How often the new daemon says it is alive while its project starts.
+    pub heartbeat: Duration,
+    /// How often the guard looks.
+    pub guard_poll: Duration,
+    /// How long a supervised daemon may stay dead before the guard rolls back: longer than
+    /// systemd's `RestartSec` and launchd's throttle.
+    pub supervised_grace: Duration,
+    /// How long a supervised daemon may stay dead after a rollback before the guard starts it.
+    pub supervised_start: Duration,
+    /// How far past the verification deadline the guard waits for the daemon to decide.
+    pub verify_slack: Duration,
+    /// How long the old daemon waits for its guard before it gives the update up.
+    pub guard_start: Duration,
+}
+
+pub(crate) fn timeouts() -> Timeouts {
+    #[cfg(debug_assertions)]
+    if std::env::var("III_TEST_ENGINE_UPDATE_FAST").as_deref() == Ok("1") {
+        return Timeouts {
+            restart: Duration::from_secs(15),
+            verify: Duration::from_secs(20),
+            up: Duration::from_secs(40),
+            stall: Duration::from_secs(6),
+            heartbeat: Duration::from_secs(1),
+            guard_poll: Duration::from_millis(500),
+            supervised_grace: Duration::from_secs(4),
+            supervised_start: Duration::from_secs(6),
+            verify_slack: Duration::from_secs(4),
+            guard_start: Duration::from_secs(10),
+        };
+    }
+    Timeouts {
+        restart: RESTART_TIMEOUT,
+        verify: VERIFY_TIMEOUT,
+        up: UP_TIMEOUT,
+        stall: STALL_TIMEOUT,
+        heartbeat: Duration::from_secs(5),
+        guard_poll: Duration::from_secs(2),
+        supervised_grace: Duration::from_secs(30),
+        supervised_start: Duration::from_secs(60),
+        verify_slack: Duration::from_secs(30),
+        guard_start: Duration::from_secs(10),
+    }
+}
 
 /// The progress phases of an engine update, in order.
 pub mod phase {
@@ -79,18 +141,29 @@ pub(crate) struct Management {
     /// `None` when it can; the sentence otherwise.
     pub unmanaged: Option<String>,
     pub manual_command: Option<String>,
+    pub supervision: record::Supervision,
 }
 
 impl Management {
     pub fn of(daemon: &crate::daemon::Daemon) -> Self {
-        let exe_path = std::env::current_exe()
-            .ok()
-            .map(|path| path.canonicalize().unwrap_or(path));
+        let running = running_binary();
         let owns_engine = matches!(
             daemon.engine_policy(),
             crate::daemon::EnginePolicy::Managed { .. }
         );
-        Self::classify(exe_path, owns_engine, writable)
+        let mut management = Self::classify(running.path, owns_engine, writable);
+        if management.unmanaged.is_none() && running.replaced {
+            management.unmanaged = Some(
+                "iii was replaced on disk since this daemon started; restart the engine first."
+                    .to_string(),
+            );
+        }
+        if management.unmanaged.is_none()
+            && let record::GuardLaunch::Impossible(reason) = &management.supervision.guard
+        {
+            management.unmanaged = Some(reason.clone());
+        }
+        management
     }
 
     /// The decision, apart from the process it is made in.
@@ -125,6 +198,11 @@ impl Management {
                     "iii was installed by Nix; update it through your Nix configuration."
                         .to_string(),
                 ),
+                (Some(path), Some(Installer::System)) => Some(format!(
+                    "iii is installed at {}, where the system's packages live; update it with \
+                     the package manager that installed it.",
+                    path.display()
+                )),
                 (Some(path), None) if !writable(path) => Some(format!(
                     "iii is installed at {}, which this user cannot replace.",
                     path.display()
@@ -136,7 +214,79 @@ impl Management {
             exe_path,
             unmanaged,
             manual_command,
+            supervision: record::Supervision::detect(),
         }
+    }
+}
+
+/// The binary this process runs, and whether the file at its path is still it.
+struct RunningBinary {
+    path: Option<PathBuf>,
+    /// Another file is at the path now (an `iii update` since this daemon started), or none.
+    replaced: bool,
+}
+
+fn running_binary() -> RunningBinary {
+    let Ok(path) = std::env::current_exe() else {
+        return RunningBinary {
+            path: None,
+            replaced: false,
+        };
+    };
+    // Linux names a binary that was renamed over or deleted `<path> (deleted)`.
+    let text = path.to_string_lossy();
+    let (path, deleted) = match text.strip_suffix(" (deleted)") {
+        Some(stripped) => (PathBuf::from(stripped), true),
+        None => (path.clone(), false),
+    };
+    let path = path.canonicalize().unwrap_or(path);
+    let replaced = deleted || !path.is_file() || !same_file_as_running(&path);
+    RunningBinary {
+        path: Some(path),
+        replaced,
+    }
+}
+
+/// Whether `path` is the file this process was started from.
+fn same_file_as_running(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata("/proc/self/exe"), std::fs::metadata(path)) {
+            (Ok(running), Ok(on_disk)) => {
+                running.dev() == on_disk.dev() && running.ino() == on_disk.ino()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (STARTED_FROM.get(), std::fs::metadata(path)) {
+            (Some((dev, ino)), Ok(on_disk)) => *dev == on_disk.dev() && *ino == on_disk.ino(),
+            // Not remembered: nothing to compare with.
+            (None, Ok(_)) => true,
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+static STARTED_FROM: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+
+/// Remembers the file this process started from, where the platform cannot name it later.
+pub fn remember_running_binary() {
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if let Ok(path) = std::env::current_exe()
+        && let Ok(metadata) = std::fs::metadata(path)
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = STARTED_FROM.set((metadata.dev(), metadata.ino()));
     }
 }
 
@@ -144,6 +294,8 @@ impl Management {
 enum Installer {
     Homebrew,
     Nix,
+    /// A system directory: a distribution package, even for a root daemon that could write it.
+    System,
 }
 
 fn installer(path: &std::path::Path) -> Option<Installer> {
@@ -152,6 +304,11 @@ fn installer(path: &std::path::Path) -> Option<Installer> {
         Some(Installer::Homebrew)
     } else if text.starts_with("/nix/store/") {
         Some(Installer::Nix)
+    } else if ["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/"]
+        .iter()
+        .any(|dir| text.starts_with(dir))
+    {
+        Some(Installer::System)
     } else {
         None
     }
@@ -204,12 +361,14 @@ pub(crate) fn refusal(current: &str, target: &str, explicit: bool) -> Option<cra
         });
     };
     let minimum = parse_version(MINIMUM_SELF_UPDATE_VERSION).expect("a valid minimum");
-    if wanted == running || (!explicit && wanted < running) {
+    // Build metadata names no other release: `0.28.1+abc` is 0.28.1.
+    let order = wanted.cmp_precedence(&running);
+    if order.is_eq() || (!explicit && order.is_lt()) {
         return Some(crate::ComposeError::EngineUpToDate {
             version: current.to_string(),
         });
     }
-    if wanted < minimum {
+    if wanted.cmp_precedence(&minimum).is_lt() {
         return Some(crate::ComposeError::EngineVersionUnsupported {
             version: target.to_string(),
             minimum: MINIMUM_SELF_UPDATE_VERSION.to_string(),
@@ -248,6 +407,16 @@ mod tests {
         let nix = Management::classify(Some("/nix/store/abc-iii/bin/iii".into()), true, |_| true);
         assert!(nix.unmanaged.unwrap().contains("Nix"));
         assert_eq!(nix.manual_command, None);
+
+        let system = Management::classify(Some("/usr/bin/iii".into()), true, |_| true);
+        assert!(
+            system
+                .unmanaged
+                .as_deref()
+                .is_some_and(|reason| reason.contains("package manager")),
+            "a root daemon in /usr/bin still leaves it to the packages: {system:?}"
+        );
+        assert_eq!(system.manual_command, None);
 
         let root = Management::classify(Some("/usr/local/bin/iii".into()), true, |_| false);
         assert!(
@@ -296,5 +465,19 @@ mod tests {
         ));
         assert!(refusal("0.28.0", "0.28.1", false).is_none());
         assert!(refusal("0.28.0-rc.2", "0.28.0", false).is_none());
+        assert!(
+            matches!(
+                refusal("0.28.1+linux", "0.28.1", false),
+                Some(crate::ComposeError::EngineUpToDate { .. })
+            ),
+            "build metadata is the same release"
+        );
+        assert!(
+            matches!(
+                refusal("0.28.1", "0.28.0-rc.1", true),
+                Some(crate::ComposeError::EngineVersionUnsupported { .. })
+            ),
+            "a pre-release of the first self-updating release is older than it"
+        );
     }
 }

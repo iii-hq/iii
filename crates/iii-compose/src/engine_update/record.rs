@@ -13,12 +13,16 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ComposeError, Result};
+use crate::{
+    error::{ComposeError, Result},
+    process::BirthIdentity,
+};
 
 const SCHEMA: u32 = 1;
 const RECORD: &str = "engine-update.json";
@@ -60,8 +64,63 @@ pub enum Supervisor {
 impl Supervisor {
     /// The supervisor of this process, from what it put in the environment.
     pub fn detect() -> Self {
-        if std::env::var_os("INVOCATION_ID").is_some() {
-            return Self::Systemd;
+        Supervision::detect().supervisor
+    }
+}
+
+/// What restarts the daemon, and how the update's guard outlives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Supervision {
+    pub supervisor: Supervisor,
+    pub guard: GuardLaunch,
+}
+
+/// How the guard is started so that the end of the daemon does not end it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardLaunch {
+    /// In a session of its own: enough with no supervisor, under launchd (which signals only
+    /// the job's process group), and under a systemd service with `KillMode=process`.
+    Direct,
+    /// In a transient systemd scope of its own: the service kills its whole control group when
+    /// the daemon crashes or stops, and the scope is not part of it.
+    Scope { user: bool },
+    /// Nothing the guard can do survives the service: the update is refused, with why.
+    Impossible(String),
+}
+
+/// A systemd service this process runs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemdUnit {
+    pub name: String,
+    /// A unit of a user's manager (`systemctl --user`), not of the system's.
+    pub user: bool,
+}
+
+impl Supervision {
+    pub fn detect() -> Self {
+        #[cfg(debug_assertions)]
+        if let Ok(kind) = std::env::var("III_TEST_ENGINE_UPDATE_SUPERVISOR") {
+            // Debug builds only: a test plays the supervisor, restarting the daemon itself.
+            let supervisor = match kind.as_str() {
+                "systemd" => Supervisor::Systemd,
+                "launchd" => Supervisor::Launchd,
+                _ => Supervisor::None,
+            };
+            return Self {
+                supervisor,
+                guard: GuardLaunch::Direct,
+            };
+        }
+        // systemd sets it for the processes of a service, and a service may pass it on to a
+        // terminal or a shell it starts: only a process in a service's control group is one.
+        if std::env::var_os("INVOCATION_ID").is_some()
+            && let Some(unit) = systemd_unit()
+        {
+            let guard = guard_launch(&unit, kill_mode(&unit).as_deref());
+            return Self {
+                supervisor: Supervisor::Systemd,
+                guard,
+            };
         }
         // launchd names the job; Terminal names its own windows `application.*`, and a shell
         // outside any of them says `0`.
@@ -70,9 +129,109 @@ impl Supervisor {
             && service != "0"
             && !service.starts_with("application.")
         {
-            return Self::Launchd;
+            return Self {
+                supervisor: Supervisor::Launchd,
+                guard: GuardLaunch::Direct,
+            };
         }
-        Self::None
+        Self {
+            supervisor: Supervisor::None,
+            guard: GuardLaunch::Direct,
+        }
+    }
+}
+
+/// How the guard survives `unit`, whose `KillMode` is `kill_mode` (unknown when `None`).
+pub fn guard_launch(unit: &SystemdUnit, kill_mode: Option<&str>) -> GuardLaunch {
+    if matches!(kill_mode, Some("process" | "none")) {
+        return GuardLaunch::Direct;
+    }
+    let can_scope = which("systemd-run").is_some() && (unit.user || is_root());
+    if can_scope {
+        return GuardLaunch::Scope { user: unit.user };
+    }
+    GuardLaunch::Impossible(format!(
+        "The engine's service {} stops the update's safety guard along with the engine: set \
+         KillMode=process in its [Service] section, reload it, and restart it.",
+        unit.name
+    ))
+}
+
+/// The systemd service whose control group holds this process, from `/proc/self/cgroup`.
+pub fn systemd_unit() -> Option<SystemdUnit> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        unit_of_cgroup(&text)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The service a `/proc/<pid>/cgroup` text names, on the unified hierarchy or systemd's own.
+pub fn unit_of_cgroup(text: &str) -> Option<SystemdUnit> {
+    let path = text.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ':');
+        let (_, controllers, path) = (fields.next()?, fields.next()?, fields.next()?);
+        (controllers.is_empty() || controllers == "name=systemd").then_some(path)
+    })?;
+    let parts = path
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let leaf = *parts.last()?;
+    if !leaf.ends_with(".service") || leaf.starts_with("user@") {
+        return None;
+    }
+    let user = parts
+        .iter()
+        .any(|part| part.starts_with("user@") && part.ends_with(".service"));
+    Some(SystemdUnit {
+        name: leaf.to_string(),
+        user,
+    })
+}
+
+/// `KillMode` of `unit`, as its manager says.
+fn kill_mode(unit: &SystemdUnit) -> Option<String> {
+    let mut command = std::process::Command::new("systemctl");
+    if unit.user {
+        command.arg("--user");
+    }
+    let output = command
+        .args(["show", "--property=KillMode", "--", &unit.name])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("KillMode="))
+        .map(|mode| mode.trim().to_string())
+}
+
+/// `program` on `PATH`, or in `/usr/bin` and `/bin` when `PATH` misses it.
+pub fn which(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")])
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
+fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::geteuid().is_root()
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -122,7 +281,27 @@ pub struct Record {
     /// The daemon's process: the same across the update's own restarts, a new one when a
     /// supervisor starts it again.
     pub pid: u32,
+    /// When [`Self::pid`] started, so a recycled pid is never taken for the daemon: neither
+    /// counted alive nor signalled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_birth: Option<BirthIdentity>,
     pub supervisor: Supervisor,
+    /// The guard watching the update, written by the guard once it runs: the old binary swaps
+    /// itself out only after it saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_pid: Option<u32>,
+    /// Unix seconds by which the new engine must have its project up and be verifying. Set
+    /// once it started; the verification has its own deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_deadline: Option<u64>,
+    /// Unix seconds of the new daemon's last sign of life while its project starts: a slow
+    /// start keeps it fresh, a hung process does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<u64>,
+    /// The operator stopped the daemon during the update: after the rollback, nothing starts
+    /// it again.
+    #[serde(default)]
+    pub no_restart: bool,
     pub requested: usize,
     /// When the operation was accepted, in Unix milliseconds.
     pub accepted_at_ms: u64,
@@ -240,16 +419,57 @@ impl Locked {
         }))
     }
 
-    /// The record, if there is one. One this version cannot read is left alone.
-    pub fn read(&self) -> Result<Option<Record>> {
-        let text = match std::fs::read(&self.paths.record) {
-            Ok(text) => text,
+    /// The record lock of `paths` when nobody holds it; [`Held::Busy`] when somebody does, a
+    /// daemon that hangs while it holds it included. `None` once the project's state is gone.
+    pub fn try_existing(paths: &Paths) -> Result<Option<Held>> {
+        if !paths.record.exists() {
+            return Ok(None);
+        }
+        let mut lock = match fslock::LockFile::open(&paths.lock) {
+            Ok(lock) => lock,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(io(&self.paths.record)(error)),
+            Err(error) => return Err(io(&paths.lock)(error)),
         };
-        match serde_json::from_slice::<Record>(&text) {
-            Ok(record) if record.schema == SCHEMA => Ok(Some(record)),
-            Ok(_) | Err(_) => Ok(None),
+        if !lock.try_lock().map_err(io(&paths.lock))? {
+            return Ok(Some(Held::Busy));
+        }
+        Ok(Some(Held::Locked(Self {
+            _lock: lock,
+            paths: paths.clone(),
+        })))
+    }
+
+    /// The record as it is on disk: missing, damaged (torn, or of another schema), or found.
+    pub fn load(&self) -> Result<Loaded> {
+        load_unlocked(&self.paths)
+    }
+
+    /// The record, if there is one. A damaged one is an error: an update in progress is never
+    /// taken for no update.
+    pub fn read(&self) -> Result<Option<Record>> {
+        match self.load()? {
+            Loaded::Missing => Ok(None),
+            Loaded::Found(record) => Ok(Some(*record)),
+            Loaded::Damaged => Err(damaged(&self.paths)),
+        }
+    }
+
+    /// The record, or `fallback` when the one on disk is damaged: the last copy this process
+    /// read stands in for it, and the next write replaces the damaged one.
+    pub fn read_or(&self, fallback: &Record) -> Result<Option<Record>> {
+        match self.load()? {
+            Loaded::Missing => Ok(None),
+            Loaded::Found(record) => Ok(Some(*record)),
+            Loaded::Damaged => {
+                crate::report::daemon_line(
+                    &format!(
+                        "engine update: {} is damaged; going on from the copy read before",
+                        self.paths.record.display()
+                    ),
+                    true,
+                );
+                Ok(Some(fallback.clone()))
+            }
         }
     }
 
@@ -266,34 +486,205 @@ impl Locked {
     }
 }
 
+/// What [`Locked::load`] found.
+#[derive(Debug)]
+pub enum Loaded {
+    Missing,
+    /// Unreadable: torn by a crash mid-write on a file system that does not keep renames
+    /// atomic, or written by another schema.
+    Damaged,
+    Found(Box<Record>),
+}
+
+pub fn damaged(paths: &Paths) -> ComposeError {
+    ComposeError::EngineUpdateFailed {
+        reason: format!(
+            "{} is damaged, so the engine update in progress cannot be read",
+            paths.record.display()
+        ),
+    }
+}
+
 impl Record {
     pub fn schema() -> u32 {
         SCHEMA
     }
+
+    /// Records this process as the daemon: its pid and when it started.
+    pub fn claim(&mut self) {
+        self.pid = std::process::id();
+        self.pid_birth = Some(crate::process::birth_identity(self.pid));
+    }
+
+    /// Whether the daemon the record names still runs: alive, not a zombie, and the same
+    /// process that wrote it, not one that got its pid since.
+    pub fn daemon_alive(&self) -> bool {
+        process_alive(self.pid, self.pid_birth.as_ref())
+    }
 }
 
-/// Writes `bytes` to `path` through a sibling temporary file and a rename, synced first: a crash
-/// leaves the old content or the new, never half of it.
+/// Whether `pid` runs, as the process `birth` describes when it is known. A zombie does not
+/// run; a pid whose start time differs is another process. Without a start time to compare
+/// (an unsupported platform, or a record without one), a running pid counts as alive: the
+/// caller then waits rather than acts.
+pub fn process_alive(pid: u32, birth: Option<&BirthIdentity>) -> bool {
+    if pid == 0 || !running(pid) {
+        return false;
+    }
+    match birth {
+        Some(recorded @ BirthIdentity::StartTime(_)) => {
+            recorded.matches(&crate::process::birth_identity(pid))
+        }
+        Some(BirthIdentity::Unavailable) | None => true,
+    }
+}
+
+/// Whether `pid` may be signalled as the process `birth` describes: only on a verified match.
+pub fn same_process(pid: u32, birth: Option<&BirthIdentity>) -> bool {
+    pid != 0
+        && running(pid)
+        && birth.is_some_and(|recorded| recorded.matches(&crate::process::birth_identity(pid)))
+}
+
+/// Whether `pid` runs: a zombie waiting for its parent does not.
+fn running(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+
+        match kill(Pid::from_raw(pid as i32), None) {
+            Ok(()) | Err(Errno::EPERM) => {}
+            Err(_) => return false,
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // The state follows the command name, which is in parentheses and may hold anything.
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next());
+            return !matches!(state, Some('Z' | 'X'));
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        crate::process::is_running(pid)
+    }
+}
+
+/// The record of `paths` as it is on disk, read without its lock: every write is an atomic
+/// rename, so it is the last record written whole, though it may change at once.
+pub fn load_unlocked(paths: &Paths) -> Result<Loaded> {
+    let text = match std::fs::read(&paths.record) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Loaded::Missing);
+        }
+        Err(error) => return Err(io(&paths.record)(error)),
+    };
+    Ok(match serde_json::from_slice::<Record>(&text) {
+        Ok(record) if record.schema == SCHEMA => Loaded::Found(Box::new(record)),
+        Ok(_) | Err(_) => Loaded::Damaged,
+    })
+}
+
+/// What [`Locked::try_existing`] found.
+pub enum Held {
+    Locked(Locked),
+    /// Another process holds the lock.
+    Busy,
+}
+
+/// Writes `bytes` to `path` through a sibling temporary file, synced, renamed over it, and the
+/// directory synced: a crash leaves the old content or the new, never half of it. A symlink is
+/// written through, to its target, and an existing file keeps its permissions.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomically_with_mode(path, bytes, None)
+}
+
+/// [`write_atomically`], with `mode` for the file when given instead of the one it had.
+pub fn write_atomically_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     use std::io::Write;
 
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let target = through_symlinks(path);
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir).map_err(io(dir))?;
     let temporary = dir.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
+        ".{}.{}.{}.tmp",
+        target
+            .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        std::process::id()
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut file = std::fs::File::create(&temporary).map_err(io(&temporary))?;
-    file.write_all(bytes).map_err(io(&temporary))?;
-    file.sync_all().map_err(io(&temporary))?;
-    drop(file);
-    std::fs::rename(&temporary, path).map_err(|error| {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        mode.or_else(|| {
+            std::fs::metadata(&target)
+                .ok()
+                .map(|metadata| metadata.permissions().mode() & 0o7777)
+        })
+    };
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, &target)?;
+        sync_dir(dir)
+    })();
+    written.map_err(|error| {
         let _ = std::fs::remove_file(&temporary);
-        io(path)(error)
+        io(&target)(error)
     })
+}
+
+/// `path`, or the file it links to when it is a symlink, however many links deep.
+fn through_symlinks(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => match std::fs::read_link(&current)
+            {
+                Ok(link) => {
+                    current = match current.parent() {
+                        Some(parent) if link.is_relative() => parent.join(link),
+                        _ => link,
+                    };
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    current
+}
+
+/// Makes a rename in `dir` durable.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 pub fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ComposeError + '_ {
@@ -348,7 +739,12 @@ pub(crate) mod tests {
             restart_deadline: deadline(Duration::from_secs(90)),
             verify_deadline: None,
             pid: 1,
+            pid_birth: None,
             supervisor: Supervisor::None,
+            guard_pid: None,
+            up_deadline: None,
+            heartbeat: None,
+            no_restart: false,
             requested: 1,
             accepted_at_ms: now_ms(),
             last_sequence: 7,
@@ -377,11 +773,142 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_record_of_another_schema_is_left_alone() {
+    fn a_torn_record_or_one_of_another_schema_is_damaged_not_missing() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::in_dir(dir.path());
-        std::fs::write(&paths.record, r#"{"schema": 99}"#).unwrap();
         let locked = Locked::acquire(&paths).unwrap();
-        assert!(locked.read().unwrap().is_none());
+        for text in [
+            r#"{"schema": 99}"#,
+            r#"{"schema": 1, "operation_id": "op", "fr"#,
+        ] {
+            std::fs::write(&paths.record, text).unwrap();
+            assert!(matches!(locked.load().unwrap(), Loaded::Damaged), "{text}");
+            assert!(
+                locked.read().is_err(),
+                "an update is never taken for none: {text}"
+            );
+            let fallback = record();
+            let read = locked.read_or(&fallback).unwrap().unwrap();
+            assert_eq!(read.operation_id, fallback.operation_id);
+        }
+        std::fs::remove_file(&paths.record).unwrap();
+        assert!(matches!(locked.load().unwrap(), Loaded::Missing));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_atomic_write_goes_through_a_symlink_and_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.yaml");
+        let link = dir.path().join("worker-compose.yaml");
+        std::fs::write(&real, b"before").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink("real.yaml", &link).unwrap();
+
+        write_atomically(&link, b"after").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link stays a link"
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"after");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        write_atomically_with_mode(&link, b"again", Some(0o640)).unwrap();
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        let left = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left, 2, "no temporary file is left beside it");
+    }
+
+    #[test]
+    fn the_service_is_read_from_the_cgroup_of_either_manager() {
+        let user = unit_of_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/iii.service\n",
+        )
+        .unwrap();
+        assert_eq!(user.name, "iii.service");
+        assert!(user.user);
+        let system = unit_of_cgroup("0::/system.slice/iii-engine.service\n").unwrap();
+        assert_eq!(system.name, "iii-engine.service");
+        assert!(!system.user);
+        let v1 = unit_of_cgroup("12:cpu:/\n1:name=systemd:/system.slice/iii.service\n").unwrap();
+        assert_eq!(v1.name, "iii.service");
+        // A terminal's scope, or the user manager itself, is no service of ours.
+        assert_eq!(
+            unit_of_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-1.scope\n"
+            ),
+            None
+        );
+        assert_eq!(
+            unit_of_cgroup("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_guard_escapes_a_service_that_would_kill_it() {
+        let unit = SystemdUnit {
+            name: "iii.service".into(),
+            user: true,
+        };
+        assert_eq!(guard_launch(&unit, Some("process")), GuardLaunch::Direct);
+        assert_eq!(guard_launch(&unit, Some("none")), GuardLaunch::Direct);
+        let launch = guard_launch(&unit, Some("control-group"));
+        if which("systemd-run").is_some() {
+            assert_eq!(launch, GuardLaunch::Scope { user: true });
+        } else {
+            assert!(
+                matches!(&launch, GuardLaunch::Impossible(reason) if reason.contains("KillMode=process")),
+                "{launch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_daemon_is_alive_only_as_the_process_that_wrote_the_record() {
+        let me = std::process::id();
+        let birth = crate::process::birth_identity(me);
+        assert!(process_alive(me, Some(&birth)));
+        assert!(
+            process_alive(me, None),
+            "unknown start: a running pid counts"
+        );
+        if matches!(birth, BirthIdentity::StartTime(_)) {
+            let other = BirthIdentity::StartTime(1);
+            assert!(
+                !process_alive(me, Some(&other)),
+                "a recycled pid is another process"
+            );
+            assert!(!same_process(me, Some(&other)));
+            assert!(same_process(me, Some(&birth)));
+        }
+        assert!(
+            !same_process(me, None),
+            "never signalled without a start time"
+        );
+        assert!(!process_alive(0, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_is_not_alive() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let birth = crate::process::birth_identity(pid);
+        // Not reaped yet: the pid stays a zombie until `wait`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while running(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!process_alive(pid, Some(&birth)));
+        assert!(!same_process(pid, Some(&birth)));
+        child.wait().unwrap();
     }
 }

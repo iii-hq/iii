@@ -193,6 +193,7 @@ pub(crate) fn host_version() -> Option<&'static str> {
 /// Entry point behind `iii compose`. Returns the process exit code, matching
 /// the other `iii` subcommands.
 pub async fn run(cli: ComposeCli) -> i32 {
+    engine_update::remember_running_binary();
     let command = match cli.plan() {
         Ok(command) => command,
         Err(err) => return report_error(&err),
@@ -459,6 +460,19 @@ async fn serve(
     start: bool,
     frozen: bool,
 ) -> Result<()> {
+    // An engine update checking this binary before it swaps it in: read what a start reads,
+    // say so, and touch nothing.
+    if std::env::var_os(engine_update::SELFTEST_ENV).is_some() {
+        return serve_project(
+            explicit_engine_url,
+            explicit_daemon_namespace,
+            file,
+            start,
+            frozen,
+            None,
+        )
+        .await;
+    }
     let resume = engine_update::on_startup(&file, start)?;
     let result = serve_project(
         explicit_engine_url,
@@ -531,10 +545,22 @@ async fn serve_project(
         }
     };
 
+    if std::env::var_os(engine_update::SELFTEST_ENV).is_some() {
+        println!(
+            "{}: iii {} reads {} (namespace {daemon_namespace}, engine {engine_url})",
+            engine_update::SELFTEST_OK,
+            host_version().unwrap_or(env!("CARGO_PKG_VERSION")),
+            file.display(),
+        );
+        return Ok(());
+    }
+
     // Install this before the first owned process starts. Signal delivery uses
     // separate process groups, so compose must stay alive long enough to stop
     // each child itself.
     let shutdown = shutdown::ShutdownSignal::install()?;
+    // An engine update's `exec` holds the stop signals back until the handlers above exist.
+    engine_update::release_stop_signals();
 
     let mut start_project = start.then(|| InitialProject {
         file: file.clone(),
@@ -965,7 +991,8 @@ async fn serve_daemon(
                 println!("{}", "startup cancelled; daemon remains available".dimmed());
             }
             // On a new engine, only a worker that ran before the update decides: the
-            // verification rolls back when one of those failed, and nothing else does.
+            // verification rolls back when one of those failed, and nothing else does. The
+            // startup is not the one to settle, so it does not end as failed: the update does.
             Ok(Some(result)) if result.status == lifecycle::OpStatus::Failed && on_trial => {
                 project.progress.finish(false, "Failed");
                 let error = ComposeError::ProjectDidNotStart { path: file.clone() };
@@ -984,8 +1011,18 @@ async fn serve_daemon(
                     false,
                 )
                 .await;
+                let update = update_operation
+                    .as_ref()
+                    .map(|update| update.id().to_string())
+                    .unwrap_or_default();
                 operation
-                    .finish(operation::OperationStatus::Failed, error.to_string())
+                    .finish(
+                        operation::OperationStatus::Succeeded,
+                        format!(
+                            "initial project started with failures; engine update {update} \
+                             decides whether they matter"
+                        ),
+                    )
                     .await;
             }
             Ok(Some(result)) if result.status == lifecycle::OpStatus::Failed => {
