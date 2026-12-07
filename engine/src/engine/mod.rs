@@ -537,6 +537,67 @@ impl Default for Engine {
 }
 
 impl Engine {
+    /// [`EngineTrait::register_function_ns`], with the effects that a worker
+    /// registered for the function (iii fx).
+    pub(crate) fn register_function_with_effects(
+        &self,
+        namespace: &str,
+        request: RegisterFunctionRequest,
+        handler: Box<dyn FunctionHandler + Send + Sync>,
+        effects: Option<Arc<crate::fx::FunctionEffects>>,
+    ) {
+        let RegisterFunctionRequest {
+            function_id,
+            description,
+            request_format,
+            response_format,
+            metadata,
+        } = request;
+
+        let handler_arc: Arc<dyn FunctionHandler + Send + Sync> = handler.into();
+        let handler_function_id = function_id.clone();
+        // A handler that sends its input on as JSON text takes it already
+        // encoded as well: what an observer activation's argument is.
+        let encoded_handler = handler_arc.takes_encoded().then(|| {
+            let handler_arc = handler_arc.clone();
+            let handler_function_id = function_id.clone();
+            let encoded: Arc<crate::function::EncodedHandlerFn> =
+                Arc::new(move |invocation_id, input, _session, metadata| {
+                    let handler = handler_arc.clone();
+                    let path = handler_function_id.clone();
+                    Box::pin(async move {
+                        handler
+                            .handle_encoded(invocation_id, path, input, metadata)
+                            .await
+                    })
+                });
+            encoded
+        });
+
+        let function = Function {
+            handler: Arc::new(move |invocation_id, input, _session, metadata| {
+                let handler = handler_arc.clone();
+                let path = handler_function_id.clone();
+                Box::pin(async move {
+                    handler
+                        .handle_function(invocation_id, path, input, metadata)
+                        .await
+                })
+            }),
+            encoded_handler,
+            _function_id: function_id.clone(),
+            _description: description,
+            request_format,
+            response_format,
+            metadata,
+            effects,
+        };
+
+        self.functions
+            .register_function_ns(namespace, function_id, function);
+        crate::workers::telemetry::collector::track_function_registered();
+    }
+
     pub fn new() -> Self {
         let active_scope = Arc::new(std::sync::Mutex::new(None));
         let worker_registry = Arc::new(WorkerConnectionRegistry::new());
@@ -2304,6 +2365,7 @@ impl Engine {
                 private,
                 observable,
                 observe,
+                effects,
             } => {
                 tracing::debug!(
                     worker_id = %worker.id,
@@ -2632,9 +2694,25 @@ impl Engine {
                     return Ok(());
                 }
 
+                // A malformed `effects` costs the function its effects, not its
+                // registration: it registers as `unknown`, with a warning.
+                let effects = effects.as_ref().and_then(|value| {
+                    crate::fx::FunctionEffects::parse(value)
+                        .inspect_err(|reason| {
+                            tracing::warn!(
+                                worker_id = %worker.id,
+                                function_id = %reg_id,
+                                reason = %reason,
+                                "fx: malformed `effects`; the function registers as unknown"
+                            );
+                        })
+                        .ok()
+                        .map(Arc::new)
+                });
+
                 // Must match the namespace used for the service above, and the
                 // one the unregister/cleanup paths resolve from the connection.
-                self.register_function_ns(
+                self.register_function_with_effects(
                     &namespace,
                     RegisterFunctionRequest {
                         function_id: reg_id.clone(),
@@ -2644,6 +2722,7 @@ impl Engine {
                         metadata: reg_metadata,
                     },
                     Box::new(worker.clone()),
+                    effects,
                 );
 
                 if let Some(mut ids) = function_ids_guard {
@@ -4241,55 +4320,7 @@ impl EngineTrait for Engine {
         request: RegisterFunctionRequest,
         handler: Box<dyn FunctionHandler + Send + Sync>,
     ) {
-        let RegisterFunctionRequest {
-            function_id,
-            description,
-            request_format,
-            response_format,
-            metadata,
-        } = request;
-
-        let handler_arc: Arc<dyn FunctionHandler + Send + Sync> = handler.into();
-        let handler_function_id = function_id.clone();
-        // A handler that sends its input on as JSON text takes it already
-        // encoded as well: what an observer activation's argument is.
-        let encoded_handler = handler_arc.takes_encoded().then(|| {
-            let handler_arc = handler_arc.clone();
-            let handler_function_id = function_id.clone();
-            let encoded: Arc<crate::function::EncodedHandlerFn> =
-                Arc::new(move |invocation_id, input, _session, metadata| {
-                    let handler = handler_arc.clone();
-                    let path = handler_function_id.clone();
-                    Box::pin(async move {
-                        handler
-                            .handle_encoded(invocation_id, path, input, metadata)
-                            .await
-                    })
-                });
-            encoded
-        });
-
-        let function = Function {
-            handler: Arc::new(move |invocation_id, input, _session, metadata| {
-                let handler = handler_arc.clone();
-                let path = handler_function_id.clone();
-                Box::pin(async move {
-                    handler
-                        .handle_function(invocation_id, path, input, metadata)
-                        .await
-                })
-            }),
-            encoded_handler,
-            _function_id: function_id.clone(),
-            _description: description,
-            request_format,
-            response_format,
-            metadata,
-        };
-
-        self.functions
-            .register_function_ns(namespace, function_id, function);
-        crate::workers::telemetry::collector::track_function_registered();
+        self.register_function_with_effects(namespace, request, handler, None);
     }
 
     fn register_function_handler_ns<H, F>(
@@ -4314,6 +4345,7 @@ impl EngineTrait for Engine {
             request_format: request.request_format,
             response_format: request.response_format,
             metadata: request.metadata,
+            effects: None,
         };
 
         self.functions
@@ -4342,6 +4374,7 @@ impl EngineTrait for Engine {
             request_format: request.request_format,
             response_format: request.response_format,
             metadata: request.metadata,
+            effects: None,
         };
 
         self.functions
@@ -4536,6 +4569,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         engine
@@ -4642,6 +4676,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -4712,6 +4747,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         engine
@@ -4797,6 +4833,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         engine
@@ -5363,6 +5400,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -5404,6 +5442,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -5491,6 +5530,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             };
             engine
                 .dispatch_msg(&worker, &reserved)
@@ -5516,6 +5556,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             };
             engine
                 .dispatch_msg(&worker, &queue_provider)
@@ -5546,6 +5587,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .dispatch_msg(&dflt, &allowed)
@@ -5588,6 +5630,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         // A WS worker resolved to `default` cannot shadow the router.
@@ -5695,6 +5738,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             };
             engine.router_msg(&worker, &shadow).await.unwrap();
             let Message::RegistrationRejected {
@@ -5791,6 +5835,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine.router_msg(&worker, &early).await.unwrap();
         let key = (
@@ -5864,6 +5909,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -5961,6 +6007,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -6071,6 +6118,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -6140,6 +6188,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -6243,6 +6292,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -7008,6 +7058,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         engine
@@ -7137,6 +7188,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &msg)
@@ -7189,6 +7241,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             };
             engine
                 .router_msg(&worker, &msg)
@@ -7578,6 +7631,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &msg)
@@ -7634,6 +7688,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
         engine
             .router_msg(&old_worker, &register_msg)
@@ -7739,6 +7794,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         let (tx_old, _rx_old) = mpsc::channel::<Outbound>(8);
@@ -7878,6 +7934,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -7972,6 +8029,7 @@ mod tests {
                         private: false,
                         observable: true,
                         observe: None,
+                        effects: None,
                     },
                 )
                 .await
@@ -8003,6 +8061,7 @@ mod tests {
                             private: false,
                             observable: true,
                             observe: None,
+                            effects: None,
                         },
                     )
                     .await
@@ -8070,6 +8129,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -8128,6 +8188,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -8203,6 +8264,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -8367,6 +8429,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             };
             engine
                 .router_msg(&old_worker, &reg_fn)
@@ -8458,6 +8521,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -8486,6 +8550,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -8586,6 +8651,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         };
 
         let (tx_a, _rx_a) = mpsc::channel::<Outbound>(8);
@@ -8864,6 +8930,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         }
     }
 
@@ -9649,6 +9716,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -10026,6 +10094,7 @@ mod tests {
             private: false,
             observable,
             observe: None,
+            effects: None,
         };
         let answer = |function_id: &str, output: &str| Message::InvocationResult {
             invocation_id: uuid::Uuid::new_v4(),
@@ -10168,6 +10237,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         };
         engine
             .functions

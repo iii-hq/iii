@@ -240,6 +240,12 @@ pub enum Message {
         /// do. Boxed like `Observe.source`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         observe: Option<Box<ObserveDescriptor>>,
+        /// What the function does outside its process (iii fx): its
+        /// `{list, grade, laws}` from the worker's `interface.json`. Raw JSON
+        /// here, so that a malformed value costs the function its effects,
+        /// not its registration (see [`crate::fx::FunctionEffects::parse`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effects: Option<Value>,
     },
     UnregisterFunction {
         id: String,
@@ -2037,6 +2043,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            effects: None,
         });
         assert_no_new_keys(&Message::InvocationResult {
             invocation_id: uuid::Uuid::new_v4(),

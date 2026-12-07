@@ -123,6 +123,7 @@ async fn queued(size: usize, k: usize) -> (isize, isize) {
                 private: false,
                 observable: true,
                 observe: None,
+                effects: None,
             },
         )
         .await

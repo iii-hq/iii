@@ -268,6 +268,11 @@ pub struct FunctionDetail {
     pub response_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// What the function does outside its process (iii fx), as its worker
+    /// registered it. Absent: the function registered no effects, and its
+    /// grade is `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effects: Option<crate::fx::FunctionEffects>,
     #[serde(flatten)]
     pub observe: FunctionObserveInfo,
 }
@@ -867,6 +872,7 @@ impl EngineFunctionsWorker {
             request_schema: function.request_format,
             response_schema: function.response_format,
             metadata: function.metadata,
+            effects: function.effects.as_deref().cloned(),
             observe: self.observe_info(namespace, function_id),
         })
     }
@@ -2221,6 +2227,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -2268,6 +2275,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -2335,6 +2343,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -2992,6 +3001,92 @@ mod tests {
             }
             _ => panic!("expected single functions_info success"),
         }
+    }
+
+    /// iii fx: the `effects` that a worker registers with a function are
+    /// part of its details. A function with none, or with malformed ones,
+    /// has no `effects` key: it is `unknown`.
+    #[tokio::test]
+    async fn functions_info_shows_the_effects_that_a_worker_registered() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        let effects = serde_json::json!({
+            "list": [
+                { "kind": "write", "name": "notes:Notes", "place": { "memory": "notes" }, "grade": "ran" },
+                { "kind": "call", "function": "state::get", "grade": "seen" },
+                { "kind": "read", "name": "state:adapter.config.file_path",
+                  "from": { "function": "state::get", "grade": "confirmed" } }
+            ],
+            "grade": "confirmed",
+            "laws": ["idempotent"]
+        });
+        let register =
+            |id: &str, effects: Option<Value>| crate::protocol::Message::RegisterFunction {
+                id: id.to_string(),
+                description: None,
+                request_format: Some(serde_json::json!({ "type": "object" })),
+                response_format: None,
+                metadata: None,
+                invocation: None,
+                args_format: None,
+                private: false,
+                observable: true,
+                observe: None,
+                effects,
+            };
+        let info = |id: &str| {
+            module.functions_info(
+                FunctionInfoInput {
+                    function_id: Some(id.to_string()),
+                    function_ids: None,
+                    namespace: None,
+                },
+                None,
+            )
+        };
+        let detail = |result| match result {
+            FunctionResult::Success(FunctionInfoOutput::Single(detail)) => {
+                serde_json::to_value(*detail).unwrap()
+            }
+            _ => panic!("expected one detail"),
+        };
+
+        for (id, sent) in [
+            ("notes::save", Some(effects.clone())),
+            ("notes::get", None),
+            (
+                "notes::bad",
+                Some(serde_json::json!({ "list": [], "grade": "enforced" })),
+            ),
+        ] {
+            engine
+                .router_msg(&worker, &register(id, sent))
+                .await
+                .unwrap();
+        }
+
+        let saved = detail(info("notes::save").await);
+        assert_eq!(saved["effects"], effects, "kept as the worker sent it");
+        assert_eq!(
+            saved["request_schema"],
+            serde_json::json!({ "type": "object" })
+        );
+        for id in ["notes::get", "notes::bad"] {
+            let shown = detail(info(id).await);
+            assert!(shown.get("effects").is_none(), "{id}: {shown}");
+            assert_eq!(
+                shown["request_schema"],
+                serde_json::json!({ "type": "object" })
+            );
+        }
+
+        // A new registration replaces the effects: here, with none.
+        engine
+            .router_msg(&worker, &register("notes::save", None))
+            .await
+            .unwrap();
+        assert!(detail(info("notes::save").await).get("effects").is_none());
     }
 
     #[tokio::test]

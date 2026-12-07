@@ -341,6 +341,26 @@ export type RegisterFunctionMessage = {
    * whose payloads carry credentials. Default `true`; sent only when `false`.
    */
   observable?: boolean
+  /**
+   * What the function does outside its process (iii fx): its entry of the
+   * worker's `interface.json`. The SDK fills it; it is not an option of
+   * `registerFunction`. A malformed value registers the function as
+   * `unknown`.
+   */
+  effects?: RegisterFunctionEffects
+}
+
+/**
+ * The `effects` of a registration (iii fx), as the check wrote them in
+ * `interface.json`. The engine shows them in `engine::functions::info`.
+ */
+export type RegisterFunctionEffects = {
+  /** One item per effect, as `{ kind: 'write', name: 'notes:Notes', ... }`. An item with `from` is inherited. */
+  list: Record<string, unknown>[]
+  /** The grade that the check gave the function. */
+  grade: 'unknown' | 'declared' | 'confirmed'
+  /** The laws that the author states. No test proves a law. */
+  laws?: ('idempotent' | 'commutative' | 'deterministic')[] | null
 }
 
 /**

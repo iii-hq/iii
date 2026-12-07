@@ -404,6 +404,7 @@ fn registerfunction_messages_build_the_fixtures() {
         args_format: None,
         private: false,
         observable: true,
+        effects: None,
     };
     assert_eq!(
         serde_json::to_value(plain.to_message()).unwrap(),

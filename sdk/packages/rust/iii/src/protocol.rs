@@ -320,6 +320,10 @@ pub enum Message {
             skip_serializing_if = "is_true"
         )]
         observable: bool,
+        /// What the function does outside its process (iii fx): its entry of
+        /// the worker's `interface.json`, `{"list", "grade", "laws"}`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effects: Option<Value>,
     },
     UnregisterFunction {
         id: String,
@@ -1134,6 +1138,11 @@ pub struct RegisterFunctionMessage {
     /// See [`RegisterFunction::observable`](crate::RegisterFunction::observable).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub observable: bool,
+    /// What the function does outside its process (iii fx): its entry of the
+    /// worker's `interface.json`, `{"list", "grade", "laws"}`. The SDK fills
+    /// it. A malformed value registers the function as `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<Value>,
 }
 
 impl RegisterFunctionMessage {
@@ -1148,6 +1157,7 @@ impl RegisterFunctionMessage {
             args_format: None,
             private: false,
             observable: true,
+            effects: None,
         }
     }
     pub fn with_description(mut self, description: String) -> Self {
@@ -1165,6 +1175,7 @@ impl RegisterFunctionMessage {
             args_format: self.args_format.clone(),
             private: self.private,
             observable: self.observable,
+            effects: self.effects.clone(),
         }
     }
 
@@ -1226,6 +1237,7 @@ mod tests {
             args_format: None,
             private: false,
             observable: true,
+            effects: None,
         };
 
         let message = msg.to_message();
@@ -1249,6 +1261,24 @@ mod tests {
     }
 
     #[test]
+    fn register_function_sends_effects_only_when_set() {
+        let mut msg = RegisterFunctionMessage::with_id("notes::save".into());
+        let wire = serde_json::to_value(msg.to_message()).unwrap();
+        assert!(wire.get("effects").is_none(), "{wire}");
+
+        let effects = serde_json::json!({
+            "list": [{ "kind": "write", "name": "notes:Notes" }],
+            "grade": "confirmed",
+            "laws": ["idempotent"]
+        });
+        msg.effects = Some(effects.clone());
+        let wire = serde_json::to_value(msg.to_message()).unwrap();
+        assert_eq!(wire["effects"], effects);
+        let back: Message = serde_json::from_value(wire).unwrap();
+        assert!(matches!(back, Message::RegisterFunction { effects: Some(e), .. } if e == effects));
+    }
+
+    #[test]
     fn register_http_function_serializes_invocation() {
         use iii_helpers::http::{HttpInvocationConfig, HttpMethod};
 
@@ -1268,6 +1298,7 @@ mod tests {
             args_format: None,
             private: false,
             observable: true,
+            effects: None,
         };
 
         let serialized = serde_json::to_value(msg.to_message()).unwrap();
