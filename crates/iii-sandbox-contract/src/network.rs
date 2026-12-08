@@ -104,8 +104,8 @@ pub struct NetworkEventsResponse {
     /// The number of the last event of the sandbox so far; pass it as `after` to read only what
     /// comes later. Events are numbered from 1.
     pub next: u64,
-    /// Events after `after` that the adapter no longer has: it keeps a bounded number per
-    /// sandbox, and drops the oldest. A check that must see every event fails when this is not 0.
+    /// Events after `after` that the adapter did not keep: it keeps a bounded number per sandbox.
+    /// A check that must see every event fails when this is not 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: u64,
 }
