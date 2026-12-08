@@ -895,3 +895,49 @@ async fn a_mock_never_answers_a_function_the_engine_hosts() {
     };
     assert_eq!(call.mock, None);
 }
+
+#[tokio::test]
+async fn a_call_that_a_middleware_intercepts_goes_on_without_a_mock() {
+    use crate::workers::worker::{WorkerManagerConfig, rbac_session::Session};
+
+    let engine = on_engine();
+    let (tx, mut rx) = mpsc::channel::<Outbound>(16);
+    let worker = WorkerConnection::with_session(
+        tx,
+        Session {
+            engine: engine.clone(),
+            config: Arc::new(WorkerManagerConfig {
+                middleware_function_id: Some("test::middleware".into()),
+                ..Default::default()
+            }),
+            ip_address: "127.0.0.1".into(),
+            session_id: Uuid::new_v4(),
+            namespaces: Default::default(),
+            allowed_functions: vec!["orders::get".into()],
+            forbidden_functions: vec![],
+            allow_function_registration: true,
+            context: json!({}),
+            function_registration_prefix: None,
+        },
+    );
+    engine.worker_registry.register_worker(worker.clone());
+    engine.calls.set_mocks(mocks(json!([
+        { "function_id": "orders::get", "response": { "result": "mocked" } }
+    ])));
+
+    engine
+        .router_msg(
+            &worker,
+            &invoke_message("orders::get", json!({}), Some(Uuid::new_v4())),
+        )
+        .await
+        .expect("invoke");
+    match next_frame(&mut rx).await {
+        Message::InvocationResult { result, .. } => assert_ne!(result, Some(json!("mocked"))),
+        other => panic!("expected the middleware's answer, got {other:?}"),
+    }
+    let CallEvent::Call(call) = &engine.calls.events(0).events[0] else {
+        panic!("expected the call to be recorded");
+    };
+    assert_eq!(call.mock, None);
+}

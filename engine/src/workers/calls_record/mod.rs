@@ -146,9 +146,10 @@ pub struct CallMock {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MockRequest {
-    /// The call's payload has each key of this object, at any depth, with
-    /// the same value. A value that is not an object must be equal. Absent:
-    /// any payload.
+    /// The call's payload has each key of this object at the same path, with
+    /// the same value; a nested object matches the same way, and the payload
+    /// can have more keys. A value that is not an object must be equal.
+    /// Absent: any payload.
     #[serde(
         default,
         deserialize_with = "present",

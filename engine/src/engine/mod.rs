@@ -854,9 +854,10 @@ impl Engine {
     /// goes no further.
     ///
     /// A mock answers only a call of a worker's function that the engine
-    /// would let through: a named namespace, a function the caller's session
-    /// may call, and a private function only for its host. It never answers
-    /// a function the engine hosts. A call to a queue goes on: the queue makes
+    /// would let through: a namespace that is not blank, a function the
+    /// caller's session may call, and a private function only for its host.
+    /// It never answers a function the engine hosts, or a call that a
+    /// listener's middleware intercepts. A call to a queue goes on: the queue makes
     /// the call later. The calls of
     /// `engine::calls::*` are neither recorded nor mocked, so reading the
     /// record does not change it.
@@ -881,6 +882,14 @@ impl Engine {
             && !self.is_engine_owned_builtin(effective_namespace(namespace), function_id)
             && worker.session.as_ref().is_none_or(|session| {
                 self.is_function_allowed(session, namespace.as_deref(), function_id)
+                    // A listener's middleware sees each call first; the
+                    // call it forwards can get a mock.
+                    && (session.config.middleware_function_id.is_none()
+                        || self.observers.hosts_privately(
+                            effective_namespace(namespace),
+                            function_id,
+                            worker.id,
+                        ))
             })
             && self
                 .observers
