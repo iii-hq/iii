@@ -231,7 +231,15 @@ def _in_activation() -> bool:
 
 
 def _handler_error_body(error: BaseException) -> dict[str, Any]:
-    """The error a handler's failure becomes, the same on the local and the remote path."""
+    """The error a handler's failure becomes, the same on the local and the remote path:
+    an :class:`InvocationError` (raised by the handler, or a call it made that
+    failed, re-raised) keeps its code, message and stacktrace; anything else is
+    ``invocation_failed``. The Go and Rust SDKs do the same."""
+    if isinstance(error, InvocationError):
+        body: dict[str, Any] = {"code": error.code, "message": error.message}
+        if error.stacktrace is not None:
+            body["stacktrace"] = error.stacktrace
+        return body
     return {
         "code": "invocation_failed",
         "message": str(error),
@@ -241,15 +249,10 @@ def _handler_error_body(error: BaseException) -> dict[str, Any]:
 
 def _answer_error_body(error: BaseException) -> dict[str, Any]:
     """The error a call answers with when its ``on_observation_deliver`` raised:
-    an :class:`ObserveRejection` or :class:`InvocationError` keeps its code,
-    anything else is ``invocation_failed``."""
+    an :class:`ObserveRejection` keeps its code and message, anything else is a
+    handler failure (:func:`_handler_error_body`)."""
     if isinstance(error, ObserveRejection):
         return {"code": error.code, "message": error.message}
-    if isinstance(error, InvocationError):
-        body: dict[str, Any] = {"code": error.code, "message": error.message}
-        if error.stacktrace is not None:
-            body["stacktrace"] = error.stacktrace
-        return body
     return _handler_error_body(error)
 
 
@@ -2171,11 +2174,7 @@ class III:
                 InvocationResultMessage(
                     invocation_id=invocation_id,
                     function_id=path,
-                    error={
-                        "code": "invocation_failed",
-                        "message": str(original),
-                        "stacktrace": traceback.format_exc(),
-                    },
+                    error=_handler_error_body(cast(BaseException, original)),
                     traceparent=te.traceparent,
                 )
             )
@@ -2186,11 +2185,7 @@ class III:
                 InvocationResultMessage(
                     invocation_id=invocation_id,
                     function_id=path,
-                    error={
-                        "code": "invocation_failed",
-                        "message": str(e),
-                        "stacktrace": traceback.format_exc(),
-                    },
+                    error=_handler_error_body(e),
                 )
             )
 
@@ -3479,7 +3474,10 @@ class III:
         """The error a failed local call raises: the remote path's shape."""
         body = _handler_error_body(error)
         failure = InvocationError(
-            code=body["code"], message=body["message"], function_id=call.function_id, stacktrace=body["stacktrace"]
+            code=body["code"],
+            message=body["message"],
+            function_id=call.function_id,
+            stacktrace=body.get("stacktrace"),
         )
         failure.__cause__ = error
         return failure
@@ -3487,8 +3485,8 @@ class III:
     def _local_answer_error(
         self, call: _Request, error: BaseException, handler_error: BaseException | None
     ) -> InvocationError:
-        """The error a local call raises: the handler's as ``invocation_failed``;
-        a deliver hook's with the code of its ``ObserveRejection`` or
+        """The error a local call raises: the handler's as :func:`_handler_error_body`
+        reports it; a deliver hook's with the code of its ``ObserveRejection`` or
         ``InvocationError``."""
         if error is handler_error or not isinstance(error, (ObserveRejection, InvocationError)):
             return self._local_error(call, error)

@@ -129,8 +129,21 @@ MODULES = {
             1,
         ),
         (
-            """/** The error a handler's failure becomes, the same on the local and the remote path. */
+            """/**
+ * The error a handler's failure becomes, the same on the local and the remote
+ * path: an {@link InvocationError} (thrown by the handler, or a call it made
+ * that failed, rethrown) keeps its code, message and stacktrace; anything else
+ * is `invocation_failed`. The Go and Rust SDKs do the same.
+ */
 export function handlerErrorBody(error: unknown): ErrorBody {
+  if (error instanceof InvocationError) {
+    const prefix = `${error.code}: `
+    return {
+      code: error.code,
+      message: error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message,
+      stacktrace: error.stacktrace,
+    }
+  }
   const isError = error instanceof Error
   return {
     code: 'invocation_failed',
@@ -140,20 +153,12 @@ export function handlerErrorBody(error: unknown): ErrorBody {
 }
 
 /**
- * The error a deliver hook's failure becomes: an {@link ObserveRejection} or
- * an {@link InvocationError} (a call it made that failed, rethrown) keeps its
- * code and message; anything else is a handler failure (`invocation_failed`).
+ * The error a deliver hook's failure becomes: an {@link ObserveRejection}
+ * keeps its code and message; anything else is a handler failure
+ * ({@link handlerErrorBody}).
  */
 export function deliverErrorBody(error: unknown): ErrorBody {
   if (error instanceof ObserveRejection) return { code: error.code, message: error.message }
-  if (error instanceof InvocationError) {
-    const prefix = `${error.code}: `
-    return {
-      code: error.code,
-      message: error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message,
-      stacktrace: error.stacktrace,
-    }
-  }
   return handlerErrorBody(error)
 }
 
