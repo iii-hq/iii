@@ -24,7 +24,7 @@ iii [OPTIONS] [COMMAND]
 
 | Command | Description |
 | ------- | ----------- |
-| [`build`](#iii-build) | Build the `path://` containers of a compose file as bundles, and publish them |
+| [`build`](#iii-build) | Build the `path://` containers of a compose file as bundles or binaries, and publish them |
 | [`call`](#iii-call) | Call a function on a running iii engine |
 | [`cloud`](#iii-cloud) | iii cloud: sign in, deploy and roll back (`iii cloud login \| logout \| whoami \| deploy \| rollback`) |
 | [`compose`](#iii-compose) | Serve worker-compose projects or prepare their registry packages |
@@ -37,9 +37,9 @@ iii [OPTIONS] [COMMAND]
 
 ### `iii build`
 
-Build the `path://` containers of a compose file as bundles, and publish them
+Build the `path://` containers of a compose file as bundles or binaries, and publish them
 
-Each container's `scripts.build` runs on this machine, then its directory is packed (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and `.iii/`) into `.iii/build/<container>.tar.gz`. With `--publish` they are published as the team's private workers, signed in with iii cloud, and `.iii/cloud/` gets the compose file and lock `iii cloud deploy` sends.
+Each container's `scripts.build` runs on this machine. A Node or Python container (`package.json`, `pyproject.toml` or `requirements.txt`, or an `iii.worker.yaml` with `deploy: bundle`) is packed as a bundle (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and `.iii/`) into `.iii/build/<container>.tar.gz`. A Rust or Go container (`Cargo.toml` or `go.mod`, or an `iii.worker.yaml` with `deploy: binary`) is compiled for each `--target` and packed as `.iii/build/<container>-<target>.tar.gz`, holding the executable. A Rust crate that builds several executables names the one to ship with `bin:` in `iii.worker.yaml`. With `--publish` they are published as the team's private workers, signed in with iii cloud, and `.iii/cloud/` gets the compose file and lock `iii cloud deploy` sends.
 
 `--publish` signs in with the credential `iii cloud` uses: `III_TOKEN` (an API key with the `publish` permission), else in GitHub Actions the environment's GitHub Actions key, else the `iii cloud login` session. A registry publish key still works: `REGISTRY_API_KEY`, when set, comes first, and `~/.iii/registry-api-key` last, or in place of an iii cloud that can't publish workers on its server yet.
 
@@ -50,10 +50,11 @@ iii build [OPTIONS]
 | Option | Description |
 | ------ | ----------- |
 | `-f, --file <COMPOSE>` | The compose file. Default: `worker-compose.yaml` |
-| `--publish` | Publish each bundle as one of the team's private workers, signed in with iii cloud, and write the compose file and lock iii cloud deploys to `.iii/cloud/` |
+| `--publish` | Publish each bundle and binary as one of the team's private workers, signed in with iii cloud, and write the compose file and lock iii cloud deploys to `.iii/cloud/` |
 | `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
 | `--team <SLUG\|ID>` | With `--publish` and the `iii cloud login` session: the team whose private workers to publish, by slug or id. Default: your only team |
 | `--env <NAME>` | With `--publish` in GitHub Actions: the environment whose GitHub Actions key signs in, when several environments trust the branch |
+| `--target <TRIPLE>` | A target to build Rust and Go containers for; repeat it for several. Default: `x86_64-unknown-linux-musl`, the target iii cloud runs. With `--publish`, a binary needs `x86_64-unknown-linux-musl` or `x86_64-unknown-linux-gnu`. Bundles ignore it |
 
 ### `iii call`
 
