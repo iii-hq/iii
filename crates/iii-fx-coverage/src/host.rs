@@ -467,15 +467,59 @@ fn go_module(go_mod: &str) -> Option<String> {
 
 /// A bare or a quoted module path.
 fn go_module_path(token: &str) -> Option<String> {
-    let path = if token.starts_with('"') {
-        // A Go string; its escapes as JSON reads them.
-        serde_json::from_str::<String>(token).ok()?
+    let path = if let Some(quoted) = token.strip_prefix('"') {
+        go_string(quoted.strip_suffix('"')?)?
     } else if token.contains(|c: char| c.is_whitespace() || "\"`()".contains(c)) {
         return None;
     } else {
         token.to_string()
     };
     (!path.is_empty()).then_some(path)
+}
+
+/// The text of a Go interpreted string literal, without its quotes, with
+/// the escapes of the Go spec: `\a \b \f \n \r \t \v \\ \"`, `\x` and
+/// octal bytes, `\u` and `\U` code points.
+fn go_string(body: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut chars = body.chars();
+    let digits = |chars: &mut std::str::Chars, n: usize, radix: u32| -> Option<u32> {
+        (0..n).try_fold(0u32, |v, _| {
+            Some(v * radix + chars.next()?.to_digit(radix)?)
+        })
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\n' => return None,
+            '\\' => match chars.next()? {
+                'a' => out.push(7),
+                'b' => out.push(8),
+                'f' => out.push(12),
+                'n' => out.push(b'\n'),
+                'r' => out.push(b'\r'),
+                't' => out.push(b'\t'),
+                'v' => out.push(11),
+                '\\' => out.push(b'\\'),
+                '"' => out.push(b'"'),
+                'x' => out.push(u8::try_from(digits(&mut chars, 2, 16)?).ok()?),
+                d @ '0'..='7' => {
+                    let rest = digits(&mut chars, 2, 8)?;
+                    out.push(u8::try_from(d.to_digit(8)? * 64 + rest).ok()?);
+                }
+                u @ ('u' | 'U') => {
+                    let point = digits(&mut chars, if u == 'u' { 4 } else { 8 }, 16)?;
+                    let mut buf = [0; 4];
+                    out.extend_from_slice(char::from_u32(point)?.encode_utf8(&mut buf).as_bytes());
+                }
+                _ => return None,
+            },
+            c => {
+                let mut buf = [0; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// One line of a Go profile: `<module>/<file>:<span> <statements> <count>`.
@@ -600,6 +644,9 @@ mod tests {
             "module \"example.com/w\"\n",
             "module \"example.com/w\" // c\n",
             "module \"example.com/\\u0077\"\n",
+            "module \"example.com/\\x77\"\n",
+            "module \"example.com/\\167\"\n",
+            "module \"example.com/\\U00000077\"\n",
             "module (\n\texample.com/w\n)\n",
             "module(\n\texample.com/w\n)\n",
             "module (\n\n\t// c\n\t\"example.com/w\" // c\n)\n",
@@ -615,6 +662,10 @@ mod tests {
             "module (example.com/w)\n",
             "module example.com/w)\n",
             "module \"example.com/w\"x\n",
+            "module \"example.com/\\q\"\n",
+            "module \"example.com/\\x7\"\n",
+            "module \"example.com/\\400\"\n",
+            "module \"example.com/\\\"\n",
             "module (\n)\n",
             "module (\n\texample.com/w\n\texample.com/v\n)\n",
         ] {
