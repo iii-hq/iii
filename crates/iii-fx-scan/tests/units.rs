@@ -322,6 +322,60 @@ func main() {
     );
 }
 
+/// Go: the result of an effect method can be in parentheses, and have a name.
+/// A comment is not a parameter.
+#[test]
+fn go_effect_method_result_forms() {
+    let folder = worker(
+        "go-result-forms",
+        &[(
+            "main.go",
+            r#"package main
+
+import "stock/fx"
+
+type Log struct{}
+
+func (Log) ID() (string) { return "audit::log" }
+
+type Named struct{}
+
+func (Named) ID() (id string) { return "audit::named" }
+
+type Zero struct{}
+
+func (Zero) ID(/* none */) string { return "audit::zero" }
+
+type Pg struct{}
+
+func (Pg) Address() (fx.Address) { return fx.Fixed{Host: "pg.internal", Port: 5432} }
+
+type Stock struct{}
+
+func (Stock) Place() (place fx.Place) { return fx.Memory{Name: "stock"} }
+
+func main() {
+	fx.Do[fx.Call[Log]](a())
+	fx.Do[fx.Call[Named]](b())
+	fx.Do[fx.Call[Zero]](c())
+	fx.Do[fx.Connect[Pg]](d())
+	fx.Do[fx.Read[Stock]](e())
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        effects(&scan_json(&folder)),
+        [
+            json!({"kind": "call", "function": "audit::log"}),
+            json!({"kind": "call", "function": "audit::named"}),
+            json!({"kind": "call", "function": "audit::zero"}),
+            json!({"kind": "connect", "host": "pg.internal", "port": 5432}),
+            json!({"kind": "read", "memory": "stock"}),
+        ]
+    );
+}
+
 /// TypeScript: the values of a generic alias that is not an effect definition
 /// are not read. A value that an effect definition cannot have still stops the scan.
 #[test]
@@ -549,6 +603,33 @@ fn main() {
     );
 }
 
+/// Rust: `fetch::<Value>(&iii, "state::get")` is a caller of the helper `fetch`.
+#[test]
+fn rust_helper_called_with_type_arguments() {
+    let folder = worker(
+        "rust-turbofish-helper",
+        &[(
+            "src/main.rs",
+            r#"async fn fetch<T>(iii: &III, id: &str) -> T {
+    iii.call(CallRequest::new(id, json!({}))).await
+}
+
+fn main() {
+    fetch::<Value>(&iii, "state::get");
+    fetch(&iii, "state::list");
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        calls(&scan_json(&folder)),
+        [
+            (json!("state::get"), "helper".to_string(), json!(["start"])),
+            (json!("state::list"), "helper".to_string(), json!(["start"])),
+        ]
+    );
+}
+
 /// Rust: a caller in `mod tests` is not a caller of a helper. A helper with
 /// only test callers keeps an id that is not known.
 #[test]
@@ -648,6 +729,32 @@ install('orders::run', async () => {})
     assert_eq!(found["types"], json!([]));
 }
 
+/// A caller of a registration helper that does not give the id makes the id
+/// not known: the id of the other caller is not the one id of the registration.
+#[test]
+fn helper_registration_with_a_caller_without_the_id() {
+    let folder = worker(
+        "ts-helper-default-id",
+        &[(
+            "worker.ts",
+            r#"function install(id = 'billing::run') {
+  iii.registerFunction(id, handler, { private: true }) satisfies Fx<Idempotent>
+}
+
+install('orders::run')
+install()
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(found["private"], json!([]));
+    assert_eq!(found["laws"], json!({}));
+    assert_eq!(
+        found["types"][0]["why"],
+        json!("a law goes on the statement that registers one function")
+    );
+}
+
 /// The target of an observer can be an object with the id: `{"function_id": ..}`.
 #[test]
 fn observer_target_object() {
@@ -697,6 +804,21 @@ fn observer_keys_are_the_own_fields() {
         found["observers"][0]["args"],
         json!("{ function_id: 'payload::id' }")
     );
+}
+
+/// TypeScript: `<any>{ .. }` is the object after its type.
+#[test]
+fn observer_source_with_a_type_assertion() {
+    let folder = worker(
+        "observer-type-assertion",
+        &[(
+            "worker.ts",
+            "iii.observe(<any>{ function_id: 'http::on-request' }, 'orders::create')\n",
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(found["observers"][0]["source"], json!("http::on-request"));
+    assert_eq!(found["observers"][0]["target"], json!("orders::create"));
 }
 
 /// A folder under the worker that the scan cannot read is an error, as a file is.

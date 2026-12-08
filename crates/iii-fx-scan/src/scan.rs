@@ -124,8 +124,14 @@ impl<'a> Scanner<'a> {
         (None, "not known")
     }
 
-    /// When the id is a parameter of a helper: (caller file, caller call, argument) for each call of the helper.
-    fn one_step(&self, file: usize, node: N, expression: Option<N>) -> Vec<(usize, N<'a>, N<'a>)> {
+    /// When the id is a parameter of a helper: (caller file, caller call, argument) for each call
+    /// of the helper. The argument is None when the caller does not give it.
+    fn one_step(
+        &self,
+        file: usize,
+        node: N,
+        expression: Option<N>,
+    ) -> Vec<(usize, N<'a>, Option<N<'a>>)> {
         let lang = self.langs[file];
         let Some(helper) = enclosing_function(node, lang) else {
             return vec![];
@@ -142,9 +148,7 @@ impl<'a> Scanner<'a> {
         let mut out = Vec::new();
         for &(caller_file, caller) in self.calls_by_name.get(&helper_name).into_iter().flatten() {
             let args = self.langs[caller_file].call_args(caller);
-            if let Some(&argument) = args.get(index) {
-                out.push((caller_file, caller, argument));
-            }
+            out.push((caller_file, caller, args.get(index).copied()));
         }
         out
     }
@@ -288,8 +292,12 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
                 // A registration helper: the id and the handler come from its callers.
                 let mut ids = BTreeSet::new();
                 let mut all_known = true;
+                // A caller without the argument gives an id that is not known.
                 for (caller_file, caller, argument) in s.one_step(file, call, Some(expression)) {
-                    let (caller_id, _) = s.resolve(caller_file, Some(argument));
+                    let (caller_id, _) = match argument {
+                        Some(argument) => s.resolve(caller_file, Some(argument)),
+                        None => (None, "not known"),
+                    };
                     match caller_id.filter(|id| !id.is_empty()) {
                         Some(id) => {
                             s.handlers
@@ -409,7 +417,13 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
                 });
                 continue;
             }
-            let steps = s.one_step(file, call, expression);
+            let steps: Vec<(usize, N, N)> = s
+                .one_step(file, call, expression)
+                .into_iter()
+                .filter_map(|(caller_file, caller, argument)| {
+                    argument.map(|argument| (caller_file, caller, argument))
+                })
+                .collect();
             for &(caller_file, caller, argument) in &steps {
                 let (target, _) = s.resolve(caller_file, Some(argument));
                 let how = if truthy(&target) {

@@ -172,6 +172,20 @@ pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
     out
 }
 
+/// The type of the one result of a function: `string`, `(string)`, `(id string)`. Or None.
+fn result_type(node: N) -> Option<N> {
+    let result = node.field("result")?;
+    if result.kind() != "parameter_list" {
+        return Some(result);
+    }
+    match result.named_without(&["comment"]).as_slice() {
+        [one] if one.kind() == "parameter_declaration" && one.fields("name").len() <= 1 => {
+            one.field("type")
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
     // func (AuditLog) ID() string { return "audit::log" }
     // func (Stock) Place() fx.Place { return fx.Memory{Name: "stock"} }
@@ -194,10 +208,10 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
         // The signature names the effect method: `ID() string`, `Address() fx.Address`,
         // `Place() fx.Place`. Another `ID() uint64` is not a function.
         let method = text(node.field("name"));
-        let result = text(node.field("result"));
+        let result = text(result_type(node));
         let no_params = node
             .field("parameters")
-            .is_none_or(|p| p.named().is_empty());
+            .is_none_or(|p| p.named_without(&["comment"]).is_empty());
         let effect = no_params
             && match method.as_str() {
                 "ID" => result == "string",

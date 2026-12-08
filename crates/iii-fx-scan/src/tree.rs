@@ -185,11 +185,13 @@ fn object_of(node: N) -> Option<N> {
             "object" | "dictionary" | "composite_literal" | "struct_expression" => {
                 return Some(node);
             }
+            // TypeScript `<any>{ .. }` has its type first.
             "parenthesized_expression"
             | "as_expression"
             | "satisfies_expression"
-            | "non_null_expression" => {
-                node = *node.named_without(&["comment"]).first()?;
+            | "non_null_expression"
+            | "type_assertion" => {
+                node = *node.named_without(&["comment", "type_arguments"]).first()?;
             }
             // Go `&Source{..}`, Rust `&Source { .. }`
             "unary_expression" if node.field("operator").is_some_and(|o| o.text() == "&") => {

@@ -109,7 +109,11 @@ impl Lang {
 
     /// The name a call calls: `save` in save(x), self.save(x), mod::save(x).
     pub(crate) fn callee_name(self, call: N) -> Option<String> {
-        let function = call.field("function")?;
+        let mut function = call.field("function")?;
+        // Rust `fetch::<T>(..)`, `x.get::<T>(..)`: the callee is in a `generic_function`.
+        if self == Lang::Rust && function.kind() == "generic_function" {
+            function = function.field("function")?;
+        }
         let name = match (self, function.kind()) {
             (_, "identifier") => return Some(function.text()),
             (Lang::JavaScript, "member_expression") => "property",
