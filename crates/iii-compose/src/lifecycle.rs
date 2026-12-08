@@ -1365,19 +1365,28 @@ async fn start_one_until_shutdown(
                     )
                     .await;
             }
+            // Normally a cache hit, the project's preparation having installed it: a download
+            // here still reports its bytes to the operation that starts the container.
+            let downloads = operation_id.and_then(crate::operation::active);
             let installed = match &container.resolved_package {
-                Some(resolved) => wait_or_interrupt!(crate::registry::install_resolved_on(
-                    key,
-                    resolved,
-                    crate::vm_binary::platform(container),
-                    ctx.package_cache,
+                Some(resolved) => wait_or_interrupt!(crate::operation::reporting_downloads(
+                    downloads,
+                    crate::registry::install_resolved_on(
+                        key,
+                        resolved,
+                        crate::vm_binary::platform(container),
+                        ctx.package_cache,
+                    )
                 ))?,
-                None => wait_or_interrupt!(crate::registry::install_on(
-                    key,
-                    reference,
-                    range,
-                    crate::vm_binary::platform(container),
-                    ctx.package_cache,
+                None => wait_or_interrupt!(crate::operation::reporting_downloads(
+                    downloads,
+                    crate::registry::install_on(
+                        key,
+                        reference,
+                        range,
+                        crate::vm_binary::platform(container),
+                        ctx.package_cache,
+                    )
                 ))?,
             };
             let operation = operation_id.and_then(crate::operation::active);

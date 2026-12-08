@@ -1226,7 +1226,11 @@ impl Daemon {
             return Ok(None);
         };
         // Drop only preparation; lifecycle startup must roll back owned children.
-        let project = self.prepare_start_project(file, frozen, &shutdown).await;
+        let project = crate::operation::reporting_downloads(
+            crate::operation::active(&operation_id),
+            self.prepare_start_project(file, frozen, &shutdown),
+        )
+        .await;
         if shutdown.requested() {
             return Ok(None);
         }
@@ -1491,8 +1495,14 @@ impl Daemon {
                 ),
             )
             .await??;
-        self.prepare(&operation_id, prepared.install(&package_cache))
-            .await??;
+        self.prepare(
+            &operation_id,
+            crate::operation::reporting_downloads(
+                operation.clone(),
+                prepared.install(&package_cache),
+            ),
+        )
+        .await??;
         let yaml_changed =
             !added.is_empty() || !replaced.is_empty() || adapter.is_some() || migration.is_some();
         for (root, nodes) in resolved_graphs {
@@ -1931,7 +1941,13 @@ impl Daemon {
             }
         }
         let acquired = self
-            .prepare(&operation_id, prepared.install(&package_cache))
+            .prepare(
+                &operation_id,
+                crate::operation::reporting_downloads(
+                    operation.clone(),
+                    prepared.install(&package_cache),
+                ),
+            )
             .await
             .and_then(|result| result);
         if let Err(error) = acquired {
@@ -6456,6 +6472,107 @@ containers:
         );
         assert!(crate::edit::is_generated_container(&text, "sandbox-libkrun").unwrap());
         server.verify().await;
+    }
+
+    /// `compose::add kanban@latest` writes `version: latest` and locks the release it resolved
+    /// to, and its operation gets the download's bytes: `0` of the length first, all of it last.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_at_latest_keeps_the_tag_and_reports_the_download() {
+        use sha2::{Digest, Sha256};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let archive = archive_of("worker", 0o755, b"#!/bin/sh\nexec sleep 30\n");
+        let length = archive.len() as u64;
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/resolve"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "graph": [{
+                    "name": "kanban", "version": "0.4.2", "type": "binary",
+                    "binaries": { (crate::registry::host_targets()[0]): {
+                        "url": format!("{}/artifact", server.uri()),
+                        "sha256": hex::encode(Sha256::digest(&archive)),
+                    }},
+                }],
+                "edges": [],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path("/artifact"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  local: {worker: path://., scripts: {run: exit 0}}\n",
+        )
+        .unwrap();
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("add-latest-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        let operation = daemon.operations.create(1).await;
+        let mut events = operation.subscribe();
+
+        let written = crate::state::TEST_PACKAGE_CACHE
+            .scope(
+                cache.path().to_path_buf(),
+                crate::registry::TEST_REGISTRY.scope(
+                    server.uri(),
+                    until_written(
+                        &path,
+                        daemon.add(
+                            Some(&path),
+                            &["kanban@latest".to_string()],
+                            operation.id().to_string(),
+                        ),
+                    ),
+                ),
+            )
+            .await;
+        let mut downloads = Vec::new();
+        while let Ok(Some(delivery)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await
+        {
+            if let crate::operation::Delivery::Event(event) = delivery
+                && event.phase == crate::operation::DOWNLOADING_PHASE
+            {
+                downloads.push(event);
+            }
+        }
+        daemon.shutdown().await;
+
+        assert!(written, "the add never wrote the file");
+        let mut file = ComposeFile::load(&path).unwrap();
+        assert_eq!(file.containers["kanban"].version.as_deref(), Some("latest"));
+        crate::lockfile::attach(&mut file).unwrap();
+        assert_eq!(
+            file.containers["kanban"]
+                .resolved_package
+                .as_ref()
+                .map(|package| package.version.as_str()),
+            Some("0.4.2")
+        );
+        assert!(
+            downloads
+                .iter()
+                .all(|event| event.container.as_deref() == Some("kanban")),
+            "{downloads:#?}"
+        );
+        assert_eq!(
+            downloads.first().map(|event| (event.current, event.total)),
+            Some((Some(0), Some(length)))
+        );
+        assert_eq!(
+            downloads.last().map(|event| (event.current, event.total)),
+            Some((Some(length), Some(length)))
+        );
     }
 
     /// Runs `operation` until the compose file at `path` or its lock differs from before it, or

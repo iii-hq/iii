@@ -26,6 +26,16 @@ type: "reference"
     names no worker and reads them all; `worker=api` writes them unlabelled. `follow=true` keeps
     writing until `Ctrl+C`. `--no-follow` gives the JSON response.
 
+  ## Compose reports the bytes it downloads
+
+  `compose::add` and `compose::update` send a `downloading` event per registry artifact on
+  `compose::on-operation-progress`, with `current` bytes of `total`: when the download starts,
+  then at most every 250 ms, and once more with `current` equal to `total` once its digest matched
+  and it is unpacked. While it downloads, `total` is absent when the server sends no length; the
+  last event carries the bytes received as both. `current` never goes back, even when a download
+  is retried. An artifact already in the package cache sends none. See
+  [Following an operation](/next/using-iii/compose#following-an-operation).
+
   ## `iii call` draws for its terminal
 
   - When a stream is bound, a request field marked `x-iii-terminal` gets what `iii call` knows of
