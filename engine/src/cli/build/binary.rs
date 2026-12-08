@@ -7,6 +7,7 @@
 //! A Rust or Go `path://` container as a registry binary: compiled once per target, and packed
 //! as a reproducible `.tar.gz` holding the executable at its root.
 
+use std::io::{BufRead, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -169,14 +170,36 @@ pub fn compile(lang: &Lang, dir: &Path, target: &str) -> Result<Vec<u8>, CliErro
             if let Some(bin) = bin {
                 cargo.args(["--bin", bin]);
             }
-            let out = cargo.output().map_err(|e| {
+            let mut child = cargo.spawn().map_err(|e| {
                 CliError::failed(format!(
                     "cannot run cargo: {e}. Install Rust from rustup.rs"
                 ))
             })?;
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            eprint!("{stderr}");
-            if !out.status.success() {
+            // Cargo's progress and diagnostics show as they come; kept to spot a missing target.
+            let errors = child.stderr.take().expect("piped");
+            let echo = std::thread::spawn(move || {
+                let mut seen = String::new();
+                for line in std::io::BufReader::new(errors)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    eprintln!("{line}");
+                    seen.push_str(&line);
+                    seen.push('\n');
+                }
+                seen
+            });
+            let mut stdout = String::new();
+            let read = child
+                .stdout
+                .take()
+                .expect("piped")
+                .read_to_string(&mut stdout);
+            let status = child.wait();
+            let stderr = echo.join().unwrap_or_default();
+            let io = |e: std::io::Error| CliError::failed(format!("cargo build for {target}: {e}"));
+            read.map_err(io)?;
+            if !status.map_err(io)?.success() {
                 let hint = missing_std_hint(&stderr, target)
                     .map(|h| format!(": {h}"))
                     .unwrap_or_default();
@@ -184,7 +207,7 @@ pub fn compile(lang: &Lang, dir: &Path, target: &str) -> Result<Vec<u8>, CliErro
                     "cargo build for {target} failed{hint}"
                 )));
             }
-            let exe = cargo_executable(&String::from_utf8_lossy(&out.stdout))?;
+            let exe = cargo_executable(&stdout)?;
             std::fs::read(&exe).map_err(|e| CliError::failed(format!("cannot read {exe}: {e}")))
         }
         Lang::Go => {
@@ -218,8 +241,10 @@ pub fn compile(lang: &Lang, dir: &Path, target: &str) -> Result<Vec<u8>, CliErro
             if !status.success() {
                 return Err(CliError::failed(format!("go build for {target} failed")));
             }
-            std::fs::read(&out)
-                .map_err(|e| CliError::failed(format!("cannot read {}: {e}", out.display())))
+            let bytes = std::fs::read(&out)
+                .map_err(|e| CliError::failed(format!("cannot read {}: {e}", out.display())));
+            let _ = std::fs::remove_file(&out);
+            bytes
         }
     }
 }
