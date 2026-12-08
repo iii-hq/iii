@@ -27,10 +27,11 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use iii_fx_coverage::{
-    BuildAdditions, HostCoverage, RustBuild, Snapshot, Tool, build_additions, install_command,
-    llvm_tools, prepare_command, read_vm_snapshot, snapshot_command, snapshot_failure, start_env,
-    vm_files, without_fx,
+    Archive, BuildAdditions, HostCoverage, READ_CHUNK, RustBuild, Snapshot, Tool, build_additions,
+    confirm_command, decode_read, install_command, llvm_tools, prepare_command, read_commands,
+    read_manifest, snapshot_command, snapshot_failure, start_env, vm_files, without_fx,
 };
 
 fn fixtures() -> PathBuf {
@@ -130,20 +131,78 @@ impl Run {
         shell(&snapshot_command(tool, &self.state(), &self.root()), env)
     }
 
+    /// Reads each archive of the manifest of `output` that `host` did not take:
+    /// in parts of `chunk` bytes with read commands, or as a file with `None`
+    /// (as a read of a file of the sandbox). Then `add`, and a confirm of what
+    /// it took. Returns the snapshot, the bytes read, and the most reads that
+    /// one archive took.
+    fn take(
+        &self,
+        host: &mut HostCoverage,
+        output: &str,
+        chunk: Option<u64>,
+    ) -> (Option<Snapshot>, Vec<u8>, usize) {
+        let manifest = read_manifest(output).unwrap_or_else(|| panic!("no manifest: {output}"));
+        let mut archives: Vec<(Archive, Vec<u8>)> = Vec::new();
+        let mut reads = 0;
+        for archive in manifest.archives {
+            if archive.seq <= host.taken() {
+                continue;
+            }
+            let bytes = match chunk {
+                None => fs::read(&archive.path).unwrap(),
+                Some(chunk) => {
+                    let commands = read_commands(&archive, chunk);
+                    reads = reads.max(commands.len());
+                    let mut bytes = Vec::new();
+                    for command in commands {
+                        let (ok, part) = shell(&command, &[]);
+                        assert!(ok && part.len() < 1 << 20, "{part}");
+                        bytes.extend(decode_read(&part).unwrap());
+                    }
+                    bytes
+                }
+            };
+            archives.push((archive, bytes));
+        }
+        let read: Vec<u8> = archives.iter().flat_map(|(_, b)| b.clone()).collect();
+        let snapshot = host.add(&archives);
+        let (ok, out) = shell(&confirm_command(&self.state(), host.taken()), &[]);
+        assert!(ok, "{out}");
+        (snapshot, read, reads)
+    }
+
     /// Starts the worker, takes a snapshot at the start and after each call,
-    /// and returns the output of each snapshot command.
-    fn calls(&self, tool: Tool, worker: Command, env: &[(String, String)]) -> Vec<String> {
+    /// and reads it. Returns the bytes of each archive (base64 for Go and
+    /// LLVM, as validate.py had them), each snapshot, and the most reads that
+    /// one archive took.
+    fn calls(
+        &self,
+        tool: Tool,
+        worker: Command,
+        env: &[(String, String)],
+        host: &mut HostCoverage,
+        chunk: Option<u64>,
+    ) -> (Vec<String>, Vec<Option<Snapshot>>, usize) {
         let mut worker = self.start(tool, worker, env);
-        let mut outputs = Vec::new();
+        let (mut outputs, mut snapshots, mut reads) = (Vec::new(), Vec::new(), 0);
         for call in [None, Some("a"), Some("b")] {
             if let Some(call) = call {
                 worker.call(call);
             }
             let (ok, output) = self.snapshot(tool, env);
             assert!(ok, "{}: the snapshot failed: {output}", self.name);
-            outputs.push(output);
+            let (snapshot, bytes, n) = self.take(host, &output, chunk);
+            assert!(snapshot.is_some(), "{}: {:?}", self.name, host.note());
+            outputs.push(if tool.on_host() {
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            } else {
+                String::from_utf8(bytes).unwrap()
+            });
+            snapshots.push(without_fx(snapshot));
+            reads = reads.max(n);
         }
-        outputs
+        (outputs, snapshots, reads)
     }
 
     /// Compares the snapshots with the fixtures, or records them.
@@ -352,11 +411,8 @@ fn v8_lines_of_each_call() {
     run.prepare(Tool::V8);
     let mut node = Command::new("node");
     node.arg("main.js");
-    let outputs = run.calls(Tool::V8, node, &[]);
-    let snapshots: Vec<_> = outputs
-        .iter()
-        .map(|output| without_fx(read_vm_snapshot(output)))
-        .collect();
+    let mut host = HostCoverage::new(Tool::V8, &run.path("work"), &run.path("host"), None).unwrap();
+    let (outputs, snapshots, _) = run.calls(Tool::V8, node, &[], &mut host, Some(READ_CHUNK));
     run.finish(&outputs, &snapshots, serde_json::Value::Null);
 }
 
@@ -368,11 +424,9 @@ fn coverage_py_lines_of_each_call() {
     run.prepare(Tool::CoveragePy);
     let mut python = Command::new(venv.join("bin/python"));
     python.args(["-I", "-B", "main.py"]);
-    let outputs = run.calls(Tool::CoveragePy, python, &env);
-    let snapshots: Vec<_> = outputs
-        .iter()
-        .map(|output| without_fx(read_vm_snapshot(output)))
-        .collect();
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+    let (outputs, snapshots, _) = run.calls(Tool::CoveragePy, python, &env, &mut host, None);
     run.finish(&outputs, &snapshots, serde_json::Value::Null);
 }
 
@@ -382,17 +436,17 @@ fn go_lines_of_each_call() {
     let run = Run::new("go");
     let binary = build_go(&run);
     run.prepare(Tool::GoCover);
-    let outputs = run.calls(Tool::GoCover, Command::new(&binary), &[]);
     let mut host =
         HostCoverage::new(Tool::GoCover, &run.path("work"), &run.path("host"), None).unwrap();
-    let snapshots: Vec<_> = outputs
-        .iter()
-        .map(|output| {
-            let snapshot = host.add(output);
-            assert!(snapshot.is_some(), "{:?}", host.note());
-            without_fx(snapshot)
-        })
-        .collect();
+    // Parts of 256 bytes: several reads for each archive.
+    let (outputs, snapshots, reads) = run.calls(
+        Tool::GoCover,
+        Command::new(&binary),
+        &[],
+        &mut host,
+        Some(256),
+    );
+    assert!(reads > 2, "{reads} reads");
     run.finish(&outputs, &snapshots, serde_json::Value::Null);
 }
 
@@ -402,7 +456,6 @@ fn llvm_lines_of_each_call() {
     let run = Run::new("llvm");
     let rust = build_rust(&run, "fxrust", &[]);
     run.prepare(Tool::Llvm);
-    let outputs = run.calls(Tool::Llvm, Command::new(&rust.binary), &[]);
     let mut host = HostCoverage::new(
         Tool::Llvm,
         &run.path("work"),
@@ -410,14 +463,13 @@ fn llvm_lines_of_each_call() {
         Some(rust.binary.clone()),
     )
     .unwrap();
-    let snapshots: Vec<_> = outputs
-        .iter()
-        .map(|output| {
-            let snapshot = host.add(output);
-            assert!(snapshot.is_some(), "{:?}", host.note());
-            without_fx(snapshot)
-        })
-        .collect();
+    let (outputs, snapshots, _) = run.calls(
+        Tool::Llvm,
+        Command::new(&rust.binary),
+        &[],
+        &mut host,
+        Some(READ_CHUNK),
+    );
     let meta = serde_json::json!({ "binary": rust.binary });
     run.finish(&outputs, &snapshots, meta);
 }
@@ -434,7 +486,7 @@ fn write_failure_keeps_the_counters(
     run.prepare(tool);
     let mut worker = run.start(tool, Command::new(binary), &[]);
     let (ok, output) = run.snapshot(tool, &[]);
-    assert!(ok && host.add(&output).is_some(), "{output}");
+    assert!(ok && run.take(host, &output, None).0.is_some(), "{output}");
     worker.call("a");
     let data = run.path("state/coverage");
     let away = run.path("state/coverage.away");
@@ -447,15 +499,15 @@ fn write_failure_keeps_the_counters(
         failure.contains(&format!("{}: ", worker.pid())),
         "{failure}"
     );
-    assert_eq!(host.add(&output), None);
-    assert_eq!(host.note(), Some(failure));
+    assert_eq!(read_manifest(&output), None);
     fs::remove_file(&data).unwrap();
     fs::rename(&away, &data).unwrap();
     // The next snapshot has the lines of call a.
     let (ok, output) = run.snapshot(tool, &[]);
     assert!(ok, "{output}");
-    let snapshot = host
-        .add(&output)
+    let snapshot = run
+        .take(host, &output, None)
+        .0
         .unwrap_or_else(|| panic!("{:?}", host.note()));
     let main = snapshot.last.keys().find(|f| f.contains("main")).unwrap();
     for n in a_lines {
@@ -468,7 +520,7 @@ fn write_failure_keeps_the_counters(
     worker.call("b");
     let (ok, output) = run.snapshot(tool, &[]);
     assert!(ok, "{output}");
-    let snapshot = host.add(&output).unwrap();
+    let snapshot = run.take(host, &output, None).0.unwrap();
     assert!(
         !snapshot.last[main].contains(&a_lines[0]),
         "{:?}",
@@ -569,7 +621,8 @@ fn llvm_snapshot_thread_reads_again_after_eintr() {
         }
         let (ok, output) = run.snapshot(Tool::Llvm, &[]);
         assert!(ok, "{output}");
-        assert!(host.add(&output).is_some(), "{:?}", host.note());
+        let snapshot = run.take(&mut host, &output, None).0;
+        assert!(snapshot.is_some(), "{:?}", host.note());
     }
 }
 
@@ -595,13 +648,18 @@ fn coverage_py_late_answer_is_in_the_next_snapshot() {
     run.prepare(Tool::CoveragePy);
     let mut python = Command::new(venv.join("bin/python"));
     python.args(["-I", "-B", "late.py"]);
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
     let mut worker = run.start(Tool::CoveragePy, python, &env);
     let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
-    assert!(ok && read_vm_snapshot(&output).is_some(), "{output}");
+    assert!(
+        ok && run.take(&mut host, &output, None).0.is_some(),
+        "{output}"
+    );
     worker.call("block");
     let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
     assert!(!ok && output.contains("no answer in 5 s"), "{output}");
-    assert_eq!(read_vm_snapshot(&output), None);
+    assert_eq!(read_manifest(&output), None);
     worker.call("a");
     let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
     assert!(!ok && output.contains("still pending"), "{output}");
@@ -609,12 +667,21 @@ fn coverage_py_late_answer_is_in_the_next_snapshot() {
     worker.call("b");
     let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
     assert!(ok, "{output}");
-    let snapshot = read_vm_snapshot(&output).unwrap();
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
     let last = &snapshot.last["late.py"];
     for text in ["x = 1", "y = 2"] {
         let n = lines_with(&source, text)[0];
         assert!(last.contains(&n), "{text} (line {n}): {last:?}");
     }
+}
+
+/// The snapshot that a summary printed on stdout.
+fn summary_json(output: &str) -> Snapshot {
+    let line = output
+        .lines()
+        .find(|line| line.starts_with("{\"last\":"))
+        .unwrap_or_else(|| panic!("no summary: {output}"));
+    serde_json::from_str(line).unwrap()
 }
 
 /// Runs the V8 summary of the run's state, as the snapshot command does.
@@ -662,7 +729,7 @@ fn v8_summary_commits_its_state_before_it_removes_a_report() {
     fs::remove_file(reports.join("r2.json")).unwrap();
     let (ok, output) = summary();
     assert!(ok, "{output}");
-    let first = read_vm_snapshot(&output).unwrap();
+    let first = summary_json(&output);
     assert_eq!(first.last["x.js"], [1, 2, 3]);
     assert_eq!(first.total["x.js"].lines, 3);
     assert!(!reports.join("r1.json").exists() && state_file.exists());
@@ -671,7 +738,7 @@ fn v8_summary_commits_its_state_before_it_removes_a_report() {
     fs::write(reports.join("r1.json"), &report).unwrap();
     let (ok, output) = summary();
     assert!(ok, "{output}");
-    let again = read_vm_snapshot(&output).unwrap();
+    let again = summary_json(&output);
     assert!(again.last.is_empty(), "{:?}", again.last);
     assert_eq!(again.total, first.total);
     assert!(!reports.join("r1.json").exists());
@@ -708,16 +775,159 @@ fn v8_summary_prints_when_it_cannot_remove_a_report() {
     mode(0o755);
     let (ok, output) = first;
     assert!(ok, "{output}");
-    let first = read_vm_snapshot(&output).unwrap();
+    let first = summary_json(&output);
     assert_eq!(first.last["x.js"], [1, 2]);
     assert!(reports.join("r1.json").exists());
     let (ok, output) = second;
     assert!(ok, "{output}");
-    let second = read_vm_snapshot(&output).unwrap();
+    let second = summary_json(&output);
     assert!(second.last.is_empty(), "{:?}", second.last);
     assert_eq!(second.total, first.total);
     // With the folder writable again, the next summary removes the report.
     let (ok, output) = v8_summary(&run);
     assert!(ok, "{output}");
     assert!(!reports.join("r1.json").exists());
+}
+
+/// A V8 report of one script that ran in full.
+fn v8_report(file: &Path, text: &str) -> String {
+    serde_json::json!({ "result": [{
+        "url": format!("file://{}", file.display()),
+        "functions": [{ "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] }],
+    }]})
+    .to_string()
+}
+
+/// The worker removes a file after it loaded it: the summary maps its marks
+/// with the text in its state. A file that is gone before any summary saw it
+/// is left out, with a note. No summary fails.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_keeps_the_text_of_a_removed_source() {
+    let run = Run::empty("v8-gone");
+    run.prepare(Tool::V8);
+    let reports = run.path("state/coverage");
+    let (x, x_text) = (run.path("work/x.js"), "let a = 1\n");
+    let (generated, generated_text) = (run.path("work/gen.js"), "let g = 1\nlet h = 2\n");
+    fs::write(&x, x_text).unwrap();
+    fs::write(&generated, generated_text).unwrap();
+    fs::write(reports.join("r1.json"), v8_report(&x, x_text)).unwrap();
+    fs::write(
+        reports.join("r2.json"),
+        v8_report(&generated, generated_text),
+    )
+    .unwrap();
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    let first = summary_json(&output);
+    assert_eq!(first.total["gen.js"].ran, 2);
+
+    fs::remove_file(&generated).unwrap();
+    fs::write(reports.join("r3.json"), v8_report(&x, x_text)).unwrap();
+    let late = run.path("work/late.js");
+    fs::write(reports.join("r4.json"), v8_report(&late, "let l = 1\n")).unwrap();
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    let second = summary_json(&output);
+    assert_eq!(second.total, first.total);
+    assert_eq!(second.last.keys().collect::<Vec<_>>(), ["x.js"]);
+    assert!(
+        output.contains(&format!("{} is gone", late.display())),
+        "{output}"
+    );
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    assert_eq!(summary_json(&output).total, first.total);
+}
+
+/// The worker removes a module after it imported it: coverage.py leaves it
+/// out with a warning, and the snapshots do not fail.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_summary_leaves_out_a_removed_source() {
+    let run = Run::empty("coverage-py-gone");
+    fs::write(run.path("work/gen.py"), "def f():\n    return 1\n").unwrap();
+    fs::write(
+        run.path("work/main.py"),
+        "import os\nimport sys\n\nsys.path.insert(0, os.getcwd())\nimport gen\n\n\
+         os.remove(\"gen.py\")\nprint(\"ready\", flush=True)\n\
+         for line in sys.stdin:\n    gen.f()\n    print(\"done\", line.strip(), flush=True)\n",
+    )
+    .unwrap();
+    let (venv, env) = python_env(&run);
+    run.prepare(Tool::CoveragePy);
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+    let mut python = Command::new(venv.join("bin/python"));
+    python.args(["-I", "-B", "main.py"]);
+    let mut worker = run.start(Tool::CoveragePy, python, &env);
+    for call in [None, Some("a")] {
+        if let Some(call) = call {
+            worker.call(call);
+        }
+        let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+        assert!(ok, "{output}");
+        assert!(output.contains("gen.py"), "the warning: {output}");
+        let snapshot = run.take(&mut host, &output, None).0.unwrap();
+        assert_eq!(snapshot.total.keys().collect::<Vec<_>>(), ["main.py"]);
+    }
+}
+
+/// The read of an archive is cut, as an exec output at its cap: `add` gives
+/// nothing and the archive stays in the VM. The next snapshot lists it again,
+/// and its snapshot has the lines of both calls.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_archive_cut_in_transfer_is_in_the_next_snapshot() {
+    let run = Run::new("v8");
+    run.prepare(Tool::V8);
+    let mut host = HostCoverage::new(Tool::V8, &run.path("work"), &run.path("host"), None).unwrap();
+    let mut node = Command::new("node");
+    node.arg("main.js");
+    let mut worker = run.start(Tool::V8, node, &[]);
+    let (ok, output) = run.snapshot(Tool::V8, &[]);
+    assert!(
+        ok && run.take(&mut host, &output, None).0.is_some(),
+        "{output}"
+    );
+
+    worker.call("a");
+    let (ok, output) = run.snapshot(Tool::V8, &[]);
+    assert!(ok, "{output}");
+    let manifest = read_manifest(&output).unwrap();
+    let archive = manifest.archives.last().unwrap().clone();
+    assert_eq!(archive.seq, 2);
+    let bytes = fs::read(&archive.path).unwrap();
+    let cut = bytes[..bytes.len() / 2].to_vec();
+    assert_eq!(host.add(&[(archive.clone(), cut)]), None);
+    let note = host.note().unwrap();
+    assert!(note.contains("it stays in the VM"), "{note}");
+    assert_eq!(host.taken(), 1);
+    assert!(shell(&confirm_command(&run.state(), host.taken()), &[]).0);
+    assert!(Path::new(&archive.path).exists());
+
+    worker.call("b");
+    let (ok, output) = run.snapshot(Tool::V8, &[]);
+    assert!(ok, "{output}");
+    let seqs: Vec<u64> = read_manifest(&output)
+        .unwrap()
+        .archives
+        .iter()
+        .map(|a| a.seq)
+        .collect();
+    assert_eq!(seqs, [2, 3]);
+    let snapshot = run.take(&mut host, &output, Some(64)).0.unwrap();
+    let expected = |n: u32| -> Snapshot {
+        serde_json::from_str(&fs::read_to_string(fixtures().join(format!("v8/s{n}.json"))).unwrap())
+            .unwrap()
+    };
+    let mut both = expected(2).last["main.js"].clone();
+    both.extend(&expected(3).last["main.js"]);
+    both.sort_unstable();
+    both.dedup();
+    let snapshot = without_fx(Some(snapshot)).unwrap();
+    assert_eq!(snapshot.last["main.js"], both);
+    assert_eq!(snapshot.total, expected(3).total);
+    assert!(!Path::new(&archive.path).exists());
+    assert_eq!(host.taken(), 3);
 }

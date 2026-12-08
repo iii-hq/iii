@@ -1,7 +1,9 @@
 import json, os, subprocess, sys
 state, root = sys.argv[1], sys.argv[2]
+# -i: a source file that is gone is left out of the JSON, with a warning on
+# stderr, and does not fail each later summary.
 subprocess.run([sys.executable, "-m", "coverage", "json", "--data-file", f"{state}/coverage.data",
-                "--show-contexts", "-o", f"{state}/coverage.json", "-q"], cwd=root, check=True)
+                "--show-contexts", "-o", f"{state}/coverage.json", "-q", "-i"], cwd=root, check=True)
 # A context is the time between two snapshots. `last` is each context that no
 # summary printed yet: after a snapshot that failed, it covers that one too.
 printed_file = f"{state}/coverage-contexts.json"
@@ -10,7 +12,10 @@ files = json.load(open(f"{state}/coverage.json"))["files"]
 new = {c for data in files.values() for contexts in data.get("contexts", {}).values() for c in contexts} - printed
 result = {"last": {}, "total": {}}
 for file, data in files.items():
-    text = open(os.path.join(root, file)).read().split("\n")
+    try:
+        text = open(os.path.join(root, file)).read().split("\n")
+    except OSError:
+        text = []
     executed, missing = set(data["executed_lines"]), set(data["missing_lines"])
     partly = sorted({a for a, b in data.get("missing_branches", []) if a in executed})
     line = lambda n: text[n - 1].strip() if 0 < n <= len(text) else ""

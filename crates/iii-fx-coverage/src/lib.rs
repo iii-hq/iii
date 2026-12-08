@@ -27,17 +27,41 @@
 //!        │                         │  write the counters since the last snapshot
 //!        │◀── <pid>.ack ───────────┤  (reset them only when they are on disk)
 //!        │◀── <pid>.fail, or no answer in 5 s: exit 3, "iii-fx-coverage: snapshot failed: ..."
-//!        ├─ V8, coverage.py: the summary prints a Snapshot as JSON ──▶ read_vm_snapshot
-//!        └─ Go, LLVM: tar + base64 of the raw data ──────────────────▶ HostCoverage::add
+//!        ├─ V8, coverage.py: the summary JSON ──▶ <state>/coverage-out/<seq>.json
+//!        ├─ Go, LLVM: tar.gz of the raw data ───▶ <state>/coverage-out/<seq>.tar.gz
+//!        │                                        (raw data removed when tar reads it)
+//!        └─ stdout: Manifest {archives: [{seq, path, size, sha256}]}, each archive there
+//!
+//!  host: read_manifest ─▶ read each archive with seq > taken()
+//!                          (sandbox fs::read of its path, or read_commands in parts)
+//!        HostCoverage::add([(archive, bytes)]) ─▶ checks size + sha256, then
+//!                          V8, coverage.py: the JSON; Go: go tool covdata; LLVM: llvm-profdata + llvm-cov
+//!        confirm_command(state, taken()) ─▶ removes the archives that the host took
 //! ```
 //!
 //! A [`Snapshot`] has the lines that ran since the last good snapshot
-//! (`last`), and the total since the start, line by line (`total`). A failed
-//! snapshot loses no data: the next good one covers it. The worker's code does
-//! not change: the preloads and the build additions are files of this crate
-//! (`shims/`). They started as the strings of the Python prototype
-//! (`validate.py`); the summaries and the Go and C additions now differ from
-//! it where it lost data or said a failed snapshot was good.
+//! (`last`), and the total since the start, line by line (`total`).
+//!
+//! A failed snapshot loses no data: the next good one covers it. The data stays
+//! in the VM when a worker cannot write it or does not answer, and an archive
+//! stays there until a confirm. Each manifest lists every archive in the VM,
+//! so one that the host could not read, or read cut, is in the next manifest
+//! again: the host reads it then, and its next snapshot covers both calls. On
+//! the host, data that the tool accepts stays pending until a good snapshot.
+//! Only data that the tool rejects is left out, with a note.
+//!
+//! The transfer is the caller's. The sandbox contract has two ways to read a
+//! file of the VM: `sandbox::fs::read`, whose `content` channel streams the
+//! whole file (its inline `body` is only for UTF-8 text under 1 MiB), and
+//! `sandbox::exec`, whose stdout is cut at 1 MiB (`stdout_truncated`). With
+//! exec, read an archive in parts of [`READ_CHUNK`] bytes ([`read_commands`],
+//! [`decode_read`]). The summary JSON of V8 or coverage.py can pass 1 MiB too
+//! (each line that did not run has its text), so it is an archive as well.
+//!
+//! The worker's code does not change: the preloads and the build additions are
+//! files of this crate (`shims/`). They started as the strings of the Python
+//! prototype (`validate.py`); the summaries and the Go and C additions now
+//! differ from it where it lost data or said a failed snapshot was good.
 
 mod build;
 mod host;
@@ -54,8 +78,9 @@ pub use snapshot::{
     FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
 };
 pub use vm::{
-    FAILED, install_command, prepare_command, read_vm_snapshot, snapshot_command, snapshot_failure,
-    start_env, vm_files,
+    Archive, FAILED, Manifest, READ_CHUNK, confirm_command, decode_read, install_command,
+    prepare_command, read_command, read_commands, read_manifest, snapshot_command,
+    snapshot_failure, start_env, vm_files,
 };
 
 /// The folder of the worker pids, under the state folder. Each worker process
@@ -65,6 +90,9 @@ pub const PIDS: &str = "coverage-pids";
 pub const DATA: &str = "coverage";
 /// The V8 totals since the start, under the state folder.
 pub const V8_STATE: &str = "coverage-state.json";
+/// The folder of the archives, under the state folder: `<seq>.json` or
+/// `<seq>.tar.gz`, and `seq`, the number of the last one.
+pub const OUT: &str = "coverage-out";
 
 /// The coverage tool of a language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

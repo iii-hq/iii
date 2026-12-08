@@ -11,7 +11,8 @@
 //! `a` and `b`. validate.py's own code made the expected snapshots from the raw
 //! data of that run:
 //!
-//! - `s<n>.out`: what the summary of V8 or coverage.py printed in the snapshot;
+//! - `s<n>.out`: what the summary of V8 or coverage.py printed in the snapshot
+//!   (the bytes of its archive, in the flow of the crate);
 //! - `s<n>.profile.txt`: the `go tool covdata textfmt` text of a Go snapshot;
 //! - `s<n>.last.json`, `s<n>.total.json`: the `llvm-cov export` of the raw data of
 //!   the snapshot, and of all the raw data since the start, with only the files
@@ -27,8 +28,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use iii_fx_coverage::{
-    GoTotals, Lines, Snapshot, Tool, go_lines, install_command, llvm_lines, prepare_command,
-    read_vm_snapshot, result, shims, snapshot_command, source_lines, start_env, vm_files,
+    Archive, GoTotals, HostCoverage, Lines, Snapshot, Tool, go_lines, install_command, llvm_lines,
+    prepare_command, result, shims, snapshot_command, source_lines, start_env, vm_files,
     without_fx,
 };
 use serde_json::Value;
@@ -73,24 +74,33 @@ fn assert_same(snapshot: &Option<Snapshot>, expected_file: &str) {
     );
 }
 
-fn vm_snapshots(tool: &str) {
+/// Each summary output is the archive of its snapshot, read by `HostCoverage`.
+fn vm_snapshots(tool: Tool, name: &str) {
+    let work = tempfile::tempdir().unwrap();
+    let mut host =
+        HostCoverage::new(tool, &fixture(name), &work.path().join("host"), None).unwrap();
     for n in 1..=SNAPSHOTS {
-        let output = read(&format!("{tool}/s{n}.out"));
-        assert_same(
-            &without_fx(read_vm_snapshot(&output)),
-            &format!("{tool}/s{n}.json"),
-        );
+        let bytes = read(&format!("{name}/s{n}.out")).into_bytes();
+        let archive = Archive {
+            seq: n as u64,
+            path: format!("/run/.iii-fx/coverage-out/{n}.json"),
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+        };
+        let snapshot = host.add(&[(archive, bytes)]);
+        assert!(snapshot.is_some(), "{:?}", host.note());
+        assert_same(&without_fx(snapshot), &format!("{name}/s{n}.json"));
     }
 }
 
 #[test]
 fn v8_snapshots_are_the_ones_of_validate_py() {
-    vm_snapshots("v8");
+    vm_snapshots(Tool::V8, "v8");
 }
 
 #[test]
 fn coverage_py_snapshots_are_the_ones_of_validate_py() {
-    vm_snapshots("coverage-py");
+    vm_snapshots(Tool::CoveragePy, "coverage-py");
 }
 
 #[test]
@@ -132,7 +142,8 @@ fn llvm_snapshots_are_the_ones_of_validate_py() {
 /// the install, the 5 s wait for each process, and the summary commands of V8
 /// and coverage.py. What changed: the install fails when pip fails; the
 /// snapshot fails on `<pid>.fail`, on no answer, or on a pending signal; and
-/// the Go and LLVM data goes through an archive file, and stays when it fails.
+/// the output goes into an archive that stays in the VM until a confirm, with
+/// a manifest on stdout.
 #[test]
 fn the_vm_side_is_the_one_of_validate_py() {
     let side: Value = serde_json::from_str(&read("vm-side.json")).unwrap();
@@ -181,15 +192,22 @@ fn the_vm_side_is_the_one_of_validate_py() {
                 "{tool}: {part}"
             );
         }
-        let (my_last, their_last) = (mine.lines().last().unwrap(), theirs.lines().last().unwrap());
+        let their_last = theirs.lines().last().unwrap();
         if tool.on_host() {
             assert!(
                 their_last.ends_with(" && rm -f covcounters.* *.profraw"),
                 "{their_last}"
             );
-            assert_eq!(my_last, r#"rm -f "$archive" covcounters.* *.profraw"#);
+            assert!(
+                mine.contains(" && rm -f covcounters.* *.profraw)\n"),
+                "{mine}"
+            );
         } else {
-            assert_eq!(my_last, their_last, "{tool}: the summary command");
+            // The summary command, with its output into the archive.
+            assert!(
+                mine.contains(&format!("{their_last} > \"$tmp\"")),
+                "{tool}: the summary command"
+            );
         }
     }
 }

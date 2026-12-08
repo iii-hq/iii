@@ -21,8 +21,8 @@ flate2 = "1"
 regex = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 tar = "0.4"
 
 [dev-dependencies]
-sha2 = "0.10"
 tempfile = { workspace = true }

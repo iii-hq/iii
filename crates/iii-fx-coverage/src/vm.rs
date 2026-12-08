@@ -8,8 +8,10 @@
 //! The paths are of the VM: `state` is the folder of the check (validate.py
 //! has `/run/.iii-fx`), `root` is the folder of the worker (`/work`).
 
-use crate::snapshot::{Snapshot, py_last_line};
-use crate::{DATA, PIDS, Tool, V8_STATE, shims};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+
+use crate::{DATA, OUT, PIDS, Tool, V8_STATE, shims};
 
 /// The files to write into the state folder before the worker starts:
 /// `(name, content)`. Go and LLVM need none: their additions are in the build.
@@ -86,19 +88,47 @@ pub fn start_env(tool: Tool, state: &str, root: &str) -> Vec<(String, String)> {
 /// when it fails. It then exits with 3.
 pub const FAILED: &str = "iii-fx-coverage: snapshot failed";
 
+/// The most bytes that one [`read_command`] should read. Its base64 (683 KiB)
+/// stays under the 1 MiB cap of the stdout of an exec in the sandbox.
+pub const READ_CHUNK: u64 = 512 * 1024;
+
+/// A file of coverage data that a good snapshot left in the VM: the summary
+/// JSON of V8 or coverage.py (`<seq>.json`), or the raw data of Go or LLVM
+/// (`<seq>.tar.gz`). It stays until a [`confirm_command`] removes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Archive {
+    /// Its number. Each good snapshot takes the next one.
+    pub seq: u64,
+    /// Its path in the VM.
+    pub path: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// The sha256 of its bytes, in lowercase hex.
+    pub sha256: String,
+}
+
+/// What a good [`snapshot_command`] prints on its last line: each archive in
+/// the VM, oldest first. An archive that no host took is in each later
+/// manifest again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub archives: Vec<Archive>,
+}
+
 /// The shell script, in the VM, for one snapshot.
 ///
 /// It sends SIGUSR2 to each live pid in the pids folder, and waits up to 5 s
-/// for its `<pid>.ack`. The snapshot fails, with no summary and no change to
-/// the data, when a worker process writes `<pid>.fail` (it could not write its
-/// data, and keeps it for the next snapshot), when the wait times out, or when
-/// the signal of an earlier snapshot that timed out is still pending: a
-/// process gets no second signal before it answers the first one.
+/// for its `<pid>.ack`. The snapshot fails, with no change to the data, when a
+/// worker process writes `<pid>.fail` (it could not write its data, and keeps
+/// it for the next snapshot), when the wait times out, or when the signal of
+/// an earlier snapshot that timed out is still pending: a process gets no
+/// second signal before it answers the first one.
 ///
-/// Then it runs the summary. V8 and coverage.py print a [`Snapshot`] as JSON
-/// ([`read_vm_snapshot`]); Go and LLVM print the raw data as a base64 tar.gz
-/// ([`crate::HostCoverage::add`]), and remove it only when the archive and its
-/// encoding succeed. A snapshot after a failed one covers both.
+/// Then it writes the next archive in `<state>/coverage-out`: the output of
+/// the summary of V8 or coverage.py, or a tar.gz of the raw data of Go or
+/// LLVM. It removes the raw data only when the archive is in place and `tar`
+/// reads it. Last, it prints the [`Manifest`] of every archive there
+/// ([`read_manifest`]).
 pub fn snapshot_command(tool: Tool, state: &str, root: &str) -> String {
     let signal_and_wait = format!(
         r#"pids="{state}/{PIDS}"
@@ -127,20 +157,47 @@ done
 if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
 "#
     );
-    let summary = match tool {
-        Tool::V8 => {
-            format!("node {state}/coverage-summary.cjs {state}/{DATA} {root} {state}/{V8_STATE}")
-        }
-        Tool::CoveragePy => format!("python {state}/coverage_summary.py {state} {root}"),
+    let (pack, kind, why, clean) = match tool {
+        Tool::V8 => (
+            format!(
+                "node {state}/coverage-summary.cjs {state}/{DATA} {root} {state}/{V8_STATE} > \"$tmp\""
+            ),
+            "json",
+            "the V8 summary failed".to_string(),
+            String::new(),
+        ),
+        Tool::CoveragePy => (
+            format!("python {state}/coverage_summary.py {state} {root} > \"$tmp\""),
+            "json",
+            "the coverage.py summary failed".to_string(),
+            String::new(),
+        ),
         // The tools of Go and LLVM are on the host. The raw data goes there.
-        Tool::GoCover | Tool::Llvm => format!(
-            r#"archive="{state}/{DATA}.tar.gz"
-cd "{state}/{DATA}" && tar -czf "$archive" . 2>/dev/null || {{ echo "{FAILED}: cannot archive {state}/{DATA}" >&2; exit 3; }}
-base64 -w0 "$archive" || {{ echo "{FAILED}: cannot encode the archive" >&2; exit 3; }}
-rm -f "$archive" covcounters.* *.profraw"#
+        Tool::GoCover | Tool::Llvm => (
+            format!(
+                "(cd \"{state}/{DATA}\" && tar -czf \"$tmp\" .) 2>/dev/null && tar -tzf \"$tmp\" > /dev/null 2>&1"
+            ),
+            "tar.gz",
+            format!("cannot archive {state}/{DATA}"),
+            format!("(cd \"{state}/{DATA}\" && rm -f covcounters.* *.profraw)\n"),
         ),
     };
-    signal_and_wait + &summary
+    let archive = format!(
+        r#"out="{state}/{OUT}"
+mkdir -p "$out" || {{ echo "{FAILED}: cannot make $out" >&2; exit 3; }}
+seq=$(( $(cat "$out/seq" 2>/dev/null || echo 0) + 1 ))
+echo $seq > "$out/seq" || {{ echo "{FAILED}: cannot write $out/seq" >&2; exit 3; }}
+tmp="$out/$seq.tmp"
+{{ {pack} && [ -s "$tmp" ] && mv "$tmp" "$out/$seq.{kind}"; }} || {{ rm -f "$tmp"; echo "{FAILED}: {why}" >&2; exit 3; }}
+{clean}list=''
+for f in $(ls "$out" | grep -E '^[0-9]+\.(json|tar\.gz)$' | sort -n); do
+  size=$(wc -c < "$out/$f") && sum=$(sha256sum "$out/$f") || {{ echo "{FAILED}: cannot read $out/$f" >&2; exit 3; }}
+  item=$(printf '{{"seq":%s,"path":"%s","size":%s,"sha256":"%s"}}' "${{f%%.*}}" "$out/$f" $size "${{sum%% *}}")
+  list="$list${{list:+,}}$item"
+done
+printf '{{"archives":[%s]}}\n' "$list""#
+    );
+    signal_and_wait + &archive
 }
 
 /// The failure line of the output of a [`snapshot_command`], when it failed.
@@ -151,14 +208,61 @@ pub fn snapshot_failure(output: &str) -> Option<&str> {
         .map(str::trim_end)
 }
 
-/// The snapshot that the summary of V8 or coverage.py printed: the JSON on
-/// the last line of the output of [`snapshot_command`]. `None` when the
-/// snapshot failed ([`snapshot_failure`]) or printed no snapshot.
-pub fn read_vm_snapshot(output: &str) -> Option<Snapshot> {
+/// The manifest of the output of a [`snapshot_command`]: its last line that
+/// starts with `{"archives":`. `None` when the snapshot failed
+/// ([`snapshot_failure`]) or printed no manifest.
+pub fn read_manifest(output: &str) -> Option<Manifest> {
     if snapshot_failure(output).is_some() {
         return None;
     }
-    serde_json::from_str(py_last_line(output)?).ok()
+    let line = output
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("{\"archives\":"))?;
+    serde_json::from_str(line).ok()
+}
+
+/// The command that prints, as base64 on one line, the bytes of the file
+/// `path` from `offset`, `len` of them at most. It fails with exit 3 when the
+/// file is not there.
+pub fn read_command(path: &str, offset: u64, len: u64) -> String {
+    let quoted = path.replace('\'', "'\\''");
+    format!(
+        "f='{quoted}'\n\
+         [ -f \"$f\" ] || {{ echo \"iii-fx-coverage: read failed: no file $f\" >&2; exit 3; }}\n\
+         tail -c +{} \"$f\" | head -c {len} | base64 -w0",
+        offset + 1
+    )
+}
+
+/// The [`read_command`]s that read an archive in parts of `chunk` bytes, in
+/// order. The bytes of an archive are the decoded outputs, one after the other.
+pub fn read_commands(archive: &Archive, chunk: u64) -> Vec<String> {
+    let chunk = chunk.max(1);
+    (0..archive.size.div_ceil(chunk))
+        .map(|n| read_command(&archive.path, n * chunk, chunk))
+        .collect()
+}
+
+/// The bytes that a [`read_command`] printed, or `None` when its output is not
+/// base64.
+pub fn decode_read(output: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(output.trim())
+        .ok()
+}
+
+/// The command that removes every archive up to `seq` from the VM: the ones
+/// that the host took ([`crate::HostCoverage::taken`]).
+pub fn confirm_command(state: &str, seq: u64) -> String {
+    format!(
+        r#"out="{state}/{OUT}"
+status=0
+for f in $(ls "$out" 2>/dev/null | grep -E '^[0-9]+\.(json|tar\.gz)$'); do
+  if [ "${{f%%.*}}" -le {seq} ]; then rm -f "$out/$f" || status=1; fi
+done
+exit $status"#
+    )
 }
 
 #[cfg(test)]
@@ -309,20 +413,22 @@ mod tests {
                 )
             );
         }
-        let last_line = |tool| command(tool).lines().last().unwrap().to_string();
-        assert_eq!(
-            last_line(Tool::V8),
-            "node /run/.iii-fx/coverage-summary.cjs /run/.iii-fx/coverage /work /run/.iii-fx/coverage-state.json"
-        );
-        assert_eq!(
-            last_line(Tool::CoveragePy),
-            "python /run/.iii-fx/coverage_summary.py /run/.iii-fx /work"
+        assert!(command(Tool::V8).contains(
+            "node /run/.iii-fx/coverage-summary.cjs /run/.iii-fx/coverage /work \
+             /run/.iii-fx/coverage-state.json > \"$tmp\""
+        ));
+        assert!(
+            command(Tool::CoveragePy)
+                .contains("python /run/.iii-fx/coverage_summary.py /run/.iii-fx /work > \"$tmp\"")
         );
         assert_eq!(command(Tool::GoCover), command(Tool::Llvm));
-        assert_eq!(
-            last_line(Tool::GoCover),
-            "rm -f \"$archive\" covcounters.* *.profraw"
+        assert!(
+            command(Tool::GoCover)
+                .contains("(cd \"/run/.iii-fx/coverage\" && rm -f covcounters.* *.profraw)")
         );
+        for tool in [Tool::V8, Tool::CoveragePy, Tool::GoCover, Tool::Llvm] {
+            assert!(command(tool).ends_with("printf '{\"archives\":[%s]}\\n' \"$list\""));
+        }
     }
 
     #[cfg(unix)]
@@ -484,47 +590,127 @@ mod tests {
         assert!(err.contains("cannot archive"), "{err}");
         assert_eq!(out, "");
         assert!(data.join("covcounters.x").exists());
+        let out_dir = pids.parent().unwrap().join(OUT);
+        let left: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["seq"], "no archive and no temp file");
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
+    /// The tar.gz of the archive, as `(name, text)` of its files.
     #[cfg(unix)]
-    #[test]
-    fn raw_snapshot_sends_the_data_then_removes_it() {
+    fn files_of(bytes: &[u8]) -> Vec<(String, String)> {
         use std::io::Read;
-        let (_dir, pids, data) = go_state();
-        let (code, out, err) = go_snapshot(&pids);
-        assert_eq!(code, Some(0), "{err}");
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(out.trim())
-            .unwrap();
-        let mut names = Vec::new();
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+        let mut files = Vec::new();
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
         for entry in tar.entries().unwrap() {
             let mut entry = entry.unwrap();
             let name = entry.path().unwrap().display().to_string();
             let mut text = String::new();
             entry.read_to_string(&mut text).unwrap();
-            names.push((name, text));
+            files.push((name, text));
         }
-        assert!(names.contains(&("./covcounters.x".to_string(), "counters".to_string())));
+        files
+    }
+
+    /// The raw data goes into an archive that stays until a confirm; each
+    /// manifest lists every archive there, and a read in parts gives its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_keeps_its_archive_until_a_confirm() {
+        use sha2::Digest;
+        let (dir, pids, data) = go_state();
+        let state = dir.path().display().to_string();
+        let manifest = || {
+            let (code, out, err) = go_snapshot(&pids);
+            assert_eq!(code, Some(0), "{err}");
+            read_manifest(&out).unwrap_or_else(|| panic!("{out}"))
+        };
+        let first = manifest();
+        assert_eq!(first.archives.len(), 1);
+        let archive = &first.archives[0];
+        assert_eq!(archive.seq, 1);
+        assert_eq!(archive.path, format!("{state}/{OUT}/1.tar.gz"));
+        let bytes = std::fs::read(&archive.path).unwrap();
+        assert_eq!(archive.size, bytes.len() as u64);
+        assert_eq!(
+            archive.sha256,
+            format!("{:x}", sha2::Sha256::digest(&bytes))
+        );
+        assert!(
+            files_of(&bytes).contains(&("./covcounters.x".to_string(), "counters".to_string()))
+        );
         assert!(!data.join("covcounters.x").exists());
         assert!(data.join("covmeta.x").exists());
-        assert!(!data.with_extension("tar.gz").exists());
+        // A read in parts of 100 bytes.
+        let commands = read_commands(archive, 100);
+        assert_eq!(commands.len() as u64, archive.size.div_ceil(100));
+        let mut read = Vec::new();
+        for command in &commands {
+            let (code, out, err) = run_sh(command);
+            assert_eq!(code, Some(0), "{err}");
+            assert!(out.len() <= 136, "{out}");
+            read.extend(decode_read(&out).unwrap());
+        }
+        assert_eq!(read, bytes);
+        // Not confirmed: the next manifest has it too.
+        std::fs::write(data.join("covcounters.y"), "more").unwrap();
+        let second = manifest();
+        let seqs = |m: &Manifest| m.archives.iter().map(|a| a.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&second), [1, 2]);
+        assert_eq!(second.archives[0], first.archives[0]);
+        assert_eq!(run_sh(&confirm_command(&state, 1)).0, Some(0));
+        assert!(!std::path::Path::new(&archive.path).exists());
+        assert_eq!(seqs(&manifest()), [2, 3]);
+        assert_eq!(run_sh(&confirm_command(&state, 3)).0, Some(0));
+        assert_eq!(seqs(&manifest()), [4]);
+        // A read of an archive that is gone fails.
+        let (code, out, err) = run_sh(&read_command(&archive.path, 0, 10));
+        assert_eq!(code, Some(3), "{out}");
+        assert!(err.contains("no file"), "{err}");
     }
 
     #[test]
-    fn read_vm_snapshot_takes_the_last_line() {
-        let json = r#"{"last":{"main.js":[1,2]},"total":{"main.js":{"lines":2,"ran":2,"partly":[],"not_run":[]}}}"#;
-        let snapshot = read_vm_snapshot(&format!("a warning\n{json}\n")).unwrap();
-        assert_eq!(snapshot.last["main.js"], [1, 2]);
-        assert_eq!(snapshot.total["main.js"].ran, 2);
-        assert_eq!(read_vm_snapshot(""), None);
-        assert_eq!(read_vm_snapshot("node: not found\n"), None);
-        assert_eq!(read_vm_snapshot(&format!("{json}\nTraceback")), None);
-        assert_eq!(read_vm_snapshot(r#"{"last":{}}"#), None);
+    fn read_commands_cover_the_archive_in_order() {
+        let archive = Archive {
+            seq: 1,
+            path: "/s/it's.tar.gz".to_string(),
+            size: 250,
+            sha256: String::new(),
+        };
+        let commands = read_commands(&archive, 100);
+        assert_eq!(commands.len(), 3);
+        assert!(
+            commands[0].starts_with("f='/s/it'\\''s.tar.gz'\n"),
+            "{}",
+            commands[0]
+        );
+        assert!(commands[0].ends_with("tail -c +1 \"$f\" | head -c 100 | base64 -w0"));
+        assert!(commands[2].ends_with("tail -c +201 \"$f\" | head -c 100 | base64 -w0"));
+        let empty = Archive { size: 0, ..archive };
+        assert!(read_commands(&empty, 100).is_empty());
+        assert_eq!(decode_read("aGk=\n"), Some(b"hi".to_vec()));
+        assert_eq!(decode_read("not base64!"), None);
+    }
+
+    #[test]
+    fn read_manifest_takes_the_last_manifest_line() {
+        let json =
+            r#"{"archives":[{"seq":2,"path":"/s/coverage-out/2.json","size":5,"sha256":"ab"}]}"#;
+        let manifest = read_manifest(&format!("a warning\n{json}\n")).unwrap();
+        assert_eq!(manifest.archives[0].seq, 2);
+        assert_eq!(manifest.archives[0].path, "/s/coverage-out/2.json");
+        assert_eq!(read_manifest(""), None);
+        assert_eq!(read_manifest("node: not found\n"), None);
+        assert_eq!(read_manifest(r#"{"archives":[{"seq":1}]}"#), None);
+        assert_eq!(
+            read_manifest(&format!("{json}\nTraceback")).map(|m| m.archives.len()),
+            Some(1)
+        );
         let failed = format!("{FAILED}: 12: no answer in 5 s\n{json}");
-        assert_eq!(read_vm_snapshot(&failed), None);
+        assert_eq!(read_manifest(&failed), None);
         assert_eq!(
             snapshot_failure(&failed),
             Some("iii-fx-coverage: snapshot failed: 12: no answer in 5 s")

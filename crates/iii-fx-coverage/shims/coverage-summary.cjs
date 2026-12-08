@@ -3,12 +3,25 @@ const path = require('path')
 const { fileURLToPath } = require('url')
 const [covDir, root, stateFile] = process.argv.slice(2)
 // The state: `marks` has a 1 for each character that ran since the start (a
-// set: a report read twice changes nothing), and `consumed` the reports in it.
+// set: a report read twice changes nothing), `texts` the text of each file
+// with marks, as it was when it got its first marks (a file that the worker
+// removes later still has its lines), and `consumed` the reports in it.
 const saved = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : {}
 const marks = saved.marks ?? {}
+const texts = saved.texts ?? {}
 const consumed = new Set(saved.consumed ?? [])
-const sources = {}
-const source = (file) => (sources[file] ??= fs.readFileSync(file, 'utf8'))
+
+// The text of a file, or undefined when the file is gone and the state has no text.
+function source(file) {
+  if (texts[file] === undefined) {
+    try {
+      texts[file] = fs.readFileSync(file, 'utf8')
+    } catch {
+      return undefined
+    }
+  }
+  return texts[file]
+}
 
 function paint(functions, length) {
   const counts = new Array(length).fill(0)
@@ -21,7 +34,8 @@ function paint(functions, length) {
 function lines(file, counts) {
   const out = []
   let start = 0
-  source(file).split('\n').forEach((line, i) => {
+  const text = source(file) ?? ''
+  text.split('\n').forEach((line, i) => {
     const code = line.trim()
     // A `*` starts a line of a block comment, not a generator method (`*items() {`).
     const skip = !code || /^(\/\/|\/\*|\*+(\s|\/|$))/.test(code) || /^[\])};,]+$/.test(code)
@@ -56,6 +70,7 @@ for (const name of fresh) {
 }
 
 const last = {}
+const gone = new Set()
 for (const report of reports) {
   for (const script of report.result) {
     let file
@@ -65,7 +80,12 @@ for (const report of reports) {
       continue
     }
     if (!file.startsWith(root + '/') || file.includes('/node_modules/')) continue
-    const counts = paint(script.functions, source(file).length)
+    const text = source(file)
+    if (text === undefined) {
+      gone.add(file)
+      continue
+    }
+    const counts = paint(script.functions, text.length)
     last[file] ??= new Array(counts.length).fill(0)
     marks[file] ??= new Array(counts.length).fill(0)
     counts.forEach((c, i) => {
@@ -74,11 +94,15 @@ for (const report of reports) {
     })
   }
 }
+for (const file of gone) {
+  console.error(`iii-fx-coverage: note: ${file} is gone, and no earlier snapshot has its text: its coverage is left out`)
+}
+
 // Commit the state, then remove its reports. A report still there after a stop
 // or a failed removal is in `consumed`: the next summary skips it, and removes
 // it. The state has the lines: a failed removal does not stop the summary.
 const inState = names.filter((n) => consumed.has(n)).concat(fresh)
-fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify({ marks, consumed: inState }))
+fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify({ marks, texts, consumed: inState }))
 fs.renameSync(`${stateFile}.tmp`, stateFile)
 for (const name of inState) {
   try {
@@ -93,6 +117,8 @@ for (const [file, counts] of Object.entries(last)) {
   result.last[path.relative(root, file)] = lines(file, counts).filter((l) => l.max > 0).map((l) => l.line)
 }
 for (const [file, counts] of Object.entries(marks)) {
+  // Only a state of an older summary has marks with no text.
+  if (source(file) === undefined) continue
   const all = lines(file, counts)
   result.total[path.relative(root, file)] = {
     lines: all.length,

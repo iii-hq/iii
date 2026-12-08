@@ -173,11 +173,6 @@ pub(crate) fn py_splitlines(text: &str) -> Vec<&str> {
     out
 }
 
-/// Python's `text.strip().splitlines()[-1]`, or `None` for no line.
-pub(crate) fn py_last_line(text: &str) -> Option<&str> {
-    py_splitlines(py_strip(text)).pop()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +374,8 @@ mod tests {
 
     #[test]
     fn python_strip_and_last_line() {
+        // Python's `text.strip().splitlines()[-1]`.
+        let py_last_line = |text| py_splitlines(py_strip(text)).pop();
         assert_eq!(py_strip("\u{1c} \tx y\r\n\u{1f}"), "x y");
         assert_eq!(py_strip("\u{feff}x"), "\u{feff}x");
         assert_eq!(py_last_line("noise\n{\"a\":1}\n"), Some("{\"a\":1}"));
