@@ -866,3 +866,32 @@ async fn a_refusal_at_the_handshake_is_recorded_with_the_peer() {
     );
     assert!(rejected.worker.starts_with("127.0.0.1:"), "{rejected:?}");
 }
+
+#[tokio::test]
+async fn a_mock_never_answers_a_function_the_engine_hosts() {
+    let engine = on_engine();
+    crate::workers::engine_fn::EngineFunctionsWorker::create(engine.clone(), None)
+        .await
+        .expect("create")
+        .register_functions(engine.clone());
+    let mut shop = connect(&engine, "shop");
+    engine.calls.set_mocks(mocks(json!([
+        { "function_id": "engine::functions::list", "response": { "result": "mocked" } }
+    ])));
+
+    engine
+        .router_msg(
+            &shop.worker,
+            &invoke_message("engine::functions::list", json!({}), Some(Uuid::new_v4())),
+        )
+        .await
+        .expect("invoke");
+    match next_frame(&mut shop.rx).await {
+        Message::InvocationResult { result, .. } => assert_ne!(result, Some(json!("mocked"))),
+        other => panic!("expected the engine's answer, got {other:?}"),
+    }
+    let CallEvent::Call(call) = &engine.calls.events(0).events[0] else {
+        panic!("expected the call to be recorded");
+    };
+    assert_eq!(call.mock, None);
+}

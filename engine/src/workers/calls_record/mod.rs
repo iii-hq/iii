@@ -303,28 +303,24 @@ impl CallRecord {
     /// The events after `after`, up to [`MAX_PAGE_BYTES`], and how many of
     /// them the engine did not keep.
     pub fn events(&self, after: u64) -> CallsEventsResult {
-        let (before, mut events, dropped) = {
-            let inner = self.inner();
-            let first = inner.last + 1 - inner.events.len() as u64;
-            let skip = after
-                .saturating_sub(first - 1)
-                .min(inner.events.len() as u64);
-            let events: Vec<CallEvent> = inner.events.iter().skip(skip as usize).cloned().collect();
-            (first - 1 + skip, events, (first - 1).saturating_sub(after))
-        };
-        let mut bytes = 0;
-        let fit = events
-            .iter()
-            .position(|event| {
-                bytes += serde_json::to_vec(event).map_or(0, |json| json.len() + 1);
-                bytes > MAX_PAGE_BYTES
-            })
-            .map_or(events.len(), |over| over.max(1));
-        events.truncate(fit);
+        let inner = self.inner();
+        let first = inner.last + 1 - inner.events.len() as u64;
+        let skip = after
+            .saturating_sub(first - 1)
+            .min(inner.events.len() as u64);
+        // Only the page is copied: the size is measured, not cloned.
+        let (mut bytes, mut events) = (0, Vec::new());
+        for event in inner.events.iter().skip(skip as usize) {
+            bytes += json_len(event) + 1;
+            if bytes > MAX_PAGE_BYTES && !events.is_empty() {
+                break;
+            }
+            events.push(event.clone());
+        }
         CallsEventsResult {
-            next: before + events.len() as u64,
+            next: first - 1 + skip + events.len() as u64,
             events,
-            dropped,
+            dropped: (first - 1).saturating_sub(after),
         }
     }
 
@@ -406,6 +402,23 @@ pub struct CallsEventsResult {
     /// 50,000. A check that must see every event fails when this is not 0.
     #[serde(skip_serializing_if = "is_zero")]
     pub dropped: u64,
+}
+
+/// The length of an event's JSON, without the JSON.
+fn json_len(event: &CallEvent) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, event);
+    count.0
 }
 
 fn is_zero(n: &u64) -> bool {

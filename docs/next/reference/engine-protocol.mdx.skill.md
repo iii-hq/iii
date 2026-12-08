@@ -1457,9 +1457,10 @@ A mock:
 | `response`        | object        | `{ result: <any> }` or `{ error: { code, message } }`.                                                                                                                                                        |
 
 The engine tries the mocks in order, and the first that matches answers. A mock answers only an
-`InvokeFunction` that the engine lets through: one with a named namespace, to a function the
-worker's session may call, and to a private function only from its host. A `void` call gets no
-answer. A call with an `enqueue` action, and a call through an observer, go on without a mock.
+`InvokeFunction` to a worker's function that the engine lets through: one with a named namespace, to
+a function the worker's session may call, and to a private function only from its host. A mock never
+answers a function the engine hosts (`engine::*`). A `void` call gets no answer. A call with an
+`enqueue` action, and a call through an observer, go on without a mock.
 
 Each event has a `kind` and `at_ms` (milliseconds since the Unix epoch):
 
