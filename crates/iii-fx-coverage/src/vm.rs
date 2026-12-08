@@ -133,8 +133,9 @@ pub struct Manifest {
 /// - Go, LLVM: it moves the raw files into the stage folder `<seq>`, makes the
 ///   tar.gz of that folder, and removes it. A file that a worker writes after
 ///   the move stays for the next snapshot. A stage folder in the archive is
-///   never read again; one whose archive failed (or a snapshot that stopped)
-///   goes back to the data folder for the next snapshot.
+///   never read again: the snapshot fails when it cannot mark it, and the
+///   next one marks it. The files of a stage folder without an archive (a
+///   failure, or a snapshot that stopped) go into the next archive.
 ///
 /// Last, it prints the [`Manifest`] of every archive there
 /// ([`read_manifest`]). `state` and `root` go into the script in double
@@ -167,15 +168,21 @@ done
 if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
 "#
     );
+    let q = |text: String| shell_quote(&text);
     let pack = match tool {
         // The summary writes its archive, then commits its state.
         Tool::V8 => format!(
-            "node {state}/coverage-summary.cjs {state}/{DATA} {root} {state}/{V8_STATE} \"$out/$seq.json\" \
-             || fail \"the V8 summary failed\"\n"
+            "node {} {} {} {} \"$out/$seq.json\" || fail \"the V8 summary failed\"\n",
+            q(format!("{state}/coverage-summary.cjs")),
+            q(format!("{state}/{DATA}")),
+            q(root.to_string()),
+            q(format!("{state}/{V8_STATE}")),
         ),
         Tool::CoveragePy => format!(
-            "python {state}/coverage_summary.py {state} {root} \"$out/$seq.json\" \
-             || fail \"the coverage.py summary failed\"\n"
+            "python {} {} {} \"$out/$seq.json\" || fail \"the coverage.py summary failed\"\n",
+            q(format!("{state}/coverage_summary.py")),
+            q(state.to_string()),
+            q(root.to_string()),
         ),
         // The tools of Go and LLVM are on the host. The raw data goes there.
         Tool::GoCover | Tool::Llvm => format!(
@@ -183,41 +190,42 @@ if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
 stages="{state}/{STAGE}"
 stage="$stages/$seq"
 tmp="$out/$seq.tmp"
-# Puts the raw files of a stage folder back in the data folder, for a later
-# snapshot, and removes the folder.
-back() {{
-  for f in "$1"/*; do
+# Moves the raw files of a folder into the stage folder. Only a snapshot
+# writes there: a name in use takes the number of the folder of the file.
+take() {{
+  for f in "$1"/covcounters.* "$1"/*.profraw; do
     [ -f "$f" ] || continue
     n=${{f##*/}}
-    case "$n" in covmeta.*) continue;; esac
-    [ -e "$data/$n" ] && n="${{1##*/}}.$n"
-    mv "$f" "$data/$n" || return 1
+    [ -e "$stage/$n" ] && n="${{1##*/}}.$n"
+    mv "$f" "$stage/$n" || return 1
   done
-  rm -rf "$1"
 }}
 mkdir -p "$stage" || fail "cannot make $stage"
-# The stage folder of a snapshot that stopped: its files go back when its
-# archive is not out.
+# The raw files that are there now go into the archive. A file that a worker
+# writes from now on stays in the data folder, for the next snapshot.
+take "$data" || fail "cannot move the raw files of $data"
+# The stage folder of a snapshot that failed or stopped: when its archive is
+# out, it is marked; else its files go into this archive too.
 for d in $(ls "$stages" | grep -E '^[0-9]+$'); do
   [ "$d" = "$seq" ] && continue
   if [ -e "$out/$d.tar.gz" ]; then
-    mv "$stages/$d" "$stages/$d.published"
+    mv "$stages/$d" "$stages/$d.published" || fail "cannot mark $stages/$d as archived"
   else
-    back "$stages/$d" || fail "cannot put back the data of $stages/$d"
+    take "$stages/$d" || fail "cannot move the raw files of $stages/$d"
+    rm -rf "$stages/$d" 2>/dev/null
   fi
 done
 rm -rf "$stages"/*.published 2>/dev/null
-# The raw files that are there now go into the archive. A file that a worker
-# writes from now on stays in the data folder, for the next snapshot.
-for f in "$data"/covcounters.* "$data"/*.profraw; do
+# Go: the meta-data files, which the worker writes once, at its start.
+for f in "$data"/covmeta.*; do
   [ -f "$f" ] || continue
-  mv "$f" "$stage/" || {{ back "$stage"; fail "cannot move $f"; }}
+  cp "$f" "$stage/" || fail "cannot copy $f"
 done
-cp "$data"/covmeta.* "$stage/" 2>/dev/null
-{{ (cd "$stage" && tar -czf "$tmp" .) 2>/dev/null && tar -tzf "$tmp" > /dev/null 2>&1 && mv "$tmp" "$out/$seq.tar.gz"; }} || {{ rm -f "$tmp"; back "$stage"; fail "cannot archive $data"; }}
-# In the archive: no snapshot reads the stage folder again, even when it
-# cannot be removed.
-mv "$stage" "$stage.published" && rm -rf "$stage.published"
+{{ (cd "$stage" && tar -czf "$tmp" .) 2>/dev/null && tar -tzf "$tmp" > /dev/null 2>&1 && mv "$tmp" "$out/$seq.tar.gz"; }} || {{ rm -f "$tmp"; fail "cannot archive $data"; }}
+# The archive is out: no snapshot reads the stage folder again. When it
+# cannot be marked, the snapshot fails, and the next one marks it.
+mv "$stage" "$stage.published" || fail "cannot mark $stage as archived"
+rm -rf "$stage.published" 2>/dev/null
 "#
         ),
     };
@@ -463,11 +471,11 @@ mod tests {
             );
         }
         assert!(command(Tool::V8).contains(
-            "node /run/.iii-fx/coverage-summary.cjs /run/.iii-fx/coverage /work \
-             /run/.iii-fx/coverage-state.json \"$out/$seq.json\""
+            "node '/run/.iii-fx/coverage-summary.cjs' '/run/.iii-fx/coverage' '/work' \
+             '/run/.iii-fx/coverage-state.json' \"$out/$seq.json\""
         ));
         assert!(command(Tool::CoveragePy).contains(
-            "python /run/.iii-fx/coverage_summary.py /run/.iii-fx /work \"$out/$seq.json\""
+            "python '/run/.iii-fx/coverage_summary.py' '/run/.iii-fx' '/work' \"$out/$seq.json\""
         ));
         assert_eq!(command(Tool::GoCover), command(Tool::Llvm));
         assert!(command(Tool::GoCover).contains("data=\"/run/.iii-fx/coverage\"\n"));
@@ -683,7 +691,7 @@ mod tests {
     /// takes the number of its stage folder.
     #[cfg(unix)]
     #[test]
-    fn raw_snapshot_puts_back_the_files_of_a_stopped_snapshot() {
+    fn raw_snapshot_takes_the_files_of_a_stopped_snapshot() {
         let (dir, pids, data) = go_state();
         let stopped = dir.path().join(STAGE).join("7");
         std::fs::create_dir_all(&stopped).unwrap();
@@ -808,17 +816,198 @@ mod tests {
         assert_eq!(code, Some(3), "{out}{err}");
         assert!(err.contains("cannot archive"), "{err}");
         assert_eq!(out, "");
-        // The raw files are back in the data folder, and no stage folder is left.
-        assert!(data.join("covcounters.x").exists() && unreadable.exists());
-        let stages = pids.parent().unwrap().join(STAGE);
-        assert_eq!(std::fs::read_dir(&stages).unwrap().count(), 0);
+        // The raw files stay in the stage folder.
+        let stage = pids.parent().unwrap().join(STAGE).join("1");
+        assert!(stage.join("covcounters.x").exists() && stage.join("covcounters.y").exists());
         let out_dir = pids.parent().unwrap().join(OUT);
-        let left: Vec<_> = std::fs::read_dir(&out_dir)
+        assert_eq!(names(&out_dir), ["seq"], "no archive and no temp file");
+        std::fs::set_permissions(
+            stage.join("covcounters.y"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        // The next snapshot has them.
+        let files = newest_files(&pids, None);
+        assert_eq!(
+            files,
+            [
+                file("covcounters.x", "counters"),
+                file("covcounters.y", "counters"),
+                file("covmeta.x", "meta"),
+            ]
+        );
+        assert!(!stage.exists());
+    }
+
+    /// The names in a folder, sorted.
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(left, ["seq"], "no archive and no temp file");
-        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+        names.sort();
+        names
+    }
+
+    /// A fake `tool` in `bin`: it runs `text`, then the real tool.
+    #[cfg(unix)]
+    fn wrap(bin: &std::path::Path, tool: &str, text: &str) {
+        std::fs::create_dir_all(bin).unwrap();
+        let (_, real, _) = run_sh(&format!("command -v {tool}"));
+        script(
+            &bin.join(tool),
+            &format!("{text}\nexec {} \"$@\"\n", real.trim()),
+        );
+    }
+
+    /// The stage folder of an archive cannot be marked: the snapshot fails
+    /// and keeps the archive. The next snapshot marks the folder, lists both
+    /// archives, and does not read the folder again.
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_fails_until_it_marks_its_stage_folder() {
+        let (dir, pids, data) = go_state();
+        let bin = dir.path().join("bin");
+        wrap(&bin, "mv", r#"case "$2" in *.published) exit 1;; esac"#);
+        let (code, out, err) = go_snapshot_with(&pids, Some(&bin));
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(err.contains("cannot mark"), "{err}");
+        assert_eq!(out, "");
+        assert_eq!(names(&dir.path().join(OUT)), ["1.tar.gz", "seq"]);
+        assert!(dir.path().join(STAGE).join("1").exists());
+        std::fs::write(data.join("covcounters.y"), "more").unwrap();
+        // The next snapshot cannot mark it either: it fails, and lists nothing.
+        let (code, out, err) = go_snapshot_with(&pids, Some(&bin));
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(err.contains("cannot mark"), "{err}");
+        assert_eq!(out, "");
+        let (code, out, err) = go_snapshot(&pids);
+        assert_eq!(code, Some(0), "{err}");
+        let manifest = read_manifest(&out).unwrap_or_else(|| panic!("{out}"));
+        let seqs: Vec<u64> = manifest.archives.iter().map(|a| a.seq).collect();
+        assert_eq!(seqs, [1, 3]);
+        let mut second = files_of(&std::fs::read(&manifest.archives[1].path).unwrap());
+        second.retain(|(name, _)| name != "./");
+        second.sort();
+        assert_eq!(
+            second,
+            [file("covcounters.y", "more"), file("covmeta.x", "meta")]
+        );
+        assert_eq!(names(&dir.path().join(STAGE)), Vec::<String>::new());
+    }
+
+    /// A worker writes a raw file while a snapshot takes the files of an old
+    /// stage folder: its file stays in the data folder.
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_never_replaces_a_file_that_a_worker_writes() {
+        let (dir, pids, data) = go_state();
+        let stopped = dir.path().join(STAGE).join("7");
+        std::fs::create_dir_all(&stopped).unwrap();
+        std::fs::write(stopped.join("worker.profraw"), "old").unwrap();
+        let bin = dir.path().join("bin");
+        let done = dir.path().join("done");
+        wrap(
+            &bin,
+            "mv",
+            &format!(
+                "case \"$1\" in */7/*) [ -e {done} ] || {{ echo late > {data}/worker.profraw; : > {done}; }};; esac",
+                done = done.display(),
+                data = data.display()
+            ),
+        );
+        let files = newest_files(&pids, Some(&bin));
+        assert!(done.exists());
+        assert_eq!(
+            files,
+            [
+                file("covcounters.x", "counters"),
+                file("covmeta.x", "meta"),
+                file("worker.profraw", "old"),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("worker.profraw")).unwrap(),
+            "late\n"
+        );
+        let files = newest_files(&pids, None);
+        assert_eq!(
+            files,
+            [file("covmeta.x", "meta"), file("worker.profraw", "late\n")]
+        );
+    }
+
+    /// Go: a meta-data file cannot be copied: the snapshot fails, and the
+    /// next one has the counters. LLVM has no meta-data file to copy.
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_fails_when_it_cannot_copy_a_meta_data_file() {
+        let (dir, pids, data) = go_state();
+        let bin = dir.path().join("bin");
+        wrap(&bin, "cp", "exit 1");
+        let (code, out, err) = go_snapshot_with(&pids, Some(&bin));
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(err.contains("cannot copy"), "{err}");
+        assert_eq!(names(&dir.path().join(OUT)), ["seq"]);
+        let files = newest_files(&pids, None);
+        assert_eq!(
+            files,
+            [file("covcounters.x", "counters"), file("covmeta.x", "meta")]
+        );
+
+        std::fs::remove_file(data.join("covmeta.x")).unwrap();
+        std::fs::write(data.join("worker.profraw"), "raw").unwrap();
+        let files = newest_files(&pids, Some(&bin));
+        assert_eq!(files, [file("worker.profraw", "raw")]);
+    }
+
+    /// The summaries get their paths as words: a state folder and a root
+    /// with a space.
+    #[cfg(unix)]
+    #[test]
+    fn summary_paths_with_a_space_are_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, root) = (dir.path().join("st ate"), dir.path().join("ro ot"));
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(state.join(PIDS)).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        // Each fake writes its words, one a line, into its last word: the archive.
+        for tool in ["node", "python"] {
+            script(
+                &bin.join(tool),
+                r#"for a; do last=$a; done; printf '%s\n' "$@" > "$last""#,
+            );
+        }
+        let (state_text, root_text) = (state.display().to_string(), root.display().to_string());
+        for (tool, words) in [
+            (
+                Tool::V8,
+                vec![
+                    format!("{state_text}/coverage-summary.cjs"),
+                    format!("{state_text}/{DATA}"),
+                    root_text.clone(),
+                    format!("{state_text}/{V8_STATE}"),
+                ],
+            ),
+            (
+                Tool::CoveragePy,
+                vec![
+                    format!("{state_text}/coverage_summary.py"),
+                    state_text.clone(),
+                    root_text.clone(),
+                ],
+            ),
+        ] {
+            let (code, out, err) =
+                run_sh_with(&snapshot_command(tool, &state_text, &root_text), Some(&bin));
+            assert_eq!(code, Some(0), "{tool}: {err}");
+            let manifest = read_manifest(&out).unwrap_or_else(|| panic!("{out}"));
+            let archive = manifest.archives.last().unwrap();
+            let text = std::fs::read_to_string(&archive.path).unwrap();
+            let mut expected = words.join("\n");
+            expected.push_str(&format!("\n{}\n", archive.path));
+            assert_eq!(text, expected, "{tool}");
+        }
     }
 
     /// The tar.gz of the archive, as `(name, text)` of its files.

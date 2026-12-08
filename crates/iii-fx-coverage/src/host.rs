@@ -146,7 +146,7 @@ impl HostCoverage {
                 stopped = true;
                 break;
             }
-            match self.take(archive.seq, bytes) {
+            match self.take(archive.seq, bytes, &mut notes) {
                 Ok(()) => self.taken = archive.seq,
                 Err(Failure::Rejected(note)) => {
                     self.taken = archive.seq;
@@ -199,8 +199,9 @@ impl HostCoverage {
         read_source(&self.folder, file)
     }
 
-    /// Takes the data of one archive into `pending` (or `summaries`).
-    fn take(&mut self, seq: u64, bytes: &[u8]) -> Result<(), Failure> {
+    /// Takes the data of one archive into `pending` (or `summaries`). A part
+    /// that the tool rejects gets a note in `notes`.
+    fn take(&mut self, seq: u64, bytes: &[u8], notes: &mut Vec<String>) -> Result<(), Failure> {
         if matches!(self.tool, Tool::V8 | Tool::CoveragePy) {
             let summary: Snapshot = serde_json::from_slice(bytes).map_err(|error| {
                 Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"))
@@ -221,7 +222,7 @@ impl HostCoverage {
             return Ok(());
         }
         let folder = self.dir.join(format!("s{seq}"));
-        let taken = self.take_raw(seq, bytes, &folder);
+        let taken = self.take_raw(seq, bytes, &folder, notes);
         if let Err(Failure::Host(_)) = taken {
             // Nothing of it stays on the host: the next `add` unpacks it again.
             let _ = fs::remove_dir_all(&folder);
@@ -231,7 +232,13 @@ impl HostCoverage {
 
     /// Unpacks the raw data of an archive into `folder`, and checks it with
     /// the tool of the language.
-    fn take_raw(&mut self, seq: u64, bytes: &[u8], folder: &Path) -> Result<(), Failure> {
+    fn take_raw(
+        &mut self,
+        seq: u64,
+        bytes: &[u8],
+        folder: &Path,
+        notes: &mut Vec<String>,
+    ) -> Result<(), Failure> {
         unpack(bytes, folder)
             .map_err(|failure| failure.map(|note| format!("archive {seq}: {note}")))?;
         if self.tool == Tool::GoCover {
@@ -252,14 +259,34 @@ impl HostCoverage {
                 "archive {seq} has no raw profile"
             )));
         }
-        // The raw profiles merged alone first. One that LLVM rejects stays
-        // out of the totals: every later total would fail with it.
-        self.merge(&raws, &folder.join("last.profdata"))
-            .map_err(|failure| {
-                failure.map(|note| format!("archive {seq}: its raw profile is left out: {note}"))
-            })?;
-        self.raws.extend(raws.iter().cloned());
-        self.pending.extend(raws);
+        // Each raw profile is merged alone first. One that LLVM rejects
+        // stays out of the totals, with a note: every later total would fail
+        // with it. The others of its archive stay in.
+        let last = folder.join("last.profdata");
+        let alone = raws.len() == 1;
+        let mut good = Vec::new();
+        for raw in raws {
+            let data = if alone {
+                last.clone()
+            } else {
+                raw.with_extension("profdata")
+            };
+            match self.merge(std::slice::from_ref(&raw), &data) {
+                Ok(()) => good.push(raw),
+                Err(Failure::Rejected(note)) => {
+                    let name = raw.file_name().unwrap_or_default().to_string_lossy();
+                    notes.push(format!(
+                        "archive {seq}: its raw profile {name} is left out: {note}"
+                    ));
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
+        if !alone && !good.is_empty() {
+            self.merge(&good, &last)?;
+        }
+        self.raws.extend(good.iter().cloned());
+        self.pending.extend(good);
         Ok(())
     }
 
@@ -1001,7 +1028,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&log_file).unwrap()[before..],
             format!(
-                "{old}\n{new}\nmerge\n{}\n{}\n{old}\n{new}\nmerge\n",
+                "{old}\nmerge\n{new}\nmerge\n{old}\n{new}\nmerge\n{}\n{}\n{old}\n{new}\nmerge\n",
                 raw(1),
                 raw(2)
             )
@@ -1067,22 +1094,40 @@ mod tests {
         );
         let note = host.note().unwrap();
         assert!(
-            note.starts_with("archive 2: its raw profile is left out"),
+            note.starts_with("archive 2: its raw profile worker.profraw is left out"),
             "{note}"
         );
         assert!(note.contains("malformed"), "{note}");
         let third = host.add(&next(&host, &[("./worker.profraw", b"three")]));
         assert!(third.is_some(), "{:?}", host.note());
-        // The total of s3 is s1 and s3: not the raw of s2.
+        // An archive with a bad raw profile and a good one: the good one stays.
+        let both = [
+            ("./1.worker.profraw", b"bad".as_slice()),
+            ("./worker.profraw", b"four".as_slice()),
+        ];
+        let fourth = host.add(&next(&host, &both));
+        assert!(fourth.is_some(), "{:?}", host.note());
+        let note = host.note().unwrap();
+        assert!(
+            note.starts_with("archive 4: its raw profile 1.worker.profraw is left out"),
+            "{note}"
+        );
+        assert_eq!(host.taken(), 4);
         let data = work.path().join("data");
+        assert_eq!(
+            host.raws,
+            [1, 3, 4].map(|n| data.join(format!("s{n}/worker.profraw")))
+        );
+        // The total of s4 is s1, s3 and the good raw of s4: not the raw of s2.
         let raw = |n: u32| format!("{}/s{n}/worker.profraw", data.display());
         let log = fs::read_to_string(log).unwrap();
         assert!(
             log.ends_with(&format!(
-                "{}\nmerge\n{}\n{}\nmerge\n",
-                raw(3),
+                "{}\nmerge\n{}\n{}\n{}\nmerge\n",
+                raw(4),
                 raw(1),
-                raw(3)
+                raw(3),
+                raw(4)
             )),
             "{log}"
         );

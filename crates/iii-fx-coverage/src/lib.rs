@@ -31,7 +31,7 @@
 //!        │     (<seq>.json.tmp, rename, then the summary commits its state)
 //!        ├─ Go, LLVM: raw files ─mv─▶ <state>/coverage-stage/<seq>
 //!        │     tar.gz of it ─────────▶ <state>/coverage-out/<seq>.tar.gz
-//!        │     (then the stage folder goes; on a failure its files go back)
+//!        │     (then the stage folder is marked; on a failure it waits for the next)
 //!        └─ stdout: Manifest {archives: [{seq, path, size, sha256}]}, each archive there
 //!
 //!  host: read_manifest ─▶ read each archive with seq > taken()
@@ -63,13 +63,16 @@
 //!   there, the archive is not out, and both go (the same data is read
 //!   again); else the archive is out, and the commit ends (the data is not
 //!   given twice). A summary that cannot put out its archive fails, and
-//!   removes the two.
+//!   removes the two. The temp file of the archive always goes last: while
+//!   the `.next` file stays, it stays too.
 //! - A Go or LLVM snapshot moves the raw files into a stage folder, then
 //!   archives that folder: a file that a worker writes after the move (Go and
 //!   LLVM write at exit too) stays for the next snapshot. A stage folder whose
-//!   archive is out is never read again, even when it cannot be removed. One
-//!   without an archive (a failure, or a snapshot that stopped) goes back to
-//!   the data folder for the next snapshot.
+//!   archive is out is marked, and never read again: the manifest lists the
+//!   archive only when the folder is marked. The files of a stage folder
+//!   without an archive (a failure, or a snapshot that stopped) go into the
+//!   stage folder of the next snapshot, never back to the data folder, where
+//!   they could replace a file of the worker.
 //!
 //! The transfer is the caller's. The sandbox contract has two ways to read a
 //! file of the VM: `sandbox::fs::read`, whose `content` channel streams the
@@ -78,6 +81,15 @@
 //! exec, read an archive in parts of [`READ_CHUNK`] bytes ([`read_commands`],
 //! [`decode_read`]). The summary JSON of V8 or coverage.py can pass 1 MiB too
 //! (each line that did not run has its text), so it is an archive as well.
+//!
+//! Known limits:
+//!
+//! - A source file that changes on disk after the worker loaded it is mapped
+//!   on its text on disk, not on the text that ran: the V8 and coverage.py
+//!   summaries read the file when they run.
+//! - A tool (`go tool covdata`, `llvm-profdata`) that exits with an error
+//!   because the host cannot write its output (a full disk) is taken as a
+//!   rejection: the archive is left out with a note, not read again.
 //!
 //! The worker's code does not change: the preloads and the build additions are
 //! files of this crate (`shims/`). They started as the strings of the Python

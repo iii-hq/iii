@@ -200,13 +200,20 @@ fn the_vm_side_is_the_one_of_validate_py() {
             );
             // The same raw files, moved into the archive.
             assert!(
-                mine.contains(r#"for f in "$data"/covcounters.* "$data"/*.profraw; do"#),
+                mine.contains(r#"for f in "$1"/covcounters.* "$1"/*.profraw; do"#),
                 "{mine}"
             );
         } else {
-            // The summary command, with the path of its archive.
+            // The summary command, each path in single quotes, with the
+            // path of its archive.
+            let mut words = their_last.split(' ');
+            let program = words.next().unwrap();
+            let quoted: Vec<String> = words.map(|w| format!("'{w}'")).collect();
             assert!(
-                mine.contains(&format!("{their_last} \"$out/$seq.json\"")),
+                mine.contains(&format!(
+                    "{program} {} \"$out/$seq.json\"",
+                    quoted.join(" ")
+                )),
                 "{tool}: the summary command"
             );
         }

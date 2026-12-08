@@ -12,13 +12,14 @@ function fail(why) {
 // A summary writes its archive (a temp file, then a rename), then commits its
 // state. One that stopped after it wrote `<state>.next`: when its archive is
 // out (no temp file), its commit ends here; else both go, and the same reports
-// are read again.
+// are read again. The temp file says that the archive is not out: it goes
+// last, and stays while the `.next` state stays.
 if (fs.existsSync(nextFile)) {
   try {
     const earlier = JSON.parse(fs.readFileSync(nextFile, 'utf8'))
     if (fs.existsSync(`${earlier.archive}.tmp`)) {
-      fs.rmSync(`${earlier.archive}.tmp`, { force: true })
       fs.rmSync(nextFile)
+      fs.rmSync(`${earlier.archive}.tmp`, { force: true })
     } else {
       fs.renameSync(nextFile, stateFile)
     }
@@ -151,13 +152,18 @@ try {
   fs.renameSync(`${nextFile}.tmp`, nextFile)
   fs.renameSync(`${archive}.tmp`, archive)
 } catch (error) {
-  // Not out: the next summary reads the same reports again.
-  for (const file of [`${nextFile}.tmp`, nextFile, `${archive}.tmp`]) {
-    try {
-      fs.rmSync(file, { force: true })
-    } catch {
-      // The next summary removes it.
-    }
+  // Not out: the next summary reads the same reports again. The temp archive
+  // goes only after the `.next` state; else the next summary does it.
+  try {
+    fs.rmSync(`${nextFile}.tmp`, { force: true })
+  } catch {
+    // Not read by any summary.
+  }
+  try {
+    fs.rmSync(nextFile, { force: true })
+    fs.rmSync(`${archive}.tmp`, { force: true })
+  } catch {
+    // The next summary ends the rollback.
   }
   fail(`cannot write the archive ${archive}: ${error.message}`)
 }

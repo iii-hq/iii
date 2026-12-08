@@ -7,13 +7,14 @@ next_file = printed_file + ".next"
 # A summary writes its archive (a temp file, then a rename), then commits its
 # state. One that stopped after it wrote the `.next` state: when its archive is
 # out (no temp file), its commit ends here; else both go, and the same
-# contexts are read again.
+# contexts are read again. The temp file says that the archive is not out: it
+# goes last, and stays while the `.next` state stays.
 if os.path.exists(next_file):
     with open(next_file) as f:
         earlier = json.load(f)
     if os.path.exists(earlier["archive"] + ".tmp"):
-        os.remove(earlier["archive"] + ".tmp")
         os.remove(next_file)
+        os.remove(earlier["archive"] + ".tmp")
     else:
         os.replace(next_file, printed_file)
 # -i: a source file that is gone is left out of the JSON, with a warning on
@@ -50,12 +51,18 @@ try:
     os.replace(next_file + ".tmp", next_file)
     os.replace(archive + ".tmp", archive)
 except OSError as error:
-    # Not out: the next summary reads the same contexts again.
-    for name in (next_file + ".tmp", next_file, archive + ".tmp"):
-        try:
-            os.remove(name)
-        except OSError:
-            pass
+    # Not out: the next summary reads the same contexts again. The temp
+    # archive goes only after the `.next` state; else the next summary does it.
+    try:
+        os.remove(next_file + ".tmp")
+    except OSError:
+        pass
+    try:
+        if os.path.exists(next_file):
+            os.remove(next_file)
+        os.remove(archive + ".tmp")
+    except OSError:
+        pass
     print(f"iii-fx-coverage: snapshot failed: cannot write the archive {archive}: {error}", file=sys.stderr)
     sys.exit(3)
 try:

@@ -691,10 +691,15 @@ fn v8_summary(run: &Run) -> (bool, String) {
 }
 
 fn v8_summary_to(run: &Run, archive: &Path) -> (bool, String) {
+    v8_summary_with(run, archive, "")
+}
+
+/// The V8 summary with `node_args` (a `--require` of a test hook).
+fn v8_summary_with(run: &Run, archive: &Path, node_args: &str) -> (bool, String) {
     let _ = fs::remove_file(archive);
     let (ok, mut output) = shell(
         &format!(
-            "node {state}/coverage-summary.cjs {state}/coverage {root} {state}/coverage-state.json {}",
+            "node {node_args} {state}/coverage-summary.cjs {state}/coverage {root} {state}/coverage-state.json {}",
             archive.display(),
             state = run.state(),
             root = run.root()
@@ -767,6 +772,46 @@ fn v8_summary_puts_out_its_archive_before_it_commits() {
     assert!(ok, "{output}");
     assert_eq!(summary_json(&output).last["x.js"], [1, 2], "lost");
     assert!(!run.path("state/s4.json.tmp").exists() && !next_file.exists());
+}
+
+/// A test hook for node: `fs.rmSync` fails on a `.next` file.
+const V8_NEXT_STAYS: &str = "const fs = require('fs')\nconst rm = fs.rmSync\n\
+    fs.rmSync = (p, o) => { if (String(p).endsWith('.next')) throw new Error('busy'); return rm(p, o) }\n";
+
+/// A V8 summary cannot put out its archive, and cannot remove its `.next`
+/// state: the temp archive stays, so the next summary still sees that the
+/// archive is not out. When that one cannot remove the `.next` state either,
+/// the temp archive stays again. The next summary reads the reports again.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_drops_its_temp_archive_last() {
+    let run = Run::empty("v8-rollback");
+    run.prepare(Tool::V8);
+    let reports = run.path("state/coverage");
+    let next_file = run.path("state/coverage-state.json.next");
+    let (x, text) = (run.path("work/x.js"), "let a = 1\nlet b = 2\n");
+    fs::write(&x, text).unwrap();
+    fs::write(reports.join("r1.json"), v8_report(&x, text)).unwrap();
+    let hook = run.path("hook.cjs");
+    fs::write(&hook, V8_NEXT_STAYS).unwrap();
+    let require = format!("--require {}", hook.display());
+    let blocked = run.path("state/blocked.json");
+    fs::create_dir_all(blocked.join("in")).unwrap();
+    let temp = run.path("state/blocked.json.tmp");
+    let (ok, output) = v8_summary_with(&run, &blocked, &require);
+    assert!(
+        !ok && output.contains("cannot write the archive"),
+        "{output}"
+    );
+    assert!(temp.exists() && next_file.exists(), "{output}");
+    let (ok, output) = v8_summary_with(&run, &run.path("state/s2.json"), &require);
+    assert!(!ok && output.contains("busy"), "{output}");
+    assert!(temp.exists() && next_file.exists(), "{output}");
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    assert_eq!(summary_json(&output).last["x.js"], [1, 2], "lost");
+    assert!(!temp.exists() && !next_file.exists());
 }
 
 /// The worker writes a new text at the path of a file that has marks: the
@@ -1097,6 +1142,85 @@ fn coverage_py_summary_puts_out_its_archive_before_it_commits() {
     assert!(
         snapshot.last.values().all(Vec::is_empty),
         "given twice: {:?}",
+        snapshot.last
+    );
+}
+
+/// A coverage.py summary cannot put out its archive, and cannot remove its
+/// `.next` state: the temp archive stays. When the next summary cannot remove
+/// the `.next` state either, the temp archive stays again. The next snapshot
+/// has the lines of the call.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_summary_drops_its_temp_archive_last() {
+    let run = Run::empty("coverage-py-rollback");
+    let source = run.path("work/main.py");
+    fs::write(
+        &source,
+        "import sys\n\nprint(\"ready\", flush=True)\nfor line in sys.stdin:\n    \
+         if line.strip() == \"a\":\n        x = 1\n    print(\"done\", line.strip(), flush=True)\n",
+    )
+    .unwrap();
+    let (venv, env) = python_env(&run);
+    run.prepare(Tool::CoveragePy);
+    // A `python` whose os.remove fails on a `.next` file.
+    let bin = run.path("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let hook = "import os, runpy, sys\nremove = os.remove\n\
+        def no_next(p, *a, **k):\n    if str(p).endswith('.next'):\n        raise OSError('busy')\n    \
+        return remove(p, *a, **k)\nos.remove = no_next\nsys.argv = sys.argv[1:]\n\
+        runpy.run_path(sys.argv[0], run_name='__main__')\n";
+    let wrapper = bin.join("python");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec {} -c \"$HOOK\" \"$@\"\n",
+            venv.join("bin/python").display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut hooked = env.clone();
+    hooked[0].1 = format!("{}:{}", bin.display(), env[0].1);
+    hooked.push(("HOOK".to_string(), hook.to_string()));
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+    let mut python = Command::new(venv.join("bin/python"));
+    python.args(["-I", "-B", "main.py"]);
+    let mut worker = run.start(Tool::CoveragePy, python, &env);
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(
+        ok && run.take(&mut host, &output, None).0.is_some(),
+        "{output}"
+    );
+
+    worker.call("a");
+    let blocked = run.path("state/coverage-out/2.json");
+    fs::create_dir_all(blocked.join("in")).unwrap();
+    let temp = run.path("state/coverage-out/2.json.tmp");
+    let next_file = run.path("state/coverage-contexts.json.next");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &hooked);
+    assert!(
+        !ok && output.contains("cannot write the archive"),
+        "{output}"
+    );
+    assert!(temp.exists() && next_file.exists(), "{output}");
+    fs::remove_dir_all(&blocked).unwrap();
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &hooked);
+    assert!(!ok && output.contains("busy"), "{output}");
+    assert!(temp.exists() && next_file.exists(), "{output}");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    assert!(!temp.exists() && !next_file.exists());
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    let x = lines_with(&source, "x = 1")[0];
+    assert!(
+        snapshot.last["main.py"].contains(&x),
+        "lost: {:?}",
         snapshot.last
     );
 }
