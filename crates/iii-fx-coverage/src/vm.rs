@@ -11,7 +11,7 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::{DATA, OUT, PIDS, Tool, V8_STATE, shims};
+use crate::{DATA, OUT, PIDS, STAGE, Tool, V8_STATE, shims};
 
 /// The files to write into the state folder before the worker starts:
 /// `(name, content)`. Go and LLVM need none: their additions are in the build.
@@ -124,11 +124,21 @@ pub struct Manifest {
 /// an earlier snapshot that timed out is still pending: a process gets no
 /// second signal before it answers the first one.
 ///
-/// Then it writes the next archive in `<state>/coverage-out`: the output of
-/// the summary of V8 or coverage.py, or a tar.gz of the raw data of Go or
-/// LLVM. It removes the raw data only when the archive is in place and `tar`
-/// reads it. Last, it prints the [`Manifest`] of every archive there
-/// ([`read_manifest`]).
+/// Then it writes the next archive in `<state>/coverage-out`:
+///
+/// - V8, coverage.py: the summary writes its JSON to the archive (a temp file,
+///   then a rename), and only then commits its state. A summary that stopped
+///   between the two finishes the commit at its next start; one that stopped
+///   before the rename drops its output, and reads the same data again.
+/// - Go, LLVM: it moves the raw files into the stage folder `<seq>`, makes the
+///   tar.gz of that folder, and removes it. A file that a worker writes after
+///   the move stays for the next snapshot. A stage folder in the archive is
+///   never read again; one whose archive failed (or a snapshot that stopped)
+///   goes back to the data folder for the next snapshot.
+///
+/// Last, it prints the [`Manifest`] of every archive there
+/// ([`read_manifest`]). `state` and `root` go into the script in double
+/// quotes: they hold no `"`, `$` or `` ` ``.
 pub fn snapshot_command(tool: Tool, state: &str, root: &str) -> String {
     let signal_and_wait = format!(
         r#"pids="{state}/{PIDS}"
@@ -157,47 +167,86 @@ done
 if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
 "#
     );
-    let (pack, kind, why, clean) = match tool {
-        Tool::V8 => (
-            format!(
-                "node {state}/coverage-summary.cjs {state}/{DATA} {root} {state}/{V8_STATE} > \"$tmp\""
-            ),
-            "json",
-            "the V8 summary failed".to_string(),
-            String::new(),
+    let pack = match tool {
+        // The summary writes its archive, then commits its state.
+        Tool::V8 => format!(
+            "node {state}/coverage-summary.cjs {state}/{DATA} {root} {state}/{V8_STATE} \"$out/$seq.json\" \
+             || fail \"the V8 summary failed\"\n"
         ),
-        Tool::CoveragePy => (
-            format!("python {state}/coverage_summary.py {state} {root} > \"$tmp\""),
-            "json",
-            "the coverage.py summary failed".to_string(),
-            String::new(),
+        Tool::CoveragePy => format!(
+            "python {state}/coverage_summary.py {state} {root} \"$out/$seq.json\" \
+             || fail \"the coverage.py summary failed\"\n"
         ),
         // The tools of Go and LLVM are on the host. The raw data goes there.
-        Tool::GoCover | Tool::Llvm => (
-            format!(
-                "(cd \"{state}/{DATA}\" && tar -czf \"$tmp\" .) 2>/dev/null && tar -tzf \"$tmp\" > /dev/null 2>&1"
-            ),
-            "tar.gz",
-            format!("cannot archive {state}/{DATA}"),
-            format!("(cd \"{state}/{DATA}\" && rm -f covcounters.* *.profraw)\n"),
+        Tool::GoCover | Tool::Llvm => format!(
+            r#"data="{state}/{DATA}"
+stages="{state}/{STAGE}"
+stage="$stages/$seq"
+tmp="$out/$seq.tmp"
+# Puts the raw files of a stage folder back in the data folder, for a later
+# snapshot, and removes the folder.
+back() {{
+  for f in "$1"/*; do
+    [ -f "$f" ] || continue
+    n=${{f##*/}}
+    case "$n" in covmeta.*) continue;; esac
+    [ -e "$data/$n" ] && n="${{1##*/}}.$n"
+    mv "$f" "$data/$n" || return 1
+  done
+  rm -rf "$1"
+}}
+mkdir -p "$stage" || fail "cannot make $stage"
+# The stage folder of a snapshot that stopped: its files go back when its
+# archive is not out.
+for d in $(ls "$stages" | grep -E '^[0-9]+$'); do
+  [ "$d" = "$seq" ] && continue
+  if [ -e "$out/$d.tar.gz" ]; then
+    mv "$stages/$d" "$stages/$d.published"
+  else
+    back "$stages/$d" || fail "cannot put back the data of $stages/$d"
+  fi
+done
+rm -rf "$stages"/*.published 2>/dev/null
+# The raw files that are there now go into the archive. A file that a worker
+# writes from now on stays in the data folder, for the next snapshot.
+for f in "$data"/covcounters.* "$data"/*.profraw; do
+  [ -f "$f" ] || continue
+  mv "$f" "$stage/" || {{ back "$stage"; fail "cannot move $f"; }}
+done
+cp "$data"/covmeta.* "$stage/" 2>/dev/null
+{{ (cd "$stage" && tar -czf "$tmp" .) 2>/dev/null && tar -tzf "$tmp" > /dev/null 2>&1 && mv "$tmp" "$out/$seq.tar.gz"; }} || {{ rm -f "$tmp"; back "$stage"; fail "cannot archive $data"; }}
+# In the archive: no snapshot reads the stage folder again, even when it
+# cannot be removed.
+mv "$stage" "$stage.published" && rm -rf "$stage.published"
+"#
         ),
     };
+    // The JSON string of the path of each archive, but its file name and its
+    // closing quote.
+    let prefix = serde_json::to_string(&format!("{state}/{OUT}/")).unwrap_or_default();
+    let prefix = shell_quote(prefix.strip_suffix('"').unwrap_or_default());
     let archive = format!(
-        r#"out="{state}/{OUT}"
-mkdir -p "$out" || {{ echo "{FAILED}: cannot make $out" >&2; exit 3; }}
+        r#"fail() {{ echo "{FAILED}: $1" >&2; exit 3; }}
+out="{state}/{OUT}"
+mkdir -p "$out" || fail "cannot make $out"
 seq=$(( $(cat "$out/seq" 2>/dev/null || echo 0) + 1 ))
-echo $seq > "$out/seq" || {{ echo "{FAILED}: cannot write $out/seq" >&2; exit 3; }}
-tmp="$out/$seq.tmp"
-{{ {pack} && [ -s "$tmp" ] && mv "$tmp" "$out/$seq.{kind}"; }} || {{ rm -f "$tmp"; echo "{FAILED}: {why}" >&2; exit 3; }}
-{clean}list=''
+echo $seq > "$out/seq" || fail "cannot write $out/seq"
+{pack}list=''
+prefix={prefix}
 for f in $(ls "$out" | grep -E '^[0-9]+\.(json|tar\.gz)$' | sort -n); do
-  size=$(wc -c < "$out/$f") && sum=$(sha256sum "$out/$f") || {{ echo "{FAILED}: cannot read $out/$f" >&2; exit 3; }}
-  item=$(printf '{{"seq":%s,"path":"%s","size":%s,"sha256":"%s"}}' "${{f%%.*}}" "$out/$f" $size "${{sum%% *}}")
+  # From stdin: sha256sum puts a `\` before the sum of a name with a `\`.
+  size=$(wc -c < "$out/$f") && sum=$(sha256sum < "$out/$f") || fail "cannot read $out/$f"
+  item=$(printf '{{"seq":%s,"path":%s%s","size":%s,"sha256":"%s"}}' "${{f%%.*}}" "$prefix" "$f" $size "${{sum%% *}}")
   list="$list${{list:+,}}$item"
 done
 printf '{{"archives":[%s]}}\n' "$list""#
     );
     signal_and_wait + &archive
+}
+
+/// `text` in single quotes, for sh.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// The failure line of the output of a [`snapshot_command`], when it failed.
@@ -226,9 +275,9 @@ pub fn read_manifest(output: &str) -> Option<Manifest> {
 /// `path` from `offset`, `len` of them at most. It fails with exit 3 when the
 /// file is not there.
 pub fn read_command(path: &str, offset: u64, len: u64) -> String {
-    let quoted = path.replace('\'', "'\\''");
+    let quoted = shell_quote(path);
     format!(
-        "f='{quoted}'\n\
+        "f={quoted}\n\
          [ -f \"$f\" ] || {{ echo \"iii-fx-coverage: read failed: no file $f\" >&2; exit 3; }}\n\
          tail -c +{} \"$f\" | head -c {len} | base64 -w0",
         offset + 1
@@ -415,17 +464,14 @@ mod tests {
         }
         assert!(command(Tool::V8).contains(
             "node /run/.iii-fx/coverage-summary.cjs /run/.iii-fx/coverage /work \
-             /run/.iii-fx/coverage-state.json > \"$tmp\""
+             /run/.iii-fx/coverage-state.json \"$out/$seq.json\""
         ));
-        assert!(
-            command(Tool::CoveragePy)
-                .contains("python /run/.iii-fx/coverage_summary.py /run/.iii-fx /work > \"$tmp\"")
-        );
+        assert!(command(Tool::CoveragePy).contains(
+            "python /run/.iii-fx/coverage_summary.py /run/.iii-fx /work \"$out/$seq.json\""
+        ));
         assert_eq!(command(Tool::GoCover), command(Tool::Llvm));
-        assert!(
-            command(Tool::GoCover)
-                .contains("(cd \"/run/.iii-fx/coverage\" && rm -f covcounters.* *.profraw)")
-        );
+        assert!(command(Tool::GoCover).contains("data=\"/run/.iii-fx/coverage\"\n"));
+        assert!(command(Tool::GoCover).contains("prefix='\"/run/.iii-fx/coverage-out/'\n"));
         for tool in [Tool::V8, Tool::CoveragePy, Tool::GoCover, Tool::Llvm] {
             assert!(command(tool).ends_with("printf '{\"archives\":[%s]}\\n' \"$list\""));
         }
@@ -491,11 +537,19 @@ mod tests {
 
     #[cfg(unix)]
     fn run_sh(text: &str) -> (Option<i32>, String, String) {
-        let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(text)
-            .output()
-            .unwrap();
+        run_sh_with(text, None)
+    }
+
+    /// Runs `text` with `bin` first on PATH, when given.
+    #[cfg(unix)]
+    fn run_sh_with(text: &str, bin: Option<&std::path::Path>) -> (Option<i32>, String, String) {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(text);
+        if let Some(bin) = bin {
+            let path = std::env::var("PATH").unwrap_or_default();
+            command.env("PATH", format!("{}:{path}", bin.display()));
+        }
+        let out = command.output().unwrap();
         (
             out.status.code(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -505,8 +559,173 @@ mod tests {
 
     #[cfg(unix)]
     fn go_snapshot(pids: &std::path::Path) -> (Option<i32>, String, String) {
+        go_snapshot_with(pids, None)
+    }
+
+    #[cfg(unix)]
+    fn go_snapshot_with(
+        pids: &std::path::Path,
+        bin: Option<&std::path::Path>,
+    ) -> (Option<i32>, String, String) {
         let state = pids.parent().unwrap().display().to_string();
-        run_sh(&snapshot_command(Tool::GoCover, &state, "/work"))
+        run_sh_with(&snapshot_command(Tool::GoCover, &state, "/work"), bin)
+    }
+
+    /// A good Go snapshot: the files of its newest archive, `(name, text)`.
+    #[cfg(unix)]
+    fn newest_files(
+        pids: &std::path::Path,
+        bin: Option<&std::path::Path>,
+    ) -> Vec<(String, String)> {
+        let (code, out, err) = go_snapshot_with(pids, bin);
+        assert_eq!(code, Some(0), "{err}");
+        let manifest = read_manifest(&out).unwrap_or_else(|| panic!("{out}"));
+        let mut files = files_of(&std::fs::read(&manifest.archives.last().unwrap().path).unwrap());
+        files.retain(|(name, _)| name != "./");
+        files.sort();
+        files
+    }
+
+    fn file(name: &str, text: &str) -> (String, String) {
+        (format!("./{name}"), text.to_string())
+    }
+
+    /// A worker writes a counters file while tar reads the stage folder: the
+    /// file stays in the data folder, and the next archive has it.
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_keeps_a_file_written_while_it_archives() {
+        let (dir, pids, data) = go_state();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let (_, real, _) = run_sh("command -v tar");
+        script(
+            &bin.join("tar"),
+            &format!(
+                "case \"$1\" in -czf) echo late > {}/covcounters.late;; esac\nexec {} \"$@\"\n",
+                data.display(),
+                real.trim()
+            ),
+        );
+        let first = newest_files(&pids, Some(&bin));
+        assert_eq!(
+            first,
+            [file("covcounters.x", "counters"), file("covmeta.x", "meta")]
+        );
+        assert!(data.join("covcounters.late").exists());
+        let second = newest_files(&pids, None);
+        assert_eq!(
+            second,
+            [
+                file("covcounters.late", "late\n"),
+                file("covmeta.x", "meta")
+            ]
+        );
+    }
+
+    /// The stage folder of an archive cannot be removed: no later snapshot
+    /// reads its files again.
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_reads_a_stage_folder_once() {
+        let (dir, pids, data) = go_state();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let (_, real, _) = run_sh("command -v rm");
+        script(
+            &bin.join("rm"),
+            &format!(
+                "case \"$*\" in *.published*) echo 'rm: busy' >&2; exit 1;; esac\nexec {} \"$@\"\n",
+                real.trim()
+            ),
+        );
+        let first = newest_files(&pids, Some(&bin));
+        assert!(
+            first.contains(&file("covcounters.x", "counters")),
+            "{first:?}"
+        );
+        let stages = dir.path().join(STAGE);
+        assert!(stages.join("1.published/covcounters.x").exists());
+        std::fs::write(data.join("covcounters.y"), "more").unwrap();
+        let second = newest_files(&pids, Some(&bin));
+        assert_eq!(
+            second,
+            [file("covcounters.y", "more"), file("covmeta.x", "meta")]
+        );
+    }
+
+    /// A snapshot stopped after its archive was out, before it removed its
+    /// stage folder: the next snapshot does not read the folder again.
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_reads_no_stage_folder_whose_archive_is_out() {
+        let (dir, pids, data) = go_state();
+        let first = newest_files(&pids, None);
+        assert!(
+            first.contains(&file("covcounters.x", "counters")),
+            "{first:?}"
+        );
+        let stopped = dir.path().join(STAGE).join("1");
+        std::fs::create_dir_all(&stopped).unwrap();
+        std::fs::write(stopped.join("covcounters.x"), "counters").unwrap();
+        std::fs::write(data.join("covcounters.y"), "more").unwrap();
+        let second = newest_files(&pids, None);
+        assert_eq!(
+            second,
+            [file("covcounters.y", "more"), file("covmeta.x", "meta")]
+        );
+        assert!(!stopped.exists());
+        assert!(!dir.path().join(STAGE).join("1.published").exists());
+    }
+
+    /// A snapshot stopped after it moved the raw files into its stage folder:
+    /// the next snapshot has them. A raw profile with the name of a newer one
+    /// takes the number of its stage folder.
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_puts_back_the_files_of_a_stopped_snapshot() {
+        let (dir, pids, data) = go_state();
+        let stopped = dir.path().join(STAGE).join("7");
+        std::fs::create_dir_all(&stopped).unwrap();
+        std::fs::write(stopped.join("worker.profraw"), "old").unwrap();
+        std::fs::write(stopped.join("covcounters.z"), "z").unwrap();
+        std::fs::write(stopped.join("covmeta.x"), "meta").unwrap();
+        std::fs::write(data.join("worker.profraw"), "new").unwrap();
+        let files = newest_files(&pids, None);
+        assert_eq!(
+            files,
+            [
+                file("7.worker.profraw", "old"),
+                file("covcounters.x", "counters"),
+                file("covcounters.z", "z"),
+                file("covmeta.x", "meta"),
+                file("worker.profraw", "new"),
+            ]
+        );
+        assert!(!stopped.exists());
+    }
+
+    /// The manifest has each path as a JSON string: a state folder with a
+    /// backslash.
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_manifest_paths_are_json_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("a\\b");
+        std::fs::create_dir_all(state.join(DATA)).unwrap();
+        std::fs::create_dir_all(state.join(PIDS)).unwrap();
+        std::fs::write(state.join(DATA).join("covcounters.x"), "c").unwrap();
+        let (code, out, err) = go_snapshot(&state.join(PIDS));
+        assert_eq!(code, Some(0), "{err}");
+        let manifest = read_manifest(&out).unwrap_or_else(|| panic!("{out}"));
+        let archive = &manifest.archives[0];
+        assert_eq!(archive.path, format!("{}/{OUT}/1.tar.gz", state.display()));
+        let bytes = std::fs::read(&archive.path).unwrap();
+        use sha2::Digest;
+        assert_eq!(
+            archive.sha256,
+            format!("{:x}", sha2::Sha256::digest(&bytes))
+        );
     }
 
     #[cfg(unix)]
@@ -589,7 +808,10 @@ mod tests {
         assert_eq!(code, Some(3), "{out}{err}");
         assert!(err.contains("cannot archive"), "{err}");
         assert_eq!(out, "");
-        assert!(data.join("covcounters.x").exists());
+        // The raw files are back in the data folder, and no stage folder is left.
+        assert!(data.join("covcounters.x").exists() && unreadable.exists());
+        let stages = pids.parent().unwrap().join(STAGE);
+        assert_eq!(std::fs::read_dir(&stages).unwrap().count(), 0);
         let out_dir = pids.parent().unwrap().join(OUT);
         let left: Vec<_> = std::fs::read_dir(&out_dir)
             .unwrap()

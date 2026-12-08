@@ -1,21 +1,37 @@
-import json, os, subprocess, sys
-state, root = sys.argv[1], sys.argv[2]
+import json, os, subprocess, sys, tokenize
+state, root, archive = sys.argv[1], sys.argv[2], sys.argv[3]
+# A context is the time between two snapshots. `last` is each context that no
+# summary printed yet: after a snapshot that failed, it covers that one too.
+printed_file = f"{state}/coverage-contexts.json"
+next_file = printed_file + ".next"
+# A summary writes its archive (a temp file, then a rename), then commits its
+# state. One that stopped after it wrote the `.next` state: when its archive is
+# out (no temp file), its commit ends here; else both go, and the same
+# contexts are read again.
+if os.path.exists(next_file):
+    with open(next_file) as f:
+        earlier = json.load(f)
+    if os.path.exists(earlier["archive"] + ".tmp"):
+        os.remove(earlier["archive"] + ".tmp")
+        os.remove(next_file)
+    else:
+        os.replace(next_file, printed_file)
 # -i: a source file that is gone is left out of the JSON, with a warning on
 # stderr, and does not fail each later summary.
 subprocess.run([sys.executable, "-m", "coverage", "json", "--data-file", f"{state}/coverage.data",
                 "--show-contexts", "-o", f"{state}/coverage.json", "-q", "-i"], cwd=root, check=True)
-# A context is the time between two snapshots. `last` is each context that no
-# summary printed yet: after a snapshot that failed, it covers that one too.
-printed_file = f"{state}/coverage-contexts.json"
-printed = set(json.load(open(printed_file))) if os.path.exists(printed_file) else set()
+printed = set(json.load(open(printed_file))["printed"]) if os.path.exists(printed_file) else set()
 files = json.load(open(f"{state}/coverage.json"))["files"]
 new = {c for data in files.values() for contexts in data.get("contexts", {}).values() for c in contexts} - printed
 result = {"last": {}, "total": {}}
 for file, data in files.items():
+    # The text in the encoding that the file declares: a coding line or a BOM.
     try:
-        text = open(os.path.join(root, file)).read().split("\n")
-    except OSError:
-        text = []
+        with tokenize.open(os.path.join(root, file)) as source:
+            text = source.read().split("\n")
+    except (OSError, SyntaxError, UnicodeDecodeError) as error:
+        print(f"iii-fx-coverage: note: {file} is left out: {error}", file=sys.stderr)
+        continue
     executed, missing = set(data["executed_lines"]), set(data["missing_lines"])
     partly = sorted({a for a, b in data.get("missing_branches", []) if a in executed})
     line = lambda n: text[n - 1].strip() if 0 < n <= len(text) else ""
@@ -26,7 +42,24 @@ for file, data in files.items():
         "partly": [[n, line(n)] for n in partly],
         "not_run": [[n, line(n)] for n in sorted(missing)],
     }
-with open(printed_file + ".tmp", "w") as out:
-    json.dump(sorted(printed | new), out)
-os.replace(printed_file + ".tmp", printed_file)
-print(json.dumps(result))
+try:
+    with open(archive + ".tmp", "w") as out:
+        out.write(json.dumps(result) + "\n")
+    with open(next_file + ".tmp", "w") as out:
+        json.dump({"archive": archive, "printed": sorted(printed | new)}, out)
+    os.replace(next_file + ".tmp", next_file)
+    os.replace(archive + ".tmp", archive)
+except OSError as error:
+    # Not out: the next summary reads the same contexts again.
+    for name in (next_file + ".tmp", next_file, archive + ".tmp"):
+        try:
+            os.remove(name)
+        except OSError:
+            pass
+    print(f"iii-fx-coverage: snapshot failed: cannot write the archive {archive}: {error}", file=sys.stderr)
+    sys.exit(3)
+try:
+    os.replace(next_file, printed_file)
+except OSError as error:
+    # The archive is out: the next summary ends the commit.
+    print(f"iii-fx-coverage: note: the state is not committed yet: {error}", file=sys.stderr)

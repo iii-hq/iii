@@ -28,8 +28,10 @@
 //!        │◀── <pid>.ack ───────────┤  (reset them only when they are on disk)
 //!        │◀── <pid>.fail, or no answer in 5 s: exit 3, "iii-fx-coverage: snapshot failed: ..."
 //!        ├─ V8, coverage.py: the summary JSON ──▶ <state>/coverage-out/<seq>.json
-//!        ├─ Go, LLVM: tar.gz of the raw data ───▶ <state>/coverage-out/<seq>.tar.gz
-//!        │                                        (raw data removed when tar reads it)
+//!        │     (<seq>.json.tmp, rename, then the summary commits its state)
+//!        ├─ Go, LLVM: raw files ─mv─▶ <state>/coverage-stage/<seq>
+//!        │     tar.gz of it ─────────▶ <state>/coverage-out/<seq>.tar.gz
+//!        │     (then the stage folder goes; on a failure its files go back)
 //!        └─ stdout: Manifest {archives: [{seq, path, size, sha256}]}, each archive there
 //!
 //!  host: read_manifest ─▶ read each archive with seq > taken()
@@ -48,7 +50,26 @@
 //! so one that the host could not read, or read cut, is in the next manifest
 //! again: the host reads it then, and its next snapshot covers both calls. On
 //! the host, data that the tool accepts stays pending until a good snapshot.
-//! Only data that the tool rejects is left out, with a note.
+//! Only data that the tool rejects is left out, with a note. When the host
+//! cannot read an archive (a write fails, a tool does not start or a signal
+//! stops it), [`HostCoverage::taken`] stays before it: it is read again.
+//!
+//! In the VM, each step can stop at any point:
+//!
+//! - A summary of V8 or coverage.py writes its archive and its next state to
+//!   temp files, renames the state to `<state file>.next`, puts the archive
+//!   out (a rename), and commits the state (a rename). The next summary starts
+//!   with a `.next` file that is left: when the temp file of its archive is
+//!   there, the archive is not out, and both go (the same data is read
+//!   again); else the archive is out, and the commit ends (the data is not
+//!   given twice). A summary that cannot put out its archive fails, and
+//!   removes the two.
+//! - A Go or LLVM snapshot moves the raw files into a stage folder, then
+//!   archives that folder: a file that a worker writes after the move (Go and
+//!   LLVM write at exit too) stays for the next snapshot. A stage folder whose
+//!   archive is out is never read again, even when it cannot be removed. One
+//!   without an archive (a failure, or a snapshot that stopped) goes back to
+//!   the data folder for the next snapshot.
 //!
 //! The transfer is the caller's. The sandbox contract has two ways to read a
 //! file of the VM: `sandbox::fs::read`, whose `content` channel streams the
@@ -93,6 +114,9 @@ pub const V8_STATE: &str = "coverage-state.json";
 /// The folder of the archives, under the state folder: `<seq>.json` or
 /// `<seq>.tar.gz`, and `seq`, the number of the last one.
 pub const OUT: &str = "coverage-out";
+/// The stage folders of the Go and LLVM raw data, under the state folder: a
+/// snapshot moves the raw files into `<seq>`, then archives that folder.
+pub const STAGE: &str = "coverage-stage";
 
 /// The coverage tool of a language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

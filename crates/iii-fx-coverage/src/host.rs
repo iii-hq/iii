@@ -124,9 +124,12 @@ impl HostCoverage {
     /// manifest has them again. After `add`, a [`crate::confirm_command`] of
     /// [`HostCoverage::taken`] removes the archives that it took.
     ///
-    /// Data that the tool of the language rejects is left out, with a note.
-    /// Data that it accepts, and that a later step fails on, stays pending:
-    /// the `last` of the next good snapshot has it.
+    /// Data that the tool of the language rejects (it ran, and exited with an
+    /// error) is left out, with a note, and taken. When the host cannot read
+    /// an archive (a write fails, or a tool does not start or a signal stops
+    /// it), it is not taken: `add` stops there, as at a bad read. Data that
+    /// the tool accepts, and that a later step fails on, stays pending: the
+    /// `last` of the next good snapshot has it.
     pub fn add(&mut self, archives: &[(Archive, Vec<u8>)]) -> Option<Snapshot> {
         self.note = None;
         let mut notes = Vec::new();
@@ -143,9 +146,20 @@ impl HostCoverage {
                 stopped = true;
                 break;
             }
-            self.taken = archive.seq;
-            if let Err(note) = self.take(archive.seq, bytes) {
-                notes.push(note);
+            match self.take(archive.seq, bytes) {
+                Ok(()) => self.taken = archive.seq,
+                Err(Failure::Rejected(note)) => {
+                    self.taken = archive.seq;
+                    notes.push(note);
+                }
+                Err(Failure::Host(note)) => {
+                    notes.push(format!(
+                        "archive {}: {note}; it stays in the VM for the next snapshot",
+                        archive.seq
+                    ));
+                    stopped = true;
+                    break;
+                }
             }
         }
         let pending = !self.pending.is_empty() || self.summaries.is_some();
@@ -185,12 +199,12 @@ impl HostCoverage {
         read_source(&self.folder, file)
     }
 
-    /// Takes the data of one archive: pending, or an error when the tool
-    /// rejects it.
-    fn take(&mut self, seq: u64, bytes: &[u8]) -> Result<(), String> {
+    /// Takes the data of one archive into `pending` (or `summaries`).
+    fn take(&mut self, seq: u64, bytes: &[u8]) -> Result<(), Failure> {
         if matches!(self.tool, Tool::V8 | Tool::CoveragePy) {
-            let summary: Snapshot = serde_json::from_slice(bytes)
-                .map_err(|error| format!("archive {seq}: no summary JSON: {error}"))?;
+            let summary: Snapshot = serde_json::from_slice(bytes).map_err(|error| {
+                Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"))
+            })?;
             self.summaries = Some(match self.summaries.take() {
                 None => summary,
                 Some(mut all) => {
@@ -207,32 +221,45 @@ impl HostCoverage {
             return Ok(());
         }
         let folder = self.dir.join(format!("s{seq}"));
-        unpack(bytes, &folder).map_err(|error| format!("archive {seq}: {error:#}"))?;
-        match self.tool {
-            Tool::GoCover => {
-                // The counters of the archive are read alone first. A folder
-                // that covdata rejects stays out: every later read would fail
-                // with it.
-                self.textfmt(std::slice::from_ref(&folder), &folder.join("profile.txt"))?;
-            }
-            _ => {
-                let raw = folder.join("worker.profraw");
-                if !raw.exists() {
-                    return Err(format!("archive {seq} has no worker.profraw"));
-                }
-                // The raw profile merged alone first. One that LLVM rejects
-                // stays out of the totals: every later total would fail with it.
-                if let Err(error) =
-                    self.merge(std::slice::from_ref(&raw), &folder.join("last.profdata"))
-                {
-                    return Err(format!(
-                        "archive {seq}: its raw profile is left out: {error:#}"
-                    ));
-                }
-                self.raws.push(raw);
-            }
+        let taken = self.take_raw(seq, bytes, &folder);
+        if let Err(Failure::Host(_)) = taken {
+            // Nothing of it stays on the host: the next `add` unpacks it again.
+            let _ = fs::remove_dir_all(&folder);
         }
-        self.pending.push(folder);
+        taken
+    }
+
+    /// Unpacks the raw data of an archive into `folder`, and checks it with
+    /// the tool of the language.
+    fn take_raw(&mut self, seq: u64, bytes: &[u8], folder: &Path) -> Result<(), Failure> {
+        unpack(bytes, folder)
+            .map_err(|failure| failure.map(|note| format!("archive {seq}: {note}")))?;
+        if self.tool == Tool::GoCover {
+            // The counters of the archive are read alone first. A folder
+            // that covdata rejects stays out: every later read would fail
+            // with it.
+            self.textfmt(
+                std::slice::from_ref(&folder.to_path_buf()),
+                &folder.join("profile.txt"),
+            )?;
+            self.pending.push(folder.to_path_buf());
+            return Ok(());
+        }
+        let raws = raw_profiles(folder)
+            .map_err(|error| Failure::Host(format!("cannot list {}: {error}", folder.display())))?;
+        if raws.is_empty() {
+            return Err(Failure::Rejected(format!(
+                "archive {seq} has no raw profile"
+            )));
+        }
+        // The raw profiles merged alone first. One that LLVM rejects stays
+        // out of the totals: every later total would fail with it.
+        self.merge(&raws, &folder.join("last.profdata"))
+            .map_err(|failure| {
+                failure.map(|note| format!("archive {seq}: its raw profile is left out: {note}"))
+            })?;
+        self.raws.extend(raws.iter().cloned());
+        self.pending.extend(raws);
         Ok(())
     }
 
@@ -244,7 +271,8 @@ impl HostCoverage {
         if self.pending.len() > 1 || !profile.exists() {
             profile = newest.join("pending.txt");
             let _ = fs::remove_file(&profile);
-            self.textfmt(&self.pending, &profile)?;
+            self.textfmt(&self.pending, &profile)
+                .map_err(Failure::into_note)?;
         }
         let Ok(bytes) = fs::read(&profile) else {
             return Err(format!("go tool covdata wrote no {}", profile.display()));
@@ -257,8 +285,8 @@ impl HostCoverage {
     }
 
     /// `go tool covdata textfmt` of the counters in `folders` (their sum) into
-    /// `profile`, or the note of its failure.
-    fn textfmt(&self, folders: &[PathBuf], profile: &Path) -> Result<(), String> {
+    /// `profile`.
+    fn textfmt(&self, folders: &[PathBuf], profile: &Path) -> Result<(), Failure> {
         let folders: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
         let done = Command::new(&self.program)
             .arg("tool")
@@ -267,36 +295,41 @@ impl HostCoverage {
             .arg(format!("-i={}", folders.join(",")))
             .arg(format!("-o={}", profile.display()))
             .output();
-        let stderr = match done {
-            Ok(out) if out.status.success() => return Ok(()),
-            Ok(out) => String::from_utf8_lossy(&out.stderr).into_owned(),
-            Err(error) => error.to_string(),
-        };
+        let out = done.map_err(|error| Failure::Host(format!("cannot run go: {error}")))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if out.status.code().is_none() {
+            return Err(Failure::Host(
+                "a signal stopped go tool covdata".to_string(),
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
         let short: String = py_strip(&stderr).chars().take(60).collect();
-        Err(format!("go tool covdata failed: {short}"))
+        Err(Failure::Rejected(format!(
+            "go tool covdata failed: {short}"
+        )))
     }
 
     /// The LLVM snapshot of the pending raws.
     fn llvm(&mut self) -> Result<Snapshot, String> {
-        let newest = self.pending.last().cloned().unwrap_or_default();
-        let (last, total) = self
-            .last_and_total(&newest)
-            .map_err(|error| format!("{error:#}"))?;
+        let newest = self
+            .pending
+            .last()
+            .and_then(|raw| raw.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let (last, total) = self.last_and_total(&newest).map_err(Failure::into_note)?;
         self.pending.clear();
         Ok(result(&last, &total, |file| self.source(file)))
     }
 
     /// The lines of `last` (the pending raws: the `last.profdata` of the newest
-    /// has its raw alone) and of the total since the start.
-    fn last_and_total(&self, newest: &Path) -> Result<(Lines, Lines)> {
+    /// folder has its raws alone) and of the total since the start.
+    fn last_and_total(&self, newest: &Path) -> Result<(Lines, Lines), Failure> {
         let last_data = newest.join("last.profdata");
-        if self.pending.len() > 1 {
-            let raws: Vec<PathBuf> = self
-                .pending
-                .iter()
-                .map(|folder| folder.join("worker.profraw"))
-                .collect();
-            self.merge(&raws, &last_data)?;
+        if self.pending.iter().any(|raw| raw.parent() != Some(newest)) {
+            self.merge(&self.pending, &last_data)?;
         }
         let last = self.export(&last_data)?;
         let total_data = newest.join("total.profdata");
@@ -305,34 +338,88 @@ impl HostCoverage {
     }
 
     /// `llvm-profdata merge` of `raws` into `data`.
-    fn merge(&self, raws: &[PathBuf], data: &Path) -> Result<()> {
-        let out = Command::new(self.program.join("llvm-profdata"))
+    fn merge(&self, raws: &[PathBuf], data: &Path) -> Result<(), Failure> {
+        let mut command = Command::new(self.program.join("llvm-profdata"));
+        command
             .args(["merge", "-sparse"])
             .args(raws)
             .arg("-o")
-            .arg(data)
-            .output()
-            .context("cannot run llvm-profdata")?;
-        if !out.status.success() {
-            bail!("llvm-profdata merge failed: {}", short(&out.stderr));
-        }
-        Ok(())
+            .arg(data);
+        run_tool(&mut command, "llvm-profdata", "merge").map(drop)
     }
 
     /// The lines of the worker's files in the `llvm-cov export` of `data`.
-    fn export(&self, data: &Path) -> Result<Lines> {
-        let binary = self.binary.as_ref().context("no binary to export")?;
-        let out = Command::new(self.program.join("llvm-cov"))
+    fn export(&self, data: &Path) -> Result<Lines, Failure> {
+        let binary = self
+            .binary
+            .as_ref()
+            .ok_or_else(|| Failure::Host("no binary to export".to_string()))?;
+        let mut command = Command::new(self.program.join("llvm-cov"));
+        command
             .args(["export", "-format=text"])
             .arg(format!("-instr-profile={}", data.display()))
-            .arg(binary)
-            .output()
-            .context("cannot run llvm-cov")?;
-        if !out.status.success() {
-            bail!("llvm-cov export failed: {}", short(&out.stderr));
-        }
-        llvm_lines(&String::from_utf8_lossy(&out.stdout), &self.folder)
+            .arg(binary);
+        let stdout = run_tool(&mut command, "llvm-cov", "export")?;
+        llvm_lines(&String::from_utf8_lossy(&stdout), &self.folder)
+            .map_err(|error| Failure::Rejected(format!("{error:#}")))
     }
+}
+
+/// Why the host did not take the data of an archive.
+#[derive(Debug)]
+enum Failure {
+    /// The tool of the language ran and rejected it: it is left out.
+    Rejected(String),
+    /// The host could not read it: a file it could not write, or a tool that
+    /// did not start or that a signal stopped. It stays for a retry.
+    Host(String),
+}
+
+impl Failure {
+    fn map(self, f: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Failure::Rejected(note) => Failure::Rejected(f(note)),
+            Failure::Host(note) => Failure::Host(f(note)),
+        }
+    }
+
+    fn into_note(self) -> String {
+        match self {
+            Failure::Rejected(note) | Failure::Host(note) => note,
+        }
+    }
+}
+
+/// Runs `<tool> <step> ...`: its stdout, or a failure. A tool that does not
+/// start, or that a signal stops, is a failure of the host; one that exits
+/// with an error rejects its input.
+fn run_tool(command: &mut Command, tool: &str, step: &str) -> Result<Vec<u8>, Failure> {
+    let out = command
+        .output()
+        .map_err(|error| Failure::Host(format!("cannot run {tool}: {error}")))?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let stderr = short(&out.stderr);
+    if out.status.code().is_none() {
+        return Err(Failure::Host(format!(
+            "a signal stopped {tool} {step}: {stderr}"
+        )));
+    }
+    Err(Failure::Rejected(format!("{tool} {step} failed: {stderr}")))
+}
+
+/// The raw LLVM profiles of a folder, sorted.
+fn raw_profiles(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut raws = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "profraw") && path.is_file() {
+            raws.push(path);
+        }
+    }
+    raws.sort();
+    Ok(raws)
 }
 
 /// The size and the sha256 of the bytes are the ones of the manifest.
@@ -371,15 +458,36 @@ fn read_source(folder: &Path, file: &str) -> Vec<String> {
 }
 
 /// Unpacks the tar.gz of an archive into `folder`: the files and the folders
-/// only, inside `folder`.
-fn unpack(bytes: &[u8], folder: &Path) -> Result<()> {
-    fs::create_dir(folder).with_context(|| format!("cannot make {}", folder.display()))?;
-    let reader: Box<dyn Read + '_> = if bytes.starts_with(&[0x1f, 0x8b]) {
-        Box::new(flate2::read::GzDecoder::new(bytes))
-    } else {
-        Box::new(bytes)
+/// only, inside `folder`. It reads the whole archive in memory first: a tar.gz
+/// that does not read is rejected. Then a failure is the host's.
+fn unpack(bytes: &[u8], folder: &Path) -> Result<(), Failure> {
+    let reader = || -> Box<dyn Read + '_> {
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            Box::new(flate2::read::GzDecoder::new(bytes))
+        } else {
+            Box::new(bytes)
+        }
     };
-    let mut tar = tar::Archive::new(reader);
+    read_all(tar::Archive::new(reader()))
+        .map_err(|error| Failure::Rejected(format!("its tar.gz does not read: {error}")))?;
+    write_all(tar::Archive::new(reader()), folder).map_err(|error| {
+        Failure::Host(format!("cannot unpack it in {}: {error}", folder.display()))
+    })
+}
+
+fn read_all(mut tar: tar::Archive<Box<dyn Read + '_>>) -> std::io::Result<()> {
+    for entry in tar.entries()? {
+        std::io::copy(&mut entry?, &mut std::io::sink())?;
+    }
+    Ok(())
+}
+
+fn write_all(mut tar: tar::Archive<Box<dyn Read + '_>>, folder: &Path) -> std::io::Result<()> {
+    // What an earlier, stopped unpack left.
+    if folder.exists() {
+        fs::remove_dir_all(folder)?;
+    }
+    fs::create_dir_all(folder)?;
     for entry in tar.entries()? {
         let mut entry = entry?;
         let kind = entry.header().entry_type();
@@ -433,14 +541,23 @@ pub fn go_lines(profile: &str, module: &str, totals: &mut GoTotals) -> (Lines, L
 
 /// The module path of a go.mod, as Go reads it: `module <path>`, the path
 /// bare or as a quoted Go string, or in a block `module (` newline `<path>`
-/// newline `)`. `//` starts a comment. `None` when there is no module line or
-/// Go would refuse it.
+/// newline `)`. Only a top-level directive counts: an entry `module` in the
+/// block of another directive (`replace (` newline `module => ./x`) is not
+/// it. `//` starts a comment. `None` when there is no module line or Go would
+/// refuse it.
 fn go_module(go_mod: &str) -> Option<String> {
     let mut lines = go_mod
         .lines()
         .map(|line| line.split_once("//").map_or(line, |(code, _)| code).trim());
+    let mut in_block = false;
     while let Some(line) = lines.next() {
+        if in_block {
+            in_block = line != ")";
+            continue;
+        }
         let Some(rest) = line.strip_prefix("module") else {
+            // The block of another directive: `require (`, `replace (`, ...
+            in_block = line.ends_with('(');
             continue;
         };
         let rest = match rest.chars().next() {
@@ -650,6 +767,12 @@ mod tests {
             "module (\n\texample.com/w\n)\n",
             "module(\n\texample.com/w\n)\n",
             "module (\n\n\t// c\n\t\"example.com/w\" // c\n)\n",
+            // An entry `module` in the block of another directive.
+            "go 1.24\n\nreplace (\n\tmodule => ./other\n)\n\nmodule example.com/w\n",
+            "require (\n\tmodule v1.0.0\n)\nmodule example.com/w\n",
+            "tool(\n\tmodule\n)\nmodule example.com/w\n",
+            "module example.com/w\nreplace (\n\tmodule v1.0.0 => ./other\n)\n",
+            "replace module => ./other\nmodule example.com/w\n",
         ] {
             assert_eq!(go_module(go_mod), w, "{go_mod:?}");
         }
@@ -861,8 +984,28 @@ mod tests {
         );
         // No raw data: no snapshot, and the totals stay.
         assert_eq!(host.add(&next(&host, &[("./other", b"x")])), None);
-        assert_eq!(host.note(), Some("archive 3 has no worker.profraw"));
+        assert_eq!(host.note(), Some("archive 3 has no raw profile"));
+        assert_eq!(host.taken(), 3);
         assert_eq!(host.raws.len(), 2);
+        // Two raw profiles in one archive (the VM put one back next to a
+        // newer one): both are in `last` and in the total.
+        let log_file = work.path().join("log");
+        let before = fs::read_to_string(&log_file).unwrap().len();
+        let both = [
+            ("./7.worker.profraw", b"old".as_slice()),
+            ("./worker.profraw", b"new".as_slice()),
+        ];
+        assert!(host.add(&next(&host, &both)).is_some(), "{:?}", host.note());
+        let s4 = |name: &str| format!("{}/s4/{name}", data.display());
+        let (old, new) = (s4("7.worker.profraw"), s4("worker.profraw"));
+        assert_eq!(
+            fs::read_to_string(&log_file).unwrap()[before..],
+            format!(
+                "{old}\n{new}\nmerge\n{}\n{}\n{old}\n{new}\nmerge\n",
+                raw(1),
+                raw(2)
+            )
+        );
     }
 
     /// Fake LLVM tools: llvm-profdata logs its raws, rejects a raw that says
@@ -1066,6 +1209,108 @@ mod tests {
         assert_eq!(second.last["main.go"], [3, 4, 5]);
         assert_eq!(second.total["main.go"].ran, 2);
         assert_eq!(host.go_totals.values().copied().collect::<Vec<_>>(), [2]);
+    }
+
+    /// The host cannot read an archive: a tool does not start, a signal stops
+    /// it, or the folder of the archive cannot be made. The archive
+    /// is not taken, nothing of it stays on the host, and the same archive is
+    /// read again with success.
+    #[cfg(unix)]
+    #[test]
+    fn add_keeps_an_archive_that_the_host_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("worker");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("main.go"), "package main\n\nfunc main() {\n}\n").unwrap();
+        let data = work.path().join("data");
+        let mut host = HostCoverage::from_parts(
+            Tool::GoCover,
+            &folder,
+            &data,
+            None,
+            work.path().join("no-go"),
+            "m".to_string(),
+        )
+        .unwrap();
+        let archives = next(&host, &[("./covcounters.x", b"3.13,4.2 1 1")]);
+        assert_eq!(host.add(&archives), None);
+        let note = host.note().unwrap();
+        assert!(note.starts_with("archive 1: cannot run go: "), "{note}");
+        assert!(
+            note.ends_with("it stays in the VM for the next snapshot"),
+            "{note}"
+        );
+        assert_eq!(host.taken(), 0);
+        assert!(!data.join("s1").exists());
+        // A signal stops go.
+        let go = work.path().join("go");
+        script(&go, "kill -9 $$\n");
+        host.program = go.clone();
+        assert_eq!(host.add(&archives), None);
+        let note = host.note().unwrap();
+        assert!(note.contains("a signal stopped go tool covdata"), "{note}");
+        assert_eq!(host.taken(), 0);
+        script(
+            &go,
+            "for a; do case $a in -i=*) in=${a#-i=};; -o=*) out=${a#-o=};; esac; done\n\
+             printf 'mode: atomic\\nm/main.go:%s\\n' \"$(cat \"$in/covcounters.x\")\" > \"$out\"\n",
+        );
+        host.program = go;
+        let snapshot = host
+            .add(&archives)
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(snapshot.last["main.go"], [3, 4]);
+        assert_eq!(host.taken(), 1);
+
+        // LLVM: a signal stops llvm-profdata, once.
+        let work = tempfile::tempdir().unwrap();
+        let export = export(&[(
+            &format!("{}/worker/src/main.rs", work.path().display()),
+            "[[1,11,1,true,true,false],[3,2,0,false,false,false]]",
+        )]);
+        let (mut host, _) = fake_llvm(work.path(), &export, false);
+        let archives = next(&host, &[("./worker.profraw", b"one")]);
+        // llvm-profdata does not start.
+        let tools = std::mem::replace(&mut host.program, work.path().join("no-tools"));
+        assert_eq!(host.add(&archives), None);
+        let note = host.note().unwrap();
+        assert!(note.contains("cannot run llvm-profdata"), "{note}");
+        assert_eq!(host.taken(), 0);
+        host.program = tools;
+        let profdata = work.path().join("tools/llvm-profdata");
+        let good = fs::read_to_string(&profdata).unwrap();
+        script(&profdata, "kill -9 $$\n");
+        assert_eq!(host.add(&archives), None);
+        let note = host.note().unwrap();
+        assert!(
+            note.contains("a signal stopped llvm-profdata merge"),
+            "{note}"
+        );
+        assert_eq!(host.taken(), 0);
+        assert!(!work.path().join("data/s1").exists());
+        fs::write(&profdata, good).unwrap();
+        assert!(host.add(&archives).is_some(), "{:?}", host.note());
+        assert_eq!(host.taken(), 1);
+        assert_eq!(host.raws.len(), 1);
+
+        // The folder of the archive cannot be made.
+        let data = work.path().join("data");
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::create_dir(data.join("probe")).is_ok() {
+            // root makes folders anywhere: no failure to see.
+            fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let archives = next(&host, &[("./worker.profraw", b"two")]);
+        let added = host.add(&archives);
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(added, None);
+        let note = host.note().unwrap();
+        assert!(note.contains("cannot unpack it in"), "{note}");
+        assert_eq!(host.taken(), 1);
+        assert!(host.add(&archives).is_some(), "{:?}", host.note());
+        assert_eq!(host.taken(), 2);
     }
 
     #[test]

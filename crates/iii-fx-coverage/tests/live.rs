@@ -675,7 +675,7 @@ fn coverage_py_late_answer_is_in_the_next_snapshot() {
     }
 }
 
-/// The snapshot that a summary printed on stdout.
+/// The snapshot in the output of a summary and its archive.
 fn summary_json(output: &str) -> Snapshot {
     let line = output
         .lines()
@@ -684,16 +684,128 @@ fn summary_json(output: &str) -> Snapshot {
     serde_json::from_str(line).unwrap()
 }
 
-/// Runs the V8 summary of the run's state, as the snapshot command does.
+/// Runs the V8 summary of the run's state, as the snapshot command does: its
+/// output, then the text of its archive.
 fn v8_summary(run: &Run) -> (bool, String) {
-    shell(
+    v8_summary_to(run, &run.path("state/summary.json"))
+}
+
+fn v8_summary_to(run: &Run, archive: &Path) -> (bool, String) {
+    let _ = fs::remove_file(archive);
+    let (ok, mut output) = shell(
         &format!(
-            "node {state}/coverage-summary.cjs {state}/coverage {root} {state}/coverage-state.json",
+            "node {state}/coverage-summary.cjs {state}/coverage {root} {state}/coverage-state.json {}",
+            archive.display(),
             state = run.state(),
             root = run.root()
         ),
         &[],
-    )
+    );
+    if let Ok(text) = fs::read_to_string(archive) {
+        output.push_str(&text);
+    }
+    (ok, output)
+}
+
+/// The V8 summary cannot put out its archive: it fails, and commits nothing.
+/// A summary that stopped before its archive was out drops what it wrote; one
+/// that stopped after ends its commit. No interval is lost or given twice.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_puts_out_its_archive_before_it_commits() {
+    let run = Run::empty("v8-publish");
+    run.prepare(Tool::V8);
+    let reports = run.path("state/coverage");
+    let state_file = run.path("state/coverage-state.json");
+    let next_file = run.path("state/coverage-state.json.next");
+    let (x, text) = (run.path("work/x.js"), "let a = 1\nlet b = 2\n");
+    fs::write(&x, text).unwrap();
+    fs::write(reports.join("r1.json"), v8_report(&x, text)).unwrap();
+    let blocked = run.path("state/blocked.json");
+    fs::create_dir_all(blocked.join("in")).unwrap();
+    let (ok, output) = v8_summary_to(&run, &blocked);
+    assert!(!ok, "{output}");
+    assert!(
+        snapshot_failure(&output).is_some_and(|l| l.contains("cannot write the archive")),
+        "{output}"
+    );
+    assert!(!state_file.exists() && !next_file.exists());
+    assert!(!run.path("state/blocked.json.tmp").exists());
+    assert!(reports.join("r1.json").exists());
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    let first = summary_json(&output);
+    assert_eq!(first.last["x.js"], [1, 2]);
+
+    // Stopped after its archive was out, before its commit.
+    let old_state = fs::read(&state_file).unwrap();
+    fs::write(reports.join("r2.json"), v8_report(&x, text)).unwrap();
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    assert_eq!(summary_json(&output).last["x.js"], [1, 2]);
+    fs::rename(&state_file, &next_file).unwrap();
+    fs::write(&state_file, &old_state).unwrap();
+    fs::write(reports.join("r2.json"), v8_report(&x, text)).unwrap();
+    let (ok, output) = v8_summary_to(&run, &run.path("state/s3.json"));
+    assert!(ok, "{output}");
+    let third = summary_json(&output);
+    assert!(third.last.is_empty(), "given twice: {:?}", third.last);
+    assert_eq!(third.total, first.total);
+    assert!(!next_file.exists() && !reports.join("r2.json").exists());
+
+    // Stopped before its archive was out.
+    let old_state = fs::read(&state_file).unwrap();
+    fs::write(reports.join("r4.json"), v8_report(&x, text)).unwrap();
+    let (ok, output) = v8_summary_to(&run, &run.path("state/s4.json"));
+    assert!(ok, "{output}");
+    fs::rename(run.path("state/s4.json"), run.path("state/s4.json.tmp")).unwrap();
+    fs::rename(&state_file, &next_file).unwrap();
+    fs::write(&state_file, &old_state).unwrap();
+    fs::write(reports.join("r4.json"), v8_report(&x, text)).unwrap();
+    let (ok, output) = v8_summary_to(&run, &run.path("state/s5.json"));
+    assert!(ok, "{output}");
+    assert_eq!(summary_json(&output).last["x.js"], [1, 2], "lost");
+    assert!(!run.path("state/s4.json.tmp").exists() && !next_file.exists());
+}
+
+/// The worker writes a new text at the path of a file that has marks: the
+/// summary maps the new report on the new text, and the marks of the old
+/// text are not on it.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_maps_a_report_on_the_text_of_now() {
+    let run = Run::empty("v8-revision");
+    run.prepare(Tool::V8);
+    let reports = run.path("state/coverage");
+    let x = run.path("work/x.js");
+    let old = "let a = 1\nlet b = 2\n";
+    fs::write(&x, old).unwrap();
+    fs::write(reports.join("r1.json"), v8_report(&x, old)).unwrap();
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    assert_eq!(summary_json(&output).total["x.js"].ran, 2);
+
+    let new = "let c = 3\nlet d = 4\nlet e = 5\n";
+    fs::write(&x, new).unwrap();
+    let report = serde_json::json!({ "result": [{
+        "url": format!("file://{}", x.display()),
+        "functions": [{ "ranges": [
+            { "startOffset": 0, "endOffset": new.len(), "count": 0 },
+            { "startOffset": 0, "endOffset": 9, "count": 1 },
+        ] }],
+    }]});
+    fs::write(reports.join("r2.json"), report.to_string()).unwrap();
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    let second = summary_json(&output);
+    assert_eq!(second.last["x.js"], [1]);
+    let total = &second.total["x.js"];
+    assert_eq!((total.lines, total.ran), (3, 1));
+    assert_eq!(
+        total.not_run,
+        [(2, "let d = 4".to_string()), (3, "let e = 5".to_string())]
+    );
 }
 
 /// The V8 summary on reports that the test writes: a report that does not
@@ -822,19 +934,27 @@ fn v8_summary_keeps_the_text_of_a_removed_source() {
     let first = summary_json(&output);
     assert_eq!(first.total["gen.js"].ran, 2);
 
+    // V8 reports each loaded script again, a removed one too.
     fs::remove_file(&generated).unwrap();
     fs::write(reports.join("r3.json"), v8_report(&x, x_text)).unwrap();
     let late = run.path("work/late.js");
     fs::write(reports.join("r4.json"), v8_report(&late, "let l = 1\n")).unwrap();
+    fs::write(
+        reports.join("r5.json"),
+        v8_report(&generated, generated_text),
+    )
+    .unwrap();
     let (ok, output) = v8_summary(&run);
     assert!(ok, "{output}");
     let second = summary_json(&output);
     assert_eq!(second.total, first.total);
-    assert_eq!(second.last.keys().collect::<Vec<_>>(), ["x.js"]);
+    assert_eq!(second.last.keys().collect::<Vec<_>>(), ["gen.js", "x.js"]);
+    assert_eq!(second.last["gen.js"], [1, 2]);
     assert!(
         output.contains(&format!("{} is gone", late.display())),
         "{output}"
     );
+    assert!(!output.contains("gen.js is gone"), "{output}");
     let (ok, output) = v8_summary(&run);
     assert!(ok, "{output}");
     assert_eq!(summary_json(&output).total, first.total);
@@ -871,6 +991,114 @@ fn coverage_py_summary_leaves_out_a_removed_source() {
         let snapshot = run.take(&mut host, &output, None).0.unwrap();
         assert_eq!(snapshot.total.keys().collect::<Vec<_>>(), ["main.py"]);
     }
+}
+
+/// A coverage.py worker with a source in latin-1 (its coding line), and a
+/// module that it writes again with a byte that is not UTF-8 after the import:
+/// the first has its text, the second is left out with a note, and the
+/// snapshot does not fail.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_summary_reads_each_source_in_its_encoding() {
+    let run = Run::empty("coverage-py-encoding");
+    fs::write(run.path("work/gen.py"), "def f():\n    return 1\n").unwrap();
+    fs::write(
+        run.path("work/latin.py"),
+        b"# -*- coding: latin-1 -*-\ndef f(x):\n    if x:\n        return \"\xe9\"\n    return \"e\"\n",
+    )
+    .unwrap();
+    fs::write(
+        run.path("work/main.py"),
+        "import os\nimport sys\n\nsys.path.insert(0, os.getcwd())\nimport gen\nimport latin\n\n\
+         with open(\"gen.py\", \"wb\") as f:\n    f.write(b\"def f():\\n    return '\\xff'\\n\")\n\
+         print(\"ready\", flush=True)\n\
+         for line in sys.stdin:\n    gen.f()\n    latin.f(0)\n    print(\"done\", line.strip(), flush=True)\n",
+    )
+    .unwrap();
+    let (venv, env) = python_env(&run);
+    run.prepare(Tool::CoveragePy);
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+    let mut python = Command::new(venv.join("bin/python"));
+    python.args(["-I", "-B", "main.py"]);
+    let mut worker = run.start(Tool::CoveragePy, python, &env);
+    worker.call("a");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    assert!(output.contains("gen.py is left out"), "the note: {output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    assert_eq!(
+        snapshot.total.keys().collect::<Vec<_>>(),
+        ["latin.py", "main.py"]
+    );
+    assert_eq!(
+        snapshot.total["latin.py"].not_run,
+        [(4, "return \"\u{e9}\"".to_string())]
+    );
+}
+
+/// The coverage.py summary cannot put out its archive: the snapshot fails,
+/// and the next one has the lines of that interval. A summary that stopped
+/// after its archive was out ends its commit: no line is given twice.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_summary_puts_out_its_archive_before_it_commits() {
+    let run = Run::empty("coverage-py-publish");
+    let source = run.path("work/main.py");
+    fs::write(
+        &source,
+        "import sys\n\nprint(\"ready\", flush=True)\nfor line in sys.stdin:\n    \
+         if line.strip() == \"a\":\n        x = 1\n    print(\"done\", line.strip(), flush=True)\n",
+    )
+    .unwrap();
+    let (venv, env) = python_env(&run);
+    run.prepare(Tool::CoveragePy);
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+    let mut python = Command::new(venv.join("bin/python"));
+    python.args(["-I", "-B", "main.py"]);
+    let mut worker = run.start(Tool::CoveragePy, python, &env);
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(
+        ok && run.take(&mut host, &output, None).0.is_some(),
+        "{output}"
+    );
+
+    worker.call("a");
+    let blocked = run.path("state/coverage-out/2.json");
+    fs::create_dir_all(blocked.join("in")).unwrap();
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(!ok, "{output}");
+    assert!(output.contains("cannot write the archive"), "{output}");
+    fs::remove_dir_all(&blocked).unwrap();
+    let x = lines_with(&source, "x = 1")[0];
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    assert!(
+        snapshot.last["main.py"].contains(&x),
+        "lost: {:?}",
+        snapshot.last
+    );
+
+    // Stopped after its archive was out, before its commit.
+    let contexts = run.path("state/coverage-contexts.json");
+    let old = fs::read(&contexts).unwrap();
+    worker.call("a");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    assert!(snapshot.last["main.py"].contains(&x), "{:?}", snapshot.last);
+    fs::rename(&contexts, run.path("state/coverage-contexts.json.next")).unwrap();
+    fs::write(&contexts, old).unwrap();
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    assert!(
+        snapshot.last.values().all(Vec::is_empty),
+        "given twice: {:?}",
+        snapshot.last
+    );
 }
 
 /// The read of an archive is cut, as an exec output at its cap: `add` gives

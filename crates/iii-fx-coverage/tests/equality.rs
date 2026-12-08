@@ -141,9 +141,9 @@ fn llvm_snapshots_are_the_ones_of_validate_py() {
 /// ones of validate.py: the files, the folders, the env, the `.pth` step of
 /// the install, the 5 s wait for each process, and the summary commands of V8
 /// and coverage.py. What changed: the install fails when pip fails; the
-/// snapshot fails on `<pid>.fail`, on no answer, or on a pending signal; and
-/// the output goes into an archive that stays in the VM until a confirm, with
-/// a manifest on stdout.
+/// snapshot fails on `<pid>.fail`, on no answer, or on a pending signal; the
+/// output goes into an archive that stays in the VM until a confirm, with a
+/// manifest on stdout; and the raw files go into the archive by a move.
 #[test]
 fn the_vm_side_is_the_one_of_validate_py() {
     let side: Value = serde_json::from_str(&read("vm-side.json")).unwrap();
@@ -198,14 +198,15 @@ fn the_vm_side_is_the_one_of_validate_py() {
                 their_last.ends_with(" && rm -f covcounters.* *.profraw"),
                 "{their_last}"
             );
+            // The same raw files, moved into the archive.
             assert!(
-                mine.contains(" && rm -f covcounters.* *.profraw)\n"),
+                mine.contains(r#"for f in "$data"/covcounters.* "$data"/*.profraw; do"#),
                 "{mine}"
             );
         } else {
-            // The summary command, with its output into the archive.
+            // The summary command, with the path of its archive.
             assert!(
-                mine.contains(&format!("{their_last} > \"$tmp\"")),
+                mine.contains(&format!("{their_last} \"$out/$seq.json\"")),
                 "{tool}: the summary command"
             );
         }
