@@ -118,6 +118,58 @@ fn the_reply_names_dropped_only_when_events_were_lost() {
 }
 
 #[test]
+fn a_reply_holds_one_page_of_events_and_next_goes_on_from_it() {
+    let record = CallRecord::default();
+    record.start();
+    let big = "x".repeat(1024 * 1024);
+    for n in 1..=20 {
+        record.record(CallEvent::Register(Registered {
+            at_ms: n,
+            namespace: "default".into(),
+            function_id: big.clone(),
+            worker: "w".into(),
+        }));
+    }
+
+    let (mut after, mut seen) = (0, Vec::new());
+    loop {
+        let page = record.events(after);
+        if page.events.is_empty() {
+            assert_eq!(page.next, 20);
+            break;
+        }
+        let bytes: usize = page
+            .events
+            .iter()
+            .map(|event| serde_json::to_vec(event).unwrap().len())
+            .sum();
+        assert!(page.events.len() < 20 && bytes <= MAX_PAGE_BYTES);
+        assert_eq!(page.next, after + page.events.len() as u64);
+        seen.extend(numbers(&page.events));
+        after = page.next;
+    }
+    assert_eq!(seen, (1..=20).collect::<Vec<_>>());
+}
+
+#[test]
+fn an_event_bigger_than_a_page_comes_alone() {
+    let record = CallRecord::default();
+    record.start();
+    record.record(CallEvent::Register(Registered {
+        at_ms: 1,
+        namespace: "default".into(),
+        function_id: "x".repeat(MAX_PAGE_BYTES + 1),
+        worker: "w".into(),
+    }));
+    record.record(registered(2));
+
+    let first = record.events(0);
+    assert_eq!((numbers(&first.events), first.next), (vec![1], 1));
+    let second = record.events(first.next);
+    assert_eq!((numbers(&second.events), second.next), (vec![2], 2));
+}
+
+#[test]
 fn the_last_worker_to_stop_drops_the_record_and_the_mocks() {
     let record = CallRecord::default();
     record.start();
@@ -182,6 +234,23 @@ fn a_mock_answers_a_call_whose_payload_has_its_keys() {
     }
 
     assert_eq!(record.mock_for("orders::list", &first), None);
+}
+
+#[test]
+fn a_null_payload_matcher_matches_only_a_null_payload() {
+    let record = CallRecord::default();
+    record.start();
+    record.set_mocks(mocks(json!([
+        { "function_id": "f", "request": { "payload": null }, "response": { "result": "null" } },
+        { "function_id": "f", "request": {}, "response": { "result": "any" } },
+    ])));
+    let index = |payload: Value| record.mock_for("f", &payload).map(|(index, _)| index);
+    assert_eq!(index(Value::Null), Some(0));
+    assert_eq!(index(json!(42)), Some(1));
+    assert_eq!(index(json!({})), Some(1));
+    let set = serde_json::to_value(record.mocks()).unwrap();
+    assert_eq!(set[0]["request"], json!({ "payload": null }));
+    assert_eq!(set[1]["request"], json!({}));
 }
 
 #[test]
@@ -580,4 +649,204 @@ async fn a_refused_worker_name_is_recorded_with_that_name() {
         (rejected.worker.as_str(), rejected.code.as_str()),
         ("state", WORKER_NAMESPACE_CONFLICT)
     );
+}
+
+#[tokio::test]
+async fn a_call_with_a_blank_namespace_is_recorded_and_refused_not_mocked() {
+    let engine = on_engine();
+    let mut shop = connect(&engine, "shop");
+    engine.calls.set_mocks(mocks(json!([
+        { "function_id": "orders::get", "response": { "result": 1 } }
+    ])));
+
+    let mut message = invoke_message("orders::get", json!({}), Some(Uuid::new_v4()));
+    if let Message::InvokeFunction { namespace, .. } = &mut message {
+        *namespace = Some(String::new());
+    }
+    engine
+        .router_msg(&shop.worker, &message)
+        .await
+        .expect("invoke");
+
+    match next_frame(&mut shop.rx).await {
+        Message::InvocationResult {
+            result: None,
+            error: Some(error),
+            ..
+        } => assert_eq!(error.code, crate::protocol::INVALID_NAMESPACE),
+        other => panic!("expected the refusal, got {other:?}"),
+    }
+    let CallEvent::Call(call) = &engine.calls.events(0).events[0] else {
+        panic!("expected the call to be recorded");
+    };
+    assert_eq!(
+        (
+            call.namespace.as_str(),
+            call.function_id.as_str(),
+            call.mock
+        ),
+        ("", "orders::get", None)
+    );
+}
+
+#[tokio::test]
+async fn a_mock_answers_a_private_function_only_for_its_host() {
+    let engine = on_engine();
+    let mut cron = connect(&engine, "cron");
+    let mut shop = connect(&engine, "shop");
+    let mut private = register_message("cron::tick");
+    if let Message::RegisterFunction { private, .. } = &mut private {
+        *private = true;
+    }
+    engine
+        .router_msg(&cron.worker, &private)
+        .await
+        .expect("register");
+    engine.calls.set_mocks(mocks(json!([
+        { "function_id": "cron::tick", "response": { "result": "mocked" } }
+    ])));
+
+    engine
+        .router_msg(
+            &shop.worker,
+            &invoke_message("cron::tick", json!({}), Some(Uuid::new_v4())),
+        )
+        .await
+        .expect("invoke");
+    match next_frame(&mut shop.rx).await {
+        Message::InvocationResult {
+            result: None,
+            error: Some(error),
+            ..
+        } => assert_eq!(error.code, crate::protocol::FORBIDDEN),
+        other => panic!("expected the private refusal, got {other:?}"),
+    }
+
+    engine
+        .router_msg(
+            &cron.worker,
+            &invoke_message("cron::tick", json!({}), Some(Uuid::new_v4())),
+        )
+        .await
+        .expect("invoke");
+    match next_frame(&mut cron.rx).await {
+        Message::InvocationResult { result, .. } => assert_eq!(result, Some(json!("mocked"))),
+        other => panic!("expected the mock, got {other:?}"),
+    }
+
+    let mocked: Vec<_> = engine
+        .calls
+        .events(0)
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            CallEvent::Call(call) => Some((call.caller.worker.clone(), call.mock)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mocked,
+        vec![("shop".to_string(), None), ("cron".to_string(), Some(0))]
+    );
+}
+
+#[tokio::test]
+async fn a_function_the_engine_takes_over_is_recorded_as_refused() {
+    let engine = on_engine();
+    let stream = connect(&engine, "stream");
+    engine
+        .router_msg(&stream.worker, &register_message("stream::on-change"))
+        .await
+        .expect("register");
+    engine.release_to_engine("default", "stream::on-change");
+
+    let CallEvent::Rejected(rejected) = &engine.calls.events(0).events[1] else {
+        panic!("expected a refusal");
+    };
+    assert_eq!(
+        (
+            rejected.worker.as_str(),
+            rejected.function_id.as_deref(),
+            rejected.code.as_str()
+        ),
+        (
+            "stream",
+            Some("stream::on-change"),
+            crate::protocol::FUNCTION_NAMESPACE_CONFLICT
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_at_the_handshake_is_recorded_with_the_peer() {
+    use futures_util::StreamExt;
+
+    use crate::{
+        engine::{EngineTrait, Handler, RegisterFunctionRequest},
+        function::FunctionResult,
+        protocol::ErrorBody,
+        workers::worker::WorkerManager,
+    };
+    type HandlerFuture = std::pin::Pin<
+        Box<dyn std::future::Future<Output = FunctionResult<Option<Value>, ErrorBody>> + Send>,
+    >;
+
+    let engine = on_engine();
+    engine.register_function_handler(
+        RegisterFunctionRequest {
+            function_id: "test::auth".to_string(),
+            description: None,
+            request_format: None,
+            response_format: None,
+            metadata: None,
+        },
+        Handler::new(|_: Value| {
+            Box::pin(async {
+                FunctionResult::Success(Some(json!({ "namespaces": { "orders": ["*"] } })))
+            }) as HandlerFuture
+        }),
+    );
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let manager = WorkerManager::create(
+        engine.clone(),
+        Some(json!({
+            "port": port,
+            "host": "127.0.0.1",
+            "rbac": { "auth_function_id": "test::auth" },
+        })),
+    )
+    .await
+    .expect("create WorkerManager");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    manager
+        .start_background_tasks(shutdown_rx, shutdown_tx)
+        .await
+        .expect("start WorkerManager");
+
+    // `billing`, outside the session's namespaces.
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/?iii_worker_namespace=YmlsbGluZw"
+    ))
+    .await
+    .expect("connect");
+    while let Some(Ok(_)) = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("the engine closes the socket")
+    {}
+
+    let events = engine.calls.events(0).events;
+    let rejected = events
+        .iter()
+        .find_map(|event| match event {
+            CallEvent::Rejected(rejected) => Some(rejected),
+            _ => None,
+        })
+        .expect("the refusal is recorded");
+    assert_eq!(
+        (rejected.code.as_str(), rejected.namespace.as_str()),
+        (crate::protocol::NAMESPACE_FORBIDDEN, "billing")
+    );
+    assert!(rejected.worker.starts_with("127.0.0.1:"), "{rejected:?}");
 }

@@ -699,16 +699,19 @@ impl Engine {
             "'{function_id}' in namespace '{namespace}' is hosted by the engine from now on; \
              the worker that registered it loses it"
         );
-        self.observers.notify(
-            owner,
-            Message::RegistrationRejected {
-                code: crate::protocol::FUNCTION_NAMESPACE_CONFLICT.to_string(),
-                namespace: namespace.to_string(),
-                worker_name: None,
-                function_id: Some(function_id.to_string()),
-                owner_worker_id: String::new(),
-            },
-        );
+        let rejected = Message::RegistrationRejected {
+            code: crate::protocol::FUNCTION_NAMESPACE_CONFLICT.to_string(),
+            namespace: namespace.to_string(),
+            worker_name: None,
+            function_id: Some(function_id.to_string()),
+            owner_worker_id: String::new(),
+        };
+        self.record_rejected(&rejected, || {
+            self.worker_registry
+                .get_worker_name(&owner)
+                .unwrap_or_else(|| owner.to_string())
+        });
+        self.observers.notify(owner, rejected);
     }
 
     pub fn remove_runtime_worker(&self, worker_id: &str) {
@@ -796,27 +799,32 @@ impl Engine {
     }
 
     async fn send_msg(&self, worker: &WorkerConnection, msg: Message) -> bool {
+        self.record_rejected(&msg, || self.worker_label(worker));
+        worker.channel.send(Outbound::Protocol(msg)).await.is_ok()
+    }
+
+    /// Records a `RegistrationRejected` the engine sends, while
+    /// `iii-calls-record` runs. `worker` names the receiver when the refusal
+    /// names no worker. Each path that sends one calls this once.
+    fn record_rejected(&self, msg: &Message, worker: impl FnOnce() -> String) {
         if let Message::RegistrationRejected {
             code,
             namespace,
             worker_name,
             function_id,
             ..
-        } = &msg
+        } = msg
             && self.calls.is_on()
         {
             self.calls
                 .record(calls_record::CallEvent::Rejected(calls_record::Rejected {
                     at_ms: calls_record::now_ms(),
                     namespace: namespace.clone(),
-                    worker: worker_name
-                        .clone()
-                        .unwrap_or_else(|| self.worker_label(worker)),
+                    worker: worker_name.clone().unwrap_or_else(worker),
                     function_id: function_id.clone(),
                     code: code.clone(),
                 }));
         }
-        worker.channel.send(Outbound::Protocol(msg)).await.is_ok()
     }
 
     /// The name of a connection's worker, or the connection's id before the
@@ -845,8 +853,10 @@ impl Engine {
     /// answers it when a mock names it. `true`: a mock answered, and the call
     /// goes no further.
     ///
-    /// A mock answers only a call the caller's session may make. A call to a
-    /// queue goes on: the queue makes the call later. The calls of
+    /// A mock answers only a call the engine would let through: a named
+    /// namespace, a function the caller's session may call, and a private
+    /// function only for its host. A call to a queue goes on: the queue makes
+    /// the call later. The calls of
     /// `engine::calls::*` are neither recorded nor mocked, so reading the
     /// record does not change it.
     #[allow(clippy::too_many_arguments)]
@@ -863,9 +873,16 @@ impl Engine {
         if !self.calls.is_on() || function_id.starts_with(calls_record::OWN_PREFIX) {
             return false;
         }
-        let allowed = worker.session.as_ref().is_none_or(|session| {
-            self.is_function_allowed(session, namespace.as_deref(), function_id)
-        });
+        // As the call itself is checked: a blank namespace, the session, and
+        // a private function's host.
+        let allowed = !crate::protocol::is_blank_namespace(namespace)
+            && worker.session.as_ref().is_none_or(|session| {
+                self.is_function_allowed(session, namespace.as_deref(), function_id)
+            })
+            && self
+                .observers
+                .route(effective_namespace(namespace), function_id, Some(worker.id))
+                .is_ok();
         let enqueued = matches!(action, Some(crate::protocol::CallAction::Enqueue { .. }));
         let mock = if allowed && !enqueued {
             self.calls.mock_for(function_id, data)
@@ -1852,6 +1869,7 @@ impl Engine {
                     // observer's target, from the function it observes.
                     if self.calls.is_on()
                         && let Some(observer) = self.observers.get(&activation.observer_id)
+                        && !observer.target.1.starts_with(calls_record::OWN_PREFIX)
                     {
                         self.calls
                             .record(calls_record::CallEvent::Call(calls_record::Call {
@@ -1928,6 +1946,22 @@ impl Engine {
                     "InvokeFunction"
                 );
 
+                // The record has the call also when the engine refuses it.
+                if self
+                    .record_or_mock_call(
+                        worker,
+                        *invocation_id,
+                        function_id,
+                        namespace,
+                        data,
+                        action.as_ref(),
+                        caller.as_deref(),
+                    )
+                    .await
+                {
+                    return Ok(());
+                }
+
                 // A named-but-empty namespace is a mistake, not a request for
                 // `default`. Answering the caller beats resolving somewhere
                 // they did not ask for: the call would otherwise land in
@@ -1959,21 +1993,6 @@ impl Engine {
                             "InvokeFunction carried an empty namespace; dropped"
                         );
                     }
-                    return Ok(());
-                }
-
-                if self
-                    .record_or_mock_call(
-                        worker,
-                        *invocation_id,
-                        function_id,
-                        namespace,
-                        data,
-                        action.as_ref(),
-                        caller.as_deref(),
-                    )
-                    .await
-                {
                     return Ok(());
                 }
 
@@ -3344,6 +3363,8 @@ impl Engine {
         if let Some(ns) = &handshake_namespace
             && let Some(rejected) = self.admission_rejection(&session, Some(ns))
         {
+            // No connection id yet: the record names the peer.
+            self.record_rejected(&rejected, || peer.to_string());
             ws_tx
                 .send(WsMessage::Text(serde_json::to_string(&rejected)?.into()))
                 .await?;
