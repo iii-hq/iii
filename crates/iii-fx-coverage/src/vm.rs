@@ -247,7 +247,10 @@ rm -rf "$stage.published" 2>/dev/null
         r#"fail() {{ echo "{FAILED}: $1" >&2; exit 3; }}
 out={out}
 mkdir -p "$out" || fail "cannot make $out"
-seq=$(( $(cat "$out/seq" 2>/dev/null || echo 0) + 1 ))
+# No number yet starts at 1; an empty or bad number fails, so no number is used twice.
+if [ -e "$out/seq" ]; then last=$(cat "$out/seq") || fail "cannot read $out/seq"; else last=0; fi
+case "$last" in ''|*[!0-9]*) fail "bad number in $out/seq";; esac
+seq=$((last + 1))
 # A temp file, then a rename: a write that stops leaves the last number.
 {{ echo $seq > "$out/seq.tmp" && mv "$out/seq.tmp" "$out/seq"; }} || fail "cannot write $out/seq"
 {pack}list=''
@@ -1041,6 +1044,23 @@ mod tests {
             [file("covcounters.y", "more"), file("covmeta.x", "meta")]
         );
         assert_eq!(std::fs::read_to_string(&seq).unwrap(), "2\n");
+    }
+
+    /// An empty or bad snapshot number fails the snapshot and stays as it
+    /// is: the next number is never one that the host may have taken.
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_fails_on_an_empty_number() {
+        let (dir, pids, _data) = go_state();
+        let seq = dir.path().join(OUT).join("seq");
+        std::fs::create_dir_all(seq.parent().unwrap()).unwrap();
+        for bad in ["", "x\n"] {
+            std::fs::write(&seq, bad).unwrap();
+            let (code, out, err) = go_snapshot_with(&pids, None);
+            assert_eq!(code, Some(3), "{out}{err}");
+            assert!(err.contains("bad number"), "{err}");
+            assert_eq!(std::fs::read_to_string(&seq).unwrap(), bad);
+        }
     }
 
     /// The summaries get their paths as words: a state folder with an odd
