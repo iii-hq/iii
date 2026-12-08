@@ -1,0 +1,298 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! A node with its source, and the small text rules of the reference scanner
+//! (scan.py), which are Python's: `str.split()`, `str.strip()`, `int()`.
+
+use tree_sitter::{Node, TreeCursor};
+
+/// A node of a parsed file, with the bytes of that file.
+#[derive(Clone, Copy)]
+pub(crate) struct N<'a> {
+    pub(crate) node: Node<'a>,
+    code: &'a [u8],
+}
+
+impl<'a> N<'a> {
+    pub(crate) fn new(node: Node<'a>, code: &'a [u8]) -> Self {
+        Self { node, code }
+    }
+
+    fn wrap(self, node: Node<'a>) -> Self {
+        Self::new(node, self.code)
+    }
+
+    pub(crate) fn kind(self) -> &'a str {
+        self.node.kind()
+    }
+
+    pub(crate) fn is(self, kinds: &[&str]) -> bool {
+        kinds.contains(&self.kind())
+    }
+
+    pub(crate) fn field(self, name: &str) -> Option<Self> {
+        self.node.child_by_field_name(name).map(|n| self.wrap(n))
+    }
+
+    pub(crate) fn fields(self, name: &str) -> Vec<Self> {
+        let mut cursor = self.node.walk();
+        self.node
+            .children_by_field_name(name, &mut cursor)
+            .map(|n| self.wrap(n))
+            .collect()
+    }
+
+    pub(crate) fn children(self) -> Vec<Self> {
+        let mut cursor = self.node.walk();
+        self.node
+            .children(&mut cursor)
+            .map(|n| self.wrap(n))
+            .collect()
+    }
+
+    pub(crate) fn named(self) -> Vec<Self> {
+        let mut cursor = self.node.walk();
+        self.node
+            .named_children(&mut cursor)
+            .map(|n| self.wrap(n))
+            .collect()
+    }
+
+    /// The named children, without the ones of a kind in `skip`.
+    pub(crate) fn named_without(self, skip: &[&str]) -> Vec<Self> {
+        self.named().into_iter().filter(|c| !c.is(skip)).collect()
+    }
+
+    pub(crate) fn parent(self) -> Option<Self> {
+        self.node.parent().map(|n| self.wrap(n))
+    }
+
+    pub(crate) fn next_sibling(self) -> Option<Self> {
+        self.node.next_sibling().map(|n| self.wrap(n))
+    }
+
+    pub(crate) fn prev_sibling(self) -> Option<Self> {
+        self.node.prev_sibling().map(|n| self.wrap(n))
+    }
+
+    /// The text of the node. An invalid UTF-8 byte becomes U+FFFD, as with
+    /// Python's `decode(errors="replace")`.
+    pub(crate) fn text(self) -> String {
+        String::from_utf8_lossy(&self.code[self.node.byte_range()]).into_owned()
+    }
+
+    pub(crate) fn start(self) -> usize {
+        self.node.start_byte()
+    }
+
+    pub(crate) fn end(self) -> usize {
+        self.node.end_byte()
+    }
+
+    pub(crate) fn first_line(self) -> usize {
+        self.node.start_position().row + 1
+    }
+
+    pub(crate) fn last_line(self) -> usize {
+        self.node.end_position().row + 1
+    }
+
+    pub(crate) fn same(self, other: Self) -> bool {
+        self.node == other.node
+    }
+
+    /// The node and every node under it, in pre-order.
+    pub(crate) fn walk(self) -> Walk<'a> {
+        Walk {
+            cursor: self.node.walk(),
+            code: self.code,
+            done: false,
+        }
+    }
+}
+
+/// The text of a node, or "" when there is no node.
+pub(crate) fn text(node: Option<N>) -> String {
+    node.map(N::text).unwrap_or_default()
+}
+
+pub(crate) struct Walk<'a> {
+    cursor: TreeCursor<'a>,
+    code: &'a [u8],
+    done: bool,
+}
+
+impl<'a> Iterator for Walk<'a> {
+    type Item = N<'a>;
+
+    fn next(&mut self) -> Option<N<'a>> {
+        if self.done {
+            return None;
+        }
+        let node = N::new(self.cursor.node(), self.code);
+        if !self.cursor.goto_first_child() {
+            loop {
+                if self.cursor.goto_next_sibling() {
+                    break;
+                }
+                if !self.cursor.goto_parent() {
+                    self.done = true;
+                    break;
+                }
+            }
+        }
+        Some(node)
+    }
+}
+
+pub(crate) fn within(node: N, ancestor: N) -> bool {
+    ancestor.start() <= node.start() && node.end() <= ancestor.end()
+}
+
+/// The value of a string node, or None.
+pub(crate) fn unquote(node: Option<N>) -> Option<String> {
+    let node = node?;
+    if !node.is(&[
+        "string",
+        "interpreted_string_literal",
+        "raw_string_literal",
+        "string_literal",
+    ]) {
+        return None;
+    }
+    let raw = node.text();
+    for quote in ["\"\"\"", "'''", "\"", "'", "`"] {
+        // The quotes are ASCII: a count of bytes is a count of characters here.
+        if raw.starts_with(quote) && raw.ends_with(quote) && raw.chars().count() >= 2 * quote.len()
+        {
+            let inner = &raw[quote.len()..raw.len() - quote.len()];
+            let template = inner.contains("${")
+                || (inner.contains('{') && node.kind() == "string" && raw.starts_with('f'));
+            return (!template).then(|| inner.to_string());
+        }
+    }
+    None
+}
+
+/// The value node of the first key in `names`, in an object, a dict, a Go or a Rust struct.
+pub(crate) fn keyed<'a>(node: N<'a>, names: &[&str]) -> Option<N<'a>> {
+    for item in node.walk() {
+        if item.is(&["pair", "keyed_element", "field_initializer"]) {
+            let parts = item.named_without(&["comment"]);
+            if parts.len() == 2 && names.contains(&strip_chars(&parts[0].text(), &['\'', '"'])) {
+                let value = parts[1];
+                if value.kind() == "literal_element"
+                    && let Some(first) = value.named().first()
+                {
+                    return Some(*first);
+                }
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+// ------------------------------------------------------------- Python's text rules
+
+/// `str.isspace()` of Python: the Unicode spaces, and U+001C to U+001F.
+pub(crate) fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// `" ".join(text.split())`.
+pub(crate) fn squeeze(text: &str) -> String {
+    text.split(py_space)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `text.strip()`.
+pub(crate) fn strip(text: &str) -> &str {
+    text.trim_matches(py_space)
+}
+
+/// `text.strip(chars)`.
+pub(crate) fn strip_chars<'t>(text: &'t str, chars: &[char]) -> &'t str {
+    text.trim_matches(|c| chars.contains(&c))
+}
+
+/// `text.split(sep)[-1]`: the part after the last separator, found from the left.
+pub(crate) fn last_part<'t>(text: &'t str, sep: &str) -> &'t str {
+    text.split(sep).last().unwrap_or("")
+}
+
+/// `re.split(r"\.|::", text)[-1]`.
+pub(crate) fn last_name(text: &str) -> &str {
+    let mut last = 0;
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'.' {
+            last = at + 1;
+            at += 1;
+        } else if bytes[at] == b':' && bytes.get(at + 1) == Some(&b':') {
+            last = at + 2;
+            at += 2;
+        } else {
+            at += 1;
+        }
+    }
+    &text[last..]
+}
+
+/// `text[:1].isupper()`.
+pub(crate) fn starts_upper(text: &str) -> bool {
+    text.chars().next().is_some_and(char::is_uppercase)
+}
+
+/// `text[:1].islower()`.
+pub(crate) fn starts_lower(text: &str) -> bool {
+    text.chars().next().is_some_and(char::is_lowercase)
+}
+
+/// `int(text)` of Python, for base 10: spaces around, a sign, and digits with
+/// single underscores between them. None where Python raises.
+pub(crate) fn python_int(text: &str) -> Option<i64> {
+    let text = strip(text);
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+    {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for c in digits.chars().filter(|c| *c != '_') {
+        let digit = c.to_digit(10)? as i64;
+        value = value.checked_mul(10)?.checked_add(digit)?;
+    }
+    Some(if negative { -value } else { value })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_text_rules() {
+        assert_eq!(squeeze("  Write <\n Orders >\u{1f}"), "Write < Orders >");
+        assert_eq!(last_part("a:::b", "::"), ":b");
+        assert_eq!(last_name("crate::hosts.Pg"), "Pg");
+        assert_eq!(last_name("a:::b"), ":b");
+        assert_eq!(python_int("5_432"), Some(5432));
+        assert_eq!(python_int("0755"), Some(755));
+        assert_eq!(python_int("0x10"), None);
+        assert_eq!(python_int("5432u16"), None);
+        assert_eq!(python_int("1__0"), None);
+    }
+}

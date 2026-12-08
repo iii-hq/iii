@@ -1,0 +1,227 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! Go.
+
+use std::collections::HashSet;
+
+use anyhow::{Result, anyhow};
+
+use super::{TypeDefinition, bound};
+use crate::Bindings;
+use crate::tree::{N, last_part, strip_chars, text, unquote};
+use crate::value::{dict_set, value_of};
+
+pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "composite_literal" {
+            continue;
+        }
+        let Some(kind) = node.field("type") else {
+            continue;
+        };
+        if !["CallRequest", "TriggerRequest"].contains(&last_part(&kind.text(), ".")) {
+            continue;
+        }
+        for element in node.field("body").map(|b| b.named()).unwrap_or_default() {
+            if element.kind() != "keyed_element" {
+                continue;
+            }
+            let parts = element.named_without(&["comment"]);
+            if parts.len() == 2 && parts[0].text() == "FunctionID" {
+                let value = parts[1];
+                let first = value.named().first().copied();
+                let expression = match first {
+                    Some(first) if value.kind() == "literal_element" => first,
+                    _ => value,
+                };
+                out.push((node, Some(expression)));
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn constants(root: N) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if !node.is(&["const_spec", "var_spec"]) {
+            continue;
+        }
+        let names = node.fields("name");
+        let items = node.field("value").map(|v| v.named()).unwrap_or_default();
+        for (name, value) in names.into_iter().zip(items) {
+            if let Some(value) = unquote(Some(value)) {
+                out.push((name.text(), value));
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn function_name(node: N) -> Option<String> {
+    let mut parent = node.parent();
+    while let Some(p) = parent.filter(|p| p.kind() == "expression_list") {
+        parent = p.parent();
+    }
+    let parent = parent.filter(|p| p.is(&["short_var_declaration", "assignment_statement"]))?;
+    let left = parent.field("left")?;
+    left.named().first().map(|first| first.text())
+}
+
+pub(super) fn params(node: N) -> Vec<String> {
+    let params = node
+        .field("parameters")
+        .map(|p| p.named())
+        .unwrap_or_default();
+    params
+        .into_iter()
+        .flat_map(|p| p.fields("name"))
+        .map(|name| name.text())
+        .collect()
+}
+
+pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
+    // A call through a binding, with each form of import of the package `workers`:
+    //   import "stock/workers"      workers.Audit.Log(ctx, input)
+    //   import w "stock/workers"    w.Audit.Log(ctx, input)
+    //   import . "stock/workers"    Audit.Log(ctx, input)
+    let mut packages = HashSet::new();
+    let mut dot = false;
+    for node in root.walk() {
+        if node.kind() != "import_spec" {
+            continue;
+        }
+        let path = text(node.field("path"));
+        if last_part(strip_chars(&path, &['"', '`']), "/") != "workers" {
+            continue;
+        }
+        match node.field("name") {
+            None => {
+                packages.insert("workers".to_string());
+            }
+            Some(name) if name.kind() == "dot" => dot = true,
+            Some(name) if name.kind() != "blank_identifier" => {
+                packages.insert(name.text());
+            }
+            Some(_) => {}
+        }
+    }
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "call_expression" {
+            continue;
+        }
+        let mut names = Vec::new();
+        let mut part = node.field("function");
+        while let Some(p) = part.filter(|p| p.kind() == "selector_expression") {
+            names.insert(0, text(p.field("field")));
+            part = p.field("operand");
+        }
+        let Some(start) = part.filter(|p| p.kind() == "identifier") else {
+            continue;
+        };
+        let path: Vec<String> = if packages.contains(&start.text()) {
+            names
+        } else if dot {
+            std::iter::once(start.text()).chain(names).collect()
+        } else {
+            continue;
+        };
+        if let Some(id) = bound(bindings, &path) {
+            out.push((node, id));
+        }
+    }
+    out
+}
+
+pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
+    // fx.Do[E](value), fx.Do2[E](a, b). The grammar reads `X[T](y)` as a conversion.
+    let mut out = Vec::new();
+    for node in root.walk() {
+        let (base, args, marked) = if node.kind() == "generic_type"
+            && let Some(parent) = node
+                .parent()
+                .filter(|p| p.kind() == "type_conversion_expression")
+        {
+            (node.field("type"), node.field("type_arguments"), parent)
+        } else if node.kind() == "call_expression" && node.field("type_arguments").is_some() {
+            (node.field("function"), node.field("type_arguments"), node)
+        } else {
+            continue;
+        };
+        if !["Do", "Do2"].contains(&last_part(&text(base), ".")) {
+            continue;
+        }
+        let Some(effect) = args.and_then(|a| a.named().first().copied()) else {
+            continue;
+        };
+        let inner = effect.named().first().copied();
+        out.push((
+            marked,
+            match inner {
+                Some(inner) if effect.kind() == "type_elem" => inner,
+                _ => effect,
+            },
+        ));
+    }
+    out
+}
+
+pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
+    // func (AuditLog) ID() string { return "audit::log" }
+    // func (Stock) Place() fx.Place { return fx.Memory{Name: "stock"} }
+    // func (Pg) Address() fx.Address { return fx.Fixed{Host: "pg.internal", Port: 5432} }
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "method_declaration" {
+            continue;
+        }
+        let params = node
+            .field("receiver")
+            .map(|r| r.named())
+            .unwrap_or_default();
+        let name = match params.first() {
+            Some(first) => text(first.field("type"))
+                .trim_start_matches('*')
+                .to_string(),
+            None => String::new(),
+        };
+        let method = text(node.field("name"));
+        let body = node
+            .field("body")
+            .ok_or_else(|| anyhow!("a method without a body at line {}", node.first_line()))?;
+        let first_return = body.walk().find(|n| n.kind() == "return_statement");
+        let values = match first_return.and_then(|r| r.named().first().copied()) {
+            Some(list) => list.named(),
+            None => Vec::new(),
+        };
+        if method == "ID" || method == "Address" {
+            let mut found = Vec::new();
+            for value in values {
+                found.push(value_of(Some(value))?);
+            }
+            let kind = if method == "ID" { "Function" } else { "Host" };
+            out.push((name, kind.to_string(), Vec::new(), found));
+        } else if method == "Place"
+            && let Some(&place) = values.first()
+            && place.kind() == "composite_literal"
+        {
+            let mut fields = Vec::new();
+            for element in place.field("body").map(|b| b.named()).unwrap_or_default() {
+                if element.kind() == "keyed_element" {
+                    let (key, value) = (element.field("key"), element.field("value"));
+                    let value = value_of(value)?;
+                    dict_set(&mut fields, &text(key).to_lowercase(), value);
+                }
+            }
+            let kind = last_part(&text(place.field("type")), ".").to_string();
+            out.push((name, kind, fields, Vec::new()));
+        }
+    }
+    Ok(out)
+}

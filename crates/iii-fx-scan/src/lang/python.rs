@@ -1,0 +1,211 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! Python.
+
+use std::collections::HashMap;
+
+use anyhow::{Result, anyhow};
+
+use super::{Lang, TypeDefinition, bound};
+use crate::Bindings;
+use crate::tree::{N, last_part, text, unquote};
+use crate::value::{dict_set, value_of};
+
+pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "call" {
+            continue;
+        }
+        let Some(function) = node.field("function") else {
+            continue;
+        };
+        if function.kind() != "attribute"
+            || !["call", "trigger"].contains(&text(function.field("attribute")).as_str())
+        {
+            continue;
+        }
+        let args = Lang::Python.call_args(node);
+        let Some(first) = args.first().filter(|a| a.kind() == "dictionary") else {
+            continue;
+        };
+        for pair in first.named() {
+            if pair.kind() == "pair" && unquote(pair.field("key")).as_deref() == Some("function_id")
+            {
+                out.push((node, pair.field("value")));
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn constants(root: N) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "assignment" {
+            continue;
+        }
+        let value = unquote(node.field("right"));
+        let left = node.field("left");
+        if let (Some(value), Some(left)) = (value, left)
+            && left.kind() == "identifier"
+        {
+            out.push((left.text(), value));
+        }
+    }
+    out
+}
+
+pub(super) fn function_name(node: N) -> Option<String> {
+    let parent = node.parent()?;
+    (parent.kind() == "assignment").then(|| text(parent.field("left")))
+}
+
+pub(super) fn params(node: N) -> Vec<String> {
+    let params = node
+        .field("parameters")
+        .map(|p| p.named())
+        .unwrap_or_default();
+    params
+        .into_iter()
+        .map(|p| {
+            let name = if p.kind() != "identifier" {
+                p.field("name")
+            } else {
+                Some(p)
+            };
+            name.unwrap_or(p).text()
+        })
+        .filter(|name| name != "self" && name != "cls")
+        .collect()
+}
+
+pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
+    // A call through a binding, with each form of import:
+    //   from workers import notes         notes.get(payload)
+    //   from workers import notes as n    n.get(payload)
+    //   import workers                    workers.notes.get(payload)
+    //   import workers as w               w.notes.get(payload)
+    //   from workers import *             notes.get(payload)
+    let mut names: HashMap<String, Vec<String>> = HashMap::new(); // {a name of the file: its path in the module of the bindings}
+    let mut star = false;
+    for node in root.walk() {
+        if node.kind() == "import_from_statement" && text(node.field("module_name")) == "workers" {
+            for part in node.named().into_iter().skip(1) {
+                if part.kind() == "wildcard_import" {
+                    star = true;
+                } else if part.kind() == "aliased_import" {
+                    names.insert(text(part.field("alias")), vec![text(part.field("name"))]);
+                } else {
+                    names.insert(part.text(), vec![part.text()]);
+                }
+            }
+        } else if node.kind() == "import_statement" {
+            for part in node.named() {
+                let aliased = part.kind() == "aliased_import";
+                let name = if aliased {
+                    text(part.field("name"))
+                } else {
+                    part.text()
+                };
+                if name == "workers" {
+                    let alias = if aliased {
+                        text(part.field("alias"))
+                    } else {
+                        "workers".to_string()
+                    };
+                    names.insert(alias, vec![]);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "call" {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut part = node.field("function");
+        while let Some(p) = part.filter(|p| p.kind() == "attribute") {
+            members.insert(0, text(p.field("attribute")));
+            part = p.field("object");
+        }
+        let Some(start) = part.filter(|p| p.kind() == "identifier") else {
+            continue;
+        };
+        if members.is_empty() {
+            continue;
+        }
+        let first = start.text();
+        let path: Vec<String> = match names.get(&first) {
+            Some(prefix) => prefix.iter().chain(&members).cloned().collect(),
+            None if star => std::iter::once(first).chain(members).collect(),
+            None => continue,
+        };
+        if let Some(id) = bound(bindings, &path) {
+            out.push((node, id));
+        }
+    }
+    out
+}
+
+pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
+    // fx[E](value)
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "call" {
+            continue;
+        }
+        if let Some(function) = node.field("function")
+            && function.kind() == "subscript"
+            && text(function.field("value")) == "fx"
+            && let Some(effect) = function.field("subscript")
+        {
+            out.push((node, effect));
+        }
+    }
+    out
+}
+
+pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
+    // class AuditLog(File):
+    //     path = "/work/audit.log"
+    // class Pg(Host):
+    //     address = Fixed("pg.internal", 5432)
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "class_definition" {
+            continue;
+        }
+        let kinds: Vec<String> = node
+            .field("superclasses")
+            .map(|bases| bases.named())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|base| last_part(&base.text(), ".").to_string())
+            .collect();
+        let body = node
+            .field("body")
+            .ok_or_else(|| anyhow!("a class without a body at line {}", node.first_line()))?;
+        let mut fields = Vec::new();
+        for statement in body.named() {
+            let assignment = if statement.kind() == "expression_statement" {
+                statement.named().first().copied()
+            } else {
+                None
+            };
+            if let Some(assignment) = assignment.filter(|a| a.kind() == "assignment") {
+                let value = value_of(assignment.field("right"))?;
+                dict_set(&mut fields, &text(assignment.field("left")), value);
+            }
+        }
+        if let Some(kind) = kinds.into_iter().next() {
+            out.push((text(node.field("name")), kind, fields, Vec::new()));
+        }
+    }
+    Ok(out)
+}
