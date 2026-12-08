@@ -443,8 +443,6 @@ mod tests {
         assert_eq!(root.manual_command, None, "a custom path has no command");
     }
 
-    // Unix only: Windows refuses every engine update before it touches a file.
-    #[cfg(unix)]
     #[cfg(windows)]
     #[test]
     fn windows_refuses_every_engine_update_before_it_touches_a_file() {
@@ -456,6 +454,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
     #[test]
     fn a_daemon_running_from_the_updates_backup_is_not_managed() {
         let saved = record::Paths::in_dir(Path::new("/home/u/project/.iii/compose")).old_binary();
