@@ -853,8 +853,8 @@ impl Engine {
     /// answers it when a mock names it. `true`: a mock answered, and the call
     /// goes no further.
     ///
-    /// A mock answers only a call of a worker's function that the engine
-    /// would let through: a namespace that is not blank, a function the
+    /// A mock answers only a call that the engine would let through, of a
+    /// function the engine does not host (registered or not): a namespace that is not blank, a function the
     /// caller's session may call, and a private function only for its host.
     /// It never answers a function the engine hosts, or a call that a
     /// listener's middleware intercepts. A call to a queue goes on: the queue makes
