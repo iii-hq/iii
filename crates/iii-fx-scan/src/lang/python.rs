@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow};
 use super::{Lang, TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, text, unquote};
-use crate::value::{dict_set, effect_kind, value_of};
+use crate::value::{dict_set, effect_field, effect_kind, value_of};
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -81,6 +81,27 @@ pub(super) fn params(node: N) -> Vec<String> {
             name.unwrap_or(p).text()
         })
         .filter(|name| name != "self" && name != "cls")
+        .collect()
+}
+
+/// For each parameter of `params`: a caller can leave it out (`id="x"`).
+pub(super) fn omissible(node: N) -> Vec<bool> {
+    let params = node
+        .field("parameters")
+        .map(|p| p.named())
+        .unwrap_or_default();
+    params
+        .into_iter()
+        .filter(|p| {
+            let name = if p.kind() != "identifier" {
+                p.field("name")
+            } else {
+                Some(*p)
+            };
+            let name = name.unwrap_or(*p).text();
+            name != "self" && name != "cls"
+        })
+        .map(|p| p.is(&["default_parameter", "typed_default_parameter"]))
         .collect()
 }
 
@@ -219,8 +240,11 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
                     None
                 };
                 if let Some(assignment) = assignment.filter(|a| a.kind() == "assignment") {
-                    let value = value_of(assignment.field("right"))?;
-                    dict_set(&mut fields, &text(assignment.field("left")), value);
+                    let key = text(assignment.field("left"));
+                    if effect_field(&kind, &key) {
+                        let value = value_of(assignment.field("right"))?;
+                        dict_set(&mut fields, &key, value);
+                    }
                 }
             }
         }

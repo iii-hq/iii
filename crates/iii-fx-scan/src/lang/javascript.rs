@@ -87,6 +87,24 @@ pub(super) fn params(node: N) -> Vec<String> {
         .collect()
 }
 
+/// For each parameter of `params`: a caller can leave it out (`id = 'x'`, `id?: string`).
+pub(super) fn omissible(node: N) -> Vec<bool> {
+    if node.field("parameter").is_some() {
+        return vec![false];
+    }
+    let params = node
+        .field("parameters")
+        .map(|p| p.named())
+        .unwrap_or_default();
+    params
+        .into_iter()
+        .map(|p| {
+            p.is(&["assignment_pattern", "optional_parameter"])
+                || (p.kind() == "required_parameter" && p.field("value").is_some())
+        })
+        .collect()
+}
+
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
     // A call through a binding, with each form of import:
     //   import { notes } from './workers.ts'         notes.save(input)

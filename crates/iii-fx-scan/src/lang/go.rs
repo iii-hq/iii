@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow};
 use super::{TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, strip_chars, text, unquote};
-use crate::value::{dict_set, effect_kind, value_of};
+use crate::value::{dict_set, effect_field, value_of};
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -242,11 +242,11 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
             let kind = last_part(&text(place.field("type")), ".").to_string();
             let mut fields = Vec::new();
             let elements = place.field("body").map(|b| b.named()).unwrap_or_default();
-            for element in elements.into_iter().filter(|_| effect_kind(&kind)) {
-                if element.kind() == "keyed_element" {
-                    let (key, value) = (element.field("key"), element.field("value"));
-                    let value = value_of(value)?;
-                    dict_set(&mut fields, &text(key).to_lowercase(), value);
+            for element in elements {
+                let key = text(element.field("key")).to_lowercase();
+                if element.kind() == "keyed_element" && effect_field(&kind, &key) {
+                    let value = value_of(element.field("value"))?;
+                    dict_set(&mut fields, &key, value);
                 }
             }
             out.push((name, kind, fields, Vec::new()));

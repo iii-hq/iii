@@ -16,7 +16,7 @@ use regex::Regex;
 use super::{BindingsCache, Key, Lang, TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, starts_lower, starts_upper, strip, text, unquote};
-use crate::value::{dict_set, effect_kind, value_of};
+use crate::value::{dict_set, effect_field, value_of};
 
 static GENERICS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<.*").expect("a valid regex"));
 
@@ -520,10 +520,11 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
             let kind = last_part(&text(place.field("name")), "::").to_string();
             let mut fields = Vec::new();
             let items = place.field("body").map(|b| b.named()).unwrap_or_default();
-            for item in items.into_iter().filter(|_| effect_kind(&kind)) {
-                if item.kind() == "field_initializer" {
+            for item in items {
+                let key = text(item.field("field"));
+                if item.kind() == "field_initializer" && effect_field(&kind, &key) {
                     let value = value_of(item.field("value"))?;
-                    dict_set(&mut fields, &text(item.field("field")), value);
+                    dict_set(&mut fields, &key, value);
                 }
             }
             out.push((name, kind, fields, Vec::new()));

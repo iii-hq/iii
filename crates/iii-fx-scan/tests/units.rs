@@ -630,6 +630,109 @@ fn main() {
     );
 }
 
+/// A caller of an engine-call helper that does not give the id: a row at the
+/// caller with an id that is not known, and the other callers keep their rows.
+#[test]
+fn engine_call_helper_with_a_caller_without_the_id() {
+    let folder = worker(
+        "ts-send-default-id",
+        &[(
+            "worker.ts",
+            r#"function send(id = 'billing::run') {
+  return iii.call({ function_id: id })
+}
+
+iii.registerFunction('orders::run', async () => {
+  await send('state::get')
+  await send()
+})
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(
+        calls(&found),
+        [
+            (
+                json!("state::get"),
+                "helper".to_string(),
+                json!(["orders::run"])
+            ),
+            (Value::Null, "not known".to_string(), json!(["orders::run"])),
+        ]
+    );
+    assert_eq!(found["calls"][1]["line"], json!(7));
+    assert_eq!(found["calls"][1]["text"], json!(""));
+}
+
+/// Only a parameter with a default value can be left out. A shorter call of a
+/// helper whose id is a required parameter is a call of another function with
+/// the same name. Python can give the id by its name.
+#[test]
+fn engine_call_helper_callers_by_default_and_by_name() {
+    let folder = worker(
+        "helper-short-callers",
+        &[
+            (
+                "worker.py",
+                r#"def send(id="billing::run"):
+    iii.call({"function_id": id})
+
+
+send("state::get")
+send(id="state::set")
+send()
+"#,
+            ),
+            (
+                "worker.ts",
+                r#"function post(payload: unknown, id: string) {
+  return iii.call({ function_id: id })
+}
+
+deps.post('x')
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    let rows: Vec<(&str, u64, Value, &str, &str)> = found["calls"]
+        .as_array()
+        .expect("the calls")
+        .iter()
+        .map(|c| {
+            (
+                c["file"].as_str().unwrap(),
+                c["line"].as_u64().unwrap(),
+                c["target"].clone(),
+                c["how"].as_str().unwrap(),
+                c["text"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "worker.py",
+                5,
+                json!("state::get"),
+                "helper",
+                "\"state::get\""
+            ),
+            (
+                "worker.py",
+                6,
+                json!("state::set"),
+                "helper",
+                "\"state::set\""
+            ),
+            ("worker.py", 7, Value::Null, "not known", ""),
+            ("worker.ts", 2, Value::Null, "not known", "id"),
+        ]
+    );
+}
+
 /// Rust: a caller in `mod tests` is not a caller of a helper. A helper with
 /// only test callers keeps an id that is not known.
 #[test]
@@ -899,5 +1002,41 @@ fx[Connect[Pg]](connect())
     assert_eq!(
         effects(&scan_json(&folder)),
         [json!({"kind": "connect", "host": "pg.internal", "port": 18446744073709551615u64})]
+    );
+}
+
+/// Python: a field that the effect does not read is not decoded, as
+/// `MAX = 18446744073709551616` in a host. A value that the effect reads, as a
+/// port out of the range of u64, still stops the scan.
+#[test]
+fn unused_field_of_an_effect_class_is_not_read() {
+    let folder = worker(
+        "py-unused-field",
+        &[(
+            "worker.py",
+            r#"class Pg(Host):
+    MAX = 18446744073709551616
+    address = Fixed("pg.internal", 5432)
+
+
+fx[Connect[Pg]](connect())
+"#,
+        )],
+    );
+    assert_eq!(
+        effects(&scan_json(&folder)),
+        [json!({"kind": "connect", "host": "pg.internal", "port": 5432})]
+    );
+    let folder = worker(
+        "py-used-field-out-of-range",
+        &[(
+            "worker.py",
+            "class Pg(Host):\n    address = Fixed(\"pg.internal\", 18446744073709551616)\n",
+        )],
+    );
+    let error = scan(&folder, None).expect_err("a port out of the range of u64");
+    assert!(
+        error.to_string().contains("18446744073709551616"),
+        "{error}"
     );
 }

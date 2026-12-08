@@ -113,6 +113,21 @@ pub(crate) fn effect_kind(kind: &str) -> bool {
     ) || address_parts(kind).is_some()
 }
 
+/// A field that the effect of a definition reads (see `meaning`). The other
+/// fields of a class or a struct are not read: `MAX = 18446744073709551616`
+/// in a host does not stop the scan.
+pub(crate) fn effect_field(kind: &str, key: &str) -> bool {
+    let used: &[&str] = match kind {
+        "Host" => &["address"],
+        "Table" => &["store", "name", "table"],
+        "Folder" | "File" => &["path"],
+        "Memory" => &["name"],
+        "Function" | "Fn" => &["id"],
+        _ => &[],
+    };
+    used.contains(&key.to_lowercase().as_str())
+}
+
 // The address of a host, and the parts of it in their order.
 fn address_parts(kind: &str) -> Option<[&'static str; 2]> {
     match kind {

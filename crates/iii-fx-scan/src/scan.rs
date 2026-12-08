@@ -125,7 +125,9 @@ impl<'a> Scanner<'a> {
     }
 
     /// When the id is a parameter of a helper: (caller file, caller call, argument) for each call
-    /// of the helper. The argument is None when the caller does not give it.
+    /// of the helper. The argument is None when the caller leaves out a parameter that has a
+    /// default value. A call with fewer arguments than a required parameter needs is a call of
+    /// another function with the same name, and it is not here.
     fn one_step(
         &self,
         file: usize,
@@ -145,10 +147,22 @@ impl<'a> Scanner<'a> {
         let Some(helper_name) = helper_name.filter(|n| !n.is_empty()) else {
             return vec![];
         };
+        let omissible = lang.omissible(helper).get(index).copied().unwrap_or(false);
         let mut out = Vec::new();
         for &(caller_file, caller) in self.calls_by_name.get(&helper_name).into_iter().flatten() {
-            let args = self.langs[caller_file].call_args(caller);
-            out.push((caller_file, caller, args.get(index).copied()));
+            let caller_lang = self.langs[caller_file];
+            let args = caller_lang.call_args(caller);
+            // Python: `send(id="state::get")` gives the parameter by its name.
+            let by_name = || {
+                (caller_lang == Lang::Python)
+                    .then(|| crate::lang::keyword_argument(caller, &name))
+                    .flatten()
+            };
+            match args.get(index).copied().or_else(by_name) {
+                Some(argument) => out.push((caller_file, caller, Some(argument))),
+                None if omissible => out.push((caller_file, caller, None)),
+                None => {}
+            }
         }
         out
     }
@@ -417,15 +431,13 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
                 });
                 continue;
             }
-            let steps: Vec<(usize, N, N)> = s
-                .one_step(file, call, expression)
-                .into_iter()
-                .filter_map(|(caller_file, caller, argument)| {
-                    argument.map(|argument| (caller_file, caller, argument))
-                })
-                .collect();
+            let steps = s.one_step(file, call, expression);
             for &(caller_file, caller, argument) in &steps {
-                let (target, _) = s.resolve(caller_file, Some(argument));
+                // A caller without the argument: the id is not known, and the text is empty.
+                let (target, written) = match argument {
+                    Some(argument) => (s.resolve(caller_file, Some(argument)).0, argument.text()),
+                    None => (None, String::new()),
+                };
                 let how = if truthy(&target) {
                     "helper"
                 } else {
@@ -436,7 +448,7 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
                     line: caller.first_line(),
                     target,
                     how: how.to_string(),
-                    text: argument.text(),
+                    text: written,
                     functions: s.owners(caller_file, caller),
                 });
             }

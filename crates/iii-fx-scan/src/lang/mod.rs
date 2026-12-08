@@ -180,6 +180,15 @@ impl Lang {
         }
     }
 
+    /// For each parameter of `params`: a caller can leave it out. Go and Rust have no default values.
+    pub(crate) fn omissible(self, node: N) -> Vec<bool> {
+        match self {
+            Lang::JavaScript => javascript::omissible(node),
+            Lang::Python => python::omissible(node),
+            Lang::Go | Lang::Rust => vec![],
+        }
+    }
+
     /// (registration call, id expression, handler node) for each registration.
     pub(crate) fn registrations<'a>(self, root: N<'a>) -> Vec<(N<'a>, N<'a>, N<'a>)> {
         let mut out = Vec::new();
@@ -302,4 +311,9 @@ fn first_two(args: Vec<N>) -> Option<(N, N)> {
         [first, second, ..] => Some((*first, *second)),
         _ => None,
     }
+}
+
+/// The value of the argument `key=value` of a Python call, or None.
+pub(crate) fn keyword_argument<'a>(call: N<'a>, key: &str) -> Option<N<'a>> {
+    python::keyword_argument(call, key)
 }
