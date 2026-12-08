@@ -1184,6 +1184,17 @@ fn succeeded_detail(details: MutationDetails, not_required_failures: &[String]) 
     )
 }
 
+/// The terminal detail of a mutation that succeeded: the workers that did not start, else, for
+/// one whose [`MutationDetails::unchanged_detail`] says so, [`MutationDetails::unchanged`] when it
+/// changed nothing, as the last line a drawn one shows ([`drawn_answer`]), else the success line.
+fn succeeded_outcome_detail(details: MutationDetails, outcome: &MutationOutcome) -> String {
+    if details.unchanged_detail && outcome.not_required_failures().is_empty() && !outcome.changed()
+    {
+        return details.unchanged.to_string();
+    }
+    succeeded_detail(details, outcome.not_required_failures())
+}
+
 /// The three terminal lines one mutation can finish with. Named fields rather
 /// than three positional `&str`s: they are the same type, so a swap at a call
 /// site would compile and only show up as a wrong sentence in a live run.
@@ -1199,6 +1210,11 @@ struct MutationDetails {
     failed: &'static str,
     /// It succeeded without changing anything: the file already said it.
     unchanged: &'static str,
+    /// Whether the operation's own terminal detail is [`Self::unchanged`] when it changed nothing,
+    /// as the drawn line is. An add, update or remove that changed nothing says so: its success
+    /// line would claim an edit it did not make. An up, down or restart ends with its success line
+    /// either way, the one callers of `compose::operation` have always read.
+    unchanged_detail: bool,
 }
 
 const ADD_DETAILS: MutationDetails = MutationDetails {
@@ -1207,6 +1223,7 @@ const ADD_DETAILS: MutationDetails = MutationDetails {
     partial: "workers that did not start",
     failed: "one or more workers failed",
     unchanged: "every requested worker was already declared; nothing changed",
+    unchanged_detail: true,
 };
 
 const REMOVE_DETAILS: MutationDetails = MutationDetails {
@@ -1215,6 +1232,7 @@ const REMOVE_DETAILS: MutationDetails = MutationDetails {
     partial: "workers that could not be removed",
     failed: "one or more workers could not be removed",
     unchanged: "no requested worker was declared; nothing changed",
+    unchanged_detail: true,
 };
 
 const UP_DETAILS: MutationDetails = MutationDetails {
@@ -1223,6 +1241,7 @@ const UP_DETAILS: MutationDetails = MutationDetails {
     partial: "containers that did not start",
     failed: "one or more containers failed",
     unchanged: "everything was already running",
+    unchanged_detail: false,
 };
 
 const DOWN_DETAILS: MutationDetails = MutationDetails {
@@ -1231,6 +1250,7 @@ const DOWN_DETAILS: MutationDetails = MutationDetails {
     partial: "containers that did not stop",
     failed: "one or more containers could not be stopped",
     unchanged: "nothing was running",
+    unchanged_detail: false,
 };
 
 const RESTART_DETAILS: MutationDetails = MutationDetails {
@@ -1239,6 +1259,7 @@ const RESTART_DETAILS: MutationDetails = MutationDetails {
     partial: "containers that did not start again",
     failed: "one or more containers did not start again",
     unchanged: "nothing to restart",
+    unchanged_detail: false,
 };
 
 const UPDATE_DETAILS: MutationDetails = MutationDetails {
@@ -1247,6 +1268,7 @@ const UPDATE_DETAILS: MutationDetails = MutationDetails {
     partial: "workers that could not be updated",
     failed: "one or more workers could not be updated",
     unchanged: "everything already up to date",
+    unchanged_detail: true,
 };
 
 fn spawn_mutation<F>(
@@ -1309,7 +1331,7 @@ where
                         if failed {
                             details.failed.to_string()
                         } else {
-                            succeeded_detail(details, outcome.not_required_failures())
+                            succeeded_outcome_detail(details, outcome)
                         },
                     )
                     .await;
@@ -3448,6 +3470,51 @@ mod tests {
         assert!(answer.is_ok());
     }
 
+    /// A follower reads the same last line as a drawn caller: an add, update or remove that
+    /// changed nothing ends on its `unchanged` line, not on the line that says its workers are
+    /// ready, updated or removed. An up, down or restart keeps its success line either way.
+    #[tokio::test]
+    async fn an_operation_that_changed_nothing_finishes_saying_so() {
+        let client = iii_sdk::IIIClient::new("ws://127.0.0.1:1/ws");
+        let operations = crate::operation::OperationManager::new(&client);
+        for (details, changed, detail) in [
+            (ADD_DETAILS, false, ADD_DETAILS.unchanged),
+            (ADD_DETAILS, true, ADD_DETAILS.success),
+            (UPDATE_DETAILS, false, UPDATE_DETAILS.unchanged),
+            (UPDATE_DETAILS, true, UPDATE_DETAILS.success),
+            (REMOVE_DETAILS, false, REMOVE_DETAILS.unchanged),
+            (REMOVE_DETAILS, true, REMOVE_DETAILS.success),
+            (UP_DETAILS, false, UP_DETAILS.success),
+            (UP_DETAILS, true, UP_DETAILS.success),
+            (DOWN_DETAILS, false, DOWN_DETAILS.success),
+            (RESTART_DETAILS, false, RESTART_DETAILS.success),
+        ] {
+            let operation = operations.create(1).await;
+            let ended = outcome(crate::lifecycle::OpStatus::Ok, changed);
+            spawn_operation(
+                Arc::clone(&operation),
+                async move { Ok(ended) },
+                details,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let snapshot = operation.snapshot().await;
+            assert_eq!(
+                snapshot.status,
+                crate::operation::OperationStatus::Succeeded
+            );
+            assert_eq!(
+                snapshot.last_event.map(|event| event.detail).as_deref(),
+                Some(detail),
+                "{} with changed: {changed}",
+                details.op
+            );
+        }
+        client.shutdown_async().await;
+    }
+
     #[test]
     fn a_drawn_add_that_failed_fails_the_call() {
         let (ending, answer) = drawn_answer(
@@ -3481,6 +3548,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod add_tests;
 
 #[cfg(test)]
 mod timeout_tests;
