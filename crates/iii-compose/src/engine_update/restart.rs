@@ -235,11 +235,14 @@ fn swap_and_exec(paths: &Paths, fallback: &Record, result: Result<()>) -> Result
         let reason = format!("could not replace {}: {error}", record.exe_path.display());
         return Err(roll_back_and_exec(paths, &record, &reason, false));
     }
-    // A stop during the install: the old binary goes back, and nothing starts. A signal another
-    // thread's handler takes in the instant between this check and the `exec` is lost with that
-    // thread, unless its marker was written first (`note_user_stop`, on the runtime's signal
-    // task): the new engine then runs its trial, and the next stop rolls it back. Signals that
-    // arrive once `exec` began wait, blocked, for the next binary's handlers.
+    // A stop during the install: the old binary goes back, and nothing starts. The mask `exec`
+    // sets blocks the stop signals on this thread only, so it does not cover the instant between
+    // this check and `execv`: another thread can still take a stop there. Its handler marks the
+    // stop beside the record first (`note_user_stop`, on the runtime's signal task), and the next
+    // binary finds the mark when it starts and ends the update as stopped. A stop whose mark is
+    // not written before `execv` replaces the process is lost: the new engine runs its trial, and
+    // the next stop rolls it back. Only a stop that arrives once `execv` replaced the process
+    // waits, under the mask the new image inherits, for the next binary's handlers.
     if user_stopped() {
         return stopped(paths, &record, STOPPED_BEFORE_SWAP, result);
     }
@@ -579,6 +582,8 @@ fn start_guard(paths: &Paths, record: &Record) -> std::io::Result<()> {
         return Err(std::io::Error::other(format!("sh answered {status}")));
     }
     let deadline = Instant::now() + timeouts().guard_start;
+    // Polls with a blocking sleep on purpose: by now the daemon has stopped its project and serves
+    // nothing, so no operation waits for this thread.
     loop {
         let watching = Locked::acquire(paths)
             .and_then(|locked| locked.read())

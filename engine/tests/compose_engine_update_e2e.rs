@@ -1458,6 +1458,12 @@ async fn a_damaged_record_puts_the_old_build_back_and_ends_the_update() {
     record["phase"] = json!("exploded");
     let staged = case.record_path().with_extension("json.test");
     std::fs::write(&staged, record.to_string()).unwrap();
+    // As the update writes one: a record others could write is refused, not read as damaged.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     std::fs::rename(&staged, case.record_path()).unwrap();
     // The supervisor starts the new build again: it must not take the record for no update.
     case.start();

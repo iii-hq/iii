@@ -970,7 +970,8 @@ impl Locked {
             path: self.paths.record.clone(),
             source: std::io::Error::other(error),
         })?;
-        write_atomically(&self.paths.record, &text)
+        // This user's alone: the guard and every start act on what it says.
+        write_atomically_with_mode(&self.paths.record, &text, Some(RECORD_MODE))
     }
 
     pub fn paths(&self) -> &Paths {
@@ -1167,13 +1168,27 @@ pub fn same_process(pid: u32, birth: Option<&BirthIdentity>) -> bool {
         && birth.is_some_and(|recorded| recorded.matches(&crate::process::birth_identity(pid)))
 }
 
+/// `pid` as the kernel takes it for a signal, or `None` for one no process has: `0`, which `kill`
+/// takes for the caller's own process group, and anything above `i32::MAX`, which would wrap to
+/// a negative number, a process group. A pid read from a record is checked, not trusted.
+#[cfg(unix)]
+pub(crate) fn unix_pid(pid: u32) -> Option<nix::unistd::Pid> {
+    i32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .map(nix::unistd::Pid::from_raw)
+}
+
 /// Whether `pid` runs: a zombie waiting for its parent does not.
 fn running(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        use nix::{errno::Errno, sys::signal::kill};
 
-        match kill(Pid::from_raw(pid as i32), None) {
+        let Some(target) = unix_pid(pid) else {
+            return false;
+        };
+        match kill(target, None) {
             Ok(()) | Err(Errno::EPERM) => {}
             Err(_) => return false,
         }
@@ -1195,18 +1210,75 @@ fn running(pid: u32) -> bool {
 
 /// The record of `paths` as it is on disk, read without its lock: every write is an atomic
 /// rename, so it is the last record written whole, though it may change at once.
+///
+/// A record another user could have written is refused, not read ([`trusted`]).
 pub fn load_unlocked(paths: &Paths) -> Result<Loaded> {
-    let text = match std::fs::read(&paths.record) {
-        Ok(text) => text,
+    use std::io::Read;
+
+    let mut file = match std::fs::File::open(&paths.record) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Loaded::Missing);
         }
         Err(error) => return Err(io(&paths.record)(error)),
     };
+    // The file read is the file checked: the same handle.
+    let metadata = file.metadata().map_err(io(&paths.record))?;
+    trusted(&paths.record, &metadata)?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).map_err(io(&paths.record))?;
     Ok(match serde_json::from_slice::<Record>(&text) {
         Ok(record) if record.schema == SCHEMA => Loaded::Found(Box::new(record)),
         Ok(_) | Err(_) => Loaded::Damaged,
     })
+}
+
+/// The mode an update's record is written with: read and written by its user alone.
+pub const RECORD_MODE: u32 = 0o600;
+
+/// Refuses a record another user could have written: the guard and every start act on what it
+/// says (the binary to `exec`, the pid to stop, the files to put back). This process writes it
+/// [`RECORD_MODE`]; one that belongs to another user, or that its group or others may write, is
+/// not read, and the error says how to clear it. The directory is not checked: it is the
+/// project's `.iii/compose`, shared with the rest of compose's state, and a umask of `002` (a
+/// user-private group) makes it group-writable by default. Another user can rename a file of
+/// their own there, but not make it this user's.
+#[cfg(unix)]
+fn trusted(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = metadata.uid();
+    let mode = metadata.mode() & 0o7777;
+    if owner == nix::unistd::geteuid().as_raw() && mode & 0o022 == 0 {
+        return Ok(());
+    }
+    Err(ComposeError::EngineUpdateFailed {
+        reason: format!(
+            "{} is not trusted: it belongs to uid {owner}, mode {mode:o}, and an engine update reads \
+             only a record that this user wrote and alone can write. Remove it if no update runs, \
+             or give it to this user with mode {RECORD_MODE:o}",
+            path.display()
+        ),
+    })
+}
+
+#[cfg(not(unix))]
+fn trusted(_path: &Path, _metadata: &std::fs::Metadata) -> Result<()> {
+    Ok(())
+}
+
+/// Creates `dir` (its parents as they would be anyway) for this user alone: `0700` on unix.
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(io(parent))?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(io(dir))
 }
 
 /// What [`Locked::try_existing`] found.
@@ -1251,10 +1323,16 @@ pub fn write_atomically_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) 
         })
     };
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Created with its mode, never wider for an instant; the umask may only narrow it, which
+        // `set_permissions` below undoes.
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         #[cfg(unix)]
         if let Some(mode) = mode {
@@ -1325,7 +1403,7 @@ pub fn now_secs() -> u64 {
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|now| now.as_millis() as u64)
+        .map(|now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default()
 }
 
@@ -1397,6 +1475,71 @@ pub(crate) mod tests {
         assert!(text.contains("\"phase\": \"restarting\""), "{text}");
     }
 
+    /// Writes `text` where a record goes, with the mode the update writes one with.
+    pub(crate) fn write_private(path: &Path, text: &str) {
+        write_atomically_with_mode(path, text.as_bytes(), Some(RECORD_MODE)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_record_is_its_users_alone_and_one_others_can_write_is_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(dir.path());
+        let locked = Locked::acquire(&paths).unwrap();
+        locked.write(&record()).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&paths.record), RECORD_MODE);
+        // A rewrite keeps it so, whatever the umask.
+        locked.write(&record()).unwrap();
+        assert_eq!(mode(&paths.record), RECORD_MODE);
+
+        for open in [0o620, 0o602, 0o666] {
+            std::fs::set_permissions(&paths.record, std::fs::Permissions::from_mode(open)).unwrap();
+            let error = locked.read().unwrap_err().to_string();
+            assert!(error.contains("is not trusted"), "{open:o}: {error}");
+            assert!(
+                error.contains(&format!("mode {open:o}")),
+                "{open:o}: {error}"
+            );
+            assert!(
+                locked.read_or(&record()).is_err(),
+                "{open:o}: no fallback stands in for a record others could have written"
+            );
+        }
+        std::fs::set_permissions(&paths.record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(locked.read().unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pid_no_process_has_is_never_signalled() {
+        assert_eq!(unix_pid(0), None, "0 is the caller's own process group");
+        assert_eq!(
+            unix_pid(u32::MAX),
+            None,
+            "it would wrap to -1, every process"
+        );
+        assert_eq!(unix_pid(i32::MAX as u32 + 1), None);
+        assert_eq!(unix_pid(1).map(nix::unistd::Pid::as_raw), Some(1));
+        assert!(!running(0));
+        assert!(!running(u32::MAX));
+        assert!(running(std::process::id()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_dir_is_its_users_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("state").join("backup");
+        create_private_dir(&private).unwrap();
+        let mode = std::fs::metadata(&private).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+    }
+
     #[test]
     fn a_torn_record_or_one_of_another_schema_is_damaged_not_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1406,7 +1549,7 @@ pub(crate) mod tests {
             r#"{"schema": 99}"#,
             r#"{"schema": 1, "operation_id": "op", "fr"#,
         ] {
-            std::fs::write(&paths.record, text).unwrap();
+            write_private(&paths.record, text);
             assert!(matches!(locked.load().unwrap(), Loaded::Damaged), "{text}");
             assert!(
                 locked.read().is_err(),

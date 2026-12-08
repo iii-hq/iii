@@ -471,8 +471,11 @@ fn stop(record: &Record) {
     }
     #[cfg(unix)]
     {
-        use nix::{sys::signal, unistd::Pid};
-        let _ = signal::kill(Pid::from_raw(record.pid as i32), signal::Signal::SIGKILL);
+        use nix::sys::signal;
+        // `same_process` already refused a pid no process has; checked again before a SIGKILL.
+        if let Some(pid) = record::unix_pid(record.pid) {
+            let _ = signal::kill(pid, signal::Signal::SIGKILL);
+        }
     }
 }
 

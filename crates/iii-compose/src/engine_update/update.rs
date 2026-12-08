@@ -38,6 +38,9 @@ pub(crate) struct Accepted {
     checksum: ReleaseAsset,
     exe_path: PathBuf,
     argv: Vec<String>,
+    /// Where the daemon runs, and where the restart starts it again: a relative `-f` in `argv`
+    /// names a file there.
+    cwd: PathBuf,
     /// What the update moves: the `update` rows of a fresh check, or what the caller named.
     workers: Vec<String>,
     /// Workers no newer version of which runs on the target, with why: left as they are,
@@ -92,6 +95,14 @@ pub(crate) async fn accept(
                 .to_string(),
         });
     };
+    // Refused here, before anything downloads: started anywhere else, the new engine would read a
+    // relative `-f` from the wrong directory, fail after the swap, and roll back.
+    let cwd = std::env::current_dir().map_err(|error| ComposeError::EngineNotManaged {
+        reason: format!(
+            "This daemon's working directory cannot be read ({error}), so it cannot be started \
+             again in it."
+        ),
+    })?;
 
     let release = lookup(Some(version)).await?;
     let from = current_version();
@@ -127,6 +138,7 @@ pub(crate) async fn accept(
         checksum,
         exe_path,
         argv,
+        cwd,
         workers: Vec::new(),
         incompatible: BTreeMap::new(),
         supervision: management.supervision,
@@ -282,7 +294,15 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         )
         .await;
     let lock_file = crate::lockfile::lock_path(&accepted.owner);
-    let lock_existed = save(&accepted.exe_path, &accepted.owner, paths, &lock_file)?;
+    let lock_existed = {
+        let (exe_path, owner, paths, lock_file) = (
+            accepted.exe_path.clone(),
+            accepted.owner.clone(),
+            paths.clone(),
+            lock_file.clone(),
+        );
+        blocking(move || save(&exe_path, &owner, &paths, &lock_file)).await?
+    };
     let before = states(daemon, &accepted.owner).await?;
     let verify = before
         .iter()
@@ -342,8 +362,12 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         .verify(&accepted.archive.name, &accepted.checksum, &archive)
         .await
         .map_err(failed)?;
-    let binary = source.extract(&archive).map_err(failed)?;
-    install_staged(&paths.new_binary(), &binary)?;
+    let new_binary = paths.new_binary();
+    blocking(move || {
+        let binary = source.extract(&archive).map_err(failed)?;
+        install_staged(&new_binary, &binary)
+    })
+    .await?;
     preflight(&paths.new_binary(), to, &accepted.argv).await?;
     cancelled()?;
 
@@ -398,7 +422,7 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         phase: Phase::Restarting,
         exe_path: accepted.exe_path.clone(),
         argv: accepted.argv.clone(),
-        cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+        cwd: accepted.cwd.clone(),
         stdout: output_file(1),
         stderr: output_file(2),
         compose_file: accepted.owner.clone(),
@@ -421,7 +445,8 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
         no_restart: false,
         restore_failed: None,
         requested: snapshot.requested,
-        accepted_at_ms: record::now_ms().saturating_sub(operation.elapsed().as_millis() as u64),
+        accepted_at_ms: record::now_ms()
+            .saturating_sub(u64::try_from(operation.elapsed().as_millis()).unwrap_or(u64::MAX)),
         last_sequence: snapshot.last_sequence,
         last_event: None,
         events: Vec::new(),
@@ -529,9 +554,22 @@ fn edit_for_tests(owner: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Saves the binary, the compose file and its lock into a fresh backup directory. Whether the
-/// lock existed. The copies are made beside it first, and only then replace an earlier backup:
-/// its `iii.old` may be the binary that runs.
+/// Runs file work that blocks (copies, a write and its fsync, an extraction) on tokio's blocking
+/// pool, so the daemon's runtime keeps serving other operations while the disk takes its time.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| ComposeError::EngineUpdateFailed {
+            reason: format!("the update's file work did not finish: {error}"),
+        })?
+}
+
+/// Saves the binary, the compose file and its lock into a fresh backup directory, readable and
+/// writable by this user alone: a rollback `exec`s the binary saved there. Whether the lock
+/// existed. The copies are made beside it first, and only then replace an earlier backup: its
+/// `iii.old` may be the binary that runs.
 fn save(exe_path: &Path, owner: &Path, paths: &Paths, lock_file: &Path) -> Result<bool> {
     let saving = paths.backup.with_extension("saving");
     let fresh = |dir: &Path| match std::fs::remove_dir_all(dir) {
@@ -540,7 +578,7 @@ fn save(exe_path: &Path, owner: &Path, paths: &Paths, lock_file: &Path) -> Resul
         Err(error) => Err(record::io(dir)(error)),
     };
     fresh(&saving)?;
-    std::fs::create_dir_all(&saving).map_err(record::io(&saving))?;
+    record::create_private_dir(&saving)?;
     let staged = Paths {
         backup: saving.clone(),
         ..paths.clone()

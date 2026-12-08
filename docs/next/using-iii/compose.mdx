@@ -645,7 +645,7 @@ Under systemd or launchd it starts nothing: it puts the old binary, file, and lo
 the start to the supervisor. If no start comes within a minute, the guard ends the update in its
 record itself.
 
-The daemon counts as supervised only when the manager starts this very process again: under systemd,
+The daemon counts as supervised only when the manager starts this process itself again: under systemd,
 when it is the service's main process (`MainPID`); under launchd, when launchd started it. A shell,
 `tmux`, or `nohup` started from a service inherits the service's environment, but nothing restarts
 it, so the guard does. `compose::engine-check` then says why in `supervision_note`.
@@ -703,9 +703,15 @@ its attempts or its deadlines, and the old binary ends it as rolled back.
 The guard runs as `iii.old`, from the project's state directory: `iii ps` does not list it, and
 `iii kill --compose` does not stop it. It leaves once the update ends, or after 30 minutes.
 
+The update's record, `engine-update.json` in the project's state directory, can be read and written
+only by the user the daemon runs as (mode `600`), and so can the `engine-update` directory that
+holds the saved binary, file, and lock (mode `700`). A start that finds a record another user owns,
+or that its group or others can write, does not read it: it fails and names the file to remove or
+fix, since the record says which binary to run and which process to stop.
+
 What the update cannot guard:
 
-- A stop that arrives at the very instant the old daemon `exec`s the new binary can be lost. The new
+- A stop that arrives in the instant the old daemon `exec`s the new binary can be lost. The new
   engine then runs its trial, and the next stop rolls it back.
 - Between writing the record and starting the guard, the old daemon is unguarded. If it is killed
   there, or hangs there, the new compose file and lock stay beside the old binary until the next
