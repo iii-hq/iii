@@ -1,0 +1,33 @@
+[package]
+name = "iii-fx-scan"
+version.workspace = true
+edition.workspace = true
+# tree-sitter 0.27 needs Rust 1.90.
+rust-version = "1.90"
+license = "Elastic-2.0"
+publish = false
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Reads the source of an iii worker, without running it: its engine calls, effect types, laws and observers"
+
+[lib]
+name = "iii_fx_scan"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+regex = "1"
+serde = { workspace = true }
+sha2 = "0.10"
+# The core and the grammars are the versions of the Python reference (py-tree-sitter 0.27.0
+# bundles the core 0.27.2): the same grammar gives the same tree, so the same scan.
+tree-sitter = "=0.27.2"
+tree-sitter-go = "=0.25.0"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-python = "=0.25.0"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-typescript = "=0.23.2"
+
+[dev-dependencies]
+serde_json = { workspace = true }

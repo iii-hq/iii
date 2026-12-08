@@ -1,0 +1,149 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! Reads the source of a worker, without running it, for two things.
+//!
+//! The effect types: each operation that touches the world has a type that says
+//! what it does, in the form of its language:
+//!
+//! ```text
+//! TypeScript  await pg() satisfies Fx<Write<Orders>>
+//! Python      fx[Write[AuditLog]](open("audit.log", "a"))
+//! Go          fx.Do[fx.Write[Stock]](value)
+//! Rust        store.insert(key, text).fx::<Write<Notes>>()
+//! ```
+//!
+//! The type names a thing (`Orders`) that the worker defines once, with fixed
+//! values: a table of a store, a folder, a file, a host, a function. A host says
+//! where its address comes from: it is fixed, or it is the value of an env or of
+//! a key of the configuration. The type has the key, and not the value.
+//!
+//! The engine calls: the call of the iii SDK, in each language.
+//!
+//! The observers: `iii.observe(source, target)`. An observer says that the
+//! function `source` calls the function `target`, for example
+//! `iii.observe({ function_id: 'http::on-request', args: {...} }, 'orders::create')`.
+//!
+//! ```text
+//! JavaScript  iii.call({ function_id: 'notes::save', ... })
+//! Python      iii.call({"function_id": "notes::get", ...})
+//! Go          client.Call(ctx, iii.CallRequest{FunctionID: "audit::log"})
+//! Rust        iii.call(CallRequest { function_id: "state::get".into(), ... })
+//!             CallRequest::new("state::get", ...)
+//! ```
+//!
+//! The function id is known when it is a fixed text, a constant, or a parameter
+//! of a helper whose callers pass a fixed text or a constant (one step). Each
+//! call gets the registered function that reaches it: the handler, and the
+//! local functions that the handler calls.
+//!
+//! The laws: a law type (`Idempotent`, `Commutative`, `Deterministic`) on the
+//! statement that registers a function. The author states it, and no test
+//! proves it.
+//!
+//! ```text
+//! TypeScript  iii.registerFunction('orders::price', handler) satisfies Fx<Deterministic>
+//! Python      iii.register_function("audit::review", fx[Idempotent](review))
+//! Go          client.RegisterFunction("stock::reserve", fx.Do[fx.Commutative](handler))
+//! Rust        RegisterFunction::new_async(handler).fx::<Idempotent>()
+//! ```
+//!
+//! This crate is a port of the reference scanner `scan.py` of the effects
+//! study, with the same grammars: for one folder, the two give the same result.
+
+mod lang;
+mod scan;
+mod source;
+mod tree;
+mod value;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::Serialize;
+
+pub use source::{LANGUAGES, Source, language_of, source_files, sources};
+pub use value::{EFFECT, Effect, Value};
+
+/// The owner of the code that runs when the worker starts, not in a handler.
+pub const START: &str = "start";
+
+/// The generated bindings of a worker: `{(name, ...): function id}`. A call
+/// such as `notes.save(...)` is then a call to `notes::save`.
+pub type Bindings = BTreeMap<Vec<String>, String>;
+
+/// An engine call, or a call through a binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Call {
+    pub file: String,
+    pub line: usize,
+    /// The function id, or None when it is not known.
+    pub target: Option<String>,
+    /// "fixed text", "constant", "helper", "binding" or "not known".
+    pub how: String,
+    /// The id expression, as written.
+    pub text: String,
+    /// The registered functions that reach it.
+    pub functions: Vec<String>,
+}
+
+/// An observer: `iii.observe(source, target)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Observer {
+    pub file: String,
+    pub line: usize,
+    /// The function that calls through the observer: `http::on-request`.
+    pub source: String,
+    /// The function it calls: `orders::create`.
+    pub target: String,
+    /// The args of the observer, as written: `{ method: 'POST', path: '/orders' }`.
+    pub args: String,
+    pub functions: Vec<String>,
+}
+
+/// An effect type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Type {
+    pub file: String,
+    pub line: usize,
+    /// (first, last): the statement that the type marks.
+    pub lines: (usize, usize),
+    /// The type, as written: `Write<Orders>`.
+    pub text: String,
+    /// What it means, or None when the scan cannot read it.
+    pub effect: Option<Effect>,
+    /// Why `effect` is None.
+    pub why: String,
+    pub functions: Vec<String>,
+}
+
+/// What the scan of a worker folder finds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Scan {
+    /// The engine calls, in the order of the source.
+    pub calls: Vec<Call>,
+    /// The effect types.
+    pub types: Vec<Type>,
+    /// The registered functions: {id: the lines of its handler and of the
+    /// local functions it names, as [(file, first, last)]}.
+    pub functions: BTreeMap<String, Vec<(String, usize, usize)>>,
+    pub observers: Vec<Observer>,
+    /// The ids of the private functions.
+    pub private: BTreeSet<String>,
+    /// {id: the laws that the statement of its registration states}.
+    pub laws: BTreeMap<String, Vec<String>>,
+}
+
+/// The engine calls and the effect types in the source of a worker folder.
+/// `bindings` are the generated bindings of the worker.
+///
+/// An error is a file or a folder that the scan cannot read, or an effect
+/// definition that it cannot read: a number that is not a decimal integer in
+/// the range of i64 and u64 (`0x10`), or a fixed address without exactly a host
+/// and a port. The values of another definition are not read.
+pub fn scan(folder: &Path, bindings: Option<&Bindings>) -> anyhow::Result<Scan> {
+    scan::scan(folder, bindings)
+}

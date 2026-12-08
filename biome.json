@@ -131,7 +131,7 @@
   },
   "overrides": [
     {
-      "includes": ["packages/docs/**", "**/types.d.ts"],
+      "includes": ["packages/docs/**", "**/types.d.ts", "crates/iii-fx-scan/tests/fixtures/**"],
       "linter": {
         "enabled": false
       },

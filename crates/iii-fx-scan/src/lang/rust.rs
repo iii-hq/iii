@@ -1,0 +1,534 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! Rust.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::LazyLock;
+
+use anyhow::{Result, anyhow};
+use regex::Regex;
+
+use super::{BindingsCache, Key, Lang, TypeDefinition, bound};
+use crate::Bindings;
+use crate::tree::{N, last_part, starts_lower, starts_upper, strip, text, unquote};
+use crate::value::{dict_set, effect_field, value_of};
+
+static GENERICS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<.*").expect("a valid regex"));
+
+pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() == "struct_expression" {
+            let name = text(node.field("name"));
+            if !["CallRequest", "TriggerRequest"].contains(&last_part(&name, "::")) {
+                continue;
+            }
+            for item in node.field("body").map(|b| b.named()).unwrap_or_default() {
+                if item.kind() == "field_initializer" && text(item.field("field")) == "function_id"
+                {
+                    out.push((node, item.field("value")));
+                } else if item.kind() == "shorthand_field_initializer"
+                    && item.text() == "function_id"
+                {
+                    out.push((node, Some(item)));
+                }
+            }
+        } else if node.kind() == "call_expression"
+            && node.field("function").is_some_and(request_new)
+            && let Some(&first) = Lang::Rust.call_args(node).first()
+        {
+            out.push((node, Some(first)));
+        }
+    }
+    out
+}
+
+/// `CallRequest::new`, `TriggerRequest::new`, and the same with a path, as `iii_sdk::CallRequest::new`.
+fn request_new(function: N) -> bool {
+    if function.kind() != "scoped_identifier" || text(function.field("name")) != "new" {
+        return false;
+    }
+    let path = function.field("path");
+    let path = match path {
+        Some(p) if p.kind() == "scoped_identifier" => p.field("name"),
+        _ => path,
+    };
+    path.is_some_and(|p| p.kind() == "identifier")
+        && ["CallRequest", "TriggerRequest"].contains(&text(path).as_str())
+}
+
+/// "x".into(), "x".to_string(), String::from("x"), &x -> the inner value.
+pub(super) fn unwrap(node: Option<N>) -> Option<N> {
+    let mut node = node;
+    while let Some(current) = node {
+        if current.kind() == "call_expression" {
+            let function = current.field("function");
+            let args = Lang::Rust.call_args(current);
+            if let Some(f) = function
+                && f.kind() == "field_expression"
+                && ["into", "to_string", "to_owned", "clone"]
+                    .contains(&text(f.field("field")).as_str())
+                && args.is_empty()
+            {
+                node = f.field("value");
+                continue;
+            }
+            if let Some(f) = function
+                && f.text().replace(' ', "") == "String::from"
+                && args.len() == 1
+            {
+                node = Some(args[0]);
+                continue;
+            }
+        }
+        if current.kind() == "reference_expression" {
+            node = current.field("value");
+            continue;
+        }
+        return node;
+    }
+    node
+}
+
+pub(super) fn constants(root: N) -> Vec<(String, String)> {
+    root.walk()
+        .filter(|node| node.is(&["const_item", "static_item"]))
+        .filter_map(|node| {
+            unquote(node.field("value")).map(|value| (text(node.field("name")), value))
+        })
+        .collect()
+}
+
+pub(super) fn function_name(node: N) -> Option<String> {
+    let parent = node.parent()?;
+    (parent.kind() == "let_declaration").then(|| text(parent.field("pattern")))
+}
+
+/// `KvStore` of `KvStore`, `KvStore<T>` or `crate::store::KvStore`.
+fn type_name(node: Option<N>) -> Option<String> {
+    let node = node?;
+    let bare = GENERICS.replace_all(&node.text(), "").into_owned();
+    Some(last_part(strip(&bare), "::").to_string())
+}
+
+/// The type of the nearest `impl` (or trait) around a node, or None.
+fn impl_of(node: N) -> Option<String> {
+    let mut parent = node.parent();
+    while let Some(p) = parent.filter(|p| !p.is(&["impl_item", "trait_item"])) {
+        parent = p.parent();
+    }
+    let parent = parent?;
+    type_name(parent.field(if parent.kind() == "impl_item" {
+        "type"
+    } else {
+        "name"
+    }))
+}
+
+// A name finds a function by how the code calls it, as rustc does:
+//   f(x)       a free function, or a closure: Fn(f)
+//   x.f()      a method of any type, as a trait object can be any: Method(f)
+//   T::f(x)    the function f of `impl T`; Self is the impl around: Path(T, f)
+// So `Vec::new()` or a variable named `update` finds no function of the worker.
+pub(super) fn definition_keys(node: N) -> Vec<Key> {
+    let name = match Lang::Rust.function_name(node) {
+        Some(name) if !name.is_empty() => name,
+        _ => return vec![],
+    };
+    let in_impl = node.kind() == "function_item"
+        && node.parent().is_some_and(|body| {
+            body.kind() == "declaration_list"
+                && body
+                    .parent()
+                    .is_some_and(|item| item.is(&["impl_item", "trait_item"]))
+        });
+    if in_impl {
+        let owner = impl_of(node);
+        return vec![Key::Method(name.clone()), Key::Path(owner, name)];
+    }
+    vec![Key::Fn(name)]
+}
+
+/// The key of `owner::name(...)`: a type's function, or a function of a module.
+fn path_key(owner: &str, name: String, at: N) -> Key {
+    if owner == "Self" {
+        return Key::Path(impl_of(at), name);
+    }
+    if starts_upper(owner) {
+        return Key::Path(Some(owner.to_string()), name);
+    }
+    Key::Fn(name)
+}
+
+/// The names that the function around a node binds: its parameters, and each
+/// `let`, `for`, closure and `match` pattern in it.
+fn bindings(node: N, file: usize, cache: &BindingsCache) -> Rc<HashSet<String>> {
+    let mut function = node.parent();
+    while let Some(f) = function.filter(|f| f.kind() != "function_item") {
+        function = f.parent();
+    }
+    let Some(function) = function else {
+        return Rc::new(HashSet::new());
+    };
+    let key = (file, function.start(), function.end());
+    if let Some(found) = cache.borrow().get(&key) {
+        return found.clone();
+    }
+    let mut out = HashSet::new();
+    for n in function.walk() {
+        let pattern = if n.is(&[
+            "let_declaration",
+            "parameter",
+            "for_expression",
+            "let_condition",
+        ]) {
+            n.field("pattern")
+        } else if n.is(&["closure_parameters", "match_pattern"]) {
+            Some(n)
+        } else {
+            None
+        };
+        if let Some(pattern) = pattern {
+            out.extend(
+                pattern
+                    .walk()
+                    .filter(|i| i.kind() == "identifier")
+                    .map(|i| i.text()),
+            );
+        }
+    }
+    let out = Rc::new(out);
+    cache.borrow_mut().insert(key, out.clone());
+    out
+}
+
+/// A call in the tokens of a macro: `f(`, `.f(` or `T::f(`. A name alone is a variable.
+fn macro_keys(node: N) -> Vec<Key> {
+    let after = node.next_sibling();
+    if !after.is_some_and(|a| a.kind() == "token_tree" && a.text().starts_with('(')) {
+        return vec![];
+    }
+    match node.prev_sibling() {
+        Some(before) if before.kind() == "." => vec![Key::Method(node.text())],
+        Some(before) if before.kind() == "::" => {
+            let owner = text(before.prev_sibling());
+            vec![path_key(&owner, node.text(), node)]
+        }
+        _ => vec![Key::Fn(node.text())],
+    }
+}
+
+pub(super) fn reference_keys(node: N, file: usize, cache: &BindingsCache) -> Vec<Key> {
+    match node.kind() {
+        "scoped_identifier" => {
+            let parent = node.parent();
+            if let Some(parent) = parent
+                && parent.kind() == "scoped_identifier"
+                && parent.field("path").is_some_and(|path| path.same(node))
+            {
+                return vec![]; // the start of a longer path
+            }
+            let path = node.field("path");
+            let path_text = text(path);
+            let last = last_part(&path_text, "::");
+            let name = text(node.field("name"));
+            let owner = if starts_upper(last) {
+                type_name(path).unwrap_or_default()
+            } else {
+                last.to_string()
+            };
+            vec![path_key(&owner, name, node)] // a module of the worker: crate::store::f, store::f
+        }
+        "identifier" => {
+            let Some(parent) = node.parent() else {
+                return vec![];
+            };
+            if parent.is(&["scoped_identifier", "scoped_type_identifier"]) {
+                return vec![];
+            }
+            if parent.kind() == "token_tree" {
+                return macro_keys(node);
+            }
+            // f(..), and f::<T>(..): the callee is in a `generic_function`.
+            let callee = if parent.kind() == "generic_function"
+                && parent.field("function").is_some_and(|f| f.same(node))
+            {
+                parent
+            } else {
+                node
+            };
+            if let Some(call) = callee.parent()
+                && call.kind() == "call_expression"
+                && call.field("function").is_some_and(|f| f.same(callee))
+            {
+                return vec![Key::Fn(node.text())];
+            }
+            // A function as a value, as `.map(parse)`; a variable of the same name is not one.
+            if parent.kind() == "arguments" && !bindings(node, file, cache).contains(&node.text()) {
+                return vec![Key::Fn(node.text())];
+            }
+            vec![]
+        }
+        "field_identifier" => {
+            let Some(parent) = node.parent().filter(|p| p.kind() == "field_expression") else {
+                return vec![];
+            };
+            let mut call = parent.parent();
+            if let Some(c) = call.filter(|c| c.kind() == "generic_function") {
+                call = c.parent();
+            }
+            if call.is_some_and(|c| c.kind() == "call_expression") {
+                return vec![Key::Method(node.text())];
+            }
+            vec![]
+        }
+        _ => vec![],
+    }
+}
+
+pub(super) fn params(node: N) -> Vec<String> {
+    let params = node
+        .field("parameters")
+        .map(|p| p.named())
+        .unwrap_or_default();
+    params
+        .into_iter()
+        .filter(|p| p.kind() != "self_parameter")
+        .map(|p| {
+            let written = p.field("pattern").unwrap_or(p).text();
+            let before_type = written.split(':').next().unwrap_or("");
+            strip(&before_type.replace("mut ", "")).to_string()
+        })
+        .collect()
+}
+
+pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
+    // value.fx::<E>()
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "generic_function" {
+            continue;
+        }
+        if let Some(function) = node.field("function")
+            && function.kind() == "field_expression"
+            && text(function.field("field")) == "fx"
+            && let Some(args) = node.field("type_arguments")
+            && let Some(&first) = args.named().first()
+            && let Some(marked) = node.parent()
+        {
+            out.push((marked, first));
+        }
+    }
+    out
+}
+
+pub(super) fn foreign(node: N, modules: &HashSet<String>) -> bool {
+    // reqwest::get, std::fs::write: the first name is a crate, not a module of the worker.
+    if node.kind() != "scoped_identifier" {
+        return false;
+    }
+    let path = text(node.field("path"));
+    let first = path.split("::").next().unwrap_or("");
+    starts_lower(first) && !["self", "crate", "super"].contains(&first) && !modules.contains(first)
+}
+
+/// The parts of a path: `workers :: state` is ["workers", "state"].
+fn parts(node: Option<N>) -> Vec<String> {
+    match node {
+        Some(node) => node
+            .text()
+            .replace(' ', "")
+            .split("::")
+            .map(str::to_string)
+            .collect(),
+        None => vec![],
+    }
+}
+
+fn joined(prefix: &[String], rest: impl IntoIterator<Item = String>) -> Vec<String> {
+    prefix.iter().cloned().chain(rest).collect()
+}
+
+fn uses(
+    node: N,
+    prefix: &[String],
+    names: &mut HashMap<String, Vec<String>>,
+    globs: &mut Vec<Vec<String>>,
+) {
+    match node.kind() {
+        "use_as_clause" => {
+            names.insert(
+                text(node.field("alias")),
+                joined(prefix, parts(node.field("path"))),
+            );
+        }
+        "scoped_use_list" => {
+            let inner = joined(prefix, parts(node.field("path")));
+            for item in node.field("list").map(|l| l.named()).unwrap_or_default() {
+                uses(item, &inner, names, globs);
+            }
+        }
+        "use_list" => {
+            for item in node.named() {
+                uses(item, prefix, names, globs);
+            }
+        }
+        "use_wildcard" => {
+            globs.push(joined(
+                prefix,
+                parts(Some(node)).into_iter().filter(|part| part != "*"),
+            ));
+        }
+        // state::{self}: the name `state`
+        "self" if !prefix.is_empty() => {
+            names.insert(prefix[prefix.len() - 1].clone(), prefix.to_vec());
+        }
+        _ => {
+            let path = joined(prefix, parts(Some(node)));
+            names.insert(path.last().cloned().unwrap_or_default(), path);
+        }
+    }
+}
+
+pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
+    // A call through a binding, with each form of `use`:
+    //   workers::state::get(input)
+    //   use workers::{audit, state};      state::get(input)
+    //   use workers::audit::record;       record(event)
+    //   use workers::state as st;         st::get(input)
+    //   use workers::*;                   state::get(input)
+    // And with one client: workers::with_client(&other).state().get(input)
+    let mut names = HashMap::new(); // {a name of the file: its path}
+    let mut globs = Vec::new(); // the paths of each `use path::*`
+    for node in root.walk() {
+        if node.kind() == "use_declaration"
+            && let Some(argument) = node.field("argument")
+        {
+            uses(argument, &[], &mut names, &mut globs);
+        }
+    }
+    // A function of the file comes before a name of a `use path::*`.
+    let local: HashSet<String> = root
+        .named()
+        .into_iter()
+        .filter(|n| n.kind() == "function_item")
+        .map(|n| text(n.field("name")))
+        .collect();
+
+    let under_workers = |path: Vec<String>| -> Option<Vec<String>> {
+        let path: Vec<String> = path
+            .into_iter()
+            .filter(|part| !["crate", "self", "super"].contains(&part.as_str()))
+            .collect();
+        (path.first().map(String::as_str) == Some("workers")).then(|| path[1..].to_vec())
+    };
+    // The paths that the name of a called function can have, with the `use` of the file.
+    let paths_of = |function: N| -> Vec<Option<Vec<String>>> {
+        let called = parts(Some(function));
+        let mut paths = vec![called.clone()];
+        if let Some(path) = names.get(&called[0]) {
+            paths.push(joined(path, called[1..].iter().cloned()));
+        }
+        if !(called.len() == 1 && local.contains(&called[0])) {
+            paths.extend(
+                globs
+                    .iter()
+                    .map(|glob| joined(glob, called.iter().cloned())),
+            );
+        }
+        paths.into_iter().map(under_workers).collect()
+    };
+
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "call_expression" {
+            continue;
+        }
+        let Some(function) = node.field("function") else {
+            continue;
+        };
+        if function.kind() == "field_expression" {
+            // A chain of methods on `with_client(&other)`: the bindings with one client.
+            let mut methods = Vec::new();
+            let mut value = Some(function);
+            while let Some(v) = value.filter(|v| v.kind() == "field_expression") {
+                methods.insert(0, text(v.field("field")));
+                value = v
+                    .field("value")
+                    .filter(|inner| inner.kind() == "call_expression")
+                    .and_then(|inner| inner.field("function"));
+            }
+            let with_client = vec!["with_client".to_string()];
+            let starts = value.is_some_and(|v| {
+                v.is(&["identifier", "scoped_identifier"])
+                    && paths_of(v).contains(&Some(with_client.clone()))
+            });
+            if starts && let Some(id) = bound(bindings, &methods) {
+                out.push((node, id));
+            }
+            continue;
+        }
+        if !function.is(&["identifier", "scoped_identifier"]) {
+            continue;
+        }
+        for path in paths_of(function).into_iter().flatten() {
+            if let Some(id) = bound(bindings, &path) {
+                out.push((node, id));
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
+    // impl Resource for Notes { const PLACE: Place = Place::Memory { name: "notes" }; }
+    // impl Function for StateGet { const ID: &str = "state::get"; }
+    // impl Host for Pg { const ADDRESS: Address = Address::Fixed { host: "pg.internal", port: 5432 }; }
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "impl_item" || node.field("trait").is_none() {
+            continue;
+        }
+        let trait_name = text(node.field("trait"));
+        let trait_name = last_part(&trait_name, "::");
+        let name = text(node.field("type"));
+        let body = node
+            .field("body")
+            .ok_or_else(|| anyhow!("an impl without a body at line {}", node.first_line()))?;
+        let mut consts: HashMap<String, Option<N>> = HashMap::new();
+        for c in body.named() {
+            if c.kind() == "const_item" {
+                consts.insert(text(c.field("name")), c.field("value"));
+            }
+        }
+        let get = |key: &str| consts.get(key).copied().flatten();
+        if trait_name == "Function" {
+            let fields = vec![("id".to_string(), value_of(get("ID"))?)];
+            out.push((name, "Function".to_string(), fields, Vec::new()));
+        } else if trait_name == "Host" {
+            let fields = vec![("address".to_string(), value_of(get("ADDRESS"))?)];
+            out.push((name, "Host".to_string(), fields, Vec::new()));
+        } else if trait_name == "Resource"
+            && let Some(place) = get("PLACE").filter(|p| p.kind() == "struct_expression")
+        {
+            let kind = last_part(&text(place.field("name")), "::").to_string();
+            let mut fields = Vec::new();
+            let items = place.field("body").map(|b| b.named()).unwrap_or_default();
+            for item in items {
+                let key = text(item.field("field"));
+                if item.kind() == "field_initializer" && effect_field(&kind, &key) {
+                    let value = value_of(item.field("value"))?;
+                    dict_set(&mut fields, &key, value);
+                }
+            }
+            out.push((name, kind, fields, Vec::new()));
+        }
+    }
+    Ok(out)
+}

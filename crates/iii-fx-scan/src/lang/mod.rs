@@ -1,0 +1,337 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The shapes of each language in its tree-sitter grammar.
+
+mod go;
+mod javascript;
+mod python;
+mod rust;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use anyhow::Result;
+
+use crate::Bindings;
+use crate::tree::{N, text};
+use crate::value::{Dict, Value};
+
+/// A parameter of a function, as a caller fills it.
+pub(crate) struct Param {
+    pub(crate) name: String,
+    /// Its place among the arguments of a call, or None when a caller gives it only by its name.
+    pub(crate) at: Option<usize>,
+    /// A caller can give it by its name: Python `send(id="state::get")`.
+    pub(crate) by_name: bool,
+    /// A caller can leave it out: it has a default value.
+    pub(crate) omissible: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lang {
+    /// JavaScript, and TypeScript with its own grammar.
+    JavaScript,
+    Python,
+    Go,
+    Rust,
+}
+
+/// A key that finds a function from a name in the code.
+///
+/// JavaScript, Python and Go find a function by its name. Rust finds it as
+/// rustc does (see `rust::definition_keys`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Key {
+    Name(String),
+    Fn(String),
+    Method(String),
+    Path(Option<String>, String),
+}
+
+/// A thing that the types name: (name, kind, fields, values).
+pub(crate) type TypeDefinition = (String, String, Dict, Vec<Option<Value>>);
+
+/// The names that a Rust function binds, by (file, start, end) of the function: one cache for each scan.
+pub(crate) type BindingsCache = RefCell<HashMap<(usize, usize, usize), Rc<HashSet<String>>>>;
+
+impl Lang {
+    pub(crate) fn of(language: &str) -> Lang {
+        match language {
+            "python" => Lang::Python,
+            "go" => Lang::Go,
+            "rust" => Lang::Rust,
+            _ => Lang::JavaScript,
+        }
+    }
+
+    pub(crate) fn function_types(self) -> &'static [&'static str] {
+        match self {
+            Lang::JavaScript => &[
+                "function_declaration",
+                "arrow_function",
+                "function_expression",
+                "method_definition",
+                "function",
+            ],
+            Lang::Python => &["function_definition", "lambda"],
+            Lang::Go => &["function_declaration", "method_declaration", "func_literal"],
+            Lang::Rust => &["function_item", "closure_expression"],
+        }
+    }
+
+    pub(crate) fn call_types(self) -> &'static [&'static str] {
+        match self {
+            Lang::Python => &["call"],
+            _ => &["call_expression"],
+        }
+    }
+
+    /// (call node, id expression node) for each engine call.
+    pub(crate) fn engine_calls<'a>(self, root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
+        match self {
+            Lang::JavaScript => javascript::engine_calls(root),
+            Lang::Python => python::engine_calls(root),
+            Lang::Go => go::engine_calls(root),
+            Lang::Rust => rust::engine_calls(root),
+        }
+    }
+
+    /// The constants of a file with a text value, in the order of the source.
+    pub(crate) fn constants(self, root: N) -> Vec<(String, String)> {
+        match self {
+            Lang::JavaScript => javascript::constants(root),
+            Lang::Python => python::constants(root),
+            Lang::Go => go::constants(root),
+            Lang::Rust => rust::constants(root),
+        }
+    }
+
+    pub(crate) fn unwrap(self, node: Option<N>) -> Option<N> {
+        match self {
+            Lang::Rust => rust::unwrap(node),
+            _ => node,
+        }
+    }
+
+    /// The name a call calls: `save` in save(x), self.save(x), mod::save(x).
+    pub(crate) fn callee_name(self, call: N) -> Option<String> {
+        let mut function = call.field("function")?;
+        // Rust `fetch::<T>(..)`, `x.get::<T>(..)`: the callee is in a `generic_function`.
+        if self == Lang::Rust && function.kind() == "generic_function" {
+            function = function.field("function")?;
+        }
+        let name = match (self, function.kind()) {
+            (_, "identifier") => return Some(function.text()),
+            (Lang::JavaScript, "member_expression") => "property",
+            (Lang::Python, "attribute") => "attribute",
+            (Lang::Go, "selector_expression") => "field",
+            (Lang::Rust, "field_expression") => "field",
+            (Lang::Rust, "scoped_identifier") => "name",
+            _ => return None,
+        };
+        Some(text(function.field(name)))
+    }
+
+    pub(crate) fn call_args(self, call: N) -> Vec<N> {
+        let skip: &[&str] = match self {
+            Lang::Python => &["comment", "keyword_argument"],
+            Lang::Rust => &["comment", "attribute_item"],
+            _ => &["comment"],
+        };
+        call.field("arguments")
+            .map(|args| args.named_without(skip))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn function_name(self, node: N) -> Option<String> {
+        if let Some(name) = node.field("name") {
+            return Some(name.text());
+        }
+        match self {
+            Lang::JavaScript => javascript::function_name(node),
+            Lang::Python => python::function_name(node),
+            Lang::Go => go::function_name(node),
+            Lang::Rust => rust::function_name(node),
+        }
+    }
+
+    /// The keys that find a function from a name in the code.
+    pub(crate) fn definition_keys(self, node: N) -> Vec<Key> {
+        match self {
+            Lang::Rust => rust::definition_keys(node),
+            _ => match self.function_name(node) {
+                Some(name) if !name.is_empty() => vec![Key::Name(name)],
+                _ => vec![],
+            },
+        }
+    }
+
+    /// The keys of the functions that a node can name.
+    pub(crate) fn reference_keys(self, node: N, file: usize, cache: &BindingsCache) -> Vec<Key> {
+        match self {
+            Lang::Rust => rust::reference_keys(node, file, cache),
+            _ if node.is(&["identifier", "property_identifier", "field_identifier"]) => {
+                vec![Key::Name(node.text())]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The parameters of a function, in their order.
+    pub(crate) fn params(self, node: N) -> Vec<Param> {
+        let names = match self {
+            Lang::JavaScript => javascript::params(node),
+            Lang::Python => return python::params(node),
+            Lang::Go => go::params(node),
+            Lang::Rust => rust::params(node),
+        };
+        // Go and Rust have no default values.
+        let omissible = match self {
+            Lang::JavaScript => javascript::omissible(node),
+            _ => vec![],
+        };
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(at, name)| Param {
+                name,
+                at: Some(at),
+                by_name: false,
+                omissible: omissible.get(at).copied().unwrap_or(false),
+            })
+            .collect()
+    }
+
+    /// (registration call, id expression, handler node) for each registration.
+    pub(crate) fn registrations<'a>(self, root: N<'a>) -> Vec<(N<'a>, N<'a>, N<'a>)> {
+        let mut out = Vec::new();
+        for node in root.walk() {
+            let found = match self {
+                Lang::JavaScript => {
+                    let function = node.field("function");
+                    let registers = node.kind() == "call_expression"
+                        && function.is_some_and(|f| f.kind() == "member_expression")
+                        && text(function.and_then(|f| f.field("property"))) == "registerFunction";
+                    registers.then(|| self.call_args(node)).and_then(first_two)
+                }
+                Lang::Python => {
+                    let function = node.field("function");
+                    let registers = node.kind() == "call"
+                        && function.is_some_and(|f| f.kind() == "attribute")
+                        && text(function.and_then(|f| f.field("attribute"))) == "register_function";
+                    // register_function(function_id, handler_or_invocation), by place or by name.
+                    registers
+                        .then(|| {
+                            let args = self.call_args(node);
+                            let named = |key: &str| python::keyword_argument(node, key);
+                            let id = args.first().copied().or_else(|| named("function_id"));
+                            let handler = args
+                                .get(1)
+                                .copied()
+                                .or_else(|| named("handler_or_invocation"));
+                            id.zip(handler)
+                        })
+                        .flatten()
+                }
+                // client.RegisterFunction(id, handler), iii.RegisterFunctionTyped(client, id, handler)
+                Lang::Go if node.kind() == "call_expression" => {
+                    // With one type argument, `iii.RegisterFunctionTyped[Req](..)` is an index expression.
+                    let function = node.field("function").map(|f| {
+                        if f.kind() == "index_expression" {
+                            f.field("operand").unwrap_or(f)
+                        } else {
+                            f
+                        }
+                    });
+                    let name = match function {
+                        Some(f) if f.kind() == "selector_expression" => text(f.field("field")),
+                        _ => text(function),
+                    };
+                    match name.as_str() {
+                        "RegisterFunction" => first_two(self.call_args(node)),
+                        "RegisterFunctionTyped" => {
+                            first_two(self.call_args(node).into_iter().skip(1).collect())
+                        }
+                        _ => None,
+                    }
+                }
+                Lang::Go => None,
+                Lang::Rust => {
+                    let registers = node.kind() == "call_expression"
+                        && self.callee_name(node).as_deref() == Some("register_function");
+                    registers.then(|| self.call_args(node)).and_then(first_two)
+                }
+            };
+            if let Some((id, handler)) = found {
+                out.push((node, id, handler));
+            }
+        }
+        out
+    }
+
+    /// (marked expression, effect type node) for each effect type.
+    pub(crate) fn markers<'a>(self, root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
+        match self {
+            Lang::JavaScript => javascript::markers(root),
+            Lang::Python => python::markers(root),
+            Lang::Go => go::markers(root),
+            Lang::Rust => rust::markers(root),
+        }
+    }
+
+    /// (name, kind, fields, values) for each thing that the types name.
+    pub(crate) fn type_definitions(self, root: N) -> Result<Vec<TypeDefinition>> {
+        match self {
+            Lang::JavaScript => javascript::type_definitions(root),
+            Lang::Python => python::type_definitions(root),
+            Lang::Go => go::type_definitions(root),
+            Lang::Rust => rust::type_definitions(root),
+        }
+    }
+
+    /// True when the node names an item of another package: it is not a local function.
+    pub(crate) fn foreign(self, node: N, modules: &HashSet<String>) -> bool {
+        match self {
+            Lang::Rust => rust::foreign(node, modules),
+            _ => false,
+        }
+    }
+
+    /// (call node, function id) for each call through a generated binding,
+    /// such as `notes.save(...)`.
+    pub(crate) fn binding_calls<'a>(
+        self,
+        root: N<'a>,
+        bindings: &Bindings,
+    ) -> Vec<(N<'a>, String)> {
+        match self {
+            Lang::JavaScript => javascript::binding_calls(root, bindings),
+            Lang::Python => python::binding_calls(root, bindings),
+            Lang::Go => go::binding_calls(root, bindings),
+            Lang::Rust => rust::binding_calls(root, bindings),
+        }
+    }
+}
+
+/// `bindings[path]`, when the path is there.
+fn bound(bindings: &Bindings, path: &[String]) -> Option<String> {
+    bindings.get(path).cloned()
+}
+
+/// The first two arguments, when there are two or more.
+fn first_two(args: Vec<N>) -> Option<(N, N)> {
+    match args.as_slice() {
+        [first, second, ..] => Some((*first, *second)),
+        _ => None,
+    }
+}
+
+/// The value of the argument `key=value` of a Python call, or None.
+pub(crate) fn keyword_argument<'a>(call: N<'a>, key: &str) -> Option<N<'a>> {
+    python::keyword_argument(call, key)
+}
