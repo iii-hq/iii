@@ -46,7 +46,8 @@ pub enum ComposeError {
     #[error(
         "engine worker '{worker}' is not configurable inside worker-compose.yaml. Move project \
          workers under containers; engine.workers accepts configuration, iii-worker-manager, \
-         iii-http-functions and iii-stream. Sandboxes are configured under engine.sandbox"
+         iii-http-functions, iii-stream and iii-calls-record. Sandboxes are configured under \
+         engine.sandbox"
     )]
     UnsupportedEngineWorker { worker: String },
 

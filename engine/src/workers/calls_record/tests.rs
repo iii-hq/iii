@@ -1,0 +1,583 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+use std::{sync::Arc, time::Duration};
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use super::*;
+use crate::{
+    engine::{NamespaceConflict, Outbound},
+    protocol::{Message, WORKER_NAMESPACE_CONFLICT},
+    worker_connections::WorkerConnection,
+    workers::{observability::metrics::ensure_default_meter, registry::WorkerRegistration},
+};
+
+fn registered(n: u64) -> CallEvent {
+    CallEvent::Register(Registered {
+        at_ms: n,
+        namespace: "default".into(),
+        function_id: format!("f{n}"),
+        worker: "w".into(),
+    })
+}
+
+fn numbers(events: &[CallEvent]) -> Vec<u64> {
+    events
+        .iter()
+        .map(|event| match event {
+            CallEvent::Register(registered) => registered.at_ms,
+            other => panic!("expected a registration, got {other:?}"),
+        })
+        .collect()
+}
+
+fn mocks(value: Value) -> Vec<CallMock> {
+    serde_json::from_value(value).expect("mocks")
+}
+
+// ---------------------------------------------------------------------------
+// The record
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nothing_is_recorded_and_no_mock_answers_while_no_worker_runs() {
+    let record = CallRecord::default();
+    record.set_mocks(mocks(json!([
+        { "function_id": "orders::get", "response": { "result": 1 } }
+    ])));
+    record.record(registered(1));
+
+    assert!(!record.is_on());
+    assert_eq!(record.events(0).events, vec![]);
+    assert_eq!(record.events(0).next, 0);
+    assert_eq!(record.mock_for("orders::get", &json!({})), None);
+}
+
+#[test]
+fn the_events_after_a_cursor_come_back_in_order() {
+    let record = CallRecord::default();
+    record.start();
+    for n in 1..=5 {
+        record.record(registered(n));
+    }
+
+    let all = record.events(0);
+    assert_eq!(numbers(&all.events), vec![1, 2, 3, 4, 5]);
+    assert_eq!((all.next, all.dropped), (5, 0));
+
+    let later = record.events(3);
+    assert_eq!(numbers(&later.events), vec![4, 5]);
+    assert_eq!((later.next, later.dropped), (5, 0));
+
+    let none = record.events(5);
+    assert!(none.events.is_empty());
+    assert_eq!((none.next, none.dropped), (5, 0));
+}
+
+#[test]
+fn past_the_cap_the_oldest_events_go_and_dropped_counts_them() {
+    let record = CallRecord::default();
+    record.start();
+    let total = MAX_EVENTS as u64 + 5;
+    for n in 1..=total {
+        record.record(registered(n));
+    }
+
+    let all = record.events(0);
+    assert_eq!(all.events.len(), MAX_EVENTS);
+    assert_eq!(numbers(&all.events[..1]), vec![6]);
+    assert_eq!((all.next, all.dropped), (total, 5));
+
+    // Two of the events after 3 are gone: 4 and 5.
+    let later = record.events(3);
+    assert_eq!(numbers(&later.events[..1]), vec![6]);
+    assert_eq!(later.dropped, 2);
+
+    let kept = record.events(10);
+    assert_eq!(numbers(&kept.events[..1]), vec![11]);
+    assert_eq!(kept.dropped, 0);
+}
+
+#[test]
+fn the_reply_names_dropped_only_when_events_were_lost() {
+    let reply = CallsEventsResult {
+        events: vec![],
+        next: 7,
+        dropped: 0,
+    };
+    assert_eq!(
+        serde_json::to_value(&reply).unwrap(),
+        json!({ "events": [], "next": 7 })
+    );
+}
+
+#[test]
+fn the_last_worker_to_stop_drops_the_record_and_the_mocks() {
+    let record = CallRecord::default();
+    record.start();
+    record.start();
+    record.record(registered(1));
+    record.set_mocks(mocks(json!([
+        { "function_id": "orders::get", "response": { "result": 1 } }
+    ])));
+
+    record.stop();
+    assert!(record.is_on(), "one worker still runs");
+    assert_eq!(record.events(0).events.len(), 1);
+
+    record.stop();
+    assert!(!record.is_on());
+    assert!(record.mocks().is_empty());
+    record.start();
+    assert!(record.events(0).events.is_empty());
+    // A stop with no worker running changes nothing.
+    record.stop();
+    record.stop();
+    assert!(!record.is_on());
+}
+
+// ---------------------------------------------------------------------------
+// The mocks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_mock_answers_a_call_whose_payload_has_its_keys() {
+    let record = CallRecord::default();
+    record.start();
+    record.set_mocks(mocks(json!([
+        { "function_id": "orders::get",
+          "request": { "payload": { "id": "o-1", "filter": { "status": "open" } } },
+          "response": { "result": { "total": 10 } } },
+        { "function_id": "orders::get",
+          "response": { "error": { "code": "NOT_FOUND", "message": "no order" } } },
+    ])));
+
+    let first = json!({ "id": "o-1", "filter": { "status": "open", "limit": 5 }, "x": 1 });
+    assert_eq!(
+        record.mock_for("orders::get", &first),
+        Some((0, MockResponse::Result(json!({ "total": 10 }))))
+    );
+
+    // A value that differs, or a key that is absent, skips the first mock.
+    for payload in [
+        json!({ "id": "o-2", "filter": { "status": "open" } }),
+        json!({ "id": "o-1" }),
+        json!("o-1"),
+    ] {
+        let (index, response) = record.mock_for("orders::get", &payload).expect("a mock");
+        assert_eq!(index, 1, "payload {payload}");
+        let (result, error) = response.into_parts();
+        let error = error.expect("an error");
+        assert_eq!(result, None);
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            ("NOT_FOUND", "no order")
+        );
+    }
+
+    assert_eq!(record.mock_for("orders::list", &first), None);
+}
+
+#[test]
+fn a_mock_response_is_one_result_or_one_error() {
+    let parse = |value: Value| serde_json::from_value::<CallMock>(value);
+
+    let null = parse(json!({ "function_id": "f", "response": { "result": null } })).unwrap();
+    assert_eq!(null.response, MockResponse::Result(Value::Null));
+    let (result, error) = null.response.into_parts();
+    assert_eq!(result, Some(Value::Null));
+    assert!(error.is_none());
+
+    for wrong in [
+        json!({ "function_id": "f", "response": {} }),
+        json!({ "function_id": "f", "response": { "result": 1, "error": { "code": "E", "message": "m" } } }),
+        json!({ "function_id": "f", "response": { "error": { "code": "E" } } }),
+        json!({ "function_id": "f", "response": { "result": 1 }, "extra": true }),
+        json!({ "function_id": "f", "request": { "body": {} }, "response": { "result": 1 } }),
+        json!({ "function": "f", "response": { "result": 1 } }),
+    ] {
+        assert!(parse(wrong.clone()).is_err(), "{wrong} must be refused");
+    }
+}
+
+#[test]
+fn the_inputs_take_the_engine_stamp_and_refuse_other_keys() {
+    let set: CallsSetInput =
+        serde_json::from_value(json!({ "mocks": [], "_caller_worker_id": "w-1" })).unwrap();
+    assert!(set.mocks.is_empty());
+    assert!(serde_json::from_value::<CallsSetInput>(json!({ "mock": [] })).is_err());
+
+    let events: CallsEventsInput =
+        serde_json::from_value(json!({ "_caller_worker_id": "w-1" })).unwrap();
+    assert_eq!(events.after, 0);
+    assert!(serde_json::from_value::<CallsEventsInput>(json!({ "since": 1 })).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// The worker
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_worker_runs_only_when_a_config_lists_it() {
+    let registration = inventory::iter::<WorkerRegistration>
+        .into_iter()
+        .find(|registration| registration.name == "iii-calls-record")
+        .expect("iii-calls-record is a worker of the engine");
+    assert!(!registration.is_default);
+    assert!(!registration.mandatory);
+}
+
+#[tokio::test]
+async fn the_worker_turns_the_record_on_and_its_functions_answer() {
+    ensure_default_meter();
+    let engine = Arc::new(Engine::new());
+    let worker = CallsRecordWorker::create(engine.clone(), None)
+        .await
+        .expect("create");
+    worker.initialize().await.expect("initialize");
+    worker.register_functions(engine.clone());
+    assert!(engine.calls.is_on());
+
+    let set = engine
+        .call(
+            "engine::calls::set",
+            json!({ "mocks": [{ "function_id": "orders::get", "response": { "result": 1 } }] }),
+        )
+        .await
+        .expect("engine::calls::set");
+    assert_eq!(
+        set,
+        Some(json!({ "mocks": [{ "function_id": "orders::get", "response": { "result": 1 } }] }))
+    );
+
+    let refused = engine
+        .call(
+            "engine::calls::set",
+            json!({ "mocks": [{ "function": "orders::get" }] }),
+        )
+        .await;
+    assert!(refused.is_err(), "a mock with a wrong key is refused");
+    assert_eq!(
+        engine.calls.mocks().len(),
+        1,
+        "a refused set changes nothing"
+    );
+
+    let events = engine
+        .call("engine::calls::events", json!({ "after": 0 }))
+        .await
+        .expect("engine::calls::events");
+    assert_eq!(events, Some(json!({ "events": [], "next": 0 })));
+
+    worker.destroy().await.expect("destroy");
+    assert!(!engine.calls.is_on());
+    assert!(engine.calls.mocks().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// What the engine records
+// ---------------------------------------------------------------------------
+
+struct Connection {
+    worker: WorkerConnection,
+    rx: mpsc::Receiver<Outbound>,
+}
+
+fn connect(engine: &Engine, name: &str) -> Connection {
+    let (tx, rx) = mpsc::channel::<Outbound>(16);
+    let worker = WorkerConnection::new(tx);
+    engine.worker_registry.register_worker(worker.clone());
+    engine.worker_registry.update_worker_metadata(
+        &worker.id,
+        "node".into(),
+        None,
+        Some(name.into()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    Connection { worker, rx }
+}
+
+fn register_message(function_id: &str) -> Message {
+    Message::RegisterFunction {
+        id: function_id.into(),
+        description: None,
+        request_format: None,
+        response_format: None,
+        metadata: None,
+        invocation: None,
+        args_format: None,
+        private: false,
+        observable: true,
+        observe: None,
+        effects: None,
+    }
+}
+
+fn invoke_message(function_id: &str, data: Value, invocation_id: Option<Uuid>) -> Message {
+    Message::InvokeFunction {
+        invocation_id,
+        function_id: function_id.into(),
+        data,
+        traceparent: None,
+        baggage: None,
+        action: None,
+        metadata: None,
+        namespace: None,
+        caller: Some(Box::new(crate::protocol::Caller {
+            function_id: Some("shop::checkout".into()),
+            invocation_id: Some("inv-0".into()),
+            ..Default::default()
+        })),
+        observe_depth: None,
+        activation: None,
+    }
+}
+
+async fn next_frame(rx: &mut mpsc::Receiver<Outbound>) -> Message {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for a frame")
+            .expect("channel open")
+        {
+            Outbound::Protocol(message) => return message,
+            _ => continue,
+        }
+    }
+}
+
+fn on_engine() -> Arc<Engine> {
+    ensure_default_meter();
+    let engine = Arc::new(Engine::new());
+    engine.calls.start();
+    engine
+}
+
+#[tokio::test]
+async fn a_mock_answers_a_call_of_a_worker_and_the_record_has_it() {
+    let engine = on_engine();
+    let mut shop = connect(&engine, "shop");
+    engine.calls.set_mocks(mocks(json!([
+        { "function_id": "orders::get",
+          "request": { "payload": { "id": "o-1" } },
+          "response": { "result": { "total": 10 } } }
+    ])));
+
+    let invocation_id = Uuid::new_v4();
+    engine
+        .router_msg(
+            &shop.worker,
+            &invoke_message("orders::get", json!({ "id": "o-1" }), Some(invocation_id)),
+        )
+        .await
+        .expect("invoke");
+
+    match next_frame(&mut shop.rx).await {
+        Message::InvocationResult {
+            invocation_id: answered,
+            function_id,
+            result,
+            error,
+            ..
+        } => {
+            assert_eq!(answered, invocation_id);
+            assert_eq!(function_id, "orders::get");
+            assert_eq!(result, Some(json!({ "total": 10 })));
+            assert!(error.is_none());
+        }
+        other => panic!("expected the answer of the mock, got {other:?}"),
+    }
+
+    let events = engine.calls.events(0).events;
+    let [CallEvent::Call(call)] = events.as_slice() else {
+        panic!("expected one call, got {events:?}");
+    };
+    assert_eq!(call.function_id, "orders::get");
+    assert_eq!(call.namespace, "default");
+    assert_eq!(
+        call.payload,
+        json!({ "id": "o-1" }),
+        "the payload as the worker sent it"
+    );
+    assert_eq!(call.invocation_id, Some(invocation_id.to_string()));
+    assert_eq!(
+        call.caller,
+        Caller {
+            worker: "shop".into(),
+            function_id: Some("shop::checkout".into()),
+            invocation_id: Some("inv-0".into()),
+        }
+    );
+    assert_eq!(call.mock, Some(0));
+    assert_eq!(call.observer, None);
+}
+
+#[tokio::test]
+async fn a_call_no_mock_names_is_recorded_and_goes_to_its_function() {
+    let engine = on_engine();
+    let mut orders = connect(&engine, "orders");
+    let shop = connect(&engine, "shop");
+    engine
+        .router_msg(&orders.worker, &register_message("orders::get"))
+        .await
+        .expect("register");
+    engine.calls.set_mocks(mocks(json!([
+        { "function_id": "orders::get",
+          "request": { "payload": { "id": "o-1" } },
+          "response": { "result": 1 } }
+    ])));
+
+    engine
+        .router_msg(
+            &shop.worker,
+            &invoke_message("orders::get", json!({ "id": "o-2" }), Some(Uuid::new_v4())),
+        )
+        .await
+        .expect("invoke");
+
+    match next_frame(&mut orders.rx).await {
+        Message::InvokeFunction { function_id, .. } => assert_eq!(function_id, "orders::get"),
+        other => panic!("expected the call to reach orders, got {other:?}"),
+    }
+
+    let events = engine.calls.events(0).events;
+    assert!(
+        matches!(&events[0], CallEvent::Register(r) if r.function_id == "orders::get" && r.worker == "orders"),
+        "{events:?}"
+    );
+    let CallEvent::Call(call) = &events[1] else {
+        panic!("expected a call, got {events:?}");
+    };
+    assert_eq!(
+        (call.function_id.as_str(), call.mock),
+        ("orders::get", None)
+    );
+    assert_eq!(call.caller.worker, "shop");
+}
+
+#[tokio::test]
+async fn a_void_call_gets_no_answer_from_a_mock() {
+    let engine = on_engine();
+    let mut shop = connect(&engine, "shop");
+    engine.calls.set_mocks(mocks(json!([
+        { "function_id": "audit::log", "response": { "result": true } }
+    ])));
+
+    let mut message = invoke_message("audit::log", json!({}), Some(Uuid::new_v4()));
+    if let Message::InvokeFunction { action, .. } = &mut message {
+        *action = Some(crate::protocol::CallAction::Void);
+    }
+    engine
+        .router_msg(&shop.worker, &message)
+        .await
+        .expect("invoke");
+
+    let CallEvent::Call(call) = &engine.calls.events(0).events[0] else {
+        panic!("expected a call");
+    };
+    assert_eq!(call.mock, Some(0));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), shop.rx.recv())
+            .await
+            .is_err(),
+        "nobody waits for a void call"
+    );
+}
+
+#[tokio::test]
+async fn the_calls_of_the_record_itself_are_not_recorded() {
+    let engine = on_engine();
+    let worker = CallsRecordWorker::create(engine.clone(), None)
+        .await
+        .expect("create");
+    worker.register_functions(engine.clone());
+    let mut tester = connect(&engine, "tester");
+
+    engine
+        .router_msg(
+            &tester.worker,
+            &invoke_message(
+                "engine::calls::events",
+                json!({ "after": 0 }),
+                Some(Uuid::new_v4()),
+            ),
+        )
+        .await
+        .expect("invoke");
+    match next_frame(&mut tester.rx).await {
+        Message::InvocationResult { result, .. } => {
+            assert_eq!(result, Some(json!({ "events": [], "next": 0 })))
+        }
+        other => panic!("expected the record, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_registration_is_recorded() {
+    let engine = on_engine();
+    let first = connect(&engine, "orders");
+    let mut second = connect(&engine, "orders-2");
+    engine
+        .router_msg(&first.worker, &register_message("orders::get"))
+        .await
+        .expect("register");
+    engine
+        .router_msg(&second.worker, &register_message("orders::get"))
+        .await
+        .expect("register");
+
+    match next_frame(&mut second.rx).await {
+        Message::RegistrationRejected { code, .. } => {
+            assert_eq!(code, crate::protocol::FUNCTION_NAMESPACE_CONFLICT)
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let events = engine.calls.events(0).events;
+    assert_eq!(
+        events[1],
+        CallEvent::Rejected(Rejected {
+            at_ms: match &events[1] {
+                CallEvent::Rejected(rejected) => rejected.at_ms,
+                other => panic!("expected a refusal, got {other:?}"),
+            },
+            namespace: "default".into(),
+            worker: "orders-2".into(),
+            function_id: Some("orders::get".into()),
+            code: crate::protocol::FUNCTION_NAMESPACE_CONFLICT.into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_refused_worker_name_is_recorded_with_that_name() {
+    let engine = on_engine();
+    let connection = connect(&engine, "orders");
+    engine
+        .reject_worker_registration(
+            connection.worker.id,
+            NamespaceConflict {
+                namespace: "default".into(),
+                name: "state".into(),
+                owner_worker_id: Uuid::new_v4().to_string(),
+            },
+        )
+        .await;
+    let CallEvent::Rejected(rejected) = &engine.calls.events(0).events[0] else {
+        panic!("expected a refusal");
+    };
+    assert_eq!(
+        (rejected.worker.as_str(), rejected.code.as_str()),
+        ("state", WORKER_NAMESPACE_CONFLICT)
+    );
+}

@@ -36,6 +36,7 @@ use crate::{
     worker_connections::{RuntimeWorkerInfo, WorkerConnection, WorkerConnectionRegistry},
     workers::worker::rbac_session::Session,
     workers::{
+        calls_record,
         http_functions::HttpFunctionsWorker,
         worker::{
             WorkerManagerConfig,
@@ -516,6 +517,9 @@ pub struct Engine {
     /// [`Engine::registration_namespace_grace`], where the `III_NAMESPACE_GRACE_MS`
     /// env var takes precedence and an unset lock falls back to the 5s default.
     registration_namespace_grace_ms: Arc<std::sync::OnceLock<u64>>,
+    /// The record of what workers do through the engine, and the mocks that
+    /// answer calls: both only while an `iii-calls-record` worker runs.
+    pub(crate) calls: Arc<crate::workers::calls_record::CallRecord>,
 }
 
 fn resolve_registration_id(worker: &WorkerConnection, id: &str) -> String {
@@ -640,6 +644,7 @@ impl Engine {
             namespace_grace_tasks: Arc::new(DashMap::new()),
             active_scope,
             registration_namespace_grace_ms: Arc::new(std::sync::OnceLock::new()),
+            calls: Arc::new(crate::workers::calls_record::CallRecord::default()),
         }
     }
 
@@ -791,7 +796,121 @@ impl Engine {
     }
 
     async fn send_msg(&self, worker: &WorkerConnection, msg: Message) -> bool {
+        if let Message::RegistrationRejected {
+            code,
+            namespace,
+            worker_name,
+            function_id,
+            ..
+        } = &msg
+            && self.calls.is_on()
+        {
+            self.calls
+                .record(calls_record::CallEvent::Rejected(calls_record::Rejected {
+                    at_ms: calls_record::now_ms(),
+                    namespace: namespace.clone(),
+                    worker: worker_name
+                        .clone()
+                        .unwrap_or_else(|| self.worker_label(worker)),
+                    function_id: function_id.clone(),
+                    code: code.clone(),
+                }));
+        }
         worker.channel.send(Outbound::Protocol(msg)).await.is_ok()
+    }
+
+    /// The name of a connection's worker, or the connection's id before the
+    /// worker has a name.
+    fn worker_label(&self, worker: &WorkerConnection) -> String {
+        self.worker_registry
+            .get_worker_name(&worker.id)
+            .unwrap_or_else(|| worker.id.to_string())
+    }
+
+    /// Records a function a worker registered, while `iii-calls-record` runs.
+    fn record_registration(&self, worker: &WorkerConnection, namespace: &str, function_id: &str) {
+        if self.calls.is_on() {
+            self.calls.record(calls_record::CallEvent::Register(
+                calls_record::Registered {
+                    at_ms: calls_record::now_ms(),
+                    namespace: namespace.to_string(),
+                    function_id: function_id.to_string(),
+                    worker: self.worker_label(worker),
+                },
+            ));
+        }
+    }
+
+    /// Records a call a worker makes, while `iii-calls-record` runs, and
+    /// answers it when a mock names it. `true`: a mock answered, and the call
+    /// goes no further.
+    ///
+    /// A mock answers only a call the caller's session may make. A call to a
+    /// queue goes on: the queue makes the call later. The calls of
+    /// `engine::calls::*` are neither recorded nor mocked, so reading the
+    /// record does not change it.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_or_mock_call(
+        &self,
+        worker: &WorkerConnection,
+        invocation_id: Option<Uuid>,
+        function_id: &str,
+        namespace: &Option<String>,
+        data: &Value,
+        action: Option<&crate::protocol::CallAction>,
+        caller: Option<&crate::protocol::Caller>,
+    ) -> bool {
+        if !self.calls.is_on() || function_id.starts_with(calls_record::OWN_PREFIX) {
+            return false;
+        }
+        let allowed = worker.session.as_ref().is_none_or(|session| {
+            self.is_function_allowed(session, namespace.as_deref(), function_id)
+        });
+        let enqueued = matches!(action, Some(crate::protocol::CallAction::Enqueue { .. }));
+        let mock = if allowed && !enqueued {
+            self.calls.mock_for(function_id, data)
+        } else {
+            None
+        };
+        self.calls
+            .record(calls_record::CallEvent::Call(calls_record::Call {
+                at_ms: calls_record::now_ms(),
+                namespace: effective_namespace(namespace).to_string(),
+                function_id: function_id.to_string(),
+                payload: data.clone(),
+                invocation_id: invocation_id.map(|id| id.to_string()),
+                caller: calls_record::Caller {
+                    worker: self.worker_label(worker),
+                    function_id: caller.and_then(|caller| caller.function_id.clone()),
+                    invocation_id: caller.and_then(|caller| caller.invocation_id.clone()),
+                },
+                observer: None,
+                mock: mock.as_ref().map(|(index, _)| *index),
+            }));
+        let Some((_, response)) = mock else {
+            return false;
+        };
+        // Nobody waits for the answer to a `void` call, or to one without an id.
+        let answer =
+            invocation_id.filter(|_| !matches!(action, Some(crate::protocol::CallAction::Void)));
+        if let Some(invocation_id) = answer {
+            let (result, error) = response.into_parts();
+            self.send_msg(
+                worker,
+                Message::InvocationResult {
+                    invocation_id,
+                    function_id: function_id.to_string(),
+                    result,
+                    error,
+                    traceparent: None,
+                    baggage: None,
+                    matched: None,
+                    delivered: false,
+                },
+            )
+            .await;
+        }
+        true
     }
 
     /// The largest JSON message `worker` receives.
@@ -1729,6 +1848,29 @@ impl Engine {
                 // 49); the request's `function_id` and namespace are not read
                 // (D13).
                 if let Some(activation) = activation {
+                    // The record: a call through an observer goes to the
+                    // observer's target, from the function it observes.
+                    if self.calls.is_on()
+                        && let Some(observer) = self.observers.get(&activation.observer_id)
+                    {
+                        self.calls
+                            .record(calls_record::CallEvent::Call(calls_record::Call {
+                                at_ms: calls_record::now_ms(),
+                                namespace: observer.target.0.clone(),
+                                function_id: observer.target.1.clone(),
+                                payload: data.clone(),
+                                invocation_id: invocation_id.map(|id| id.to_string()),
+                                caller: calls_record::Caller {
+                                    worker: self.worker_label(worker),
+                                    function_id: Some(observer.function.1.clone()),
+                                    invocation_id: caller
+                                        .as_deref()
+                                        .and_then(|caller| caller.invocation_id.clone()),
+                                },
+                                observer: Some(observer.id.clone()),
+                                mock: None,
+                            }));
+                    }
                     let engine = self.clone();
                     let worker = worker.clone();
                     let data = data.clone();
@@ -1817,6 +1959,21 @@ impl Engine {
                             "InvokeFunction carried an empty namespace; dropped"
                         );
                     }
+                    return Ok(());
+                }
+
+                if self
+                    .record_or_mock_call(
+                        worker,
+                        *invocation_id,
+                        function_id,
+                        namespace,
+                        data,
+                        action.as_ref(),
+                        caller.as_deref(),
+                    )
+                    .await
+                {
                     return Ok(());
                 }
 
@@ -2691,6 +2848,7 @@ impl Engine {
                     }
 
                     worker.include_external_function_id(&reg_id).await;
+                    self.record_registration(worker, &namespace, &reg_id);
                     return Ok(());
                 }
 
@@ -2728,6 +2886,7 @@ impl Engine {
                 if let Some(mut ids) = function_ids_guard {
                     ids.insert(reg_id.clone());
                 }
+                self.record_registration(worker, &namespace, &reg_id);
                 // The success ack an `observe.v1` owner gets, with the
                 // function's observers (protocol.md §2.3).
                 self.observers
