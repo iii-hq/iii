@@ -1808,6 +1808,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "iii-fx-coverage"
+version = "0.28.0-rc.2"
+dependencies = [
+ "anyhow",
+ "base64",
+ "flate2",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
 name = "iii-fx-scan"
 version = "0.28.0-rc.2"
 dependencies = [

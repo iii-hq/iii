@@ -1,0 +1,227 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! Coverage of a worker per call: which lines of the worker's own source ran
+//! in each call.
+//!
+//! The check of a worker runs it in a microVM, calls its functions one by one,
+//! and after each call takes a snapshot of the coverage. The coverage tool is
+//! the one of the worker's language:
+//!
+//! ```text
+//!  language     tool           in the VM                      on the host
+//!  ----------   ------------   ----------------------------   --------------------------
+//!  JS / TS      V8             preload + summary (node)       read the JSON
+//!  Python       coverage.py    .pth + preload + summary       read the JSON
+//!  Go           go cover       extra file in the build        go tool covdata textfmt
+//!  Rust         LLVM           C object linked in the build   llvm-profdata + llvm-cov
+//! ```
+//!
+//! The flow of one snapshot:
+//!
+//! ```text
+//!  snapshot_command ──SIGUSR2──▶ each pid in <state>/coverage-pids
+//!        │                         │  write the counters since the last snapshot
+//!        │◀── <pid>.ack ───────────┤  (reset them only when they are on disk)
+//!        │◀── <pid>.fail, or no answer in 5 s: exit 3, "iii-fx-coverage: snapshot failed: ..."
+//!        ├─ V8, coverage.py: the summary JSON ──▶ <state>/coverage-out/<seq>.json
+//!        │     (<seq>.json.tmp, rename, then the summary commits its state)
+//!        ├─ Go, LLVM: raw files ─mv─▶ <state>/coverage-stage/<seq>
+//!        │     tar.gz of it ─────────▶ <state>/coverage-out/<seq>.tar.gz
+//!        │     (then the stage folder is marked; on a failure it waits for the next)
+//!        └─ stdout: Manifest {archives: [{seq, path, size, sha256}]}, each archive there
+//!
+//!  host: read_manifest ─▶ read each archive with seq > taken()
+//!                          (sandbox fs::read of its path, or read_commands in parts)
+//!        HostCoverage::add([(archive, bytes)]) ─▶ checks size + sha256, then
+//!                          V8, coverage.py: the JSON; Go: go tool covdata; LLVM: llvm-profdata + llvm-cov
+//!        confirm_command(state, taken()) ─▶ removes the archives that the host took
+//! ```
+//!
+//! A [`Snapshot`] has the lines that ran since the last good snapshot
+//! (`last`), and the total since the start, line by line (`total`).
+//!
+//! A failed snapshot loses no data: the next good one covers it. The data stays
+//! in the VM when a worker cannot write it or does not answer, and an archive
+//! stays there until a confirm. Each manifest lists every archive in the VM,
+//! so one that the host could not read, or read cut, is in the next manifest
+//! again: the host reads it then, and its next snapshot covers both calls. On
+//! the host, data that the tool accepts stays pending until a good snapshot.
+//! Only data that the tool rejects is left out, with a note. When the host
+//! cannot read an archive (a write fails, a tool does not start or a signal
+//! stops it), [`HostCoverage::taken`] stays before it: it is read again.
+//!
+//! In the VM, each step can stop at any point:
+//!
+//! - A summary of V8 or coverage.py writes its archive and its next state to
+//!   temp files, renames the state to `<state file>.next`, puts the archive
+//!   out (a rename), and commits the state (a rename). The next summary starts
+//!   with a `.next` file that is left: when the temp file of its archive is
+//!   there, the archive is not out, and both go (the same data is read
+//!   again); else the archive is out, and the commit ends (the data is not
+//!   given twice). A summary that cannot put out its archive fails, and
+//!   removes the two. In a rollback, the temp file of the archive goes last:
+//!   while the `.next` file stays, it stays too. (On success, it is renamed
+//!   to the archive before the `.next` file is committed.) A lookup error
+//!   other than "no such file" stops the summary and keeps the `.next` file.
+//! - A Go or LLVM snapshot moves the raw files into a stage folder, then
+//!   archives that folder: a file that a worker writes after the move (Go and
+//!   LLVM write at exit too) stays for the next snapshot. A stage folder whose
+//!   archive is out is marked, and never read again: the manifest lists the
+//!   archive only when the folder is marked. The files of a stage folder
+//!   without an archive (a failure, or a snapshot that stopped) go into the
+//!   stage folder of the next snapshot, never back to the data folder, where
+//!   they could replace a file of the worker.
+//!
+//! The transfer is the caller's. The sandbox contract has two ways to read a
+//! file of the VM: `sandbox::fs::read`, whose `content` channel streams the
+//! whole file (its inline `body` is only for UTF-8 text under 1 MiB), and
+//! `sandbox::exec`, whose stdout is cut at 1 MiB (`stdout_truncated`). With
+//! exec, read an archive in parts of [`READ_CHUNK`] bytes ([`read_commands`],
+//! [`decode_read`]). The summary JSON of V8 or coverage.py can pass 1 MiB too
+//! (each line that did not run has its text), so it is an archive as well.
+//!
+//! The paths: `state` and `root` can hold spaces, quotes and `$`. The
+//! commands put them in single quotes, and `NODE_OPTIONS` in double quotes
+//! with escapes. They hold no newline. The `root` of a JS worker holds no
+//! `\`: node puts a `/` for it in the URL of a script. The `state` of a Rust
+//! worker holds no `%`: `LLVM_PROFILE_FILE` reads `%p`, `%h` and the like as
+//! patterns.
+//!
+//! Known limits:
+//!
+//! - A source file that changes on disk after the worker loaded it is mapped
+//!   on its text on disk, not on the text that ran: the V8 and coverage.py
+//!   summaries read the file when they run.
+//! - A tool (`go tool covdata`, `llvm-profdata`) that exits with an error
+//!   because the host cannot write its output (a full disk) is taken as a
+//!   rejection: the archive is left out with a note, not read again.
+//!
+//! The worker's code does not change: the preloads and the build additions are
+//! files of this crate (`shims/`). They started as the strings of the Python
+//! prototype (`validate.py`); the summaries and the Go and C additions now
+//! differ from it where it lost data or said a failed snapshot was good.
+
+mod build;
+mod host;
+mod snapshot;
+mod vm;
+
+pub mod shims;
+
+use serde::{Deserialize, Serialize};
+
+pub use build::{BuildAdditions, BuildFile, GoBuild, RustBuild, build_additions, llvm_tools};
+pub use host::{GoTotals, HostCoverage, go_lines, llvm_lines};
+pub use snapshot::{
+    FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
+};
+pub use vm::{
+    Archive, FAILED, Manifest, READ_CHUNK, confirm_command, decode_read, install_command,
+    prepare_command, read_command, read_commands, read_manifest, snapshot_command,
+    snapshot_failure, start_env, vm_files,
+};
+
+/// The folder of the worker pids, under the state folder. Each worker process
+/// writes its pid there, and an `<pid>.ack` after each snapshot.
+pub const PIDS: &str = "coverage-pids";
+/// The folder of the raw coverage data, under the state folder.
+pub const DATA: &str = "coverage";
+/// The V8 totals since the start, under the state folder.
+pub const V8_STATE: &str = "coverage-state.json";
+/// The folder of the archives, under the state folder: `<seq>.json` or
+/// `<seq>.tar.gz`, and `seq`, the number of the last one.
+pub const OUT: &str = "coverage-out";
+/// The stage folders of the Go and LLVM raw data, under the state folder: a
+/// snapshot moves the raw files into `<seq>`, then archives that folder.
+pub const STAGE: &str = "coverage-stage";
+
+/// The coverage tool of a language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Tool {
+    /// JavaScript and TypeScript: the V8 coverage of Node.
+    #[serde(rename = "v8")]
+    V8,
+    /// Python: coverage.py.
+    #[serde(rename = "coverage.py")]
+    CoveragePy,
+    /// Go: `go build -cover -covermode=atomic`.
+    #[serde(rename = "go cover")]
+    GoCover,
+    /// Rust: `-C instrument-coverage`.
+    #[serde(rename = "llvm")]
+    Llvm,
+}
+
+impl Tool {
+    /// The tool of a language of a worker manifest, or `None` when there is none.
+    pub fn for_language(language: &str) -> Option<Tool> {
+        match language {
+            "javascript" | "typescript" => Some(Tool::V8),
+            "python" => Some(Tool::CoveragePy),
+            "go" => Some(Tool::GoCover),
+            "rust" => Some(Tool::Llvm),
+            _ => None,
+        }
+    }
+
+    /// The name of the tool, as validate.py writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tool::V8 => "v8",
+            Tool::CoveragePy => "coverage.py",
+            Tool::GoCover => "go cover",
+            Tool::Llvm => "llvm",
+        }
+    }
+
+    /// The tools of Go and LLVM read the raw data on the host.
+    pub fn on_host(self) -> bool {
+        matches!(self, Tool::GoCover | Tool::Llvm)
+    }
+}
+
+impl std::fmt::Display for Tool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_language_is_the_table_of_validate_py() {
+        assert_eq!(Tool::for_language("javascript"), Some(Tool::V8));
+        assert_eq!(Tool::for_language("typescript"), Some(Tool::V8));
+        assert_eq!(Tool::for_language("python"), Some(Tool::CoveragePy));
+        assert_eq!(Tool::for_language("go"), Some(Tool::GoCover));
+        assert_eq!(Tool::for_language("rust"), Some(Tool::Llvm));
+        assert_eq!(Tool::for_language("ruby"), None);
+        assert_eq!(Tool::for_language("Rust"), None);
+        assert_eq!(Tool::for_language(""), None);
+    }
+
+    #[test]
+    fn serde_names_are_the_names_of_validate_py() {
+        for (tool, name) in [
+            (Tool::V8, "v8"),
+            (Tool::CoveragePy, "coverage.py"),
+            (Tool::GoCover, "go cover"),
+            (Tool::Llvm, "llvm"),
+        ] {
+            assert_eq!(serde_json::to_string(&tool).unwrap(), format!("\"{name}\""));
+            assert_eq!(
+                serde_json::from_str::<Tool>(&format!("\"{name}\"")).unwrap(),
+                tool
+            );
+            assert_eq!(tool.to_string(), name);
+        }
+        assert!(Tool::GoCover.on_host() && Tool::Llvm.on_host());
+        assert!(!Tool::V8.on_host() && !Tool::CoveragePy.on_host());
+    }
+}

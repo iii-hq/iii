@@ -1,0 +1,1 @@
+{"last":{"src/main.rs":[15,16,17,18,19,29,30,31]},"total":{"src/main.rs":{"lines":21,"ran":17,"partly":[[17,"if text.len() > 3 { kind = \"long\"; }"]],"not_run":[[21,"fn never() -> &'static str {"],[22,"\"not run\""],[34,"println!(\"{}\", never());"]]}}}
