@@ -42,9 +42,14 @@ pub struct HostCoverage {
     /// The module of the worker's go.mod (Go).
     module: String,
     count: u32,
-    /// Go: block to count. Rust: `raws`.
+    /// Go: block to count, since the start.
     go_totals: GoTotals,
+    /// Rust: the raw profiles since the start.
     raws: Vec<PathBuf>,
+    /// The data of the snapshots since the last good one (Go: their folders,
+    /// Rust: their raw profiles). Each one passed the check of its tool; the
+    /// `last` of the next good snapshot has all of them.
+    pending: Vec<PathBuf>,
     note: Option<String>,
 }
 
@@ -105,13 +110,16 @@ impl HostCoverage {
             count: 0,
             go_totals: GoTotals::new(),
             raws: Vec::new(),
+            pending: Vec::new(),
             note: None,
         })
     }
 
     /// The snapshot of the raw data that [`crate::snapshot_command`] printed,
     /// with the total since the start, or `None` ([`HostCoverage::note`] says
-    /// why when it can).
+    /// why when it can). Data that the tool of the language accepts and that a
+    /// later step fails on stays pending: the next good snapshot has it in
+    /// `last`. Data that the tool rejects is left out.
     pub fn add(&mut self, encoded: &str) -> Option<Snapshot> {
         self.note = None;
         if let Some(failure) = snapshot_failure(encoded) {
@@ -145,31 +153,50 @@ impl HostCoverage {
     }
 
     fn go(&mut self, snapshot: &Path) -> Option<Snapshot> {
+        // The counters of the snapshot are read alone first. A folder that
+        // covdata rejects stays out: every later read would fail with it.
         let profile = snapshot.join("profile.txt");
-        let done = Command::new(&self.program)
-            .arg("tool")
-            .arg("covdata")
-            .arg("textfmt")
-            .arg(format!("-i={}", snapshot.display()))
-            .arg(format!("-o={}", profile.display()))
-            .output();
-        let stderr = match done {
-            Ok(out) if out.status.success() => None,
-            Ok(out) => Some(String::from_utf8_lossy(&out.stderr).into_owned()),
-            Err(error) => Some(error.to_string()),
-        };
-        if let Some(stderr) = stderr {
-            let short: String = py_strip(&stderr).chars().take(60).collect();
-            self.note = Some(format!("go tool covdata failed: {short}"));
+        if let Err(note) = self.textfmt(&[snapshot.to_path_buf()], &profile) {
+            self.note = Some(note);
             return None;
+        }
+        self.pending.push(snapshot.to_path_buf());
+        if self.pending.len() > 1 {
+            let _ = fs::remove_file(&profile);
+            if let Err(note) = self.textfmt(&self.pending, &profile) {
+                self.note = Some(note);
+                return None;
+            }
         }
         let Ok(bytes) = fs::read(&profile) else {
             self.note = Some(format!("go tool covdata wrote no {}", profile.display()));
             return None;
         };
         let text = String::from_utf8_lossy(&bytes).into_owned();
+        // The totals add the counters of the pending folders once, here.
         let (last, total) = go_lines(&text, &self.module, &mut self.go_totals);
+        self.pending.clear();
         Some(result(&last, &total, |file| self.source(file)))
+    }
+
+    /// `go tool covdata textfmt` of the counters in `folders` (their sum) into
+    /// `profile`, or the note of its failure.
+    fn textfmt(&self, folders: &[PathBuf], profile: &Path) -> Result<(), String> {
+        let folders: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
+        let done = Command::new(&self.program)
+            .arg("tool")
+            .arg("covdata")
+            .arg("textfmt")
+            .arg(format!("-i={}", folders.join(",")))
+            .arg(format!("-o={}", profile.display()))
+            .output();
+        let stderr = match done {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => String::from_utf8_lossy(&out.stderr).into_owned(),
+            Err(error) => error.to_string(),
+        };
+        let short: String = py_strip(&stderr).chars().take(60).collect();
+        Err(format!("go tool covdata failed: {short}"))
     }
 
     fn llvm(&mut self, snapshot: &Path) -> Option<Snapshot> {
@@ -188,19 +215,29 @@ impl HostCoverage {
             ));
             return None;
         }
-        self.raws.push(raw);
-        let total_data = snapshot.join("total.profdata");
-        let lines = self.export(&last_data).and_then(|last| {
-            self.merge(&self.raws, &total_data)?;
-            Ok((last, self.export(&total_data)?))
-        });
-        match lines {
-            Ok((last, total)) => Some(result(&last, &total, |file| self.source(file))),
+        self.raws.push(raw.clone());
+        self.pending.push(raw);
+        match self.last_and_total(&last_data, &snapshot.join("total.profdata")) {
+            Ok((last, total)) => {
+                self.pending.clear();
+                Some(result(&last, &total, |file| self.source(file)))
+            }
             Err(error) => {
                 self.note = Some(format!("snapshot {name}: {error:#}"));
                 None
             }
         }
+    }
+
+    /// The lines of `last` (the pending raws: `last_data` has the one of this
+    /// snapshot alone) and of the total since the start.
+    fn last_and_total(&self, last_data: &Path, total_data: &Path) -> Result<(Lines, Lines)> {
+        if self.pending.len() > 1 {
+            self.merge(&self.pending, last_data)?;
+        }
+        let last = self.export(last_data)?;
+        self.merge(&self.raws, total_data)?;
+        Ok((last, self.export(total_data)?))
     }
 
     /// `llvm-profdata merge` of `raws` into `data`.
@@ -606,8 +643,9 @@ mod tests {
         assert_eq!(host.raws.len(), 2);
     }
 
-    /// Fake LLVM tools: llvm-profdata logs its raws and rejects a raw that
-    /// says `bad`; llvm-cov prints `export`, or fails when `cov_fails`.
+    /// Fake LLVM tools: llvm-profdata logs its raws, rejects a raw that says
+    /// `bad`, and writes the others into its output; llvm-cov prints
+    /// `export`, or fails when `cov_fails`.
     #[cfg(unix)]
     fn fake_llvm(work: &Path, export: &str, cov_fails: bool) -> (HostCoverage, PathBuf) {
         let tools = work.join("tools");
@@ -621,7 +659,8 @@ mod tests {
             &format!(
                 "out=''; for a; do case $a in *.profraw) echo \"$a\" >> {log}; \
                  if [ \"$(cat \"$a\")\" = bad ]; then echo \"$a: malformed\" >&2; exit 1; fi;; esac; out=$a; done\n\
-                 echo merge >> {log}\ntouch \"$out\"\n",
+                 echo merge >> {log}\n: > \"$out\"\n\
+                 for a; do case $a in *.profraw) cat \"$a\" >> \"$out\";; esac; done\n",
                 log = log.display()
             ),
         );
@@ -799,5 +838,128 @@ mod tests {
         .unwrap();
         let host = HostCoverage::new(Tool::GoCover, work.path(), &data, None).unwrap();
         assert_eq!(host.module, "example.com/w");
+    }
+
+    /// llvm-cov fails on s2: its raw stays pending, and the `last` of s3
+    /// merges the raws of s2 and s3. The fake llvm-profdata writes the lines
+    /// of its raws into its output; the fake llvm-cov gives those lines.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_last_has_the_raws_since_the_last_good_snapshot() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, log) = fake_llvm(work.path(), "", false);
+        let busy = work.path().join("busy");
+        script(
+            &work.path().join("tools/llvm-cov"),
+            &"for a; do case $a in -instr-profile=*) data=${a#-instr-profile=};; esac; done\n\
+              if [ -e BUSY ]; then echo 'llvm-cov: busy' >&2; exit 1; fi\n\
+              segments=''; for n in $(cat \"$data\"); do \
+              segments=\"$segments${segments:+,}[$n,1,1,true,true,false],[$n,99,0,false,false,false]\"; done\n\
+              printf '{\"data\":[{\"files\":[{\"filename\":\"%s\",\"segments\":[%s]}]}]}\\n' FILE \"$segments\"\n"
+                .replace("BUSY", &busy.display().to_string())
+                .replace("FILE", &format!("{}/worker/src/main.rs", work.path().display())),
+        );
+        fs::write(
+            work.path().join("worker/src/main.rs"),
+            "fn main() {\n    a();\n    b();\n}\n",
+        )
+        .unwrap();
+        let first = host.add(&encoded(&[("./worker.profraw", b"1\n")]));
+        assert_eq!(first.unwrap().last["src/main.rs"], [1]);
+        fs::write(&busy, "").unwrap();
+        assert_eq!(host.add(&encoded(&[("./worker.profraw", b"2\n")])), None);
+        let note = host.note().unwrap();
+        assert!(note.contains("llvm-cov: busy"), "{note}");
+        fs::remove_file(&busy).unwrap();
+        let third = host
+            .add(&encoded(&[("./worker.profraw", b"3\n")]))
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(third.last["src/main.rs"], [2, 3]);
+        assert_eq!(third.total["src/main.rs"].ran, 3);
+        let fourth = host.add(&encoded(&[("./worker.profraw", b"1\n")])).unwrap();
+        assert_eq!(fourth.last["src/main.rs"], [1]);
+        // s3: alone, then the pending s2 and s3, then all for the total.
+        let data = work.path().join("data");
+        let raw = |n: u32| format!("{}/s{n}/worker.profraw", data.display());
+        let log = fs::read_to_string(log).unwrap();
+        let s3 = format!(
+            "{}\nmerge\n{}\n{}\nmerge\n{}\n{}\n{}\nmerge\n",
+            raw(3),
+            raw(2),
+            raw(3),
+            raw(1),
+            raw(2),
+            raw(3)
+        );
+        assert!(log.contains(&s3), "{log}");
+        assert!(host.pending.is_empty());
+    }
+
+    /// covdata writes no profile for s2: its folder stays pending. It rejects
+    /// the folder of s3: that one is left out. The `last` of s4 has the
+    /// counters of s2 and s4, and the totals add them once.
+    #[cfg(unix)]
+    #[test]
+    fn go_last_has_the_folders_since_the_last_good_snapshot() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("worker");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("main.go"),
+            "package main\n\nfunc main() {\n\ta()\n\tb()\n}\n",
+        )
+        .unwrap();
+        let log = work.path().join("log");
+        let silent = work.path().join("silent");
+        // go: a profile with the block of each -i folder, in the -o file.
+        let go = work.path().join("go");
+        script(
+            &go,
+            &"for a; do case $a in -i=*) in=${a#-i=};; -o=*) out=${a#-o=};; esac; done\n\
+              echo \"$in\" >> LOG\n\
+              if [ -e SILENT ]; then exit 0; fi\n\
+              { echo 'mode: atomic'; IFS=,; for d in $in; do c=$(cat \"$d/covcounters.x\"); \
+              if [ \"$c\" = bad ]; then echo 'bad counters' >&2; exit 1; fi; \
+              echo \"m/main.go:$c\"; done; } > \"$out\"\n"
+                .replace("LOG", &log.display().to_string())
+                .replace("SILENT", &silent.display().to_string()),
+        );
+        let mut host = HostCoverage::from_parts(
+            Tool::GoCover,
+            &folder,
+            &work.path().join("data"),
+            None,
+            go,
+            "m".to_string(),
+        )
+        .unwrap();
+        let block = |b: &[u8]| encoded(&[("./covcounters.x", b)]);
+        let first = host.add(&block(b"3.13,6.2 1 0")).unwrap();
+        assert_eq!(first.last["main.go"], Vec::<u32>::new());
+        fs::write(&silent, "").unwrap();
+        assert_eq!(host.add(&block(b"4.2,4.5 1 2")), None);
+        assert!(host.note().unwrap().starts_with("go tool covdata wrote no"));
+        fs::remove_file(&silent).unwrap();
+        assert_eq!(host.add(&block(b"bad")), None);
+        assert_eq!(host.note(), Some("go tool covdata failed: bad counters"));
+        let fourth = host
+            .add(&block(b"5.2,5.5 1 1"))
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(fourth.last["main.go"], [4, 5]);
+        assert_eq!(
+            host.go_totals.values().copied().collect::<Vec<_>>(),
+            [0, 2, 1]
+        );
+        assert!(host.pending.is_empty());
+        let data = work.path().join("data");
+        let dir = |n: u32| format!("{}/s{n}", data.display());
+        assert!(fs::read_to_string(log).unwrap().ends_with(&format!(
+            "{}\n{},{}\n",
+            dir(4),
+            dir(2),
+            dir(4)
+        )),);
+        let fifth = host.add(&block(b"3.13,3.20 1 1")).unwrap();
+        assert_eq!(fifth.last["main.go"], [3]);
     }
 }

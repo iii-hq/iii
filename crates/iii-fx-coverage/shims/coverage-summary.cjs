@@ -75,11 +75,18 @@ for (const report of reports) {
   }
 }
 // Commit the state, then remove its reports. A report still there after a stop
-// is in `consumed`: the next summary skips it, and removes it.
+// or a failed removal is in `consumed`: the next summary skips it, and removes
+// it. The state has the lines: a failed removal does not stop the summary.
 const inState = names.filter((n) => consumed.has(n)).concat(fresh)
 fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify({ marks, consumed: inState }))
 fs.renameSync(`${stateFile}.tmp`, stateFile)
-for (const name of inState) fs.rmSync(path.join(covDir, name), { force: true })
+for (const name of inState) {
+  try {
+    fs.rmSync(path.join(covDir, name), { force: true })
+  } catch {
+    // It stays in `consumed`.
+  }
+}
 
 const result = { last: {}, total: {} }
 for (const [file, counts] of Object.entries(last)) {

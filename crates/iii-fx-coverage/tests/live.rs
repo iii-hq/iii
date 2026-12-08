@@ -617,6 +617,18 @@ fn coverage_py_late_answer_is_in_the_next_snapshot() {
     }
 }
 
+/// Runs the V8 summary of the run's state, as the snapshot command does.
+fn v8_summary(run: &Run) -> (bool, String) {
+    shell(
+        &format!(
+            "node {state}/coverage-summary.cjs {state}/coverage {root} {state}/coverage-state.json",
+            state = run.state(),
+            root = run.root()
+        ),
+        &[],
+    )
+}
+
 /// The V8 summary on reports that the test writes: a report that does not
 /// parse removes nothing, and a report read again after the state has it
 /// changes nothing. A generator method `*items() {` is a line of code.
@@ -635,16 +647,7 @@ fn v8_summary_commits_its_state_before_it_removes_a_report() {
         "functions": [{ "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] }],
     }]})
     .to_string();
-    let summary = || {
-        shell(
-            &format!(
-                "node {state}/coverage-summary.cjs {state}/coverage {root} {state}/coverage-state.json",
-                state = run.state(),
-                root = run.root()
-            ),
-            &[],
-        )
-    };
+    let summary = || v8_summary(&run);
     fs::write(reports.join("r1.json"), &report).unwrap();
     fs::write(reports.join("r2.json"), "{\"result\": [").unwrap();
     let (ok, output) = summary();
@@ -671,5 +674,50 @@ fn v8_summary_commits_its_state_before_it_removes_a_report() {
     let again = read_vm_snapshot(&output).unwrap();
     assert!(again.last.is_empty(), "{:?}", again.last);
     assert_eq!(again.total, first.total);
+    assert!(!reports.join("r1.json").exists());
+}
+
+/// The V8 summary commits its state, then cannot remove the report: it still
+/// prints the lines, and the next summary does not read the report again.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_prints_when_it_cannot_remove_a_report() {
+    use std::os::unix::fs::PermissionsExt;
+    let run = Run::empty("v8-remove");
+    run.prepare(Tool::V8);
+    let source = run.path("work/x.js");
+    let text = "let a = 1\nlet b = 2\n";
+    fs::write(&source, text).unwrap();
+    let reports = run.path("state/coverage");
+    let report = serde_json::json!({ "result": [{
+        "url": format!("file://{}", source.display()),
+        "functions": [{ "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] }],
+    }]});
+    fs::write(reports.join("r1.json"), report.to_string()).unwrap();
+    let mode = |m| fs::set_permissions(&reports, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    let probe = reports.join("probe");
+    if fs::write(&probe, "").is_ok() {
+        // root writes in any folder: no removal failure to see.
+        mode(0o755);
+        return;
+    }
+    let first = v8_summary(&run);
+    let second = v8_summary(&run);
+    mode(0o755);
+    let (ok, output) = first;
+    assert!(ok, "{output}");
+    let first = read_vm_snapshot(&output).unwrap();
+    assert_eq!(first.last["x.js"], [1, 2]);
+    assert!(reports.join("r1.json").exists());
+    let (ok, output) = second;
+    assert!(ok, "{output}");
+    let second = read_vm_snapshot(&output).unwrap();
+    assert!(second.last.is_empty(), "{:?}", second.last);
+    assert_eq!(second.total, first.total);
+    // With the folder writable again, the next summary removes the report.
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
     assert!(!reports.join("r1.json").exists());
 }
