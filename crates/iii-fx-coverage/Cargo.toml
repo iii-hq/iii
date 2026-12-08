@@ -24,4 +24,5 @@ serde_json = { workspace = true }
 tar = "0.4"
 
 [dev-dependencies]
+sha2 = "0.10"
 tempfile = { workspace = true }

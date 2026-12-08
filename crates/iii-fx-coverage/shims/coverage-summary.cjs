@@ -2,7 +2,11 @@ const fs = require('fs')
 const path = require('path')
 const { fileURLToPath } = require('url')
 const [covDir, root, stateFile] = process.argv.slice(2)
-const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : {}
+// The state: `marks` has a 1 for each character that ran since the start (a
+// set: a report read twice changes nothing), and `consumed` the reports in it.
+const saved = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : {}
+const marks = saved.marks ?? {}
+const consumed = new Set(saved.consumed ?? [])
 const sources = {}
 const source = (file) => (sources[file] ??= fs.readFileSync(file, 'utf8'))
 
@@ -19,7 +23,8 @@ function lines(file, counts) {
   let start = 0
   source(file).split('\n').forEach((line, i) => {
     const code = line.trim()
-    const skip = !code || /^(\/\/|\/\*|\*)/.test(code) || /^[\])};,]+$/.test(code)
+    // A `*` starts a line of a block comment, not a generator method (`*items() {`).
+    const skip = !code || /^(\/\/|\/\*|\*+(\s|\/|$))/.test(code) || /^[\])};,]+$/.test(code)
     if (!skip) {
       let min = Infinity
       let max = 0
@@ -36,9 +41,22 @@ function lines(file, counts) {
   return out
 }
 
+// Read every new report before a change: one that does not parse stops the
+// summary, and each report stays for the next one.
+const names = fs.readdirSync(covDir).filter((n) => n.endsWith('.json')).sort()
+const fresh = names.filter((n) => !consumed.has(n))
+const reports = []
+for (const name of fresh) {
+  try {
+    reports.push(JSON.parse(fs.readFileSync(path.join(covDir, name), 'utf8')))
+  } catch (error) {
+    console.error(`iii-fx-coverage: snapshot failed: cannot read the V8 report ${name}: ${error.message}`)
+    process.exit(3)
+  }
+}
+
 const last = {}
-for (const name of fs.readdirSync(covDir).filter((n) => n.endsWith('.json')).sort()) {
-  const report = JSON.parse(fs.readFileSync(path.join(covDir, name), 'utf8'))
+for (const report of reports) {
   for (const script of report.result) {
     let file
     try {
@@ -48,20 +66,26 @@ for (const name of fs.readdirSync(covDir).filter((n) => n.endsWith('.json')).sor
     }
     if (!file.startsWith(root + '/') || file.includes('/node_modules/')) continue
     const counts = paint(script.functions, source(file).length)
-    for (const into of [state, last]) {
-      into[file] ??= new Array(counts.length).fill(0)
-      counts.forEach((c, i) => (into[file][i] += c))
-    }
+    last[file] ??= new Array(counts.length).fill(0)
+    marks[file] ??= new Array(counts.length).fill(0)
+    counts.forEach((c, i) => {
+      last[file][i] += c
+      if (c > 0) marks[file][i] = 1
+    })
   }
-  fs.unlinkSync(path.join(covDir, name))
 }
-fs.writeFileSync(stateFile, JSON.stringify(state))
+// Commit the state, then remove its reports. A report still there after a stop
+// is in `consumed`: the next summary skips it, and removes it.
+const inState = names.filter((n) => consumed.has(n)).concat(fresh)
+fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify({ marks, consumed: inState }))
+fs.renameSync(`${stateFile}.tmp`, stateFile)
+for (const name of inState) fs.rmSync(path.join(covDir, name), { force: true })
 
 const result = { last: {}, total: {} }
 for (const [file, counts] of Object.entries(last)) {
   result.last[path.relative(root, file)] = lines(file, counts).filter((l) => l.max > 0).map((l) => l.line)
 }
-for (const [file, counts] of Object.entries(state)) {
+for (const [file, counts] of Object.entries(marks)) {
   const all = lines(file, counts)
   result.total[path.relative(root, file)] = {
     lines: all.length,

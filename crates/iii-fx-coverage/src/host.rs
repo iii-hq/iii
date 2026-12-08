@@ -20,7 +20,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::snapshot::{Lines, Snapshot, py_splitlines, py_strip, result, source_lines};
-use crate::{Tool, llvm_tools};
+use crate::{Tool, llvm_tools, snapshot_failure};
 
 /// The Go counters since the start: `(file, span)` to the sum of its counts.
 pub type GoTotals = BTreeMap<(String, String), u64>;
@@ -114,6 +114,11 @@ impl HostCoverage {
     /// why when it can).
     pub fn add(&mut self, encoded: &str) -> Option<Snapshot> {
         self.note = None;
+        if let Some(failure) = snapshot_failure(encoded) {
+            // The data stayed in the VM: the next snapshot has it.
+            self.note = Some(failure.to_string());
+            return None;
+        }
         self.count += 1;
         let snapshot = self.dir.join(format!("s{}", self.count));
         if let Err(error) = unpack(py_strip(encoded), &snapshot) {
@@ -158,47 +163,83 @@ impl HostCoverage {
             self.note = Some(format!("go tool covdata failed: {short}"));
             return None;
         }
-        let text = String::from_utf8_lossy(&fs::read(&profile).ok()?).into_owned();
+        let Ok(bytes) = fs::read(&profile) else {
+            self.note = Some(format!("go tool covdata wrote no {}", profile.display()));
+            return None;
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         let (last, total) = go_lines(&text, &self.module, &mut self.go_totals);
         Some(result(&last, &total, |file| self.source(file)))
     }
 
     fn llvm(&mut self, snapshot: &Path) -> Option<Snapshot> {
+        let name = format!("s{}", self.count);
         let raw = snapshot.join("worker.profraw");
         if !raw.exists() {
+            self.note = Some(format!("snapshot {name} has no worker.profraw"));
             return None;
         }
-        self.raws.push(raw.clone());
-        let last = self.llvm_lines_of(&[raw], snapshot, "last");
-        let total = self.llvm_lines_of(&self.raws, snapshot, "total");
-        Some(result(&last, &total, |file| self.source(file)))
+        // The raw profile merged alone first. One that LLVM rejects stays out
+        // of the totals: every later total would fail with it.
+        let last_data = snapshot.join("last.profdata");
+        if let Err(error) = self.merge(std::slice::from_ref(&raw), &last_data) {
+            self.note = Some(format!(
+                "snapshot {name}: its raw profile is left out: {error:#}"
+            ));
+            return None;
+        }
+        self.raws.push(raw);
+        let total_data = snapshot.join("total.profdata");
+        let lines = self.export(&last_data).and_then(|last| {
+            self.merge(&self.raws, &total_data)?;
+            Ok((last, self.export(&total_data)?))
+        });
+        match lines {
+            Ok((last, total)) => Some(result(&last, &total, |file| self.source(file))),
+            Err(error) => {
+                self.note = Some(format!("snapshot {name}: {error:#}"));
+                None
+            }
+        }
     }
 
-    /// Merges `raws` and reads the lines of the worker's files from the export.
-    fn llvm_lines_of(&self, raws: &[PathBuf], snapshot: &Path, name: &str) -> Lines {
-        let data = snapshot.join(format!("{name}.profdata"));
-        let merged = Command::new(self.program.join("llvm-profdata"))
+    /// `llvm-profdata merge` of `raws` into `data`.
+    fn merge(&self, raws: &[PathBuf], data: &Path) -> Result<()> {
+        let out = Command::new(self.program.join("llvm-profdata"))
             .args(["merge", "-sparse"])
             .args(raws)
             .arg("-o")
-            .arg(&data)
-            .output();
-        if !merged.is_ok_and(|out| out.status.success()) {
-            return Lines::new();
+            .arg(data)
+            .output()
+            .context("cannot run llvm-profdata")?;
+        if !out.status.success() {
+            bail!("llvm-profdata merge failed: {}", short(&out.stderr));
         }
-        let Some(binary) = &self.binary else {
-            return Lines::new();
-        };
-        let export = Command::new(self.program.join("llvm-cov"))
+        Ok(())
+    }
+
+    /// The lines of the worker's files in the `llvm-cov export` of `data`.
+    fn export(&self, data: &Path) -> Result<Lines> {
+        let binary = self.binary.as_ref().context("no binary to export")?;
+        let out = Command::new(self.program.join("llvm-cov"))
             .args(["export", "-format=text"])
             .arg(format!("-instr-profile={}", data.display()))
             .arg(binary)
-            .output();
-        let stdout = export
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default();
-        llvm_lines(&stdout, &self.folder)
+            .output()
+            .context("cannot run llvm-cov")?;
+        if !out.status.success() {
+            bail!("llvm-cov export failed: {}", short(&out.stderr));
+        }
+        llvm_lines(&String::from_utf8_lossy(&out.stdout), &self.folder)
     }
+}
+
+/// The start of the stderr of a tool, for a note.
+fn short(stderr: &[u8]) -> String {
+    py_strip(&String::from_utf8_lossy(stderr))
+        .chars()
+        .take(200)
+        .collect()
 }
 
 /// The lines of a file of the worker, or none when it is not there.
@@ -308,23 +349,18 @@ fn go_span(span: &str) -> Option<(u32, u32)> {
 ///
 /// A segment is `[line, column, count, has count, region entry, gap]`. A line
 /// gets the count of each segment that starts on it. A line inside a region,
-/// with no segment of its own, gets the count of the segment before it.
-pub fn llvm_lines(export: &str, folder: &Path) -> Lines {
+/// with no segment of its own, gets the count of the segment before it. An
+/// export that is not JSON, or has no `data[0].files`, is an error; one with
+/// no file is no error.
+pub fn llvm_lines(export: &str, folder: &Path) -> Result<Lines> {
     let mut out = Lines::new();
-    if export.is_empty() {
-        return out;
-    }
-    let Ok(json) = serde_json::from_str::<Value>(export) else {
-        return out;
-    };
-    let Some(files) = json
+    let json: Value = serde_json::from_str(export).context("the llvm-cov export is not JSON")?;
+    let files = json
         .get("data")
         .and_then(|data| data.get(0))
         .and_then(|data| data.get("files"))
         .and_then(Value::as_array)
-    else {
-        return out;
-    };
+        .context("the llvm-cov export has no data[0].files")?;
     // As Python's str(Path): no trailing slash.
     let folder: PathBuf = folder.components().collect();
     let prefix = format!("{}/", folder.display());
@@ -358,7 +394,7 @@ pub fn llvm_lines(export: &str, folder: &Path) -> Lines {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// `(line, column, count, has count, region entry, gap)`.
@@ -459,7 +495,7 @@ mod tests {
             ("/elsewhere/lib.rs", "[[1,1,1,true,true,false]]"),
             ("/w/src/empty.rs", "[]"),
         ]);
-        let lines = llvm_lines(&json, Path::new("/w/"));
+        let lines = llvm_lines(&json, Path::new("/w/")).unwrap();
         assert_eq!(
             lines.keys().collect::<Vec<_>>(),
             ["src/empty.rs", "src/main.rs"]
@@ -474,10 +510,12 @@ mod tests {
     }
 
     #[test]
-    fn llvm_lines_of_no_export_is_empty() {
-        assert!(llvm_lines("", Path::new("/w")).is_empty());
-        assert!(llvm_lines("not json", Path::new("/w")).is_empty());
-        assert!(llvm_lines(r#"{"data":[]}"#, Path::new("/w")).is_empty());
+    fn llvm_lines_of_no_export_is_an_error_and_of_no_file_is_empty() {
+        for export in ["", "not json", r#"{"data":[]}"#] {
+            assert!(llvm_lines(export, Path::new("/w")).is_err(), "{export}");
+        }
+        let empty = llvm_lines(r#"{"data":[{"files":[]}]}"#, Path::new("/w")).unwrap();
+        assert!(empty.is_empty());
     }
 
     /// A base64 tar.gz of `(name, content)` files, as the VM sends it.
@@ -564,7 +602,128 @@ mod tests {
         );
         // No raw data: no snapshot, and the totals stay.
         assert_eq!(host.add(&encoded(&[("./other", b"x")])), None);
+        assert_eq!(host.note(), Some("snapshot s3 has no worker.profraw"));
         assert_eq!(host.raws.len(), 2);
+    }
+
+    /// Fake LLVM tools: llvm-profdata logs its raws and rejects a raw that
+    /// says `bad`; llvm-cov prints `export`, or fails when `cov_fails`.
+    #[cfg(unix)]
+    fn fake_llvm(work: &Path, export: &str, cov_fails: bool) -> (HostCoverage, PathBuf) {
+        let tools = work.join("tools");
+        let folder = work.join("worker");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(folder.join("src/main.rs"), "fn main() {\n    a();\n}\n").unwrap();
+        let log = work.join("log");
+        script(
+            &tools.join("llvm-profdata"),
+            &format!(
+                "out=''; for a; do case $a in *.profraw) echo \"$a\" >> {log}; \
+                 if [ \"$(cat \"$a\")\" = bad ]; then echo \"$a: malformed\" >&2; exit 1; fi;; esac; out=$a; done\n\
+                 echo merge >> {log}\ntouch \"$out\"\n",
+                log = log.display()
+            ),
+        );
+        let cov = if cov_fails {
+            "echo 'llvm-cov: bad binary' >&2\nexit 1\n".to_string()
+        } else {
+            format!("cat <<'EOF'\n{export}\nEOF\n")
+        };
+        script(&tools.join("llvm-cov"), &cov);
+        let host = HostCoverage::from_parts(
+            Tool::Llvm,
+            &folder,
+            &work.join("data"),
+            Some(work.join("bin")),
+            tools,
+            String::new(),
+        )
+        .unwrap();
+        (host, log)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn llvm_leaves_out_a_raw_profile_that_llvm_rejects() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("worker");
+        let export = export(&[(
+            &format!("{}/src/main.rs", folder.display()),
+            "[[1,11,1,true,true,false],[3,2,0,false,false,false]]",
+        )]);
+        let (mut host, log) = fake_llvm(work.path(), &export, false);
+        assert!(
+            host.add(&encoded(&[("./worker.profraw", b"one")]))
+                .is_some()
+        );
+        assert_eq!(host.add(&encoded(&[("./worker.profraw", b"bad")])), None);
+        let note = host.note().unwrap();
+        assert!(
+            note.starts_with("snapshot s2: its raw profile is left out"),
+            "{note}"
+        );
+        assert!(note.contains("malformed"), "{note}");
+        let third = host.add(&encoded(&[("./worker.profraw", b"three")]));
+        assert!(third.is_some(), "{:?}", host.note());
+        // The total of s3 is s1 and s3: not the raw of s2.
+        let data = work.path().join("data");
+        let raw = |n: u32| format!("{}/s{n}/worker.profraw", data.display());
+        let log = fs::read_to_string(log).unwrap();
+        assert!(
+            log.ends_with(&format!(
+                "{}\nmerge\n{}\n{}\nmerge\n",
+                raw(3),
+                raw(1),
+                raw(3)
+            )),
+            "{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn llvm_tool_failures_give_no_snapshot_and_an_empty_export_gives_one() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, _) = fake_llvm(work.path(), "", true);
+        assert_eq!(host.add(&encoded(&[("./worker.profraw", b"one")])), None);
+        let note = host.note().unwrap();
+        assert!(
+            note.contains("llvm-cov export failed: llvm-cov: bad binary"),
+            "{note}"
+        );
+
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, _) = fake_llvm(work.path(), r#"{"data":[{"files":[]}]}"#, false);
+        let snapshot = host.add(&encoded(&[("./worker.profraw", b"one")]));
+        assert_eq!(snapshot, Some(Snapshot::default()));
+
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, _) = fake_llvm(work.path(), "", false);
+        let fails = host.add(&encoded(&[("./worker.profraw", b"bad")]));
+        assert_eq!(fails, None);
+        assert!(host.note().unwrap().contains("llvm-profdata merge failed"));
+    }
+
+    #[test]
+    fn add_of_a_failed_snapshot_gives_its_line() {
+        let work = tempfile::tempdir().unwrap();
+        let mut host = HostCoverage::from_parts(
+            Tool::GoCover,
+            work.path(),
+            &work.path().join("data"),
+            None,
+            work.path().join("no-go"),
+            "m".to_string(),
+        )
+        .unwrap();
+        let output = "iii-fx-coverage: snapshot failed: 41: no answer in 5 s\n";
+        assert_eq!(host.add(output), None);
+        assert_eq!(
+            host.note(),
+            Some("iii-fx-coverage: snapshot failed: 41: no answer in 5 s")
+        );
+        assert_eq!(host.count, 0);
     }
 
     #[cfg(unix)]

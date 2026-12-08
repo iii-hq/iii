@@ -38,9 +38,11 @@ pub struct FileTotal {
 /// one count for each block or segment on it.
 pub type Lines = BTreeMap<String, BTreeMap<u32, Vec<u64>>>;
 
-/// A line that is no code: a comment, or only closing brackets.
+/// A line that is no code: a comment, or only closing brackets. Stars start a
+/// line of a block comment only before white space, `/` or the end: `*p = 1`
+/// is code (validate.py skips it).
 static SKIP_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(//|/\*|\*|#)|^[\])};,]+$").expect("SKIP_LINE"));
+    LazyLock::new(|| Regex::new(r"^(//|/\*|\*+(\s|/|$)|#)|^[\])};,]+$").expect("SKIP_LINE"));
 
 /// The effect types of a worker (fx.ts, fx.py, fx/fx.go, src/fx.rs) and the
 /// generated bindings. They are what the iii SDK would export, so the coverage
@@ -186,7 +188,11 @@ mod tests {
             "// a comment",
             "/* block",
             "* inside a block",
+            "*\tinside a block",
+            "*",
             "*/",
+            "**/",
+            "***",
             "# python",
             "}",
             "})",
@@ -203,6 +209,10 @@ mod tests {
             "} else {",
             "return x",
             "x // a comment after code",
+            "*p = 1",
+            "*x += 1;",
+            "**kwargs,",
+            "*items() {",
             "}x",
             "fn a() {",
             "{",
@@ -290,6 +300,32 @@ mod tests {
         assert_eq!(total.ran, 1);
         assert_eq!(total.partly, [(2, "if x { y() }".to_string())]);
         assert_eq!(total.not_run, [(4, "z()".to_string())]);
+    }
+
+    #[test]
+    fn result_counts_a_line_that_starts_with_a_dereference() {
+        let source = [
+            "func set(p *int) {",
+            "\t*p = 1",
+            "\t/*",
+            "\t * note",
+            "\t */",
+            "}",
+        ];
+        let file = BTreeMap::from([
+            (1, vec![1]),
+            (2, vec![0]),
+            (3, vec![0]),
+            (4, vec![0]),
+            (5, vec![0]),
+        ]);
+        let lines = Lines::from([("a.go".to_string(), file)]);
+        let snapshot = result(&lines, &lines, |_| {
+            source.iter().map(|s| s.to_string()).collect()
+        });
+        let total = &snapshot.total["a.go"];
+        assert_eq!(total.lines, 2);
+        assert_eq!(total.not_run, [(2, "*p = 1".to_string())]);
     }
 
     #[test]

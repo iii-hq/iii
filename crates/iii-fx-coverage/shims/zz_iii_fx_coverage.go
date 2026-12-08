@@ -22,8 +22,16 @@ func init() {
 	signal.Notify(usr2, syscall.SIGUSR2)
 	go func() {
 		for range usr2 {
-			_ = coverage.WriteCountersDir(dir)
-			_ = coverage.ClearCounters()
+			// Clear the counters only when they are on disk. A failed write keeps
+			// them for the next snapshot, and writes <pid>.fail for this one.
+			if err := coverage.WriteCountersDir(dir); err != nil {
+				_ = os.WriteFile(pid+".fail", []byte(err.Error()), 0o644)
+				continue
+			}
+			if err := coverage.ClearCounters(); err != nil {
+				_ = os.WriteFile(pid+".fail", []byte(err.Error()), 0o644)
+				continue
+			}
 			_ = os.WriteFile(pid+".ack", nil, 0o644)
 		}
 	}()

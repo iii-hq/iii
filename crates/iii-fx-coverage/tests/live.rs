@@ -5,29 +5,32 @@
 // See LICENSE and PATENTS files for details.
 
 //! End to end, with the real tools, on this machine and with no VM: the shims
-//! need only a state folder and the env. Each test starts the worker of
-//! `tests/fixtures/<tool>/worker`, takes a snapshot at the start and after
-//! each of two calls (`a`, then `b`), and compares each snapshot with the one
-//! that validate.py gives for the same worker (`s<n>.json`).
+//! need only a state folder and the env. Each `*_lines_of_each_call` test
+//! starts the worker of `tests/fixtures/<tool>/worker`, takes a snapshot at the
+//! start and after each of two calls (`a`, then `b`), and compares each
+//! snapshot with the one that validate.py gives for the same worker
+//! (`s<n>.json`). The other tests check how the shims fail, and what the next
+//! snapshot has after a failure.
 //!
 //! ```text
 //! cargo test -p iii-fx-coverage --test live -- --ignored
 //! ```
 //!
-//! With `III_FX_COVERAGE_RECORD=<dir>`, a test also writes its raw data and
-//! its snapshots into `<dir>/<tool>`, and keeps its work folder: the input of
-//! a reference run of validate.py.
+//! With `III_FX_COVERAGE_RECORD=<dir>`, a `*_lines_of_each_call` test also
+//! writes its raw data and its snapshots into `<dir>/<tool>`, and keeps its
+//! work folder: the input of a reference run of validate.py.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iii_fx_coverage::{
-    BuildAdditions, HostCoverage, Snapshot, Tool, build_additions, install_command, llvm_tools,
-    prepare_command, read_vm_snapshot, snapshot_command, start_env, vm_files, without_fx,
+    BuildAdditions, HostCoverage, RustBuild, Snapshot, Tool, build_additions, install_command,
+    llvm_tools, prepare_command, read_vm_snapshot, snapshot_command, snapshot_failure, start_env,
+    vm_files, without_fx,
 };
 
 fn fixtures() -> PathBuf {
@@ -47,20 +50,25 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// The work folder of one test: `work` (a copy of the worker), `state` (the
-/// state folder of the VM), and room for the build and the host data.
+/// The work folder of one test: `work` (the worker), `state` (the state
+/// folder of the VM), and room for the build and the host data.
 struct Run {
     name: &'static str,
     dir: tempfile::TempDir,
 }
 
 impl Run {
+    /// A run of the fixture worker `name`.
     fn new(name: &'static str) -> Self {
+        let run = Self::empty(name);
+        copy_dir(&fixtures().join(name).join("worker"), &run.path("work"));
+        run
+    }
+
+    /// A run with an empty worker folder.
+    fn empty(name: &'static str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        copy_dir(
-            &fixtures().join(name).join("worker"),
-            &dir.path().join("work"),
-        );
+        fs::create_dir_all(dir.path().join("work")).unwrap();
         fs::create_dir_all(dir.path().join("state")).unwrap();
         Run { name, dir }
     }
@@ -82,12 +90,11 @@ impl Run {
         for (name, content) in vm_files(tool) {
             fs::write(self.path("state").join(name), content).unwrap();
         }
-        shell(&prepare_command(&self.state()), &[]);
+        assert!(shell(&prepare_command(&self.state()), &[]).0);
     }
 
-    /// Starts the worker, takes a snapshot at the start and after each call,
-    /// and returns the output of each snapshot command.
-    fn calls(&self, tool: Tool, mut worker: Command, env: &[(String, String)]) -> Vec<String> {
+    /// Starts the worker in the work folder, with the env of the tool.
+    fn start(&self, tool: Tool, mut worker: Command, env: &[(String, String)]) -> Worker {
         let log = fs::File::create(self.path("state").join("worker.log")).unwrap();
         let mut child = worker
             .current_dir(self.path("work"))
@@ -98,7 +105,7 @@ impl Run {
             .stderr(log)
             .spawn()
             .unwrap_or_else(|error| panic!("cannot start the {} worker: {error}", self.name));
-        let mut stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let (send, lines) = mpsc::channel();
         std::thread::spawn(move || {
@@ -108,23 +115,34 @@ impl Run {
                 }
             }
         });
-        let expect = |start: &str| {
-            let line = lines
-                .recv_timeout(Duration::from_secs(60))
-                .unwrap_or_else(|_| panic!("the {} worker did not say `{start}`", self.name));
-            assert!(line.starts_with(start), "{line}");
+        let worker = Worker {
+            name: self.name,
+            child,
+            stdin,
+            lines,
         };
-        let command = snapshot_command(tool, &self.state(), &self.root());
-        expect("ready");
-        let mut outputs = vec![shell(&command, env)];
-        for call in ["a", "b"] {
-            writeln!(stdin, "{call}").unwrap();
-            stdin.flush().unwrap();
-            expect(&format!("done {call}"));
-            outputs.push(shell(&command, env));
+        worker.expect("ready");
+        worker
+    }
+
+    /// Runs the snapshot command: did it succeed, and its output.
+    fn snapshot(&self, tool: Tool, env: &[(String, String)]) -> (bool, String) {
+        shell(&snapshot_command(tool, &self.state(), &self.root()), env)
+    }
+
+    /// Starts the worker, takes a snapshot at the start and after each call,
+    /// and returns the output of each snapshot command.
+    fn calls(&self, tool: Tool, worker: Command, env: &[(String, String)]) -> Vec<String> {
+        let mut worker = self.start(tool, worker, env);
+        let mut outputs = Vec::new();
+        for call in [None, Some("a"), Some("b")] {
+            if let Some(call) = call {
+                worker.call(call);
+            }
+            let (ok, output) = self.snapshot(tool, env);
+            assert!(ok, "{}: the snapshot failed: {output}", self.name);
+            outputs.push(output);
         }
-        drop(stdin);
-        child.wait().unwrap();
         outputs
     }
 
@@ -169,15 +187,63 @@ impl Run {
     }
 }
 
-/// Runs a script with /bin/sh, as the exec of the VM does: stdout, then stderr.
-fn shell(script: &str, env: &[(String, String)]) -> String {
+/// A running worker: it reads a call per line, and says `done <call>`.
+struct Worker {
+    name: &'static str,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Worker {
+    fn expect(&self, start: &str) {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("the {} worker did not say `{start}`", self.name));
+        assert!(line.starts_with(start), "{line}");
+    }
+
+    fn call(&mut self, call: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{call}").unwrap();
+        stdin.flush().unwrap();
+        self.expect(&format!("done {call}"));
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+impl Drop for Worker {
+    /// The end of stdin stops the worker; after 10 s, a kill.
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Runs a script with /bin/sh, as the exec of the VM does: did it succeed, and
+/// its stdout, then its stderr.
+fn shell(script: &str, env: &[(String, String)]) -> (bool, String) {
     let out = Command::new("/bin/sh")
         .arg("-c")
         .arg(script)
         .envs(env.iter().cloned())
         .output()
         .unwrap();
-    String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    (out.status.success(), text)
 }
 
 fn exec(command: &[String], dir: &Path, env: &[(String, String)]) {
@@ -193,6 +259,90 @@ fn exec(command: &[String], dir: &Path, env: &[(String, String)]) {
 fn path_with(bin: &Path) -> Vec<(String, String)> {
     let path = std::env::var("PATH").unwrap_or_default();
     vec![("PATH".to_string(), format!("{}:{path}", bin.display()))]
+}
+
+/// A venv with coverage.py and the `.pth` file of the install command, and the
+/// env in which `python` is the one of the venv.
+fn python_env(run: &Run) -> (PathBuf, Vec<(String, String)>) {
+    let venv = match std::env::var_os("III_FX_COVERAGE_VENV") {
+        // Absolute: the commands run in other folders.
+        Some(venv) => fs::canonicalize(&venv)
+            .unwrap_or_else(|error| panic!("III_FX_COVERAGE_VENV {venv:?}: {error}")),
+        None => {
+            let venv = run.path("venv");
+            exec(
+                &[
+                    "python3".into(),
+                    "-m".into(),
+                    "venv".into(),
+                    venv.display().to_string(),
+                ],
+                run.dir.path(),
+                &[],
+            );
+            venv
+        }
+    };
+    let env = path_with(&venv.join("bin"));
+    let install = install_command(Tool::CoveragePy).unwrap();
+    exec(
+        &["/bin/sh".into(), "-c".into(), install],
+        &run.path("work"),
+        &env,
+    );
+    (venv, env)
+}
+
+/// The Go worker of the run, built with its coverage additions.
+fn build_go(run: &Run) -> PathBuf {
+    let build = run.path("build");
+    let Some(BuildAdditions::Go(go)) = build_additions(Tool::GoCover, &build, "worker") else {
+        panic!("no Go additions");
+    };
+    // A copy of the source with one more file: the worker's folder does not change.
+    let source = build.join("src");
+    copy_dir(&run.path("work"), &source);
+    go.file.write(&source).unwrap();
+    let binary = build.join("worker");
+    let env = [("CGO_ENABLED", "0"), ("GOWORK", "off"), ("GOFLAGS", "")]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+    exec(&go.command(&binary), &source, &env);
+    binary
+}
+
+/// The Rust worker of the run, built with its coverage additions, and with
+/// `link` (more objects for the linker).
+fn build_rust(run: &Run, bin: &str, link: &[String]) -> RustBuild {
+    let build = run.path("build");
+    let Some(BuildAdditions::Rust(rust)) = build_additions(Tool::Llvm, &build, bin) else {
+        panic!("no Rust additions");
+    };
+    // Before the build: the coverage needs them.
+    llvm_tools(&run.path("work")).unwrap();
+    fs::create_dir_all(&build).unwrap();
+    for file in &rust.files {
+        file.write(&build).unwrap();
+    }
+    exec(&rust.compile, &build, &[]);
+    let mut env = rust.env.clone();
+    env.push(("RUSTFLAGS".to_string(), String::new()));
+    let mut command = rust.command(&[]);
+    for object in link {
+        command.extend(["-C".to_string(), format!("link-arg={object}")]);
+    }
+    exec(&command, &run.path("work"), &env);
+    rust
+}
+
+/// The numbers of the lines of `file` that contain `text`.
+fn lines_with(file: &Path, text: &str) -> Vec<u32> {
+    fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(text))
+        .map(|(i, _)| i as u32 + 1)
+        .collect()
 }
 
 #[test]
@@ -214,31 +364,7 @@ fn v8_lines_of_each_call() {
 #[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
 fn coverage_py_lines_of_each_call() {
     let run = Run::new("coverage-py");
-    let venv = match std::env::var_os("III_FX_COVERAGE_VENV") {
-        Some(venv) => PathBuf::from(venv),
-        None => {
-            let venv = run.path("venv");
-            exec(
-                &[
-                    "python3".into(),
-                    "-m".into(),
-                    "venv".into(),
-                    venv.display().to_string(),
-                ],
-                run.dir.path(),
-                &[],
-            );
-            venv
-        }
-    };
-    // The worker and the summary run the `python` of the venv.
-    let env = path_with(&venv.join("bin"));
-    let install = install_command(Tool::CoveragePy).unwrap();
-    exec(
-        &["/bin/sh".into(), "-c".into(), install],
-        &run.path("work"),
-        &env,
-    );
+    let (venv, env) = python_env(&run);
     run.prepare(Tool::CoveragePy);
     let mut python = Command::new(venv.join("bin/python"));
     python.args(["-I", "-B", "main.py"]);
@@ -254,18 +380,7 @@ fn coverage_py_lines_of_each_call() {
 #[ignore = "needs go on PATH"]
 fn go_lines_of_each_call() {
     let run = Run::new("go");
-    let build = run.path("build");
-    let Some(BuildAdditions::Go(go)) = build_additions(Tool::GoCover, &build, "worker") else {
-        panic!("no Go additions");
-    };
-    // A copy of the source with one more file: the worker's folder does not change.
-    let source = build.join("src");
-    copy_dir(&run.path("work"), &source);
-    go.file.write(&source).unwrap();
-    let binary = build.join("worker");
-    let env = [("CGO_ENABLED", "0"), ("GOWORK", "off"), ("GOFLAGS", "")]
-        .map(|(k, v)| (k.to_string(), v.to_string()));
-    exec(&go.command(&binary), &source, &env);
+    let binary = build_go(&run);
     run.prepare(Tool::GoCover);
     let outputs = run.calls(Tool::GoCover, Command::new(&binary), &[]);
     let mut host =
@@ -285,20 +400,7 @@ fn go_lines_of_each_call() {
 #[ignore = "needs cargo, cc, and the llvm-tools of rustup"]
 fn llvm_lines_of_each_call() {
     let run = Run::new("llvm");
-    let build = run.path("build");
-    let Some(BuildAdditions::Rust(rust)) = build_additions(Tool::Llvm, &build, "fxrust") else {
-        panic!("no Rust additions");
-    };
-    // Before the build: the coverage needs them.
-    llvm_tools(&run.path("work")).unwrap();
-    fs::create_dir_all(&build).unwrap();
-    for file in &rust.files {
-        file.write(&build).unwrap();
-    }
-    exec(&rust.compile, &build, &[]);
-    let mut env = rust.env.clone();
-    env.push(("RUSTFLAGS".to_string(), String::new()));
-    exec(&rust.command(&[]), &run.path("work"), &env);
+    let rust = build_rust(&run, "fxrust", &[]);
     run.prepare(Tool::Llvm);
     let outputs = run.calls(Tool::Llvm, Command::new(&rust.binary), &[]);
     let mut host = HostCoverage::new(
@@ -318,4 +420,256 @@ fn llvm_lines_of_each_call() {
         .collect();
     let meta = serde_json::json!({ "binary": rust.binary });
     run.finish(&outputs, &snapshots, meta);
+}
+
+/// The worker writes its data to a file where its data folder was: the write
+/// fails, the snapshot fails, and the counters stay for the next snapshot.
+fn write_failure_keeps_the_counters(
+    run: &Run,
+    tool: Tool,
+    binary: &Path,
+    a_lines: &[u32],
+    host: &mut HostCoverage,
+) {
+    run.prepare(tool);
+    let mut worker = run.start(tool, Command::new(binary), &[]);
+    let (ok, output) = run.snapshot(tool, &[]);
+    assert!(ok && host.add(&output).is_some(), "{output}");
+    worker.call("a");
+    let data = run.path("state/coverage");
+    let away = run.path("state/coverage.away");
+    fs::rename(&data, &away).unwrap();
+    fs::write(&data, "not a folder").unwrap();
+    let (ok, output) = run.snapshot(tool, &[]);
+    assert!(!ok, "{output}");
+    let failure = snapshot_failure(&output).unwrap_or_else(|| panic!("{output}"));
+    assert!(
+        failure.contains(&format!("{}: ", worker.pid())),
+        "{failure}"
+    );
+    assert_eq!(host.add(&output), None);
+    assert_eq!(host.note(), Some(failure));
+    fs::remove_file(&data).unwrap();
+    fs::rename(&away, &data).unwrap();
+    // The next snapshot has the lines of call a.
+    let (ok, output) = run.snapshot(tool, &[]);
+    assert!(ok, "{output}");
+    let snapshot = host
+        .add(&output)
+        .unwrap_or_else(|| panic!("{:?}", host.note()));
+    let main = snapshot.last.keys().find(|f| f.contains("main")).unwrap();
+    for n in a_lines {
+        assert!(
+            snapshot.last[main].contains(n),
+            "line {n}: {:?}",
+            snapshot.last
+        );
+    }
+    worker.call("b");
+    let (ok, output) = run.snapshot(tool, &[]);
+    assert!(ok, "{output}");
+    let snapshot = host.add(&output).unwrap();
+    assert!(
+        !snapshot.last[main].contains(&a_lines[0]),
+        "{:?}",
+        snapshot.last
+    );
+}
+
+#[test]
+#[ignore = "needs go on PATH"]
+fn go_write_failure_keeps_the_counters() {
+    let run = Run::new("go");
+    let binary = build_go(&run);
+    let mut host =
+        HostCoverage::new(Tool::GoCover, &run.path("work"), &run.path("host"), None).unwrap();
+    let main = run.path("work/main.go");
+    let a_lines = [
+        lines_with(&main, "total := 0")[0],
+        lines_with(&main, "fx.Record")[0],
+    ];
+    write_failure_keeps_the_counters(&run, Tool::GoCover, &binary, &a_lines, &mut host);
+}
+
+#[test]
+#[ignore = "needs cargo, cc, and the llvm-tools of rustup"]
+fn llvm_write_failure_keeps_the_counters() {
+    let run = Run::new("llvm");
+    let rust = build_rust(&run, "fxrust", &[]);
+    let mut host = HostCoverage::new(
+        Tool::Llvm,
+        &run.path("work"),
+        &run.path("host"),
+        Some(rust.binary.clone()),
+    )
+    .unwrap();
+    let main = run.path("work/src/main.rs");
+    let a_lines = [
+        lines_with(&main, "let mut total = 0;")[0],
+        lines_with(&main, "fx::record")[0],
+    ];
+    write_failure_keeps_the_counters(&run, Tool::Llvm, &rust.binary, &a_lines, &mut host);
+}
+
+/// The main thread blocks SIGUSR2, so only the snapshot thread of coverage.c
+/// can get it: the signal stops its read with EINTR, and it must read again.
+#[test]
+#[ignore = "needs cargo, cc, and the llvm-tools of rustup"]
+fn llvm_snapshot_thread_reads_again_after_eintr() {
+    let run = Run::empty("llvm-eintr");
+    let work = run.path("work");
+    fs::create_dir_all(work.join("src")).unwrap();
+    fs::write(
+        work.join("Cargo.toml"),
+        "[package]\nname = \"fxeintr\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("src/main.rs"),
+        "use std::io::BufRead;\n\n\
+         extern \"C\" {\n    fn iii_fx_test_block_usr2();\n}\n\n\
+         fn main() {\n    unsafe { iii_fx_test_block_usr2() };\n    println!(\"ready\");\n    \
+         for line in std::io::stdin().lock().lines() {\n        println!(\"done {}\", line.unwrap());\n    }\n}\n",
+    )
+    .unwrap();
+    let block = run.path("block.c");
+    fs::write(
+        &block,
+        "#include <pthread.h>\n#include <signal.h>\n\n\
+         void iii_fx_test_block_usr2(void) {\n    sigset_t set;\n    sigemptyset(&set);\n    \
+         sigaddset(&set, SIGUSR2);\n    pthread_sigmask(SIG_BLOCK, &set, NULL);\n}\n",
+    )
+    .unwrap();
+    let object = run.path("block.o");
+    exec(
+        &[
+            "cc".into(),
+            "-c".into(),
+            "-fPIC".into(),
+            "-o".into(),
+            object.display().to_string(),
+            block.display().to_string(),
+        ],
+        run.dir.path(),
+        &[],
+    );
+    let rust = build_rust(&run, "fxeintr", &[object.display().to_string()]);
+    run.prepare(Tool::Llvm);
+    let mut host = HostCoverage::new(
+        Tool::Llvm,
+        &work,
+        &run.path("host"),
+        Some(rust.binary.clone()),
+    )
+    .unwrap();
+    let mut worker = run.start(Tool::Llvm, Command::new(&rust.binary), &[]);
+    for call in [None, Some("a")] {
+        if let Some(call) = call {
+            worker.call(call);
+        }
+        let (ok, output) = run.snapshot(Tool::Llvm, &[]);
+        assert!(ok, "{output}");
+        assert!(host.add(&output).is_some(), "{:?}", host.note());
+    }
+}
+
+/// A Python main thread that cannot take the signal (SIGUSR2 blocked, as in a
+/// long call into C): the snapshot fails, the next one fails at once (its
+/// signal is pending), and the snapshot after the late answer has the lines
+/// of every call since the last good snapshot.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_late_answer_is_in_the_next_snapshot() {
+    let run = Run::empty("coverage-py-late");
+    let source = run.path("work/late.py");
+    fs::write(
+        &source,
+        "import signal\nimport sys\n\nprint(\"ready\", flush=True)\nfor line in sys.stdin:\n    \
+         line = line.strip()\n    if line == \"block\":\n        \
+         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR2})\n    \
+         elif line == \"unblock\":\n        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR2})\n    \
+         elif line == \"a\":\n        x = 1\n    else:\n        y = 2\n    print(\"done\", line, flush=True)\n",
+    )
+    .unwrap();
+    let (venv, env) = python_env(&run);
+    run.prepare(Tool::CoveragePy);
+    let mut python = Command::new(venv.join("bin/python"));
+    python.args(["-I", "-B", "late.py"]);
+    let mut worker = run.start(Tool::CoveragePy, python, &env);
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok && read_vm_snapshot(&output).is_some(), "{output}");
+    worker.call("block");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(!ok && output.contains("no answer in 5 s"), "{output}");
+    assert_eq!(read_vm_snapshot(&output), None);
+    worker.call("a");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(!ok && output.contains("still pending"), "{output}");
+    worker.call("unblock");
+    worker.call("b");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    let snapshot = read_vm_snapshot(&output).unwrap();
+    let last = &snapshot.last["late.py"];
+    for text in ["x = 1", "y = 2"] {
+        let n = lines_with(&source, text)[0];
+        assert!(last.contains(&n), "{text} (line {n}): {last:?}");
+    }
+}
+
+/// The V8 summary on reports that the test writes: a report that does not
+/// parse removes nothing, and a report read again after the state has it
+/// changes nothing. A generator method `*items() {` is a line of code.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_commits_its_state_before_it_removes_a_report() {
+    let run = Run::empty("v8-summary");
+    run.prepare(Tool::V8);
+    let source = run.path("work/x.js");
+    let text = "const o = {\n  *items() {\n    yield 1\n  },\n}\n/*\n * note\n **/\n";
+    fs::write(&source, text).unwrap();
+    let reports = run.path("state/coverage");
+    let state_file = run.path("state/coverage-state.json");
+    let report = serde_json::json!({ "result": [{
+        "url": format!("file://{}", source.display()),
+        "functions": [{ "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] }],
+    }]})
+    .to_string();
+    let summary = || {
+        shell(
+            &format!(
+                "node {state}/coverage-summary.cjs {state}/coverage {root} {state}/coverage-state.json",
+                state = run.state(),
+                root = run.root()
+            ),
+            &[],
+        )
+    };
+    fs::write(reports.join("r1.json"), &report).unwrap();
+    fs::write(reports.join("r2.json"), "{\"result\": [").unwrap();
+    let (ok, output) = summary();
+    assert!(!ok, "{output}");
+    assert!(
+        snapshot_failure(&output).is_some_and(|l| l.contains("cannot read the V8 report r2.json")),
+        "{output}"
+    );
+    assert!(reports.join("r1.json").exists() && reports.join("r2.json").exists());
+    assert!(!state_file.exists());
+
+    fs::remove_file(reports.join("r2.json")).unwrap();
+    let (ok, output) = summary();
+    assert!(ok, "{output}");
+    let first = read_vm_snapshot(&output).unwrap();
+    assert_eq!(first.last["x.js"], [1, 2, 3]);
+    assert_eq!(first.total["x.js"].lines, 3);
+    assert!(!reports.join("r1.json").exists() && state_file.exists());
+
+    // The same report again, as after a stop between the commit and the removal.
+    fs::write(reports.join("r1.json"), &report).unwrap();
+    let (ok, output) = summary();
+    assert!(ok, "{output}");
+    let again = read_vm_snapshot(&output).unwrap();
+    assert!(again.last.is_empty(), "{:?}", again.last);
+    assert_eq!(again.total, first.total);
+    assert!(!reports.join("r1.json").exists());
 }

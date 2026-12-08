@@ -34,15 +34,18 @@ pub fn prepare_command(state: &str) -> String {
 }
 
 /// The command to run in the VM after the worker's install, or `None`. For
-/// coverage.py: it installs coverage.py, and a `.pth` file that starts it
-/// before the worker when `III_FX_COVERAGE` is set.
+/// coverage.py: it installs coverage.py and, only when pip succeeds, a `.pth`
+/// file that starts it before the worker when `III_FX_COVERAGE` is set. It
+/// fails when pip fails.
 pub fn install_command(tool: Tool) -> Option<String> {
     if tool != Tool::CoveragePy {
         return None;
     }
     let pth = shims::PY_COVERAGE_PTH.replace('\'', "'\\''");
     Some(format!(
-        "pip install -q coverage 2>&1 | tail -2 && \
+        "out=$(pip install -q coverage 2>&1); status=$?; \
+         [ -z \"$out\" ] || printf '%s\\n' \"$out\" | tail -2; \
+         [ $status -eq 0 ] && \
          site=$(python -c \"import sysconfig; print(sysconfig.get_paths()['purelib'])\") && \
          printf '%s' '{pth}' > \"$site/iii_fx_coverage.pth\""
     ))
@@ -79,22 +82,50 @@ pub fn start_env(tool: Tool, state: &str, root: &str) -> Vec<(String, String)> {
     env
 }
 
-/// The shell script, in the VM, for one snapshot. It sends SIGUSR2 to each
-/// live pid in the pids folder, waits up to 5 s for each ack, then runs the
-/// summary. V8 and coverage.py print a [`Snapshot`] as JSON
+/// The first words of the line that a [`snapshot_command`] prints, on stderr,
+/// when it fails. It then exits with 3.
+pub const FAILED: &str = "iii-fx-coverage: snapshot failed";
+
+/// The shell script, in the VM, for one snapshot.
+///
+/// It sends SIGUSR2 to each live pid in the pids folder, and waits up to 5 s
+/// for its `<pid>.ack`. The snapshot fails, with no summary and no change to
+/// the data, when a worker process writes `<pid>.fail` (it could not write its
+/// data, and keeps it for the next snapshot), when the wait times out, or when
+/// the signal of an earlier snapshot that timed out is still pending: a
+/// process gets no second signal before it answers the first one.
+///
+/// Then it runs the summary. V8 and coverage.py print a [`Snapshot`] as JSON
 /// ([`read_vm_snapshot`]); Go and LLVM print the raw data as a base64 tar.gz
-/// ([`crate::HostCoverage::add`]), and remove it.
+/// ([`crate::HostCoverage::add`]), and remove it only when the archive and its
+/// encoding succeed. A snapshot after a failed one covers both.
 pub fn snapshot_command(tool: Tool, state: &str, root: &str) -> String {
-    let pids = format!("{state}/{PIDS}");
     let signal_and_wait = format!(
-        "waiting=''\n\
-         for p in $(ls {pids} | grep -v '\\.ack$'); do\n  \
-         kill -0 $p 2>/dev/null || continue\n  \
-         rm -f {pids}/$p.ack; kill -USR2 $p; waiting=\"$waiting $p\"\n\
-         done\n\
-         for p in $waiting; do\n  \
-         i=0; while [ ! -f {pids}/$p.ack ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\n\
-         done\n"
+        r#"pids="{state}/{PIDS}"
+failed=''
+waiting=''
+for p in $(ls "$pids" | grep -E '^[0-9]+$'); do
+  kill -0 $p 2>/dev/null || continue
+  if [ -f "$pids/$p.pending" ] && [ ! -f "$pids/$p.ack" ] && [ ! -f "$pids/$p.fail" ]; then
+    failed="$failed; $p: the signal of an earlier snapshot is still pending"; continue
+  fi
+  rm -f "$pids/$p.ack" "$pids/$p.fail"; : > "$pids/$p.pending"
+  kill -USR2 $p 2>/dev/null || {{ rm -f "$pids/$p.pending"; continue; }}
+  waiting="$waiting $p"
+done
+for p in $waiting; do
+  i=0; while [ ! -f "$pids/$p.ack" ] && [ ! -f "$pids/$p.fail" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+  if [ -f "$pids/$p.fail" ]; then
+    failed="$failed; $p: $(head -c 200 "$pids/$p.fail" | tr '
+' ' ')"; rm -f "$pids/$p.pending"
+  elif [ -f "$pids/$p.ack" ]; then
+    rm -f "$pids/$p.pending"
+  else
+    failed="$failed; $p: no answer in 5 s"
+  fi
+done
+if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
+"#
     );
     let summary = match tool {
         Tool::V8 => {
@@ -103,15 +134,30 @@ pub fn snapshot_command(tool: Tool, state: &str, root: &str) -> String {
         Tool::CoveragePy => format!("python {state}/coverage_summary.py {state} {root}"),
         // The tools of Go and LLVM are on the host. The raw data goes there.
         Tool::GoCover | Tool::Llvm => format!(
-            "cd {state}/{DATA} && tar -cz . 2>/dev/null | base64 -w0 && rm -f covcounters.* *.profraw"
+            r#"archive="{state}/{DATA}.tar.gz"
+cd "{state}/{DATA}" && tar -czf "$archive" . 2>/dev/null || {{ echo "{FAILED}: cannot archive {state}/{DATA}" >&2; exit 3; }}
+base64 -w0 "$archive" || {{ echo "{FAILED}: cannot encode the archive" >&2; exit 3; }}
+rm -f "$archive" covcounters.* *.profraw"#
         ),
     };
     signal_and_wait + &summary
 }
 
+/// The failure line of the output of a [`snapshot_command`], when it failed.
+pub fn snapshot_failure(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .find(|line| line.starts_with(FAILED))
+        .map(str::trim_end)
+}
+
 /// The snapshot that the summary of V8 or coverage.py printed: the JSON on
-/// the last line of the output of [`snapshot_command`], or `None`.
+/// the last line of the output of [`snapshot_command`]. `None` when the
+/// snapshot failed ([`snapshot_failure`]) or printed no snapshot.
 pub fn read_vm_snapshot(output: &str) -> Option<Snapshot> {
+    if snapshot_failure(output).is_some() {
+        return None;
+    }
     serde_json::from_str(py_last_line(output)?).ok()
 }
 
@@ -191,14 +237,52 @@ mod tests {
             assert_eq!(install_command(tool), None);
         }
         let command = install_command(Tool::CoveragePy).unwrap();
-        assert_eq!(
-            command,
-            "pip install -q coverage 2>&1 | tail -2 && \
-             site=$(python -c \"import sysconfig; print(sysconfig.get_paths()['purelib'])\") && \
-             printf '%s' 'import os; exec(open(os.environ['\\''III_FX_COVERAGE'\\'']).read(), \
+        assert!(command.starts_with("out=$(pip install -q coverage 2>&1); status=$?;"));
+        assert!(command.ends_with(
+            "printf '%s' 'import os; exec(open(os.environ['\\''III_FX_COVERAGE'\\'']).read(), \
              {'\\''__name__'\\'': '\\''iii_fx_coverage'\\''}) \
              if os.environ.get('\\''III_FX_COVERAGE'\\'') else None\n' > \"$site/iii_fx_coverage.pth\""
+        ));
+    }
+
+    /// Runs the install command with a fake pip and python on PATH.
+    #[cfg(unix)]
+    fn install_with_pip(exit: u8) -> (bool, String, Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&site).unwrap();
+        script(
+            &bin.join("pip"),
+            &format!("echo 'ERROR: pip says {exit}'\nexit {exit}\n"),
         );
+        script(&bin.join("python"), &format!("echo {}\n", site.display()));
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(install_command(Tool::CoveragePy).unwrap())
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let pth = std::fs::read_to_string(site.join("iii_fx_coverage.pth")).ok();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            pth,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_command_fails_and_writes_no_pth_when_pip_fails() {
+        let (ok, output, pth) = install_with_pip(1);
+        assert!(!ok, "the install succeeded: {output}");
+        assert!(output.contains("ERROR: pip says 1"), "{output}");
+        assert_eq!(pth, None);
+        let (ok, _, pth) = install_with_pip(0);
+        assert!(ok);
+        assert_eq!(pth.as_deref(), Some(shims::PY_COVERAGE_PTH));
     }
 
     #[test]
@@ -211,30 +295,222 @@ mod tests {
 
     #[test]
     fn snapshot_command_signals_waits_then_summarizes() {
-        let loop_ = "waiting=''\n\
-            for p in $(ls /run/.iii-fx/coverage-pids | grep -v '\\.ack$'); do\n\
-            \x20 kill -0 $p 2>/dev/null || continue\n\
-            \x20 rm -f /run/.iii-fx/coverage-pids/$p.ack; kill -USR2 $p; waiting=\"$waiting $p\"\n\
-            done\n\
-            for p in $waiting; do\n\
-            \x20 i=0; while [ ! -f /run/.iii-fx/coverage-pids/$p.ack ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\n\
-            done\n";
         let command = |tool| snapshot_command(tool, STATE, "/work");
+        for tool in [Tool::V8, Tool::CoveragePy, Tool::GoCover, Tool::Llvm] {
+            let text = command(tool);
+            assert!(
+                text.starts_with("pids=\"/run/.iii-fx/coverage-pids\"\n"),
+                "{text}"
+            );
+            assert!(text.contains("kill -USR2 $p"), "{text}");
+            assert!(
+                text.contains(
+                    "echo \"iii-fx-coverage: snapshot failed: ${failed#; }\" >&2; exit 3"
+                )
+            );
+        }
+        let last_line = |tool| command(tool).lines().last().unwrap().to_string();
         assert_eq!(
-            command(Tool::V8),
-            format!(
-                "{loop_}node /run/.iii-fx/coverage-summary.cjs /run/.iii-fx/coverage /work /run/.iii-fx/coverage-state.json"
-            )
+            last_line(Tool::V8),
+            "node /run/.iii-fx/coverage-summary.cjs /run/.iii-fx/coverage /work /run/.iii-fx/coverage-state.json"
         );
         assert_eq!(
-            command(Tool::CoveragePy),
-            format!("{loop_}python /run/.iii-fx/coverage_summary.py /run/.iii-fx /work")
+            last_line(Tool::CoveragePy),
+            "python /run/.iii-fx/coverage_summary.py /run/.iii-fx /work"
         );
-        let raw = format!(
-            "{loop_}cd /run/.iii-fx/coverage && tar -cz . 2>/dev/null | base64 -w0 && rm -f covcounters.* *.profraw"
+        assert_eq!(command(Tool::GoCover), command(Tool::Llvm));
+        assert_eq!(
+            last_line(Tool::GoCover),
+            "rm -f \"$archive\" covcounters.* *.profraw"
         );
-        assert_eq!(command(Tool::GoCover), raw);
-        assert_eq!(command(Tool::Llvm), raw);
+    }
+
+    #[cfg(unix)]
+    fn script(path: &std::path::Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A worker process in sh: it writes its pid file, and runs `on_usr2` on SIGUSR2.
+    #[cfg(unix)]
+    struct FakeWorker(std::process::Child);
+
+    #[cfg(unix)]
+    impl FakeWorker {
+        fn start(pids: &std::path::Path, on_usr2: &str) -> Self {
+            let child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "trap '{on_usr2}' USR2\n: > {}/$$\nwhile :; do sleep 0.05; done\n",
+                    pids.display()
+                ))
+                .spawn()
+                .unwrap();
+            let pid = pids.join(child.id().to_string());
+            for _ in 0..100 {
+                if pid.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(pid.exists(), "the fake worker did not start");
+            FakeWorker(child)
+        }
+
+        fn file(&self, pids: &std::path::Path, end: &str) -> std::path::PathBuf {
+            pids.join(format!("{}{end}", self.0.id()))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeWorker {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A state folder with the raw data of a Go worker: its meta and counters files.
+    #[cfg(unix)]
+    fn go_state() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_path_buf();
+        run_sh(&prepare_command(&state.display().to_string()));
+        let data = state.join(DATA);
+        std::fs::write(data.join("covmeta.x"), "meta").unwrap();
+        std::fs::write(data.join("covcounters.x"), "counters").unwrap();
+        (dir, state.join(PIDS), data)
+    }
+
+    #[cfg(unix)]
+    fn run_sh(text: &str) -> (Option<i32>, String, String) {
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(text)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn go_snapshot(pids: &std::path::Path) -> (Option<i32>, String, String) {
+        let state = pids.parent().unwrap().display().to_string();
+        run_sh(&snapshot_command(Tool::GoCover, &state, "/work"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_fails_on_a_timeout_and_on_a_pending_signal_then_recovers() {
+        let (dir, pids, data) = go_state();
+        let block = dir.path().join("block");
+        std::fs::write(&block, "").unwrap();
+        let worker = FakeWorker::start(
+            &pids,
+            &format!(
+                "[ -f {} ] || : > {}/$$.ack",
+                block.display(),
+                pids.display()
+            ),
+        );
+        // A blocked worker: no answer, so no summary and no change to the data.
+        let (code, out, err) = go_snapshot(&pids);
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(
+            err.contains("snapshot failed") && err.contains("no answer in 5 s"),
+            "{err}"
+        );
+        assert_eq!(out, "");
+        assert!(data.join("covcounters.x").exists());
+        assert_eq!(
+            snapshot_failure(&err).map(|l| l.contains("no answer")),
+            Some(true)
+        );
+        // Its signal is still pending: no second signal, and a failure at once.
+        let started = std::time::Instant::now();
+        let (code, _, err) = go_snapshot(&pids);
+        assert_eq!(code, Some(3));
+        assert!(err.contains("still pending"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(data.join("covcounters.x").exists());
+        // The late answer comes: the next snapshot signals again, and has the data.
+        std::fs::remove_file(&block).unwrap();
+        std::fs::write(worker.file(&pids, ".ack"), "").unwrap();
+        let (code, out, err) = go_snapshot(&pids);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(!out.is_empty() && snapshot_failure(&err).is_none());
+        assert!(!data.join("covcounters.x").exists());
+        assert!(data.join("covmeta.x").exists());
+        assert!(!worker.file(&pids, ".pending").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_fails_when_a_worker_could_not_write_its_data() {
+        let (_dir, pids, data) = go_state();
+        let worker = FakeWorker::start(
+            &pids,
+            &format!("echo disk full > {}/$$.fail", pids.display()),
+        );
+        let (code, out, err) = go_snapshot(&pids);
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(
+            err.contains(&format!("{}: disk full", worker.0.id())),
+            "{err}"
+        );
+        assert_eq!(out, "");
+        assert!(data.join("covcounters.x").exists());
+        assert!(!worker.file(&pids, ".pending").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_keeps_the_data_when_tar_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, pids, data) = go_state();
+        let unreadable = data.join("covcounters.y");
+        std::fs::write(&unreadable, "counters").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&unreadable).is_ok() {
+            // root reads any file: no tar failure to see.
+            return;
+        }
+        let (code, out, err) = go_snapshot(&pids);
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(err.contains("cannot archive"), "{err}");
+        assert_eq!(out, "");
+        assert!(data.join("covcounters.x").exists());
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_sends_the_data_then_removes_it() {
+        use std::io::Read;
+        let (_dir, pids, data) = go_state();
+        let (code, out, err) = go_snapshot(&pids);
+        assert_eq!(code, Some(0), "{err}");
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(out.trim())
+            .unwrap();
+        let mut names = Vec::new();
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let name = entry.path().unwrap().display().to_string();
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            names.push((name, text));
+        }
+        assert!(names.contains(&("./covcounters.x".to_string(), "counters".to_string())));
+        assert!(!data.join("covcounters.x").exists());
+        assert!(data.join("covmeta.x").exists());
+        assert!(!data.with_extension("tar.gz").exists());
     }
 
     #[test]
@@ -247,5 +523,12 @@ mod tests {
         assert_eq!(read_vm_snapshot("node: not found\n"), None);
         assert_eq!(read_vm_snapshot(&format!("{json}\nTraceback")), None);
         assert_eq!(read_vm_snapshot(r#"{"last":{}}"#), None);
+        let failed = format!("{FAILED}: 12: no answer in 5 s\n{json}");
+        assert_eq!(read_vm_snapshot(&failed), None);
+        assert_eq!(
+            snapshot_failure(&failed),
+            Some("iii-fx-coverage: snapshot failed: 12: no answer in 5 s")
+        );
+        assert_eq!(snapshot_failure(json), None);
     }
 }

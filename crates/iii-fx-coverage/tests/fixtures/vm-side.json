@@ -1,4 +1,14 @@
 {
+  "shims": {
+    "coverage-preload.cjs": "6217765df25f530a86508dadad13bafbf5ea091106d9762a19cfe5f862bd1b91",
+    "coverage-summary.cjs": "30308fe275f2fe1e3a4e3eabcca98fc4b102034e3c957bf2e6b8b6ef40f13f35",
+    "coverage.c": "899c8344a5c531eb2f6e5ab9f31a0a9ad44052c39d1c83e15abba0cf5107d6e9",
+    "coverage_preload.py": "4503536daa19a0c8a17e089f14d9ea6dfd63f66779b76a91643a6c3190f6cf24",
+    "coverage_summary.py": "a382d15b9c38be416b256751f4138ad298bb4e590b395f86d2d243f2714d2e4c",
+    "iii_fx_coverage.pth": "c302b578eb5e71a76ff6c2c3a8d25c3177a9d50dc548a989cf5c9bac8638fcde",
+    "rustc-coverage.sh": "cb0da41905ed3fca0c79ff930dad6bc01dc45be5b2d6940f80b484b906403e31",
+    "zz_iii_fx_coverage.go": "6211fa377b538ece2a161e11b125d7d827d871074146569e013f806f6887f757"
+  },
   "v8": {
     "files": [
       "coverage-preload.cjs",

@@ -25,15 +25,19 @@
 //! ```text
 //!  snapshot_command ──SIGUSR2──▶ each pid in <state>/coverage-pids
 //!        │                         │  write the counters since the last snapshot
-//!        │◀──── <pid>.ack ─────────┘
+//!        │◀── <pid>.ack ───────────┤  (reset them only when they are on disk)
+//!        │◀── <pid>.fail, or no answer in 5 s: exit 3, "iii-fx-coverage: snapshot failed: ..."
 //!        ├─ V8, coverage.py: the summary prints a Snapshot as JSON ──▶ read_vm_snapshot
 //!        └─ Go, LLVM: tar + base64 of the raw data ──────────────────▶ HostCoverage::add
 //! ```
 //!
-//! A [`Snapshot`] has the lines that ran since the last snapshot (`last`), and
-//! the total since the start, line by line (`total`). The worker's code does
+//! A [`Snapshot`] has the lines that ran since the last good snapshot
+//! (`last`), and the total since the start, line by line (`total`). A failed
+//! snapshot loses no data: the next good one covers it. The worker's code does
 //! not change: the preloads and the build additions are files of this crate
-//! (`shims/`), byte for byte the ones of the Python prototype (`validate.py`).
+//! (`shims/`). They started as the strings of the Python prototype
+//! (`validate.py`); the summaries and the Go and C additions now differ from
+//! it where it lost data or said a failed snapshot was good.
 
 mod build;
 mod host;
@@ -50,7 +54,8 @@ pub use snapshot::{
     FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
 };
 pub use vm::{
-    install_command, prepare_command, read_vm_snapshot, snapshot_command, start_env, vm_files,
+    FAILED, install_command, prepare_command, read_vm_snapshot, snapshot_command, snapshot_failure,
+    start_env, vm_files,
 };
 
 /// The folder of the worker pids, under the state folder. Each worker process

@@ -18,7 +18,8 @@
 //!   of the worker, its folder renamed `/worker`;
 //! - `s<n>.raw.json`: the snapshot of `HostCoverage` (Go, LLVM);
 //! - `s<n>.json`: the snapshot with no fx files, as `Vm.coverage()` gives it;
-//! - `vm-side.json`: the files, commands and env of validate.py's `Vm`, per tool.
+//! - `vm-side.json`: the files, commands and env of validate.py's `Vm`, per tool,
+//!   and the sha256 of its shim strings.
 //!
 //! The JSON is compact, with the files sorted, as the crate writes it.
 
@@ -27,9 +28,11 @@ use std::path::{Path, PathBuf};
 
 use iii_fx_coverage::{
     GoTotals, Lines, Snapshot, Tool, go_lines, install_command, llvm_lines, prepare_command,
-    read_vm_snapshot, result, snapshot_command, source_lines, start_env, vm_files, without_fx,
+    read_vm_snapshot, result, shims, snapshot_command, source_lines, start_env, vm_files,
+    without_fx,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 const SNAPSHOTS: usize = 3;
 
@@ -112,6 +115,7 @@ fn llvm_snapshots_are_the_ones_of_validate_py() {
                 &read(&format!("llvm/s{n}.{part}.json")),
                 Path::new("/worker"),
             )
+            .unwrap()
         };
         let snapshot = Some(result(
             &lines("last"),
@@ -123,6 +127,12 @@ fn llvm_snapshots_are_the_ones_of_validate_py() {
     }
 }
 
+/// The parts of the VM side that the fixes of the crate did not change are the
+/// ones of validate.py: the files, the folders, the env, the `.pth` step of
+/// the install, the 5 s wait for each process, and the summary commands of V8
+/// and coverage.py. What changed: the install fails when pip fails; the
+/// snapshot fails on `<pid>.fail`, on no answer, or on a pending signal; and
+/// the Go and LLVM data goes through an archive file, and stays when it fails.
 #[test]
 fn the_vm_side_is_the_one_of_validate_py() {
     let side: Value = serde_json::from_str(&read("vm-side.json")).unwrap();
@@ -141,19 +151,84 @@ fn the_vm_side_is_the_one_of_validate_py() {
         );
         assert_eq!(prepare_command(state), expected["prepare"], "{tool}");
         assert_eq!(
-            serde_json::to_value(install_command(tool)).unwrap(),
-            expected["install"],
-            "{tool}"
-        );
-        assert_eq!(
             serde_json::to_value(env).unwrap(),
             expected["env"],
             "{tool}"
         );
-        assert_eq!(
-            snapshot_command(tool, state, root),
-            expected["snapshot"],
-            "{tool}"
+        match (install_command(tool), expected["install"].as_str()) {
+            (None, None) => {}
+            (Some(mine), Some(theirs)) => {
+                // validate.py: `pip ... | tail -2 && site=... && printf ... > .pth`.
+                let (pip, pth) = theirs.split_once(" && ").unwrap();
+                assert!(pip.starts_with("pip install -q coverage "), "{theirs}");
+                assert!(mine.contains("pip install -q coverage "), "{mine}");
+                assert!(
+                    mine.ends_with(&format!("[ $status -eq 0 ] && {pth}")),
+                    "{mine}"
+                );
+            }
+            other => panic!("{tool}: {other:?}"),
+        }
+        let mine = snapshot_command(tool, state, root);
+        let theirs = expected["snapshot"].as_str().unwrap();
+        for part in [
+            "kill -0 $p 2>/dev/null || continue",
+            "kill -USR2 $p",
+            "[ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done",
+        ] {
+            assert!(
+                theirs.contains(part) && mine.contains(part),
+                "{tool}: {part}"
+            );
+        }
+        let (my_last, their_last) = (mine.lines().last().unwrap(), theirs.lines().last().unwrap());
+        if tool.on_host() {
+            assert!(
+                their_last.ends_with(" && rm -f covcounters.* *.profraw"),
+                "{their_last}"
+            );
+            assert_eq!(my_last, r#"rm -f "$archive" covcounters.* *.profraw"#);
+        } else {
+            assert_eq!(my_last, their_last, "{tool}: the summary command");
+        }
+    }
+}
+
+/// The shims that the crate did not change are byte for byte the strings of
+/// validate.py. The two summaries, the Go file and the C file differ on
+/// purpose: a failed write keeps the counters and writes `<pid>.fail`, the C
+/// thread reads again after EINTR, the V8 summary commits its state before it
+/// removes a report, and the coverage.py summary prints each context that no
+/// summary printed yet. The V8 summary also has the comment rule of
+/// snapshot.rs: stars start a comment line only before white space, `/` or the end.
+#[test]
+fn the_shims_that_did_not_change_are_the_ones_of_validate_py() {
+    let side: Value = serde_json::from_str(&read("vm-side.json")).unwrap();
+    let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    let same = [
+        ("coverage-preload.cjs", shims::COVERAGE_PRELOAD),
+        ("coverage_preload.py", shims::PY_COVERAGE_PRELOAD),
+        ("iii_fx_coverage.pth", shims::PY_COVERAGE_PTH),
+        ("rustc-coverage.sh", shims::RUSTC_COVERAGE_WRAPPER),
+    ];
+    let changed = [
+        ("coverage-summary.cjs", shims::COVERAGE_SUMMARY),
+        ("coverage_summary.py", shims::PY_COVERAGE_SUMMARY),
+        ("zz_iii_fx_coverage.go", shims::GO_COVERAGE_FILE),
+        ("coverage.c", shims::RUST_COVERAGE_C),
+    ];
+    assert_eq!(
+        side["shims"].as_object().unwrap().len(),
+        same.len() + changed.len()
+    );
+    for (name, text) in same {
+        assert_eq!(hash(text), side["shims"][name], "{name}");
+    }
+    for (name, text) in changed {
+        assert_ne!(
+            hash(text),
+            side["shims"][name],
+            "{name} is again the one of validate.py"
         );
     }
 }
