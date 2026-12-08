@@ -1,0 +1,27 @@
+[package]
+name = "iii-fx-coverage"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.85"
+license = "Elastic-2.0"
+publish = false
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Coverage of an iii worker per call: which lines of its own source ran, for V8, coverage.py, Go and LLVM"
+
+[lib]
+name = "iii_fx_coverage"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = "0.22.1"
+flate2 = "1"
+regex = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = "0.4"
+
+[dev-dependencies]
+tempfile = { workspace = true }

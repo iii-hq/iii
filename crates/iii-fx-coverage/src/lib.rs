@@ -1,0 +1,149 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! Coverage of a worker per call: which lines of the worker's own source ran
+//! in each call.
+//!
+//! The check of a worker runs it in a microVM, calls its functions one by one,
+//! and after each call takes a snapshot of the coverage. The coverage tool is
+//! the one of the worker's language:
+//!
+//! ```text
+//!  language     tool           in the VM                      on the host
+//!  ----------   ------------   ----------------------------   --------------------------
+//!  JS / TS      V8             preload + summary (node)       read the JSON
+//!  Python       coverage.py    .pth + preload + summary       read the JSON
+//!  Go           go cover       extra file in the build        go tool covdata textfmt
+//!  Rust         LLVM           C object linked in the build   llvm-profdata + llvm-cov
+//! ```
+//!
+//! The flow of one snapshot:
+//!
+//! ```text
+//!  snapshot_command ──SIGUSR2──▶ each pid in <state>/coverage-pids
+//!        │                         │  write the counters since the last snapshot
+//!        │◀──── <pid>.ack ─────────┘
+//!        ├─ V8, coverage.py: the summary prints a Snapshot as JSON ──▶ read_vm_snapshot
+//!        └─ Go, LLVM: tar + base64 of the raw data ──────────────────▶ HostCoverage::add
+//! ```
+//!
+//! A [`Snapshot`] has the lines that ran since the last snapshot (`last`), and
+//! the total since the start, line by line (`total`). The worker's code does
+//! not change: the preloads and the build additions are files of this crate
+//! (`shims/`), byte for byte the ones of the Python prototype (`validate.py`).
+
+mod build;
+mod host;
+mod snapshot;
+mod vm;
+
+pub mod shims;
+
+use serde::{Deserialize, Serialize};
+
+pub use build::{BuildAdditions, BuildFile, GoBuild, RustBuild, build_additions, llvm_tools};
+pub use host::{GoTotals, HostCoverage, go_lines, llvm_lines};
+pub use snapshot::{
+    FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
+};
+pub use vm::{
+    install_command, prepare_command, read_vm_snapshot, snapshot_command, start_env, vm_files,
+};
+
+/// The folder of the worker pids, under the state folder. Each worker process
+/// writes its pid there, and an `<pid>.ack` after each snapshot.
+pub const PIDS: &str = "coverage-pids";
+/// The folder of the raw coverage data, under the state folder.
+pub const DATA: &str = "coverage";
+/// The V8 totals since the start, under the state folder.
+pub const V8_STATE: &str = "coverage-state.json";
+
+/// The coverage tool of a language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Tool {
+    /// JavaScript and TypeScript: the V8 coverage of Node.
+    #[serde(rename = "v8")]
+    V8,
+    /// Python: coverage.py.
+    #[serde(rename = "coverage.py")]
+    CoveragePy,
+    /// Go: `go build -cover -covermode=atomic`.
+    #[serde(rename = "go cover")]
+    GoCover,
+    /// Rust: `-C instrument-coverage`.
+    #[serde(rename = "llvm")]
+    Llvm,
+}
+
+impl Tool {
+    /// The tool of a language of a worker manifest, or `None` when there is none.
+    pub fn for_language(language: &str) -> Option<Tool> {
+        match language {
+            "javascript" | "typescript" => Some(Tool::V8),
+            "python" => Some(Tool::CoveragePy),
+            "go" => Some(Tool::GoCover),
+            "rust" => Some(Tool::Llvm),
+            _ => None,
+        }
+    }
+
+    /// The name of the tool, as validate.py writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tool::V8 => "v8",
+            Tool::CoveragePy => "coverage.py",
+            Tool::GoCover => "go cover",
+            Tool::Llvm => "llvm",
+        }
+    }
+
+    /// The tools of Go and LLVM read the raw data on the host.
+    pub fn on_host(self) -> bool {
+        matches!(self, Tool::GoCover | Tool::Llvm)
+    }
+}
+
+impl std::fmt::Display for Tool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_language_is_the_table_of_validate_py() {
+        assert_eq!(Tool::for_language("javascript"), Some(Tool::V8));
+        assert_eq!(Tool::for_language("typescript"), Some(Tool::V8));
+        assert_eq!(Tool::for_language("python"), Some(Tool::CoveragePy));
+        assert_eq!(Tool::for_language("go"), Some(Tool::GoCover));
+        assert_eq!(Tool::for_language("rust"), Some(Tool::Llvm));
+        assert_eq!(Tool::for_language("ruby"), None);
+        assert_eq!(Tool::for_language("Rust"), None);
+        assert_eq!(Tool::for_language(""), None);
+    }
+
+    #[test]
+    fn serde_names_are_the_names_of_validate_py() {
+        for (tool, name) in [
+            (Tool::V8, "v8"),
+            (Tool::CoveragePy, "coverage.py"),
+            (Tool::GoCover, "go cover"),
+            (Tool::Llvm, "llvm"),
+        ] {
+            assert_eq!(serde_json::to_string(&tool).unwrap(), format!("\"{name}\""));
+            assert_eq!(
+                serde_json::from_str::<Tool>(&format!("\"{name}\"")).unwrap(),
+                tool
+            );
+            assert_eq!(tool.to_string(), name);
+        }
+        assert!(Tool::GoCover.on_host() && Tool::Llvm.on_host());
+        assert!(!Tool::V8.on_host() && !Tool::CoveragePy.on_host());
+    }
+}

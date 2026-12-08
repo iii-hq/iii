@@ -1,0 +1,88 @@
+{
+  "v8": {
+    "files": [
+      "coverage-preload.cjs",
+      "coverage-summary.cjs"
+    ],
+    "prepare": "mkdir -p /run/.iii-fx/coverage /run/.iii-fx/coverage-pids",
+    "install": null,
+    "env": [
+      [
+        "III_FX_COVERAGE_PIDS",
+        "/run/.iii-fx/coverage-pids"
+      ],
+      [
+        "NODE_V8_COVERAGE",
+        "/run/.iii-fx/coverage"
+      ],
+      [
+        "NODE_OPTIONS",
+        "--require /run/.iii-fx/coverage-preload.cjs"
+      ]
+    ],
+    "snapshot": "waiting=''\nfor p in $(ls /run/.iii-fx/coverage-pids | grep -v '\\.ack$'); do\n  kill -0 $p 2>/dev/null || continue\n  rm -f /run/.iii-fx/coverage-pids/$p.ack; kill -USR2 $p; waiting=\"$waiting $p\"\ndone\nfor p in $waiting; do\n  i=0; while [ ! -f /run/.iii-fx/coverage-pids/$p.ack ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\ndone\nnode /run/.iii-fx/coverage-summary.cjs /run/.iii-fx/coverage /work /run/.iii-fx/coverage-state.json"
+  },
+  "coverage.py": {
+    "files": [
+      "coverage_preload.py",
+      "coverage_summary.py"
+    ],
+    "prepare": "mkdir -p /run/.iii-fx/coverage /run/.iii-fx/coverage-pids",
+    "install": "pip install -q coverage 2>&1 | tail -2 && site=$(python -c \"import sysconfig; print(sysconfig.get_paths()['purelib'])\") && printf '%s' 'import os; exec(open(os.environ['\\''III_FX_COVERAGE'\\'']).read(), {'\\''__name__'\\'': '\\''iii_fx_coverage'\\''}) if os.environ.get('\\''III_FX_COVERAGE'\\'') else None\n' > \"$site/iii_fx_coverage.pth\"",
+    "env": [
+      [
+        "III_FX_COVERAGE_PIDS",
+        "/run/.iii-fx/coverage-pids"
+      ],
+      [
+        "III_FX_COVERAGE",
+        "/run/.iii-fx/coverage_preload.py"
+      ],
+      [
+        "III_FX_COVERAGE_STATE",
+        "/run/.iii-fx"
+      ],
+      [
+        "III_FX_COVERAGE_ROOT",
+        "/work"
+      ],
+      [
+        "COVERAGE_CORE",
+        "ctrace"
+      ]
+    ],
+    "snapshot": "waiting=''\nfor p in $(ls /run/.iii-fx/coverage-pids | grep -v '\\.ack$'); do\n  kill -0 $p 2>/dev/null || continue\n  rm -f /run/.iii-fx/coverage-pids/$p.ack; kill -USR2 $p; waiting=\"$waiting $p\"\ndone\nfor p in $waiting; do\n  i=0; while [ ! -f /run/.iii-fx/coverage-pids/$p.ack ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\ndone\npython /run/.iii-fx/coverage_summary.py /run/.iii-fx /work"
+  },
+  "go cover": {
+    "files": [],
+    "prepare": "mkdir -p /run/.iii-fx/coverage /run/.iii-fx/coverage-pids",
+    "install": null,
+    "env": [
+      [
+        "III_FX_COVERAGE_PIDS",
+        "/run/.iii-fx/coverage-pids"
+      ],
+      [
+        "GOCOVERDIR",
+        "/run/.iii-fx/coverage"
+      ]
+    ],
+    "snapshot": "waiting=''\nfor p in $(ls /run/.iii-fx/coverage-pids | grep -v '\\.ack$'); do\n  kill -0 $p 2>/dev/null || continue\n  rm -f /run/.iii-fx/coverage-pids/$p.ack; kill -USR2 $p; waiting=\"$waiting $p\"\ndone\nfor p in $waiting; do\n  i=0; while [ ! -f /run/.iii-fx/coverage-pids/$p.ack ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\ndone\ncd /run/.iii-fx/coverage && tar -cz . 2>/dev/null | base64 -w0 && rm -f covcounters.* *.profraw"
+  },
+  "llvm": {
+    "files": [],
+    "prepare": "mkdir -p /run/.iii-fx/coverage /run/.iii-fx/coverage-pids",
+    "install": null,
+    "env": [
+      [
+        "III_FX_COVERAGE_PIDS",
+        "/run/.iii-fx/coverage-pids"
+      ],
+      [
+        "LLVM_PROFILE_FILE",
+        "/run/.iii-fx/coverage/worker.profraw"
+      ]
+    ],
+    "snapshot": "waiting=''\nfor p in $(ls /run/.iii-fx/coverage-pids | grep -v '\\.ack$'); do\n  kill -0 $p 2>/dev/null || continue\n  rm -f /run/.iii-fx/coverage-pids/$p.ack; kill -USR2 $p; waiting=\"$waiting $p\"\ndone\nfor p in $waiting; do\n  i=0; while [ ! -f /run/.iii-fx/coverage-pids/$p.ack ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\ndone\ncd /run/.iii-fx/coverage && tar -cz . 2>/dev/null | base64 -w0 && rm -f covcounters.* *.profraw"
+  }
+}
