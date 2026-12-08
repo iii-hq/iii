@@ -899,13 +899,10 @@ containers:
             "/resolve",
             ok(json!({"graph": [{
                 "name": "@acme/calc", "version": "0.4.2", "type": "binary",
-                // compose's lock check wants a build of the machine running the test too.
+                // Only the cloud's build: the cloud lock needs none for the machine running this.
                 "binaries": {
                     "x86_64-unknown-linux-musl": {
                         "url": "https://cdn.example/calc-musl.tar.gz", "sha256": "ab".repeat(32)
-                    },
-                    iii_compose::registry::host_target(): {
-                        "url": "https://cdn.example/calc-host.tar.gz", "sha256": "cd".repeat(32)
                     },
                 }
             }]})),
