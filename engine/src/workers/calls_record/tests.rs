@@ -194,6 +194,22 @@ fn the_last_worker_to_stop_drops_the_record_and_the_mocks() {
     assert!(!record.is_on());
 }
 
+#[test]
+fn an_event_of_a_stopped_run_is_not_kept_in_the_next() {
+    let record = CallRecord::default();
+    record.start();
+    // A call reads the run, then the last worker stops and one starts again
+    // before the call takes the lock.
+    let run = record.run().expect("the record is on");
+    record.stop();
+    record.start();
+    record.append(run, registered(1));
+    assert!(record.events(0).events.is_empty());
+
+    record.record(registered(2));
+    assert_eq!(numbers(&record.events(0).events), vec![2]);
+}
+
 // ---------------------------------------------------------------------------
 // The mocks
 // ---------------------------------------------------------------------------

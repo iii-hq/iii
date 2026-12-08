@@ -20,7 +20,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -209,6 +209,9 @@ fn contains(value: &Value, want: &Value) -> bool {
 pub struct CallRecord {
     /// The `iii-calls-record` workers that run.
     running: AtomicUsize,
+    /// The run: it goes up when the last worker stops, so an event of one
+    /// run is not kept in the next.
+    run: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -265,18 +268,29 @@ impl CallRecord {
             let mut inner = self.inner();
             inner.events.clear();
             inner.mocks.clear();
+            self.run.fetch_add(1, Ordering::AcqRel);
         }
     }
 
     /// Adds an event, when the record is on.
     pub fn record(&self, event: CallEvent) {
-        if !self.is_on() {
-            return;
+        if let Some(run) = self.run() {
+            self.append(run, event);
         }
+    }
+
+    /// The run an event belongs to, or `None` when the record is off. The
+    /// run is read before `is_on`: a stop after this changes it.
+    fn run(&self) -> Option<u64> {
+        let run = self.run.load(Ordering::Acquire);
+        self.is_on().then_some(run)
+    }
+
+    /// Adds an event of `run`, unless the last worker stopped since: the
+    /// stop clears and changes the run under the same lock.
+    fn append(&self, run: u64, event: CallEvent) {
         let mut inner = self.inner();
-        // Again under the lock: the last `stop` clears under it, so an event
-        // of a stopped record does not stay for the next one.
-        if !self.is_on() {
+        if !self.is_on() || self.run.load(Ordering::Acquire) != run {
             return;
         }
         inner.last += 1;
