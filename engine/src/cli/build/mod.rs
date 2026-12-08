@@ -66,10 +66,11 @@ pub struct BuildArgs {
     #[arg(long, value_name = "NAME", requires = "publish")]
     pub env: Option<String>,
 
-    /// The targets Rust and Go containers are built for; repeat it for several. Bundles ignore it
+    /// A target to build Rust and Go containers for, `x86_64-unknown-linux-musl` (what iii cloud
+    /// runs) by default; repeat it for several. Bundles ignore it
     ///
-    /// Default: `x86_64-unknown-linux-musl`, the target iii cloud runs. With `--publish` a binary
-    /// needs `x86_64-unknown-linux-musl` or `x86_64-unknown-linux-gnu` among them.
+    /// With `--publish` a binary needs `x86_64-unknown-linux-musl` or `x86_64-unknown-linux-gnu`
+    /// among them.
     #[arg(long = "target", value_name = "TRIPLE")]
     pub targets: Vec<String>,
 }
