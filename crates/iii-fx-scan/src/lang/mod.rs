@@ -21,6 +21,17 @@ use crate::Bindings;
 use crate::tree::{N, text};
 use crate::value::{Dict, Value};
 
+/// A parameter of a function, as a caller fills it.
+pub(crate) struct Param {
+    pub(crate) name: String,
+    /// Its place among the arguments of a call, or None when a caller gives it only by its name.
+    pub(crate) at: Option<usize>,
+    /// A caller can give it by its name: Python `send(id="state::get")`.
+    pub(crate) by_name: bool,
+    /// A caller can leave it out: it has a default value.
+    pub(crate) omissible: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lang {
     /// JavaScript, and TypeScript with its own grammar.
@@ -171,22 +182,29 @@ impl Lang {
         }
     }
 
-    pub(crate) fn params(self, node: N) -> Vec<String> {
-        match self {
+    /// The parameters of a function, in their order.
+    pub(crate) fn params(self, node: N) -> Vec<Param> {
+        let names = match self {
             Lang::JavaScript => javascript::params(node),
-            Lang::Python => python::params(node),
+            Lang::Python => return python::params(node),
             Lang::Go => go::params(node),
             Lang::Rust => rust::params(node),
-        }
-    }
-
-    /// For each parameter of `params`: a caller can leave it out. Go and Rust have no default values.
-    pub(crate) fn omissible(self, node: N) -> Vec<bool> {
-        match self {
+        };
+        // Go and Rust have no default values.
+        let omissible = match self {
             Lang::JavaScript => javascript::omissible(node),
-            Lang::Python => python::omissible(node),
-            Lang::Go | Lang::Rust => vec![],
-        }
+            _ => vec![],
+        };
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(at, name)| Param {
+                name,
+                at: Some(at),
+                by_name: false,
+                omissible: omissible.get(at).copied().unwrap_or(false),
+            })
+            .collect()
     }
 
     /// (registration call, id expression, handler node) for each registration.

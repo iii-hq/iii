@@ -733,6 +733,85 @@ deps.post('x')
     );
 }
 
+/// The rows of a scan, as (line, target, how, text).
+fn rows(scan: &Value) -> Vec<(u64, Value, String, String)> {
+    scan["calls"]
+        .as_array()
+        .expect("the calls")
+        .iter()
+        .map(|c| {
+            (
+                c["line"].as_u64().expect("line"),
+                c["target"].clone(),
+                c["how"].as_str().expect("how").to_string(),
+                c["text"].as_str().expect("text").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Python: a parameter after `*args` or a bare `*` takes only its name. `/` and
+/// `**kwargs` do not move the place of the other parameters.
+#[test]
+fn python_keyword_only_parameter_by_name() {
+    let folder = worker(
+        "py-keyword-only",
+        &[(
+            "worker.py",
+            r#"def send(*args, id="billing::run", **kwargs):
+    iii.call({"function_id": id})
+
+
+def post(payload, /, id, *, mode="x"):
+    iii.call({"function_id": id})
+
+
+send("payload", "wrong::target", id="state::get")
+post("payload", "state::set", mode="y")
+"#,
+        )],
+    );
+    assert_eq!(
+        rows(&scan_json(&folder)),
+        [
+            (
+                9,
+                json!("state::get"),
+                "helper".to_string(),
+                "\"state::get\"".to_string()
+            ),
+            (
+                10,
+                json!("state::set"),
+                "helper".to_string(),
+                "\"state::set\"".to_string()
+            ),
+        ]
+    );
+}
+
+/// Python: a keyword-only parameter that a caller leaves out has its default
+/// value, and not the value of an extra positional argument.
+#[test]
+fn python_keyword_only_default_with_a_positional_extra() {
+    let folder = worker(
+        "py-keyword-only-default",
+        &[(
+            "worker.py",
+            r#"def send(*args, id="billing::run"):
+    iii.call({"function_id": id})
+
+
+send("payload", "wrong::target")
+"#,
+        )],
+    );
+    assert_eq!(
+        rows(&scan_json(&folder)),
+        [(5, Value::Null, "not known".to_string(), String::new())]
+    );
+}
+
 /// Rust: a caller in `mod tests` is not a caller of a helper. A helper with
 /// only test callers keeps an id that is not known.
 #[test]

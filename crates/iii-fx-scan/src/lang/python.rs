@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use anyhow::{Result, anyhow};
 
-use super::{Lang, TypeDefinition, bound};
+use super::{Lang, Param, TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, text, unquote};
 use crate::value::{dict_set, effect_field, effect_kind, value_of};
@@ -65,44 +65,49 @@ pub(super) fn function_name(node: N) -> Option<String> {
     (parent.kind() == "assignment").then(|| text(parent.field("left")))
 }
 
-pub(super) fn params(node: N) -> Vec<String> {
-    let params = node
+/// The parameters of a function, without `self` and `cls`. A parameter after
+/// `*args` or a bare `*` has no place: a caller gives it only by its name. `/`,
+/// `**kwargs` and comments are not parameters that a caller fills by place.
+pub(super) fn params(node: N) -> Vec<Param> {
+    let mut out = Vec::new();
+    let mut keyword_only = false;
+    for p in node
         .field("parameters")
         .map(|p| p.named())
-        .unwrap_or_default();
-    params
-        .into_iter()
-        .map(|p| {
-            let name = if p.kind() != "identifier" {
-                p.field("name")
-            } else {
-                Some(p)
-            };
-            name.unwrap_or(p).text()
-        })
-        .filter(|name| name != "self" && name != "cls")
-        .collect()
-}
-
-/// For each parameter of `params`: a caller can leave it out (`id="x"`).
-pub(super) fn omissible(node: N) -> Vec<bool> {
-    let params = node
-        .field("parameters")
-        .map(|p| p.named())
-        .unwrap_or_default();
-    params
-        .into_iter()
-        .filter(|p| {
-            let name = if p.kind() != "identifier" {
-                p.field("name")
-            } else {
-                Some(*p)
-            };
-            let name = name.unwrap_or(*p).text();
-            name != "self" && name != "cls"
-        })
-        .map(|p| p.is(&["default_parameter", "typed_default_parameter"]))
-        .collect()
+        .unwrap_or_default()
+    {
+        // `*args: int` and `**kw: dict` are typed parameters around the splat.
+        let inner = if p.kind() == "typed_parameter" {
+            p.named().first().copied().unwrap_or(p)
+        } else {
+            p
+        };
+        match inner.kind() {
+            "list_splat_pattern" | "keyword_separator" => {
+                keyword_only = true;
+                continue;
+            }
+            "dictionary_splat_pattern" | "positional_separator" | "comment" => continue,
+            _ => {}
+        }
+        let name = if p.kind() != "identifier" {
+            p.field("name")
+        } else {
+            Some(p)
+        };
+        let name = name.unwrap_or(p).text();
+        if name == "self" || name == "cls" {
+            continue;
+        }
+        let at = (!keyword_only).then(|| out.iter().filter(|q: &&Param| q.at.is_some()).count());
+        out.push(Param {
+            name,
+            at,
+            by_name: true,
+            omissible: p.is(&["default_parameter", "typed_default_parameter"]),
+        });
+    }
+    out
 }
 
 /// The value of the argument `key=value` of a call, or None.

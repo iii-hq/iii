@@ -141,26 +141,26 @@ impl<'a> Scanner<'a> {
         let name = text(lang.unwrap(expression));
         let params = lang.params(helper);
         let helper_name = lang.function_name(helper);
-        let Some(index) = params.iter().position(|param| *param == name) else {
+        let Some(param) = params.iter().find(|param| param.name == name) else {
             return vec![];
         };
         let Some(helper_name) = helper_name.filter(|n| !n.is_empty()) else {
             return vec![];
         };
-        let omissible = lang.omissible(helper).get(index).copied().unwrap_or(false);
         let mut out = Vec::new();
         for &(caller_file, caller) in self.calls_by_name.get(&helper_name).into_iter().flatten() {
             let caller_lang = self.langs[caller_file];
             let args = caller_lang.call_args(caller);
-            // Python: `send(id="state::get")` gives the parameter by its name.
+            // By its place, or by its name: Python `send(id="state::get")`.
             let by_name = || {
-                (caller_lang == Lang::Python)
+                (param.by_name && caller_lang == Lang::Python)
                     .then(|| crate::lang::keyword_argument(caller, &name))
                     .flatten()
             };
-            match args.get(index).copied().or_else(by_name) {
+            let argument = param.at.and_then(|at| args.get(at).copied());
+            match argument.or_else(by_name) {
                 Some(argument) => out.push((caller_file, caller, Some(argument))),
-                None if omissible => out.push((caller_file, caller, None)),
+                None if param.omissible => out.push((caller_file, caller, None)),
                 None => {}
             }
         }
