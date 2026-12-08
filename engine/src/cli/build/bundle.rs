@@ -59,20 +59,16 @@ pub fn frozen_install(dir: &Path) -> Option<&'static str> {
 }
 
 /// `package.json` is node; `pyproject.toml` and `requirements.txt` are python. A Go or Rust
-/// project ships as a binary, which `iii build` does not do yet.
+/// project ships as a binary (`binary.rs`), which never reaches this.
 pub fn detect_language(dir: &Path) -> Result<Language, CliError> {
     let has = |file: &str| dir.join(file).is_file();
     if has("package.json") {
         Ok(Language::Node)
     } else if has("pyproject.toml") || has("requirements.txt") {
         Ok(Language::Python)
-    } else if has("Cargo.toml") || has("go.mod") {
-        Err(CliError::usage(
-            "ships as a binary, not supported by iii build yet",
-        ))
     } else {
         Err(CliError::usage(
-            "has no package.json, pyproject.toml or requirements.txt, so its language is unknown: add an iii.worker.yaml with `deploy: bundle` and `scripts.start`",
+            "has no package.json, pyproject.toml, requirements.txt, Cargo.toml or go.mod, so its language is unknown: add an iii.worker.yaml with `deploy: bundle` and `scripts.start`",
         ))
     }
 }
@@ -482,15 +478,9 @@ mod tests {
 
     #[test]
     fn binaries_and_non_bundles_are_refused() {
-        let go = project(&[("go.mod", "")]);
-        let error = manifest_for(go.path(), "w", Some("./w"), None).unwrap_err();
-        assert!(
-            error
-                .message
-                .contains("ships as a binary, not supported by iii build yet")
-        );
-        let rust = project(&[("Cargo.toml", "")]);
-        assert!(detect_language(rust.path()).is_err());
+        let empty = project(&[]);
+        let error = manifest_for(empty.path(), "w", Some("./w"), None).unwrap_err();
+        assert!(error.message.contains("Cargo.toml or go.mod"));
         let binary = project(&[("iii.worker.yaml", "name: w\ndeploy: binary\n")]);
         assert!(
             manifest_for(binary.path(), "w", None, None)

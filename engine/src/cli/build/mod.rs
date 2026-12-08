@@ -4,11 +4,12 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! `iii build [--publish]`: every `path://` container of a compose file as a bundle. Without
-//! `--publish` the bundles are written to `.iii/build/`. With it they are published as the team's
-//! private workers, signed in with iii cloud, and the compose file iii cloud deploys is written to
-//! `.iii/cloud/`.
+//! `iii build [--publish]`: every `path://` container of a compose file as a registry package: a
+//! bundle (Node, Python), or a binary per `--target` (Rust, Go). Without `--publish` the archives
+//! are written to `.iii/build/`. With it they are published as the team's private workers, signed
+//! in with iii cloud, and the compose file iii cloud deploys is written to `.iii/cloud/`.
 
+mod binary;
 mod bundle;
 mod publish;
 
@@ -31,7 +32,7 @@ pub struct BuildArgs {
     #[arg(short = 'f', long = "file", value_name = "COMPOSE")]
     pub file: Option<PathBuf>,
 
-    /// Publish each bundle as one of the team's private workers, signed in with iii cloud, and
+    /// Publish each bundle and binary as one of the team's private workers, signed in with iii cloud, and
     /// write the compose file and lock iii cloud deploys to `.iii/cloud/`
     ///
     /// Signs in with the iii cloud credential `iii cloud` uses: `III_TOKEN` (an API key, `iii_…`,
@@ -46,9 +47,9 @@ pub struct BuildArgs {
     /// of iii cloud (a missing permission, a role, another team, a server that is down) stays an
     /// error.
     ///
-    /// A container whose bundle is the one last published keeps that version; otherwise the
-    /// next patch is published (`0.1.0`, or the `package.json` / `pyproject.toml` version, for
-    /// a first publish).
+    /// A container whose archives are the ones last published keeps that version; otherwise the
+    /// next patch is published (`0.1.0`, or the `package.json` / `pyproject.toml` /
+    /// `Cargo.toml` version, for a first publish).
     #[arg(long)]
     pub publish: bool,
 
@@ -64,10 +65,17 @@ pub struct BuildArgs {
     /// several environments trust the branch.
     #[arg(long, value_name = "NAME", requires = "publish")]
     pub env: Option<String>,
+
+    /// The targets Rust and Go containers are built for; repeat it for several. Bundles ignore it
+    ///
+    /// Default: `x86_64-unknown-linux-musl`, the target iii cloud runs. With `--publish` a binary
+    /// needs `x86_64-unknown-linux-musl` or `x86_64-unknown-linux-gnu` among them.
+    #[arg(long = "target", value_name = "TRIPLE")]
+    pub targets: Vec<String>,
 }
 
 pub async fn run(args: &BuildArgs) -> i32 {
-    match build(args, None).await {
+    match build(args, None, binary::compile).await {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("{} {}", "error:".red(), e.message);
@@ -91,7 +99,20 @@ fn is_worker_name(key: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
 }
 
-async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliError> {
+async fn build(
+    args: &BuildArgs,
+    registry: Option<Registry>,
+    compile: binary::Compile,
+) -> Result<(), CliError> {
+    let mut targets = args.targets.clone();
+    for target in &targets {
+        binary::check_target(target)?;
+    }
+    if targets.is_empty() {
+        targets.push(binary::DEFAULT_TARGET.to_string());
+    }
+    targets.sort();
+    targets.dedup();
     let path = args
         .file
         .clone()
@@ -116,6 +137,26 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
         return Err(CliError::usage(format!(
             "{} has no path:// container: there is nothing to build",
             path.display()
+        )));
+    }
+    let mut kinds = BTreeMap::new();
+    for (key, dir) in &containers {
+        let kind = binary::detect(dir).map_err(|e| CliError {
+            code: e.code,
+            message: format!("{key}: {}", e.message),
+        })?;
+        kinds.insert(key.clone(), kind);
+    }
+    // Before anything is built or sent: iii cloud runs a binary only for these targets.
+    let cloud_target = binary::CLOUD_TARGETS
+        .into_iter()
+        .find(|t| targets.iter().any(|b| b == t));
+    if args.publish && cloud_target.is_none() && kinds.values().any(Option::is_some) {
+        return Err(CliError::usage(format!(
+            "iii cloud runs a binary for {} only, and --target gives {}: add `--target {}`",
+            binary::CLOUD_TARGETS.join(" or "),
+            targets.join(", "),
+            binary::DEFAULT_TARGET
         )));
     }
     let registry = if args.publish {
@@ -168,7 +209,24 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
             }
             None => key.clone(),
         };
-        // Refused before the build runs: a Go or Rust container, a manifest that is no bundle.
+        if let Some(lang) = &kinds[key] {
+            let built = build_binary(
+                &compose,
+                key,
+                dir,
+                lang,
+                &name,
+                &targets,
+                cloud_target,
+                &registry,
+                compile,
+            )
+            .await
+            .map_err(fail)?;
+            published.extend(built.map(|p| (key.clone(), p)));
+            continue;
+        }
+        // Refused before the build runs: a manifest that is no bundle.
         bundle::manifest_for(dir, &name, run.as_deref(), image.as_deref()).map_err(fail)?;
         if compose.containers[key].scripts.build_command().is_some() {
             println!("{key}  running scripts.build");
@@ -200,7 +258,7 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
             && registry.sha256_of(&name, latest).await.map_err(fail)? == bundle.sha256
         {
             println!("{key}  unchanged, keeps {latest}");
-            let resolved = registry.resolve(&name, latest).await.map_err(fail)?;
+            let resolved = registry.resolve(&name, latest, None).await.map_err(fail)?;
             published.insert(
                 key.clone(),
                 Published {
@@ -229,7 +287,10 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
             .await
             .map_err(fail)?;
         println!("published {name}@{version} (private)");
-        let resolved = registry.resolve(&name, &version).await.map_err(fail)?;
+        let resolved = registry
+            .resolve(&name, &version, None)
+            .await
+            .map_err(fail)?;
         published.insert(
             key.clone(),
             Published {
@@ -244,6 +305,91 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
         write_cloud_files(&text, &compose, published).await?;
     }
     Ok(())
+}
+
+/// A Rust or Go container: compiled and packed for every target before anything is published.
+/// `None` when it was only written to `.iii/build/`.
+#[allow(clippy::too_many_arguments)]
+async fn build_binary(
+    compose: &ComposeFile,
+    key: &str,
+    dir: &Path,
+    lang: &binary::Lang,
+    name: &str,
+    targets: &[String],
+    cloud_target: Option<&str>,
+    registry: &Option<(String, Registry)>,
+    compile: binary::Compile,
+) -> Result<Option<Published>, CliError> {
+    if compose.containers[key].scripts.build_command().is_some() {
+        println!("{key}  running scripts.build");
+        iii_compose::run_host_build(compose, key)
+            .await
+            .map_err(|e| CliError::failed(e.to_string()))?;
+    }
+    let mut built = Vec::new();
+    for target in targets {
+        println!("{key}  compiling for {target}");
+        built.push(binary::pack(key, target, &compile(lang, dir, target)?)?);
+    }
+    let Some((_, registry)) = registry else {
+        for b in &built {
+            let out = compose.base_dir.join(".iii/build").join(&b.file);
+            write(&out, &b.bytes)?;
+            println!(
+                "{key}  built .iii/build/{} (sha256 {}, {} bytes)",
+                b.file,
+                &b.sha256[..12],
+                b.bytes.len()
+            );
+        }
+        return Ok(None);
+    };
+    let latest = registry.latest(name).await?;
+    // ponytail: a build that is not byte-reproducible publishes a new patch on every run; compare
+    // a digest of the sources instead when that bites.
+    if let Some(latest) = &latest {
+        let published = registry.shas_of(name, latest).await?;
+        if built
+            .iter()
+            .all(|b| published.get(&b.target) == Some(&b.sha256))
+        {
+            println!("{key}  unchanged, keeps {latest}");
+            let resolved = registry.resolve(name, latest, cloud_target).await?;
+            return Ok(Some(Published {
+                name: name.to_string(),
+                version: latest.clone(),
+                resolved,
+            }));
+        }
+    }
+    let version = match &latest {
+        Some(latest) => {
+            let next = publish::next_patch(latest);
+            println!("{key}  changed since {latest}, publishing {next}");
+            next
+        }
+        None => {
+            let first = Version::parse(&publish::declared_version(dir)).expect("a semver");
+            println!("{key}  new, publishing {first}");
+            first
+        }
+    };
+    let readme = std::fs::read_to_string(dir.join("README.md")).unwrap_or_default();
+    let manifest = std::fs::read_to_string(dir.join("iii.worker.yaml"))
+        .ok()
+        .and_then(|t| serde_yaml::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+    registry
+        .publish_binary(name, &version, &manifest, &built, &readme)
+        .await?;
+    println!("published {name}@{version} (private)");
+    let resolved = registry.resolve(name, &version, cloud_target).await?;
+    Ok(Some(Published {
+        name: name.to_string(),
+        version,
+        resolved,
+    }))
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
@@ -431,13 +577,16 @@ containers:
             },
             team: None,
             env: None,
+            targets: vec![],
         }
     }
 
     #[tokio::test]
     async fn without_publish_the_bundle_is_written_to_iii_build() {
         let dir = project();
-        build(&args(&dir, false), None).await.unwrap();
+        build(&args(&dir, false), None, binary::compile)
+            .await
+            .unwrap();
         assert!(dir.path().join("orders/built.txt").is_file());
         let packed = std::fs::read(dir.path().join(".iii/build/orders.tar.gz")).unwrap();
         assert_eq!(&packed[..2], [0x1f, 0x8b]);
@@ -513,7 +662,9 @@ containers:
         let dir = project();
         let server = registry(Json::Null, "").await;
         let first = Registry::new(&server.uri(), "wk_1".into());
-        build(&args(&dir, true), Some(first)).await.unwrap();
+        build(&args(&dir, true), Some(first), binary::compile)
+            .await
+            .unwrap();
 
         let compose =
             std::fs::read_to_string(dir.path().join(".iii/cloud/worker-compose.yaml")).unwrap();
@@ -538,6 +689,7 @@ containers:
         build(
             &args(&dir, true),
             Some(Registry::new(&again.uri(), "wk_1".into())),
+            binary::compile,
         )
         .await
         .unwrap();
@@ -558,7 +710,9 @@ containers:
         let signed = fake_cloud::sign_in(&server, &[("III_TOKEN", fake_cloud::KEY)], None)
             .await
             .unwrap();
-        build(&args(&dir, true), Some(signed)).await.unwrap();
+        build(&args(&dir, true), Some(signed), binary::compile)
+            .await
+            .unwrap();
 
         let compose =
             std::fs::read_to_string(dir.path().join(".iii/cloud/worker-compose.yaml")).unwrap();
@@ -588,6 +742,7 @@ containers:
         build(
             &args(&dir, true),
             Some(Registry::new(&server.uri(), "wk_1".into())),
+            binary::compile,
         )
         .await
         .unwrap();
@@ -624,6 +779,7 @@ containers:
         build(
             &args(&dir, true),
             Some(Registry::new(&again.uri(), "wk_1".into())),
+            binary::compile,
         )
         .await
         .unwrap();
@@ -653,7 +809,248 @@ containers:
             "containers:\n  a:\n    worker: package://@acme/a\n    version: 1.0.0\n",
         )
         .unwrap();
-        let error = build(&args(&dir, false), None).await.unwrap_err();
+        let error = build(&args(&dir, false), None, binary::compile)
+            .await
+            .unwrap_err();
         assert_eq!(error.code, 2);
+    }
+    fn fake_compile(_: &binary::Lang, _: &Path, target: &str) -> Result<Vec<u8>, CliError> {
+        Ok(format!("binary for {target}").into_bytes())
+    }
+
+    fn rust_project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let file = dir.path().join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write(
+            "worker-compose.yaml",
+            "containers:\n  calc:\n    worker: path://./calc\n",
+        );
+        write(
+            "calc/Cargo.toml",
+            "[package]\nname = \"calc\"\nversion = \"0.4.2\"\n",
+        );
+        dir
+    }
+
+    fn binary_args(dir: &tempfile::TempDir, publish: bool, targets: &[&str]) -> BuildArgs {
+        BuildArgs {
+            targets: targets.iter().map(|t| t.to_string()).collect(),
+            ..args(dir, publish)
+        }
+    }
+
+    async fn binary_registry(shas: Json) -> MockServer {
+        let server = MockServer::start().await;
+        let ok = |body: Json| ResponseTemplate::new(200).set_body_json(body);
+        let on = |verb: &str, route: &str, answer: ResponseTemplate| {
+            Mock::given(method(verb))
+                .and(path(route.to_string()))
+                .respond_with(answer)
+        };
+        on(
+            "GET",
+            "/whoami",
+            ok(json!({"author": {"name": "A", "handle": "acme"}})),
+        )
+        .mount(&server)
+        .await;
+        let listed = if shas.is_null() {
+            ResponseTemplate::new(404).set_body_json(json!({"error": "no"}))
+        } else {
+            ok(json!({"versions": [{"version": "0.4.2"}]}))
+        };
+        on("GET", "/w/%40acme%2Fcalc/versions", listed)
+            .mount(&server)
+            .await;
+        on("GET", "/download/%40acme%2Fcalc", ok(shas))
+            .mount(&server)
+            .await;
+        on(
+            "POST",
+            "/w/%40acme%2Fcalc/releases",
+            ok(json!({"release": {"id": "r1"}})),
+        )
+        .mount(&server)
+        .await;
+        let upload = |t: &str| json!({"url": format!("{}/upload/{t}", server.uri())});
+        on(
+            "POST",
+            "/w/%40acme%2Fcalc/releases/r1/assets",
+            ok(json!({"assets": [
+                {"name": "calc-x86_64-unknown-linux-gnu.tar.gz", "upload": upload("gnu")},
+                {"name": "calc-x86_64-unknown-linux-musl.tar.gz", "upload": upload("musl")},
+            ]})),
+        )
+        .mount(&server)
+        .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        on("POST", "/publish", ok(json!({"changed": true})))
+            .mount(&server)
+            .await;
+        on(
+            "POST",
+            "/resolve",
+            ok(json!({"graph": [{
+                "name": "@acme/calc", "version": "0.4.2", "type": "binary",
+                // compose's lock check wants a build of the machine running the test too.
+                "binaries": {
+                    "x86_64-unknown-linux-musl": {
+                        "url": "https://cdn.example/calc-musl.tar.gz", "sha256": "ab".repeat(32)
+                    },
+                    iii_compose::registry::host_target(): {
+                        "url": "https://cdn.example/calc-host.tar.gz", "sha256": "cd".repeat(32)
+                    },
+                }
+            }]})),
+        )
+        .mount(&server)
+        .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_binary_is_published_as_one_release_with_an_asset_per_target() {
+        let dir = rust_project();
+        let server = binary_registry(Json::Null).await;
+        let targets = ["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"];
+        build(
+            &binary_args(&dir, true, &targets),
+            Some(Registry::new(&server.uri(), "wk_1".into())),
+            fake_compile,
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let calls = |suffix: &str| {
+            requests
+                .iter()
+                .filter(|r| r.url.path().ends_with(suffix))
+                .collect::<Vec<_>>()
+        };
+        let start: Json = serde_json::from_slice(&calls("/releases")[0].body).unwrap();
+        assert_eq!(
+            (start["type"].as_str(), start["version"].as_str()),
+            (Some("binary"), Some("0.4.2"))
+        );
+        assert_eq!(calls("/assets").len(), 1);
+        let assets: Json = serde_json::from_slice(&calls("/assets")[0].body).unwrap();
+        let assets = assets["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 2);
+        let musl = assets
+            .iter()
+            .find(|a| a["target"] == "x86_64-unknown-linux-musl")
+            .unwrap();
+        let packed = binary::pack(
+            "calc",
+            "x86_64-unknown-linux-musl",
+            b"binary for x86_64-unknown-linux-musl",
+        )
+        .unwrap();
+        assert_eq!(musl["name"], "calc-x86_64-unknown-linux-musl.tar.gz");
+        assert_eq!(musl["sha256"], packed.sha256.as_str());
+        assert_eq!(musl["size_bytes"], packed.bytes.len());
+        assert!(
+            assets
+                .iter()
+                .any(|a| a["target"] == "x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "PUT")
+                .count(),
+            2
+        );
+        let publish: Json = serde_json::from_slice(&calls("/publish")[0].body).unwrap();
+        assert_eq!(
+            (publish["type"].as_str(), publish["release_id"].as_str()),
+            (Some("binary"), Some("r1"))
+        );
+        // The lock is resolved for the cloud's target and keeps what the registry returned.
+        let resolve: Json = serde_json::from_slice(&calls("/resolve")[0].body).unwrap();
+        assert_eq!(resolve["target"], "x86_64-unknown-linux-musl");
+        let compose =
+            std::fs::read_to_string(dir.path().join(".iii/cloud/worker-compose.yaml")).unwrap();
+        assert!(
+            compose.contains("package://@acme/calc") && compose.contains("0.4.2"),
+            "{compose}"
+        );
+        let lock =
+            std::fs::read_to_string(dir.path().join(".iii/cloud/worker-compose.lock")).unwrap();
+        assert!(
+            lock.contains("https://cdn.example/calc-musl.tar.gz"),
+            "{lock}"
+        );
+
+        // The same bytes per target: nothing is published again.
+        let published = json!({
+            "x86_64-unknown-linux-musl": {"url": "u", "sha256": musl["sha256"]},
+            "x86_64-unknown-linux-gnu": {"url": "u", "sha256": assets.iter().find(|a| a["target"] == "x86_64-unknown-linux-gnu").unwrap()["sha256"]},
+        });
+        let again = binary_registry(published).await;
+        build(
+            &binary_args(&dir, true, &targets),
+            Some(Registry::new(&again.uri(), "wk_1".into())),
+            fake_compile,
+        )
+        .await
+        .unwrap();
+        let requests = again.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != "/publish" && !r.url.path().ends_with("/releases"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_binary_without_a_cloud_target_is_refused_before_any_request() {
+        let dir = rust_project();
+        let server = binary_registry(Json::Null).await;
+        let error = build(
+            &binary_args(&dir, true, &["aarch64-apple-darwin"]),
+            Some(Registry::new(&server.uri(), "wk_1".into())),
+            fake_compile,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(error.message.contains("--target x86_64-unknown-linux-musl"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let bad = build(&binary_args(&dir, false, &["linux"]), None, fake_compile)
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code, 2);
+    }
+
+    #[tokio::test]
+    async fn without_publish_each_target_is_written_to_iii_build() {
+        let dir = rust_project();
+        let targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"];
+        build(&binary_args(&dir, false, &targets), None, fake_compile)
+            .await
+            .unwrap();
+        for target in targets {
+            let file = dir.path().join(format!(".iii/build/calc-{target}.tar.gz"));
+            assert_eq!(&std::fs::read(file).unwrap()[..2], [0x1f, 0x8b]);
+        }
+        // No --target: the cloud's.
+        let dir = rust_project();
+        build(&binary_args(&dir, false, &[]), None, fake_compile)
+            .await
+            .unwrap();
+        assert!(
+            dir.path()
+                .join(".iii/build/calc-x86_64-unknown-linux-musl.tar.gz")
+                .is_file()
+        );
     }
 }

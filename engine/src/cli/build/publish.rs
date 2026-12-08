@@ -8,6 +8,7 @@
 //! with a token iii cloud gives the team (`Authorization: Bearer`), or with a publish key
 //! (`X-API-Key`), never both on one request.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use semver::Version;
 use serde_json::{Value, json};
 
 use super::CliError;
+use super::binary::Built;
 use super::bundle::Bundle;
 use crate::cli::cloud::{self, Credential, TOKEN_ENV, Team};
 
@@ -28,6 +30,14 @@ const URL_ENV: &str = "III_REGISTRY_URL";
 const MARGIN: Duration = Duration::from_secs(60);
 /// The longest a token iii cloud gives lives, whatever its `expires_at` says.
 const LIFETIME: Duration = Duration::from_secs(600);
+
+/// One file of a release; `target` is set for a binary's.
+struct Asset<'a> {
+    file: String,
+    target: Option<&'a str>,
+    sha256: &'a str,
+    bytes: &'a [u8],
+}
 
 pub struct Registry {
     http: reqwest::Client,
@@ -394,19 +404,21 @@ fn error_text(body: &Value) -> String {
         .map_or_else(|| body.to_string(), String::from)
 }
 
-/// The version of a worker that is not published yet: the one its `package.json` or
-/// `pyproject.toml` declares, else `0.1.0`.
+/// The version of a worker that is not published yet: the one its `package.json`,
+/// `pyproject.toml` or `Cargo.toml` (a plain string) declares, else `0.1.0`.
 pub fn declared_version(dir: &Path) -> String {
     let json = std::fs::read_to_string(dir.join("package.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v["version"].as_str().map(String::from));
     let toml = || {
-        let doc: toml::Value =
-            toml::from_str(&std::fs::read_to_string(dir.join("pyproject.toml")).ok()?).ok()?;
-        ["project", "package"]
-            .iter()
-            .find_map(|t| doc.get(t)?.get("version")?.as_str().map(String::from))
+        ["pyproject.toml", "Cargo.toml"].iter().find_map(|file| {
+            let doc: toml::Value =
+                toml::from_str(&std::fs::read_to_string(dir.join(file)).ok()?).ok()?;
+            ["project", "package"]
+                .iter()
+                .find_map(|t| doc.get(t)?.get("version")?.as_str().map(String::from))
+        })
     };
     json.or_else(toml)
         .filter(|v| Version::parse(v).is_ok())
@@ -695,36 +707,63 @@ impl Registry {
         }
     }
 
-    /// The sha256 of the bundle published as `name@version`.
-    pub async fn sha256_of(&self, name: &str, version: &Version) -> Result<String, CliError> {
+    /// The sha256 of what is published as `name@version`: a bundle's under the empty key, a
+    /// binary's per target.
+    pub async fn shas_of(
+        &self,
+        name: &str,
+        version: &Version,
+    ) -> Result<BTreeMap<String, String>, CliError> {
         let path = format!(
             "/download/{}?version={}&ci=true&force=true",
             segment(name),
             segment(&version.to_string())
         );
         let body = self.ok(Method::GET, &path, None).await?;
-        body["sha256"]
-            .as_str()
-            .map(str::to_ascii_lowercase)
-            .ok_or_else(|| {
-                CliError::failed(format!(
-                    "{} sent no sha256 for {name}@{version}",
-                    self.who()
-                ))
-            })
+        let shas = if let Some(sha) = body["sha256"].as_str() {
+            BTreeMap::from([(String::new(), sha.to_ascii_lowercase())])
+        } else {
+            // A binary: `{target: {url, sha256}}`, as is or under `binaries`.
+            let targets = body["binaries"].as_object().or_else(|| body.as_object());
+            targets
+                .into_iter()
+                .flatten()
+                .filter_map(|(t, a)| Some((t.clone(), a["sha256"].as_str()?.to_ascii_lowercase())))
+                .collect()
+        };
+        if shas.is_empty() {
+            return Err(CliError::failed(format!(
+                "{} sent no sha256 for {name}@{version}",
+                self.who()
+            )));
+        }
+        Ok(shas)
+    }
+
+    /// The sha256 of the bundle published as `name@version`.
+    pub async fn sha256_of(&self, name: &str, version: &Version) -> Result<String, CliError> {
+        let mut shas = self.shas_of(name, version).await?;
+        shas.remove("").ok_or_else(|| {
+            CliError::failed(format!(
+                "{} sent no sha256 for {name}@{version}",
+                self.who()
+            ))
+        })
     }
 
     /// `name@version` as the lock records it, from `POST /resolve` (which takes the publish key or
     /// the token).
+    /// `target` is the one a binary is resolved for (the cloud's, not this host's).
     pub async fn resolve(
         &self,
         name: &str,
         version: &Version,
+        target: Option<&str>,
     ) -> Result<ResolvedPackage, CliError> {
         let body = json!({
             "worker": name,
             "version": version.to_string(),
-            "target": iii_compose::registry::host_target(),
+            "target": target.unwrap_or(iii_compose::registry::host_target()),
         });
         let answer = self.ok(Method::POST, "/resolve", Some(&body)).await?;
         let node = answer["graph"]
@@ -733,6 +772,25 @@ impl Registry {
             .ok_or_else(|| {
                 CliError::failed(format!("{} did not resolve {name}@{version}", self.who()))
             })?;
+        let binaries: BTreeMap<String, RegistryArtifact> =
+            serde_json::from_value(node["binaries"].clone()).unwrap_or_default();
+        if !binaries.is_empty() {
+            return Ok(ResolvedPackage {
+                name: name.to_string(),
+                alias_of: None,
+                registry: iii_registry::DEFAULT_REGISTRY.to_string(),
+                version: version.to_string(),
+                kind: "binary".to_string(),
+                artifacts: binaries
+                    .into_iter()
+                    .map(|(t, a)| {
+                        let sha256 = a.sha256.to_ascii_lowercase();
+                        (t, RegistryArtifact { sha256, ..a })
+                    })
+                    .collect(),
+                default_config: None,
+            });
+        }
         let (Some(url), Some(sha)) = (node["archive_url"].as_str(), node["sha256"].as_str()) else {
             return Err(CliError::failed(format!(
                 "{} resolved {name}@{version} without an archive: publish it again",
@@ -770,17 +828,66 @@ impl Registry {
         bundle: &Bundle,
         readme: &str,
     ) -> Result<bool, CliError> {
+        let file = format!(
+            "{}-{version}.tar.gz",
+            name.rsplit('/').next().unwrap_or(name)
+        );
+        let asset = Asset {
+            file,
+            target: None,
+            sha256: &bundle.sha256,
+            bytes: &bundle.bytes,
+        };
+        self.release(name, version, "bundle", &bundle.manifest, &[asset], readme)
+            .await
+    }
+
+    /// Publishes one archive per target as the private binary worker `name@version`, in one
+    /// release. `manifest` only lends its `description` and `license`.
+    pub async fn publish_binary(
+        &self,
+        name: &str,
+        version: &Version,
+        manifest: &serde_yaml::Value,
+        built: &[Built],
+        readme: &str,
+    ) -> Result<bool, CliError> {
+        let assets: Vec<Asset> = built
+            .iter()
+            .map(|b| Asset {
+                file: b.file.clone(),
+                target: Some(&b.target),
+                sha256: &b.sha256,
+                bytes: &b.bytes,
+            })
+            .collect();
+        self.release(name, version, "binary", manifest, &assets, readme)
+            .await
+    }
+
+    async fn release(
+        &self,
+        name: &str,
+        version: &Version,
+        kind: &str,
+        manifest: &serde_yaml::Value,
+        assets: &[Asset<'_>],
+        readme: &str,
+    ) -> Result<bool, CliError> {
         let worker = format!("/w/{}", segment(name));
         let version = version.to_string();
-        let start = json!({"version": version, "type": "bundle", "access": "private"});
+        let start = json!({"version": version, "type": kind, "access": "private"});
         let (status, body) = self
             .request(Method::POST, &format!("{worker}/releases"), Some(&start))
             .await?;
         if status == StatusCode::CONFLICT && body["code"] == json!("version_already_published") {
             let published = self
-                .sha256_of(name, &Version::parse(&version).expect("a semver"))
+                .shas_of(name, &Version::parse(&version).expect("a semver"))
                 .await?;
-            return if published == bundle.sha256 {
+            let same = assets
+                .iter()
+                .all(|a| published.get(a.target.unwrap_or("")) == Some(&a.sha256.to_string()));
+            return if same {
                 Ok(false)
             } else {
                 Err(CliError::failed(format!(
@@ -803,33 +910,39 @@ impl Registry {
             })?
             .to_string();
 
-        let file = format!(
-            "{}-{version}.tar.gz",
-            name.rsplit('/').next().unwrap_or(name)
-        );
-        let assets = json!({"assets": [{
-            "name": file, "sha256": bundle.sha256, "size_bytes": bundle.bytes.len()
-        }]});
+        let listed: Vec<Value> = assets
+            .iter()
+            .map(|a| {
+                let mut asset = json!({
+                    "name": a.file, "sha256": a.sha256, "size_bytes": a.bytes.len()
+                });
+                if let Some(target) = a.target {
+                    asset["target"] = json!(target);
+                }
+                asset
+            })
+            .collect();
         let registered = self
             .ok(
                 Method::POST,
                 &format!("{worker}/releases/{release}/assets"),
-                Some(&assets),
+                Some(&json!({"assets": listed})),
             )
             .await?;
-        let upload = registered["assets"]
-            .as_array()
-            .and_then(|a| a.iter().find(|u| u["name"] == json!(file)))
-            .map(|u| &u["upload"])
-            .ok_or_else(|| {
-                CliError::failed(format!("{} gave no upload instruction", self.who()))
-            })?;
-        self.put_presigned(upload, &bundle.bytes).await?;
+        for asset in assets {
+            let upload = registered["assets"]
+                .as_array()
+                .and_then(|a| a.iter().find(|u| u["name"] == json!(asset.file)))
+                .map(|u| &u["upload"])
+                .ok_or_else(|| {
+                    CliError::failed(format!("{} gave no upload instruction", self.who()))
+                })?;
+            self.put_presigned(upload, asset.bytes).await?;
+        }
 
-        let manifest = &bundle.manifest;
         let mut payload = json!({
             "worker_name": name,
-            "type": "bundle",
+            "type": kind,
             "version": version,
             "tag": "latest",
             "readme": readme,
@@ -895,7 +1008,7 @@ impl Registry {
             tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
         }
         Err(CliError::failed(format!(
-            "uploading the bundle failed ({last}): run `iii build --publish` again"
+            "uploading failed ({last}): run `iii build --publish` again"
         )))
     }
 }
@@ -1077,6 +1190,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(declared_version(dir.path()), "0.3.0");
+        std::fs::remove_file(dir.path().join("pyproject.toml")).unwrap();
+        let cargo = |text: &str| std::fs::write(dir.path().join("Cargo.toml"), text).unwrap();
+        cargo("[package]\nname = \"w\"\nversion = \"0.4.2\"\n");
+        assert_eq!(declared_version(dir.path()), "0.4.2");
+        cargo("[package]\nname = \"w\"\nversion.workspace = true\n");
+        assert_eq!(declared_version(dir.path()), "0.1.0");
+        std::fs::remove_file(dir.path().join("Cargo.toml")).unwrap();
         let listed = json!({"versions": [{"version": "1.4.0"}, {"version": "1.10.2"}, {"version": "1.9.9"}]});
         assert_eq!(latest_of(&listed), Some(v("1.10.2")));
         assert_eq!(latest_of(&json!({"versions": []})), None);
@@ -1883,7 +2003,7 @@ mod tests {
             .await;
         let registry = Registry::new(&server.uri(), "wk_1".into());
         let resolved = registry
-            .resolve("@acme/orders", &Version::new(1, 4, 1))
+            .resolve("@acme/orders", &Version::new(1, 4, 1), None)
             .await
             .unwrap();
         assert_eq!(
