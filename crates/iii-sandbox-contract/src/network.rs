@@ -132,7 +132,8 @@ pub struct DnsQuery {
     pub name: String,
     /// `A`, `AAAA`, and so on.
     pub record_type: String,
-    /// The addresses of the answer. In `observe`, one address in 198.18.0.0/15.
+    /// The addresses of the answer. In `observe`, one address in 198.18.0.0/15 for an `A` query,
+    /// and none for any other.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<IpAddr>,
     /// The mode when the query came.

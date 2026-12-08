@@ -203,8 +203,9 @@ pub const OPERATIONS: &[Operation] = &[
         NetworkSetRequest,
         NetworkSetResponse,
         "Set the policy of a sandbox's outbound network: `allow` lets everything through; \
-         `observe` refuses every connection except `open_ports` of the host, and answers every \
-         DNS query with an address no real host has. `forwards` send a TCP destination to a \
+         `observe` refuses every connection except `open_ports` of the host, and answers an A \
+         query with an address no real host has and any other DNS query with an empty answer. \
+         `forwards` send a TCP destination to a \
          port of the host. From the first call on, the adapter records what the guest tries \
          to reach; read it with sandbox::network::events. Needs the adapter feature \
          `network.policy` (contract 1.5). Example: { sandbox_id: \"...\", policy: { mode: \
