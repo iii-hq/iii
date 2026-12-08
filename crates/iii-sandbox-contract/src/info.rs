@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const CONTRACT_MAJOR: u32 = 1;
-pub const CONTRACT_MINOR: u32 = 4;
+pub const CONTRACT_MINOR: u32 = 5;
 
 /// `worker::*` accepts a token scoped to one VM, [`crate::scoped_auth_token`], besides the
 /// project token. Since contract 1.2.
@@ -31,6 +31,9 @@ pub const FEATURE_BINARY: &str = "worker.binary";
 /// `worker::destroy` keeps the VM's data unless [`crate::WorkerDestroyRequest::prune`] is set.
 /// Since contract 1.4.
 pub const FEATURE_PRUNE: &str = "worker.prune";
+/// `network::set` and `network::events`: the policy of a sandbox's network, and the record of what
+/// its guest tried to reach (see [`crate::NetworkPolicy`]). Since contract 1.5.
+pub const FEATURE_NETWORK_POLICY: &str = "network.policy";
 
 /// Contract version. A different major is incompatible (S302); a minor only adds fields.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

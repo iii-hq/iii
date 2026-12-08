@@ -1,27 +1,28 @@
 {
-  "ContractVersion": { "major": 1, "minor": 4 },
+  "ContractVersion": { "major": 1, "minor": 5 },
   "AdapterInfoRequest": {},
   "AdapterInfo": {
     "adapter": "sandbox-libkrun",
     "adapter_version": "1.0.0",
-    "contract": { "major": 1, "minor": 4 },
+    "contract": { "major": 1, "minor": 5 },
     "features": [
       "worker.scoped_auth",
       "worker.lease",
       "worker.logs_from_end",
       "worker.build",
       "worker.binary",
-      "worker.prune"
+      "worker.prune",
+      "network.policy"
     ]
   },
   "RouterInfo": {
     "adapter": "sandbox-libkrun",
     "namespace": "sandbox-libkrun",
-    "contract": { "major": 1, "minor": 4 },
+    "contract": { "major": 1, "minor": 5 },
     "info": {
       "adapter": "sandbox-libkrun",
       "adapter_version": "1.0.0",
-      "contract": { "major": 1, "minor": 4 },
+      "contract": { "major": 1, "minor": 5 },
       "features": ["worker.scoped_auth"]
     }
   },

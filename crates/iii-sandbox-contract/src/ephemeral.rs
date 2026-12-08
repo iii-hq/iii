@@ -1,8 +1,8 @@
 // Copyright Motia LLC and/or licensed to Motia LLC under one or more
 // contributor license agreements. Licensed under the Elastic License 2.0.
 
-//! Request and response types of the sixteen ephemeral `sandbox::*` operations. Handlers and
-//! runner traits live in the adapter.
+//! Request and response types of the ephemeral `sandbox::*` operations, but the two
+//! `network::*` ones, which are in `network.rs`. Handlers and runner traits live in the adapter.
 
 use crate::channel::StreamChannelRef;
 use schemars::JsonSchema;

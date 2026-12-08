@@ -1146,6 +1146,448 @@
       "type": "object"
     }
   },
+  "network::events": {
+    "request": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "after": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "sandbox_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sandbox_id"
+      ],
+      "title": "NetworkEventsRequest",
+      "type": "object"
+    },
+    "response": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "FlowAction": {
+          "oneOf": [
+            {
+              "enum": [
+                "allowed",
+                "refused"
+              ],
+              "type": "string"
+            },
+            {
+              "enum": [
+                "forwarded"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "FlowPeer": {
+          "oneOf": [
+            {
+              "enum": [
+                "host"
+              ],
+              "type": "string"
+            },
+            {
+              "enum": [
+                "outside"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "NetworkEvent": {
+          "oneOf": [
+            {
+              "properties": {
+                "answers": {
+                  "items": {
+                    "format": "ip",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "at_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "enum": [
+                    "dns"
+                  ],
+                  "type": "string"
+                },
+                "mode": {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/NetworkMode"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "record_type": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at_ms",
+                "kind",
+                "mode",
+                "name",
+                "record_type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "action": {
+                  "$ref": "#/definitions/FlowAction"
+                },
+                "address": {
+                  "format": "ip",
+                  "type": "string"
+                },
+                "at_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "enum": [
+                    "tcp"
+                  ],
+                  "type": "string"
+                },
+                "mode": {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/NetworkMode"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "port": {
+                  "format": "uint16",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "to": {
+                  "$ref": "#/definitions/FlowPeer"
+                }
+              },
+              "required": [
+                "action",
+                "address",
+                "at_ms",
+                "kind",
+                "mode",
+                "port",
+                "to"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "action": {
+                  "$ref": "#/definitions/FlowAction"
+                },
+                "address": {
+                  "format": "ip",
+                  "type": "string"
+                },
+                "at_ms": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "enum": [
+                    "udp"
+                  ],
+                  "type": "string"
+                },
+                "mode": {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/NetworkMode"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "port": {
+                  "format": "uint16",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "to": {
+                  "$ref": "#/definitions/FlowPeer"
+                }
+              },
+              "required": [
+                "action",
+                "address",
+                "at_ms",
+                "kind",
+                "mode",
+                "port",
+                "to"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "NetworkMode": {
+          "oneOf": [
+            {
+              "enum": [
+                "allow"
+              ],
+              "type": "string"
+            },
+            {
+              "enum": [
+                "observe"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "properties": {
+        "dropped": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "events": {
+          "items": {
+            "$ref": "#/definitions/NetworkEvent"
+          },
+          "type": "array"
+        },
+        "next": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "events",
+        "next"
+      ],
+      "title": "NetworkEventsResponse",
+      "type": "object"
+    }
+  },
+  "network::set": {
+    "request": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "NetworkForward": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "port": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "to_port": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "port",
+            "to_port"
+          ],
+          "type": "object"
+        },
+        "NetworkMode": {
+          "oneOf": [
+            {
+              "enum": [
+                "allow"
+              ],
+              "type": "string"
+            },
+            {
+              "enum": [
+                "observe"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "NetworkPolicy": {
+          "properties": {
+            "forwards": {
+              "items": {
+                "$ref": "#/definitions/NetworkForward"
+              },
+              "type": "array"
+            },
+            "mode": {
+              "$ref": "#/definitions/NetworkMode"
+            },
+            "open_ports": {
+              "items": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        }
+      },
+      "examples": [
+        {
+          "policy": {
+            "forwards": [
+              {
+                "name": "feed.mock",
+                "port": 8080,
+                "to_port": 49340
+              }
+            ],
+            "mode": "observe",
+            "open_ports": [
+              49134
+            ]
+          },
+          "sandbox_id": "<uuid>"
+        }
+      ],
+      "properties": {
+        "policy": {
+          "$ref": "#/definitions/NetworkPolicy"
+        },
+        "sandbox_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "policy",
+        "sandbox_id"
+      ],
+      "title": "NetworkSetRequest",
+      "type": "object"
+    },
+    "response": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "NetworkForward": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "port": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "to_port": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "port",
+            "to_port"
+          ],
+          "type": "object"
+        },
+        "NetworkMode": {
+          "oneOf": [
+            {
+              "enum": [
+                "allow"
+              ],
+              "type": "string"
+            },
+            {
+              "enum": [
+                "observe"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "NetworkPolicy": {
+          "properties": {
+            "forwards": {
+              "items": {
+                "$ref": "#/definitions/NetworkForward"
+              },
+              "type": "array"
+            },
+            "mode": {
+              "$ref": "#/definitions/NetworkMode"
+            },
+            "open_ports": {
+              "items": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        }
+      },
+      "properties": {
+        "policy": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/NetworkPolicy"
+            }
+          ]
+        },
+        "sandbox_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "policy",
+        "sandbox_id"
+      ],
+      "title": "NetworkSetResponse",
+      "type": "object"
+    }
+  },
   "run": {
     "request": {
       "$schema": "http://json-schema.org/draft-07/schema#",
