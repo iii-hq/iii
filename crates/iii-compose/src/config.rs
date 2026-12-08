@@ -67,6 +67,7 @@ pub const CONFIGURABLE_ENGINE_WORKERS: &[&str] = &[
     "iii-worker-manager",
     "iii-http-functions",
     "iii-stream",
+    "iii-calls-record",
 ];
 
 /// Engine worker map keys may carry the engine's existing `#instance`
@@ -1621,6 +1622,17 @@ containers:
 
         assert_eq!(engine.url, "ws://127.0.0.1:49134");
         assert!(engine.workers.contains_key("iii-stream"));
+    }
+
+    #[test]
+    fn the_engine_section_takes_the_calls_record() {
+        let engine = parse_engine_section(
+            "engine:\n  url: ws://127.0.0.1:49134\n  workers:\n    iii-calls-record: {}\n",
+            Path::new("worker-compose.yaml"),
+        )
+        .expect("iii-calls-record is an engine worker compose configures")
+        .expect("engine section");
+        assert!(engine.workers.contains_key("iii-calls-record"));
     }
 
     #[test]
