@@ -180,38 +180,64 @@ impl Lang {
     pub(crate) fn registrations<'a>(self, root: N<'a>) -> Vec<(N<'a>, N<'a>, N<'a>)> {
         let mut out = Vec::new();
         for node in root.walk() {
-            let registers = match self {
+            let found = match self {
                 Lang::JavaScript => {
-                    node.kind() == "call_expression" && {
-                        let function = node.field("function");
-                        function.is_some_and(|f| f.kind() == "member_expression")
-                            && text(function.and_then(|f| f.field("property")))
-                                == "registerFunction"
-                    }
+                    let function = node.field("function");
+                    let registers = node.kind() == "call_expression"
+                        && function.is_some_and(|f| f.kind() == "member_expression")
+                        && text(function.and_then(|f| f.field("property"))) == "registerFunction";
+                    registers.then(|| self.call_args(node)).and_then(first_two)
                 }
                 Lang::Python => {
-                    node.kind() == "call" && {
-                        let function = node.field("function");
-                        function.is_some_and(|f| f.kind() == "attribute")
-                            && text(function.and_then(|f| f.field("attribute")))
-                                == "register_function"
+                    let function = node.field("function");
+                    let registers = node.kind() == "call"
+                        && function.is_some_and(|f| f.kind() == "attribute")
+                        && text(function.and_then(|f| f.field("attribute"))) == "register_function";
+                    // register_function(function_id, handler_or_invocation), by place or by name.
+                    registers
+                        .then(|| {
+                            let args = self.call_args(node);
+                            let named = |key: &str| python::keyword_argument(node, key);
+                            let id = args.first().copied().or_else(|| named("function_id"));
+                            let handler = args
+                                .get(1)
+                                .copied()
+                                .or_else(|| named("handler_or_invocation"));
+                            id.zip(handler)
+                        })
+                        .flatten()
+                }
+                // client.RegisterFunction(id, handler), iii.RegisterFunctionTyped(client, id, handler)
+                Lang::Go if node.kind() == "call_expression" => {
+                    // With one type argument, `iii.RegisterFunctionTyped[Req](..)` is an index expression.
+                    let function = node.field("function").map(|f| {
+                        if f.kind() == "index_expression" {
+                            f.field("operand").unwrap_or(f)
+                        } else {
+                            f
+                        }
+                    });
+                    let name = match function {
+                        Some(f) if f.kind() == "selector_expression" => text(f.field("field")),
+                        _ => text(function),
+                    };
+                    match name.as_str() {
+                        "RegisterFunction" => first_two(self.call_args(node)),
+                        "RegisterFunctionTyped" => {
+                            first_two(self.call_args(node).into_iter().skip(1).collect())
+                        }
+                        _ => None,
                     }
                 }
-                Lang::Go => {
-                    node.kind() == "call_expression"
-                        && self.callee_name(node).as_deref() == Some("RegisterFunction")
-                }
+                Lang::Go => None,
                 Lang::Rust => {
-                    node.kind() == "call_expression"
-                        && self.callee_name(node).as_deref() == Some("register_function")
+                    let registers = node.kind() == "call_expression"
+                        && self.callee_name(node).as_deref() == Some("register_function");
+                    registers.then(|| self.call_args(node)).and_then(first_two)
                 }
             };
-            if !registers {
-                continue;
-            }
-            let args = self.call_args(node);
-            if args.len() >= 2 {
-                out.push((node, args[0], args[1]));
+            if let Some((id, handler)) = found {
+                out.push((node, id, handler));
             }
         }
         out
@@ -264,4 +290,12 @@ impl Lang {
 /// `bindings[path]`, when the path is there.
 fn bound(bindings: &Bindings, path: &[String]) -> Option<String> {
     bindings.get(path).cloned()
+}
+
+/// The first two arguments, when there are two or more.
+fn first_two(args: Vec<N>) -> Option<(N, N)> {
+    match args.as_slice() {
+        [first, second, ..] => Some((*first, *second)),
+        _ => None,
+    }
 }

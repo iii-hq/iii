@@ -261,7 +261,9 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
                     s.definitions.entry(key).or_default().push((file, node));
                 }
             }
+            // A call in a Rust `mod tests` is not a caller of a helper.
             if node.is(lang.call_types())
+                && !in_tests(node)
                 && let Some(name) = lang.callee_name(node).filter(|n| !n.is_empty())
             {
                 s.calls_by_name.entry(name).or_default().push((file, node));
@@ -275,24 +277,38 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
     let mut registrations: Vec<(usize, N, Option<String>)> = Vec::new();
     for (file, &root) in s.roots.iter().enumerate() {
         for (call, expression, handler) in s.langs[file].registrations(root) {
-            let (function_id, _) = s.resolve(file, Some(expression));
-            registrations.push((file, call, function_id.clone()));
-            if truthy(&function_id) && PRIVATE.is_match(&call.text()) {
-                private.insert(function_id.clone().unwrap_or_default());
-            }
-            if let Some(id) = function_id.filter(|id| !id.is_empty()) {
-                s.handlers.entry(id).or_default().push((file, handler));
+            // A registration in a Rust `mod tests` is not one of the worker.
+            if in_tests(call) {
                 continue;
             }
-            // A registration helper: the id and the handler come from its callers.
-            for (caller_file, caller, argument) in s.one_step(file, call, Some(expression)) {
-                let (function_id, _) = s.resolve(caller_file, Some(argument));
-                if let Some(id) = function_id.filter(|id| !id.is_empty()) {
-                    s.handlers
-                        .entry(id)
-                        .or_default()
-                        .push((caller_file, caller));
+            let (mut function_id, _) = s.resolve(file, Some(expression));
+            if let Some(id) = function_id.clone().filter(|id| !id.is_empty()) {
+                s.handlers.entry(id).or_default().push((file, handler));
+            } else {
+                // A registration helper: the id and the handler come from its callers.
+                let mut ids = BTreeSet::new();
+                let mut all_known = true;
+                for (caller_file, caller, argument) in s.one_step(file, call, Some(expression)) {
+                    let (caller_id, _) = s.resolve(caller_file, Some(argument));
+                    match caller_id.filter(|id| !id.is_empty()) {
+                        Some(id) => {
+                            s.handlers
+                                .entry(id.clone())
+                                .or_default()
+                                .push((caller_file, caller));
+                            ids.insert(id);
+                        }
+                        None => all_known = false,
+                    }
                 }
+                // One id for each caller: it is the id of the registration, for `private` and for the laws.
+                if all_known && ids.len() == 1 {
+                    function_id = ids.pop_first();
+                }
+            }
+            registrations.push((file, call, function_id.clone()));
+            if truthy(&function_id) && PRIVATE.is_match(&call.text()) {
+                private.insert(function_id.unwrap_or_default());
             }
         }
     }
@@ -330,7 +346,12 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
         .roots
         .iter()
         .enumerate()
-        .map(|(file, &root)| s.langs[file].binding_calls(root, bindings))
+        .map(|(file, &root)| {
+            let mut calls = s.langs[file].binding_calls(root, bindings);
+            // A call in a Rust `mod tests` is not one of the worker.
+            calls.retain(|(call, _)| !in_tests(*call));
+            calls
+        })
         .collect();
     for (file, calls) in bound.iter().enumerate() {
         for (call, _) in calls {
@@ -533,7 +554,12 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
                 Some(source_node) => s.resolve(file, Some(source_node)).0,
                 None => None,
             };
-            let (target, _) = s.resolve(file, Some(args[1]));
+            // A target is an id, or an object with the id: `{"function_id": "audit::run"}`.
+            let target_node = lang
+                .unwrap(Some(args[1]))
+                .and_then(|t| keyed(t, &["function_id", "FunctionID"]))
+                .unwrap_or(args[1]);
+            let (target, _) = s.resolve(file, Some(target_node));
             let route = keyed(first, &["args", "Args"]);
             if truthy(&source) && truthy(&target) {
                 observers.push(Observer {

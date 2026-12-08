@@ -164,22 +164,53 @@ pub(crate) fn unquote(node: Option<N>) -> Option<String> {
         return None;
     }
     let raw = node.text();
+    // These kinds have no interpolation: `${x}` in '..' is text. A JavaScript template
+    // is a `template_string`, and a Python f-string starts with `f`: neither is read.
     for quote in ["\"\"\"", "'''", "\"", "'", "`"] {
         // The quotes are ASCII: a count of bytes is a count of characters here.
         if raw.starts_with(quote) && raw.ends_with(quote) && raw.chars().count() >= 2 * quote.len()
         {
-            let inner = &raw[quote.len()..raw.len() - quote.len()];
-            let template = inner.contains("${")
-                || (inner.contains('{') && node.kind() == "string" && raw.starts_with('f'));
-            return (!template).then(|| inner.to_string());
+            return Some(raw[quote.len()..raw.len() - quote.len()].to_string());
         }
     }
     None
 }
 
-/// The value node of the first key in `names`, in an object, a dict, a Go or a Rust struct.
+/// The object, dict or struct literal that a node is, through parentheses,
+/// `as`, `satisfies`, `!` and `&`. Or None.
+fn object_of(node: N) -> Option<N> {
+    let mut node = node;
+    loop {
+        match node.kind() {
+            "object" | "dictionary" | "composite_literal" | "struct_expression" => {
+                return Some(node);
+            }
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression" => {
+                node = *node.named_without(&["comment"]).first()?;
+            }
+            // Go `&Source{..}`, Rust `&Source { .. }`
+            "unary_expression" if node.field("operator").is_some_and(|o| o.text() == "&") => {
+                node = node.field("operand")?;
+            }
+            "reference_expression" => node = node.field("value")?,
+            _ => return None,
+        }
+    }
+}
+
+/// The value node of the first key in `names` among the own fields of an object,
+/// a dict, a Go or a Rust struct literal: not a key of a value inside it, as the
+/// `function_id` of `{ args: { function_id: .. } }`.
 pub(crate) fn keyed<'a>(node: N<'a>, names: &[&str]) -> Option<N<'a>> {
-    for item in node.walk() {
+    let object = object_of(node)?;
+    let fields = match object.kind() {
+        "composite_literal" | "struct_expression" => object.field("body")?.named(),
+        _ => object.named(),
+    };
+    for item in fields {
         if item.is(&["pair", "keyed_element", "field_initializer"]) {
             let parts = item.named_without(&["comment"]);
             if parts.len() == 2 && names.contains(&strip_chars(&parts[0].text(), &['\'', '"'])) {
@@ -256,8 +287,9 @@ pub(crate) fn starts_lower(text: &str) -> bool {
 }
 
 /// `int(text)` of Python, for base 10: spaces around, a sign, and digits with
-/// single underscores between them. None where Python raises.
-pub(crate) fn python_int(text: &str) -> Option<i64> {
+/// single underscores between them. None where Python raises, and out of the
+/// range of i64 and u64 (`-9223372036854775808` to `18446744073709551615`).
+pub(crate) fn python_int(text: &str) -> Option<i128> {
     let text = strip(text);
     let (negative, digits) = match text.as_bytes().first() {
         Some(b'-') => (true, &text[1..]),
@@ -271,12 +303,15 @@ pub(crate) fn python_int(text: &str) -> Option<i64> {
     {
         return None;
     }
-    let mut value: i64 = 0;
+    let mut value: i128 = 0;
     for c in digits.chars().filter(|c| *c != '_') {
-        let digit = c.to_digit(10)? as i64;
+        let digit = i128::from(c.to_digit(10)?);
         value = value.checked_mul(10)?.checked_add(digit)?;
     }
-    Some(if negative { -value } else { value })
+    let value = if negative { -value } else { value };
+    (i128::from(i64::MIN)..=i128::from(u64::MAX))
+        .contains(&value)
+        .then_some(value)
 }
 
 #[cfg(test)]
@@ -294,5 +329,14 @@ mod tests {
         assert_eq!(python_int("0x10"), None);
         assert_eq!(python_int("5432u16"), None);
         assert_eq!(python_int("1__0"), None);
+        assert_eq!(
+            python_int("18446744073709551615"),
+            Some(i128::from(u64::MAX))
+        );
+        assert_eq!(python_int("18446744073709551616"), None);
+        assert_eq!(
+            python_int("-9223372036854775808"),
+            Some(i128::from(i64::MIN))
+        );
     }
 }

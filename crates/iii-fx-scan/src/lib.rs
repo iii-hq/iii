@@ -140,9 +140,10 @@ pub struct Scan {
 /// The engine calls and the effect types in the source of a worker folder.
 /// `bindings` are the generated bindings of the worker.
 ///
-/// An error is a file that the scan cannot read, or a definition that the
-/// reference scanner stops on: a number that is not a decimal integer
-/// (`0x10`), or a fixed address without exactly a host and a port.
+/// An error is a file or a folder that the scan cannot read, or an effect
+/// definition that it cannot read: a number that is not a decimal integer in
+/// the range of i64 and u64 (`0x10`), or a fixed address without exactly a host
+/// and a port. The values of another definition are not read.
 pub fn scan(folder: &Path, bindings: Option<&Bindings>) -> anyhow::Result<Scan> {
     scan::scan(folder, bindings)
 }

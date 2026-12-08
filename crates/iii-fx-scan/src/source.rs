@@ -104,32 +104,43 @@ fn suffix(name: &str) -> &str {
 }
 
 /// Every path under `folder`, as Python's `folder.rglob("*")` lists them: it does
-/// not go into a link to a folder. A folder that it cannot read is skipped.
-/// The folders that the scan skips are not read.
-fn files_under(folder: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(folder) else {
-        return;
-    };
-    for entry in entries.flatten() {
+/// not go into a link to a folder. The folders that the scan skips are not read.
+/// A folder or an entry that it cannot read is an error, as a file is.
+fn files_under(folder: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries =
+        fs::read_dir(folder).with_context(|| format!("read the folder {}", folder.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read the folder {}", folder.display()))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        if is_dir {
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("read {}", path.display()))?;
+        if kind.is_dir() {
             if !SKIP.contains(&name.as_str()) && !name.starts_with('.') {
-                files_under(&path, out);
+                files_under(&path, out)?;
             }
         } else {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 /// The source files of a worker folder that the scan reads, in the order of their
 /// paths: each file with a suffix of [`LANGUAGES`], without the tests, the hidden
 /// files and folders, the dependencies, and the modules that the generator wrote.
 pub fn sources(folder: &Path) -> Result<Vec<Source>> {
+    // A folder that is not there has no sources, as in Python.
+    match fs::metadata(folder) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("read the folder {}", folder.display()));
+        }
+        _ => return Ok(Vec::new()),
+    }
     let mut paths = Vec::new();
-    files_under(folder, &mut paths);
+    files_under(folder, &mut paths)?;
     // Python sorts the paths by their parts, as `Path` does.
     paths.sort();
     let mut out = Vec::new();

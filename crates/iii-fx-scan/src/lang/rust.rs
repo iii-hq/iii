@@ -16,7 +16,7 @@ use regex::Regex;
 use super::{BindingsCache, Key, Lang, TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, starts_lower, starts_upper, strip, text, unquote};
-use crate::value::{dict_set, value_of};
+use crate::value::{dict_set, effect_kind, value_of};
 
 static GENERICS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<.*").expect("a valid regex"));
 
@@ -39,15 +39,27 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
                 }
             }
         } else if node.kind() == "call_expression"
-            && let Some(function) = node.field("function")
-            && ["CallRequest::new", "TriggerRequest::new"]
-                .contains(&function.text().replace(' ', "").as_str())
+            && node.field("function").is_some_and(request_new)
             && let Some(&first) = Lang::Rust.call_args(node).first()
         {
             out.push((node, Some(first)));
         }
     }
     out
+}
+
+/// `CallRequest::new`, `TriggerRequest::new`, and the same with a path, as `iii_sdk::CallRequest::new`.
+fn request_new(function: N) -> bool {
+    if function.kind() != "scoped_identifier" || text(function.field("name")) != "new" {
+        return false;
+    }
+    let path = function.field("path");
+    let path = match path {
+        Some(p) if p.kind() == "scoped_identifier" => p.field("name"),
+        _ => path,
+    };
+    path.is_some_and(|p| p.kind() == "identifier")
+        && ["CallRequest", "TriggerRequest"].contains(&text(path).as_str())
 }
 
 /// "x".into(), "x".to_string(), String::from("x"), &x -> the inner value.
@@ -242,8 +254,17 @@ pub(super) fn reference_keys(node: N, file: usize, cache: &BindingsCache) -> Vec
             if parent.kind() == "token_tree" {
                 return macro_keys(node);
             }
-            if parent.kind() == "call_expression"
+            // f(..), and f::<T>(..): the callee is in a `generic_function`.
+            let callee = if parent.kind() == "generic_function"
                 && parent.field("function").is_some_and(|f| f.same(node))
+            {
+                parent
+            } else {
+                node
+            };
+            if let Some(call) = callee.parent()
+                && call.kind() == "call_expression"
+                && call.field("function").is_some_and(|f| f.same(callee))
             {
                 return vec![Key::Fn(node.text())];
             }
@@ -496,14 +517,15 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
         } else if trait_name == "Resource"
             && let Some(place) = get("PLACE").filter(|p| p.kind() == "struct_expression")
         {
+            let kind = last_part(&text(place.field("name")), "::").to_string();
             let mut fields = Vec::new();
-            for item in place.field("body").map(|b| b.named()).unwrap_or_default() {
+            let items = place.field("body").map(|b| b.named()).unwrap_or_default();
+            for item in items.into_iter().filter(|_| effect_kind(&kind)) {
                 if item.kind() == "field_initializer" {
                     let value = value_of(item.field("value"))?;
                     dict_set(&mut fields, &text(item.field("field")), value);
                 }
             }
-            let kind = last_part(&text(place.field("name")), "::").to_string();
             out.push((name, kind, fields, Vec::new()));
         }
     }

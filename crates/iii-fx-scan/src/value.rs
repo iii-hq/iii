@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Result, anyhow, bail};
 use regex::Regex;
-use serde::ser::{SerializeMap, SerializeSeq};
+use serde::ser::{Error as _, SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 
 use crate::tree::{N, last_name, last_part, python_int, squeeze, strip, text, unquote};
@@ -21,8 +21,8 @@ use crate::tree::{N, last_name, last_part, python_int, squeeze, strip, text, unq
 pub enum Value {
     /// A text: `"pg.internal"`.
     Text(String),
-    /// A number: `5432`.
-    Int(i64),
+    /// A number: `5432`. Its range is the range of i64 and of u64.
+    Int(i128),
     /// Another type, by its name: `Pg`. JSON `["ref", "Pg"]`.
     Ref(String),
     /// The address of a host: `fixed` (host, port), `env` or `config` (key,
@@ -37,7 +37,13 @@ impl Serialize for Value {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Value::Text(text) => serializer.serialize_str(text),
-            Value::Int(number) => serializer.serialize_i64(*number),
+            Value::Int(number) => match u64::try_from(*number) {
+                Ok(positive) => serializer.serialize_u64(positive),
+                Err(_) => serializer.serialize_i64(
+                    i64::try_from(*number)
+                        .map_err(|_| S::Error::custom("an integer out of range"))?,
+                ),
+            },
             Value::Ref(name) => {
                 let mut seq = serializer.serialize_seq(Some(2))?;
                 seq.serialize_element("ref")?;
@@ -96,6 +102,15 @@ fn dict_get<'d>(dict: &'d Dict, key: &str) -> Option<&'d Option<Value>> {
 
 fn text_value(text: &str) -> Option<Value> {
     Some(Value::Text(text.to_string()))
+}
+
+/// A kind of thing that an effect type can name, or the address of a host. The
+/// values of another definition (`type Ratio = Promise<1.5>`) are not read.
+pub(crate) fn effect_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Host" | "Table" | "Folder" | "File" | "Memory" | "Function" | "Fn"
+    ) || address_parts(kind).is_some()
 }
 
 // The address of a host, and the parts of it in their order.
@@ -230,7 +245,8 @@ pub(crate) fn value_of(node: Option<N>) -> Result<Option<Value>> {
     }
     if node.is(&["number", "integer", "int_literal", "integer_literal"]) {
         let text = node.text();
-        // Python's int() raises on `0x10`, `1.5` or `5432u16`, and the scan stops.
+        // Not a decimal integer of the range of i64 or u64, as `0x10`, `1.5` or `5432u16`:
+        // the scan stops. Only the values of an effect definition come here (see `effect_kind`).
         return match python_int(&text) {
             Some(number) => Ok(Some(Value::Int(number))),
             None => bail!(

@@ -15,7 +15,7 @@ use regex::Regex;
 use super::{Lang, TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, strip_chars, text, unquote};
-use crate::value::value_of;
+use crate::value::{effect_kind, value_of};
 
 // The module of the bindings: `./workers.ts`. Python's `$` also matches before a last newline.
 static WORKERS_MODULE: LazyLock<Regex> =
@@ -198,18 +198,17 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
         let Some(value) = node.field("value").filter(|v| v.kind() == "generic_type") else {
             continue;
         };
+        let kind = text(value.field("name"));
+        // Only an effect definition has values to read: `type Ratio = Promise<1.5>` keeps none.
         let mut values = Vec::new();
-        if let Some(args) = value.field("type_arguments") {
-            for arg in args.named() {
+        if effect_kind(&kind)
+            && let Some(args) = value.field("type_arguments")
+        {
+            for arg in args.named_without(&["comment"]) {
                 values.push(value_of(Some(arg))?);
             }
         }
-        out.push((
-            text(node.field("name")),
-            text(value.field("name")),
-            Vec::new(),
-            values,
-        ));
+        out.push((text(node.field("name")), kind, Vec::new(), values));
     }
     Ok(out)
 }

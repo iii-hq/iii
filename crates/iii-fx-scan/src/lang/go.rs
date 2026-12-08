@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow};
 use super::{TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, strip_chars, text, unquote};
-use crate::value::{dict_set, value_of};
+use crate::value::{dict_set, effect_kind, value_of};
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -191,7 +191,22 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
                 .to_string(),
             None => String::new(),
         };
+        // The signature names the effect method: `ID() string`, `Address() fx.Address`,
+        // `Place() fx.Place`. Another `ID() uint64` is not a function.
         let method = text(node.field("name"));
+        let result = text(node.field("result"));
+        let no_params = node
+            .field("parameters")
+            .is_none_or(|p| p.named().is_empty());
+        let effect = no_params
+            && match method.as_str() {
+                "ID" => result == "string",
+                "Address" | "Place" => last_part(&result, ".") == method,
+                _ => false,
+            };
+        if !effect {
+            continue;
+        }
         let body = node
             .field("body")
             .ok_or_else(|| anyhow!("a method without a body at line {}", node.first_line()))?;
@@ -207,19 +222,19 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
             }
             let kind = if method == "ID" { "Function" } else { "Host" };
             out.push((name, kind.to_string(), Vec::new(), found));
-        } else if method == "Place"
-            && let Some(&place) = values.first()
+        } else if let Some(&place) = values.first()
             && place.kind() == "composite_literal"
         {
+            let kind = last_part(&text(place.field("type")), ".").to_string();
             let mut fields = Vec::new();
-            for element in place.field("body").map(|b| b.named()).unwrap_or_default() {
+            let elements = place.field("body").map(|b| b.named()).unwrap_or_default();
+            for element in elements.into_iter().filter(|_| effect_kind(&kind)) {
                 if element.kind() == "keyed_element" {
                     let (key, value) = (element.field("key"), element.field("value"));
                     let value = value_of(value)?;
                     dict_set(&mut fields, &text(key).to_lowercase(), value);
                 }
             }
-            let kind = last_part(&text(place.field("type")), ".").to_string();
             out.push((name, kind, fields, Vec::new()));
         }
     }

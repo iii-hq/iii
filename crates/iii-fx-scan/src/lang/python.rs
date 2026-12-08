@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow};
 use super::{Lang, TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, text, unquote};
-use crate::value::{dict_set, value_of};
+use crate::value::{dict_set, effect_kind, value_of};
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -84,9 +84,20 @@ pub(super) fn params(node: N) -> Vec<String> {
         .collect()
 }
 
+/// The value of the argument `key=value` of a call, or None.
+pub(super) fn keyword_argument<'a>(call: N<'a>, key: &str) -> Option<N<'a>> {
+    call.field("arguments")?
+        .named()
+        .into_iter()
+        .filter(|arg| arg.kind() == "keyword_argument")
+        .find(|arg| text(arg.field("name")) == key)
+        .and_then(|arg| arg.field("value"))
+}
+
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
     // A call through a binding, with each form of import:
     //   from workers import notes         notes.get(payload)
+    //   from .workers import notes        notes.get(payload)
     //   from workers import notes as n    n.get(payload)
     //   import workers                    workers.notes.get(payload)
     //   import workers as w               w.notes.get(payload)
@@ -94,7 +105,13 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
     let mut names: HashMap<String, Vec<String>> = HashMap::new(); // {a name of the file: its path in the module of the bindings}
     let mut star = false;
     for node in root.walk() {
-        if node.kind() == "import_from_statement" && text(node.field("module_name")) == "workers" {
+        // `from .workers import notes`: the module of the bindings beside this file.
+        if node.kind() == "import_from_statement"
+            && matches!(
+                text(node.field("module_name")).as_str(),
+                "workers" | ".workers"
+            )
+        {
             for part in node.named().into_iter().skip(1) {
                 if part.kind() == "wildcard_import" {
                     star = true;
@@ -181,31 +198,33 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
         if node.kind() != "class_definition" {
             continue;
         }
-        let kinds: Vec<String> = node
+        let kind = node
             .field("superclasses")
-            .map(|bases| bases.named())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|base| last_part(&base.text(), ".").to_string())
-            .collect();
-        let body = node
-            .field("body")
-            .ok_or_else(|| anyhow!("a class without a body at line {}", node.first_line()))?;
+            .and_then(|bases| bases.named().first().copied())
+            .map(|base| last_part(&base.text(), ".").to_string());
+        let Some(kind) = kind else {
+            continue;
+        };
+        // Only the fields of an effect definition are read: `MAX = 18446744073709551615`
+        // in another class does not stop the scan.
         let mut fields = Vec::new();
-        for statement in body.named() {
-            let assignment = if statement.kind() == "expression_statement" {
-                statement.named().first().copied()
-            } else {
-                None
-            };
-            if let Some(assignment) = assignment.filter(|a| a.kind() == "assignment") {
-                let value = value_of(assignment.field("right"))?;
-                dict_set(&mut fields, &text(assignment.field("left")), value);
+        if effect_kind(&kind) {
+            let body = node
+                .field("body")
+                .ok_or_else(|| anyhow!("a class without a body at line {}", node.first_line()))?;
+            for statement in body.named() {
+                let assignment = if statement.kind() == "expression_statement" {
+                    statement.named().first().copied()
+                } else {
+                    None
+                };
+                if let Some(assignment) = assignment.filter(|a| a.kind() == "assignment") {
+                    let value = value_of(assignment.field("right"))?;
+                    dict_set(&mut fields, &text(assignment.field("left")), value);
+                }
             }
         }
-        if let Some(kind) = kinds.into_iter().next() {
-            out.push((text(node.field("name")), kind, fields, Vec::new()));
-        }
+        out.push((text(node.field("name")), kind, fields, Vec::new()));
     }
     Ok(out)
 }
