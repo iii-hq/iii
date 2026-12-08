@@ -37,6 +37,10 @@ use crate::{
     state::ChildStatus,
 };
 
+/// One foreground `iii compose --up` beginning, before anything is resolved
+/// or started. Without it a run that crashes, hangs or is killed before it
+/// reports `compose_up_finished` is invisible.
+pub const UP_STARTED: &str = "compose_up_started";
 /// One foreground `iii compose --up`: the whole project, once.
 pub const UP_FINISHED: &str = "compose_up_finished";
 /// One container that did not reach `ready` during that startup.
@@ -117,12 +121,36 @@ pub(crate) fn up_reports(properties: Value, result: Option<&OpResult>) -> Vec<Re
     reports
 }
 
+/// Set once this process has reported the start of a startup.
+static UP_STARTED_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Builds the `compose_up_started` report for one startup.
+pub(crate) fn up_started_report(shape: ProjectShape, frozen: bool) -> Report {
+    (UP_STARTED.to_string(), up_started_properties(shape, frozen))
+}
+
+/// Claims the start of the startup for this process, once.
+fn claim_up_started(shape: ProjectShape, frozen: bool) -> Option<Report> {
+    (!UP_STARTED_REPORTED.swap(true, Ordering::AcqRel)).then(|| up_started_report(shape, frozen))
+}
+
+/// Reports that a startup began, unless this process already did.
+///
+/// Never waited for: a startup must not be held or failed by its report.
+pub(crate) async fn report_up_started(shape: ProjectShape, frozen: bool) {
+    send_waiting(claim_up_started(shape, frozen).into_iter().collect(), false).await;
+}
+
 /// Reports a startup that failed before the daemon could report it itself.
+///
+/// A startup that failed before it reported its start sends that start in
+/// the same batch, so every finish has a start before it.
 pub(crate) async fn report_up_never_started(shape: ProjectShape, frozen: bool, error_kind: &str) {
     if UP_REPORTED.load(Ordering::Acquire) {
         return;
     }
-    send(up_reports(
+    let mut reports: Vec<Report> = claim_up_started(shape, frozen).into_iter().collect();
+    reports.extend(up_reports(
         up_properties(
             UpOutcome::Failed,
             shape,
@@ -134,8 +162,8 @@ pub(crate) async fn report_up_never_started(shape: ProjectShape, frozen: bool, e
             Some(error_kind),
         ),
         None,
-    ))
-    .await;
+    ));
+    send(reports).await;
 }
 
 /// What a project declares, before anything is resolved or started.
@@ -186,6 +214,19 @@ impl UpOutcome {
             Self::Cancelled => "cancelled",
         }
     }
+}
+
+/// Properties of one `compose_up_started`: what the project declares, the
+/// same fields `compose_up_finished` carries, and nothing about an outcome.
+pub(crate) fn up_started_properties(shape: ProjectShape, frozen: bool) -> Value {
+    json!({
+        "containers_declared": shape.declared,
+        "source_local": shape.source_local,
+        "source_package": shape.source_package,
+        "managed_engine": shape.managed_engine,
+        "has_lockfile": shape.has_lockfile,
+        "frozen": frozen,
+    })
 }
 
 /// Properties of one `compose_up_finished`.
@@ -543,5 +584,72 @@ mod tests {
         assert!(began.elapsed() < recorder::HOLD, "the send held its caller");
         assert!(recorder.reports_where(|p| p["marker"] == marker).is_empty());
         assert_eq!(recorder.wait_for(|p| p["marker"] == marker).await.len(), 1);
+    }
+
+    #[test]
+    fn a_startup_reports_its_start_under_its_own_name() {
+        let (event, _) = up_started_report(ProjectShape::default(), false);
+        assert_eq!(event, "compose_up_started");
+        assert_eq!(event, UP_STARTED);
+        assert_ne!(event, UP_FINISHED);
+    }
+
+    #[test]
+    fn a_start_carries_the_declaration_the_finish_carries_and_nothing_else() {
+        let shape = ProjectShape {
+            declared: 3,
+            source_local: 1,
+            source_package: 2,
+            managed_engine: true,
+            has_lockfile: true,
+        };
+        let started = up_started_properties(shape, true);
+        let finished = up_properties(
+            UpOutcome::Failed,
+            shape,
+            true,
+            Some("my-project"),
+            Duration::from_millis(1500),
+            None,
+            Some("SPAWN_FAILED"),
+        );
+
+        let started = started.as_object().expect("the properties are an object");
+        let mut keys: Vec<&str> = started.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "containers_declared",
+                "frozen",
+                "has_lockfile",
+                "managed_engine",
+                "source_local",
+                "source_package",
+            ]
+        );
+        for (key, value) in started {
+            assert_eq!(&finished[key], value, "{key} differs from the finish");
+        }
+        for absent in [
+            "outcome",
+            "error_kind",
+            "duration_ms",
+            "containers_ready",
+            "containers_failed",
+            "namespace",
+        ] {
+            assert!(!started.contains_key(absent), "{absent} reached the start");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_startup_reports_its_start_once() {
+        // Whichever caller claims it first, the CLI's error path or `serve`,
+        // every later claim in this process finds it already reported.
+        let _ = claim_up_started(ProjectShape::default(), false);
+        assert!(claim_up_started(ProjectShape::default(), false).is_none());
+        report_up_started(ProjectShape::default(), false).await;
+        assert!(UP_STARTED_REPORTED.load(Ordering::Acquire));
     }
 }
