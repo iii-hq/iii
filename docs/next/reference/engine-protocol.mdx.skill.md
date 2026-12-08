@@ -1430,6 +1430,52 @@ and `engine::workers::info` carries a `namespace` field naming the registry key 
 entry is registered. It distinguishes two rows that share a `function_id` or a worker `name`.
 Neither `list` function takes a `namespace` filter; both return every namespace.
 
+## Call record
+
+`iii-calls-record` is an engine worker that runs only when the engine config lists it. It is for an
+engine that runs tests. While it runs, the engine records what workers do through it, and a mock
+answers a call in place of its function. An engine that does not list it records nothing and has no
+`engine::calls::*` functions. Defined in
+[`engine/src/workers/calls_record/mod.rs`](https://github.com/iii-hq/iii/blob/main/engine/src/workers/calls_record/mod.rs).
+
+```yaml
+workers:
+  - name: iii-calls-record
+```
+
+| Function                | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `engine::calls::set`    | Replace the mocks. Takes `{ mocks: [...] }`; returns `{ mocks }`, the mocks now in force. An empty list removes every mock.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `engine::calls::events` | Read the record. Takes `{ after }` (default `0`); returns `{ events, next, dropped? }`, the events after `after` in the order the engine saw them. A reply holds the events that fit in 8 MiB, or one event when that event alone is larger; it has no events when no event comes after `after`. When one event is larger than what the reader can receive, the reply fails with `payload_too_large`. If no event after `after` was dropped, `after` one higher reads past that event. Events are numbered from 1; `next` is the number of the last event in the reply: call again with `after: next` for the rest. The engine keeps the last 50,000 events; `dropped` counts the events after `after` that it did not keep. |
+
+A mock:
+
+| Field             | Type          | Description                                                                                                                                                                                                                                                                                |
+| ----------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `function_id`     | string        | The function the mock answers for.                                                                                                                                                                                                                                                         |
+| `request.payload` | any, optional | The mock answers a call whose payload has each key of this object at the same path, with the same value; a nested object matches the same way, and the payload can have more keys. A value that is not an object must be equal: `null` matches only a `null` payload. Absent: any payload. |
+| `response`        | object        | `{ result: <any> }` or `{ error: { code, message } }`.                                                                                                                                                                                                                                     |
+
+The engine tries the mocks in order, and the first that matches answers. A mock answers only an
+`InvokeFunction` that the engine lets through, to a function the engine does not host (a worker
+registered it, or no worker did): one whose namespace is not blank (an omitted namespace is
+`default`), to a function the worker's session may call, and to a private function only from its
+host. A mock never answers a function the engine hosts (`engine::*`), or a call that a listener's
+middleware intercepts: the middleware sees the call, and the call it forwards can get a mock. A
+`void` call gets no answer. A call with an `enqueue` action, and a call through an observer, go on
+without a mock.
+
+Each event has a `kind` and `at_ms` (milliseconds since the Unix epoch):
+
+| `kind`     | Fields                                                                                                                            | When                                                                                                                                                                                                                                                                                                                                                                                               |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `register` | `namespace`, `function_id`, `worker`                                                                                              | A worker registered a function.                                                                                                                                                                                                                                                                                                                                                                    |
+| `call`     | `namespace`, `function_id`, `payload`, `invocation_id?`, `caller: { worker, function_id?, invocation_id? }`, `observer?`, `mock?` | A worker sent `InvokeFunction`, also one the engine refuses or no function answers. `payload` is as the worker sent it; `caller.function_id` and `caller.invocation_id` are what its SDK says. Through an observer: `function_id` is the observer's target, `caller.function_id` the observed function, and `observer` the observer id. `mock` is the place in the list of the mock that answered. |
+| `rejected` | `namespace`, `worker`, `function_id?`, `code`                                                                                     | The engine sent `RegistrationRejected` to a worker, also at the WebSocket handshake. `worker` is the worker name the refusal is about, or else the name of the connection's worker. At the handshake, before the connection has an id, it is the peer address.                                                                                                                                     |
+
+`worker` is a worker's name, or its connection id before it has one. Calls of `engine::calls::*` are
+not recorded and not mocked.
+
 ## Engine-hosted sources
 
 The engine hosts event sources as functions in the `default` namespace. Each is a private function

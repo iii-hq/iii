@@ -1,0 +1,1121 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! Small workers for the parts of the scan that break first. Up to
+//! `effect_regex_and_languages`, each expected value is the output of the
+//! reference scanner (scan.py) for the same files. The tests after it are the
+//! places where the port is not the same as scan.py, because scan.py is wrong
+//! there: one test for each fix.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use iii_fx_scan::{Bindings, EFFECT, LANGUAGES, START, language_of, scan, source_files};
+use serde_json::{Value, json};
+
+/// A new worker folder with these files, under the temp folder of the tests.
+fn worker(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("iii-fx-scan")
+        .join(name);
+    if folder.exists() {
+        fs::remove_dir_all(&folder).expect("remove the old folder");
+    }
+    for (file, text) in files {
+        let path = folder.join(file);
+        fs::create_dir_all(path.parent().expect("a parent")).expect("make the folder");
+        fs::write(path, text).expect("write the file");
+    }
+    folder
+}
+
+fn scan_json(folder: &Path) -> Value {
+    serde_json::to_value(scan(folder, None).expect("the scan")).expect("JSON")
+}
+
+const TYPESCRIPT: &str = r#"import { registerWorker } from 'iii-sdk'
+const iii = registerWorker(process.env.III_URL!)
+const SAVE = 'notes::save'
+
+async function callIt(id: string, payload: unknown) {
+  return iii.call({ function_id: id, payload })
+}
+
+await iii.call({ function_id: 'state::get', payload: {} })
+
+iii.registerFunction('orders::save', async (input) => {
+  await iii.call({ function_id: SAVE, payload: input })
+  return callIt('audit::log', input)
+}) satisfies Fx<Idempotent>
+
+iii.registerFunction('orders::price', async ({ qty }) => {
+  return { total: qty } satisfies Fx<Deterministic>
+})
+"#;
+
+/// A fixed text, a constant, a parameter of a helper (one step), the start,
+/// a law on a registration, and a law inside a handler.
+#[test]
+fn typescript_constant_helper_start_and_laws() {
+    let folder = worker("typescript", &[("worker.ts", TYPESCRIPT)]);
+    assert_eq!(
+        scan_json(&folder),
+        json!({
+            "calls": [
+                {"file": "worker.ts", "line": 9, "target": "state::get", "how": "fixed text", "text": "'state::get'", "functions": ["start"]},
+                {"file": "worker.ts", "line": 12, "target": "notes::save", "how": "constant", "text": "SAVE", "functions": ["orders::save"]},
+                {"file": "worker.ts", "line": 13, "target": "audit::log", "how": "helper", "text": "'audit::log'", "functions": ["orders::save"]}
+            ],
+            "types": [
+                {"file": "worker.ts", "line": 17, "lines": [17, 17], "text": "Deterministic", "effect": null,
+                 "why": "a law goes on the statement that registers one function", "functions": ["orders::price"]}
+            ],
+            "functions": {
+                "orders::price": [["worker.ts", 16, 18]],
+                "orders::save": [["worker.ts", 5, 7], ["worker.ts", 11, 14]]
+            },
+            "observers": [],
+            "private": [],
+            "laws": {"orders::save": ["idempotent"]}
+        })
+    );
+}
+
+const PYTHON: &str = r#"from iii import register_worker
+
+iii = register_worker("ws://localhost:49134")
+AUDIT = "audit::log"
+
+
+def review(payload):
+    iii.call({"function_id": AUDIT, "payload": payload})
+    return payload
+
+
+iii.register_function("audit::review", review, private=True)
+iii.observe({"function_id": "http::on-request", "args": {"method": "POST", "path": "/review"}}, "audit::review")
+"#;
+
+/// A constant, a handler by its name, a private function, and an observer.
+#[test]
+fn python_constant_private_and_observer() {
+    let folder = worker("python", &[("worker.py", PYTHON)]);
+    assert_eq!(
+        scan_json(&folder),
+        json!({
+            "calls": [
+                {"file": "worker.py", "line": 8, "target": "audit::log", "how": "constant", "text": "AUDIT", "functions": ["audit::review"]}
+            ],
+            "types": [],
+            "functions": {"audit::review": [["worker.py", 7, 9], ["worker.py", 12, 12]]},
+            "observers": [
+                {"file": "worker.py", "line": 13, "source": "http::on-request", "target": "audit::review",
+                 "args": "{\"method\": \"POST\", \"path\": \"/review\"}", "functions": ["start"]}
+            ],
+            "private": ["audit::review"],
+            "laws": {}
+        })
+    );
+}
+
+const RUST: &str = r#"use iii_sdk::{CallRequest, RegisterFunction, register_worker};
+
+const GET: &str = "state::get";
+
+async fn fetch(iii: &III, id: &str) -> Value {
+    iii.call(CallRequest::new(id, json!({}))).await
+}
+
+#[tokio::main]
+async fn main() {
+    let iii = register_worker("ws://localhost:49134");
+    iii.call(CallRequest::new(GET, json!({}))).await;
+    iii.register_function("notes::get", RegisterFunction::new_async(get).fx::<Idempotent>());
+}
+
+async fn get(input: Value) -> Value {
+    fetch(&iii, "state::list").await
+}
+
+#[cfg(test)]
+mod tests {
+    fn helper() {
+        iii.call(CallRequest::new("tests::only", json!({})));
+    }
+}
+"#;
+
+/// `main` is the start, a helper with the id as a parameter, a law on the
+/// handler of a registration, and a call in `mod tests` that is not the worker's.
+#[test]
+fn rust_start_helper_law_and_test_module() {
+    let folder = worker("rust", &[("src/main.rs", RUST)]);
+    assert_eq!(
+        scan_json(&folder),
+        json!({
+            "calls": [
+                {"file": "src/main.rs", "line": 12, "target": "state::get", "how": "constant", "text": "GET", "functions": ["start"]},
+                {"file": "src/main.rs", "line": 17, "target": "state::list", "how": "helper", "text": "\"state::list\"", "functions": ["notes::get"]}
+            ],
+            "types": [],
+            "functions": {"notes::get": [["src/main.rs", 5, 7], ["src/main.rs", 13, 13], ["src/main.rs", 16, 18]]},
+            "observers": [],
+            "private": [],
+            "laws": {"notes::get": ["idempotent"]}
+        })
+    );
+    assert_eq!(START, "start");
+}
+
+/// Hidden files and folders, tests, dependencies, build output, probes and
+/// generated bindings are not the worker's source.
+#[test]
+fn skipped_files() {
+    let call = "iii.call({ function_id: \"x::y\" })\n";
+    let mut files = vec![
+        ("main.ts", "export const a = 1\n"),
+        ("sub/lib.py", "x = 1\n"),
+    ];
+    for skipped in [
+        ".hidden/x.ts",
+        ".editor.ts",
+        "foo.test.ts",
+        "foo_test.go",
+        "test_foo.py",
+        "foo_test.rs",
+        "tests/x.py",
+        "node_modules/m/index.js",
+        "dist/x.js",
+        "zz_iii_fx_probe.ts",
+        "notes.md",
+    ] {
+        files.push((skipped, call));
+    }
+    files.push((
+        "gen.ts",
+        "\n \t// iii:generated by test\niii.call({ function_id: \"x::y\" })\n",
+    ));
+    files.push(("gen.py", "# iii:generated\n"));
+    let folder = worker("skipped", &files);
+
+    let read = source_files(&folder).expect("the source files");
+    let read: Vec<(&str, &str)> = read.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(
+        read,
+        [
+            (
+                "main.ts",
+                "sha256:a3b135bcfeaabda5d6780642cf256059889ad4649c9ba4f7a4d5d6e83a68b402"
+            ),
+            (
+                "sub/lib.py",
+                "sha256:9e26bf369911c45c243c684147b23fc9e1dcfcf257d299a1c632016a6fcd33f4"
+            ),
+        ]
+    );
+    assert_eq!(
+        scan_json(&folder),
+        json!({"calls": [], "types": [], "functions": {}, "observers": [], "private": [], "laws": {}})
+    );
+    assert_eq!(scan_json(&folder.join("not-there")), scan_json(&folder));
+}
+
+/// Python's int() stops the reference scan on `0x10`: the port stops too.
+#[test]
+fn a_number_that_is_not_decimal_stops_the_scan() {
+    let folder = worker(
+        "hex",
+        &[(
+            "worker.ts",
+            "type Pg = Host<'pg.internal', 0x10>\nawait pg() satisfies Fx<Connect<Pg>>\n",
+        )],
+    );
+    let error = scan(&folder, None).expect_err("0x10 is not a decimal integer");
+    assert!(error.to_string().contains("0x10"), "{error}");
+}
+
+#[test]
+fn effect_regex_and_languages() {
+    let found = EFFECT.captures("fx.Write[Stock]").expect("an effect type");
+    assert_eq!((&found[1], &found[2]), ("Write", "Stock"));
+    assert!(EFFECT.captures("Idempotent").is_none());
+    assert_eq!(LANGUAGES.len(), 7);
+    assert_eq!(language_of(".ts").map(|(name, _)| name), Some("javascript"));
+    assert!(language_of(".md").is_none());
+}
+
+// ------------------------------------------------- where the port is not scan.py
+
+/// The calls of a scan, as (target, how, functions).
+fn calls(scan: &Value) -> Vec<(Value, String, Value)> {
+    scan["calls"]
+        .as_array()
+        .expect("the calls")
+        .iter()
+        .map(|call| {
+            (
+                call["target"].clone(),
+                call["how"].as_str().expect("how").to_string(),
+                call["functions"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// The ids of the functions of a scan.
+fn function_ids(scan: &Value) -> Vec<String> {
+    scan["functions"]
+        .as_object()
+        .expect("the functions")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// The effect of each type of a scan.
+fn effects(scan: &Value) -> Vec<Value> {
+    scan["types"]
+        .as_array()
+        .expect("the types")
+        .iter()
+        .map(|t| t["effect"].clone())
+        .collect()
+}
+
+/// Go: only `ID() string` is the id of a function. Another `ID()` of a host does
+/// not make it a function.
+#[test]
+fn go_id_with_another_signature_is_not_a_function() {
+    let folder = worker(
+        "go-id-signature",
+        &[(
+            "main.go",
+            r#"package main
+
+import "stock/fx"
+
+type Supplier struct{}
+
+func (Supplier) Address() fx.Address { return fx.Config{Key: "supplier.url"} }
+func (Supplier) ID() uint64          { return 1 << 40 }
+
+type Log struct{}
+
+func (Log) ID() string { return "audit::log" }
+
+func main() {
+	fx.Do[fx.Get[Supplier]](get())
+	fx.Do[fx.Call[Log]](log())
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        effects(&scan_json(&folder)),
+        [
+            json!({"kind": "get", "config": "supplier.url"}),
+            json!({"kind": "call", "function": "audit::log"}),
+        ]
+    );
+}
+
+/// Go: the result of an effect method can be in parentheses, and have a name.
+/// A comment is not a parameter.
+#[test]
+fn go_effect_method_result_forms() {
+    let folder = worker(
+        "go-result-forms",
+        &[(
+            "main.go",
+            r#"package main
+
+import "stock/fx"
+
+type Log struct{}
+
+func (Log) ID() (string) { return "audit::log" }
+
+type Named struct{}
+
+func (Named) ID() (id string) { return "audit::named" }
+
+type Zero struct{}
+
+func (Zero) ID(/* none */) string { return "audit::zero" }
+
+type Pg struct{}
+
+func (Pg) Address() (fx.Address) { return fx.Fixed{Host: "pg.internal", Port: 5432} }
+
+type Stock struct{}
+
+func (Stock) Place() (place fx.Place) { return fx.Memory{Name: "stock"} }
+
+func main() {
+	fx.Do[fx.Call[Log]](a())
+	fx.Do[fx.Call[Named]](b())
+	fx.Do[fx.Call[Zero]](c())
+	fx.Do[fx.Connect[Pg]](d())
+	fx.Do[fx.Read[Stock]](e())
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        effects(&scan_json(&folder)),
+        [
+            json!({"kind": "call", "function": "audit::log"}),
+            json!({"kind": "call", "function": "audit::named"}),
+            json!({"kind": "call", "function": "audit::zero"}),
+            json!({"kind": "connect", "host": "pg.internal", "port": 5432}),
+            json!({"kind": "read", "memory": "stock"}),
+        ]
+    );
+}
+
+/// TypeScript: the values of a generic alias that is not an effect definition
+/// are not read. A value that an effect definition cannot have still stops the scan.
+#[test]
+fn typescript_generic_alias_that_is_not_an_effect() {
+    let folder = worker(
+        "ts-other-alias",
+        &[(
+            "worker.ts",
+            "type Ratio = Promise<1.5>\nawait iii.call({ function_id: 'state::get' })\n",
+        )],
+    );
+    assert_eq!(
+        calls(&scan_json(&folder)),
+        [(
+            json!("state::get"),
+            "fixed text".to_string(),
+            json!(["start"])
+        )]
+    );
+}
+
+/// TypeScript: a comment between the type arguments is not a value.
+#[test]
+fn typescript_comment_in_type_arguments() {
+    let folder = worker(
+        "ts-comment-argument",
+        &[(
+            "worker.ts",
+            "type Pg = Host</* address */ 'pg.internal', 5432>\nawait pg() satisfies Fx<Connect<Pg>>\n",
+        )],
+    );
+    assert_eq!(
+        effects(&scan_json(&folder)),
+        [json!({"kind": "connect", "host": "pg.internal", "port": 5432})]
+    );
+}
+
+/// Go: `iii.RegisterFunctionTyped(client, id, handler)` registers a function, as
+/// `client.RegisterFunction(id, handler)` does.
+#[test]
+fn go_register_function_typed() {
+    let folder = worker(
+        "go-typed",
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"context"
+
+	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
+)
+
+var client = iii.RegisterWorker("ws://localhost:49134")
+
+func greet(ctx context.Context, req greetReq) (greetResp, error) {
+	client.Call(ctx, iii.CallRequest{FunctionID: "state::get"})
+	return greetResp{}, nil
+}
+
+func plain(ctx context.Context, data json.RawMessage) (any, error) {
+	client.Call(ctx, iii.CallRequest{FunctionID: "state::set"})
+	return nil, nil
+}
+
+func main() {
+	iii.RegisterFunctionTyped(client, "hello::greet", greet)
+	iii.RegisterFunctionTyped[greetReq](client, "hello::one", greet)
+	iii.RegisterFunctionTyped[greetReq, greetResp](client, "hello::two", greet)
+	client.RegisterFunction("hello::plain", plain)
+}
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(
+        function_ids(&found),
+        ["hello::greet", "hello::one", "hello::plain", "hello::two"]
+    );
+    assert_eq!(
+        calls(&found),
+        [
+            (
+                json!("state::get"),
+                "fixed text".to_string(),
+                json!(["hello::greet", "hello::one", "hello::two"])
+            ),
+            (
+                json!("state::set"),
+                "fixed text".to_string(),
+                json!(["hello::plain"])
+            ),
+        ]
+    );
+}
+
+/// Python: `register_function` takes its id and its handler by name too.
+#[test]
+fn python_register_function_by_keyword() {
+    let folder = worker(
+        "py-keyword",
+        &[(
+            "worker.py",
+            r#"def run(payload):
+    iii.call({"function_id": "state::get"})
+
+
+def run_all(payload):
+    iii.call({"function_id": "state::list"})
+
+
+iii.register_function("audit::run", handler_or_invocation=run)
+iii.register_function(function_id="audit::all", handler_or_invocation=run_all, private=True)
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(function_ids(&found), ["audit::all", "audit::run"]);
+    assert_eq!(found["private"], json!(["audit::all"]));
+    assert_eq!(
+        calls(&found),
+        [
+            (
+                json!("state::get"),
+                "fixed text".to_string(),
+                json!(["audit::run"])
+            ),
+            (
+                json!("state::list"),
+                "fixed text".to_string(),
+                json!(["audit::all"])
+            ),
+        ]
+    );
+}
+
+/// Python: `from .workers import notes` imports the bindings beside the file.
+#[test]
+fn python_relative_import_of_bindings() {
+    let folder = worker(
+        "py-relative-bindings",
+        &[(
+            "app/worker.py",
+            "from .workers import notes\nfrom .other import audit\n\nnotes.get(item)\naudit.get(item)\n",
+        )],
+    );
+    let bindings = Bindings::from([
+        (
+            vec!["notes".to_string(), "get".to_string()],
+            "notes::get".to_string(),
+        ),
+        (
+            vec!["audit".to_string(), "get".to_string()],
+            "audit::get".to_string(),
+        ),
+    ]);
+    let found =
+        serde_json::to_value(scan(&folder, Some(&bindings)).expect("the scan")).expect("JSON");
+    assert_eq!(
+        calls(&found),
+        [(json!("notes::get"), "binding".to_string(), json!(["start"]))]
+    );
+}
+
+/// Rust: `iii_sdk::CallRequest::new(..)` is the same call as `CallRequest::new(..)`.
+#[test]
+fn rust_call_request_with_a_path() {
+    let folder = worker(
+        "rust-sdk-path",
+        &[(
+            "src/main.rs",
+            r#"#[tokio::main]
+async fn main() {
+    iii.call(iii_sdk::CallRequest::new("state::get", json!({}))).await;
+    iii.call(::iii_sdk::TriggerRequest::new("state::set", json!({}))).await;
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        calls(&scan_json(&folder)),
+        [
+            (
+                json!("state::get"),
+                "fixed text".to_string(),
+                json!(["start"])
+            ),
+            (
+                json!("state::set"),
+                "fixed text".to_string(),
+                json!(["start"])
+            ),
+        ]
+    );
+}
+
+/// Rust: `fetch::<Value>(..)` calls `fetch`, and the handler reaches it.
+#[test]
+fn rust_call_with_type_arguments_reaches_the_function() {
+    let folder = worker(
+        "rust-turbofish",
+        &[(
+            "src/main.rs",
+            r#"async fn fetch<T>(iii: &III) -> T {
+    iii.call(CallRequest::new("state::get", json!({}))).await
+}
+
+async fn get(input: Value) -> Value {
+    fetch::<Value>(&iii).await
+}
+
+fn main() {
+    iii.register_function("notes::get", RegisterFunction::new_async(get));
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        calls(&scan_json(&folder)),
+        [(
+            json!("state::get"),
+            "fixed text".to_string(),
+            json!(["notes::get"])
+        )]
+    );
+}
+
+/// Rust: `fetch::<Value>(&iii, "state::get")` is a caller of the helper `fetch`.
+#[test]
+fn rust_helper_called_with_type_arguments() {
+    let folder = worker(
+        "rust-turbofish-helper",
+        &[(
+            "src/main.rs",
+            r#"async fn fetch<T>(iii: &III, id: &str) -> T {
+    iii.call(CallRequest::new(id, json!({}))).await
+}
+
+fn main() {
+    fetch::<Value>(&iii, "state::get");
+    fetch(&iii, "state::list");
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        calls(&scan_json(&folder)),
+        [
+            (json!("state::get"), "helper".to_string(), json!(["start"])),
+            (json!("state::list"), "helper".to_string(), json!(["start"])),
+        ]
+    );
+}
+
+/// A caller of an engine-call helper that does not give the id: a row at the
+/// caller with an id that is not known, and the other callers keep their rows.
+#[test]
+fn engine_call_helper_with_a_caller_without_the_id() {
+    let folder = worker(
+        "ts-send-default-id",
+        &[(
+            "worker.ts",
+            r#"function send(id = 'billing::run') {
+  return iii.call({ function_id: id })
+}
+
+iii.registerFunction('orders::run', async () => {
+  await send('state::get')
+  await send()
+})
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(
+        calls(&found),
+        [
+            (
+                json!("state::get"),
+                "helper".to_string(),
+                json!(["orders::run"])
+            ),
+            (Value::Null, "not known".to_string(), json!(["orders::run"])),
+        ]
+    );
+    assert_eq!(found["calls"][1]["line"], json!(7));
+    assert_eq!(found["calls"][1]["text"], json!(""));
+}
+
+/// Only a parameter with a default value can be left out. A shorter call of a
+/// helper whose id is a required parameter is a call of another function with
+/// the same name. Python can give the id by its name.
+#[test]
+fn engine_call_helper_callers_by_default_and_by_name() {
+    let folder = worker(
+        "helper-short-callers",
+        &[
+            (
+                "worker.py",
+                r#"def send(id="billing::run"):
+    iii.call({"function_id": id})
+
+
+send("state::get")
+send(id="state::set")
+send()
+"#,
+            ),
+            (
+                "worker.ts",
+                r#"function post(payload: unknown, id: string) {
+  return iii.call({ function_id: id })
+}
+
+deps.post('x')
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    let rows: Vec<(&str, u64, Value, &str, &str)> = found["calls"]
+        .as_array()
+        .expect("the calls")
+        .iter()
+        .map(|c| {
+            (
+                c["file"].as_str().unwrap(),
+                c["line"].as_u64().unwrap(),
+                c["target"].clone(),
+                c["how"].as_str().unwrap(),
+                c["text"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "worker.py",
+                5,
+                json!("state::get"),
+                "helper",
+                "\"state::get\""
+            ),
+            (
+                "worker.py",
+                6,
+                json!("state::set"),
+                "helper",
+                "\"state::set\""
+            ),
+            ("worker.py", 7, Value::Null, "not known", ""),
+            ("worker.ts", 2, Value::Null, "not known", "id"),
+        ]
+    );
+}
+
+/// The rows of a scan, as (line, target, how, text).
+fn rows(scan: &Value) -> Vec<(u64, Value, String, String)> {
+    scan["calls"]
+        .as_array()
+        .expect("the calls")
+        .iter()
+        .map(|c| {
+            (
+                c["line"].as_u64().expect("line"),
+                c["target"].clone(),
+                c["how"].as_str().expect("how").to_string(),
+                c["text"].as_str().expect("text").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Python: a parameter after `*args` or a bare `*` takes only its name. `/` and
+/// `**kwargs` do not move the place of the other parameters.
+#[test]
+fn python_keyword_only_parameter_by_name() {
+    let folder = worker(
+        "py-keyword-only",
+        &[(
+            "worker.py",
+            r#"def send(*args, id="billing::run", **kwargs):
+    iii.call({"function_id": id})
+
+
+def post(payload, /, id, *, mode="x"):
+    iii.call({"function_id": id})
+
+
+send("payload", "wrong::target", id="state::get")
+post("payload", "state::set", mode="y")
+"#,
+        )],
+    );
+    assert_eq!(
+        rows(&scan_json(&folder)),
+        [
+            (
+                9,
+                json!("state::get"),
+                "helper".to_string(),
+                "\"state::get\"".to_string()
+            ),
+            (
+                10,
+                json!("state::set"),
+                "helper".to_string(),
+                "\"state::set\"".to_string()
+            ),
+        ]
+    );
+}
+
+/// Python: a keyword-only parameter that a caller leaves out has its default
+/// value, and not the value of an extra positional argument.
+#[test]
+fn python_keyword_only_default_with_a_positional_extra() {
+    let folder = worker(
+        "py-keyword-only-default",
+        &[(
+            "worker.py",
+            r#"def send(*args, id="billing::run"):
+    iii.call({"function_id": id})
+
+
+send("payload", "wrong::target")
+"#,
+        )],
+    );
+    assert_eq!(
+        rows(&scan_json(&folder)),
+        [(5, Value::Null, "not known".to_string(), String::new())]
+    );
+}
+
+/// Rust: a caller in `mod tests` is not a caller of a helper. A helper with
+/// only test callers keeps an id that is not known.
+#[test]
+fn rust_test_callers_are_not_helper_callers() {
+    let folder = worker(
+        "rust-test-callers",
+        &[(
+            "src/main.rs",
+            r#"async fn fetch(iii: &III, id: &str) -> Value {
+    iii.call(CallRequest::new(id, json!({}))).await
+}
+
+async fn only_tests(iii: &III, id: &str) -> Value {
+    iii.call(CallRequest::new(id, json!({}))).await
+}
+
+fn main() {
+    fetch(&iii, "state::get");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn it() {
+        super::fetch(&iii, "tests::fetch");
+        super::only_tests(&iii, "tests::only");
+    }
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        calls(&scan_json(&folder)),
+        [
+            (Value::Null, "not known".to_string(), json!([])),
+            (json!("state::get"), "helper".to_string(), json!(["start"])),
+        ]
+    );
+}
+
+/// Rust: a call through a binding and a registration in `mod tests` are not the worker's.
+#[test]
+fn rust_bindings_and_registrations_in_tests_are_not_the_workers() {
+    let folder = worker(
+        "rust-test-bindings",
+        &[(
+            "src/main.rs",
+            r#"mod workers;
+
+fn main() {
+    workers::state::get(input);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn it() {
+        workers::state::get(input);
+        iii.register_function("tests::fn", RegisterFunction::new(handler));
+    }
+}
+"#,
+        )],
+    );
+    let bindings = Bindings::from([(
+        vec!["state".to_string(), "get".to_string()],
+        "state::get".to_string(),
+    )]);
+    let found =
+        serde_json::to_value(scan(&folder, Some(&bindings)).expect("the scan")).expect("JSON");
+    assert_eq!(
+        calls(&found),
+        [(json!("state::get"), "binding".to_string(), json!(["start"]))]
+    );
+    assert_eq!(function_ids(&found), Vec::<String>::new());
+}
+
+/// A registration in a helper, with one id from its callers: the id is private,
+/// and the law on the registration is the law of that id.
+#[test]
+fn helper_registration_with_one_id_is_private_and_has_the_law() {
+    let folder = worker(
+        "ts-helper-registration",
+        &[(
+            "worker.ts",
+            r#"function install(id: string, handler: Handler) {
+  iii.registerFunction(id, handler, { private: true }) satisfies Fx<Idempotent>
+}
+
+install('orders::run', async () => {})
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(found["private"], json!(["orders::run"]));
+    assert_eq!(found["laws"], json!({"orders::run": ["idempotent"]}));
+    assert_eq!(found["types"], json!([]));
+}
+
+/// A caller of a registration helper that does not give the id makes the id
+/// not known: the id of the other caller is not the one id of the registration.
+#[test]
+fn helper_registration_with_a_caller_without_the_id() {
+    let folder = worker(
+        "ts-helper-default-id",
+        &[(
+            "worker.ts",
+            r#"function install(id = 'billing::run') {
+  iii.registerFunction(id, handler, { private: true }) satisfies Fx<Idempotent>
+}
+
+install('orders::run')
+install()
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(found["private"], json!([]));
+    assert_eq!(found["laws"], json!({}));
+    assert_eq!(
+        found["types"][0]["why"],
+        json!("a law goes on the statement that registers one function")
+    );
+}
+
+/// The target of an observer can be an object with the id: `{"function_id": ..}`.
+#[test]
+fn observer_target_object() {
+    let folder = worker(
+        "observer-target",
+        &[
+            (
+                "worker.py",
+                "iii.observe(\"orders::created\", {\"function_id\": \"audit::run\"})\n",
+            ),
+            (
+                "worker.ts",
+                "iii.observe('orders::paid', { function_id: 'audit::paid', namespace: 'x' })\n",
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    let pairs: Vec<(&str, &str)> = found["observers"]
+        .as_array()
+        .expect("the observers")
+        .iter()
+        .map(|o| (o["source"].as_str().unwrap(), o["target"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("orders::created", "audit::run"),
+            ("orders::paid", "audit::paid")
+        ]
+    );
+}
+
+/// The source of an observer is the own `function_id` of the object, and not
+/// the `function_id` of a value in it.
+#[test]
+fn observer_keys_are_the_own_fields() {
+    let folder = worker(
+        "observer-own-keys",
+        &[(
+            "worker.ts",
+            "iii.observe({ args: { function_id: 'payload::id' }, function_id: 'http::on-request' }, 'orders::create')\n",
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(found["observers"][0]["source"], json!("http::on-request"));
+    assert_eq!(
+        found["observers"][0]["args"],
+        json!("{ function_id: 'payload::id' }")
+    );
+}
+
+/// TypeScript: `<any>{ .. }` is the object after its type.
+#[test]
+fn observer_source_with_a_type_assertion() {
+    let folder = worker(
+        "observer-type-assertion",
+        &[(
+            "worker.ts",
+            "iii.observe(<any>{ function_id: 'http::on-request' }, 'orders::create')\n",
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(found["observers"][0]["source"], json!("http::on-request"));
+    assert_eq!(found["observers"][0]["target"], json!("orders::create"));
+}
+
+/// A folder under the worker that the scan cannot read is an error, as a file is.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_folder_stops_the_scan() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let locked = Path::new(env!("CARGO_TARGET_TMPDIR")).join("iii-fx-scan/unreadable/sub");
+    if locked.exists() {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+    }
+    let folder = worker(
+        "unreadable",
+        &[
+            ("main.ts", "export const a = 1\n"),
+            ("sub/lib.ts", "export const b = 2\n"),
+        ],
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
+    let _restore = Restore(locked.clone());
+    if fs::read_dir(&locked).is_ok() {
+        return; // root reads every folder
+    }
+    let error = scan(&folder, None).expect_err("an unreadable folder");
+    assert!(format!("{error:#}").contains("sub"), "{error:#}");
+    assert!(source_files(&folder).is_err());
+}
+
+/// `${x}` in a quoted string is text: only a template string has interpolation.
+#[test]
+fn dollar_brace_in_a_quoted_string_is_text() {
+    let folder = worker(
+        "ts-dollar-brace",
+        &[(
+            "worker.ts",
+            "type Log = File<'/work/${archive}/data.log'>\nawait write() satisfies Fx<Write<Log>>\n",
+        )],
+    );
+    assert_eq!(
+        effects(&scan_json(&folder)),
+        [json!({"kind": "write", "file": "/work/${archive}/data.log"})]
+    );
+}
+
+/// Python: a big integer in a class that is not an effect definition does not
+/// stop the scan, and an effect definition takes the range of u64.
+#[test]
+fn big_integers_do_not_stop_the_scan() {
+    let folder = worker(
+        "py-big-int",
+        &[(
+            "worker.py",
+            r#"class Limits:
+    MAX = 18446744073709551615
+    HEX = 0x10
+
+
+class Sizes(Enum):
+    BIG = 18446744073709551616
+
+
+class Pg(Host):
+    address = Fixed("pg.internal", 18446744073709551615)
+
+
+fx[Connect[Pg]](connect())
+"#,
+        )],
+    );
+    assert_eq!(
+        effects(&scan_json(&folder)),
+        [json!({"kind": "connect", "host": "pg.internal", "port": 18446744073709551615u64})]
+    );
+}
+
+/// Python: a field that the effect does not read is not decoded, as
+/// `MAX = 18446744073709551616` in a host. A value that the effect reads, as a
+/// port out of the range of u64, still stops the scan.
+#[test]
+fn unused_field_of_an_effect_class_is_not_read() {
+    let folder = worker(
+        "py-unused-field",
+        &[(
+            "worker.py",
+            r#"class Pg(Host):
+    MAX = 18446744073709551616
+    address = Fixed("pg.internal", 5432)
+
+
+fx[Connect[Pg]](connect())
+"#,
+        )],
+    );
+    assert_eq!(
+        effects(&scan_json(&folder)),
+        [json!({"kind": "connect", "host": "pg.internal", "port": 5432})]
+    );
+    let folder = worker(
+        "py-used-field-out-of-range",
+        &[(
+            "worker.py",
+            "class Pg(Host):\n    address = Fixed(\"pg.internal\", 18446744073709551616)\n",
+        )],
+    );
+    let error = scan(&folder, None).expect_err("a port out of the range of u64");
+    assert!(
+        error.to_string().contains("18446744073709551616"),
+        "{error}"
+    );
+}

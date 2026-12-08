@@ -26,6 +26,7 @@ pub mod worker_connections;
 
 pub mod workers {
     pub(crate) mod bridge;
+    pub mod calls_record;
     pub mod config;
     pub mod config_rewrite;
     pub mod configuration;

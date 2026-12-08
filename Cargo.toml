@@ -12,6 +12,7 @@ members = [
   "crates/iii-registry",
   "crates/iii-filter",
   "crates/iii-fx-coverage",
+  "crates/iii-fx-scan",
   "crates/iii-sandbox-contract",
   "crates/scaffolder-core",
 ]

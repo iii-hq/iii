@@ -135,7 +135,8 @@
         "packages/docs/**",
         "**/types.d.ts",
         "crates/iii-fx-coverage/shims/**",
-        "crates/iii-fx-coverage/tests/fixtures/**"
+        "crates/iii-fx-coverage/tests/fixtures/**",
+        "crates/iii-fx-scan/tests/fixtures/**"
       ],
       "linter": {
         "enabled": false

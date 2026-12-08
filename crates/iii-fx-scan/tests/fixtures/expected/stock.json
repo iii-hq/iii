@@ -1,0 +1,114 @@
+{
+  "calls": [
+    {
+      "file": "main.go",
+      "line": 62,
+      "target": "stock::on-reserved",
+      "how": "fixed text",
+      "text": "\"stock::on-reserved\"",
+      "functions": [
+        "stock::reserve"
+      ]
+    },
+    {
+      "file": "main.go",
+      "line": 103,
+      "target": "configuration::get",
+      "how": "fixed text",
+      "text": "\"configuration::get\"",
+      "functions": [
+        "start"
+      ]
+    }
+  ],
+  "types": [
+    {
+      "file": "main.go",
+      "line": 58,
+      "lines": [
+        58,
+        58
+      ],
+      "text": "fx.Write[Stock]",
+      "effect": {
+        "kind": "write",
+        "memory": "stock"
+      },
+      "why": "",
+      "functions": [
+        "stock::reserve"
+      ]
+    },
+    {
+      "file": "main.go",
+      "line": 71,
+      "lines": [
+        71,
+        71
+      ],
+      "text": "fx.Read[Stock]",
+      "effect": {
+        "kind": "read",
+        "memory": "stock"
+      },
+      "why": "",
+      "functions": [
+        "stock::on-reserved"
+      ]
+    },
+    {
+      "file": "main.go",
+      "line": 113,
+      "lines": [
+        113,
+        113
+      ],
+      "text": "fx.Post[Supplier]",
+      "effect": {
+        "kind": "post",
+        "config": "supplier.url"
+      },
+      "why": "",
+      "functions": [
+        "stock::refill"
+      ]
+    }
+  ],
+  "functions": {
+    "stock::on-reserved": [
+      [
+        "main.go",
+        70,
+        72
+      ]
+    ],
+    "stock::refill": [
+      [
+        "main.go",
+        83,
+        83
+      ],
+      [
+        "main.go",
+        111,
+        120
+      ]
+    ],
+    "stock::reserve": [
+      [
+        "main.go",
+        42,
+        66
+      ]
+    ]
+  },
+  "observers": [],
+  "private": [
+    "stock::on-reserved"
+  ],
+  "laws": {
+    "stock::reserve": [
+      "commutative"
+    ]
+  }
+}

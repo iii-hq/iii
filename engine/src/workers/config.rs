@@ -1164,7 +1164,7 @@ mod tests {
         let path = dir.path().join("config.yaml");
         std::fs::write(
             &path,
-            "workers:\n  - name: configuration\n  - name: iii-worker-manager\n  - name: iii-worker-manager#rbac\n  - name: iii-http-functions\nmodules:\n  - name: iii-stream\n",
+            "workers:\n  - name: configuration\n  - name: iii-worker-manager\n  - name: iii-worker-manager#rbac\n  - name: iii-http-functions\n  - name: iii-calls-record\nmodules:\n  - name: iii-stream\n",
         )
         .unwrap();
 
@@ -1181,6 +1181,7 @@ mod tests {
             "iii-worker-manager",
             "iii-http-functions",
             "iii-stream",
+            "iii-calls-record",
         ] {
             assert!(
                 declared.contains(allowed),
