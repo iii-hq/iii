@@ -810,6 +810,59 @@ the adapter's 1 MiB cap, and always returns `content`, a stream of the full byte
 binary file stays off the call payload. With the TypeScript, Python, and Rust SDKs, `content`
 arrives in the result as an `InputStream`.
 
+## Network
+
+A sandbox created with `network=true` reaches the network through its adapter.
+`sandbox::network::set` sets what that network lets through, and `sandbox::network::events` reads
+what the guest tried to reach. A test uses the two to list the hosts a program contacts, and to
+answer in place of one of them. Both need an adapter that announces the feature `network.policy`
+(contract 1.5); an older adapter answers [S304](#S304).
+
+```bash
+SB=$(iii call sandbox::create image=python network=true | jq -r .sandbox_id)
+
+# refuse every connection but port 49134 of the host,
+# and send feed.mock:8080 to port 49340 of the host
+iii call sandbox::network::set sandbox_id=$SB \
+  policy='{"mode": "observe", "open_ports": [49134], "forwards": [{"name": "feed.mock", "port": 8080, "to_port": 49340}]}'
+
+iii call sandbox::exec sandbox_id=$SB \
+  argv='["python", "-c", "import urllib.request as u; u.urlopen(\"http://api.example.com\", timeout=2)"]'
+
+# one line per DNS query, TCP connection and UDP flow
+iii call sandbox::network::events sandbox_id=$SB after=0 | jq -c '.events[]'
+
+iii call sandbox::stop sandbox_id=$SB
+```
+
+The `policy` object:
+
+| Field        | Description                                                                                                                                                                                                                                                                |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`       | `allow` lets every connection through. `observe` refuses every connection but `open_ports` and `forwards`, and no DNS query leaves the host: a query for an `A` record gets an address in 198.18.0.0/15, which no real host has, and any other query gets an empty answer. |
+| `open_ports` | Ports of the host that stay open in `observe`, such as the engine's port.                                                                                                                                                                                                  |
+| `forwards`   | TCP destinations that go to a port of the host instead, in both modes: `name` (a host name the guest resolves, or an IPv4 address), `port`, and `to_port` on the host's loopback.                                                                                          |
+
+- **Before the first `network::set`**, the network lets everything through and the adapter records
+  nothing, as with an older adapter. From the first call on, the adapter records until the sandbox
+  stops.
+- **A new policy** replaces the one before, and applies to the connections that start after it.
+- **No network.** A sandbox created without `network=true` has none, and `network::set` answers
+  [S001](#S001).
+
+`sandbox::network::events` returns the events after `after` in the order the adapter saw them, and
+`next`, the number of the last one (events are numbered from 1). Pass `next` as `after` to read only
+newer events. Each event has `kind`, `at_ms` (host time, milliseconds since the Unix epoch) and
+`mode` (the mode at that moment):
+
+| `kind`       | Fields                                                                                                                                                                                                                             |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dns`        | `name`, `record_type` (`A`, `AAAA`, ...) and `answers`, the addresses the guest got.                                                                                                                                               |
+| `tcp`, `udp` | `address` and `port`; `name`, the name the guest looked up to get `address`, when it did; `to`, `host` or `outside`; `action`, `allowed`, `refused` or `forwarded`. A UDP flow gives one event per destination and second at most. |
+
+The adapter keeps a bounded number of events per sandbox. The reply's `dropped` counts the events
+after `after` that it did not keep; a check that must see every event fails when it is not 0.
+
 ## VM workers
 
 A Compose container runs in a VM when its compose file says so:

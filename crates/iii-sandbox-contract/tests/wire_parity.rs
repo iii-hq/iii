@@ -1,14 +1,15 @@
 use iii_sandbox_contract::{
     AdapterInfo, AdapterInfoRequest, BaseImageRef, CONTRACT_MAJOR, CONTRACT_MINOR,
     CatalogListRequest, ChannelDirection, ContractVersion, DOCS_BASE, EnvShape, ExecRequest,
-    ExecResponse, FEATURE_BINARY, FEATURE_BUILD, FEATURE_LOGS_FROM_END, FEATURE_PRUNE,
-    FEATURE_SCOPED_AUTH, GrepRequest, ListRequest, LogRecord, LogStream, MkdirRequest, OPERATIONS,
-    ReadResponse, RouterInfo, RunResponse, SandboxErrorCode, SedRequest, State, StopRequest,
-    StreamChannelRef, WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse,
-    WorkerDestroyRequest, WorkerDestroyResponse, WorkerLogsRequest, WorkerLogsResponse,
-    WorkerPrepareRequest, WorkerPrepareResponse, WorkerSource, WorkerStartRequest,
-    WorkerStartResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest, WriteContent,
-    WriteRequest, code_of, error_payload,
+    ExecResponse, FEATURE_BINARY, FEATURE_BUILD, FEATURE_LOGS_FROM_END, FEATURE_NETWORK_POLICY,
+    FEATURE_PRUNE, FEATURE_SCOPED_AUTH, FlowAction, FlowPeer, GrepRequest, ListRequest, LogRecord,
+    LogStream, MkdirRequest, NetworkEvent, NetworkEventsRequest, NetworkEventsResponse,
+    NetworkMode, NetworkPolicy, NetworkSetRequest, NetworkSetResponse, OPERATIONS, ReadResponse,
+    RouterInfo, RunResponse, SandboxErrorCode, SedRequest, State, StopRequest, StreamChannelRef,
+    WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse, WorkerDestroyRequest,
+    WorkerDestroyResponse, WorkerLogsRequest, WorkerLogsResponse, WorkerPrepareRequest,
+    WorkerPrepareResponse, WorkerSource, WorkerStartRequest, WorkerStartResponse, WorkerStatus,
+    WorkerStatusRequest, WorkerStopRequest, WriteContent, WriteRequest, code_of, error_payload,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_value, json, to_value};
@@ -380,7 +381,7 @@ fn router_info_unbound_json() {
     };
     assert_eq!(
         to_value(unbound).unwrap(),
-        json!({"adapter": null, "namespace": null, "contract": {"major": 1, "minor": 4}, "info": null})
+        json!({"adapter": null, "namespace": null, "contract": {"major": 1, "minor": 5}, "info": null})
     );
 }
 
@@ -389,11 +390,12 @@ fn wire_examples() -> BTreeMap<String, Value> {
 }
 
 #[test]
-fn contract_1_4_announces_its_features() {
-    assert_eq!((CONTRACT_MAJOR, CONTRACT_MINOR), (1, 4));
+fn contract_1_5_announces_its_features() {
+    assert_eq!((CONTRACT_MAJOR, CONTRACT_MINOR), (1, 5));
     assert_eq!(FEATURE_BUILD, "worker.build");
     assert_eq!(FEATURE_BINARY, "worker.binary");
     assert_eq!(FEATURE_PRUNE, "worker.prune");
+    assert_eq!(FEATURE_NETWORK_POLICY, "network.policy");
 
     let examples = wire_examples();
     let version: ContractVersion = from_value(examples["ContractVersion"].clone()).unwrap();
@@ -409,6 +411,103 @@ fn contract_1_4_announces_its_features() {
     assert!(info.supports(FEATURE_BUILD));
     assert!(info.supports(FEATURE_BINARY));
     assert!(info.supports(FEATURE_PRUNE));
+    assert!(info.supports(FEATURE_NETWORK_POLICY));
+}
+
+/// A 1.4 adapter announces no network policy: a caller checks the feature before
+/// `sandbox::network::set`, and the router answers S304 for an adapter without the functions.
+#[test]
+fn a_1_4_adapter_has_no_network_policy() {
+    let info: AdapterInfo = from_value(json!({
+        "adapter": "sandbox-libkrun",
+        "adapter_version": "0.5.0",
+        "contract": {"major": 1, "minor": 4},
+        "features": [FEATURE_SCOPED_AUTH, FEATURE_BUILD, FEATURE_BINARY, FEATURE_PRUNE]
+    }))
+    .unwrap();
+    assert!(!info.supports(FEATURE_NETWORK_POLICY));
+}
+
+/// The policy has one required key, `mode`; the lists are absent when empty, both ways.
+#[test]
+fn a_network_policy_needs_only_its_mode() {
+    let policy: NetworkPolicy = from_value(json!({"mode": "observe"})).unwrap();
+    assert_eq!(policy.mode, NetworkMode::Observe);
+    assert!(policy.open_ports.is_empty() && policy.forwards.is_empty());
+    assert_eq!(to_value(&policy).unwrap(), json!({"mode": "observe"}));
+
+    assert_eq!(NetworkPolicy::default().mode, NetworkMode::Allow);
+    for bad in [
+        json!({}),
+        json!({"mode": "deny"}),
+        json!({"mode": "Observe"}),
+    ] {
+        assert!(from_value::<NetworkPolicy>(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn network_set_round_trips() {
+    let request = json!({
+        "sandbox_id": "sb-1",
+        "policy": {
+            "mode": "observe",
+            "open_ports": [49134],
+            "forwards": [{"name": "feed.mock", "port": 8080, "to_port": 49340}]
+        }
+    });
+    let parsed: NetworkSetRequest = from_value(request.clone()).unwrap();
+    assert_eq!(parsed.policy.open_ports, [49134]);
+    assert_eq!(parsed.policy.forwards[0].name, "feed.mock");
+    assert_eq!(parsed.policy.forwards[0].to_port, 49340);
+    assert_eq!(to_value(&parsed).unwrap(), request);
+
+    let reply = json!({"sandbox_id": "sb-1", "policy": {"mode": "allow"}});
+    let parsed: NetworkSetResponse = from_value(reply.clone()).unwrap();
+    assert_eq!(to_value(&parsed).unwrap(), reply);
+}
+
+/// Each event names its `kind`; a flow without a looked-up name has no `name` key.
+#[test]
+fn network_events_round_trip() {
+    let request: NetworkEventsRequest = from_value(json!({"sandbox_id": "sb-1"})).unwrap();
+    assert_eq!(request.after, 0);
+
+    let reply = json!({
+        "events": [
+            {"kind": "dns", "at_ms": 1, "name": "pg.orders.internal", "record_type": "A",
+             "answers": ["198.18.0.7"], "mode": "observe"},
+            {"kind": "tcp", "at_ms": 2, "address": "198.18.0.7", "port": 5432,
+             "name": "pg.orders.internal", "to": "outside", "action": "refused", "mode": "observe"},
+            {"kind": "tcp", "at_ms": 3, "address": "100.96.0.1", "port": 49134,
+             "to": "host", "action": "allowed", "mode": "observe"},
+            {"kind": "tcp", "at_ms": 4, "address": "198.18.0.8", "port": 8080,
+             "name": "feed.mock", "to": "outside", "action": "forwarded", "mode": "observe"},
+            {"kind": "udp", "at_ms": 5, "address": "1.1.1.1", "port": 53,
+             "to": "outside", "action": "refused", "mode": "observe"}
+        ],
+        "next": 5
+    });
+    let parsed: NetworkEventsResponse = from_value(reply.clone()).unwrap();
+    assert_eq!(parsed.next, 5);
+    let NetworkEvent::Tcp(engine) = &parsed.events[2] else {
+        panic!("a tcp event: {:?}", parsed.events[2]);
+    };
+    assert_eq!(
+        (engine.to, engine.action, engine.name.as_deref()),
+        (FlowPeer::Host, FlowAction::Allowed, None)
+    );
+    assert!(matches!(&parsed.events[4], NetworkEvent::Udp(flow) if flow.port == 53));
+    assert_eq!(to_value(&parsed).unwrap(), reply);
+
+    let empty: NetworkEventsResponse = from_value(json!({"events": [], "next": 5})).unwrap();
+    assert!(empty.events.is_empty());
+    assert_eq!(empty.dropped, 0);
+
+    let lost = json!({"events": [], "next": 20000, "dropped": 3});
+    let parsed: NetworkEventsResponse = from_value(lost.clone()).unwrap();
+    assert_eq!(parsed.dropped, 3);
+    assert_eq!(to_value(&parsed).unwrap(), lost);
 }
 
 /// A 1.3 peer sends none of the 1.4 fields: a 1.3 request reads as no `base_image` and no
