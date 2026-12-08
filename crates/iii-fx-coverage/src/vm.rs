@@ -32,7 +32,11 @@ pub fn vm_files(tool: Tool) -> Vec<(&'static str, &'static str)> {
 /// The command that makes the folders of the coverage under the state folder,
 /// after the files of [`vm_files`] and before the worker starts.
 pub fn prepare_command(state: &str) -> String {
-    format!("mkdir -p {state}/{DATA} {state}/{PIDS}")
+    format!(
+        "mkdir -p {} {}",
+        shell_quote(&format!("{state}/{DATA}")),
+        shell_quote(&format!("{state}/{PIDS}"))
+    )
 }
 
 /// The command to run in the VM after the worker's install, or `None`. For
@@ -65,7 +69,10 @@ pub fn start_env(tool: Tool, state: &str, root: &str) -> Vec<(String, String)> {
             add("NODE_V8_COVERAGE", format!("{state}/{DATA}"));
             add(
                 "NODE_OPTIONS",
-                format!("--require {state}/coverage-preload.cjs"),
+                format!(
+                    "--require {}",
+                    node_quote(&format!("{state}/coverage-preload.cjs"))
+                ),
             );
         }
         Tool::CoveragePy => {
@@ -138,11 +145,12 @@ pub struct Manifest {
 ///   failure, or a snapshot that stopped) go into the next archive.
 ///
 /// Last, it prints the [`Manifest`] of every archive there
-/// ([`read_manifest`]). `state` and `root` go into the script in double
-/// quotes: they hold no `"`, `$` or `` ` ``.
+/// ([`read_manifest`]).
 pub fn snapshot_command(tool: Tool, state: &str, root: &str) -> String {
+    let q = |text: String| shell_quote(&text);
+    let pids = q(format!("{state}/{PIDS}"));
     let signal_and_wait = format!(
-        r#"pids="{state}/{PIDS}"
+        r#"pids={pids}
 failed=''
 waiting=''
 for p in $(ls "$pids" | grep -E '^[0-9]+$'); do
@@ -168,7 +176,6 @@ done
 if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
 "#
     );
-    let q = |text: String| shell_quote(&text);
     let pack = match tool {
         // The summary writes its archive, then commits its state.
         Tool::V8 => format!(
@@ -186,8 +193,8 @@ if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
         ),
         // The tools of Go and LLVM are on the host. The raw data goes there.
         Tool::GoCover | Tool::Llvm => format!(
-            r#"data="{state}/{DATA}"
-stages="{state}/{STAGE}"
+            r#"data={data}
+stages={stages}
 stage="$stages/$seq"
 tmp="$out/$seq.tmp"
 # Moves the raw files of a folder into the stage folder. Only a snapshot
@@ -206,7 +213,8 @@ mkdir -p "$stage" || fail "cannot make $stage"
 take "$data" || fail "cannot move the raw files of $data"
 # The stage folder of a snapshot that failed or stopped: when its archive is
 # out, it is marked; else its files go into this archive too.
-for d in $(ls "$stages" | grep -E '^[0-9]+$'); do
+names=$(ls "$stages") || fail "cannot list $stages"
+for d in $(printf '%s\n' "$names" | grep -E '^[0-9]+$'); do
   [ "$d" = "$seq" ] && continue
   if [ -e "$out/$d.tar.gz" ]; then
     mv "$stages/$d" "$stages/$d.published" || fail "cannot mark $stages/$d as archived"
@@ -226,7 +234,9 @@ done
 # cannot be marked, the snapshot fails, and the next one marks it.
 mv "$stage" "$stage.published" || fail "cannot mark $stage as archived"
 rm -rf "$stage.published" 2>/dev/null
-"#
+"#,
+            data = q(format!("{state}/{DATA}")),
+            stages = q(format!("{state}/{STAGE}")),
         ),
     };
     // The JSON string of the path of each archive, but its file name and its
@@ -235,10 +245,11 @@ rm -rf "$stage.published" 2>/dev/null
     let prefix = shell_quote(prefix.strip_suffix('"').unwrap_or_default());
     let archive = format!(
         r#"fail() {{ echo "{FAILED}: $1" >&2; exit 3; }}
-out="{state}/{OUT}"
+out={out}
 mkdir -p "$out" || fail "cannot make $out"
 seq=$(( $(cat "$out/seq" 2>/dev/null || echo 0) + 1 ))
-echo $seq > "$out/seq" || fail "cannot write $out/seq"
+# A temp file, then a rename: a write that stops leaves the last number.
+{{ echo $seq > "$out/seq.tmp" && mv "$out/seq.tmp" "$out/seq"; }} || fail "cannot write $out/seq"
 {pack}list=''
 prefix={prefix}
 for f in $(ls "$out" | grep -E '^[0-9]+\.(json|tar\.gz)$' | sort -n); do
@@ -247,7 +258,8 @@ for f in $(ls "$out" | grep -E '^[0-9]+\.(json|tar\.gz)$' | sort -n); do
   item=$(printf '{{"seq":%s,"path":%s%s","size":%s,"sha256":"%s"}}' "${{f%%.*}}" "$prefix" "$f" $size "${{sum%% *}}")
   list="$list${{list:+,}}$item"
 done
-printf '{{"archives":[%s]}}\n' "$list""#
+printf '{{"archives":[%s]}}\n' "$list""#,
+        out = q(format!("{state}/{OUT}")),
     );
     signal_and_wait + &archive
 }
@@ -255,6 +267,12 @@ printf '{{"archives":[%s]}}\n' "$list""#
 /// `text` in single quotes, for sh.
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// `text` as one word of `NODE_OPTIONS`: in double quotes, where `\` escapes
+/// the next character.
+fn node_quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// The failure line of the output of a [`snapshot_command`], when it failed.
@@ -313,12 +331,13 @@ pub fn decode_read(output: &str) -> Option<Vec<u8>> {
 /// that the host took ([`crate::HostCoverage::taken`]).
 pub fn confirm_command(state: &str, seq: u64) -> String {
     format!(
-        r#"out="{state}/{OUT}"
+        r#"out={}
 status=0
 for f in $(ls "$out" 2>/dev/null | grep -E '^[0-9]+\.(json|tar\.gz)$'); do
   if [ "${{f%%.*}}" -le {seq} ]; then rm -f "$out/$f" || status=1; fi
 done
-exit $status"#
+exit $status"#,
+        shell_quote(&format!("{state}/{OUT}"))
     )
 }
 
@@ -347,7 +366,7 @@ mod tests {
                 ("NODE_V8_COVERAGE", "/run/.iii-fx/coverage"),
                 (
                     "NODE_OPTIONS",
-                    "--require /run/.iii-fx/coverage-preload.cjs"
+                    "--require \"/run/.iii-fx/coverage-preload.cjs\""
                 ),
             ])
         );
@@ -450,7 +469,7 @@ mod tests {
     fn prepare_command_makes_both_folders() {
         assert_eq!(
             prepare_command(STATE),
-            "mkdir -p /run/.iii-fx/coverage /run/.iii-fx/coverage-pids"
+            "mkdir -p '/run/.iii-fx/coverage' '/run/.iii-fx/coverage-pids'"
         );
     }
 
@@ -460,7 +479,7 @@ mod tests {
         for tool in [Tool::V8, Tool::CoveragePy, Tool::GoCover, Tool::Llvm] {
             let text = command(tool);
             assert!(
-                text.starts_with("pids=\"/run/.iii-fx/coverage-pids\"\n"),
+                text.starts_with("pids='/run/.iii-fx/coverage-pids'\n"),
                 "{text}"
             );
             assert!(text.contains("kill -USR2 $p"), "{text}");
@@ -478,7 +497,7 @@ mod tests {
             "python '/run/.iii-fx/coverage_summary.py' '/run/.iii-fx' '/work' \"$out/$seq.json\""
         ));
         assert_eq!(command(Tool::GoCover), command(Tool::Llvm));
-        assert!(command(Tool::GoCover).contains("data=\"/run/.iii-fx/coverage\"\n"));
+        assert!(command(Tool::GoCover).contains("data='/run/.iii-fx/coverage'\n"));
         assert!(command(Tool::GoCover).contains("prefix='\"/run/.iii-fx/coverage-out/'\n"));
         for tool in [Tool::V8, Tool::CoveragePy, Tool::GoCover, Tool::Llvm] {
             assert!(command(tool).ends_with("printf '{\"archives\":[%s]}\\n' \"$list\""));
@@ -961,15 +980,80 @@ mod tests {
         assert_eq!(files, [file("worker.profraw", "raw")]);
     }
 
-    /// The summaries get their paths as words: a state folder and a root
-    /// with a space.
+    /// A folder name with a space, quotes, `$` and `\`.
+    const ODD: &str = "st ate 'q\" $x \\y";
+
+    /// A Go snapshot and a confirm in a state folder with an odd name.
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_in_an_odd_state_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(ODD);
+        let text = state.display().to_string();
+        let (code, _, err) = run_sh(&prepare_command(&text));
+        assert_eq!(code, Some(0), "{err}");
+        std::fs::write(state.join(DATA).join("covcounters.x"), "c").unwrap();
+        let (code, out, err) = run_sh(&snapshot_command(Tool::GoCover, &text, "/work"));
+        assert_eq!(code, Some(0), "{err}");
+        let manifest = read_manifest(&out).unwrap_or_else(|| panic!("{out}"));
+        let path = std::path::Path::new(&manifest.archives[0].path);
+        assert!(path.exists() && path.starts_with(&state), "{path:?}");
+        assert_eq!(run_sh(&confirm_command(&text, 1)).0, Some(0));
+        assert!(!path.exists());
+    }
+
+    /// The stage folders cannot be listed: the snapshot fails, with no manifest.
+    #[cfg(unix)]
+    #[test]
+    fn raw_snapshot_fails_when_it_cannot_list_its_stage_folders() {
+        let (dir, pids, _) = go_state();
+        let bin = dir.path().join("bin");
+        wrap(
+            &bin,
+            "ls",
+            &format!(r#"case "$1" in *{STAGE}) exit 2;; esac"#),
+        );
+        let (code, out, err) = go_snapshot_with(&pids, Some(&bin));
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(err.contains("cannot list"), "{err}");
+        assert_eq!(out, "");
+    }
+
+    /// The number of a snapshot is written with a rename: when the rename
+    /// fails, the last number stays, and the snapshot fails.
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_writes_its_number_with_a_rename() {
+        let (dir, pids, data) = go_state();
+        let seq = dir.path().join(OUT).join("seq");
+        assert_eq!(go_snapshot(&pids).0, Some(0));
+        assert_eq!(std::fs::read_to_string(&seq).unwrap(), "1\n");
+        let bin = dir.path().join("bin");
+        wrap(&bin, "mv", r#"case "$2" in */seq) exit 1;; esac"#);
+        std::fs::write(data.join("covcounters.y"), "more").unwrap();
+        let (code, out, err) = go_snapshot_with(&pids, Some(&bin));
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(err.contains("cannot write"), "{err}");
+        assert_eq!(std::fs::read_to_string(&seq).unwrap(), "1\n");
+        let files = newest_files(&pids, None);
+        assert_eq!(
+            files,
+            [file("covcounters.y", "more"), file("covmeta.x", "meta")]
+        );
+        assert_eq!(std::fs::read_to_string(&seq).unwrap(), "2\n");
+    }
+
+    /// The summaries get their paths as words: a state folder with an odd
+    /// name, and a root with a space.
     #[cfg(unix)]
     #[test]
     fn summary_paths_with_a_space_are_words() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, root) = (dir.path().join("st ate"), dir.path().join("ro ot"));
+        let (state, root) = (dir.path().join(ODD), dir.path().join("ro ot"));
         let bin = dir.path().join("bin");
-        std::fs::create_dir_all(state.join(PIDS)).unwrap();
+        let (code, _, err) = run_sh(&prepare_command(&state.display().to_string()));
+        assert_eq!(code, Some(0), "{err}");
+        assert!(state.join(PIDS).is_dir() && state.join(DATA).is_dir());
         std::fs::create_dir_all(&bin).unwrap();
         // Each fake writes its words, one a line, into its last word: the archive.
         for tool in ["node", "python"] {

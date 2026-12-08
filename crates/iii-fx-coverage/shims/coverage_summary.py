@@ -9,14 +9,30 @@ next_file = printed_file + ".next"
 # out (no temp file), its commit ends here; else both go, and the same
 # contexts are read again. The temp file says that the archive is not out: it
 # goes last, and stays while the `.next` state stays.
-if os.path.exists(next_file):
-    with open(next_file) as f:
-        earlier = json.load(f)
-    if os.path.exists(earlier["archive"] + ".tmp"):
-        os.remove(next_file)
-        os.remove(earlier["archive"] + ".tmp")
-    else:
-        os.replace(next_file, printed_file)
+
+
+def is_there(path):
+    # Only "no such file" is a no: any other error stops the summary.
+    try:
+        os.stat(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+try:
+    if is_there(next_file):
+        with open(next_file) as f:
+            earlier = json.load(f)
+        if is_there(earlier["archive"] + ".tmp"):
+            os.remove(next_file)
+            os.remove(earlier["archive"] + ".tmp")
+        else:
+            os.replace(next_file, printed_file)
+except OSError as error:
+    print(f"iii-fx-coverage: snapshot failed: cannot end the commit of an earlier summary: {error}",
+          file=sys.stderr)
+    sys.exit(3)
 # -i: a source file that is gone is left out of the JSON, with a warning on
 # stderr, and does not fail each later summary.
 subprocess.run([sys.executable, "-m", "coverage", "json", "--data-file", f"{state}/coverage.data",

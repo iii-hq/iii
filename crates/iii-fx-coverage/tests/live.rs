@@ -61,14 +61,24 @@ struct Run {
 impl Run {
     /// A run of the fixture worker `name`.
     fn new(name: &'static str) -> Self {
-        let run = Self::empty(name);
+        Self::new_in(name, ".tmp")
+    }
+
+    /// A run of the fixture worker `name`, in a folder whose name starts
+    /// with `prefix`.
+    fn new_in(name: &'static str, prefix: &str) -> Self {
+        let run = Self::empty_in(name, prefix);
         copy_dir(&fixtures().join(name).join("worker"), &run.path("work"));
         run
     }
 
     /// A run with an empty worker folder.
     fn empty(name: &'static str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::empty_in(name, ".tmp")
+    }
+
+    fn empty_in(name: &'static str, prefix: &str) -> Self {
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
         fs::create_dir_all(dir.path().join("work")).unwrap();
         fs::create_dir_all(dir.path().join("state")).unwrap();
         Run { name, dir }
@@ -407,7 +417,20 @@ fn lines_with(file: &Path, text: &str) -> Vec<u32> {
 #[test]
 #[ignore = "needs node on PATH"]
 fn v8_lines_of_each_call() {
-    let run = Run::new("v8");
+    v8_lines_of_each_call_in(".tmp");
+}
+
+/// The same run in a folder with a space, quotes and `$` in its name: node
+/// reads the preload path of `NODE_OPTIONS` as one word. (No `\`: node puts
+/// a `/` for it in the URL of a script.)
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_lines_of_each_call_in_an_odd_folder() {
+    v8_lines_of_each_call_in("fx run 'q\" $x ");
+}
+
+fn v8_lines_of_each_call_in(prefix: &str) {
+    let run = Run::new_in("v8", prefix);
     run.prepare(Tool::V8);
     let mut node = Command::new("node");
     node.arg("main.js");
@@ -812,6 +835,36 @@ fn v8_summary_drops_its_temp_archive_last() {
     assert!(ok, "{output}");
     assert_eq!(summary_json(&output).last["x.js"], [1, 2], "lost");
     assert!(!temp.exists() && !next_file.exists());
+
+    // The look for the temp archive fails, but not with "no such file": the
+    // summary fails, and keeps the `.next` state.
+    let (next, temp) = odd_next(
+        &run,
+        &next_file,
+        serde_json::json!({ "files": {}, "consumed": [] }),
+    );
+    let (ok, output) = v8_summary(&run);
+    assert!(!ok && output.contains("cannot end the commit"), "{output}");
+    assert_eq!(fs::read_to_string(&next_file).unwrap(), next);
+    fs::remove_file(temp.parent().unwrap()).unwrap();
+    fs::create_dir(temp.parent().unwrap()).unwrap();
+    fs::write(&temp, "").unwrap();
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    assert!(!temp.exists() && !next_file.exists());
+}
+
+/// Writes a `.next` state whose archive is under a file, not a folder: a
+/// look for its temp archive fails with "not a folder". Returns the text of
+/// the state and the path of its temp archive.
+fn odd_next(run: &Run, next_file: &Path, mut state: serde_json::Value) -> (String, PathBuf) {
+    let file = run.path("state/a-file");
+    fs::write(&file, "").unwrap();
+    let archive = file.join("x.json");
+    state["archive"] = archive.display().to_string().into();
+    let text = state.to_string();
+    fs::write(next_file, &text).unwrap();
+    (text, file.join("x.json.tmp"))
 }
 
 /// The worker writes a new text at the path of a file that has marks: the
@@ -1174,8 +1227,11 @@ fn coverage_py_summary_drops_its_temp_archive_last() {
     fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nexec {} -c \"$HOOK\" \"$@\"\n",
-            venv.join("bin/python").display()
+            "#!/bin/sh\nexec '{}' -c \"$HOOK\" \"$@\"\n",
+            venv.join("bin/python")
+                .display()
+                .to_string()
+                .replace('\'', "'\\''")
         ),
     )
     .unwrap();
@@ -1223,6 +1279,19 @@ fn coverage_py_summary_drops_its_temp_archive_last() {
         "lost: {:?}",
         snapshot.last
     );
+
+    // The look for the temp archive fails, but not with "no such file": the
+    // snapshot fails, and the `.next` state stays.
+    let (next, temp) = odd_next(&run, &next_file, serde_json::json!({ "printed": [] }));
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(!ok && output.contains("cannot end the commit"), "{output}");
+    assert_eq!(fs::read_to_string(&next_file).unwrap(), next);
+    fs::remove_file(temp.parent().unwrap()).unwrap();
+    fs::create_dir(temp.parent().unwrap()).unwrap();
+    fs::write(&temp, "").unwrap();
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    assert!(!temp.exists() && !next_file.exists());
 }
 
 /// The read of an archive is cut, as an exec output at its cap: `add` gives

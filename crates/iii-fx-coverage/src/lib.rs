@@ -63,8 +63,10 @@
 //!   there, the archive is not out, and both go (the same data is read
 //!   again); else the archive is out, and the commit ends (the data is not
 //!   given twice). A summary that cannot put out its archive fails, and
-//!   removes the two. The temp file of the archive always goes last: while
-//!   the `.next` file stays, it stays too.
+//!   removes the two. In a rollback, the temp file of the archive goes last:
+//!   while the `.next` file stays, it stays too. (On success, it is renamed
+//!   to the archive before the `.next` file is committed.) A lookup error
+//!   other than "no such file" stops the summary and keeps the `.next` file.
 //! - A Go or LLVM snapshot moves the raw files into a stage folder, then
 //!   archives that folder: a file that a worker writes after the move (Go and
 //!   LLVM write at exit too) stays for the next snapshot. A stage folder whose
@@ -81,6 +83,13 @@
 //! exec, read an archive in parts of [`READ_CHUNK`] bytes ([`read_commands`],
 //! [`decode_read`]). The summary JSON of V8 or coverage.py can pass 1 MiB too
 //! (each line that did not run has its text), so it is an archive as well.
+//!
+//! The paths: `state` and `root` can hold spaces, quotes and `$`. The
+//! commands put them in single quotes, and `NODE_OPTIONS` in double quotes
+//! with escapes. They hold no newline. The `root` of a JS worker holds no
+//! `\`: node puts a `/` for it in the URL of a script. The `state` of a Rust
+//! worker holds no `%`: `LLVM_PROFILE_FILE` reads `%p`, `%h` and the like as
+//! patterns.
 //!
 //! Known limits:
 //!

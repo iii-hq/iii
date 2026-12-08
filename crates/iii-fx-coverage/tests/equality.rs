@@ -160,12 +160,29 @@ fn the_vm_side_is_the_one_of_validate_py() {
             expected["files"],
             "{tool}"
         );
-        assert_eq!(prepare_command(state), expected["prepare"], "{tool}");
+        // The same folders and env; each path of the command in single
+        // quotes, and the path of NODE_OPTIONS in double quotes.
+        let theirs = expected["prepare"].as_str().unwrap();
+        let folders: Vec<String> = theirs
+            .strip_prefix("mkdir -p ")
+            .unwrap()
+            .split(' ')
+            .map(|folder| format!("'{folder}'"))
+            .collect();
         assert_eq!(
-            serde_json::to_value(env).unwrap(),
-            expected["env"],
+            prepare_command(state),
+            format!("mkdir -p {}", folders.join(" ")),
             "{tool}"
         );
+        let mut theirs = expected["env"].clone();
+        for pair in theirs.as_array_mut().unwrap() {
+            if pair[0] == "NODE_OPTIONS" {
+                let value = pair[1].as_str().unwrap();
+                let path = value.strip_prefix("--require ").unwrap();
+                pair[1] = format!("--require \"{path}\"").into();
+            }
+        }
+        assert_eq!(serde_json::to_value(env).unwrap(), theirs, "{tool}");
         match (install_command(tool), expected["install"].as_str()) {
             (None, None) => {}
             (Some(mine), Some(theirs)) => {

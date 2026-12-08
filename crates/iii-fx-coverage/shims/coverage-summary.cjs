@@ -14,18 +14,28 @@ function fail(why) {
 // out (no temp file), its commit ends here; else both go, and the same reports
 // are read again. The temp file says that the archive is not out: it goes
 // last, and stays while the `.next` state stays.
-if (fs.existsSync(nextFile)) {
+// Only "no such file" is a no: any other error stops the summary.
+function isThere(file) {
   try {
+    fs.statSync(file)
+    return true
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+try {
+  if (isThere(nextFile)) {
     const earlier = JSON.parse(fs.readFileSync(nextFile, 'utf8'))
-    if (fs.existsSync(`${earlier.archive}.tmp`)) {
+    if (isThere(`${earlier.archive}.tmp`)) {
       fs.rmSync(nextFile)
       fs.rmSync(`${earlier.archive}.tmp`, { force: true })
     } else {
       fs.renameSync(nextFile, stateFile)
     }
-  } catch (error) {
-    fail(`cannot end the commit of an earlier summary: ${error.message}`)
   }
+} catch (error) {
+  fail(`cannot end the commit of an earlier summary: ${error.message}`)
 }
 
 // The state: for each file, `text`, the text that its marks are of, and
