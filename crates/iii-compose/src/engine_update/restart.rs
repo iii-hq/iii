@@ -610,6 +610,8 @@ fn start_guard(paths: &Paths, record: &Record) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
     #[test]
     fn an_install_replaces_the_file_in_place_and_leaves_nothing_beside_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -637,6 +639,8 @@ mod tests {
         }
     }
 
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
     #[test]
     fn a_rollback_puts_back_the_binary_the_file_and_the_lock_it_found() {
         let project = tempfile::tempdir().unwrap();

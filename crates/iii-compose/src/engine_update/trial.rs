@@ -1559,6 +1559,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(project.path().join(".iii"));
     }
 
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
     #[test]
     fn a_damaged_record_puts_the_saved_files_back_and_ends_the_update() {
         let project = tempfile::tempdir().unwrap();
@@ -1723,6 +1725,8 @@ mod tests {
 
     /// A stop that reached the record as the old daemon `exec`ed into the new binary (the same
     /// pid): the new binary puts the old files back, ends the update, and serves nothing.
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
     #[test]
     fn a_stop_that_reached_only_the_record_ends_the_update_on_the_next_binary() {
         let project = tempfile::tempdir().unwrap();
@@ -1904,6 +1908,8 @@ mod tests {
         }
     }
 
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
     #[test]
     fn a_recorded_stop_ends_the_update_on_any_start_without_serving() {
         let this = current_version();
@@ -1997,6 +2003,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
     #[test]
     fn a_binary_left_unrestored_is_put_back_by_the_next_start() {
         // Writable now: the old binary goes back at the daemon's path, which starts.

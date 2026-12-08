@@ -408,6 +408,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
     #[test]
     fn package_managers_and_read_only_paths_keep_their_own_updates() {
         let brew = Management::classify(
@@ -441,6 +443,19 @@ mod tests {
         assert_eq!(root.manual_command, None, "a custom path has no command");
     }
 
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_every_engine_update_before_it_touches_a_file() {
+        let management =
+            Management::classify(Some(r"C:\Users\u\tools\iii.exe".into()), true, |_| true);
+        assert_eq!(
+            management.unmanaged.as_deref(),
+            Some("Updating the engine from here isn't supported on Windows yet.")
+        );
+    }
+
     #[test]
     fn a_daemon_running_from_the_updates_backup_is_not_managed() {
         let saved = record::Paths::in_dir(Path::new("/home/u/project/.iii/compose")).old_binary();
@@ -457,6 +472,8 @@ mod tests {
         )));
     }
 
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
     #[test]
     fn a_writable_binary_of_a_managed_engine_is_updated_here() {
         let custom = Management::classify(Some("/home/u/tools/iii".into()), true, |path| {

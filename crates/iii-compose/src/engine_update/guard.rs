@@ -789,6 +789,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows refuses every engine update before it touches a file.
+    #[cfg(unix)]
     #[test]
     fn only_a_compose_state_record_is_guarded() {
         assert!(guarded_paths(Path::new("relative/engine-update.json")).is_err());
