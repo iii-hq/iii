@@ -356,7 +356,8 @@ pub struct Plan {
     pub source: Option<Obj>,
     /// The `build` of the manifest of the target: the build that the check ran.
     pub build: Option<Obj>,
-    /// Warnings of the source of the target (a local path dependency).
+    /// Warnings of the source of the target: a local path dependency, a file
+    /// of the library older than the interface of a called worker.
     pub warnings: Vec<String>,
 }
 
