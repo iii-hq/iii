@@ -15,7 +15,7 @@ use regex::Regex;
 
 use super::{BindingsCache, Key, Lang, TypeDefinition, bound};
 use crate::Bindings;
-use crate::tree::{N, last_part, starts_lower, starts_upper, strip, text, unquote};
+use crate::tree::{N, last_part, starts_lower, starts_upper, strip, text, unquote, within};
 use crate::value::{dict_set, effect_field, value_of};
 
 /// The crate of the library of `fx::generate`.
@@ -470,24 +470,30 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
                     .and_then(|inner| inner.field("function"));
             }
             let with_client = vec!["with_client".to_string()];
-            let starts = value.is_some_and(|v| {
+            let starts = value.filter(|v| {
                 v.is(&["identifier", "scoped_identifier"])
-                    && !shadowed(v)
-                    && paths_of(v).contains(&Some(with_client.clone()))
+                    && paths_of(*v).contains(&Some(with_client.clone()))
             });
-            if starts && let Some(id) = bound(bindings, &methods) {
+            // The scopes are read for a call of the library only.
+            if let Some(v) = starts
+                && let Some(id) = bound(bindings, &methods)
+                && !shadowed(v)
+            {
                 out.push((node, id));
             }
             continue;
         }
-        if !function.is(&["identifier", "scoped_identifier"]) || shadowed(function) {
+        if !function.is(&["identifier", "scoped_identifier"]) {
             continue;
         }
-        for path in paths_of(function).into_iter().flatten() {
-            if let Some(id) = bound(bindings, &path) {
-                out.push((node, id));
-                break;
-            }
+        let id = paths_of(function)
+            .into_iter()
+            .flatten()
+            .find_map(|path| bound(bindings, &path));
+        if let Some(id) = id
+            && !shadowed(function)
+        {
+            out.push((node, id));
         }
     }
     out
@@ -502,6 +508,7 @@ fn shadowed(function: N) -> bool {
     }
     let name = function.text();
     let at = function.start();
+    let inside = |node: Option<N>| node.is_some_and(|node| within(function, node));
     let mut part = function.parent();
     while let Some(scope) = part {
         let mut local = Vec::new();
@@ -516,13 +523,23 @@ fn shadowed(function: N) -> bool {
                 }
             }
             "closure_expression" => pattern_names(scope.field("parameters"), &mut local),
-            "for_expression" => pattern_names(scope.field("pattern"), &mut local),
+            // The pattern of `for` is in its body only: not in the value it reads.
+            "for_expression" if inside(scope.field("body")) => {
+                pattern_names(scope.field("pattern"), &mut local);
+            }
             "match_arm" => pattern_names(scope.field("pattern"), &mut local),
+            // The patterns of `if let` are in its block and in the conditions
+            // after them, not in `else`.
             "if_expression" | "while_expression" => {
+                let in_block = inside(scope.field("consequence").or(scope.field("body")));
                 let mut todo: Vec<N> = scope.field("condition").into_iter().collect();
                 while let Some(n) = todo.pop() {
                     match n.kind() {
-                        "let_condition" => pattern_names(n.field("pattern"), &mut local),
+                        "let_condition"
+                            if in_block || n.end() <= at && inside(scope.field("condition")) =>
+                        {
+                            pattern_names(n.field("pattern"), &mut local);
+                        }
                         "let_chain" => todo.extend(n.named()),
                         _ => {}
                     }

@@ -147,13 +147,13 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if node.kind() != "call_expression" {
             continue;
         }
-        // A local name hides the package: `func f(state *Local) { state.Set(..) }`.
-        if head(node).is_some_and(|head| shadowed(head, &head.text())) {
-            continue;
-        }
-        if let Some(id) = demo_call(node, bindings, &packages, dot)
+        let Some(id) = demo_call(node, bindings, &packages, dot)
             .or_else(|| library_call(node, &library, &library_dot))
-        {
+        else {
+            continue;
+        };
+        // A local name hides the package: `func f(state *Local) { state.Set(..) }`.
+        if !head(node).is_some_and(|head| shadowed(head, &head.text())) {
             out.push((node, id));
         }
     }
@@ -176,8 +176,8 @@ fn head(call: N) -> Option<N> {
 }
 
 /// A scope around `node` declares `name` before it: a parameter, a
-/// receiver, a named result, `:=`, `var`, `const`, a variable of `for`,
-/// `range`, `select` or a type switch.
+/// receiver, a named result, `:=`, `var`, `const`, `type`, a variable of
+/// `for`, `range`, `select` or a type switch.
 fn shadowed(node: N, name: &str) -> bool {
     let at = node.start();
     let mut part = node.parent();
@@ -218,9 +218,10 @@ fn declared(node: N, out: &mut Vec<String>) {
                 declared(initializer, out);
             }
         }
-        "var_declaration" | "const_declaration" | "var_spec_list" => {
+        // `type state = Local`: `state.Set(&l, ctx, x)` is a method expression.
+        "var_declaration" | "const_declaration" | "var_spec_list" | "type_declaration" => {
             for spec in node.named() {
-                if spec.is(&["var_spec", "const_spec"]) {
+                if spec.is(&["var_spec", "const_spec", "type_spec", "type_alias"]) {
                     out.extend(spec.fields("name").into_iter().map(N::text));
                 } else {
                     declared(spec, out);

@@ -14,7 +14,7 @@ use regex::Regex;
 
 use super::{Lang, TypeDefinition, bound};
 use crate::Bindings;
-use crate::tree::{N, strip_chars, text, unquote};
+use crate::tree::{N, strip_chars, text, unquote, within};
 use crate::value::{effect_kind, value_of};
 
 /// The package of the library of `fx::generate`.
@@ -150,13 +150,14 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         {
             // The chain starts at a call. `withClient(other)` gives the bindings with one client.
             let (maker, made) = chain(p.field("function"));
-            let known = maker
-                .filter(|m| m.kind() == "identifier" && !shadowed(*m, &m.text()))
-                .and_then(|m| names.get(&m.text()));
-            if let Some(known) = known {
+            let maker = maker.filter(|m| m.kind() == "identifier");
+            if let Some(m) = maker
+                && let Some(known) = names.get(&m.text())
+            {
                 let path: Vec<String> = known.iter().chain(&made).cloned().collect();
                 if path == ["withClient"]
                     && let Some(id) = bound(bindings, &members)
+                    && !shadowed(m, &m.text())
                 {
                     out.push((node, id));
                 }
@@ -172,11 +173,11 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         let Some(prefix) = names.get(&start.text()) else {
             continue;
         };
-        if shadowed(start, &start.text()) {
-            continue;
-        }
         let path: Vec<String> = prefix.iter().chain(&members).cloned().collect();
-        if let Some(id) = bound(bindings, &path) {
+        // The scopes are read for a call of the library only.
+        if let Some(id) = bound(bindings, &path)
+            && !shadowed(start, &start.text())
+        {
             out.push((node, id));
         }
     }
@@ -204,11 +205,22 @@ fn shadowed(node: N, name: &str) -> bool {
         for child in scope.named() {
             declared(child, &mut local);
         }
+        // The name of a function or class expression is its own, inside it.
+        if scope.is(&[
+            "function_expression",
+            "function",
+            "generator_function",
+            "class",
+        ]) {
+            local.push(text(scope.field("name")));
+        }
         if scope.is(&FUNCTIONS) {
             pattern_names(scope.field("parameters"), &mut local);
             pattern_names(scope.field("parameter"), &mut local);
-            // `var` belongs to the function, in any block of it.
-            let mut todo: Vec<N> = scope.field("body").into_iter().collect();
+            // `var` belongs to the function, in any block of its body. A default
+            // value of a parameter does not see it.
+            let body = scope.field("body").filter(|body| within(node, *body));
+            let mut todo: Vec<N> = body.into_iter().collect();
             while let Some(n) = todo.pop() {
                 if n.kind() == "variable_declaration" {
                     declared(n, &mut local);
@@ -318,9 +330,13 @@ fn escape(sequence: &str) -> Option<Vec<u16>> {
     let first = chars.next()?;
     let rest = chars.as_str();
     match first {
+        // `\u{D835}\u{DCB3}` is two units, as `\uD835\uDCB3`.
         'u' if rest.starts_with('{') => {
             let code = hex(rest.strip_prefix('{')?.strip_suffix('}')?)?;
-            Some(char::from_u32(code)?.encode_utf16(&mut [0; 2]).to_vec())
+            match unit(code) {
+                Some(unit) => Some(unit),
+                None => Some(char::from_u32(code)?.encode_utf16(&mut [0; 2]).to_vec()),
+            }
         }
         'u' | 'x' => unit(hex(rest)?),
         'n' => unit(0x0a),

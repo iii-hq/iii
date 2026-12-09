@@ -208,7 +208,9 @@ fn javascript_a_key_in_brackets_is_a_string_with_its_escapes() {
              await state['s' + 'et']({})\n\
              await state['s\\uD800et']({})\n\
              await state['\\u{1D4B3}']({})\n\
-             await state['\\uD835\\uDCB3']({})\n",
+             await state['\\uD835\\uDCB3']({})\n\
+             await state['\\u{D835}\\u{DCB3}']({})\n\
+             await state['\\u{D835}']({})\n",
         )],
     );
     let mut bindings = javascript();
@@ -230,6 +232,7 @@ fn javascript_a_key_in_brackets_is_a_string_with_its_escapes() {
             row(6, "state::list_keys", "state['l\\\nistKeys']"),
             row(12, "state::𝒳", "state['\\u{1D4B3}']"),
             row(13, "state::𝒳", "state['\\uD835\\uDCB3']"),
+            row(14, "state::𝒳", "state['\\u{D835}\\u{DCB3}']"),
         ]
     );
 }
@@ -270,6 +273,29 @@ fn javascript_a_local_name_hides_the_import_in_its_scope() {
             row(16, "state::set", "state.set"),
             row(17, "state::set", "state.set"),
             row(18, "state::set", "withClient(c).state.set"),
+        ]
+    );
+}
+
+#[test]
+fn javascript_a_function_expression_name_and_parameter_defaults() {
+    let folder = worker(
+        "js-expressions",
+        &[(
+            "worker.ts",
+            "import { state } from 'worker-clients'\n\
+             const f = function state() { return state.set({}) }\n\
+             const g = class state { m() { return state.set({}) } }\n\
+             function h(x = state.set({})) { var state = 1; return state.set({}) }\n\
+             const k = function other() { return state.set({}) }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&javascript())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(4, "state::set", "state.set"),
+            row(5, "state::set", "state.set"),
         ]
     );
 }
@@ -821,7 +847,12 @@ fn rust_a_local_name_hides_a_function_of_a_use() {
              async fn k() { let state = 1; state::set(input).await; }\n\
              async fn l() { match x { Some(a) if set => set(input).await, _ => {} } }\n\
              async fn m() { { let set = 1; } set(input).await; }\n\
-             async fn n() { with_client(&c).state().set(input).await; }\n",
+             async fn n() { with_client(&c).state().set(input).await; }\n\
+             async fn o() { for set in std::iter::once(set(input).await) { let _ = set; } }\n\
+             async fn p() { if let Some(set) = local { f(set); } else { set(input).await; } }\n\
+             async fn q() { if let Some(set) = local && set(input) { } }\n\
+             async fn r() { if set(input).await && let Some(set) = local { } }\n\
+             async fn s() { while let Some(set) = local { set(input).await; } }\n",
         )],
     );
     let found = scan(&folder, Some(&rust())).expect("the scan");
@@ -833,6 +864,9 @@ fn rust_a_local_name_hides_a_function_of_a_use() {
             row(20, "state::set", "set"),
             row(21, "state::set", "set"),
             row(22, "state::set", "with_client(&c).state().set"),
+            row(23, "state::set", "set"),
+            row(24, "state::set", "set"),
+            row(26, "state::set", "set"),
         ]
     );
 }
@@ -1013,7 +1047,10 @@ fn go_a_local_name_hides_the_package_in_its_scope() {
              func l() { if x { state := 1; _ = state }; state.Set(ctx, input) }\n\
              func m() { for _, state = range all { state.Set(ctx, input) } }\n\
              func n() { state.Set(ctx, input) }\n\
-             func o(state *Local) { state.With(c).Set(ctx, input) }\n",
+             func o(state *Local) { state.With(c).Set(ctx, input) }\n\
+             func p() { type state = Local; state.Set(&l, ctx, input) }\n\
+             func q() { type state Local; state.Set(&l, ctx, input) }\n\
+             func r() { state.Set(ctx, input); type state = Local }\n",
         )],
     );
     let found = scan(&folder, Some(&go())).expect("the scan");
@@ -1024,6 +1061,7 @@ fn go_a_local_name_hides_the_package_in_its_scope() {
             row(20, "state::set", "state.Set"),
             row(21, "state::set", "state.Set"),
             row(22, "state::set", "state.Set"),
+            row(26, "state::set", "state.Set"),
         ]
     );
 }
