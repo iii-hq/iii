@@ -576,10 +576,14 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
     // Two: an error, and nothing changes.
     fs::write(manifest("b"), cargo_toml("iii-sdk = \"=0.27.1-alpha.1\"\n")).expect("write");
     let error = run_err(&project, "rust", &[]);
+    // The path as TOML writes it: a literal string when it has a `\`.
+    let canonical = fs::canonicalize(project.join("sdk")).expect("canonical");
+    let quoted = toml::Value::String(canonical.to_string_lossy().into_owned()).to_string();
     assert_eq!(
         error.to_string(),
-        "`a` takes iii-sdk { path = \"../../sdk\" } and `b` takes { version = \"=0.27.1-alpha.1\" }: the Rust library takes the SDK of the Rust workers, and they must take one. Give them the same requirement."
-            .replace("../../sdk", &fs::canonicalize(project.join("sdk")).expect("canonical").to_string_lossy())
+        format!(
+            "`a` takes iii-sdk {{ path = {quoted} }} and `b` takes {{ version = \"=0.27.1-alpha.1\" }}: the Rust library takes the SDK of the Rust workers, and they must take one. Give them the same requirement."
+        )
     );
     assert_eq!(sdk(), "iii-sdk = { path = \"../../sdk\" }");
 
