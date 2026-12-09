@@ -70,6 +70,7 @@ A complete, runnable version is in the [`iii-example`](../iii-example) module.
 | Observer hooks | `OnObserverAddedFor`, `OnObserverRemovedFor`, `OnObservationMatchFor`, `OnObservationDeliverFor` | Change what observing a function this worker hosts means |
 | Call through an observer | `client.Call(ctx, iii.CallRequest{Observer: obs, Payload: payload})` | Run an observer's target from a deliver hook |
 | Current invocation | `iii.InvocationFromContext(ctx)` | The invocation the running handler serves (caller, activation) |
+| Current client | `iii.CurrentClient(ctx)` | The client of the handler of ctx, else the only client of the process |
 | Stream bytes to a function | `iii.InputStreamFromReader(r)`, `iii.InputStreamFromBytes(b)` in a payload or result | The other side reads them as an `*iii.InputStream` |
 | Take a function's bytes | `iii.OutputStreamToWriter(w)` in a payload | The function writes an `*iii.OutputStream`; the call returns once `w` got the whole stream |
 | Pipe | `client.Pipe(ctx)` | Both ends of an engine pipe, for the cases a stream value does not cover |

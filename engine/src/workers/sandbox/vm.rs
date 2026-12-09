@@ -18,12 +18,13 @@ use std::{sync::Arc, time::Duration};
 use axum::body::Bytes;
 use iii_sandbox_contract::{
     self as contract, ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, CONTRACT_MAJOR,
-    FEATURE_BINARY, FEATURE_BUILD, FEATURE_LEASE, FEATURE_LOGS_FROM_END, FEATURE_SCOPED_AUTH,
-    LogRecord, LogStream, SandboxBuildRequest, SandboxBuildResponse, SandboxErrorCode,
-    SandboxStartRequest, SandboxStartResponse, State, WORKER_BUILD, WORKER_LOGS, WORKER_START,
-    WORKER_STATUS, WORKER_STOP, WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse,
-    WorkerLogsRequest, WorkerLogsResponse, WorkerSource, WorkerStartRequest, WorkerStartResponse,
-    WorkerStatus, WorkerStatusRequest, WorkerStopRequest, adapter_function_id, code_of,
+    FEATURE_BINARY, FEATURE_BUILD, FEATURE_LEASE, FEATURE_LOGS_FROM_END, FEATURE_MOUNTS,
+    FEATURE_SCOPED_AUTH, LogRecord, LogStream, SandboxBuildRequest, SandboxBuildResponse,
+    SandboxErrorCode, SandboxStartRequest, SandboxStartResponse, State, WORKER_BUILD, WORKER_LOGS,
+    WORKER_START, WORKER_STATUS, WORKER_STOP, WorkerBuildRef, WorkerBuildRequest,
+    WorkerBuildResponse, WorkerLogsRequest, WorkerLogsResponse, WorkerMount, WorkerSource,
+    WorkerStartRequest, WorkerStartResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest,
+    adapter_function_id, code_of, validate_mounts,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -70,6 +71,8 @@ pub const INVALID_REQUEST: &str = "SANDBOX_INVALID_REQUEST";
 pub const BUILD_UNSUPPORTED: &str = "SANDBOX_BUILD_UNSUPPORTED";
 /// The adapter lacks `worker.binary`, which a binary package or a base image override needs.
 pub const BINARY_UNSUPPORTED: &str = "SANDBOX_BINARY_UNSUPPORTED";
+/// The request has `mounts`, and the adapter lacks `worker.mounts`.
+pub const MOUNTS_UNSUPPORTED: &str = "SANDBOX_MOUNTS_UNSUPPORTED";
 /// The adapter implements another major version of the sandbox contract.
 pub const CONTRACT_UNSUPPORTED: &str = "SANDBOX_CONTRACT_UNSUPPORTED";
 /// The adapter was not reached, or did not answer as it should.
@@ -96,6 +99,11 @@ fn parse<T: DeserializeOwned>(input: Value) -> Result<T, ErrorBody> {
             format!("the request does not read: {error}"),
         )
     })
+}
+
+/// The contract's rules for `mounts`, checked before any call to the adapter.
+fn check_mounts(mounts: &[WorkerMount]) -> Result<(), ErrorBody> {
+    validate_mounts(mounts).map_err(|error| failure(INVALID_REQUEST, error))
 }
 
 fn reply(value: impl Serialize) -> Result<Value, ErrorBody> {
@@ -214,8 +222,14 @@ impl Adapter<'_> {
 
     /// Refuses an adapter that cannot drive a container's VM: another contract major, one
     /// without the features of [`REQUIRED_FEATURES`], or, for a binary package or a base image
-    /// override (`binary`), one without `worker.binary`.
-    fn check(&self, info: &AdapterInfo, binary: bool) -> Result<(), ErrorBody> {
+    /// override (`binary`), one without `worker.binary`, and, for a request with `mounts`, one
+    /// without `worker.mounts`.
+    fn check(
+        &self,
+        info: &AdapterInfo,
+        binary: bool,
+        mounts: &[WorkerMount],
+    ) -> Result<(), ErrorBody> {
         let (adapter, version) = (self.name, &info.adapter_version);
         if info.contract.major != CONTRACT_MAJOR {
             return Err(failure(
@@ -256,6 +270,20 @@ impl Adapter<'_> {
                     "{adapter} {version} does not support {FEATURE_BINARY}, which a binary \
                      package or a runtime.base_image override needs from sandbox contract 1.4. \
                      {UPDATE_HINT}"
+                ),
+            ));
+        }
+        if !mounts.is_empty() && !info.supports(FEATURE_MOUNTS) {
+            let folders: Vec<String> = mounts
+                .iter()
+                .map(|mount| format!("{} at {}", mount.host_path, mount.guest_path))
+                .collect();
+            return Err(failure(
+                MOUNTS_UNSUPPORTED,
+                format!(
+                    "{adapter} {version} does not support {FEATURE_MOUNTS}, which the VM needs \
+                     from sandbox contract 1.6 to mount {}. {UPDATE_HINT}",
+                    folders.join(", ")
                 ),
             ));
         }
@@ -455,6 +483,7 @@ impl Drop for Capture {
 /// build and keeps the previous image.
 pub async fn build(engine: &Engine, input: Value) -> Result<Value, ErrorBody> {
     let request: SandboxBuildRequest = parse(input)?;
+    check_mounts(&request.mounts)?;
     let sinks = Sinks::open(engine, request.stdout.as_ref(), request.stderr.as_ref()).await?;
     let adapter = Adapter {
         engine,
@@ -489,7 +518,7 @@ pub async fn build(engine: &Engine, input: Value) -> Result<Value, ErrorBody> {
     };
     let binary =
         matches!(request.source, WorkerSource::Binary { .. }) || request.base_image.is_some();
-    adapter.check(&info, binary)?;
+    adapter.check(&info, binary, &request.mounts)?;
     // A binary's executable is found, not declared: the build says which one the guest runs.
     if let WorkerSource::Binary {
         package,
@@ -520,6 +549,7 @@ pub async fn build(engine: &Engine, input: Value) -> Result<Value, ErrorBody> {
         env: request.env.clone(),
         logs,
         base_image: request.base_image.clone(),
+        mounts: request.mounts.clone(),
     };
     let budget = deadline.map_or(NO_LIMIT, |deadline| {
         deadline.saturating_duration_since(Instant::now()) + CALL_TIMEOUT
@@ -659,6 +689,7 @@ impl Follow {
 /// lines to the sinks, and stays with the VM until it exits or the caller leaves, which stops it.
 pub async fn start(engine: &Engine, input: Value) -> Result<Value, ErrorBody> {
     let request: SandboxStartRequest = parse(input)?;
+    check_mounts(&request.mounts)?;
     let source = match (request.source.clone(), request.command.clone()) {
         (WorkerSource::Local { host_path, .. }, Some(command)) => WorkerSource::Local {
             host_path,
@@ -696,7 +727,11 @@ pub async fn start(engine: &Engine, input: Value) -> Result<Value, ErrorBody> {
         () = sinks.closed() => return reply(no_vm()),
         info = adapter.info() => info?,
     };
-    adapter.check(&info, matches!(source, WorkerSource::Binary { .. }))?;
+    adapter.check(
+        &info,
+        matches!(source, WorkerSource::Binary { .. }),
+        &request.mounts,
+    )?;
 
     // The build is the guest's whole root: no `worker::prepare`, nothing installed at boot.
     let boot = WorkerStartRequest {
@@ -710,6 +745,7 @@ pub async fn start(engine: &Engine, input: Value) -> Result<Value, ErrorBody> {
             build_id: request.build_id.clone(),
             build_dir: request.build_dir.clone(),
         }),
+        mounts: request.mounts.clone(),
     };
     // A boot this call reattached to (S502) can be one an earlier call is stopping, because its
     // caller died: that end is not this call's, so it boots once more.

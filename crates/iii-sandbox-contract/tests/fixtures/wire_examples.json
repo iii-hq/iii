@@ -1,10 +1,10 @@
 {
-  "ContractVersion": { "major": 1, "minor": 5 },
+  "ContractVersion": { "major": 1, "minor": 6 },
   "AdapterInfoRequest": {},
   "AdapterInfo": {
     "adapter": "sandbox-libkrun",
     "adapter_version": "1.0.0",
-    "contract": { "major": 1, "minor": 5 },
+    "contract": { "major": 1, "minor": 6 },
     "features": [
       "worker.scoped_auth",
       "worker.lease",
@@ -12,17 +12,18 @@
       "worker.build",
       "worker.binary",
       "worker.prune",
-      "network.policy"
+      "network.policy",
+      "worker.mounts"
     ]
   },
   "RouterInfo": {
     "adapter": "sandbox-libkrun",
     "namespace": "sandbox-libkrun",
-    "contract": { "major": 1, "minor": 5 },
+    "contract": { "major": 1, "minor": 6 },
     "info": {
       "adapter": "sandbox-libkrun",
       "adapter_version": "1.0.0",
-      "contract": { "major": 1, "minor": 5 },
+      "contract": { "major": 1, "minor": 6 },
       "features": ["worker.scoped_auth"]
     }
   },
@@ -33,6 +34,22 @@
   },
   "WorkerPrepareResponse": {},
   "WorkerBuildRequest": {
+    "auth": "tok",
+    "state_key": "9f2c1e",
+    "worker_name": "my-binary",
+    "source": {
+      "kind": "binary",
+      "package": "my-binary",
+      "host_path": "/work/proj/.iii/workers/my-binary",
+      "executable": "my-binary"
+    },
+    "output_dir": "/work/proj/.iii/build/my-binary",
+    "env": { "A": "1" },
+    "logs": { "channel_id": "ch-2", "access_key": "key", "direction": "write" },
+    "base_image": "docker.io/library/alpine:3.20",
+    "mounts": [{ "host_path": "/work/proj/worker-clients", "guest_path": "/worker-clients", "read_only": true }]
+  },
+  "WorkerBuildRequest@1.5": {
     "auth": "tok",
     "state_key": "9f2c1e",
     "worker_name": "my-binary",
@@ -72,8 +89,19 @@
     "source": { "kind": "local", "host_path": "/work/my-worker", "run_override": "node app.js" },
     "env": { "A": "1" },
     "engine_url": "ws://127.0.0.1:49134",
+    "build": { "build_id": "sha256:f684ef7fe150347066bd568ad8e769e3680be2a6fe68db0aea54e18251f57108", "build_dir": "/work/proj/.iii/build/my-bundle" },
+    "mounts": [{ "host_path": "/work/proj/worker-clients", "guest_path": "/worker-clients", "read_only": true }]
+  },
+  "WorkerStartRequest@1.5": {
+    "auth": "tok",
+    "state_key": "9f2c1e",
+    "worker_name": "my-bundle",
+    "source": { "kind": "local", "host_path": "/work/my-worker", "run_override": "node app.js" },
+    "env": { "A": "1" },
+    "engine_url": "ws://127.0.0.1:49134",
     "build": { "build_id": "sha256:f684ef7fe150347066bd568ad8e769e3680be2a6fe68db0aea54e18251f57108", "build_dir": "/work/proj/.iii/build/my-bundle" }
   },
+  "WorkerMount": { "host_path": "/work/proj/worker-clients", "guest_path": "/worker-clients", "read_only": true },
   "WorkerBuildRef": { "build_id": "sha256:f684ef7fe150347066bd568ad8e769e3680be2a6fe68db0aea54e18251f57108", "build_dir": "/work/proj/.iii/build/my-bundle" },
   "WorkerSource": { "kind": "bundle", "package": "my-bundle", "host_path": "/work/proj/.iii/workers/my-bundle" },
   "WorkerStartResponse": { "vm_id": "vm-1", "instance": 3 },

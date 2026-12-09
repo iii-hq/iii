@@ -90,6 +90,120 @@ pub enum WorkerSource {
     },
 }
 
+/// A host folder the guest sees at `guest_path`. `worker::build` and `worker::start` take a list
+/// of them, which [`validate_mounts`] checks. Since contract 1.6
+/// ([`FEATURE_MOUNTS`](crate::FEATURE_MOUNTS)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerMount {
+    /// Absolute path of a folder on the adapter's host, with no `..` part. It must be under the
+    /// adapter's host roots.
+    pub host_path: String,
+    /// Absolute path in the guest, in plain form: no `.`, `..` or empty part, and no `/` at the
+    /// end.
+    pub guest_path: String,
+    /// `true`: the guest mounts the folder read-only. No default.
+    pub read_only: bool,
+}
+
+/// The guest folders a mount may not be at or under, besides `/` itself: the worker's own
+/// `/workspace` and the folders of the system. An adapter may refuse more, such as the folders
+/// it uses itself. Since contract 1.6.
+pub const RESERVED_GUEST_PATHS: [&str; 16] = [
+    "/workspace",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/proc",
+    "/run",
+    "/sbin",
+    "/sys",
+    "/tmp",
+    "/usr",
+    "/var",
+];
+
+/// Checks the `mounts` of a `worker::build` or `worker::start`, the same way for every adapter.
+/// An adapter refuses a list that fails with `S001`; the message names the item. A `host_path`
+/// outside its host roots is the adapter's own check (`S501`). Since contract 1.6.
+pub fn validate_mounts(mounts: &[WorkerMount]) -> Result<(), String> {
+    for (index, mount) in mounts.iter().enumerate() {
+        if !is_absolute_host_path(&mount.host_path) {
+            return Err(format!(
+                "mounts[{index}].host_path {:?} is not an absolute path with no \"..\" part",
+                mount.host_path
+            ));
+        }
+        let guest = mount.guest_path.as_str();
+        if guest == "/" {
+            return Err(format!(
+                "mounts[{index}].guest_path \"/\" would hide the guest's whole system"
+            ));
+        }
+        if !is_plain_guest_path(guest) {
+            return Err(format!(
+                "mounts[{index}].guest_path {guest:?} is not a plain absolute path: no \".\", \
+                 \"..\" or empty part, and no \"/\" at the end"
+            ));
+        }
+        if let Some(reserved) = RESERVED_GUEST_PATHS
+            .iter()
+            .find(|reserved| is_at_or_under(guest, reserved))
+        {
+            return Err(format!(
+                "mounts[{index}].guest_path {guest:?} is at or under {reserved:?}, which a mount \
+                 may not hide"
+            ));
+        }
+    }
+    // Sorted by parts, a path at or under another comes right after it (or after
+    // another path under it), so one pass over neighbours finds every overlap.
+    let mut parts: Vec<(Vec<&str>, usize)> = mounts
+        .iter()
+        .enumerate()
+        .map(|(index, mount)| (mount.guest_path.split('/').collect(), index))
+        .collect();
+    parts.sort();
+    for pair in parts.windows(2) {
+        let ((above, i), (below, j)) = (&pair[0], &pair[1]);
+        if below.starts_with(above) {
+            let (first, second) = ((*i).min(*j), (*i).max(*j));
+            return Err(format!(
+                "mounts[{first}].guest_path {:?} and mounts[{second}].guest_path {:?} \
+                 overlap: one is at or under the other",
+                mounts[first].guest_path, mounts[second].guest_path
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Absolute on the adapter's host, which need not be the caller's: a POSIX path, or an absolute
+/// path of this machine.
+fn is_absolute_host_path(path: &str) -> bool {
+    (path.starts_with('/') || std::path::Path::new(path).is_absolute())
+        && !path.contains('\0')
+        && !path.split(['/', '\\']).any(|part| part == "..")
+}
+
+fn is_plain_guest_path(path: &str) -> bool {
+    !path.contains('\0')
+        && path.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+        })
+}
+
+/// Part by part: `/library` is not under `/lib`. Both paths are plain.
+fn is_at_or_under(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Idempotent image and base-layer pull; long-running.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerPrepareRequest {
@@ -137,6 +251,12 @@ pub struct WorkerBuildRequest {
     /// [`FEATURE_BINARY`](crate::FEATURE_BINARY). Since contract 1.4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_image: Option<String>,
+    /// Host folders the build VM sees, so `scripts.setup` and `scripts.install` can read them.
+    /// The adapter refuses a list that breaks [`validate_mounts`] with `S001`. An older adapter
+    /// ignores the field, so a caller sends it only to one that announces
+    /// [`FEATURE_MOUNTS`](crate::FEATURE_MOUNTS). Empty: no field. Since contract 1.6.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<WorkerMount>,
 }
 
 /// Reply of `worker::build`, once the image is in place. Since contract 1.3.
@@ -183,6 +303,9 @@ pub struct WorkerStartRequest {
     /// Since contract 1.3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<WorkerBuildRef>,
+    /// Host folders the guest sees, as for [`WorkerBuildRequest::mounts`]. Since contract 1.6.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<WorkerMount>,
 }
 
 /// The build `worker::start` boots. The adapter compares `build_id` with `build_dir/image.id`
@@ -314,4 +437,154 @@ pub struct WorkerDestroyResponse {
     /// none. Since contract 1.4; an older adapter sends none, and keeps nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mount(host_path: &str, guest_path: &str) -> WorkerMount {
+        WorkerMount {
+            host_path: host_path.into(),
+            guest_path: guest_path.into(),
+            read_only: true,
+        }
+    }
+
+    fn refusal(mounts: &[WorkerMount]) -> String {
+        validate_mounts(mounts).expect_err("refused")
+    }
+
+    #[test]
+    fn the_worker_clients_mount_and_no_mounts_pass() {
+        assert_eq!(validate_mounts(&[]), Ok(()));
+        let clients = mount("/home/me/shop/worker-clients", "/worker-clients");
+        assert_eq!(validate_mounts(std::slice::from_ref(&clients)), Ok(()));
+        let data = WorkerMount {
+            read_only: false,
+            ..mount("/home/me/shop/data", "/data")
+        };
+        assert_eq!(validate_mounts(&[clients, data]), Ok(()));
+    }
+
+    #[test]
+    fn a_host_path_is_absolute_without_parent_parts() {
+        for host in [
+            "worker-clients",
+            "./worker-clients",
+            "",
+            "/p/../etc",
+            "/p/..",
+            "/p/a\0b",
+        ] {
+            let error = refusal(&[mount(host, "/worker-clients")]);
+            assert!(
+                error.starts_with("mounts[0].host_path"),
+                "{host:?}: {error}"
+            );
+        }
+        // A file name that starts with dots is a name.
+        assert_eq!(
+            validate_mounts(&[mount("/p/..cache", "/worker-clients")]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_guest_path_is_absolute_and_plain() {
+        for guest in [
+            "worker-clients",
+            "",
+            "/worker-clients/",
+            "//worker-clients",
+            "/a//b",
+            "/a/./b",
+            "/a/../workspace",
+            "/a\0b",
+        ] {
+            let error = refusal(&[mount("/p/w", guest)]);
+            assert!(
+                error.contains("not a plain absolute path"),
+                "{guest:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_root_the_workspace_and_system_folders_are_refused() {
+        assert!(refusal(&[mount("/p/w", "/")]).contains("whole system"));
+        for guest in [
+            "/workspace",
+            "/workspace/node_modules",
+            "/proc",
+            "/sys/fs",
+            "/dev",
+            "/etc",
+            "/usr/lib/node",
+            "/bin",
+            "/lib",
+            "/lib64",
+            "/tmp",
+            "/run/iii",
+            "/var/lib/iii",
+        ] {
+            let error = refusal(&[mount("/p/w", guest)]);
+            assert!(
+                error.contains("which a mount may not hide"),
+                "{guest}: {error}"
+            );
+        }
+        // Compared part by part, not as text.
+        for guest in ["/library", "/workspaces", "/etcetera", "/opt/lib"] {
+            assert_eq!(validate_mounts(&[mount("/p/w", guest)]), Ok(()), "{guest}");
+        }
+    }
+
+    #[test]
+    fn two_mounts_may_not_share_or_nest_a_guest_path() {
+        let same = refusal(&[mount("/p/a", "/data"), mount("/p/b", "/data")]);
+        assert_eq!(
+            same,
+            "mounts[0].guest_path \"/data\" and mounts[1].guest_path \"/data\" overlap: one is \
+             at or under the other"
+        );
+        // Nested, in either order.
+        for (first, second) in [("/data/cache", "/data"), ("/data", "/data/cache")] {
+            let nested = refusal(&[mount("/p/a", first), mount("/p/b", second)]);
+            assert!(nested.contains("overlap"), "{nested}");
+        }
+        // One host folder at two guest paths is no overlap.
+        assert_eq!(
+            validate_mounts(&[mount("/p/a", "/data"), mount("/p/a", "/data-copy")]),
+            Ok(())
+        );
+        // A path under another that is not its neighbour in sorted order.
+        let far = refusal(&[
+            mount("/p/a", "/data/z"),
+            mount("/p/b", "/data-x"),
+            mount("/p/c", "/data"),
+        ]);
+        assert_eq!(
+            far,
+            "mounts[0].guest_path \"/data/z\" and mounts[2].guest_path \"/data\" overlap: one \
+             is at or under the other"
+        );
+    }
+
+    #[test]
+    fn many_mounts_are_checked_in_one_sorted_pass() {
+        let mounts: Vec<WorkerMount> = (0..200_000)
+            .map(|n| mount("/p", &format!("/m{n:06}")))
+            .collect();
+        assert_eq!(validate_mounts(&mounts), Ok(()));
+    }
+
+    #[test]
+    fn the_error_names_the_item() {
+        let error = refusal(&[mount("/p/w", "/worker-clients"), mount("/p/w", "/etc/x")]);
+        assert!(
+            error.starts_with("mounts[1].guest_path \"/etc/x\""),
+            "{error}"
+        );
+    }
 }

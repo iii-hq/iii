@@ -48,7 +48,7 @@ pub mod errors {
 // types into the SDK, which the `compile_fail` doctests below deliberately
 // forbid. Hence the `internal` grouping is a no-op for Rust.
 
-pub use context::{InvocationCtx, current_invocation, scope};
+pub use context::{InvocationCtx, current_client, current_invocation, scope};
 pub use error::{Error, InvocationError};
 pub use hooks::{AddedHook, Call, DeliverHook, Keys, Match, RemovedHook};
 pub use iii::TelemetryOptions;

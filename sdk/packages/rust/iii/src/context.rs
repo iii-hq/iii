@@ -18,11 +18,15 @@
 //! }));
 //! # }
 //! ```
+//!
+//! The frame also has the client that runs the handler: [`current_client`]
+//! gives it, so code called from a handler needs no client argument.
 
 use std::{future::Future, sync::Arc};
 
 use serde_json::Value;
 
+use crate::error::Error;
 use crate::iii::IIIClient;
 use crate::protocol::{Activation, Caller};
 use crate::streams::StreamGuard;
@@ -130,11 +134,47 @@ where
 }
 
 /// The client of the handler the calling task runs for.
-pub(crate) fn current_client() -> Option<IIIClient> {
+pub(crate) fn handler_client() -> Option<IIIClient> {
     CURRENT
         .try_with(|frame| frame.as_ref().and_then(|f| f.client.clone()))
         .ok()
         .flatten()
+}
+
+/// The client of the place where the caller runs:
+///
+/// 1. In a handler (and in a task spawned from it with [`scope`]): the client
+///    that runs the handler.
+/// 2. Out of a handler, when the process has one client: that client.
+/// 3. Else an error: the process has no client, or more than one and the SDK
+///    does not pick one. Pass the client to the call.
+///
+/// A client is of the process from the time it is made until its
+/// [`shutdown`](IIIClient::shutdown) or
+/// [`shutdown_async`](IIIClient::shutdown_async). The shutdown takes it out
+/// of step 2 only: a handler of it that still runs keeps it in step 1.
+///
+/// # Examples
+/// ```rust,no_run
+/// # use iii_sdk::{register_worker, InitOptions};
+/// let worker = register_worker("ws://localhost:49134", InitOptions::default());
+/// let same = iii_sdk::current_client().expect("one client in this process");
+/// assert_eq!(same.address(), worker.address());
+/// ```
+pub fn current_client() -> Result<IIIClient, Error> {
+    if let Some(client) = handler_client() {
+        return Ok(client);
+    }
+    let mut clients = IIIClient::of_process();
+    match clients.len() {
+        1 => Ok(clients.remove(0)),
+        0 => Err(Error::Runtime(
+            "this process has no iii client: call register_worker first".into(),
+        )),
+        count => Err(Error::Runtime(format!(
+            "this process has {count} iii clients and no handler runs here: pass the client to the call"
+        ))),
+    }
 }
 
 /// The stream guard of the invocation the calling task runs for.

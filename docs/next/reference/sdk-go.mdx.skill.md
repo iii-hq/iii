@@ -427,7 +427,7 @@ func (c *Client) Address() string
 
 Close shuts the client down at once: it stops the reconnect loop, gives buffered observe reports and telemetry a short, fixed time to go out (250ms for the reports, at most 10s for the telemetry flush), cancels all pending calls with ErrNotConnected, and drops the socket without a closing handshake. It does not send unregister frames (matching the reference SDKs). Use `Client.Shutdown` to wait for the flushes under a deadline of your own and close the socket gracefully.
 
-Close is idempotent and implements io.Closer; it always returns nil. Called while a Shutdown runs, it cuts that Shutdown short (as http.Server.Close does) and returns once it has finished.
+Close is idempotent and implements io.Closer; it always returns nil. Called while a Shutdown runs, it cuts that Shutdown short (as http.Server.Close does) and returns once it has finished. The client leaves the clients of the process: out of a handler, `CurrentClient` no longer gives it. A handler of it that still runs (or work given the handler's ctx) keeps it.
 
 **Signature**
 
@@ -942,7 +942,7 @@ func (c *Client) RegisterHTTPFunction(id string, invocation HTTPInvocationRef, o
 
 Shutdown shuts the client down gracefully, as the Node SDK's shutdown does, bounded by ctx like http.Server.Shutdown: it stops the reconnect loop, waits until the buffered observe reports and counters are written, stops the worker gauges, flushes and stops the telemetry exporters, cancels all pending calls with ErrNotConnected, and closes the socket with a normal-closure handshake.
 
-When ctx is done before those steps finish, the remaining work is cut short (the socket is closed at once, also when the engine never answers the close handshake) and ctx.Err() is returned; the client is shut down either way and nil means everything was delivered. A `Client.Close` called meanwhile cuts it short the same way, and Shutdown then returns context.Canceled. Like Close it does not send unregister frames. Shutdown is idempotent: a later Shutdown returns once the first shutdown has finished, or ctx.Err() if its own ctx ends first.
+When ctx is done before those steps finish, the remaining work is cut short (the socket is closed at once, also when the engine never answers the close handshake) and ctx.Err() is returned; the client is shut down either way and nil means everything was delivered. A `Client.Close` called meanwhile cuts it short the same way, and Shutdown then returns context.Canceled. Like Close it does not send unregister frames. Shutdown is idempotent: a later Shutdown returns once the first shutdown has finished, or ctx.Err() if its own ctx ends first. The client leaves the clients of the process, as with Close.
 
 **Signature**
 
@@ -1060,6 +1060,48 @@ func BearerAuth(tokenKey string) json.RawMessage
 <ParamField body="tokenKey" type="string" required>
 </ParamField>
 
+
+---
+
+### CurrentClient
+
+CurrentClient returns the client of the place where the caller runs:
+
+1. With the ctx of a handler (or a ctx made from it): the client that runs the handler.
+2. Else, when the process has one client: that client.
+3. Else an error: the process has no client, or more than one and the SDK does not pick one. Pass the client to the call.
+
+A client is of the process from `New` (or `RegisterWorker`) until its `Client.Close` or `Client.Shutdown`. The shutdown takes it out of step 2 only: a handler of it that still runs keeps it in step 1.
+
+**Signature**
+
+```go
+func CurrentClient(ctx context.Context) (*Client, error)
+```
+
+<Tabs>
+  <Tab title="Parameters">
+
+<ParamField body="ctx" type="context.Context" required>
+</ParamField>
+
+
+  </Tab>
+  <Tab title="Example">
+
+```go
+func handler(ctx context.Context, data json.RawMessage) (any, error) {
+    client, err := iii.CurrentClient(ctx)
+    if err != nil {
+        return nil, err
+    }
+    return client.Call(ctx, iii.CallRequest{FunctionID: "state::get", Payload: data})
+}
+```
+
+
+  </Tab>
+</Tabs>
 
 ---
 

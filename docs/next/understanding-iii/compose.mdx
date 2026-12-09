@@ -623,6 +623,10 @@ container then runs on its current build. A change of `source` is a package upda
   never removes through a symlink, never touches a name the copy leaves out (a run keeps the
   build's `vendor/` until the next build), and skips names with a newline or a backslash. A disk
   that an older adapter wrote has no manifest: its first boot skips the cleanup and logs it.
+- **Client libraries.** A project's `worker-clients/` folder, when it exists, is mounted read-only
+  at `/worker-clients` in every VM, the build VM included, so a worker reaches it with the same
+  relative path on the host and from `/workspace`. It is the one host folder a guest sees besides
+  its own code, and it needs an adapter that advertises `worker.mounts`.
 - **Dependencies.** They come from the build. To add one, edit `package.json`, run
   `iii call compose::build worker=<container>`, and restart the container.
 - **Environment.** The guest gets the container's `environment` and `env_file` variables and the
