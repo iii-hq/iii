@@ -29,6 +29,9 @@ pub struct Out {
     /// Colours on stderr.
     err_color: bool,
     github: bool,
+    /// What [`Out::json`] printed, for a test to read.
+    #[cfg(test)]
+    pub printed: std::sync::Mutex<Vec<Value>>,
 }
 
 impl Out {
@@ -47,6 +50,8 @@ impl Out {
             },
             err_color,
             github: std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true"),
+            #[cfg(test)]
+            printed: Default::default(),
         }
     }
 
@@ -86,9 +91,13 @@ impl Out {
 
     /// The result for a program, with `--json` only.
     pub fn json(&self, value: &Value) {
-        if self.json {
-            let _ = writeln!(std::io::stdout().lock(), "{value}");
+        if !self.json {
+            return;
         }
+        #[cfg(test)]
+        self.printed.lock().unwrap().push(value.clone());
+        #[cfg(not(test))]
+        let _ = writeln!(std::io::stdout().lock(), "{value}");
     }
 
     pub fn paint(&self, paint: Paint, text: &str) -> String {
@@ -114,6 +123,16 @@ impl Out {
             color: false,
             err_color: false,
             github: false,
+            printed: Default::default(),
+        }
+    }
+
+    /// [`Out::plain`] with `--json`: what it prints is kept in `printed`.
+    #[cfg(test)]
+    pub fn plain_json() -> Self {
+        Self {
+            json: true,
+            ..Self::plain()
         }
     }
 }

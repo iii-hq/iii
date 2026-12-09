@@ -37,6 +37,8 @@ pub struct FakeCloud {
     engine_port: u16,
     /// Each call of a function, in order: its id and its input.
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    /// The functions registered, which [`FakeCloud::connect`] waits for.
+    ids: Vec<&'static str>,
     alive: Vec<Box<dyn Any>>,
 }
 
@@ -78,6 +80,7 @@ impl FakeCloud {
             worker,
             engine_port,
             calls: Arc::default(),
+            ids: Vec::new(),
             alive: vec![Box::new(engine)],
         }
     }
@@ -96,6 +99,7 @@ impl FakeCloud {
                 handler(input)
             }),
         );
+        self.ids.push(id);
         self.alive.push(Box::new(registered));
     }
 
@@ -116,10 +120,11 @@ impl FakeCloud {
         });
     }
 
-    /// The CLI's connection with `source`, through the proxy, once the functions are registered;
-    /// the proxy answers the first `busy` uploads 429. The calls so far are forgotten.
+    /// The CLI's connection with `source`, through the proxy, once the engine lists every function
+    /// registered here (so the CLI can call it); the proxy answers the first `busy` uploads 429.
+    /// The calls so far are forgotten.
     pub async fn connect(&mut self, source: Source, busy: u8) -> (Cloud, Uploads) {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.listed().await;
         let uploads = Uploads::default();
         let port = proxy(self.engine_port, uploads.clone(), busy).await;
         let cloud = Cloud::connect_with(format!("http://127.0.0.1:{port}"), source, "a-key")
@@ -127,6 +132,38 @@ impl FakeCloud {
             .unwrap();
         self.calls.lock().unwrap().clear();
         (cloud, uploads)
+    }
+
+    /// Returns once `engine::functions::list` lists every function registered here; 10 s at most.
+    async fn listed(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let request = iii_sdk::CallRequest {
+                timeout_ms: Some(2_000),
+                ..iii_sdk::CallRequest::new("engine::functions::list", json!({"prefix": "cloud::"}))
+            };
+            let listed: Vec<String> = match self.worker.call(request).await {
+                Ok(answer) => answer["functions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| f["function_id"].as_str().map(str::to_owned))
+                    .collect(),
+                // Not connected yet.
+                Err(_) => Vec::new(),
+            };
+            let missing: Vec<&str> = (self.ids.iter().copied())
+                .filter(|id| !listed.iter().any(|l| l == id))
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the engine does not list {missing:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// The functions called, in order.

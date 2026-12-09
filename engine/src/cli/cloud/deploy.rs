@@ -871,9 +871,11 @@ pub(super) async fn started(
     )
     .await
     {
-        Ok(followed) => {
-            followed?;
-            Ok(conclude(out, &latest, number, &url, confirmed, &result))
+        Ok(Ok(())) => Ok(conclude(out, &latest, number, &url, confirmed, &result)),
+        Ok(Err(error)) => {
+            // The deployment goes on without the CLI: `--json` still says which one, as last read.
+            out.json(&result_json(&result, &latest, false));
+            Err(error)
         }
         Err(_) => {
             out.json(&result_json(&result, &latest, true));

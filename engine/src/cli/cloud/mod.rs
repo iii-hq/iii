@@ -243,9 +243,13 @@ async fn whoami(args: &WhoamiArgs) -> Result<i32, CliError> {
 }
 
 /// What `whoami --json` prints for an API key: the answer of `keys.current`, with `environments`
-/// made of its `environment` when an older iii cloud sends only that one.
+/// made of its `environment` when it lists none (an older iii cloud sends only that one), as
+/// [`deploy::KeyInfo::read`] reads it.
 fn key_json(mut answer: Value) -> Value {
-    if answer.get("environments").is_none() {
+    if answer["environments"]
+        .as_array()
+        .is_none_or(|all| all.is_empty())
+    {
         answer["environments"] = Value::Array(vec![answer["environment"].clone()]);
     }
     answer
@@ -869,9 +873,23 @@ mod tests {
         assert_eq!(lines[2], "Environment  staging (branch main)");
         assert_eq!(lines.len(), 6);
         assert_eq!(
-            key_json(older)["environments"],
+            key_json(older.clone())["environments"],
             serde_json::json!([fake::staging()])
         );
+        // So is a list that is empty or null: what the lines show.
+        for none in [serde_json::json!([]), Value::Null] {
+            let mut answer = older.clone();
+            answer["environments"] = none;
+            let key = deploy::KeyInfo::read(&answer).unwrap();
+            assert_eq!(
+                key_lines(&out, &key)[2],
+                "Environment  staging (branch main)"
+            );
+            assert_eq!(
+                key_json(answer)["environments"],
+                serde_json::json!([fake::staging()])
+            );
+        }
     }
 
     #[test]

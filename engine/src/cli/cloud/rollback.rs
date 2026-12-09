@@ -178,17 +178,19 @@ async fn execute(
         out.line("Not rolled back: nothing changed.");
         return Ok(1);
     }
-    let created = cloud
-        .call(
-            "deployments::rollback",
-            json!({
-                "team_id": target.team_id,
-                "environment_id": target.environment_id,
-                "deployment_id": id,
-                "idempotency_key": uuid::Uuid::new_v4().to_string(),
-            }),
-        )
-        .await?;
+    let input = json!({
+        "team_id": target.team_id,
+        "environment_id": target.environment_id,
+        "deployment_id": id,
+        "idempotency_key": uuid::Uuid::new_v4().to_string(),
+    });
+    let created = match cloud
+        .once("deployments::rollback", input, Duration::from_secs(60))
+        .await
+    {
+        Ok(created) => created,
+        Err(error) => return Err(rollback_refusal(cloud, &target, &id, error).await),
+    };
     let follow = Follow {
         wait: args.wait.then_some(args.timeout),
         // Nothing to approve with the request: a rollback is not planned before it runs.
@@ -197,6 +199,24 @@ async fn execute(
     };
     let result = json!({ "target": preview["target"] });
     started(cloud, out, &target, created, Some(to), result, follow).await
+}
+
+/// The error of a refused `deployments.rollback`. The target may have changed since its preview
+/// (it became the current one, or lost its images): iii cloud then refuses it with a 409
+/// `CONFLICT`, as it refuses a stopped environment, so the preview, asked again, tells them apart.
+/// A target it now refuses exits 2, as a refused preview does; the rest is the API's error.
+async fn rollback_refusal(
+    cloud: &Cloud,
+    target: &Target,
+    id: &str,
+    error: iii_sdk::Error,
+) -> CliError {
+    let conflict = matches!(http_answer(&error), Some((404 | 409, _)));
+    let error = api_error(error);
+    if conflict && let Ok(Err(_)) = preview(cloud, target, id).await {
+        return CliError::usage(error.message);
+    }
+    error
 }
 
 /// One page of the environment's deployments, newest first, and the cursor of the next one.
@@ -255,9 +275,17 @@ const PAGES: usize = 10;
 /// The newest deployment before the current one that iii cloud accepts as a target, with its
 /// preview: each Ready one before the current one, newest first, is previewed as the list is read
 /// until one is accepted ([`TRIES`] at most), and a refused one says why. What iii cloud accepts
-/// is Ready, not current, and has kept its images, which only the preview knows.
+/// is Ready, not current, and has kept its images, which only the preview knows. A limit
+/// ([`TRIES`], [`PAGES`]) that stops the search before the end of the list says so: one further
+/// back is then named.
 async fn earliest(cloud: &Cloud, out: &Out, target: &Target) -> Result<(Value, Value), CliError> {
-    let none = || CliError::usage("No earlier deployment to roll back to.");
+    let stopped = |why: String, name: String| {
+        CliError::usage(format!(
+            "{why}: name the deployment to roll back to, as in {name}; see the deployments of {} at {}",
+            target.environment_name,
+            target.deployments_url(&cloud.url)
+        ))
+    };
     let mut current: Option<u64> = None;
     let mut tries = 0;
     let mut cursor: Option<String> = None;
@@ -275,7 +303,10 @@ async fn earliest(cloud: &Cloud, out: &Out, target: &Target) -> Result<(Value, V
                 continue;
             }
             if tries == TRIES {
-                return Err(none());
+                return Err(stopped(
+                    format!("Stopped looking after iii cloud refused {TRIES} deployments"),
+                    format!("`iii cloud rollback {n}` for #{n}, the next one that was Ready"),
+                ));
             }
             tries += 1;
             match preview(cloud, target, id).await? {
@@ -286,10 +317,13 @@ async fn earliest(cloud: &Cloud, out: &Out, target: &Target) -> Result<(Value, V
         }
         match next {
             Some(next) => cursor = Some(next),
-            None => break,
+            None => return Err(CliError::usage("No earlier deployment to roll back to.")),
         }
     }
-    Err(none())
+    Err(stopped(
+        format!("Stopped looking after {PAGES} pages of deployments"),
+        "`iii cloud rollback <number>`".to_owned(),
+    ))
 }
 
 /// iii cloud's refusal of a target, in its words: why (never Ready, the current one, no images),
@@ -554,10 +588,15 @@ mod tests {
         deployments: Vec<Value>,
         /// The deployments iii cloud would roll back to but that kept no images.
         no_images: Vec<&'static str>,
+        /// A deployment someone else rolls back to once it was previewed: previewed again, it is
+        /// the current one.
+        taken: Option<&'static str>,
         /// `deployments.rollback` refuses: status, code, message, fix.
         refuses: Option<(u16, &'static str, &'static str, &'static str)>,
         /// Where the rollback ends; `None`: it never leaves `in_progress`.
         ends: Option<&'static str>,
+        /// `deployments.get` refuses: status, code, message, fix.
+        get_refuses: Option<(u16, &'static str, &'static str, &'static str)>,
         key: Key,
         permissions: &'static [&'static str],
     }
@@ -572,8 +611,10 @@ mod tests {
                 deployment(43, "ready", false),
             ],
             no_images: vec![],
+            taken: None,
             refuses: None,
             ends: Some("ready"),
+            get_refuses: None,
             key: Key::Older,
             permissions: &["deploy", "read"],
         }
@@ -619,10 +660,21 @@ mod tests {
             let next = (rest.len() > 2).then(|| page[1]["number"].to_string());
             async move { Ok(json!({"deployments": page, "next_cursor": next})) }
         });
-        let (all, no_images) = (world.deployments.clone(), world.no_images.clone());
+        let (all, no_images, taken) = (
+            world.deployments.clone(),
+            world.no_images.clone(),
+            world.taken,
+        );
+        let seen = std::sync::atomic::AtomicBool::new(false);
         fake.function("cloud::deployments::rollback_preview", move |input| {
             let id = input["deployment_id"].as_str().unwrap_or_default().to_owned();
-            let found = all.iter().find(|d| d["id"] == id.as_str()).cloned();
+            let mut found = all.iter().find(|d| d["id"] == id.as_str()).cloned();
+            if taken == Some(id.as_str())
+                && seen.swap(true, std::sync::atomic::Ordering::SeqCst)
+                && let Some(d) = &mut found
+            {
+                d["current"] = json!(true);
+            }
             let fix = "Roll back to an earlier deployment that was Ready.";
             let answer = match found {
                 None => Err(refusal(404, "NOT_FOUND", "No such deployment.", "")),
@@ -660,10 +712,15 @@ mod tests {
             ),
         }
         let ends = world.ends;
-        fake.answer(
-            "cloud::deployments::get",
-            json!({"status": ends.unwrap_or("in_progress"), "error": null}),
-        );
+        match world.get_refuses {
+            Some((status, code, message, fix)) => {
+                fake.refuse("cloud::deployments::get", status, code, message, fix)
+            }
+            None => fake.answer(
+                "cloud::deployments::get",
+                json!({"status": ends.unwrap_or("in_progress"), "error": null}),
+            ),
+        }
         let writer = fake.worker.clone();
         fake.function("cloud::deployments::events", move |_| {
             let writer = writer.clone();
@@ -930,7 +987,7 @@ mod tests {
                 refuses: Some(refuses),
                 ..world()
             };
-            let (_fake, cloud) = fake(dir.path(), saved(), world).await;
+            let (fake, cloud) = fake(dir.path(), saved(), world).await;
             let error = roll_back(&cloud, &args(Some(45), Some("staging")), None)
                 .await
                 .unwrap_err();
@@ -938,7 +995,143 @@ mod tests {
                 (error.code, error.message),
                 (code, format!("{} {}", refuses.2, refuses.3))
             );
+            // A conflict asks the preview again, which still accepts #45.
+            let again = if refuses.0 == 409 { 2 } else { 1 };
+            assert_eq!(previewed(&fake).len(), again, "{refuses:?}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_target_iii_cloud_refuses_after_its_preview_exits_2_as_a_refused_preview_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World {
+            // Someone else rolled back to #45 between its preview and the rollback.
+            taken: Some("d45"),
+            refuses: Some((
+                409,
+                "CONFLICT",
+                "Deployment #45 is already the current deployment.",
+                "Roll back to an earlier deployment that was Ready.",
+            )),
+            ..world()
+        };
+        let (fake, cloud) = fake(dir.path(), saved(), world).await;
+        let error = roll_back(&cloud, &args(Some(45), Some("staging")), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (
+                2,
+                "Deployment #45 is already the current deployment. Roll back to an earlier deployment that was Ready."
+            )
+        );
+        assert_eq!(previewed(&fake), ["d45", "d45"]);
+        assert_eq!(fake.inputs("cloud::deployments::rollback").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn json_still_names_the_rollback_when_following_it_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World {
+            get_refuses: Some((
+                403,
+                "FORBIDDEN",
+                "This key can't read deployments.",
+                "Give it the `read` permission.",
+            )),
+            ..world()
+        };
+        let (_fake, cloud) = fake(dir.path(), saved(), world).await;
+        let mut args = args(Some(45), Some("staging"));
+        (args.wait, args.json) = (true, true);
+        let out = Out::plain_json();
+        let remote = Some("git@github.com:acme/web.git");
+        let error = execute(&cloud, &out, &args, remote, None, QUICK)
+            .await
+            .unwrap_err();
+        // The error of the follow, and its exit code.
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (
+                2,
+                "This key can't read deployments. Give it the `read` permission."
+            )
+        );
+        let printed = out.printed.lock().unwrap();
+        assert_eq!(printed.len(), 1, "{printed:?}");
+        let result = &printed[0];
+        assert_eq!(
+            (&result["deployment"]["number"], &result["target"]["number"]),
+            (&json!(49), &json!(45))
+        );
+        assert!(
+            result["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("/acme/web-x1/staging/deployments/49"),
+            "{result}"
+        );
+        assert!(result.get("timed_out").is_none(), "{result}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_preview_limit_stops_the_search_and_names_the_next_deployment() {
+        // Five Ready ones without images before the current one: #41, the sixth, is not
+        // previewed but named.
+        let dir = tempfile::tempdir().unwrap();
+        let mut deployments = vec![deployment(47, "ready", true)];
+        deployments.extend((41..=46).rev().map(|n| deployment(n, "ready", false)));
+        let world = World {
+            deployments,
+            no_images: vec!["d46", "d45", "d44", "d43", "d42"],
+            ..world()
+        };
+        let (fake, cloud) = fake(dir.path(), saved(), world).await;
+        let error = roll_back(&cloud, &args(None, Some("staging")), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(
+            error
+                .message
+                .starts_with("Stopped looking after iii cloud refused 5 deployments: ")
+                && error.message.contains("`iii cloud rollback 41` for #41")
+                && error.message.contains("/acme/web-x1/staging/deployments"),
+            "{}",
+            error.message
+        );
+        assert_eq!(previewed(&fake), ["d46", "d45", "d44", "d43", "d42"]);
+        assert!(fake.inputs("cloud::deployments::rollback").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_page_limit_stops_the_search_and_says_to_name_a_deployment() {
+        // Rolled back to #60: ten pages of the deployments after it, and the next page is not
+        // read.
+        let dir = tempfile::tempdir().unwrap();
+        let world = World {
+            deployments: (59..=80)
+                .rev()
+                .map(|n| deployment(n, "ready", n == 60))
+                .collect(),
+            ..world()
+        };
+        let (fake, cloud) = fake(dir.path(), saved(), world).await;
+        let error = roll_back(&cloud, &args(None, Some("staging")), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(
+            error
+                .message
+                .starts_with("Stopped looking after 10 pages of deployments: ")
+                && error.message.contains("`iii cloud rollback <number>`"),
+            "{}",
+            error.message
+        );
+        assert_eq!(fake.inputs("cloud::deployments::list").len(), PAGES);
+        assert!(previewed(&fake).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
