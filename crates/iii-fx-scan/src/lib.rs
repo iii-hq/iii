@@ -81,6 +81,11 @@ pub use value::{EFFECT, Effect, Value};
 /// The owner of the code that runs when the worker starts, not in a handler.
 pub const START: &str = "start";
 
+/// A name as Python reads it: in NFKC. `ｓｔａｔｅ` is `state`.
+pub fn python_name(name: &str) -> String {
+    lang::python_name(name)
+}
+
 /// The generated code that a worker calls other functions through, with the
 /// function id of each name. A call such as `notes.save(...)` is then a call
 /// to `notes::save`.

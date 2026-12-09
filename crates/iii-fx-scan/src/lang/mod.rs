@@ -9,6 +9,8 @@
 mod go;
 mod javascript;
 mod python;
+
+pub(crate) use python::nfkc as python_name;
 mod rust;
 
 use std::cell::RefCell;

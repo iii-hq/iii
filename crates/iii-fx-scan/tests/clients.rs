@@ -661,10 +661,97 @@ fn python_names_compare_in_nfkc() {
             .insert(vec!["state".into(), name.into()], "state::get".into());
     }
     let found = scan(&folder, Some(&both)).expect("the scan");
-    assert!(
-        bound(&found).iter().all(|(_, id, _)| id == "state::ﬁnd"),
-        "{:?}",
-        bound(&found)
+    assert_eq!(bound(&found), [row(8, "state::ﬁnd", "state.find")]);
+}
+
+#[test]
+fn python_the_top_level_runs_in_order_and_a_function_has_its_imports() {
+    let folder = worker(
+        "py-order",
+        &[
+            (
+                "order.py",
+                "from worker_clients import state\n\
+                 state.set({})\n\
+                 state = state.set({})\n\
+                 state.set({})\n\
+                 def f():\n\
+                 \x20   state.set({})\n",
+            ),
+            (
+                "local.py",
+                "import other as s\n\
+                 def setup():\n\
+                 \x20   from worker_clients import state as s\n\
+                 \x20   s.set({})\n\
+                 \x20   def inner(): s.set({})\n\
+                 def other():\n\
+                 \x20   s.set({})\n\
+                 s.set({})\n\
+                 def mixed():\n\
+                 \x20   import worker_clients.state as s\n\
+                 \x20   s = wrap(s)\n\
+                 \x20   s.set({})\n\
+                 def outer():\n\
+                 \x20   from worker_clients import state as s\n\
+                 \x20   def inner():\n\
+                 \x20       nonlocal s\n\
+                 \x20       s = s\n\
+                 \x20       s.set({})\n",
+            ),
+            (
+                "star.py",
+                "from worker_clients import http as state\n\
+                 from worker_clients.state import set\n\
+                 from worker_clients import http as with_client\n\
+                 from worker_clients import *\n\
+                 state.set({})\n\
+                 set({})\n\
+                 with_client(c).state.set({})\n",
+            ),
+            (
+                "defaults.py",
+                "from worker_clients import state\n\
+                 def f(x=state.set({})):\n\
+                 \x20   state = local\n\
+                 \x20   state.set({})\n\
+                 g = lambda x=state.set({}): x\n\
+                 h = [state for state in state.set({})]\n\
+                 def k(state):\n\
+                 \x20   return [x for x in state.set({})]\n",
+            ),
+        ],
+    );
+    let found = scan(&folder, Some(&python())).expect("the scan");
+    let mut rows: Vec<(&str, usize, &str)> = found
+        .calls
+        .iter()
+        .filter(|call| call.how == "binding")
+        .map(|call| {
+            assert_eq!(call.target.as_deref(), Some("state::set"));
+            (call.file.as_str(), call.line, call.text.as_str())
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            // A default value and the first iterable run in the scope around.
+            ("defaults.py", 2, "state.set"),
+            ("defaults.py", 5, "state.set"),
+            ("defaults.py", 6, "state.set"),
+            // The import of `setup` is its own; `nonlocal` is the name of `outer`.
+            ("local.py", 4, "s.set"),
+            ("local.py", 5, "s.set"),
+            ("local.py", 18, "s.set"),
+            // Before the name is bound again, and in its own statement.
+            ("order.py", 2, "state.set"),
+            ("order.py", 3, "state.set"),
+            // The `*` binds `state` and `with_client` again; it does not export `set`.
+            ("star.py", 5, "state.set"),
+            ("star.py", 6, "set"),
+            ("star.py", 7, "with_client(c).state.set"),
+        ]
     );
 }
 

@@ -1023,7 +1023,14 @@ impl Target {
         for (worker, interface, in_library) in all {
             for entry in public_functions(interface) {
                 let id = id_of(entry);
-                let parts = binding_names(id, language);
+                let mut parts = binding_names(id, language);
+                // Python reads a name in NFKC: `ﬁnd_key` and `find_key` are one name.
+                if language == "python" {
+                    parts = parts
+                        .iter()
+                        .map(|part| iii_fx_scan::python_name(part))
+                        .collect();
+                }
                 names.add(parts.clone(), id);
                 if !in_library {
                     continue;
@@ -2237,6 +2244,48 @@ mod tests {
         let web = library_target(&tree, "web");
         assert_eq!(web.library, None);
         assert_eq!(web.bindings(&IndexMap::new()), Bindings::default());
+    }
+
+    /// Python reads a name in NFKC: the names are compared in NFKC before a
+    /// name of two ids is left out. The id stays the one of the interface.
+    #[test]
+    fn python_names_are_unique_in_nfkc() {
+        let tree = library_project();
+        let interface = |ids: &[&str]| {
+            let functions: Vec<String> = ids
+                .iter()
+                .map(|id| format!(r#"{{"id": "{id}"}}"#))
+                .collect();
+            serde_json::from_str::<Json>(&format!(r#"{{"functions": [{}]}}"#, functions.join(", ")))
+                .ok()
+                .and_then(|value| value.as_obj().cloned())
+                .expect("an interface")
+        };
+        let interfaces = IndexMap::from([(
+            "other".to_string(),
+            interface(&[
+                "state::ﬁnd-key",
+                "state::ﬁnd_key",
+                "state::find_key",
+                "ｓｔａｔｅ::get",
+            ]),
+        )]);
+        let py = library_target(&tree, "py").bindings(&interfaces);
+        for name in ["find_key", "ﬁnd_key"] {
+            assert_eq!(py.names.get(&path(&["state", name])), None, "{name}");
+        }
+        assert_eq!(
+            py.names.get(&path(&["state", "get"])).map(String::as_str),
+            Some("ｓｔａｔｅ::get")
+        );
+        // Another language reads the names as they are.
+        let web = library_target(&tree, "web").bindings(&interfaces);
+        assert_eq!(
+            web.names
+                .get(&path(&["state", "findKey"]))
+                .map(String::as_str),
+            Some("state::find_key")
+        );
     }
 
     #[test]
