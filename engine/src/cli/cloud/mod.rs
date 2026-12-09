@@ -35,9 +35,10 @@ use iii_sdk::{
 use out::{Out, Paint};
 use serde_json::Value;
 
-pub use deploy::{BuiltFrom, DeployArgs};
+pub use deploy::{BuiltFrom, DeployArgs, Team, pick_team};
 pub use rollback::RollbackArgs;
-use session::{Source, TOKEN_ENV};
+use session::Source;
+pub use session::{Session, TOKEN_ENV, path_in as session_file};
 
 #[derive(Args, Debug, Clone)]
 pub struct CloudUrlArgs {
@@ -359,35 +360,79 @@ struct Cloud {
     token: String,
 }
 
+/// A credential of iii cloud, and where it was found.
+pub enum Credential {
+    /// The API key in `III_TOKEN`.
+    ApiKey(String),
+    /// The token of the environment's GitHub Actions key, for GitHub's OIDC token.
+    GithubActions(String),
+    /// The session `iii cloud login` saved.
+    Session(Session),
+}
+
+impl Credential {
+    fn into_source(self) -> (Source, String) {
+        match self {
+            Self::ApiKey(token) | Self::GithubActions(token) => (Source::Env, token),
+            Self::Session(session) => (Source::Saved(session.clone()), session.token),
+        }
+    }
+}
+
+/// The credential `iii cloud` uses for `cloud_url`, in its order: `III_TOKEN` when it is an API
+/// key; else, in a GitHub Actions job that may ask for an OIDC token, the token of the
+/// environment's GitHub Actions key (`environment`, `--env`, picks one when several trust the
+/// branch); else the session saved in `sessions`. `None` when there is none. A cloud URL that
+/// would send a credential in clear is refused first.
+pub async fn find_credential(
+    cloud_url: &str,
+    environment: Option<&str>,
+    var: &dyn Fn(&str) -> Option<String>,
+    sessions: Option<&std::path::Path>,
+) -> Result<Option<Credential>, CliError> {
+    let url = cloud_url.trim_end_matches('/');
+    // A token goes to the cloud only over https, or http to a loopback host.
+    engine_address(url)?;
+    if let Some(key) = session::api_key(var(TOKEN_ENV)) {
+        return Ok(Some(Credential::ApiKey(key)));
+    }
+    if let Some(token) = oidc::exchange(url, environment, var).await? {
+        return Ok(Some(Credential::GithubActions(token)));
+    }
+    match sessions {
+        Some(path) => Ok(session::saved(path, url)?.map(Credential::Session)),
+        None => Ok(None),
+    }
+}
+
+/// Refuses a URL a credential would cross the network to in clear: https, or http to a loopback
+/// host, without a user name or password.
+pub fn secure_url(url: &str) -> Result<(), CliError> {
+    engine_address(url).map(|_| ())
+}
+
 impl Cloud {
-    /// The credential: `III_TOKEN` when it is an API key; else, in a GitHub Actions job that may
-    /// ask for an OIDC token, the token of the environment's GitHub Actions key (`environment`,
-    /// `--env`, picks one when several trust the branch); else the saved session.
+    /// Connects with the credential [`find_credential`] finds.
     async fn connect(cloud_url: &str, environment: Option<&str>) -> Result<Self, CliError> {
         let url = cloud_url.trim_end_matches('/').to_string();
-        // A token goes to the cloud only over https, or http to a loopback host.
-        engine_address(&url)?;
-        let env_token = std::env::var(TOKEN_ENV).ok();
-        let key = env_token
-            .as_deref()
-            .is_some_and(|t| t.trim().starts_with("iii_"));
-        let (source, token) = if !key
-            && let Some(token) =
-                oidc::exchange(&url, environment, &|name| std::env::var(name).ok()).await?
-        {
-            (Source::Env, token)
-        } else {
-            session::credential(&session::path()?, &url, env_token).map_err(|e| {
+        let sessions = session::path();
+        let var = |name: &str| std::env::var(name).ok();
+        let found = find_credential(&url, environment, &var, sessions.as_deref().ok()).await?;
+        let Some(credential) = found else {
+            sessions?;
+            let error = session::not_signed_in(&url);
+            return Err(
                 if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
                     CliError::usage(format!(
                         "{}; or give the job `permissions: id-token: write` to sign in with GitHub's OIDC token",
-                        e.message
+                        error.message
                     ))
                 } else {
-                    e
-                }
-            })?
+                    error
+                },
+            );
         };
+        let (source, token) = credential.into_source();
         Self::connect_with(url, source, &token).await
     }
 
@@ -692,6 +737,44 @@ fn api_error(error: Error) -> CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_api_key_in_the_environment_wins_over_the_session_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cloud.toml");
+        let none = |_: &str| None;
+        assert!(
+            find_credential("https://x", None, &none, Some(&file))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let saved = Session {
+            token: "iiia_saved".into(),
+            expires_at: None,
+            email: None,
+        };
+        session::save(&file, "https://x", saved.clone()).unwrap();
+        let key = |name: &str| (name == TOKEN_ENV).then(|| " iii_k1_secret \n".to_owned());
+        let found = find_credential("https://x/", None, &key, Some(&file))
+            .await
+            .unwrap();
+        assert!(matches!(found, Some(Credential::ApiKey(k)) if k == "iii_k1_secret"));
+        // A worker pod's machine token (hex) is never sent: the session is the credential.
+        let machine = |name: &str| (name == TOKEN_ENV).then(|| "a".repeat(61));
+        let found = find_credential("https://x", None, &machine, Some(&file))
+            .await
+            .unwrap();
+        assert!(matches!(found, Some(Credential::Session(s)) if s == saved));
+        // A URL that would send it in clear is refused before anything is read.
+        assert_eq!(
+            find_credential("http://cloud.example", None, &key, Some(&file))
+                .await
+                .err()
+                .map(|e| e.code),
+            Some(2)
+        );
+    }
 
     #[test]
     fn a_cloud_url_has_its_engine_under_iii_ws() {

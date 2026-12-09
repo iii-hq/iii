@@ -310,7 +310,8 @@ fn list<T: for<'de> Deserialize<'de>>(answer: &Value, key: &str) -> Result<Vec<T
         .map_err(|_| CliError::failed(format!("iii cloud sent an unexpected `{key}` answer")))
 }
 
-fn pick_team<'a>(teams: &'a [Team], wanted: Option<&str>) -> Result<&'a Team, CliError> {
+/// The team `wanted` names, by slug or id; without one, the only team.
+pub fn pick_team<'a>(teams: &'a [Team], wanted: Option<&str>) -> Result<&'a Team, CliError> {
     match (wanted, teams) {
         (Some(w), _) => teams
             .iter()
