@@ -41,7 +41,10 @@ pub struct BuildArgs {
     /// gives a token for the team's private workers, valid for 10 minutes and asked for again as
     /// needed: no other key or sign-in is needed. A registry publish key still works:
     /// `REGISTRY_API_KEY`, when set, comes before the iii cloud credential, and the key
-    /// `registry login` saved in `~/.iii/registry-api-key` after it.
+    /// `registry login` saved in `~/.iii/registry-api-key` after it. That saved key is also used
+    /// when iii cloud answers that it can't publish workers on its server yet; any other refusal
+    /// of iii cloud (a missing permission, a role, another team, a server that is down) stays an
+    /// error.
     ///
     /// A container whose bundle is the one last published keeps that version; otherwise the
     /// next patch is published (`0.1.0`, or the `package.json` / `pyproject.toml` version, for

@@ -43,7 +43,7 @@ Build the `path://` containers of a compose file as bundles, and publish them
 
 Each container's `scripts.build` runs on this machine, then its directory is packed (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and `.iii/`) into `.iii/build/<container>.tar.gz`. With `--publish` they are published as the team's private workers, signed in with iii cloud, and `.iii/cloud/` gets the compose file and lock `iii cloud deploy` sends.
 
-`--publish` signs in with the credential `iii cloud` uses: `III_TOKEN` (an API key with the `publish` permission), else in GitHub Actions the environment's GitHub Actions key, else the `iii cloud login` session. A registry publish key still works: `REGISTRY_API_KEY`, when set, comes first, and `~/.iii/registry-api-key` last.
+`--publish` signs in with the credential `iii cloud` uses: `III_TOKEN` (an API key with the `publish` permission), else in GitHub Actions the environment's GitHub Actions key, else the `iii cloud login` session. A registry publish key still works: `REGISTRY_API_KEY`, when set, comes first, and `~/.iii/registry-api-key` last, or in place of an iii cloud that can't publish workers on its server yet.
 
 ```text
 iii build [OPTIONS]

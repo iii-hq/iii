@@ -36,8 +36,13 @@ pub struct Registry {
 }
 
 enum Auth {
-    /// A publish key of the organization, and where it was found.
-    Key { key: String, from: &'static str },
+    /// A publish key of the organization, where it was found, and whether it stands in for an
+    /// iii cloud that publishes no workers on its server yet.
+    Key {
+        key: String,
+        from: &'static str,
+        instead_of_cloud: bool,
+    },
     /// Tokens iii cloud gives the team, and the team's scope (`acme`, without `@`).
     Cloud { tokens: Tokens, scope: String },
 }
@@ -103,6 +108,29 @@ struct Minted {
     scope: String,
 }
 
+/// iii cloud gave no token: why, and whether this server publishes no workers yet
+/// (`503 NOT_CONFIGURED`), the one refusal the saved key may stand in for. A missing permission,
+/// a role, another team or a server that is down stay errors.
+struct Refused {
+    error: CliError,
+    not_configured: bool,
+}
+
+impl From<CliError> for Refused {
+    fn from(error: CliError) -> Self {
+        Self {
+            error,
+            not_configured: false,
+        }
+    }
+}
+
+impl From<Refused> for CliError {
+    fn from(refused: Refused) -> Self {
+        refused.error
+    }
+}
+
 impl Tokens {
     /// A token with more than [`MARGIN`] left: the one held, else a new one.
     async fn current(&self) -> Result<String, CliError> {
@@ -124,7 +152,7 @@ impl Tokens {
         *self.held.lock().expect("the token lock") = None;
     }
 
-    async fn mint(&self) -> Result<Minted, CliError> {
+    async fn mint(&self) -> Result<Minted, Refused> {
         let url = format!(
             "{}/api/v1/teams/{}/workers/publish-token",
             self.cloud,
@@ -140,7 +168,10 @@ impl Tokens {
         let status = response.status().as_u16();
         let body: Value = response.json().await.unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
-            return Err(self.refusal(status, &body));
+            return Err(Refused {
+                error: self.refusal(status, &body),
+                not_configured: status == 503 && body["code"] == json!("NOT_CONFIGURED"),
+            });
         }
         let field = |key: &str| body[key].as_str().filter(|v| !v.is_empty());
         let (Some(token), Some(url), Some(scope)) = (
@@ -148,7 +179,7 @@ impl Tokens {
             field("url"),
             field("scope").and_then(|s| s.strip_prefix('@')),
         ) else {
-            return Err(unexpected(&self.cloud, "workers.publish_token"));
+            return Err(unexpected(&self.cloud, "workers.publish_token").into());
         };
         // The token goes only over https, or http to a loopback host.
         cloud::secure_url(url)?;
@@ -425,7 +456,19 @@ impl Registry {
             },
         };
         if let Some(credential) = found {
-            return Self::with_cloud(at, credential).await;
+            return match Self::with_cloud(at, credential).await {
+                Ok(registry) => Ok(registry),
+                Err(Refused {
+                    not_configured: true,
+                    error,
+                }) => match saved_key(home) {
+                    Some(key) => {
+                        Ok(Self::with_key(&registry_url(), key, KEY_FILE).instead_of_cloud())
+                    }
+                    None => Err(error),
+                },
+                Err(refused) => Err(refused.error),
+            };
         }
         if let Some(key) = saved_key(home) {
             return Ok(Self::with_key(&registry_url(), key, KEY_FILE));
@@ -450,13 +493,28 @@ impl Registry {
         Self {
             http: client(),
             base: base.trim_end_matches('/').to_string(),
-            auth: Auth::Key { key, from },
+            auth: Auth::Key {
+                key,
+                from,
+                instead_of_cloud: false,
+            },
         }
+    }
+
+    /// The saved key, standing in for an iii cloud that publishes no workers on its server yet.
+    fn instead_of_cloud(mut self) -> Self {
+        if let Auth::Key {
+            instead_of_cloud, ..
+        } = &mut self.auth
+        {
+            *instead_of_cloud = true;
+        }
+        self
     }
 
     /// Publishes with tokens iii cloud gives the credential's team: the first says where and
     /// under which scope.
-    async fn with_cloud(at: &SignIn<'_>, credential: Credential) -> Result<Self, CliError> {
+    async fn with_cloud(at: &SignIn<'_>, credential: Credential) -> Result<Self, Refused> {
         let cloud = at.cloud_url.trim_end_matches('/').to_string();
         let (signer, credential) = match credential {
             Credential::ApiKey(token) => (Signer::ApiKey, token),
@@ -488,6 +546,13 @@ impl Registry {
     /// What it signs in with, for the line `iii build --publish` prints first.
     pub fn signed_in_with(&self) -> String {
         match &self.auth {
+            Auth::Key {
+                from,
+                instead_of_cloud: true,
+                ..
+            } => format!(
+                "iii cloud can't publish workers on this server yet: publishing with the registry publish key saved in {from}"
+            ),
             Auth::Key { from, .. } => format!("publishing with the registry publish key in {from}"),
             Auth::Cloud { tokens, .. } => format!(
                 "publishing team {}'s private workers with {}",
@@ -971,7 +1036,7 @@ mod tests {
     /// What signs in, as a test reads it.
     fn signed(registry: &Registry) -> String {
         match &registry.auth {
-            Auth::Key { key, from } => format!("key {key} from {from}"),
+            Auth::Key { key, from, .. } => format!("key {key} from {from}"),
             Auth::Cloud { tokens, scope } => {
                 format!("{:?} of team {} under @{scope}", tokens.signer, tokens.team)
             }
@@ -1376,6 +1441,69 @@ mod tests {
             error.message
         );
         says_only_iii_cloud(&error.message);
+    }
+
+    #[tokio::test]
+    async fn only_a_server_that_publishes_no_workers_yet_falls_back_to_the_saved_key() {
+        let cases = [
+            (503, "NOT_CONFIGURED", true, None),
+            (
+                503,
+                "NOT_CONFIGURED",
+                false,
+                Some("publishing isn't set up on this server"),
+            ),
+            (503, "UNAVAILABLE", true, Some("again in a minute")),
+            (
+                401,
+                "UNAUTHENTICATED",
+                true,
+                Some("lacks the `publish` permission"),
+            ),
+            (
+                403,
+                "FORBIDDEN",
+                true,
+                Some("needs the Developer role or above"),
+            ),
+            (404, "NOT_FOUND", true, Some("iii cloud has no team acme")),
+        ];
+        for (status, code, saved, refused) in cases {
+            let server = MockServer::start().await;
+            fake_cloud::mount_team(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/api/v1/teams/team-1/workers/publish-token"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_json(json!({"code": code, "message": "No."})),
+                )
+                .mount(&server)
+                .await;
+            let home = home_with(saved, None);
+            let result = fake_cloud::sign_in(&server, &[(TOKEN_ENV, KEY)], Some(home.path())).await;
+            match (result, refused) {
+                (Ok(registry), None) => {
+                    assert_eq!(
+                        signed(&registry),
+                        "key wk_file from ~/.iii/registry-api-key"
+                    );
+                    assert_eq!(
+                        registry.signed_in_with(),
+                        "iii cloud can't publish workers on this server yet: publishing with the registry publish key saved in ~/.iii/registry-api-key"
+                    );
+                }
+                (Err(error), Some(says)) => {
+                    assert!(
+                        error.message.contains(says),
+                        "{status} {code}: {}",
+                        error.message
+                    );
+                    says_only_iii_cloud(&error.message);
+                }
+                (Ok(_), Some(_)) => panic!("{status} {code} fell back to the saved key"),
+                (Err(error), None) => panic!("{status} {code}: {}", error.message),
+            }
+        }
     }
 
     #[tokio::test]

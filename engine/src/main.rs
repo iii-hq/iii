@@ -202,7 +202,8 @@ enum Commands {
     /// `--publish` signs in with the credential `iii cloud` uses: `III_TOKEN` (an API key with
     /// the `publish` permission), else in GitHub Actions the environment's GitHub Actions key,
     /// else the `iii cloud login` session. A registry publish key still works:
-    /// `REGISTRY_API_KEY`, when set, comes first, and `~/.iii/registry-api-key` last.
+    /// `REGISTRY_API_KEY`, when set, comes first, and `~/.iii/registry-api-key` last, or in
+    /// place of an iii cloud that can't publish workers on its server yet.
     Build(cli::build::BuildArgs),
 
     /// iii cloud: sign in, deploy and roll back (`iii cloud login | logout | whoami | deploy | rollback`)
