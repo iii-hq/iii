@@ -978,6 +978,7 @@ async fn serve_daemon(
     // remote mutation during initial --up would replace that block and interleave
     // two operations' cursor movement.
     remote::register_mutations(&daemon);
+    fx::register(&daemon);
 
     // Serve until asked to stop, or until the engine refuses this identity.
     //

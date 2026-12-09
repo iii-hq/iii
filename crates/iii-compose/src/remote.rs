@@ -1789,7 +1789,7 @@ fn insert_host_targets(answer: &mut Value, target: &str, targets: &[&str]) {
 }
 
 /// Serialize the generated root schema into the value carried over the wire.
-fn schema_for_value<T: JsonSchema>() -> Option<Value> {
+pub(crate) fn schema_for_value<T: JsonSchema>() -> Option<Value> {
     serde_json::to_value(schema_for!(T)).ok()
 }
 
@@ -1897,7 +1897,7 @@ const PROGRESS_STREAM: &str = "A stream the progress is drawn into. With it, the
                                binds its own standard error to it.";
 
 /// Adds the `stderr` progress stream and the `terminal` it is drawn for to a request schema.
-fn with_progress(schema: Option<Value>) -> Option<Value> {
+pub(crate) fn with_progress(schema: Option<Value>) -> Option<Value> {
     let mut schema = schema?;
     let properties = schema.pointer_mut("/properties")?.as_object_mut()?;
     properties.insert("stderr".to_string(), output_stream_schema(PROGRESS_STREAM));

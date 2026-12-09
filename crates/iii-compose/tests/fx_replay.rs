@@ -7,104 +7,11 @@
 //! `fx::check` over recorded runs of the demo: the list and the interface of
 //! each worker must be the bytes that the demo wrote. See `tests/fx/README.md`.
 
-use std::path::PathBuf;
+mod fx_fixture;
 
-use iii_compose::fx::json::{Json, Obj, to_json};
-use iii_compose::fx::places::Given;
-use iii_compose::fx::run::{Observed, Plan, Read, Replay, check};
-use iii_fx_scan::Scan;
-use indexmap::IndexMap;
-use serde::Deserialize;
-
-/// The other path:// workers of the run, and the interfaces of the dependencies.
-#[derive(Deserialize)]
-struct ProjectFile {
-    interfaces: IndexMap<String, Obj>,
-    workers: IndexMap<String, WorkerFile>,
-}
-
-#[derive(Deserialize)]
-struct WorkerFile {
-    env: Json,
-    config: Json,
-    scan: Scan,
-}
-
-/// The errors and warnings of `build_list`, and each type with its place resolved.
-#[derive(Deserialize)]
-struct CheckFile {
-    /// None for a worker with no source.
-    #[serde(default)]
-    resolved: Vec<Resolved>,
-    errors: Vec<String>,
-    warnings: Vec<String>,
-}
-
-#[derive(Deserialize, PartialEq, Debug)]
-struct Resolved {
-    effect: Option<Obj>,
-    why: String,
-}
-
-struct Fixture {
-    folder: PathBuf,
-}
-
-impl Fixture {
-    fn new(worker: &str) -> Self {
-        Fixture {
-            folder: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fx")
-                .join(worker),
-        }
-    }
-
-    fn text(&self, file: &str) -> Option<String> {
-        std::fs::read_to_string(self.folder.join(file)).ok()
-    }
-
-    fn json<T: for<'de> Deserialize<'de>>(&self, file: &str) -> T {
-        let text = self
-            .text(file)
-            .unwrap_or_else(|| panic!("{file} is not in the fixture"));
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{file}: {e}"))
-    }
-
-    fn plan(&self, observed: &Observed) -> Plan {
-        let project: ProjectFile = self.json("project.json");
-        let mut read: Vec<Read> = project
-            .workers
-            .into_iter()
-            .map(|(name, worker)| Read {
-                name,
-                scan: worker.scan,
-                compose: Given {
-                    env: worker.env,
-                    config: worker.config,
-                },
-                test: Given::default(),
-            })
-            .collect();
-        if let Some(text) = self.text("scan.json") {
-            read.push(Read {
-                name: observed.worker.clone(),
-                scan: serde_json::from_str(&text).expect("scan.json"),
-                compose: observed.compose.clone(),
-                test: observed.test.clone(),
-            });
-        }
-        let mut plan = Plan::new(
-            &observed.worker,
-            observed.tool,
-            observed.cases.clone(),
-            &read,
-            &project.interfaces,
-        );
-        plan.source = observed.source.clone();
-        plan.problems = observed.client_problems.clone();
-        plan
-    }
-}
+use fx_fixture::{CheckFile, Fixture, Resolved};
+use iii_compose::fx::json::{Json, to_json};
+use iii_compose::fx::run::{Observed, Replay, check};
 
 fn replay(worker: &str) {
     let fixture = Fixture::new(worker);

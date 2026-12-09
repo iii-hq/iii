@@ -1,0 +1,468 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The path of `fx::check` with no VM: a request in, the result out, and
+//! `interface.json` written into a copy of a replay fixture (`tests/fx`).
+
+mod fx_fixture;
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fx_fixture::Fixture;
+use iii_compose::fx::error::FxError;
+use iii_compose::fx::list::Checked;
+use iii_compose::fx::report::Progress;
+use iii_compose::fx::run::{Observed, Replay, check};
+use iii_compose::fx::{Bench, CheckRequest, Place, check_request};
+use serde_json::Value;
+use tokio::sync::Semaphore;
+
+const WORKERS: [&str; 6] = ["audit", "http", "notes", "orders", "state", "stock"];
+
+/// The run of a fixture: the folder of the request has its files.
+struct ReplayBench;
+
+fn replay(folder: &Path) -> impl Future<Output = Result<Checked, FxError>> + Send + use<> {
+    let fixture = Fixture {
+        folder: folder.to_path_buf(),
+    };
+    async move {
+        let observed: Observed = fixture.json("observed.json");
+        let plan = fixture.plan(&observed);
+        let mut driver = Replay::new(observed);
+        Ok(check(&plan, &mut driver).await?)
+    }
+}
+
+impl Bench for ReplayBench {
+    fn check(
+        &self,
+        folder: &Path,
+        _compose: Option<&Path>,
+        _progress: &Progress,
+    ) -> impl Future<Output = Result<Checked, FxError>> + Send {
+        replay(folder)
+    }
+}
+
+/// A replay whose check found an error more.
+struct WithError;
+
+impl Bench for WithError {
+    fn check(
+        &self,
+        folder: &Path,
+        _compose: Option<&Path>,
+        _progress: &Progress,
+    ) -> impl Future<Output = Result<Checked, FxError>> + Send {
+        let run = replay(folder);
+        async move {
+            let mut checked = run.await?;
+            checked
+                .errors
+                .push("file /work/x.log changed: no type".into());
+            Ok(checked)
+        }
+    }
+}
+
+/// A bench that fails with the error it makes.
+struct Failing(Make);
+
+impl Bench for Failing {
+    fn check(
+        &self,
+        _folder: &Path,
+        _compose: Option<&Path>,
+        _progress: &Progress,
+    ) -> impl Future<Output = Result<Checked, FxError>> + Send {
+        let error = (self.0)();
+        async move { Err(error) }
+    }
+}
+
+/// A folder and a compose file that a bench was given.
+type Asked = (PathBuf, Option<PathBuf>);
+
+/// An error of a bench.
+type Make = fn() -> FxError;
+
+/// A bench that says where it was asked to run, and waits for a `go`.
+#[derive(Clone)]
+struct Waiting {
+    entered: Arc<Semaphore>,
+    go: Arc<Semaphore>,
+    seen: Arc<std::sync::Mutex<Vec<Asked>>>,
+}
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Waiting {
+            entered: Arc::new(Semaphore::new(0)),
+            go: Arc::new(Semaphore::new(0)),
+            seen: Arc::default(),
+        }
+    }
+}
+
+impl Waiting {
+    async fn entered(&self) {
+        self.entered.acquire().await.expect("entered").forget();
+    }
+
+    fn go(&self, runs: usize) {
+        self.go.add_permits(runs);
+    }
+}
+
+impl Bench for Waiting {
+    fn check(
+        &self,
+        folder: &Path,
+        compose: Option<&Path>,
+        _progress: &Progress,
+    ) -> impl Future<Output = Result<Checked, FxError>> + Send {
+        self.seen
+            .lock()
+            .expect("seen")
+            .push((folder.to_path_buf(), compose.map(Path::to_path_buf)));
+        let (entered, go) = (self.entered.clone(), self.go.clone());
+        async move {
+            entered.add_permits(1);
+            go.acquire().await.expect("go").forget();
+            Err(FxError::bad("released"))
+        }
+    }
+}
+
+/// A copy of the fixture of `worker` in `root/<worker>`, with a manifest and
+/// no `interface.json`.
+fn copy(worker: &str, root: &Path) -> PathBuf {
+    let from = Fixture::new(worker).folder;
+    let to = root.join(worker);
+    std::fs::create_dir_all(&to).expect("folder");
+    for entry in std::fs::read_dir(&from).expect("fixture") {
+        let path = entry.expect("entry").path();
+        let name = path.file_name().expect("name");
+        if name != "interface.json" {
+            std::fs::copy(&path, to.join(name)).expect("copy");
+        }
+    }
+    std::fs::write(to.join("iii.worker.yaml"), format!("name: {worker}\n")).expect("manifest");
+    to
+}
+
+fn request(path: &str) -> CheckRequest {
+    CheckRequest {
+        path: path.into(),
+        ..CheckRequest::default()
+    }
+}
+
+fn place(working: &Path) -> Place {
+    Place {
+        compose: None,
+        working: working.to_path_buf(),
+    }
+}
+
+async fn run<B: Bench>(bench: &B, request: &CheckRequest, place: &Place) -> Result<Value, FxError> {
+    check_request(request, place, bench, &Progress::default())
+        .await
+        .map(|result| serde_json::to_value(result).expect("JSON"))
+}
+
+#[tokio::test]
+async fn each_fixture_through_the_function_writes_the_interface_of_the_demo() {
+    for worker in WORKERS {
+        let root = tempfile::tempdir().expect("root");
+        let folder = copy(worker, root.path());
+        let fixture = Fixture::new(worker);
+        let wanted = fixture.text("interface.json").expect("interface.json");
+
+        let result = run(
+            &ReplayBench,
+            &request(&format!("./{worker}")),
+            &place(root.path()),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{worker}: {error}"));
+        let written = std::fs::read_to_string(folder.join("interface.json")).expect("written");
+        assert_eq!(written, wanted, "{worker}: the bytes of interface.json");
+
+        // The order of the keys is serde_json's: sorted, with no `preserve_order`.
+        let mut keys: Vec<&str> = result
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "changed",
+                "coverage",
+                "functions",
+                "interface",
+                "list",
+                "path",
+                "warnings",
+                "worker"
+            ],
+            "{worker}"
+        );
+        let canonical = folder.canonicalize().expect("canonical");
+        assert_eq!(result["worker"], worker);
+        assert_eq!(result["path"], canonical.display().to_string());
+        assert_eq!(
+            result["interface"],
+            canonical.join("interface.json").display().to_string()
+        );
+        assert_eq!(result["changed"], true, "{worker}: the first check writes");
+
+        let list: Value =
+            serde_json::from_str(&fixture.text("effects.json").expect("effects")).expect("list");
+        assert_eq!(result["list"], list, "{worker}: the list");
+        let check: Value = fixture.json("check.json");
+        assert_eq!(result["warnings"], check["warnings"], "{worker}: warnings");
+
+        let functions = result["functions"].as_array().expect("functions");
+        let listed = list["functions"].as_object().expect("listed");
+        assert_eq!(functions.len(), listed.len() - 1, "{worker}: all but start");
+        for function in functions {
+            let id = function["id"].as_str().expect("id");
+            let data = &listed[id];
+            assert_eq!(function["grade"], data["grade"], "{worker}: {id}");
+            assert_eq!(
+                function["cases"],
+                data.get("cases").cloned().unwrap_or(0.into()),
+                "{worker}: {id}"
+            );
+            assert_eq!(
+                function["not_reached"],
+                data.get("not_reached")
+                    .cloned()
+                    .unwrap_or(serde_json::json!({})),
+                "{worker}: {id}"
+            );
+        }
+        match list.get("coverage").filter(|c| !c.is_null()) {
+            Some(coverage) => {
+                let files = coverage["files"].as_object().expect("files");
+                let sum = |key: &str| -> u64 {
+                    files.values().map(|f| f[key].as_u64().expect("n")).sum()
+                };
+                assert_eq!(result["coverage"]["tool"], coverage["tool"]);
+                assert_eq!(result["coverage"]["lines"], sum("lines"), "{worker}");
+                assert_eq!(result["coverage"]["ran"], sum("ran"), "{worker}");
+            }
+            None => assert!(result["coverage"].is_null(), "{worker}"),
+        }
+
+        let again = run(&ReplayBench, &request(worker), &place(root.path()))
+            .await
+            .expect("again");
+        assert_eq!(again["changed"], false, "{worker}: the same bytes");
+        let written = std::fs::read_to_string(folder.join("interface.json")).expect("written");
+        assert_eq!(written, wanted, "{worker}: the bytes stay");
+    }
+}
+
+#[tokio::test]
+async fn a_changed_file_is_written_again() {
+    let root = tempfile::tempdir().expect("root");
+    let folder = copy("stock", root.path());
+    std::fs::write(folder.join("interface.json"), "{}\n").expect("old");
+    let result = run(&ReplayBench, &request("stock"), &place(root.path()))
+        .await
+        .expect("check");
+    assert_eq!(result["changed"], true);
+    let wanted = Fixture::new("stock")
+        .text("interface.json")
+        .expect("interface");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("interface.json")).expect("written"),
+        wanted
+    );
+    let left: Vec<String> = std::fs::read_dir(&folder)
+        .expect("folder")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert!(left.is_empty(), "no temp file stays: {left:?}");
+}
+
+#[tokio::test]
+async fn a_check_with_an_error_fails_and_writes_nothing() {
+    let root = tempfile::tempdir().expect("root");
+    let folder = copy("state", root.path());
+    std::fs::write(folder.join("interface.json"), "old\n").expect("old");
+    let error = run(&WithError, &request("state"), &place(root.path()))
+        .await
+        .expect_err("an error");
+    assert_eq!(error.code(), "FX_CHECK_FAILED");
+    let remote = error.to_remote();
+    let iii_sdk::Error::Remote { code, message, .. } = remote else {
+        panic!("a remote error");
+    };
+    assert_eq!(code, "FX_CHECK_FAILED");
+    assert_eq!(
+        message,
+        "the check found 1 error and 5 warnings\n- file /work/x.log changed: no type"
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("interface.json")).expect("kept"),
+        "old\n",
+        "the file stays as it was"
+    );
+}
+
+#[tokio::test]
+async fn errors_keep_their_codes() {
+    let root = tempfile::tempdir().expect("root");
+    copy("audit", root.path());
+    let cases: [(Make, &str); 5] = [
+        (
+            || FxError::BuildFailed {
+                message: "the build of `audit` failed".into(),
+                log: Some("/t/logs/build-audit.log".into()),
+                tail: "error".into(),
+            },
+            "FX_BUILD_FAILED",
+        ),
+        (|| FxError::NoSandbox("no KVM".into()), "FX_NO_SANDBOX"),
+        (
+            || FxError::WorkerNotUp {
+                message: "not up".into(),
+                tail: "panic".into(),
+                refused: false,
+            },
+            "FX_WORKER_NOT_UP",
+        ),
+        (|| FxError::CoverageLost("lost".into()), "FX_COVERAGE_LOST"),
+        (
+            || FxError::EngineFailed {
+                message: "the engine".into(),
+                log: None,
+            },
+            "FX_ENGINE_FAILED",
+        ),
+    ];
+    for (make, code) in cases {
+        let error = run(&Failing(make), &request("audit"), &place(root.path()))
+            .await
+            .expect_err("an error");
+        let iii_sdk::Error::Remote { code: sent, .. } = error.to_remote() else {
+            panic!("a remote error");
+        };
+        assert_eq!(sent, code);
+    }
+
+    // The request itself.
+    std::fs::create_dir_all(root.path().join("bare")).expect("bare");
+    for (path, file) in [
+        ("", None),
+        ("./nothing", None),
+        ("./bare", None),
+        ("audit", Some("missing.yaml")),
+    ] {
+        let mut asked = request(path);
+        asked.file = file.map(str::to_string);
+        let error = run(&ReplayBench, &asked, &place(root.path()))
+            .await
+            .expect_err("a bad request");
+        assert_eq!(error.code(), "FX_BAD_REQUEST", "{path} {file:?}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn one_check_of_a_folder_at_a_time() {
+    let root = tempfile::tempdir().expect("root");
+    let folder = copy("audit", root.path());
+    copy("stock", root.path());
+    let bench = Waiting::default();
+    let first = {
+        let (bench, place) = (bench.clone(), place(root.path()));
+        tokio::spawn(async move { run(&bench, &request("audit"), &place).await })
+    };
+    bench.entered().await;
+
+    // The same folder by another path.
+    let other = folder.display().to_string();
+    let busy = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run(&bench, &request(&other), &place(root.path())),
+    )
+    .await
+    .expect("refused at once, not run")
+    .expect_err("busy");
+    assert_eq!(busy.code(), "FX_BUSY");
+
+    // Another folder runs.
+    let second = {
+        let (bench, place) = (bench.clone(), place(root.path()));
+        tokio::spawn(async move { run(&bench, &request("stock"), &place).await })
+    };
+    bench.entered().await;
+    bench.go(2);
+    let first = first.await.expect("first").expect_err("released");
+    let second = second.await.expect("second").expect_err("released");
+    assert_eq!(
+        (first.code(), second.code()),
+        ("FX_BAD_REQUEST", "FX_BAD_REQUEST")
+    );
+
+    // Free again.
+    let bench = Waiting::default();
+    bench.go(1);
+    let again = run(&bench, &request("audit"), &place(root.path()))
+        .await
+        .expect_err("released");
+    assert_eq!(again.code(), "FX_BAD_REQUEST");
+}
+
+#[tokio::test]
+async fn a_relative_path_starts_at_the_folder_of_the_compose_file() {
+    let root = tempfile::tempdir().expect("root");
+    let project = root.path().join("project");
+    let elsewhere = root.path().join("elsewhere");
+    let in_project = copy("audit", &project);
+    let in_working = copy("audit", &elsewhere);
+    let compose = project.join("worker-compose.yaml");
+    std::fs::write(&compose, "workers: {}\n").expect("compose");
+    let bench = Waiting::default();
+    bench.go(3);
+
+    // The daemon's compose file.
+    let daemon = Place {
+        compose: Some(compose.clone()),
+        working: elsewhere.clone(),
+    };
+    let _ = run(&bench, &request("audit"), &daemon).await;
+    // No compose file: the working folder.
+    let _ = run(&bench, &request("./audit"), &place(&elsewhere)).await;
+    // A compose file of the request, relative to the working folder.
+    let mut asked = request("audit");
+    asked.file = Some("../project/worker-compose.yaml".into());
+    let _ = run(&bench, &asked, &place(&elsewhere)).await;
+
+    let canonical = |path: &Path| path.canonicalize().expect("canonical");
+    let seen: Vec<Asked> = bench.seen.lock().expect("seen").clone();
+    assert_eq!(
+        seen,
+        vec![
+            (canonical(&in_project), Some(compose.clone())),
+            (canonical(&in_working), None),
+            (
+                canonical(&in_project),
+                Some(elsewhere.join("../project/worker-compose.yaml"))
+            ),
+        ]
+    );
+}
