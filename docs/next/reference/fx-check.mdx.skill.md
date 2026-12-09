@@ -254,12 +254,12 @@ file. The check uses it when the worker under test has a compose entry and the f
 
 ### Calls through the library
 
-| Language               | Import                                                                                                                    | Calls                                                                                              |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| JavaScript, TypeScript | `import { state } from 'worker-clients'`, with `as`; `import * as w from 'worker-clients'`                                | `state.set(x)`, `w.state.set(x)`, `withClient(c).state.set(x)`, `state['1x'](x)`                   |
-| Python                 | `from worker_clients import state`, with `as`, or `*`; `import worker_clients`, with `as`; `import worker_clients.<name>` | `state.set(x)`, `state.set_async(x)`, `worker_clients.state.set(x)`, `with_client(c).state.set(x)` |
-| Rust                   | `use worker_clients::state;`, with `as`, a list, `*`, or a function: `use worker_clients::state::set;`                    | `state::set(x)`, `worker_clients::state::set(x)`, `with_client(&c).state().set(x)`                 |
-| Go                     | `import "worker-clients/state"`, with an alias or `.`                                                                     | `state.Set(ctx, x)`, `state.With(c).Set(ctx, x)`                                                   |
+| Language               | Import                                                                                                                                                                                                                                                    | Calls                                                                                                                                    |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| JavaScript, TypeScript | `import { state } from 'worker-clients'`, with `as`; `import * as w from 'worker-clients'`                                                                                                                                                                | `state.set(x)`, `w.state.set(x)`, `withClient(c).state.set(x)`, `state['1x'](x)`                                                         |
+| Python                 | `from worker_clients import state`, with `as`, or `*`; `import worker_clients`, with `as`; `import worker_clients.state`; `import worker_clients.state as s`; `from worker_clients.state import set`, with `as`; `from worker_clients import with_client` | `state.set(x)`, `state.set_async(x)`, `worker_clients.state.set(x)`, `s.set(x)`, `set(x)`, `set_async(x)`, `with_client(c).state.set(x)` |
+| Rust                   | `use worker_clients::state;`, with `as`, a list, `*`; a function: `use worker_clients::state::set;`, with `as`, a list: `use worker_clients::state::{get, set};`                                                                                          | `state::set(x)`, `worker_clients::state::set(x)`, `set(x)`, `with_client(&c).state().set(x)`                                             |
+| Go                     | `import "worker-clients/state"`, with an alias or `.`                                                                                                                                                                                                     | `state.Set(ctx, x)`, `state.With(c).Set(ctx, x)`                                                                                         |
 
 - The function ids are the public functions of the `interface.json` of each container of the compose
   file (in its `path://` folder, or in `.iii/workers/<container>/` for a package), and of each
@@ -272,6 +272,7 @@ file. The check uses it when the worker under test has a compose entry and the f
   The call is the parts of the id after the first, each in PascalCase, joined:
   `WebhookListenerStatus`. An id with one part is that part.
 - A name that two function ids give is not read: the scan cannot tell which function the call is.
+- Python `from worker_clients.state import *` is not read.
 - A call through the library is a call with a known id, as `iii.call` with a fixed text. A name that
   is not a call of the library gives no call.
 
@@ -291,13 +292,27 @@ worker-clients/javascript/state.d.ts, worker-clients/javascript/state.js are old
 
 The check uploads the files of `worker-clients/` as a second archive, after the files of the worker,
 and unpacks it at `/worker-clients`. The names that stay out of the upload of a worker stay out of
-it too. The files and folders lose their write bits, and the guest mounts the folder on itself
-read-only (`mount --bind`, then `remount,bind,ro`). The upload call of the sandbox has no read-only
-mode: a guest with no `mount` keeps only the modes, and root in the guest can write there.
+it too. Each VM gets its own copy: a write in `/worker-clients` does not reach the library on the
+host. The files and folders of the copy lose their write bits, and the guest mounts the folder on
+itself read-only (`mount --bind`, then `remount,bind,ro`). The upload call of the sandbox has no
+read-only mode: a guest with no `mount` keeps only the modes, and root in the guest can write in its
+copy.
 
-The Go build of the worker under test runs in a copy of its folder, so a `replace` of
-`worker-clients` to a relative path does not resolve there (see [Limits](#limits)). The Rust build
-runs in the worker folder, and a path dependency on `worker-clients/rust` resolves.
+A path from `/work` to the library resolves with any number of `../`: `/work/..` is `/`, so
+`../worker-clients/javascript` and `../../worker-clients/javascript` are both
+`/worker-clients/javascript`.
+
+### The builds and the library
+
+| Worker                          | Where it builds                                                                                                                                                                                         |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Go, the worker under test       | A copy at `<build>/root/<the path of the worker folder from the compose folder>`, with a copy of `worker-clients/go` at `<build>/root/worker-clients/go`. A relative `replace` to the library resolves. |
+| Go, a worker that the run needs | The worker folder.                                                                                                                                                                                      |
+| Rust                            | The worker folder.                                                                                                                                                                                      |
+| JavaScript, TypeScript, Python  | No host build: the install runs in the VM, with the library at `/worker-clients`.                                                                                                                       |
+
+`<build>` is `$TMPDIR/iii-fx-check-<uuid>/build/<worker>`. A Go worker under test whose folder is
+not under the compose folder builds in `<build>/src`, with no copy of the library.
 
 ## `cases.json`
 
@@ -435,15 +450,15 @@ panic, and a failure before the first log remove the check's folder.
 
 ## Limits
 
-| Limit                                              | Effect                                                                                               |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `env_file` of a container is not read              | Only `environment` reaches the worker.                                                               |
-| A `package://` bundle in the run                   | `FX_BAD_REQUEST`.                                                                                    |
-| A Go `replace` directive with a relative path      | The Go build of the worker under test runs in a copy of its folder, where the path does not resolve. |
-| Each Rust build starts with an empty target folder | Each check builds from scratch.                                                                      |
-| `vm_command` cases                                 | `FX_BAD_REQUEST`.                                                                                    |
-| `build.prebuild` in a manifest                     | `FX_BAD_REQUEST`.                                                                                    |
-| A local path dependency of Go, JavaScript, Python  | A warning. Its code is not in `source`.                                                              |
-| A `package://` worker that is not in the run       | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item.             |
-| One VM of 2048 MiB per worker of the run           | A run of many workers needs that memory on the host.                                                 |
-| Windows and Intel Macs                             | `FX_NO_SANDBOX`.                                                                                     |
+| Limit                                                                                    | Effect                                                                                   |
+| ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `env_file` of a container is not read                                                    | Only `environment` reaches the worker.                                                   |
+| A `package://` bundle in the run                                                         | `FX_BAD_REQUEST`.                                                                        |
+| A Go `replace` directive with a relative path to a folder other than `worker-clients/go` | The Go build of the worker under test runs in a copy, where the path does not resolve.   |
+| Each Rust build starts with an empty target folder                                       | Each check builds from scratch.                                                          |
+| `vm_command` cases                                                                       | `FX_BAD_REQUEST`.                                                                        |
+| `build.prebuild` in a manifest                                                           | `FX_BAD_REQUEST`.                                                                        |
+| A local path dependency of Go, JavaScript, Python                                        | A warning. Its code is not in `source`.                                                  |
+| A `package://` worker that is not in the run                                             | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item. |
+| One VM of 2048 MiB per worker of the run                                                 | A run of many workers needs that memory on the host.                                     |
+| Windows and Intel Macs                                                                   | `FX_NO_SANDBOX`.                                                                         |
