@@ -969,6 +969,7 @@ mod tests {
         assert_eq!(Host::current().is_ok(), supported);
     }
 
+    #[cfg(unix)]
     #[test]
     fn rust_with_coverage_on_linux_builds_for_the_host_with_cc() {
         let req = request("state", "rust", Some("binary"), true);
@@ -1038,6 +1039,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn rust_with_coverage_on_a_mac_builds_for_aarch64_linux_with_zig() {
         let req = request("state", "rust", Some("binary"), true);
@@ -1102,6 +1104,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_rust_dependency_builds_without_coverage() {
         let req = request("notes", "rust", Some("binary"), false);
@@ -1152,6 +1155,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn go_with_coverage_builds_a_copy_for_linux() {
         let req = request("stock", "go", Some("binary"), true);
@@ -1184,6 +1188,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_go_dependency_builds_in_its_folder() {
         let req = request("stock", "go", Some("binary"), false);
@@ -1200,6 +1205,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_binary_beside_the_manifest_is_not_built() {
         let dep = request("tool", "rust", Some("binary"), false);
@@ -1349,6 +1355,7 @@ mod tests {
         assert_eq!(on_path("folder", Some(path)), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn source_files_leave_out_the_files_of_the_check_and_sort_by_parts() {
         let dir = tempfile::tempdir().unwrap();

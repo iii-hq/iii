@@ -803,6 +803,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_start_runs_in_sh() {
         let script = start_script(&[("A".into(), "x y".into())], "echo \"$A\" > out");

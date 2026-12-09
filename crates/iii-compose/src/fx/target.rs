@@ -1072,6 +1072,7 @@ mod tests {
 
     // ---- the folder
 
+    #[cfg(unix)]
     #[test]
     fn a_relative_path_is_under_the_base() {
         assert_eq!(
@@ -1096,6 +1097,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_folder_must_hold_a_manifest() {
         let tree = Tree::new();
