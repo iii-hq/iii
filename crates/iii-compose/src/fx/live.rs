@@ -487,7 +487,8 @@ impl Live {
                 {
                     measure.install(vm, stack).await?;
                 }
-                progress.working(&worker.name, "installed").await;
+                // A done row: the time of "ready" counts from the start.
+                progress.done(&worker.name, "installed").await;
                 Ok::<_, FxError>(())
             },
         ))

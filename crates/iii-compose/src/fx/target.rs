@@ -110,14 +110,10 @@ pub fn base_dir(compose_file: Option<&Path>, working: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-/// `path` as given, or under `base` when it is relative. It reads no file.
+/// `path` as given, or under `base` when it is relative, with no `.` part. It
+/// reads no file.
 pub fn resolve_path(path: &str, base: &Path) -> PathBuf {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
+    crate::config::normalize(&base.join(path))
 }
 
 /// The worker folder of a request: a folder with an `iii.worker.yaml`, as its
@@ -1079,8 +1075,10 @@ mod tests {
     #[test]
     fn a_relative_path_is_under_the_base() {
         assert_eq!(
-            resolve_path("./state", Path::new("/p")),
-            PathBuf::from("/p/./state")
+            resolve_path("./state", Path::new("/p/."))
+                .display()
+                .to_string(),
+            "/p/state"
         );
         assert_eq!(
             resolve_path("/w/state", Path::new("/p")),
@@ -1113,6 +1111,10 @@ mod tests {
             "`path` is empty. It names the folder of the worker."
         );
         assert!(refused(worker_folder("nope", &base)).ends_with("/nope is not a folder."));
+        assert_eq!(
+            refused(worker_folder("./nothing", &tree.path("w/."))),
+            format!("{}/nothing is not a folder.", tree.path("w").display())
+        );
         assert!(refused(worker_folder("x/file", &base)).ends_with("/x/file is not a folder."));
         assert_eq!(
             refused(worker_folder("x", &base)),
