@@ -32,6 +32,9 @@ pub struct Out {
     /// What [`Out::json`] printed, for a test to read.
     #[cfg(test)]
     pub printed: std::sync::Mutex<Vec<Value>>,
+    /// The lines [`Out::line`] printed, for a test to read.
+    #[cfg(test)]
+    pub lines: std::sync::Mutex<Vec<String>>,
 }
 
 impl Out {
@@ -52,11 +55,15 @@ impl Out {
             github: std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true"),
             #[cfg(test)]
             printed: Default::default(),
+            #[cfg(test)]
+            lines: Default::default(),
         }
     }
 
     /// One line for a person.
     pub fn line(&self, text: &str) {
+        #[cfg(test)]
+        self.lines.lock().unwrap().push(text.to_owned());
         if self.json {
             let _ = writeln!(std::io::stderr().lock(), "{text}");
         } else {
@@ -124,6 +131,7 @@ impl Out {
             err_color: false,
             github: false,
             printed: Default::default(),
+            lines: Default::default(),
         }
     }
 

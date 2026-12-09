@@ -510,6 +510,8 @@ mod tests {
             environment_name: name.into(),
             branch: branch.map(str::to_owned),
             production,
+            prebuilt: false,
+            manifest: None,
             path: format!("Acme / web / {name}"),
         }
     }

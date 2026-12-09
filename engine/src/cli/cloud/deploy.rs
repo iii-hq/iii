@@ -7,7 +7,9 @@
 //! `iii cloud deploy`: sends the code of the folder (`uploads.create`, the archive `pack` makes)
 //! and creates a deployment of it (`cloud::deployments::create` with `upload`), or, with
 //! `--commit`, a deployment of that commit of the project's GitHub repository; either with the CI
-//! run that asks for it (`ci`). With `--wait`, the deployment's events until it ends. The same
+//! run that asks for it (`ci`). To an environment built by its CI (`deploy_trigger: prebuilt`),
+//! only the compose file and lock `iii build --publish` wrote are sent ([`built_by_ci`]), and a
+//! commit is refused. With `--wait`, the deployment's events until it ends. The same
 //! contract as `iii-cloud deploy` (iii-cloud's `crates/cli`). Where it goes ([`resolve`]) and how a
 //! deployment is followed once created ([`started`]) are `iii cloud rollback`'s too.
 
@@ -207,6 +209,15 @@ pub struct Environment {
     /// `None`: an environment without a branch, which deploys only the code its CI sends.
     #[serde(default)]
     pub branch: Option<String>,
+    /// What starts a deployment and who builds it: `push`, `ci` or `prebuilt` (built by its CI,
+    /// which sends only the compose file and the lock). `None` where iii cloud does not say it,
+    /// which deploys as `push` and `ci` do.
+    #[serde(default)]
+    pub deploy_trigger: Option<String>,
+    /// The compose file iii cloud deploys, from the repository root (inside the environment's
+    /// root directory). `None` where iii cloud does not say it.
+    #[serde(default)]
+    pub manifest: Option<String>,
 }
 
 impl Environment {
@@ -532,6 +543,68 @@ enum Code {
     },
     /// That commit of the project's repository.
     Commit(String),
+    /// The compose file and lock `iii build --publish` wrote, alone, for an environment built by
+    /// its CI: how the folder is named, and the files at the paths iii cloud reads them from.
+    Built {
+        shown: String,
+        files: Vec<(String, Vec<u8>)>,
+    },
+}
+
+/// A path inside the repository as iii cloud keeps one: `/` separated, with no empty, `.` or `..`
+/// segment.
+fn repository_path(path: &str) -> bool {
+    !path.contains('\\') && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
+}
+
+/// What an environment built by its CI (`deploy_trigger: prebuilt`) deploys of `code`: the
+/// compose file and lock `iii build --publish` wrote to `.iii/cloud/`, and nothing else of the
+/// folder. They go where iii cloud reads the environment's manifest and its lock (from the
+/// repository root, so inside the root directory), or, where iii cloud does not say the manifest,
+/// at the paths of their sources in the folder. A commit, or a folder without those files, is
+/// refused here, before anything is sent.
+fn built_by_ci(target: &Target, code: Code) -> Result<Code, CliError> {
+    let name = &target.environment_name;
+    let (shown, built) = match code {
+        Code::Commit(_) => {
+            return Err(CliError::usage(format!(
+                "environment `{name}` is built by its CI and deploys what the CI sends, not a commit: drop --commit, and run `iii cloud deploy` after `iii build --publish`"
+            )));
+        }
+        Code::Folder { shown, built, .. } => (shown, built),
+        built => return Ok(built),
+    };
+    let Ok([(source, compose), (source_lock, lock)]) = <[_; 2]>::try_from(built) else {
+        return Err(CliError::usage(format!(
+            "environment `{name}` is built by its CI, and {shown} has no files from `iii build --publish` in .iii/cloud/: run `iii build --publish` first, then `iii cloud deploy` (in the folder of the compose file, or name it with --dir)"
+        )));
+    };
+    let (at, lock_at) = match &target.manifest {
+        None => (source, source_lock),
+        Some(manifest) => {
+            if !repository_path(manifest) {
+                return Err(CliError::failed(format!(
+                    "iii cloud names `{manifest}` as the compose file of environment `{name}`, which is not a path of a repository: check --cloud-url, it is the address of iii cloud"
+                )));
+            }
+            let file = manifest.rsplit('/').next().unwrap_or(manifest);
+            if file != source {
+                return Err(CliError::usage(format!(
+                    "environment `{name}` deploys {manifest}, but the files in .iii/cloud/ were built from {source}: run `iii build --publish -f {file}` in the folder of {manifest}, then `iii cloud deploy` there"
+                )));
+            }
+            // As iii cloud names a manifest's lock.
+            let lock_at = format!(
+                "{}.lock",
+                manifest.strip_suffix(".yaml").unwrap_or(manifest)
+            );
+            (manifest.clone(), lock_at)
+        }
+    };
+    Ok(Code::Built {
+        shown,
+        files: vec![(at, compose), (lock_at, lock)],
+    })
 }
 
 pub async fn run(args: &DeployArgs) -> Result<i32, CliError> {
@@ -590,6 +663,11 @@ pub(super) struct Target {
     /// `None` for an environment without a branch.
     pub branch: Option<String>,
     pub production: bool,
+    /// Built by its CI (`deploy_trigger: prebuilt`): it deploys only the compose file and lock
+    /// `iii build --publish` wrote, and builds nothing.
+    pub prebuilt: bool,
+    /// The compose file it deploys, from the repository root, when iii cloud says it.
+    pub manifest: Option<String>,
     /// `Acme / web / production`.
     pub path: String,
 }
@@ -609,6 +687,8 @@ impl Target {
             environment_name: environment.name.clone(),
             branch: environment.branch.clone(),
             production: environment.production,
+            prebuilt: environment.deploy_trigger.as_deref() == Some("prebuilt"),
+            manifest: environment.manifest.clone(),
             path: format!("{shown} / {} / {}", project.name, environment.name),
         }
     }
@@ -741,12 +821,20 @@ async fn execute(
     pace: Pace,
 ) -> Result<i32, CliError> {
     let target = resolve(cloud, &args.ask(), remote).await?;
+    let code = if target.prebuilt {
+        built_by_ci(&target, code)?
+    } else {
+        code
+    };
     out.line(&match (&code, &target.branch) {
         (Code::Commit(sha), Some(branch)) => {
             format!("Deploying {sha} of {branch} to {}", target.path)
         }
         (Code::Commit(sha), None) => format!("Deploying {sha} to {}", target.path),
         (Code::Folder { shown, .. }, _) => format!("Deploying {shown} to {}", target.path),
+        (Code::Built { shown, .. }, _) => {
+            format!("Deploying the build of {shown} to {}", target.path)
+        }
     });
     if let Some(run) = &run {
         out.line(&run.line());
@@ -754,8 +842,11 @@ async fn execute(
     let mut body = json!({});
     // What --json prints beside the deployment.
     let mut result = json!({});
-    match code {
-        Code::Commit(sha) => body["commit"] = json!(sha),
+    let packed = match code {
+        Code::Commit(sha) => {
+            body["commit"] = json!(sha);
+            None
+        }
         Code::Folder { dir, shown, built } => {
             let packed = pack::pack(&dir, &shown, pack::MAX_ARCHIVE, built)?;
             out.line(&format!(
@@ -764,27 +855,43 @@ async fn execute(
                 if packed.files == 1 { "" } else { "s" },
                 pack::size(packed.archive.len() as u64)
             ));
-            let upload = cloud
-                .upload(
-                    &target.team_id,
-                    &target.environment_id,
-                    packed.archive.into(),
-                    || {
-                        out.line(&format!(
-                            "iii cloud is busy receiving code (or another upload of this team is in progress): sending it again, for up to {} minutes",
-                            BUSY.as_secs() / 60
-                        ))
-                    },
-                )
-                .await?;
-            let Some(id) = upload["id"].as_str() else {
-                return Err(CliError::failed(
-                    "iii cloud stored the code but did not say its id: run it again",
-                ));
-            };
-            body["upload"] = json!(id);
-            result["upload"] = upload;
+            Some(packed)
         }
+        Code::Built { files, .. } => {
+            let paths = files
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>()
+                .join(" and ");
+            let packed = pack::pack_files(files, pack::MAX_ARCHIVE)?;
+            out.line(&format!(
+                "Sending the compose file and the lock built by `iii build --publish` (your source stays here): {paths}, {}",
+                pack::size(packed.archive.len() as u64)
+            ));
+            Some(packed)
+        }
+    };
+    if let Some(packed) = packed {
+        let upload = cloud
+            .upload(
+                &target.team_id,
+                &target.environment_id,
+                packed.archive.into(),
+                || {
+                    out.line(&format!(
+                        "iii cloud is busy receiving code (or another upload of this team is in progress): sending it again, for up to {} minutes",
+                        BUSY.as_secs() / 60
+                    ))
+                },
+            )
+            .await?;
+        let Some(id) = upload["id"].as_str() else {
+            return Err(CliError::failed(
+                "iii cloud stored the code but did not say its id: run it again",
+            ));
+        };
+        body["upload"] = json!(id);
+        result["upload"] = upload;
     }
     if let Some(run) = &run {
         body["ci"] = run.json();
@@ -1217,6 +1324,8 @@ mod tests {
             name: "production".into(),
             production: true,
             branch: Some("main".into()),
+            deploy_trigger: None,
+            manifest: None,
         }];
         assert_eq!(pick_environment(&envs, "production").unwrap().id, "1");
         assert!(
@@ -1557,7 +1666,7 @@ mod tests {
     /// ([`crate::cli::cloud::fake`]).
     mod against_a_fake_cloud {
         use super::super::*;
-        use super::{args, write};
+        use super::{PUBLISHED, args, write};
         use crate::cli::cloud::fake::{FakeCloud, Key, Received, Uploads, key_answer};
         use crate::cli::cloud::out::Out;
         use crate::cli::cloud::session::{Session, Source};
@@ -1596,6 +1705,10 @@ mod tests {
             busy: u8,
             /// The key `keys.current` describes.
             key: Key,
+            /// The environment's `deploy_trigger`, where iii cloud says it.
+            trigger: Option<&'static str>,
+            /// The environment's `manifest`, where iii cloud says it.
+            manifest: Option<&'static str>,
         }
 
         const NORMAL: Behavior = Behavior {
@@ -1605,6 +1718,8 @@ mod tests {
             revoked: false,
             busy: 0,
             key: Key::Older,
+            trigger: None,
+            manifest: None,
         };
 
         async fn fake(dir: &Path, source: Source, behavior: Behavior) -> Fake {
@@ -1615,7 +1730,18 @@ mod tests {
                 revoked,
                 busy,
                 key,
+                trigger,
+                manifest,
             } = behavior;
+            // The environment as `environments.list` and `keys.current` describe it.
+            let described = |environment: &mut Value| {
+                if let Some(trigger) = trigger {
+                    environment["deploy_trigger"] = json!(trigger);
+                }
+                if let Some(manifest) = manifest {
+                    environment["manifest"] = json!(manifest);
+                }
+            };
             let mut fake = FakeCloud::start(dir).await;
             fake.answer(
                 "cloud::identity::me",
@@ -1625,9 +1751,11 @@ mod tests {
                 "cloud::projects::list",
                 json!({"projects": [{"id": "p1", "name": "web", "endpoint_slug": "web-x1", "repository": {"full_name": "acme/web"}}]}),
             );
+            let mut staging = json!({"id": "e1", "name": "staging"});
+            described(&mut staging);
             fake.answer(
                 "cloud::environments::list",
-                json!({"environments": [{"id": "e1", "name": "staging"}]}),
+                json!({"environments": [staging]}),
             );
             if revoked {
                 fake.function("cloud::keys::current", |_| async {
@@ -1638,7 +1766,15 @@ mod tests {
                     })
                 });
             } else {
-                fake.answer("cloud::keys::current", key_answer(key, &["deploy", "read"]));
+                let mut answer = key_answer(key, &["deploy", "read"]);
+                if answer["environment"].is_object() {
+                    described(&mut answer["environment"]);
+                }
+                let listed = answer.get_mut("environments").and_then(Value::as_array_mut);
+                for environment in listed.into_iter().flatten() {
+                    described(environment);
+                }
+                fake.answer("cloud::keys::current", answer);
             }
             let gets = Arc::new(Mutex::new(0));
             fake.function("cloud::deployments::get", move |_| {
@@ -1703,6 +1839,49 @@ mod tests {
                 shown: "the current folder".into(),
                 built: vec![],
             }
+        }
+
+        /// A project folder that `iii build --publish` built: its compose file, lock and code, and
+        /// the built compose file (with its header) and lock in `.iii/cloud/`.
+        fn built_folder(dir: &Path) -> (Code, String) {
+            write(
+                dir,
+                "worker-compose.yaml",
+                "containers:\n  api:\n    worker: path://.\n",
+            );
+            write(dir, "worker-compose.lock", "source-lock");
+            write(dir, "lib/main.ts", "export {}\n");
+            let built = format!(
+                "{}{PUBLISHED}",
+                BuiltFrom::of(dir, Path::new("worker-compose.yaml"))
+                    .unwrap()
+                    .header()
+            );
+            write(dir, ".iii/cloud/worker-compose.yaml", &built);
+            write(dir, ".iii/cloud/worker-compose.lock", "cloud-lock");
+            let code = Code::Folder {
+                dir: dir.to_owned(),
+                shown: "the current folder".into(),
+                built: built_files(dir).unwrap(),
+            };
+            (code, built)
+        }
+
+        /// The entries of the last archive sent, with the text of each.
+        fn sent(fake: &Fake) -> Vec<(String, String)> {
+            use std::io::Read;
+            let uploads = fake.uploads.lock().unwrap();
+            let body = uploads.last().expect("an upload").body.as_slice();
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(body));
+            tar.entries()
+                .unwrap()
+                .map(|entry| {
+                    let mut entry = entry.unwrap();
+                    let mut text = String::new();
+                    entry.read_to_string(&mut text).unwrap();
+                    (entry.path().unwrap().to_str().unwrap().to_owned(), text)
+                })
+                .collect()
         }
 
         fn saved() -> Source {
@@ -2050,6 +2229,233 @@ mod tests {
                 (2, "This API key was revoked.")
             );
             assert!(fake.created().is_empty());
+        }
+
+        /// An environment built by its CI, as iii cloud describes it.
+        fn built_by_ci(manifest: Option<&'static str>) -> Behavior {
+            Behavior {
+                trigger: Some("prebuilt"),
+                manifest,
+                ..NORMAL
+            }
+        }
+
+        async fn deploy(
+            fake: &Fake,
+            out: &Out,
+            env: Option<&str>,
+            code: Code,
+        ) -> Result<i32, CliError> {
+            execute(
+                &fake.cloud,
+                out,
+                &args(env),
+                code,
+                None,
+                Some("git@github.com:acme/web.git"),
+                PACE,
+            )
+            .await
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_environment_built_by_its_ci_gets_the_compose_file_and_lock_alone_where_it_reads_its_manifest()
+         {
+            let dir = tempfile::tempdir().unwrap();
+            let project = tempfile::tempdir().unwrap();
+            // The environment's root directory is `api`: its manifest is `api/worker-compose.yaml`,
+            // from the repository root, and the folder is `api`.
+            let fake = fake(
+                dir.path(),
+                saved(),
+                built_by_ci(Some("api/worker-compose.yaml")),
+            )
+            .await;
+            let (code, built) = built_folder(project.path());
+            let out = Out::plain();
+            assert_eq!(deploy(&fake, &out, Some("staging"), code).await.unwrap(), 0);
+            assert_eq!(
+                sent(&fake),
+                [
+                    ("src/".to_owned(), String::new()),
+                    ("src/api/".to_owned(), String::new()),
+                    (
+                        "src/api/worker-compose.lock".to_owned(),
+                        "cloud-lock".to_owned()
+                    ),
+                    ("src/api/worker-compose.yaml".to_owned(), built),
+                ]
+            );
+            let created = fake.created();
+            assert_eq!(created[0]["body"]["upload"], "u1");
+            assert!(created[0]["body"].get("commit").is_none());
+            let lines = out.lines.lock().unwrap();
+            assert_eq!(
+                lines[0],
+                "Deploying the build of the current folder to Acme / web / staging"
+            );
+            assert!(
+                lines[1].starts_with(
+                    "Sending the compose file and the lock built by `iii build --publish` (your source stays here): api/worker-compose.yaml and api/worker-compose.lock, "
+                ),
+                "{}",
+                lines[1]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn where_iii_cloud_does_not_say_the_manifest_the_two_files_go_at_their_sources_paths()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = tempfile::tempdir().unwrap();
+            let fake = fake(
+                dir.path(),
+                Source::Env,
+                Behavior {
+                    key: Key::One,
+                    ..built_by_ci(None)
+                },
+            )
+            .await;
+            let (code, built) = built_folder(project.path());
+            assert_eq!(deploy(&fake, &Out::plain(), None, code).await.unwrap(), 0);
+            assert_eq!(
+                sent(&fake),
+                [
+                    ("src/".to_owned(), String::new()),
+                    (
+                        "src/worker-compose.lock".to_owned(),
+                        "cloud-lock".to_owned()
+                    ),
+                    ("src/worker-compose.yaml".to_owned(), built),
+                ]
+            );
+            assert_eq!(fake.created()[0]["body"]["upload"], "u1");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_environment_built_by_its_ci_refuses_a_commit_or_a_folder_not_built_before_sending_anything()
+         {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = fake(
+                dir.path(),
+                Source::Env,
+                built_by_ci(Some("worker-compose.yaml")),
+            )
+            .await;
+            let nothing_sent = |fake: &Fake| {
+                assert!(fake.uploads.lock().unwrap().is_empty());
+                assert!(fake.created().is_empty());
+            };
+
+            let error = deploy(&fake, &Out::plain(), None, commit())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "environment `staging` is built by its CI and deploys what the CI sends, not a commit: drop --commit, and run `iii cloud deploy` after `iii build --publish`"
+                )
+            );
+            nothing_sent(&fake);
+
+            // A folder with no `.iii/cloud/` files.
+            let project = tempfile::tempdir().unwrap();
+            let error = deploy(&fake, &Out::plain(), None, folder(project.path()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "environment `staging` is built by its CI, and the current folder has no files from `iii build --publish` in .iii/cloud/: run `iii build --publish` first, then `iii cloud deploy` (in the folder of the compose file, or name it with --dir)"
+                )
+            );
+            nothing_sent(&fake);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn files_built_from_another_compose_file_than_the_environments_are_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let project = tempfile::tempdir().unwrap();
+            let fake = fake(
+                dir.path(),
+                saved(),
+                built_by_ci(Some("api/worker-compose-prod.yaml")),
+            )
+            .await;
+            let (code, _) = built_folder(project.path());
+            let error = deploy(&fake, &Out::plain(), Some("staging"), code)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "environment `staging` deploys api/worker-compose-prod.yaml, but the files in .iii/cloud/ were built from worker-compose.yaml: run `iii build --publish -f worker-compose-prod.yaml` in the folder of api/worker-compose-prod.yaml, then `iii cloud deploy` there"
+                )
+            );
+            assert!(fake.uploads.lock().unwrap().is_empty());
+            assert!(fake.created().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn push_and_ci_send_the_whole_folder_and_take_a_commit_as_before() {
+            for trigger in [None, Some("push"), Some("ci")] {
+                let dir = tempfile::tempdir().unwrap();
+                let project = tempfile::tempdir().unwrap();
+                let behavior = Behavior {
+                    trigger,
+                    manifest: Some("worker-compose.yaml"),
+                    ..NORMAL
+                };
+                let fake = fake(dir.path(), Source::Env, behavior).await;
+                let (code, built) = built_folder(project.path());
+                let out = Out::plain();
+                assert_eq!(
+                    deploy(&fake, &out, None, code).await.unwrap(),
+                    0,
+                    "{trigger:?}"
+                );
+                assert_eq!(
+                    sent(&fake),
+                    [
+                        ("src/".to_owned(), String::new()),
+                        ("src/lib/".to_owned(), String::new()),
+                        ("src/lib/main.ts".to_owned(), "export {}\n".to_owned()),
+                        (
+                            "src/worker-compose.lock".to_owned(),
+                            "cloud-lock".to_owned()
+                        ),
+                        ("src/worker-compose.yaml".to_owned(), built),
+                    ],
+                    "{trigger:?}"
+                );
+                let lines = out.lines.lock().unwrap().clone();
+                assert_eq!(
+                    lines[..2],
+                    [
+                        "Deploying the current folder to Acme / web / staging".to_owned(),
+                        format!(
+                            "Sending 3 files ({})",
+                            pack::size(fake.uploads.lock().unwrap()[0].size as u64)
+                        ),
+                    ],
+                    "{trigger:?}"
+                );
+                assert_eq!(
+                    deploy(&fake, &Out::plain(), None, commit()).await.unwrap(),
+                    0
+                );
+                let created = fake.created();
+                assert_eq!(
+                    created[1]["body"],
+                    json!({"commit": "abc1234"}),
+                    "{trigger:?}"
+                );
+                assert_eq!(fake.uploads.lock().unwrap().len(), 1, "{trigger:?}");
+            }
         }
     }
 }

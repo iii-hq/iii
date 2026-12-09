@@ -92,6 +92,12 @@ pub enum CloudCommand {
     /// the project's GitHub repository instead. In a CI, the run that asks (GitHub Actions,
     /// GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another) goes with it.
     ///
+    /// An environment built by its CI (Built by your CI, in its settings) builds nothing: only
+    /// that compose file and lock are sent, at the path of the environment's compose file, and
+    /// the rest of the folder stays here. Run `iii build --publish` first, in the folder of the
+    /// compose file; without its files, or with `--commit`, the deploy is refused before
+    /// anything is sent.
+    ///
     /// `III_TOKEN` (an API key, `iii_…`) names the environment, or, for a key of several
     /// environments, `--env` picks one of them. In GitHub Actions without it, a job with
     /// `permissions: id-token: write` signs in with GitHub's OIDC token, which the environment's
