@@ -26,12 +26,39 @@ type: "reference"
     names no worker and reads them all; `worker=api` writes them unlabelled. `follow=true` keeps
     writing until `Ctrl+C`. `--no-follow` gives the JSON response.
 
+  ## Compose reports the bytes it downloads
+
+  `compose::add` and `compose::update` send a `downloading` event per registry artifact on
+  `compose::on-operation-progress`, with `current` bytes of `total`: when the download starts,
+  then at most every 250 ms, and once more with `current` equal to `total` once its digest matched
+  and it is unpacked. While it downloads, `total` is absent when the server sends no length; the
+  last event carries the bytes received as both. `current` never goes back, even when a download
+  is retried. An artifact already in the package cache sends none. See
+  [Following an operation](/next/using-iii/compose#following-an-operation).
+
   ## `iii call` draws for its terminal
 
   - When a stream is bound, a request field marked `x-iii-terminal` gets what `iii call` knows of
     its terminal (`stdout`, `stderr`, `columns`, `rows`, `color`), so the function draws for it.
   - A signal within 200 ms of the first is the same one. One `Ctrl+C` in some terminals, such as
     psmux on Windows, arrives as two signals, and the copy ended the call at once with `130`.
+
+  ## `compose::add` starts a declared worker that does not run
+
+  `compose::add` of a worker the file already declares changed nothing when that worker's start
+  had failed or it was stopped, and its operation still ended with
+  `all requested workers are ready`. It now starts the named workers that are not running, and
+  the dependencies they need, as `compose::up container=<key>` would, and the operation ends with
+  how that went. See
+  [How compose::add edits a project](/next/understanding-iii/compose#how-composeadd-edits-a-project).
+
+  - An `add`, `update`, or `remove` that changes nothing now ends its operation with the line that
+    says so, as `iii call` already showed it:
+    `every requested worker was already declared; nothing changed` for `add`,
+    `everything already up to date` for `update`, and
+    `no requested worker was declared; nothing changed` for `remove`. Before, a client following
+    the operation read the success line, such as `all requested workers are ready`. `up`, `down`,
+    and `restart` end as before.
 </Update>
 
 <Update label="0.27.1" description="December 2026">

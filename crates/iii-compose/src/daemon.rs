@@ -1226,7 +1226,11 @@ impl Daemon {
             return Ok(None);
         };
         // Drop only preparation; lifecycle startup must roll back owned children.
-        let project = self.prepare_start_project(file, frozen, &shutdown).await;
+        let project = crate::operation::reporting_downloads(
+            crate::operation::active(&operation_id),
+            self.prepare_start_project(file, frozen, &shutdown),
+        )
+        .await;
         if shutdown.requested() {
             return Ok(None);
         }
@@ -1491,8 +1495,14 @@ impl Daemon {
                 ),
             )
             .await??;
-        self.prepare(&operation_id, prepared.install(&package_cache))
-            .await??;
+        self.prepare(
+            &operation_id,
+            crate::operation::reporting_downloads(
+                operation.clone(),
+                prepared.install(&package_cache),
+            ),
+        )
+        .await??;
         let yaml_changed =
             !added.is_empty() || !replaced.is_empty() || adapter.is_some() || migration.is_some();
         for (root, nodes) in resolved_graphs {
@@ -1518,6 +1528,17 @@ impl Daemon {
                 "add",
                 &operation_id,
                 Some(&container),
+                &requested,
+                version.clone(),
+            ))
+            .await?
+            {
+                return Ok(outcome);
+            }
+            if let Some(outcome) = Box::pin(self.start_requested_not_running(
+                path,
+                &operation_id,
+                &container,
                 &requested,
                 version.clone(),
             ))
@@ -1931,7 +1952,13 @@ impl Daemon {
             }
         }
         let acquired = self
-            .prepare(&operation_id, prepared.install(&package_cache))
+            .prepare(
+                &operation_id,
+                crate::operation::reporting_downloads(
+                    operation.clone(),
+                    prepared.install(&package_cache),
+                ),
+            )
             .await
             .and_then(|result| result);
         if let Err(error) = acquired {
@@ -2483,6 +2510,90 @@ impl Daemon {
                 .iter()
                 .chain(restarted.iter())
                 .chain(std::iter::once(&up)),
+        )))
+    }
+
+    /// An add of workers the file already declares, retried after one of them failed to start or
+    /// was stopped: the requested workers that do not run start, with the workers they depend on,
+    /// as `compose::up container=<key>` starts each, and the outcome is theirs. Adding a worker asks
+    /// for it to run: answering that nothing changed would leave it down. `None` when every
+    /// requested worker already runs. The caller holds the mutation lock.
+    ///
+    /// They start in one plan, as one `compose::up` of several containers would: the progress
+    /// counts each once, a required worker that fails stops the starts not yet begun and rolls
+    /// back what this start began, and so does a cancel.
+    async fn start_requested_not_running(
+        &self,
+        path: &Path,
+        operation_id: &str,
+        primary: &str,
+        requested: &[String],
+        version: Option<String>,
+    ) -> Result<Option<MutationOutcome>> {
+        let cancelled = || ComposeError::OperationCancelled {
+            operation_id: operation_id.to_string(),
+        };
+        // Waited through: `is_running` waits for the project, which a crash restart holds until
+        // it ends, and a cancel of the add should not wait for that.
+        let shutdown = self.cancellation(operation_id);
+        let loaded = shutdown
+            .run(self.loaded_project(path))
+            .await
+            .ok_or_else(cancelled)?;
+        let mut not_running = Vec::new();
+        for key in requested {
+            let running = match &loaded {
+                Some(project) => shutdown
+                    .run(project.is_running(key))
+                    .await
+                    .ok_or_else(cancelled)?,
+                None => false,
+            };
+            if !running && !not_running.contains(key) {
+                not_running.push(key.clone());
+            }
+        }
+        if not_running.is_empty() {
+            return Ok(None);
+        }
+        crate::report::daemon_line(
+            &format!(
+                "{}: declared but not running; starting as compose::up would",
+                not_running.join(", ")
+            ),
+            false,
+        );
+        // The preparation `compose::up container=<key>` makes, the whole file's: its packages, its
+        // sandbox migration and adapter, and the lock the loaded project holds. The add has just
+        // resolved and installed the whole file's packages too, so a broken one failed it already.
+        // On top, this loads the project when it is not loaded and puts back a package gone from
+        // the cache; like `compose::up`, the outcome counts none of that as a change.
+        let project = self.prepare_start_project(path, false, &shutdown).await;
+        if shutdown.requested() {
+            return Err(cancelled());
+        }
+        let project = project?;
+        crate::report::containers_starting();
+        let Some(up) = project
+            .up_targets_until_shutdown(&not_running, format!("{operation_id}-up"), shutdown)
+            .await
+        else {
+            return Err(cancelled());
+        };
+        // A start that failed still changed the project: it ran what the worker's start runs up to
+        // the failure (its build, its `pre_run` hook, its process) and recorded the failure.
+        let changed = up.changed
+            || up
+                .containers
+                .iter()
+                .any(|result| result.state == crate::state::ChildStatus::Failed);
+        Ok(Some(MutationOutcome::from_operations(
+            up.status,
+            changed,
+            Some(primary),
+            Some(requested),
+            version,
+            std::iter::once(&up),
         )))
     }
 
@@ -6456,6 +6567,107 @@ containers:
         );
         assert!(crate::edit::is_generated_container(&text, "sandbox-libkrun").unwrap());
         server.verify().await;
+    }
+
+    /// `compose::add kanban@latest` writes `version: latest` and locks the release it resolved
+    /// to, and its operation gets the download's bytes: `0` of the length first, all of it last.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_at_latest_keeps_the_tag_and_reports_the_download() {
+        use sha2::{Digest, Sha256};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let archive = archive_of("worker", 0o755, b"#!/bin/sh\nexec sleep 30\n");
+        let length = archive.len() as u64;
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/resolve"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "graph": [{
+                    "name": "kanban", "version": "0.4.2", "type": "binary",
+                    "binaries": { (crate::registry::host_targets()[0]): {
+                        "url": format!("{}/artifact", server.uri()),
+                        "sha256": hex::encode(Sha256::digest(&archive)),
+                    }},
+                }],
+                "edges": [],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path("/artifact"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  local: {worker: path://., scripts: {run: exit 0}}\n",
+        )
+        .unwrap();
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("add-latest-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        let operation = daemon.operations.create(1).await;
+        let mut events = operation.subscribe();
+
+        let written = crate::state::TEST_PACKAGE_CACHE
+            .scope(
+                cache.path().to_path_buf(),
+                crate::registry::TEST_REGISTRY.scope(
+                    server.uri(),
+                    until_written(
+                        &path,
+                        daemon.add(
+                            Some(&path),
+                            &["kanban@latest".to_string()],
+                            operation.id().to_string(),
+                        ),
+                    ),
+                ),
+            )
+            .await;
+        let mut downloads = Vec::new();
+        while let Ok(Some(delivery)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await
+        {
+            if let crate::operation::Delivery::Event(event) = delivery
+                && event.phase == crate::operation::DOWNLOADING_PHASE
+            {
+                downloads.push(event);
+            }
+        }
+        daemon.shutdown().await;
+
+        assert!(written, "the add never wrote the file");
+        let mut file = ComposeFile::load(&path).unwrap();
+        assert_eq!(file.containers["kanban"].version.as_deref(), Some("latest"));
+        crate::lockfile::attach(&mut file).unwrap();
+        assert_eq!(
+            file.containers["kanban"]
+                .resolved_package
+                .as_ref()
+                .map(|package| package.version.as_str()),
+            Some("0.4.2")
+        );
+        assert!(
+            downloads
+                .iter()
+                .all(|event| event.container.as_deref() == Some("kanban")),
+            "{downloads:#?}"
+        );
+        assert_eq!(
+            downloads.first().map(|event| (event.current, event.total)),
+            Some((Some(0), Some(length)))
+        );
+        assert_eq!(
+            downloads.last().map(|event| (event.current, event.total)),
+            Some((Some(length), Some(length)))
+        );
     }
 
     /// Runs `operation` until the compose file at `path` or its lock differs from before it, or

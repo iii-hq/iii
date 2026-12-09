@@ -557,7 +557,7 @@ async fn validating_a_file_does_not_take_the_project_on() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn configured_add_writes_settings_runs_hooks_and_is_idempotent() {
+async fn configured_add_writes_settings_runs_hooks_and_starts_a_failed_worker_again() {
     isolate_state();
     let port = spawn_engine().await;
     let daemon = start_daemon(port).await;
@@ -589,16 +589,30 @@ async fn configured_add_writes_settings_runs_hooks_and_is_idempotent() {
     assert!(!initial_hooks.is_empty());
     assert!(initial_hooks.lines().all(|mode| mode == "dev"));
     let once = std::fs::read_to_string(&file).unwrap();
-    let outcome = daemon
-        .add_configured(Some(&file), &workers, "same-add".to_string())
-        .await
-        .unwrap();
-    assert_eq!(serde_json::to_value(outcome).unwrap()["changed"], false);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), once);
+    // The same add leaves the file as it is. `api` is declared but does not run, so the add
+    // starts it again as `compose::up container=api` would: its hook runs once more, with the
+    // same settings, and it fails again, as a worker that is not required. That start changed
+    // the project, failed or not.
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        daemon.add_configured(Some(&file), &workers, "same-add".to_string()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let outcome = serde_json::to_value(outcome).unwrap();
+    assert_eq!(outcome["changed"], true, "{outcome}");
+    assert_eq!(outcome["status"], "ok", "{outcome}");
     assert_eq!(
-        std::fs::read_to_string(tmp.path().join("hook-output")).unwrap(),
-        initial_hooks
+        outcome["not_required_failures"],
+        serde_json::json!(["api"]),
+        "{outcome}"
     );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), once);
+    let retried_hooks = std::fs::read_to_string(tmp.path().join("hook-output")).unwrap();
+    let retried = retried_hooks.strip_prefix(&initial_hooks).unwrap();
+    assert!(!retried.is_empty(), "{retried_hooks}");
+    assert!(retried.lines().all(|mode| mode == "dev"), "{retried_hooks}");
 
     let mut changed = workers;
     if let iii_compose::edit::WorkerInput::Definition(fields) = &mut changed[0] {
@@ -616,9 +630,73 @@ async fn configured_add_writes_settings_runs_hooks_and_is_idempotent() {
     .unwrap();
     assert_eq!(serde_json::to_value(outcome).unwrap()["changed"], true);
     let final_hooks = std::fs::read_to_string(tmp.path().join("hook-output")).unwrap();
-    let changed_hooks = final_hooks.strip_prefix(&initial_hooks).unwrap();
+    let changed_hooks = final_hooks.strip_prefix(&retried_hooks).unwrap();
     assert!(!changed_hooks.is_empty());
     assert!(changed_hooks.lines().all(|mode| mode == "prod"));
+    daemon.shutdown().await;
+}
+
+/// The same add of a worker that runs changes nothing: not the file, not the worker, and its
+/// hook does not run again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_add_of_a_running_worker_is_idempotent() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let daemon = start_daemon(port).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let started = tmp.path().join("started");
+    let file = project(
+        tmp.path(),
+        "namespace: idempotent\nstartup_timeout: 10s\nstop_timeout: 100ms\ncontainers:\n  api:\n    worker: path://./workers/api\n",
+        &["api"],
+    );
+    let workers: Vec<iii_compose::edit::WorkerInput> = serde_json::from_value(serde_json::json!([{
+        "worker": "./workers/api",
+        "working_dir": ".",
+        "scripts": {
+            "pre_run": "printf '%s\\n' \"$MODE\" >> hook-output",
+            "run": "echo started >> started && sleep 30"
+        },
+        "environment": {"MODE": "dev"}
+    }]))
+    .unwrap();
+    let add = daemon.add_configured(Some(&file), &workers, "first-add".to_string());
+    let ready = async {
+        wait_for_start_markers(&[started.as_path()]).await;
+        register_test_worker(port, "idempotent", "api")
+    };
+    let (outcome, api) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(add, ready)
+    })
+    .await
+    .unwrap();
+    let outcome = serde_json::to_value(outcome.unwrap()).unwrap();
+    assert_eq!(outcome["changed"], true, "{outcome}");
+    assert_eq!(outcome["status"], "ok", "{outcome}");
+    let once = std::fs::read_to_string(&file).unwrap();
+    let hooks = std::fs::read_to_string(tmp.path().join("hook-output")).unwrap();
+    assert_eq!(hooks, "dev\n");
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        daemon.add_configured(Some(&file), &workers, "same-add".to_string()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let outcome = serde_json::to_value(outcome).unwrap();
+    assert_eq!(outcome["changed"], false, "{outcome}");
+    assert_eq!(outcome["status"], "ok", "{outcome}");
+    assert!(outcome.get("not_required_failures").is_none(), "{outcome}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), once);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("hook-output")).unwrap(),
+        hooks
+    );
+    assert_eq!(std::fs::read_to_string(&started).unwrap(), "started\n");
+
+    api.shutdown_async().await;
     daemon.shutdown().await;
 }
 

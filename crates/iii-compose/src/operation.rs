@@ -16,7 +16,7 @@ use std::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use iii_sdk::{
@@ -30,6 +30,89 @@ use tokio::sync::{RwLock, mpsc, watch};
 /// `input.operation_id` to follow one operation and on `input.terminal` for
 /// its final success or failure.
 pub const PROGRESS_FUNCTION_ID: &str = "compose::on-operation-progress";
+
+/// The phase of a registry artifact's download: `current` bytes of `total` (absent when the
+/// server sent no length), per container.
+pub const DOWNLOADING_PHASE: &str = "downloading";
+
+/// The least time between two `downloading` events of one container. The last one, where
+/// `current` equals `total`, is sent whatever the time.
+pub const DOWNLOAD_EVENT_INTERVAL: Duration = Duration::from_millis(250);
+
+tokio::task_local! {
+    /// The operation the registry downloads of this task report their bytes to.
+    static DOWNLOADS: Option<Arc<Operation>>;
+}
+
+/// Runs `future` with the registry downloads it makes reporting their bytes to `operation` as
+/// [`DOWNLOADING_PHASE`] events. Without an operation, they report nothing.
+///
+/// No `async fn`: its state would hold `future` twice, and a mutation's future is already large.
+pub(crate) fn reporting_downloads<F: std::future::Future>(
+    operation: Option<Arc<Operation>>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    DOWNLOADS.scope(operation, future)
+}
+
+/// The operation the downloads of this task report to: see [`reporting_downloads`].
+pub(crate) fn downloads() -> Option<Arc<Operation>> {
+    DOWNLOADS.try_with(Clone::clone).ok().flatten()
+}
+
+/// Lets one `downloading` event through per [`DOWNLOAD_EVENT_INTERVAL`].
+#[derive(Debug, Default)]
+struct DownloadThrottle {
+    last: Option<Instant>,
+}
+
+impl DownloadThrottle {
+    /// Whether an event at `now` goes out; one that does starts the next interval.
+    fn admit(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < DOWNLOAD_EVENT_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+/// What one artifact's download sent its operation, across every attempt at it.
+///
+/// A retry counts its bytes from 0 again, but a caller drawing a bar must never see it go back:
+/// nothing at or below the highest `current` sent goes out again, the start of a retry
+/// included.
+#[derive(Debug, Default)]
+pub(crate) struct DownloadReport {
+    throttle: DownloadThrottle,
+    sent: Option<(u64, Option<u64>)>,
+}
+
+impl DownloadReport {
+    /// Whether `(current, total)`, seen at `now`, goes out: above what was sent, and once per
+    /// [`DOWNLOAD_EVENT_INTERVAL`].
+    pub(crate) fn admit(&mut self, current: u64, total: Option<u64>, now: Instant) -> bool {
+        if self.sent.is_some_and(|(sent, _)| current <= sent) || !self.throttle.admit(now) {
+            return false;
+        }
+        self.sent = Some((current, total));
+        true
+    }
+
+    /// Whether the last event, `downloaded` of `downloaded`, still has to go out: not when the
+    /// last chunk already said exactly that.
+    pub(crate) fn finish(&mut self, downloaded: u64) -> bool {
+        let last = (downloaded, Some(downloaded));
+        if self.sent == Some(last) {
+            return false;
+        }
+        self.sent = Some(last);
+        true
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ProgressEvent {
@@ -349,6 +432,11 @@ impl Operation {
     ) {
         let event = {
             let mut state = self.state.write().await;
+            // Nothing follows the terminal event: a late download or warning would land after
+            // the stream its subscribers read has ended, under a sequence they never see.
+            if state.status != OperationStatus::Running {
+                return;
+            }
             state.phase = phase.into();
             state.sequence += 1;
             let event = ProgressEvent {
@@ -372,6 +460,27 @@ impl Operation {
     pub async fn emit(&self, container: Option<&str>, phase: &str, detail: impl Into<String>) {
         self.emit_progress(container, phase, detail, None, None, false)
             .await;
+    }
+
+    /// `container`'s registry artifact: `current` bytes of `total` received so far.
+    ///
+    /// A boxed `dyn` future: a download emits from deep inside a mutation's future, and the type
+    /// of the engine call behind the event would otherwise nest in it, past the depth the trait
+    /// solver follows when it proves that mutation `Send` (E0275 on rustc 1.100).
+    pub fn emit_download<'a>(
+        &'a self,
+        container: &'a str,
+        current: u64,
+        total: Option<u64>,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(self.emit_progress(
+            Some(container),
+            DOWNLOADING_PHASE,
+            format!("Downloading {container}"),
+            Some(current),
+            total,
+            false,
+        ))
     }
 
     pub(crate) async fn warn_once(&self, key: String, container: &str, detail: String) {
@@ -536,6 +645,97 @@ mod tests {
         assert_eq!(lines, OUTPUT_BACKLOG, "the backlog bounds what is held");
         assert_eq!(omitted, 5, "and says what it did not hold");
         assert!(terminal, "the terminal event still arrives, last");
+        client.shutdown_async().await;
+    }
+
+    #[test]
+    fn the_download_throttle_lets_one_event_through_per_interval() {
+        let start = Instant::now();
+        let mut throttle = DownloadThrottle::default();
+        assert!(throttle.admit(start), "the first event goes out");
+        assert!(!throttle.admit(start + Duration::from_millis(100)));
+        assert!(!throttle.admit(start + Duration::from_millis(249)));
+        assert!(throttle.admit(start + DOWNLOAD_EVENT_INTERVAL));
+        assert!(!throttle.admit(start + Duration::from_millis(400)));
+        assert!(throttle.admit(start + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn a_retried_download_never_reports_fewer_bytes_than_it_already_did() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut report = DownloadReport::default();
+        assert!(
+            report.admit(0, Some(100), at(0)),
+            "the first start goes out"
+        );
+        assert!(report.admit(80, Some(100), at(300)));
+        // The retry starts again from 0, and counts up through what was already sent.
+        assert!(
+            !report.admit(0, Some(100), at(900)),
+            "a retry's start does not"
+        );
+        assert!(!report.admit(40, Some(100), at(1200)));
+        assert!(
+            !report.admit(80, Some(100), at(1500)),
+            "nor the same count again"
+        );
+        assert!(report.admit(90, Some(100), at(1800)));
+        assert!(report.finish(100), "the last event goes out once");
+        assert!(!report.finish(100));
+    }
+
+    #[test]
+    fn the_last_event_is_not_sent_twice() {
+        let start = Instant::now();
+        let mut report = DownloadReport::default();
+        assert!(report.admit(0, Some(100), start));
+        assert!(report.admit(100, Some(100), start + DOWNLOAD_EVENT_INTERVAL));
+        assert!(
+            !report.finish(100),
+            "the last chunk already said 100 of 100"
+        );
+
+        // An empty body: its start is already its end.
+        let mut empty = DownloadReport::default();
+        assert!(empty.admit(0, Some(0), start));
+        assert!(!empty.finish(0));
+
+        // Without a length, the last chunk did not say the total: the last event does.
+        let mut unsized_body = DownloadReport::default();
+        assert!(unsized_body.admit(0, None, start));
+        assert!(unsized_body.admit(100, None, start + DOWNLOAD_EVENT_INTERVAL));
+        assert!(unsized_body.finish(100));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_emitted_after_the_terminal_event() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = OperationManager::new(&client).create(1).await;
+        operation
+            .finish(OperationStatus::Succeeded, "done".to_string())
+            .await;
+        let finished = operation.snapshot().await.last_sequence;
+        operation.emit_download("api", 10, Some(10)).await;
+        operation.emit(None, "warning", "late").await;
+        let snapshot = operation.snapshot().await;
+        assert_eq!(snapshot.last_sequence, finished);
+        assert_eq!(snapshot.phase, "complete");
+        client.shutdown_async().await;
+    }
+
+    #[tokio::test]
+    async fn downloads_report_to_the_operation_of_their_scope_only() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = OperationManager::new(&client).create(1).await;
+        assert!(downloads().is_none());
+        let inside = reporting_downloads(Some(Arc::clone(&operation)), async { downloads() }).await;
+        assert!(inside.is_some_and(|inside| Arc::ptr_eq(&inside, &operation)));
+        assert!(
+            reporting_downloads(None, async { downloads() })
+                .await
+                .is_none()
+        );
         client.shutdown_async().await;
     }
 
