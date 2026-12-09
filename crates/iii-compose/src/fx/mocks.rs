@@ -1,0 +1,1498 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The mocks of the cases, as the `Mocks` class of the demo has them.
+//!
+//! ```text
+//! http, tcp  one listener per destination (host, port) on 127.0.0.1; a forward
+//!            of the network policy of the VM sends the destination to it
+//! function   the list of `engine::calls::set`; the engine answers the call
+//! file       a file that the runner writes in the VM before the call
+//! ```
+//!
+//! A listener answers with the mocks of the run ([`Mocks::give`]) and records
+//! each request ([`Mocks::taken`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use base64::Engine as _;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use iii_sandbox_contract::NetworkForward;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{JoinHandle, JoinSet};
+
+use super::error::FxError;
+use super::json::{Json, Obj, dumps, py_str};
+use super::run::{Case, Request};
+
+/// The types of mock, and the keys that say where each one is.
+pub const MOCK_TYPES: [(&str, &[&str]); 4] = [
+    ("http", &["host", "port"]),
+    ("tcp", &["host", "port"]),
+    ("function", &["function"]),
+    ("file", &["path"]),
+];
+
+/// How long a tcp listener waits for each read of what the worker sends first,
+/// and then for the worker to close.
+const TCP_ASK: Duration = Duration::from_secs(3);
+const TCP_CLOSE: Duration = Duration::from_secs(5);
+
+/// The first byte of a TLS handshake.
+const TLS_HANDSHAKE: u8 = 0x16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Http,
+    Tcp,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Http => "http",
+            Kind::Tcp => "tcp",
+        }
+    }
+
+    fn of(mock: &Obj) -> Option<Kind> {
+        match mock.get("type").and_then(Json::as_str) {
+            Some("http") => Some(Kind::Http),
+            Some("tcp") => Some(Kind::Tcp),
+            _ => None,
+        }
+    }
+}
+
+/// Where an http or a tcp mock is: the host in lower case, and the port.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Destination {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Destination {
+    fn of(mock: &Obj) -> Option<Destination> {
+        Some(Destination {
+            host: mock.get("host")?.as_str()?.to_lowercase(),
+            port: port_of(mock.get("port")?)?,
+        })
+    }
+}
+
+/// A port as Python's `int()` reads it: an integer, or its text.
+fn port_of(value: &Json) -> Option<u16> {
+    let port = match value {
+        Json::Number(number) => number.as_u64().and_then(|n| u16::try_from(n).ok()),
+        Json::String(text) => text.trim().parse::<u16>().ok(),
+        _ => None,
+    };
+    port.filter(|&port| port != 0)
+}
+
+// ---------------------------------------------------------------------------
+// The check of a mock
+// ---------------------------------------------------------------------------
+
+/// Refuses a mock that the demo refuses (an unknown type, a key that says where
+/// it is is missing), or that would stop the run (a part that is not an object,
+/// a port, a status, a header or base64 that cannot be read).
+pub fn check_mock(case: &str, mock: &Json) -> Result<(), FxError> {
+    let bad = |what: String| Err(FxError::bad(format!("case `{case}`: {what}")));
+    let Some(mock) = mock.as_obj() else {
+        return bad("a mock must be an object.".into());
+    };
+    let kind = mock.get("type");
+    let Some((name, needs)) = MOCK_TYPES
+        .iter()
+        .find(|(name, _)| kind.and_then(Json::as_str) == Some(*name))
+    else {
+        let names: Vec<&str> = MOCK_TYPES.iter().map(|(name, _)| *name).collect();
+        return bad(format!(
+            "a mock has the type `{}`. The types are: {}.",
+            kind.map_or_else(|| "None".into(), py_str),
+            names.join(", ")
+        ));
+    };
+    if let Some(key) = needs.iter().find(|key| !mock.contains_key(**key)) {
+        return bad(format!("a `{name}` mock has no `{key}`."));
+    }
+    for part in ["request", "response"] {
+        if part_of(mock, part).is_none() {
+            return bad(format!(
+                "the `{part}` of a `{name}` mock must be an object."
+            ));
+        }
+    }
+    let text = |key: &str| mock.get(key).and_then(Json::as_str).is_some();
+    match *name {
+        "http" | "tcp" => {
+            if !text("host") {
+                return bad(format!("the `host` of a `{name}` mock must be a text."));
+            }
+            if mock.get("port").and_then(port_of).is_none() {
+                return bad(format!(
+                    "the `port` of a `{name}` mock must be a port number."
+                ));
+            }
+        }
+        "function" if !text("function") => {
+            return bad("the `function` of a `function` mock must be a text.".into());
+        }
+        "file" if !text("path") => {
+            return bad("the `path` of a `file` mock must be a text.".into());
+        }
+        _ => {}
+    }
+    let request = part_of(mock, "request").unwrap_or_default();
+    let response = part_of(mock, "response").unwrap_or_default();
+    match *name {
+        "http" => {
+            if object_or_empty(request.get("query")).is_none() {
+                return bad(
+                    "the `query` of the request of an `http` mock must be an object.".into(),
+                );
+            }
+            status_of(&response).map_err(|why| FxError::bad(format!("case `{case}`: {why}")))?;
+            headers_of(&response).map_err(|why| FxError::bad(format!("case `{case}`: {why}")))?;
+        }
+        "tcp" => {
+            for (part, value) in [("request", &request), ("response", &response)] {
+                data_of(value).map_err(|why| {
+                    FxError::bad(format!("case `{case}`: the {part} of a `tcp` mock: {why}"))
+                })?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The `request` or the `response` of a mock: `mock.get(part) or {}`. None when
+/// it is there and not an object.
+fn part_of(mock: &Obj, part: &str) -> Option<Obj> {
+    object_or_empty(mock.get(part))
+}
+
+fn object_or_empty(value: Option<&Json>) -> Option<Obj> {
+    match value {
+        Some(Json::Object(map)) => Some(map.clone()),
+        Some(value) if value.truthy() => None,
+        _ => Some(Obj::new()),
+    }
+}
+
+/// The destination of each http and tcp mock of the cases, sorted. A
+/// destination has one type.
+pub fn destinations(cases: &[Case]) -> Result<Vec<(Destination, Kind)>, FxError> {
+    let mut kinds: BTreeMap<Destination, Kind> = BTreeMap::new();
+    for mock in cases.iter().flat_map(|case| &case.mocks) {
+        let (Some(kind), Some(destination)) = (Kind::of(mock), Destination::of(mock)) else {
+            continue;
+        };
+        let known = *kinds.entry(destination.clone()).or_insert(kind);
+        if known != kind {
+            return Err(FxError::bad(format!(
+                "{}:{} has an http mock and a tcp mock. A destination has one type.",
+                destination.host, destination.port
+            )));
+        }
+    }
+    Ok(kinds.into_iter().collect())
+}
+
+// ---------------------------------------------------------------------------
+// Matching
+// ---------------------------------------------------------------------------
+
+/// Python's `==` between two JSON values: `1 == 1.0`, and `True == 1`.
+pub fn py_eq(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Null, Json::Null) => true,
+        (Json::String(a), Json::String(b)) => a == b,
+        (Json::Array(a), Json::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| py_eq(a, b))
+        }
+        (Json::Object(a), Json::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| py_eq(v, w)))
+        }
+        _ => match (number_of(a), number_of(b)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+    }
+}
+
+#[derive(PartialEq)]
+enum PyNumber {
+    Int(i128),
+    Float(f64),
+}
+
+fn number_of(value: &Json) -> Option<PyNumber> {
+    let number = match value {
+        Json::Bool(value) => PyNumber::Int(i128::from(*value)),
+        Json::Number(number) => match (number.as_i64(), number.as_u64()) {
+            (Some(n), _) => PyNumber::Int(n.into()),
+            (_, Some(n)) => PyNumber::Int(n.into()),
+            _ => PyNumber::Float(number.as_f64().unwrap_or(f64::NAN)),
+        },
+        _ => return None,
+    };
+    Some(match number {
+        // A float with no fraction is equal to its integer.
+        PyNumber::Float(f) if f.fract() == 0.0 && f.abs() < 1e38 => PyNumber::Int(f as i128),
+        other => other,
+    })
+}
+
+/// The demo's `has`: `value` has what `want` has, each key of an object at any
+/// depth, and every other value as it is. `value` None: not JSON.
+pub fn has(value: Option<&Json>, want: &Json) -> bool {
+    match want {
+        Json::Object(want) => match value {
+            Some(Json::Object(value)) => want
+                .iter()
+                .all(|(key, item)| value.get(key).is_some_and(|v| has(Some(v), item))),
+            _ => false,
+        },
+        _ => value.is_some_and(|value| py_eq(value, want)),
+    }
+}
+
+/// A query as `{key: its last value}`, as `parse_qs(query, keep_blank_values=True)`.
+fn query_of(query: &str) -> Obj {
+    let mut out = Obj::new();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        out.insert(key.into_owned(), Json::String(value.into_owned()));
+    }
+    out
+}
+
+/// An HTTP request, as the matching sees it.
+struct Asked<'a> {
+    method: &'a str,
+    path: &'a str,
+    query: &'a str,
+    text: &'a str,
+    /// The body as JSON, or None.
+    parsed: Option<&'a Json>,
+}
+
+/// True when the http mock answers the request.
+fn answers(mock: &Obj, asked: &Asked) -> bool {
+    let wants = part_of(mock, "request").unwrap_or_default();
+    // `str(asked.get("method", command)).upper() == command`.
+    let method = wants
+        .get("method")
+        .map_or_else(|| asked.method.to_string(), py_str);
+    if method.to_uppercase() != asked.method {
+        return false;
+    }
+    if wants
+        .get("path")
+        .is_some_and(|path| !py_eq(path, &Json::from(asked.path)))
+    {
+        return false;
+    }
+    let query = query_of(asked.query);
+    let Some(wanted) = object_or_empty(wants.get("query")) else {
+        return false;
+    };
+    if !wanted
+        .iter()
+        .all(|(key, value)| query.get(key) == Some(&Json::String(py_str(value))))
+    {
+        return false;
+    }
+    match wants.get("body") {
+        None | Some(Json::Null) => true,
+        Some(body @ (Json::Object(_) | Json::Array(_))) => has(asked.parsed, body),
+        Some(body) => asked.text == py_str(body),
+    }
+}
+
+/// The status of an http mock: `int(response.get("status", 200))`.
+fn status_of(response: &Obj) -> Result<StatusCode, String> {
+    let Some(value) = response.get("status") else {
+        return Ok(StatusCode::OK);
+    };
+    let number = match value {
+        Json::Number(number) => number.as_u64(),
+        Json::String(text) => text.trim().parse().ok(),
+        _ => None,
+    };
+    number
+        .and_then(|n| u16::try_from(n).ok())
+        .and_then(|n| StatusCode::from_u16(n).ok())
+        .ok_or_else(|| {
+            format!(
+                "the status `{}` of an `http` mock is not an HTTP status.",
+                py_str(value)
+            )
+        })
+}
+
+/// The headers of an http mock, as the demo sends them: the mock's own after
+/// the default `Content-Type`, which a mock header of any letter case replaces.
+fn headers_of(response: &Obj) -> Result<Vec<(HeaderName, HeaderValue)>, String> {
+    let given = object_or_empty(response.get("headers"))
+        .ok_or("the `headers` of an `http` mock must be an object.")?;
+    let mut out = Vec::new();
+    if !given
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case(CONTENT_TYPE.as_str()))
+    {
+        let kind = match response.get("body") {
+            None | Some(Json::String(_)) => "text/plain",
+            Some(_) => "application/json",
+        };
+        out.push((CONTENT_TYPE, HeaderValue::from_static(kind)));
+    }
+    for (name, value) in &given {
+        let header = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| format!("`{name}` is not an HTTP header name."))?;
+        let text = py_str(value);
+        let value = HeaderValue::from_str(&text)
+            .map_err(|_| format!("the header `{name}` has a value that HTTP cannot send."))?;
+        out.push((header, value));
+    }
+    Ok(out)
+}
+
+/// The bytes of the `request` or the `response` of a tcp mock: `{"data": text}`
+/// or `{"base64": text}`.
+pub fn data_of(part: &Obj) -> Result<Vec<u8>, String> {
+    if let Some(encoded) = part.get("base64") {
+        let Some(text) = encoded.as_str() else {
+            return Err("`base64` must be a text.".into());
+        };
+        // As `b64decode`: a character out of the alphabet is skipped.
+        let digits: String = text
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+            .collect();
+        return LENIENT
+            .decode(digits.trim_end_matches('='))
+            .map_err(|error| format!("`base64` cannot be read: {error}."));
+    }
+    Ok(part
+        .get("data")
+        .map_or_else(String::new, py_str)
+        .into_bytes())
+}
+
+const LENIENT: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
+
+// ---------------------------------------------------------------------------
+// Function and file mocks
+// ---------------------------------------------------------------------------
+
+/// The function mocks of a run, as `engine::calls::set` takes them, and the
+/// place in the case of each one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FunctionMocks {
+    /// `{function_id, request?: {payload}, response: {result} | {error: {code, message}}}`.
+    pub mocks: Vec<Value>,
+    index: Vec<usize>,
+}
+
+impl FunctionMocks {
+    /// The function mocks of `given`, each with its place in it.
+    pub fn of(given: &[Obj]) -> Self {
+        Self::of_placed(given.iter().enumerate())
+    }
+
+    fn of_placed<'a>(given: impl Iterator<Item = (usize, &'a Obj)>) -> Self {
+        let mut out = FunctionMocks::default();
+        for (index, mock) in given {
+            if mock.get("type").and_then(Json::as_str) == Some("function") {
+                out.mocks.push(engine_mock(mock));
+                out.index.push(index);
+            }
+        }
+        out
+    }
+
+    /// The input of `engine::calls::set`.
+    pub fn set_request(&self) -> Value {
+        json!({ "mocks": self.mocks })
+    }
+
+    /// The place in the case of the mock that the engine names `mock` in a
+    /// recorded call (its place in [`FunctionMocks::mocks`]).
+    pub fn case_index(&self, mock: usize) -> Option<usize> {
+        self.index.get(mock).copied()
+    }
+}
+
+/// A function mock of a case, as the engine reads it. Its answer is the
+/// demo engine's: an `error` wins, with `MOCK` and a text when the code or the
+/// message is not a text; else the `result`, null when there is none.
+fn engine_mock(mock: &Obj) -> Value {
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "function_id".into(),
+        Value::from(mock.get("function").map(py_str).unwrap_or_default()),
+    );
+    let request = part_of(mock, "request").unwrap_or_default();
+    if let Some(payload) = request.get("payload") {
+        out.insert("request".into(), json!({ "payload": value_of(payload) }));
+    }
+    let response = part_of(mock, "response").unwrap_or_default();
+    let answer = match response.get("error") {
+        Some(error) => {
+            let text = |key: &str, or: &str| {
+                error
+                    .get(key)
+                    .and_then(Json::as_str)
+                    .unwrap_or(or)
+                    .to_string()
+            };
+            json!({ "error": {
+                "code": text("code", "MOCK"),
+                "message": text("message", "an error of a mock"),
+            } })
+        }
+        None => json!({ "result": response.get("result").map_or(Value::Null, value_of) }),
+    };
+    out.insert("response".into(), answer);
+    Value::Object(out)
+}
+
+fn value_of(value: &Json) -> Value {
+    match value {
+        Json::Null => Value::Null,
+        Json::Bool(value) => Value::Bool(*value),
+        Json::Number(number) => Value::Number(number.clone()),
+        Json::String(text) => Value::String(text.clone()),
+        Json::Array(items) => Value::Array(items.iter().map(value_of).collect()),
+        Json::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), value_of(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// A file of a `file` mock: the runner writes it in the VM before the run with
+/// the mocks, and removes it before the run without them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileMock {
+    pub path: String,
+    /// `response.content`: a text as it is, any other value as JSON.
+    pub content: Vec<u8>,
+}
+
+pub fn file_mocks(given: &[Obj]) -> Vec<FileMock> {
+    given
+        .iter()
+        .filter(|mock| mock.get("type").and_then(Json::as_str) == Some("file"))
+        .map(|mock| {
+            let response = part_of(mock, "response").unwrap_or_default();
+            let content = match response.get("content") {
+                None => String::new(),
+                Some(Json::String(text)) => text.clone(),
+                Some(other) => dumps(other),
+            };
+            FileMock {
+                path: mock.get("path").map(py_str).unwrap_or_default(),
+                content: content.into_bytes(),
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The listeners
+// ---------------------------------------------------------------------------
+
+/// A listener of a destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listener {
+    pub destination: Destination,
+    pub kind: Kind,
+    /// Its port on 127.0.0.1.
+    pub to_port: u16,
+}
+
+/// What the listeners saw in a run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Taken {
+    /// Each request, in the order it came.
+    pub requests: Vec<Request>,
+    /// The places in the case of the http and tcp mocks that answered. The
+    /// runner adds the function mocks (see [`FunctionMocks::case_index`]).
+    pub used: BTreeSet<usize>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The number of the run: a request of an older run changes nothing.
+    run: u64,
+    /// The mocks of the run, each with its place in the case.
+    active: Vec<(usize, Obj)>,
+    used: BTreeSet<usize>,
+    seen: Vec<Request>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+}
+
+/// A request in the record: its run and its place.
+struct Seen {
+    run: u64,
+    at: usize,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn record(&self, request: Request) -> Seen {
+        let mut state = self.lock();
+        state.seen.push(request);
+        Seen {
+            run: state.run,
+            at: state.seen.len() - 1,
+        }
+    }
+
+    /// The mocks of the run for a destination, each with its place in the case.
+    fn candidates(&self, kind: Kind, destination: &Destination) -> Vec<(usize, Obj)> {
+        self.lock()
+            .active
+            .iter()
+            .filter(|(_, mock)| {
+                Kind::of(mock) == Some(kind) && Destination::of(mock).as_ref() == Some(destination)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn answered(&self, seen: &Seen, index: usize, status: Option<u16>, sent: Option<u64>) {
+        let mut state = self.lock();
+        if state.run != seen.run {
+            return;
+        }
+        state.used.insert(index);
+        if let Some(request) = state.seen.get_mut(seen.at) {
+            request.mock = Some(index);
+            request.status = status.or(request.status);
+            request.sent = sent.or(request.sent);
+        }
+    }
+}
+
+/// The listeners of the http and tcp mocks of the cases. Dropping it stops them
+/// and closes their connections.
+pub struct Mocks {
+    shared: Arc<Shared>,
+    listeners: Vec<Listener>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Mocks {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl Mocks {
+    /// One listener on a free port of 127.0.0.1 for each destination (see
+    /// [`destinations`]). It needs a Tokio runtime.
+    pub async fn start(destinations: Vec<(Destination, Kind)>) -> std::io::Result<Mocks> {
+        let shared = Arc::new(Shared::default());
+        let mut mocks = Mocks {
+            shared: shared.clone(),
+            listeners: Vec::new(),
+            tasks: Vec::new(),
+        };
+        for (destination, kind) in destinations {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let to_port = listener.local_addr()?.port();
+            mocks.tasks.push(tokio::spawn(accept(
+                listener,
+                kind,
+                destination.clone(),
+                shared.clone(),
+            )));
+            mocks.listeners.push(Listener {
+                destination,
+                kind,
+                to_port,
+            });
+        }
+        Ok(mocks)
+    }
+
+    pub fn listeners(&self) -> &[Listener] {
+        &self.listeners
+    }
+
+    /// The mocks of the next run, each with its place in the case. The record of
+    /// the run before is dropped.
+    pub fn give(&self, mocks: &[Obj]) {
+        let mut state = self.shared.lock();
+        state.run += 1;
+        state.active = mocks.iter().cloned().enumerate().collect();
+        state.used.clear();
+        state.seen.clear();
+    }
+
+    /// The forwards of the network policy for the destinations that have a mock
+    /// in this run, sorted.
+    pub fn forwards(&self) -> Vec<NetworkForward> {
+        let wanted: BTreeSet<Destination> = self
+            .shared
+            .lock()
+            .active
+            .iter()
+            .filter(|(_, mock)| Kind::of(mock).is_some())
+            .filter_map(|(_, mock)| Destination::of(mock))
+            .collect();
+        wanted
+            .into_iter()
+            .filter_map(|destination| {
+                let listener = self
+                    .listeners
+                    .iter()
+                    .find(|l| l.destination == destination)?;
+                Some(NetworkForward {
+                    name: destination.host,
+                    port: destination.port,
+                    to_port: listener.to_port,
+                })
+            })
+            .collect()
+    }
+
+    /// The function mocks of this run.
+    pub fn function_mocks(&self) -> FunctionMocks {
+        let state = self.shared.lock();
+        FunctionMocks::of_placed(state.active.iter().map(|(index, mock)| (*index, mock)))
+    }
+
+    /// What the listeners saw since [`Mocks::give`].
+    pub fn taken(&self) -> Taken {
+        let state = self.shared.lock();
+        Taken {
+            requests: state.seen.clone(),
+            used: state.used.clone(),
+        }
+    }
+}
+
+/// Accepts the connections of one listener. Its connections end with it.
+async fn accept(listener: TcpListener, kind: Kind, destination: Destination, shared: Arc<Shared>) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    // No file descriptor left, or the like: try again soon.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let (destination, shared) = (destination.clone(), shared.clone());
+                match kind {
+                    Kind::Http => connections.spawn(serve_http(stream, destination, shared)),
+                    Kind::Tcp => connections.spawn(serve_tcp(stream, destination, shared)),
+                };
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
+/// No mock answers: the connection closes with no answer, as a refused one.
+#[derive(Debug)]
+struct NoMock;
+
+impl std::fmt::Display for NoMock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no mock answers the request")
+    }
+}
+
+impl std::error::Error for NoMock {}
+
+async fn serve_http(stream: TcpStream, destination: Destination, shared: Arc<Shared>) {
+    let mut first = [0u8; 1];
+    match stream.peek(&mut first).await {
+        Ok(1) if first[0] == TLS_HANDSHAKE => {
+            shared.record(Request {
+                kind: Kind::Http.as_str().into(),
+                host: destination.host,
+                port: destination.port,
+                tls: true,
+                ..Request::default()
+            });
+            return;
+        }
+        Ok(1) => {}
+        _ => return,
+    }
+    let service = service_fn(move |request| answer(request, destination.clone(), shared.clone()));
+    // One request per connection, as the demo's HTTP/1.0 server: a forward
+    // applies to new connections only. A client that closes its side after
+    // the request still gets the answer, as from Python's server.
+    let _ = http1::Builder::new()
+        .keep_alive(false)
+        .half_close(true)
+        .title_case_headers(true)
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
+}
+
+async fn answer(
+    request: hyper::Request<hyper::body::Incoming>,
+    destination: Destination,
+    shared: Arc<Shared>,
+) -> Result<Response<Full<Bytes>>, NoMock> {
+    let method = request.method().as_str().to_string();
+    let path = request.uri().path().to_string();
+    let query = request.uri().query().unwrap_or_default().to_string();
+    let body = request
+        .into_body()
+        .collect()
+        .await
+        .map_err(|_| NoMock)?
+        .to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    let parsed: Option<Json> = serde_json::from_str(&text).ok();
+    let seen = shared.record(Request {
+        kind: Kind::Http.as_str().into(),
+        host: destination.host.clone(),
+        port: destination.port,
+        method: Some(method.clone()),
+        path: Some(path.clone()),
+        query: Some(query.clone()),
+        ..Request::default()
+    });
+    let asked = Asked {
+        method: &method,
+        path: &path,
+        query: &query,
+        text: &text,
+        parsed: parsed.as_ref(),
+    };
+    let Some((index, mock)) = shared
+        .candidates(Kind::Http, &destination)
+        .into_iter()
+        .find(|(_, mock)| answers(mock, &asked))
+    else {
+        return Err(NoMock);
+    };
+    let response = part_of(&mock, "response").unwrap_or_default();
+    // The check of the cases refused a status or a header that cannot be sent.
+    let status = status_of(&response).map_err(|_| NoMock)?;
+    let headers = headers_of(&response).map_err(|_| NoMock)?;
+    let data = match response.get("body") {
+        None => String::new(),
+        Some(Json::String(text)) => text.clone(),
+        Some(other) => dumps(other),
+    };
+    shared.answered(&seen, index, Some(status.as_u16()), None);
+    let mut out = Response::new(Full::new(Bytes::from(data)));
+    *out.status_mut() = status;
+    for (name, value) in headers {
+        // The length is the length of the body.
+        if name != CONTENT_LENGTH {
+            out.headers_mut().append(name, value);
+        }
+    }
+    Ok(out)
+}
+
+async fn serve_tcp(mut stream: TcpStream, destination: Destination, shared: Arc<Shared>) {
+    let seen = shared.record(Request {
+        kind: Kind::Tcp.as_str().into(),
+        host: destination.host.clone(),
+        port: destination.port,
+        sent: Some(0),
+        ..Request::default()
+    });
+    let candidates: Vec<(usize, Vec<u8>, Vec<u8>)> = shared
+        .candidates(Kind::Tcp, &destination)
+        .into_iter()
+        .map(|(index, mock)| {
+            let data = |part: &str| data_of(&part_of(&mock, part).unwrap_or_default());
+            (
+                index,
+                data("request").unwrap_or_default(),
+                data("response").unwrap_or_default(),
+            )
+        })
+        .collect();
+    // What the worker sends first, when a mock asks for it.
+    let want = candidates
+        .iter()
+        .map(|(_, asked, _)| asked.len())
+        .max()
+        .unwrap_or(0);
+    let mut got = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while got.len() < want {
+        match tokio::time::timeout(TCP_ASK, stream.read(&mut buffer)).await {
+            Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buffer[..n]),
+            _ => break,
+        }
+    }
+    let Some((index, _, answer)) = candidates
+        .into_iter()
+        .find(|(_, asked, _)| got.starts_with(asked))
+    else {
+        return; // no mock for what the worker sent: the connection closes
+    };
+    let sent = if !answer.is_empty() && stream.write_all(&answer).await.is_ok() {
+        answer.len() as u64
+    } else {
+        0
+    };
+    shared.answered(&seen, index, None, Some(sent));
+    // Until the worker closes.
+    while let Ok(Ok(n)) = tokio::time::timeout(TCP_CLOSE, stream.read(&mut buffer)).await {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(text: &str) -> Json {
+        serde_json::from_str(text).expect("JSON")
+    }
+
+    fn obj(text: &str) -> Obj {
+        json(text).as_obj().cloned().expect("an object")
+    }
+
+    fn case(mocks: &[&str]) -> Case {
+        Case {
+            function: "w::f".into(),
+            name: "c".into(),
+            mocks: mocks.iter().map(|m| obj(m)).collect(),
+            ..Case::default()
+        }
+    }
+
+    fn refused(mock: &str) -> String {
+        match check_mock("c", &json(mock)) {
+            Err(FxError::BadRequest(message)) => message,
+            other => panic!("{mock}: {other:?}"),
+        }
+    }
+
+    // ---- the check of a mock
+
+    #[test]
+    fn the_mock_refusals_of_the_demo() {
+        assert_eq!(
+            refused(r#"{"type": "smtp", "host": "a", "port": 25}"#),
+            "case `c`: a mock has the type `smtp`. The types are: http, tcp, function, file."
+        );
+        assert_eq!(
+            refused(r#"{"host": "a"}"#),
+            "case `c`: a mock has the type `None`. The types are: http, tcp, function, file."
+        );
+        assert_eq!(
+            refused(r#"{"type": "http", "host": "a"}"#),
+            "case `c`: a `http` mock has no `port`."
+        );
+        assert_eq!(
+            refused(r#"{"type": "function"}"#),
+            "case `c`: a `function` mock has no `function`."
+        );
+        assert_eq!(
+            refused(r#"{"type": "file"}"#),
+            "case `c`: a `file` mock has no `path`."
+        );
+    }
+
+    #[test]
+    fn a_mock_that_would_stop_the_run_is_refused() {
+        for (mock, why) in [
+            ("[]", "a mock must be an object."),
+            (
+                r#"{"type": "http", "host": 1, "port": 80}"#,
+                "the `host` of a `http` mock must be a text.",
+            ),
+            (
+                r#"{"type": "tcp", "host": "a", "port": 0}"#,
+                "the `port` of a `tcp` mock must be a port number.",
+            ),
+            (
+                r#"{"type": "tcp", "host": "a", "port": 70000}"#,
+                "the `port` of a `tcp` mock must be a port number.",
+            ),
+            (
+                r#"{"type": "http", "host": "a", "port": 80, "request": "GET"}"#,
+                "the `request` of a `http` mock must be an object.",
+            ),
+            (
+                r#"{"type": "function", "function": "a::b", "response": 5}"#,
+                "the `response` of a `function` mock must be an object.",
+            ),
+            (
+                r#"{"type": "http", "host": "a", "port": 80, "request": {"query": "x=1"}}"#,
+                "the `query` of the request of an `http` mock must be an object.",
+            ),
+            (
+                r#"{"type": "http", "host": "a", "port": 80, "response": {"status": 42}}"#,
+                "the status `42` of an `http` mock is not an HTTP status.",
+            ),
+            (
+                r#"{"type": "http", "host": "a", "port": 80, "response": {"headers": {"X-A": "a\nb"}}}"#,
+                "the header `X-A` has a value that HTTP cannot send.",
+            ),
+            (
+                r#"{"type": "tcp", "host": "a", "port": 1, "response": {"base64": "A"}}"#,
+                "the response of a `tcp` mock: `base64` cannot be read",
+            ),
+            (
+                r#"{"type": "function", "function": 3}"#,
+                "the `function` of a `function` mock must be a text.",
+            ),
+            (
+                r#"{"type": "file", "path": null}"#,
+                "the `path` of a `file` mock must be a text.",
+            ),
+        ] {
+            let message = refused(mock);
+            assert!(
+                message.starts_with(&format!("case `c`: {why}")),
+                "{mock}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mock_the_demo_takes_is_taken() {
+        for mock in [
+            r#"{"type": "http", "host": "Carrier.Mock", "port": "8080", "request": {}, "response": null}"#,
+            r#"{"type": "tcp", "host": "c", "port": 6379, "response": {"base64": "K1BP TkcNCg=="}}"#,
+            r#"{"type": "function", "function": "a::b", "response": {"error": {}}}"#,
+            r#"{"type": "file", "path": "/work/x", "response": {"content": {"a": 1}}}"#,
+        ] {
+            assert!(check_mock("c", &json(mock)).is_ok(), "{mock}");
+        }
+    }
+
+    #[test]
+    fn a_destination_has_one_type_as_in_the_demo() {
+        let cases = [
+            case(&[r#"{"type": "http", "host": "B", "port": 80}"#]),
+            case(&[
+                r#"{"type": "tcp", "host": "a", "port": 1}"#,
+                r#"{"type": "http", "host": "b", "port": 80}"#,
+                r#"{"type": "function", "function": "x::y"}"#,
+            ]),
+        ];
+        assert_eq!(
+            destinations(&cases).expect("one type each"),
+            vec![
+                (
+                    Destination {
+                        host: "a".into(),
+                        port: 1
+                    },
+                    Kind::Tcp
+                ),
+                (
+                    Destination {
+                        host: "b".into(),
+                        port: 80
+                    },
+                    Kind::Http
+                ),
+            ]
+        );
+        let both = [case(&[
+            r#"{"type": "http", "host": "a", "port": 1}"#,
+            r#"{"type": "tcp", "host": "A", "port": 1}"#,
+        ])];
+        match destinations(&both) {
+            Err(FxError::BadRequest(message)) => assert_eq!(
+                message,
+                "a:1 has an http mock and a tcp mock. A destination has one type."
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // ---- matching
+
+    #[test]
+    fn python_equality_of_json_values() {
+        assert!(py_eq(&json("1"), &json("1.0")));
+        assert!(py_eq(&json("true"), &json("1")));
+        assert!(py_eq(
+            &json("[1, {\"a\": 0}]"),
+            &json("[1.0, {\"a\": false}]")
+        ));
+        assert!(!py_eq(&json("1"), &json("\"1\"")));
+        assert!(!py_eq(&json("{\"a\": 1}"), &json("{\"a\": 1, \"b\": 2}")));
+        assert!(!py_eq(&json("1.5"), &json("1")));
+        assert!(!py_eq(&json("null"), &json("0")));
+    }
+
+    #[test]
+    fn has_looks_into_objects_and_compares_the_rest() {
+        let value =
+            json(r#"{"id": "o-1", "filter": {"status": "open", "limit": 5}, "tags": [1, 2]}"#);
+        assert!(has(
+            Some(&value),
+            &json(r#"{"filter": {"status": "open"}}"#)
+        ));
+        assert!(has(Some(&value), &json(r#"{"tags": [1, 2]}"#)));
+        assert!(!has(Some(&value), &json(r#"{"tags": [1]}"#)));
+        assert!(!has(
+            Some(&value),
+            &json(r#"{"filter": {"status": "closed"}}"#)
+        ));
+        assert!(!has(None, &json("{}")));
+        assert!(!has(Some(&json("[]")), &json("{}")));
+    }
+
+    #[test]
+    fn the_query_keeps_the_last_value_and_blank_ones() {
+        assert_eq!(
+            Json::from(query_of("a=1&b=&a=2&c&d=x+y%21&&")),
+            json(r#"{"a": "2", "b": "", "c": "", "d": "x y!"}"#)
+        );
+    }
+
+    fn asked<'a>(
+        method: &'a str,
+        path: &'a str,
+        query: &'a str,
+        text: &'a str,
+        parsed: Option<&'a Json>,
+    ) -> Asked<'a> {
+        Asked {
+            method,
+            path,
+            query,
+            text,
+            parsed,
+        }
+    }
+
+    #[test]
+    fn an_http_mock_answers_by_method_path_query_and_body() {
+        let mock = obj(
+            r#"{"type": "http", "host": "a", "port": 80, "request": {"method": "post", "path": "/v1/s",
+                "query": {"service": "express", "n": 2}, "body": {"order": {"id": "o-7"}}}}"#,
+        );
+        let body = json(r#"{"order": {"id": "o-7", "qty": 1}}"#);
+        let text = r#"{"order": {"id": "o-7", "qty": 1}}"#;
+        let query = "service=express&n=2&x=1";
+        assert!(answers(
+            &mock,
+            &asked("POST", "/v1/s", query, text, Some(&body))
+        ));
+        assert!(!answers(
+            &mock,
+            &asked("GET", "/v1/s", query, text, Some(&body))
+        ));
+        assert!(!answers(
+            &mock,
+            &asked("POST", "/v1/t", query, text, Some(&body))
+        ));
+        assert!(!answers(
+            &mock,
+            &asked("POST", "/v1/s", "service=express&n=3", text, Some(&body))
+        ));
+        let other = json(r#"{"order": {"id": "o-8"}}"#);
+        assert!(!answers(
+            &mock,
+            &asked("POST", "/v1/s", query, "", Some(&other))
+        ));
+        assert!(!answers(
+            &mock,
+            &asked("POST", "/v1/s", query, "not json", None)
+        ));
+        // A body that is a text is the text of the request.
+        let mock =
+            obj(r#"{"type": "http", "host": "a", "port": 80, "request": {"body": "ord_7"}}"#);
+        assert!(answers(&mock, &asked("PUT", "/", "", "ord_7", None)));
+        assert!(!answers(&mock, &asked("PUT", "/", "", "ord_8", None)));
+        // No request: any request with a method in capitals, as `upper()` checks.
+        let mock = obj(r#"{"type": "http", "host": "a", "port": 80}"#);
+        assert!(answers(&mock, &asked("DELETE", "/x", "", "", None)));
+        assert!(!answers(&mock, &asked("delete", "/x", "", "", None)));
+    }
+
+    // ---- function and file mocks
+
+    #[test]
+    fn function_mocks_have_the_form_of_engine_calls_set() {
+        let given = [
+            obj(
+                r#"{"type": "file", "path": "/work/a.json", "response": {"content": {"sku": "tea"}}}"#,
+            ),
+            obj(
+                r#"{"type": "function", "function": "stock::reserve", "request": {"payload": {"sku": "tea"}, "x": 1},
+                    "response": {"result": {"reserved": 2}}}"#,
+            ),
+            obj(r#"{"type": "tcp", "host": "pg", "port": 5432}"#),
+            obj(r#"{"type": "function", "function": "stock::reserve",
+                    "response": {"error": {"code": "OUT_OF_STOCK", "message": "no tea"}}}"#),
+            obj(
+                r#"{"type": "function", "function": "a::b", "request": {"payload": null}, "response": {"error": {"code": 7}}}"#,
+            ),
+            obj(r#"{"type": "function", "function": "a::c", "request": {}}"#),
+        ];
+        let mocks = FunctionMocks::of(&given);
+        // The engine's `CallMock`: no other key, one of `result` and `error`.
+        assert_eq!(
+            mocks.set_request(),
+            json!({ "mocks": [
+                { "function_id": "stock::reserve", "request": { "payload": { "sku": "tea" } },
+                  "response": { "result": { "reserved": 2 } } },
+                { "function_id": "stock::reserve",
+                  "response": { "error": { "code": "OUT_OF_STOCK", "message": "no tea" } } },
+                { "function_id": "a::b", "request": { "payload": null },
+                  "response": { "error": { "code": "MOCK", "message": "an error of a mock" } } },
+                { "function_id": "a::c", "response": { "result": null } },
+            ] })
+        );
+        assert_eq!(mocks.case_index(0), Some(1));
+        assert_eq!(mocks.case_index(1), Some(3));
+        assert_eq!(mocks.case_index(3), Some(5));
+        assert_eq!(mocks.case_index(4), None);
+        assert_eq!(FunctionMocks::of(&[]).set_request(), json!({ "mocks": [] }));
+    }
+
+    #[test]
+    fn a_file_mock_is_its_text_or_its_json() {
+        let given = [
+            obj(
+                r#"{"type": "file", "path": "/work/a.json", "response": {"content": {"sku": "tea", "qty": 2}}}"#,
+            ),
+            obj(r#"{"type": "function", "function": "a::b"}"#),
+            obj(r#"{"type": "file", "path": "/work/b.txt", "response": {"content": "héllo"}}"#),
+            obj(r#"{"type": "file", "path": "/work/c"}"#),
+        ];
+        assert_eq!(
+            file_mocks(&given),
+            vec![
+                FileMock {
+                    path: "/work/a.json".into(),
+                    content: br#"{"sku": "tea", "qty": 2}"#.to_vec()
+                },
+                FileMock {
+                    path: "/work/b.txt".into(),
+                    content: "héllo".as_bytes().to_vec()
+                },
+                FileMock {
+                    path: "/work/c".into(),
+                    content: vec![]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tcp_data_is_a_text_or_base64() {
+        assert_eq!(
+            data_of(&obj(r#"{"data": "+PONG\r\n"}"#)),
+            Ok(b"+PONG\r\n".to_vec())
+        );
+        assert_eq!(data_of(&obj(r#"{"base64": "AAEC"}"#)), Ok(vec![0, 1, 2]));
+        assert_eq!(data_of(&obj(r#"{"base64": "AA\nEC"}"#)), Ok(vec![0, 1, 2]));
+        assert_eq!(data_of(&obj(r#"{"data": 12}"#)), Ok(b"12".to_vec()));
+        assert_eq!(data_of(&Obj::new()), Ok(vec![]));
+    }
+
+    // ---- the listeners
+
+    async fn start(mocks: &[&str]) -> Mocks {
+        let cases = [case(mocks)];
+        let listeners = Mocks::start(destinations(&cases).expect("destinations"))
+            .await
+            .expect("listeners");
+        listeners.give(&cases[0].mocks);
+        listeners
+    }
+
+    fn port(mocks: &Mocks, host: &str) -> u16 {
+        mocks
+            .listeners()
+            .iter()
+            .find(|l| l.destination.host == host)
+            .expect("a listener")
+            .to_port
+    }
+
+    /// Sends `bytes`, closes the side of the client, and reads until the listener closes.
+    async fn exchange(port: u16, bytes: &[u8]) -> Vec<u8> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        // The listener can close first (a TLS start): then a write fails.
+        let _ = stream.write_all(bytes).await;
+        let _ = stream.shutdown().await;
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out)).await;
+        out
+    }
+
+    fn http(method: &str, target: &str, body: &str) -> Vec<u8> {
+        format!(
+            "{method} {target} HTTP/1.1\r\nHost: carrier.mock:8080\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    const CARRIER: &str = r#"{"type": "http", "host": "Carrier.Mock", "port": 8080,
+        "request": {"method": "POST", "path": "/v1/shipments", "query": {"service": "express"}, "body": {"id": "o-7"}},
+        "response": {"status": 201, "headers": {"X-Carrier": "mock"}, "body": {"tracking": "trk_7", "note": "—"}}}"#;
+
+    #[tokio::test]
+    async fn an_http_mock_answers_with_its_status_headers_and_json_body() {
+        let mocks = start(&[r#"{"type": "tcp", "host": "pg", "port": 5432}"#, CARRIER]).await;
+        let answer = exchange(
+            port(&mocks, "carrier.mock"),
+            &http(
+                "POST",
+                "/v1/shipments?service=express",
+                r#"{"id": "o-7", "qty": 2}"#,
+            ),
+        )
+        .await;
+        let answer = String::from_utf8(answer).expect("text");
+        let (head, body) = answer.split_once("\r\n\r\n").expect("a head");
+        assert!(head.starts_with("HTTP/1.1 201 Created\r\n"), "{head}");
+        assert!(
+            head.contains("\r\nContent-Type: application/json\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("\r\nX-Carrier: mock\r\n"), "{head}");
+        assert!(
+            head.contains(&format!("\r\nContent-Length: {}", body.len())),
+            "{head}"
+        );
+        // `json.dumps`: Python's separators, and `\uXXXX` for non-ASCII.
+        assert_eq!(body, "{\"tracking\": \"trk_7\", \"note\": \"\\u2014\"}");
+        let taken = mocks.taken();
+        assert_eq!(
+            taken.requests,
+            vec![Request {
+                kind: "http".into(),
+                host: "carrier.mock".into(),
+                port: 8080,
+                method: Some("POST".into()),
+                path: Some("/v1/shipments".into()),
+                query: Some("service=express".into()),
+                status: Some(201),
+                mock: Some(1),
+                ..Request::default()
+            }]
+        );
+        assert_eq!(taken.used, BTreeSet::from([1]));
+    }
+
+    #[tokio::test]
+    async fn an_http_mock_with_a_text_body_and_a_content_type_of_its_own() {
+        let mocks = start(&[
+            r#"{"type": "http", "host": "a", "port": 80, "response": {"status": 500,
+                "headers": {"content-type": "text/csv"}, "body": "the carrier is down"}}"#,
+        ])
+        .await;
+        let answer = String::from_utf8(exchange(port(&mocks, "a"), &http("GET", "/", "")).await)
+            .expect("text");
+        assert!(
+            answer.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            "{answer}"
+        );
+        // The mock's header replaces the default one, in any letter case.
+        assert!(
+            answer.contains("\r\nContent-Type: text/csv\r\n"),
+            "{answer}"
+        );
+        assert!(!answer.contains("text/plain"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\nthe carrier is down"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn an_http_request_no_mock_answers_closes_with_no_answer_as_the_demo() {
+        let mocks = start(&[CARRIER]).await;
+        let to = port(&mocks, "carrier.mock");
+        // The wrong path, then the wrong body.
+        assert!(
+            exchange(to, &http("POST", "/v2?service=express", r#"{"id": "o-7"}"#))
+                .await
+                .is_empty()
+        );
+        assert!(
+            exchange(
+                to,
+                &http("POST", "/v1/shipments?service=express", r#"{"id": "o-8"}"#)
+            )
+            .await
+            .is_empty()
+        );
+        let taken = mocks.taken();
+        assert_eq!(taken.requests.len(), 2);
+        assert!(
+            taken
+                .requests
+                .iter()
+                .all(|r| r.mock.is_none() && r.status.is_none())
+        );
+        assert_eq!(taken.requests[0].path.as_deref(), Some("/v2"));
+        assert!(taken.used.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tls_start_is_recorded_and_closed_as_the_demo() {
+        let mocks = start(&[CARRIER]).await;
+        // The first bytes of a TLS 1.0 ClientHello record.
+        let hello = [0x16, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5];
+        assert!(
+            exchange(port(&mocks, "carrier.mock"), &hello)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            mocks.taken().requests,
+            vec![Request {
+                kind: "http".into(),
+                host: "carrier.mock".into(),
+                port: 8080,
+                tls: true,
+                ..Request::default()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tcp_mock_answers_what_starts_with_its_request() {
+        let mocks = start(&[
+            r#"{"type": "tcp", "host": "cache", "port": 6379, "request": {"data": "PING\r\n"}, "response": {"data": "+PONG\r\n"}}"#,
+        ])
+        .await;
+        let to = port(&mocks, "cache");
+        assert_eq!(exchange(to, b"PING\r\nmore").await, b"+PONG\r\n");
+        // What the worker sends does not start with the request: no answer.
+        assert!(exchange(to, b"QUIT\r\n").await.is_empty());
+        let taken = mocks.taken();
+        let tcp = |mock: Option<usize>, sent: u64| Request {
+            kind: "tcp".into(),
+            host: "cache".into(),
+            port: 6379,
+            mock,
+            sent: Some(sent),
+            ..Request::default()
+        };
+        assert_eq!(taken.requests, vec![tcp(Some(0), 7), tcp(None, 0)]);
+        assert_eq!(taken.used, BTreeSet::from([0]));
+    }
+
+    #[tokio::test]
+    async fn a_tcp_mock_with_no_data_accepts_and_sends_nothing() {
+        let mocks = start(&[r#"{"type": "tcp", "host": "pg", "port": 5432}"#]).await;
+        let mut stream = TcpStream::connect(("127.0.0.1", port(&mocks, "pg")))
+            .await
+            .expect("connect");
+        stream.write_all(b"\0\0\0\x08").await.expect("send");
+        stream.shutdown().await.expect("close");
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.expect("read");
+        assert!(out.is_empty());
+        let request = &mocks.taken().requests[0];
+        assert_eq!((request.mock, request.sent), (Some(0), Some(0)));
+    }
+
+    #[tokio::test]
+    async fn the_forwards_are_the_destinations_of_the_run_and_give_resets_the_record() {
+        let cases = [
+            case(&[r#"{"type": "tcp", "host": "pg", "port": 5432}"#, CARRIER]),
+            case(&[r#"{"type": "function", "function": "a::b"}"#]),
+        ];
+        let mocks = Mocks::start(destinations(&cases).expect("destinations"))
+            .await
+            .expect("listeners");
+        assert_eq!(mocks.listeners().len(), 2);
+        assert!(mocks.forwards().is_empty(), "no run yet");
+        mocks.give(&cases[0].mocks);
+        assert_eq!(
+            mocks.forwards(),
+            vec![
+                NetworkForward {
+                    name: "carrier.mock".into(),
+                    port: 8080,
+                    to_port: port(&mocks, "carrier.mock")
+                },
+                NetworkForward {
+                    name: "pg".into(),
+                    port: 5432,
+                    to_port: port(&mocks, "pg")
+                },
+            ]
+        );
+        exchange(port(&mocks, "pg"), b"x").await;
+        assert_eq!(mocks.taken().requests.len(), 1);
+        mocks.give(&cases[1].mocks);
+        assert!(mocks.forwards().is_empty());
+        assert_eq!(mocks.taken(), Taken::default());
+        assert_eq!(mocks.function_mocks().case_index(0), Some(0));
+        // A connection with no mock of the run gets no answer.
+        assert!(
+            exchange(
+                port(&mocks, "carrier.mock"),
+                &http("POST", "/v1/shipments", "")
+            )
+            .await
+            .is_empty()
+        );
+        assert_eq!(mocks.taken().requests[0].mock, None);
+    }
+
+    #[tokio::test]
+    async fn the_listeners_stop_when_the_mocks_drop() {
+        let mocks = start(&[r#"{"type": "tcp", "host": "pg", "port": 5432}"#]).await;
+        let to = port(&mocks, "pg");
+        drop(mocks);
+        let mut closed = false;
+        for _ in 0..50 {
+            if TcpStream::connect(("127.0.0.1", to)).await.is_err() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(closed, "the port {to} still listens");
+    }
+}

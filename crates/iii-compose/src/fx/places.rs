@@ -64,7 +64,7 @@ fn json_to_yaml(value: &Json) -> serde_yaml::Value {
     }
 }
 
-fn yaml_to_json(value: &serde_yaml::Value) -> Json {
+pub(crate) fn yaml_to_json(value: &serde_yaml::Value) -> Json {
     match value {
         serde_yaml::Value::Null => Json::Null,
         serde_yaml::Value::Bool(value) => Json::Bool(*value),

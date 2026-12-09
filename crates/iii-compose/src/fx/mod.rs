@@ -12,6 +12,9 @@
 //! (`effects.json`) and the `interface.json` of the worker, byte for byte.
 //!
 //! ```text
+//! target  the worker folder, its manifest, its compose entry, its cases
+//! mocks   the listeners of the http and tcp mocks, the function and file mocks
+//! error   the errors of the check, each with its code
 //! places  the place of a type that names a key (an env, a key of the configuration)
 //! run     the Driver (VMs, or a replay) and the run of the cases
 //! judge   what a call did, against the types of its function
@@ -19,8 +22,11 @@
 //! json    an ordered JSON value, and the text of Python's json module
 //! ```
 
+pub mod error;
 pub mod json;
 pub mod judge;
 pub mod list;
+pub mod mocks;
 pub mod places;
 pub mod run;
+pub mod target;
