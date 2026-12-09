@@ -261,7 +261,7 @@ file. The check uses it when the worker under test has a compose entry and the f
 
 | Language               | Import                                                                                                                                                                                                                                                    | Calls                                                                                                                                    |
 | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| JavaScript, TypeScript | `import { state } from 'worker-clients'`, with `as`; `import * as w from 'worker-clients'`                                                                                                                                                                | `state.set(x)`, `w.state.set(x)`, `withClient(c).state.set(x)`, `state['1x'](x)`                                                         |
+| JavaScript, TypeScript | `import { state } from 'worker-clients'`, with `as`; `import * as w from 'worker-clients'`                                                                                                                                                                | `state.set(x)`, `w.state.set(x)`, `withClient(c).state.set(x)`, `state['1x'](x)`, `state['s\u0065t'](x)`                                 |
 | Python                 | `from worker_clients import state`, with `as`, or `*`; `import worker_clients`, with `as`; `import worker_clients.state`; `import worker_clients.state as s`; `from worker_clients.state import set`, with `as`; `from worker_clients import with_client` | `state.set(x)`, `state.set_async(x)`, `worker_clients.state.set(x)`, `s.set(x)`, `set(x)`, `set_async(x)`, `with_client(c).state.set(x)` |
 | Rust                   | `use worker_clients::state;`, with `as`, a list, `*`; a function: `use worker_clients::state::set;`, with `as`, a list: `use worker_clients::state::{get, set};`                                                                                          | `state::set(x)`, `worker_clients::state::set(x)`, `set(x)`, `with_client(&c).state().set(x)`                                             |
 | Go                     | `import "worker-clients/state"`, with an alias or `.`                                                                                                                                                                                                     | `state.Set(ctx, x)`, `state.With(c).Set(ctx, x)`                                                                                         |
@@ -277,9 +277,26 @@ file. The check uses it when the worker under test has a compose entry and the f
   The call is the parts of the id after the first, each in PascalCase, joined:
   `WebhookListenerStatus`. An id with one part is that part.
 - A name that two function ids give is not read: the scan cannot tell which function the call is.
+- JavaScript: a key in brackets is a string literal, with its escapes. A key that is not a string
+  literal is not read.
+- Python reads each name in NFKC: `ｓｔａｔｅ.get(x)` and `state.get(x)` are the same call of
+  `ｓｔａｔｅ::get`.
 - Python `from worker_clients.state import *` is not read.
+- Python: an import of another module, an assignment, a `for`, a `with` or `except` name, a `def` or
+  a `class` at the top level of the file binds the name again. After it, the name is not the
+  library, also with `from worker_clients import *`. A later import of the library binds it to the
+  library again.
 - A call through the library is a call with a known id, as `iii.call` with a fixed text. A name that
   is not a call of the library gives no call.
+- A local name hides the library in its scope: the call is not read there. A call outside that scope
+  is read. See the table below.
+
+| Language               | A local name                                                                                                                                                                                                                    |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| JavaScript, TypeScript | A parameter, `let`, `const`, `var`, a function or a class, a `catch` parameter, a `for` variable, in a function or a block around the call. A pattern binds each of its names.                                                  |
+| Python                 | A parameter, an assignment, a `for`, `with` or `except` name, a `def`, a `class`, or an import of another module in a function around the call, unless `global` or `nonlocal`. A variable of a comprehension or a lambda.       |
+| Rust                   | Before a bare call (`set(x)`, `with_client(&c)`): `let`, a function parameter, a closure parameter, a `for`, `if let`, `while let` or `match` pattern, a function of a block. A path, as `state::set(x)`, is not a local value. |
+| Go                     | A parameter, a receiver, a named result, `:=`, `var` or `const` before the call, a `for`, `range`, `select` or type switch variable.                                                                                            |
 
 ### Warnings of the library
 
@@ -287,7 +304,8 @@ Each file of `worker-clients/<language>/` that starts with the `iii:generated` m
 line for each `interface.json` that it was made from, with the SHA-256 of its bytes. The language is
 the one of the worker under test (`javascript` for TypeScript). When the worker under test calls a
 function of a worker through the library, and the SHA-256 of a `from` line of that worker is not the
-SHA-256 of its `interface.json` now, the check gives one warning for the worker:
+SHA-256 of its `interface.json` now, the check gives one warning for the worker. An `interface.json`
+that is a link is its target, and the warning names the target:
 
 ```text
 worker-clients/javascript/state.d.ts, worker-clients/javascript/state.js are older than workers/state/interface.json. `iii call fx::generate target=javascript worker=state` makes them again.
@@ -316,8 +334,10 @@ A path from `/work` to the library resolves with any number of `../`: `/work/..`
 | Rust                            | The worker folder.                                                                                                                                                                                      |
 | JavaScript, TypeScript, Python  | No host build: the install runs in the VM, with the library at `/worker-clients`.                                                                                                                       |
 
-`<build>` is `$TMPDIR/iii-fx-check-<uuid>/build/<worker>`. A Go worker under test whose folder is
-not under the compose folder builds in `<build>/src`, with no copy of the library.
+`<build>` is `$TMPDIR/iii-fx-check-<uuid>/build/<worker>`. The folders are the real folders:
+`worker-clients` and the worker folder can be links. A Go worker under test whose real folder is not
+under the compose folder builds in `<build>/src`, with no copy of the library. When that build
+fails, the error says that the copy cannot keep the place of the worker in the project.
 
 ## `cases.json`
 
