@@ -1993,8 +1993,9 @@ pub struct IIIClient {
     pub(crate) inner: Arc<IIIInner>,
 }
 
-/// Every client made in this process, for a received stream to bind to when
-/// it is the only one alive.
+/// The clients of this process: each one made and not shut down (or
+/// dropped). A received stream binds to the only one alive, and
+/// [`current_client`](crate::current_client) gives the only one.
 static LIVE_CLIENTS: Mutex<Vec<std::sync::Weak<IIIInner>>> = Mutex::new(Vec::new());
 
 impl IIIClient {
@@ -2085,6 +2086,24 @@ impl IIIClient {
 
     pub(crate) fn from_inner(inner: Arc<IIIInner>) -> Self {
         Self { inner }
+    }
+
+    /// The clients of this process, in the order they were made.
+    pub(crate) fn of_process() -> Vec<IIIClient> {
+        let mut live = LIVE_CLIENTS.lock_or_recover();
+        live.retain(|client| client.strong_count() > 0);
+        live.iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(IIIClient::from_inner)
+            .collect()
+    }
+
+    /// Takes this client out of the clients of the process.
+    fn leave_process(&self) {
+        let me = Arc::downgrade(&self.inner);
+        LIVE_CLIENTS
+            .lock_or_recover()
+            .retain(|client| client.strong_count() > 0 && !client.ptr_eq(&me));
     }
 
     /// The only client alive in this process (not shut down), if there is
@@ -2409,7 +2428,8 @@ impl IIIClient {
     ///
     /// This stops the connection loop, sends a shutdown signal, and joins
     /// the background connection thread. OpenTelemetry is flushed inside the
-    /// connection thread before it exits.
+    /// connection thread before it exits. The client leaves the clients of
+    /// the process: [`current_client`](crate::current_client) no longer gives it.
     ///
     /// # Examples
     /// ```rust,no_run
@@ -2418,6 +2438,7 @@ impl IIIClient {
     /// worker.shutdown();
     /// ```
     pub fn shutdown(&self) {
+        self.leave_process();
         self.inner.running.store(false, Ordering::SeqCst);
         // reports still buffered will never go out: counted as INACTIVE
         self.inner.reporter.close();
@@ -2434,7 +2455,8 @@ impl IIIClient {
     /// Shutdown the III client.
     ///
     /// This stops the connection loop and sends a shutdown signal, but it
-    /// does not join `connection_thread`.
+    /// does not join `connection_thread`. The client leaves the clients of
+    /// the process, as with [`shutdown`](Self::shutdown).
     ///
     /// This method returns without waiting for `run_connection()` to finish,
     /// making it safe to call from an async context without stalling the
@@ -2452,6 +2474,7 @@ impl IIIClient {
     /// # }
     /// ```
     pub async fn shutdown_async(&self) {
+        self.leave_process();
         self.inner.running.store(false, Ordering::SeqCst);
         // reports still buffered will never go out: counted as INACTIVE
         self.inner.reporter.close();

@@ -26,7 +26,7 @@ from .iii_types import (
     TriggerActionEnqueue,
     TriggerActionVoid,
 )
-from .invocation_context import InvocationContext, current_invocation
+from .invocation_context import InvocationContext, current_client, current_invocation
 from .observable import Observer
 from .observe_types import (
     AddedHook,
@@ -98,6 +98,7 @@ __all__ = [
     "Call",
     "Caller",
     "Capture",
+    "current_client",
     "current_invocation",
     "DeliverHook",
     "Filter",
