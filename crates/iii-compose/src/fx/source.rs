@@ -331,12 +331,29 @@ pub fn local_dependencies(folder: &Path) -> Vec<String> {
         .collect()
 }
 
+/// A Go line without its `//` comment; a `//` inside a quoted path stays.
+fn go_code(line: &str) -> &str {
+    let mut quote = None;
+    let mut slash = false;
+    for (at, c) in line.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '`' => quote = Some(c),
+            None if c == '/' && slash => return &line[..at - 1],
+            None => {}
+        }
+        slash = quote.is_none() && c == '/';
+    }
+    line
+}
+
 /// The words of the Go directives `keyword` of a file, one line or a block.
 fn go_lines<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut block = false;
     for line in text.lines() {
-        let line = line.split("//").next().unwrap_or_default().trim();
+        let line = go_code(line).trim();
         if block {
             if line == ")" {
                 block = false;
@@ -723,7 +740,7 @@ mod tests {
         )
         .write(
             "w/go.work",
-            "go 1.26\n\nuse (\n\t.\n\t../lib\n)\n\nreplace f => `/work/f`\n",
+            "go 1.26\n\nuse (\n\t.\n\t../lib\n\t\"../lib//sub\" // a sub folder\n)\n\nreplace f => `/work/f`\n",
         )
         .write(
             "w/package.json",
@@ -746,6 +763,7 @@ mod tests {
                 "go.mod: `replace` => `./b` is a local path dependency: its code is not in `source`.",
                 "go.mod: `replace` => `../local e` is a local path dependency: its code is not in `source`.",
                 "go.work: `use` `../lib` is a local path dependency: its code is not in `source`.",
+                "go.work: `use` `../lib//sub` is a local path dependency: its code is not in `source`.",
                 "go.work: `replace` => `/work/f` is a local path dependency: its code is not in `source`.",
                 "package.json: `x` (`file:../x`) is a local path dependency: its code is not in `source`.",
                 "package.json: `z` (`link:./z`) is a local path dependency: its code is not in `source`.",
