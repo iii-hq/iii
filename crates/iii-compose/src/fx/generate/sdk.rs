@@ -86,7 +86,8 @@ fn workers_of(compose: &ComposeFile, language: &str) -> (Vec<(String, PathBuf)>,
     (out, warnings)
 }
 
-/// The one requirement of the workers, or an error for two.
+/// The one requirement of the workers, or an error for two. Each is found at
+/// a place: the worker, as `stock` or `stock` (in `[target.'cfg(unix)'.dependencies]`).
 fn one<T: PartialEq + Clone>(
     found: &[(String, T)],
     text: impl Fn(&T) -> String,
@@ -98,7 +99,7 @@ fn one<T: PartialEq + Clone>(
     };
     if let Some((other, different)) = found.iter().find(|(_, r)| r != requirement) {
         return Err(bad(format!(
-            "`{first}` takes {sdk} {} and `{other}` takes {}: the {language} library takes the \
+            "{first} takes {sdk} {} and {other} takes {}: the {language} library takes the \
              SDK of the {language} workers, and they must take one. Give them the same requirement.",
             text(requirement),
             text(different)
@@ -120,9 +121,14 @@ pub fn rust_requirement(
     let (workers, mut warnings) = workers_of(compose, "rust");
     let mut found = Vec::new();
     for (worker, dir) in workers {
-        match rust_dependency(&dir) {
-            Ok(Some(requirement)) => found.push((worker, requirement)),
-            Ok(None) => {}
+        match rust_dependencies(&dir) {
+            Ok(requirements) => found.extend(requirements.into_iter().map(|(table, r)| {
+                let place = match table {
+                    Some(table) => format!("`{worker}` (in `{table}`)"),
+                    None => format!("`{worker}`"),
+                };
+                (place, r)
+            })),
             Err(error) => warnings.push(format!(
                 "`{worker}`: {error} The Rust library does not read its iii-sdk."
             )),
@@ -140,57 +146,71 @@ pub fn rust_requirement(
     Ok((library_value(requirement, library), warnings))
 }
 
-/// The `iii-sdk` dependency of the crate in `dir`: its keys of [`SOURCE_KEYS`],
-/// with an absolute `path`. A `{ workspace = true }` dependency is the one of
-/// the workspace.
-fn rust_dependency(dir: &Path) -> Result<Option<toml::Table>, FxError> {
+/// An `iii-sdk` dependency, and its table: None for `[dependencies]`, else
+/// `[target.'<cfg>'.dependencies]`.
+type SdkDependency = (Option<String>, toml::Table);
+
+/// The `iii-sdk` dependencies of the crate in `dir`, each with its keys of
+/// [`SOURCE_KEYS`] and an absolute `path`. A `{ workspace = true }` dependency
+/// is the one of `[workspace.dependencies]` by its key, read before its package
+/// name: `iii = { workspace = true }` can be `iii-sdk`.
+fn rust_dependencies(dir: &Path) -> Result<Vec<SdkDependency>, FxError> {
     let manifest = dir.join("Cargo.toml");
     if !manifest.is_file() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let table = read_toml(&manifest)?;
-    let Some((key, spec)) = sdk_entry(table.get("dependencies")) else {
-        return Ok(None);
-    };
-    let spec = match spec {
-        toml::Value::String(version) => return Ok(Some(version_table(version))),
-        toml::Value::Table(spec) => spec,
-        _ => return Ok(None),
-    };
-    if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
-        let Some((root, root_table)) = workspace_root(dir, &table)? else {
-            return Err(bad(format!(
-                "{} takes iii-sdk from a workspace, and no workspace is above it.",
-                manifest.display()
-            )));
-        };
-        let dependencies = root_table
-            .get("workspace")
-            .and_then(|workspace| workspace.get("dependencies"));
-        let entry = dependencies
-            .and_then(|deps| deps.get(&key))
-            .or_else(|| sdk_entry(dependencies).map(|(_, spec)| spec));
-        return Ok(match entry {
-            Some(toml::Value::String(version)) => Some(version_table(version)),
-            Some(toml::Value::Table(spec)) => Some(source_of(spec, &root)),
-            _ => None,
-        });
+    let mut tables = vec![(None, table.get("dependencies"))];
+    if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
+        for (cfg, target) in targets {
+            let name = format!("[target.'{cfg}'.dependencies]");
+            tables.push((Some(name), target.get("dependencies")));
+        }
     }
-    Ok(Some(source_of(spec, dir)))
-}
-
-/// The entry of `iii-sdk` in a table of dependencies: by its key, or by its
-/// `package` (`iii = { package = "iii-sdk", .. }`).
-fn sdk_entry(dependencies: Option<&toml::Value>) -> Option<(String, &toml::Value)> {
-    let dependencies = dependencies?.as_table()?;
-    dependencies.iter().find_map(|(key, spec)| {
-        let package = spec.get("package").and_then(toml::Value::as_str);
-        let is_sdk = match package {
-            Some(package) => package == "iii-sdk",
-            None => key == "iii-sdk",
+    let mut workspace: Option<Option<(PathBuf, toml::Table)>> = None;
+    let mut out = Vec::new();
+    for (name, dependencies) in tables {
+        let Some(dependencies) = dependencies.and_then(toml::Value::as_table) else {
+            continue;
         };
-        is_sdk.then(|| (key.clone(), spec))
-    })
+        for (key, spec) in dependencies {
+            let inherited = spec.get("workspace").and_then(toml::Value::as_bool) == Some(true);
+            let (spec, base) = if inherited {
+                if workspace.is_none() {
+                    workspace = Some(workspace_root(dir, &table)?);
+                }
+                let Some(Some((root, root_table))) = &workspace else {
+                    if key == "iii-sdk" {
+                        return Err(bad(format!(
+                            "{} takes iii-sdk from a workspace, and no workspace is above it.",
+                            manifest.display()
+                        )));
+                    }
+                    continue; // Cargo refuses the crate
+                };
+                let entry = root_table
+                    .get("workspace")
+                    .and_then(|workspace| workspace.get("dependencies"))
+                    .and_then(|dependencies| dependencies.get(key));
+                let Some(entry) = entry else {
+                    continue;
+                };
+                (entry, root.as_path())
+            } else {
+                (spec, dir)
+            };
+            let package = spec.get("package").and_then(toml::Value::as_str);
+            if package.unwrap_or(key) != "iii-sdk" {
+                continue;
+            }
+            match spec {
+                toml::Value::String(version) => out.push((name.clone(), version_table(version))),
+                toml::Value::Table(spec) => out.push((name.clone(), source_of(spec, base))),
+                _ => {}
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn version_table(version: &str) -> toml::Table {
@@ -265,7 +285,7 @@ pub fn go_requirement(compose: &ComposeFile) -> Result<(String, Vec<String>), Fx
             ));
             continue;
         }
-        found.push((worker, version));
+        found.push((format!("`{worker}`"), version));
     }
     let version = one(&found, |v: &String| v.clone(), "Go", GO_MODULE)?
         .unwrap_or_else(|| format!("v{}", tree_version()));
@@ -343,7 +363,10 @@ mod tests {
              iii = { package = \"iii-sdk\", path = \"sdk\", version = \"0.28.0\", features = [\"x\"] }\n",
         )
         .expect("write");
-        let table = rust_dependency(&dir).expect("read").expect("an SDK");
+        let mut found = rust_dependencies(&dir).expect("read");
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (place, table) = found.remove(0);
+        assert_eq!(place, None);
         assert_eq!(table.len(), 2, "{table:?}");
         let library = root.path().join("worker-clients/rust");
         fs::create_dir_all(&library).expect("folder");
@@ -354,6 +377,62 @@ mod tests {
         assert_eq!(
             library_value(version_table("=0.27.1-alpha.1"), &library).to_string(),
             "\"=0.27.1-alpha.1\""
+        );
+    }
+
+    /// The SDK dependencies of `member` in a workspace of `root` and `member`.
+    fn found_in(root: &str, member: &str) -> Vec<(Option<String>, String)> {
+        let folder = tempfile::tempdir().expect("a temp folder");
+        let dir = folder.path().join("w");
+        fs::create_dir_all(folder.path().join("sdk")).expect("folder");
+        fs::create_dir_all(&dir).expect("folder");
+        fs::write(folder.path().join("Cargo.toml"), root).expect("write");
+        fs::write(dir.join("Cargo.toml"), member).expect("write");
+        let sdk = fs::canonicalize(folder.path().join("sdk")).expect("canonical");
+        rust_dependencies(&dir)
+            .expect("read")
+            .into_iter()
+            .map(|(place, table)| {
+                let text = toml::Value::Table(table).to_string();
+                let path = toml::Value::String(sdk.to_string_lossy().into_owned()).to_string();
+                (place, text.replace(&path, "<sdk>"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_workspace_dependency_is_read_before_its_package_name() {
+        let root = "[workspace]\nmembers = [\"w\"]\n\n[workspace.dependencies]\n\
+                    iii = { package = \"iii-sdk\", path = \"sdk\" }\nserde = \"1\"\n";
+        let member = "[package]\nname = \"w\"\n\n[dependencies]\n\
+                      iii = { workspace = true }\nserde = { workspace = true }\n";
+        assert_eq!(
+            found_in(root, member),
+            [(None, "{ path = <sdk> }".to_string())]
+        );
+        // A direct alias stays an alias; another package of a key `iii` is not the SDK.
+        let other = "[workspace]\n\n[workspace.dependencies]\niii = { package = \"other\" }\n";
+        assert_eq!(found_in(other, member), []);
+    }
+
+    #[test]
+    fn a_target_table_gives_an_sdk_too() {
+        let root = "[workspace]\n\n[workspace.dependencies]\niii-sdk = \"0.28\"\n";
+        let member = "[package]\nname = \"w\"\n\n\
+                      [target.'cfg(unix)'.dependencies]\niii-sdk = { workspace = true }\n\n\
+                      [target.'cfg(windows)'.dependencies]\niii-sdk = \"0.27\"\n";
+        assert_eq!(
+            found_in(root, member),
+            [
+                (
+                    Some("[target.'cfg(unix)'.dependencies]".to_string()),
+                    "{ version = \"0.28\" }".to_string()
+                ),
+                (
+                    Some("[target.'cfg(windows)'.dependencies]".to_string()),
+                    "{ version = \"0.27\" }".to_string()
+                ),
+            ]
         );
     }
 }

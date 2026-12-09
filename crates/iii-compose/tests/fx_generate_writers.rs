@@ -708,6 +708,42 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
 }
 
 #[test]
+fn a_workspace_alias_and_a_target_table_give_the_sdk_too() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(
+        root.path(),
+        "rust",
+        &[("a", &["a::get"]), ("b", &["b::get"])],
+    );
+    let manifest = |worker: &str| project.join("workers").join(worker).join("Cargo.toml");
+    fs::create_dir_all(project.join("sdk")).expect("folder");
+    fs::write(
+        project.join("workers/Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\n\n[workspace.dependencies]\n\
+         iii = { package = \"iii-sdk\", path = \"../sdk\" }\n",
+    )
+    .expect("write");
+    fs::write(manifest("a"), cargo_toml("iii = { workspace = true }\n")).expect("write");
+    run(&project, "rust", &["a", "b"]);
+    let text = fs::read_to_string(library(&project, "rust").join("Cargo.toml")).expect("read");
+    assert!(
+        text.contains("\niii-sdk = { path = \"../../sdk\" }\n"),
+        "{text}"
+    );
+    let target = "[package]\nname = \"b\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+                  [target.'cfg(unix)'.dependencies]\niii-sdk = \"=0.27.1-alpha.1\"\n";
+    fs::write(manifest("b"), target).expect("write");
+    let canonical = fs::canonicalize(project.join("sdk")).expect("canonical");
+    let quoted = toml::Value::String(canonical.to_string_lossy().into_owned()).to_string();
+    assert_eq!(
+        run_err(&project, "rust", &[]).to_string(),
+        format!(
+            "`a` takes iii-sdk {{ path = {quoted} }} and `b` (in `[target.'cfg(unix)'.dependencies]`) takes {{ version = \"=0.27.1-alpha.1\" }}: the Rust library takes the SDK of the Rust workers, and they must take one. Give them the same requirement."
+        )
+    );
+}
+
+#[test]
 fn the_text_of_a_worker_stays_a_comment_or_a_string() {
     let root = tempfile::tempdir().expect("a temp folder");
     let id = "shop::get";
