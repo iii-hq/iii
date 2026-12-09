@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime};
 
-use iii_compose::fx::build::{Arch, Built, Host, Kind, Request, build, elf_arch};
+use iii_compose::fx::build::{Arch, BuildErrorKind, Built, Host, Kind, Request, build, elf_arch};
 use iii_fx_coverage::Tool;
 use tempfile::TempDir;
 
@@ -109,6 +109,18 @@ fn run_here(binary: &Path, env: &[(&str, &Path)]) -> Option<String> {
 }
 
 fn rust_fixture(root: &Path) -> PathBuf {
+    let folder = rust_source(root);
+    // The build is `--locked`: the worker has an up-to-date lock.
+    let status = Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(&folder)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    folder
+}
+
+fn rust_source(root: &Path) -> PathBuf {
     let folder = root.join("hello");
     write(
         &folder,
@@ -133,13 +145,6 @@ fn rust_fixture(root: &Path) -> PathBuf {
             ("cases.json", "{}"),
         ],
     );
-    // With no lock, cargo writes one into the folder.
-    let status = Command::new("cargo")
-        .arg("generate-lockfile")
-        .current_dir(&folder)
-        .status()
-        .unwrap();
-    assert!(status.success());
     folder
 }
 
@@ -245,6 +250,30 @@ async fn a_rust_dependency_builds_without_coverage() {
     if let Some(output) = run_here(&binary, &[]) {
         assert_eq!(output, "hello\n");
     }
+}
+
+#[tokio::test]
+#[ignore = "needs cargo"]
+async fn a_rust_worker_with_no_lock_is_refused_and_left_as_it_is() {
+    let dir = temp();
+    let folder = rust_source(dir.path());
+    let before = listing(&folder);
+    let error = build(
+        Host::current().unwrap(),
+        &request("hello", &folder, "rust", false),
+        &dir.path().join("check"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, BuildErrorKind::Failed);
+    assert!(
+        error.message.contains("Commit an up-to-date Cargo.lock"),
+        "{}",
+        error.message
+    );
+    assert!(error.tail.contains("--locked was passed"), "{}", error.tail);
+    assert!(!folder.join("Cargo.lock").exists());
+    assert_same(&before, &folder);
 }
 
 #[tokio::test]

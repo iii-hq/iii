@@ -56,6 +56,10 @@ pub const NOT_SOURCE: [&str; 8] = [
     "__pycache__",
 ];
 
+/// The oldest glibc that a Mac build links against. The `node` image (Debian)
+/// has a newer one; cargo-zigbuild alone would take 2.17.
+const GLIBC_FLOOR: &str = "2.28";
+
 /// The last lines of the log that an error carries.
 const TAIL_LINES: usize = 20;
 /// The end of the log that the tail is taken from.
@@ -142,14 +146,17 @@ impl Host {
     fn cross(self) -> Option<Cross> {
         match self.toolchain {
             Toolchain::Native => None,
+            // cargo-zigbuild gives cargo the triple without the floor, so the
+            // output stays in target/<triple>.
             Toolchain::Zig => Some(Cross {
                 cargo: "cargo-zigbuild".to_string(),
+                target: format!("{}.{GLIBC_FLOOR}", self.guest.triple()),
                 triple: self.guest.triple().to_string(),
                 cc: vec![
                     "zig".to_string(),
                     "cc".to_string(),
                     "-target".to_string(),
-                    format!("{}-linux-gnu", self.guest.as_str()),
+                    format!("{}-linux-gnu.{GLIBC_FLOOR}", self.guest.as_str()),
                 ],
             }),
         }
@@ -373,6 +380,7 @@ fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(),
     }
     let build = plan.build.clone();
     plan.dirs.push(build.clone());
+    // Known limit: the target folder is new for each check, so each build is cold.
     if !request.coverage {
         let target = build.join("target");
         let mut args = vec![
@@ -382,10 +390,10 @@ fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(),
         ];
         let mut release = target.clone();
         if let Some(cross) = &cross {
-            args.extend(["--target".to_string(), cross.triple.clone()]);
+            args.extend(["--target".to_string(), cross.target.clone()]);
             release.push(&cross.triple);
         }
-        args.extend(["--bin".to_string(), bin.to_string()]);
+        args.extend(["--locked", "--bin", bin].map(str::to_string));
         plan.steps.push(Command {
             args,
             cwd: request.folder.clone(),
@@ -431,7 +439,7 @@ fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(),
         path_text(&profiles.join("%p.profraw")),
     ));
     plan.steps.push(Command {
-        args: additions.command(&[]),
+        args: additions.command(&["--locked".to_string()]),
         cwd: request.folder.clone(),
         env,
     });
@@ -456,6 +464,7 @@ fn go(plan: &mut Plan, host: Host, request: &Request, bin: &str) {
         .flatten();
     if let Some(BuildAdditions::Go(additions)) = additions {
         // A copy of the source with one more file: the worker's folder does not change.
+        // Known limit: a relative `replace` in go.mod points outside the copy.
         let source = build.join("src");
         plan.tool = Some(Tool::GoCover);
         plan.copy = Some(source.clone());
@@ -505,9 +514,10 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         .await
         .map_err(|m| log.error(BuildErrorKind::Failed, m))?;
     for step in &plan.steps {
-        log.run(step)
-            .await
-            .map_err(|m| log.error(BuildErrorKind::Failed, m))?;
+        if let Err(message) = log.run(step).await {
+            let message = lock_message(step, &tail(&log.path)).unwrap_or(message);
+            return Err(log.error(BuildErrorKind::Failed, message));
+        }
     }
     let (root, files) = match &plan.binary {
         Some(binary) => {
@@ -844,6 +854,20 @@ fn shown(step: &Command) -> String {
     text
 }
 
+/// The message of a cargo step that `--locked` stopped: the worker's folder
+/// does not change, so cargo cannot write its Cargo.lock.
+fn lock_message(step: &Command, tail: &str) -> Option<String> {
+    let locked = step.args.iter().any(|arg| arg == "--locked");
+    if !locked || !tail.contains("--locked was passed") {
+        return None;
+    }
+    Some(format!(
+        "`{}` failed: the Cargo.lock of the worker is missing or out of date, and the check does not change the worker's folder. Commit an up-to-date Cargo.lock (a `cargo build` in {} writes it).",
+        short(step),
+        step.cwd.display()
+    ))
+}
+
 /// The program and its first argument, for a message.
 fn short(step: &Command) -> String {
     step.args
@@ -991,6 +1015,7 @@ mod tests {
                             "cargo",
                             "rustc",
                             "--release",
+                            "--locked",
                             "--bin",
                             "state",
                             "--",
@@ -1035,7 +1060,7 @@ mod tests {
                         "zig",
                         "cc",
                         "-target",
-                        "aarch64-linux-gnu",
+                        "aarch64-linux-gnu.2.28",
                         "-c",
                         "-fPIC",
                         "-O2",
@@ -1052,7 +1077,8 @@ mod tests {
                         "rustc",
                         "--release",
                         "--target",
-                        "aarch64-unknown-linux-gnu",
+                        "aarch64-unknown-linux-gnu.2.28",
+                        "--locked",
                         "--bin",
                         "state",
                         "--",
@@ -1086,7 +1112,7 @@ mod tests {
         assert_eq!(
             linux.steps,
             [Command {
-                args: strings(&["cargo", "build", "--release", "--bin", "notes"]),
+                args: strings(&["cargo", "build", "--release", "--locked", "--bin", "notes"]),
                 cwd: PathBuf::from("/w/notes"),
                 env: env(&[("CARGO_TARGET_DIR", "/t/build/notes/target")]),
             }]
@@ -1112,7 +1138,8 @@ mod tests {
                 "build",
                 "--release",
                 "--target",
-                "aarch64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu.2.28",
+                "--locked",
                 "--bin",
                 "notes"
             ])
@@ -1235,6 +1262,41 @@ mod tests {
         assert!(error.contains("`%`"), "{error}");
         let dep = request("state", "rust", Some("binary"), false);
         assert!(plan_with(LINUX_X86, &dep, Path::new("/t/50%"), &exists).is_ok());
+    }
+
+    #[test]
+    fn every_cargo_step_is_locked() {
+        for host in [LINUX_X86, LINUX_ARM, MAC] {
+            for coverage in [true, false] {
+                let req = request("state", "rust", Some("binary"), coverage);
+                let plan = plan_of(host, &req, &["/w/state/Cargo.toml"]).unwrap();
+                let cargo = plan.steps.last().unwrap();
+                assert!(cargo.args[0].starts_with("cargo"), "{:?}", cargo.args);
+                assert!(cargo.args.contains(&"--locked".to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_failure_names_the_fix() {
+        let step = Command {
+            args: strings(&["cargo", "build", "--release", "--locked", "--bin", "w"]),
+            cwd: PathBuf::from("/w/x"),
+            env: Vec::new(),
+        };
+        let tail = "error: the lock file /w/x/Cargo.lock needs to be updated but --locked was passed to prevent this";
+        let message = lock_message(&step, tail).unwrap();
+        assert!(
+            message.contains("Commit an up-to-date Cargo.lock"),
+            "{message}"
+        );
+        assert!(message.contains("in /w/x writes it"), "{message}");
+        assert_eq!(lock_message(&step, "error: could not compile `w`"), None);
+        let go = Command {
+            args: strings(&["go", "build"]),
+            ..step
+        };
+        assert_eq!(lock_message(&go, tail), None);
     }
 
     #[test]

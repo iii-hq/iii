@@ -87,7 +87,7 @@ pub struct RustBuild {
     pub binary: PathBuf,
     /// The program that runs `rustc`: `cargo`, or the one of [`Cross`].
     pub cargo: String,
-    /// The `--target` of a [`Cross`] build.
+    /// The `--target` value of a [`Cross`] build.
     pub target: Option<String>,
 }
 
@@ -117,10 +117,14 @@ pub struct Cross {
     /// The program that runs `rustc` with a C toolchain for the target, e.g.
     /// `cargo-zigbuild`.
     pub cargo: String,
-    /// The `--target` of the build, e.g. `aarch64-unknown-linux-gnu`.
+    /// The `--target` value, e.g. `aarch64-unknown-linux-gnu.2.28` (cargo-zigbuild
+    /// reads a glibc floor after the triple).
+    pub target: String,
+    /// The Rust target, e.g. `aarch64-unknown-linux-gnu`: the folder of the
+    /// output under `target/`.
     pub triple: String,
     /// The C compiler of `coverage.c` for the target, e.g.
-    /// `zig cc -target aarch64-linux-gnu`.
+    /// `zig cc -target aarch64-linux-gnu.2.28`.
     pub cc: Vec<String>,
 }
 
@@ -197,7 +201,7 @@ pub fn build_additions_for(
                 rustc_args: vec!["-C".to_string(), format!("link-arg={}", path("coverage.o"))],
                 binary: release.join(bin),
                 cargo: cross.map_or("cargo", |cross| &cross.cargo).to_string(),
-                target: cross.map(|cross| cross.triple.clone()),
+                target: cross.map(|cross| cross.target.clone()),
             }))
         }
         Tool::V8 | Tool::CoveragePy => None,
@@ -331,8 +335,9 @@ mod tests {
     fn zig() -> Cross {
         Cross {
             cargo: "cargo-zigbuild".to_string(),
+            target: "aarch64-unknown-linux-gnu.2.28".to_string(),
             triple: "aarch64-unknown-linux-gnu".to_string(),
-            cc: ["zig", "cc", "-target", "aarch64-linux-gnu"]
+            cc: ["zig", "cc", "-target", "aarch64-linux-gnu.2.28"]
                 .map(str::to_string)
                 .to_vec(),
         }
@@ -352,7 +357,7 @@ mod tests {
                 "zig",
                 "cc",
                 "-target",
-                "aarch64-linux-gnu",
+                "aarch64-linux-gnu.2.28",
                 "-c",
                 "-fPIC",
                 "-O2",
@@ -368,7 +373,7 @@ mod tests {
                 "rustc",
                 "--release",
                 "--target",
-                "aarch64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu.2.28",
                 "--bin",
                 "orders",
                 "--",
