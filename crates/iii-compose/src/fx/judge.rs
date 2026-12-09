@@ -1,0 +1,956 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! What a call did, against the effect types of its function.
+//!
+//! The test sees four kinds of thing ([`Thing`]): an outside connection, an
+//! HTTP request that a mock got, a write or a delete on the disk of the VM, and
+//! a call to a function of another worker. Each thing must have a type on a
+//! line that ran in that call. A call to another worker needs no type: the
+//! caller gets what the called function does ([`does`]).
+
+use std::collections::{BTreeMap, HashMap};
+
+use iii_fx_scan::{Call, EFFECT, START, Type, Value};
+use indexmap::IndexMap;
+
+use super::json::{Json, Obj, dumps_sorted, py_repr, py_str};
+use super::places::{given_by, public};
+use super::run::{FileChange, Flow, Request, Step};
+use crate::fx_obj;
+
+/// The kinds of place of a thing that holds data.
+pub const DATA: [&str; 4] = ["table", "folder", "file", "memory"];
+
+/// An effect type of the source, with its place resolved (see [`super::places`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub file: String,
+    pub line: usize,
+    /// The statement that the type marks: (first, last).
+    pub lines: (usize, usize),
+    /// The type, as written: `Write<Orders>`.
+    pub text: String,
+    /// What it means, or None when the test cannot read it.
+    pub effect: Option<Obj>,
+    /// Why `effect` is None.
+    pub why: String,
+    pub functions: Vec<String>,
+}
+
+impl Found {
+    /// `file:line`.
+    pub fn place(&self) -> String {
+        format!("{}:{}", self.file, self.line)
+    }
+
+    fn kind(&self) -> Option<&str> {
+        self.effect.as_ref().and_then(kind_of)
+    }
+}
+
+impl From<&Type> for Found {
+    fn from(found: &Type) -> Self {
+        Found {
+            file: found.file.clone(),
+            line: found.line,
+            lines: found.lines,
+            text: found.text.clone(),
+            effect: found.effect.as_ref().map(|effect| {
+                effect
+                    .0
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value_json(value.as_ref())))
+                    .collect()
+            }),
+            why: found.why.clone(),
+            functions: found.functions.clone(),
+        }
+    }
+}
+
+fn value_json(value: Option<&Value>) -> Json {
+    match value {
+        None => Json::Null,
+        Some(Value::Text(text)) => Json::from(text.as_str()),
+        Some(Value::Int(number)) => match u64::try_from(*number) {
+            Ok(positive) => Json::from(positive),
+            Err(_) => i64::try_from(*number).map_or(Json::Null, Json::from),
+        },
+        Some(Value::Ref(name)) => Json::Array(vec!["ref".into(), name.as_str().into()]),
+        Some(Value::Address { kind, parts }) => Json::Array(
+            std::iter::once(Json::from(kind.as_str()))
+                .chain(parts.iter().map(|part| value_json(part.as_ref())))
+                .collect(),
+        ),
+    }
+}
+
+/// `effect["kind"]`.
+pub fn kind_of(effect: &Obj) -> Option<&str> {
+    effect.get("kind").and_then(Json::as_str)
+}
+
+/// A thing that the test saw in one step.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Thing {
+    /// An outside connection: protocol, host, port.
+    External {
+        protocol: String,
+        host: String,
+        port: u16,
+    },
+    /// An HTTP request that a mock got: host, port, method.
+    Http {
+        host: String,
+        port: u16,
+        method: String,
+    },
+    /// A write or a delete on the disk of the VM.
+    File { access: String, path: String },
+    /// A call to a function of another worker.
+    Call(String),
+}
+
+impl Thing {
+    /// The text of the Python tuple, by which the demo sorts the things.
+    pub fn repr(&self) -> String {
+        match self {
+            Thing::External {
+                protocol,
+                host,
+                port,
+            } => format!(
+                "('external', {}, {}, {port})",
+                py_repr(protocol),
+                py_repr(host)
+            ),
+            Thing::Http { host, port, method } => {
+                format!("('http', {}, {port}, {})", py_repr(host), py_repr(method))
+            }
+            Thing::File { access, path } => {
+                format!("('file', {}, {})", py_repr(access), py_repr(path))
+            }
+            Thing::Call(function) => format!("('call', {})", py_repr(function)),
+        }
+    }
+
+    /// The thing in a line of an error.
+    pub fn text(&self) -> String {
+        match self {
+            Thing::External {
+                protocol,
+                host,
+                port,
+            } => format!("{protocol} {host}:{port}"),
+            Thing::Http { host, port, method } => format!("{method} {host}:{port}"),
+            Thing::File { access, path } => format!("{access} of the file {path}"),
+            Thing::Call(function) => format!("call {function}"),
+        }
+    }
+}
+
+/// Why a file is not an effect of the worker (the SDK's marker, a Python cache), or None.
+pub fn not_listed(path: &str) -> Option<&'static str> {
+    if path == "/.iii" || path.starts_with("/.iii/") {
+        return Some("iii SDK");
+    }
+    if path.contains("/__pycache__") || path.ends_with(".pyc") {
+        return Some("Python cache");
+    }
+    None
+}
+
+/// The flows of a step as things. A flow to a destination whose mock got HTTP
+/// requests is one thing per method.
+pub fn things(found: &[Flow], requests: &[Request]) -> Vec<Thing> {
+    let mut out = Vec::new();
+    for flow in found {
+        let mut methods: Vec<&str> = requests
+            .iter()
+            .filter(|r| r.kind == "http" && r.host == flow.host && r.port == flow.port)
+            .filter_map(|r| r.method.as_deref())
+            .filter(|method| !method.is_empty())
+            .collect();
+        methods.sort_unstable();
+        methods.dedup();
+        if methods.is_empty() {
+            out.push(Thing::External {
+                protocol: flow.protocol.clone(),
+                host: flow.host.clone(),
+                port: flow.port,
+            });
+        }
+        out.extend(methods.into_iter().map(|method| Thing::Http {
+            host: flow.host.clone(),
+            port: flow.port,
+            method: method.to_string(),
+        }));
+    }
+    out
+}
+
+/// What the target did in a step: its flows, its writes (not the SDK's), and its
+/// calls to functions that it did not register (`mine`). In the order seen.
+pub fn seen_of(step: &Step, mine: &impl Fn(&str) -> bool) -> Vec<Thing> {
+    let mut out = things(&step.found, &step.requests);
+    out.extend(
+        step.files
+            .iter()
+            .filter(|FileChange { path, .. }| not_listed(path).is_none())
+            .map(|change| Thing::File {
+                access: change.access.clone(),
+                path: change.path.clone(),
+            }),
+    );
+    out.extend(
+        step.calls
+            .iter()
+            .filter(|called| !mine(called))
+            .map(|called| Thing::Call(called.clone())),
+    );
+    let mut unique = Vec::with_capacity(out.len());
+    for thing in out {
+        if !unique.contains(&thing) {
+            unique.push(thing);
+        }
+    }
+    unique
+}
+
+/// True when the effect of a type explains what the test saw. A type that names
+/// a key has the address and the path of the test.
+pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
+    let Some(effect) = effect else {
+        return false;
+    };
+    let pick = |test: &str, key: &str| effect.get(test).or_else(|| effect.get(key));
+    let at = |host: &str, port: u16| {
+        pick("test_host", "host").and_then(Json::as_str) == Some(host)
+            && pick("test_port", "port")
+                .and_then(|p| match p {
+                    Json::Number(n) => n.as_f64(),
+                    _ => None,
+                })
+                .is_some_and(|p| p == f64::from(port))
+    };
+    let kind = kind_of(effect);
+    match seen {
+        // A mock sees the method: only the type of that method explains it.
+        Thing::Http { host, port, method } => {
+            at(host, *port) && kind == Some(method.to_lowercase().as_str())
+        }
+        // A table is on the host of its store. Over TCP a read and a write look the same.
+        Thing::External { host, port, .. } => at(host, *port),
+        Thing::File { access, path } => {
+            let folder = pick("test_folder", "folder");
+            let file = pick("test_file", "file");
+            let inside = file.and_then(Json::as_str) == Some(path.as_str())
+                || folder.and_then(Json::as_str).is_some_and(|folder| {
+                    path == folder
+                        || path.starts_with(&format!("{}/", folder.trim_end_matches('/')))
+                });
+            kind == Some(access.as_str()) && inside
+        }
+        Thing::Call(function) => {
+            kind == Some("call") && effect.get("function").and_then(Json::as_str) == Some(function)
+        }
+    }
+}
+
+/// True when the test can see the effect: a connection, a write or a delete on
+/// the disk, a call. It cannot see a read of a file, or the memory of the worker.
+pub fn visible(effect: &Obj) -> bool {
+    if effect.contains_key("folder") || effect.contains_key("file") {
+        return matches!(kind_of(effect), Some("write" | "delete"));
+    }
+    kind_of(effect) == Some("call") || effect.contains_key("host") || given_by(effect).is_some()
+}
+
+/// The lines that ran in a step: `{file: [line]}`.
+pub type Ran = BTreeMap<String, Vec<u32>>;
+
+/// True when a line of the statement of a type ran. Without coverage, every line counts.
+pub fn ran_in(found: &Found, ran: Option<&Ran>) -> bool {
+    let Some(ran) = ran else {
+        return true;
+    };
+    let (first, last) = found.lines;
+    ran.get(&found.file).is_some_and(|lines| {
+        lines
+            .iter()
+            .any(|&n| (first..=last).contains(&(n as usize)))
+    })
+}
+
+/// What one step did against the types `own` of its function: {each thing seen:
+/// the types that explain it, on a line that ran}, and the types whose line ran.
+pub fn judge(
+    types: &[Found],
+    own: &[usize],
+    seen: &[Thing],
+    ran: Option<&Ran>,
+) -> (IndexMap<Thing, Vec<usize>>, Vec<usize>) {
+    let active: Vec<usize> = own
+        .iter()
+        .copied()
+        .filter(|&t| types[t].effect.is_some() && ran_in(&types[t], ran))
+        .collect();
+    let judged = seen
+        .iter()
+        .map(|thing| {
+            let by = active
+                .iter()
+                .copied()
+                .filter(|&t| covers(types[t].effect.as_ref(), thing))
+                .collect();
+            (thing.clone(), by)
+        })
+        .collect();
+    (judged, active)
+}
+
+/// Where a call is (`file:line`, None when only the engine saw it), and its `Call` type.
+pub type Site = (Option<String>, Option<usize>);
+
+/// The calls of a function: {function id: where, and its `Call` type}. The key is
+/// None for a call whose id is not known and that has no type.
+pub fn calls_of(
+    function_id: &str,
+    types: &[Found],
+    sites: &[Call],
+) -> IndexMap<Option<String>, Site> {
+    let typed: Vec<usize> = (0..types.len())
+        .filter(|&t| {
+            types[t].functions.iter().any(|f| f == function_id) && types[t].kind() == Some("call")
+        })
+        .collect();
+    let target = |t: usize| types[t].effect.as_ref().and_then(|e| e.get("function"));
+    let mut out = IndexMap::new();
+    for &t in &typed {
+        out.insert(target(t).map(py_str), (Some(types[t].place()), Some(t)));
+    }
+    for site in sites {
+        let owners = if site.functions.is_empty() {
+            vec![START.to_string()]
+        } else {
+            site.functions.clone()
+        };
+        if !owners.iter().any(|f| f == function_id) {
+            continue;
+        }
+        let on: Vec<usize> = typed
+            .iter()
+            .copied()
+            .filter(|&t| {
+                types[t].file == site.file
+                    && types[t].lines.0 <= site.line
+                    && site.line <= types[t].lines.1
+            })
+            .collect();
+        let said = site.target.is_none()
+            || on
+                .iter()
+                .any(|&t| target(t).and_then(Json::as_str) == site.target.as_deref());
+        if !on.is_empty() && said {
+            continue; // its type says it
+        }
+        out.entry(site.target.clone())
+            .or_insert((Some(format!("{}:{}", site.file, site.line)), None));
+    }
+    out
+}
+
+/// The name of the thing of a type: `Orders` in `Write<Orders>`.
+fn type_name(text: &str) -> String {
+    let squeezed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // validate.py raises when the text is no effect type; the scan read it as one.
+    [text, squeezed.as_str()]
+        .iter()
+        .find_map(|text| EFFECT.captures(text).and_then(|c| c.get(2)))
+        .map_or_else(|| text.to_string(), |name| name.as_str().to_string())
+}
+
+/// The effect of a type with its name for the callers of the worker: `notes:Notes`.
+/// A host whose address is in an env or in the configuration takes the name of the key.
+pub fn named(found: &Found, worker: &str) -> Obj {
+    let mut effect = found.effect.as_ref().map(public).unwrap_or_default();
+    if kind_of(&effect) == Some("call") {
+        return effect;
+    }
+    let key = given_by(&effect)
+        .map(|(_, key)| key)
+        .filter(|key| !key.is_null() && !DATA.iter().any(|part| effect.contains_key(*part)))
+        .map_or_else(|| type_name(&found.text), py_str);
+    effect.insert("name".into(), Json::from(format!("{worker}:{key}")));
+    effect
+}
+
+/// An effect of an `interface.json` as the test has it: the keys of its place beside the others.
+pub fn flat(effect: &Obj) -> Obj {
+    let mut out: Obj = effect
+        .iter()
+        .filter(|(key, _)| *key != "place")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if let Some(Json::Object(place)) = effect.get("place") {
+        for (key, value) in place {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    out
+}
+
+/// Each map with its keys sorted, once: `[dict(i) for i in dict.fromkeys(tuple(sorted(e.items())) ...)]`.
+fn sorted_unique(effects: Vec<Obj>) -> Vec<Obj> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for mut effect in effects {
+        effect.sort_keys();
+        if seen.insert(dumps_sorted(&Json::Object(effect.clone()))) {
+            out.push(effect);
+        }
+    }
+    out
+}
+
+fn unknown(function: &str) -> Obj {
+    fx_obj! { "kind" => "unknown", "function" => function }
+}
+
+/// What a function does, from its entry in an `interface.json`.
+pub fn effects_from(entry: &Obj) -> Vec<Obj> {
+    let Some(Json::Array(effects)) = entry.get("effects") else {
+        let id = entry.get("id").cloned().unwrap_or_default();
+        return vec![fx_obj! { "kind" => "unknown", "function" => id }];
+    };
+    let mut out: Vec<Obj> = effects
+        .iter()
+        .filter_map(Json::as_obj)
+        .map(|effect| {
+            flat(effect)
+                .into_iter()
+                .filter(|(key, _)| key != "grade" && key != "by")
+                .collect()
+        })
+        .collect();
+    let unknown: Vec<Json> = out
+        .iter()
+        .filter(|effect| kind_of(effect) == Some("unknown"))
+        .map(|effect| effect.get("function").cloned().unwrap_or_default())
+        .collect();
+    out.retain(|effect| {
+        !(kind_of(effect) == Some("call")
+            && unknown.contains(effect.get("function").unwrap_or(&Json::Null)))
+    });
+    sorted_unique(out)
+}
+
+/// What the check knows of a function of the project.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Known {
+    /// Its entry in the `interface.json` of its worker.
+    Interface(Obj),
+    /// The source of its worker: its types and its calls.
+    Source {
+        worker: String,
+        types: Vec<Found>,
+        calls: Vec<Option<String>>,
+    },
+}
+
+/// {function id: what the check knows of it}.
+pub type Project = HashMap<String, Known>;
+
+/// The lines of the handler of each function: `{id: [(file, first, last)]}`.
+pub type Handlers = BTreeMap<String, Vec<(String, usize, usize)>>;
+
+/// A worker of the project whose source the check read.
+pub struct Scanned<'a> {
+    pub name: &'a str,
+    pub types: &'a [Found],
+    pub sites: &'a [Call],
+    pub functions: &'a Handlers,
+}
+
+/// What each function of the project does: from the source of its worker, or from
+/// the `interface.json` of its worker, which wins.
+pub fn project_of(scanned: &[Scanned], interfaces: &IndexMap<String, Obj>) -> Project {
+    let mut project = Project::new();
+    for worker in scanned {
+        for function_id in worker.functions.keys() {
+            let types = worker
+                .types
+                .iter()
+                .filter(|t| t.functions.contains(function_id))
+                .cloned()
+                .collect();
+            let calls = calls_of(function_id, worker.types, worker.sites)
+                .into_keys()
+                .collect();
+            project.insert(
+                function_id.clone(),
+                Known::Source {
+                    worker: worker.name.to_string(),
+                    types,
+                    calls,
+                },
+            );
+        }
+    }
+    for interface in interfaces.values() {
+        let entries = interface
+            .get("functions")
+            .and_then(Json::as_array)
+            .unwrap_or_default();
+        for entry in entries.iter().filter_map(Json::as_obj) {
+            if let Some(id) = entry.get("id").and_then(Json::as_str) {
+                project.insert(id.to_string(), Known::Interface(entry.clone()));
+            }
+        }
+    }
+    project
+}
+
+/// What a function of another worker does: from the interface of its worker, or
+/// from the types and the calls in its source, following its calls. A function
+/// that the project does not have is unknown.
+pub fn does(function_id: &str, project: &Project) -> Vec<Obj> {
+    does_in(function_id, project, &[])
+}
+
+fn does_in(function_id: &str, project: &Project, chain: &[&str]) -> Vec<Obj> {
+    let Some(known) = project.get(function_id) else {
+        return vec![unknown(function_id)];
+    };
+    let (worker, types, calls) = match known {
+        Known::Interface(entry) => return effects_from(entry),
+        Known::Source {
+            worker,
+            types,
+            calls,
+        } => (worker, types, calls),
+    };
+    let mut out: Vec<Obj> = types
+        .iter()
+        .filter(|t| t.effect.is_some() && t.kind() != Some("call"))
+        .map(|t| named(t, worker))
+        .collect();
+    for called in calls {
+        let Some(called) = called.as_deref().filter(|c| project.contains_key(*c)) else {
+            let name = called.as_deref().filter(|c| !c.is_empty());
+            out.push(unknown(name.unwrap_or("an id not known")));
+            continue;
+        };
+        let mut call = Obj::new();
+        call.insert("kind".into(), "call".into());
+        call.insert("function".into(), called.into());
+        out.push(call);
+        if called != function_id && !chain.contains(&called) {
+            let mut deeper = chain.to_vec();
+            deeper.push(function_id);
+            out.extend(does_in(called, project, &deeper));
+        }
+    }
+    sorted_unique(out)
+}
+
+/// What an observer of `source` reads: each resource that `source` touches, read.
+/// An observer does not run `source`; it reads its event, which can carry the
+/// data of those resources. A host is an action, not data.
+pub fn reads_of(source: &str, project: &Project) -> Vec<Obj> {
+    let mut out = Vec::new();
+    for effect in does(source, project) {
+        if kind_of(&effect) == Some("unknown") {
+            out.push(effect);
+        } else if DATA.iter().any(|key| effect.contains_key(*key)) {
+            let mut read = effect;
+            read.insert("kind".into(), "read".into());
+            out.push(read);
+        }
+    }
+    sorted_unique(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(text: &str) -> Json {
+        serde_json::from_str(text).expect("JSON")
+    }
+
+    fn obj(text: &str) -> Obj {
+        json(text).as_obj().cloned().expect("an object")
+    }
+
+    fn found(text: &str, effect: &str, lines: (usize, usize), functions: &[&str]) -> Found {
+        Found {
+            file: "worker.ts".into(),
+            line: lines.0,
+            lines,
+            text: text.into(),
+            effect: json(effect).as_obj().cloned(),
+            why: String::new(),
+            functions: functions.iter().map(|f| f.to_string()).collect(),
+        }
+    }
+
+    fn external(host: &str, port: u16) -> Thing {
+        Thing::External {
+            protocol: "tcp".into(),
+            host: host.into(),
+            port,
+        }
+    }
+
+    #[test]
+    fn covers_a_host_and_its_port() {
+        let effect =
+            obj(r#"{"kind": "write", "table": "orders", "host": "pg.internal", "port": 5432}"#);
+        assert!(covers(Some(&effect), &external("pg.internal", 5432)));
+        assert!(!covers(Some(&effect), &external("pg.internal", 5433)));
+        assert!(!covers(Some(&effect), &external("other", 5432)));
+        assert!(!covers(None, &external("pg.internal", 5432)));
+    }
+
+    #[test]
+    fn covers_the_address_of_the_test_when_the_type_names_a_key() {
+        let effect = obj(
+            r#"{"kind": "post", "env": "CARRIER_URL", "host": "api.carrier.example", "port": 443,
+                "test_host": "carrier.mock", "test_port": 8080}"#,
+        );
+        assert!(covers(Some(&effect), &external("carrier.mock", 8080)));
+        assert!(!covers(
+            Some(&effect),
+            &external("api.carrier.example", 443)
+        ));
+    }
+
+    #[test]
+    fn an_http_request_needs_the_type_of_its_method() {
+        let post = obj(r#"{"kind": "post", "host": "carrier.mock", "port": 8080}"#);
+        let get = obj(r#"{"kind": "get", "host": "carrier.mock", "port": 8080}"#);
+        let seen = Thing::Http {
+            host: "carrier.mock".into(),
+            port: 8080,
+            method: "POST".into(),
+        };
+        assert!(covers(Some(&post), &seen));
+        assert!(!covers(Some(&get), &seen));
+    }
+
+    #[test]
+    fn covers_a_file_in_a_folder_and_the_access() {
+        let folder =
+            obj(r#"{"kind": "write", "folder": "/work/data/", "test_folder": "/tmp/state"}"#);
+        let write = |path: &str| Thing::File {
+            access: "write".into(),
+            path: path.into(),
+        };
+        assert!(covers(Some(&folder), &write("/tmp/state/a")));
+        assert!(covers(Some(&folder), &write("/tmp/state")));
+        assert!(!covers(Some(&folder), &write("/tmp/statex")));
+        assert!(!covers(Some(&folder), &write("/work/data/a")));
+        let delete = Thing::File {
+            access: "delete".into(),
+            path: "/tmp/state/a".into(),
+        };
+        assert!(!covers(Some(&folder), &delete));
+        let file = obj(r#"{"kind": "write", "file": "/work/audit.log"}"#);
+        assert!(covers(Some(&file), &write("/work/audit.log")));
+        assert!(!covers(Some(&file), &write("/work/audit.log.1")));
+        let unresolved = obj(r#"{"kind": "write", "folder": null}"#);
+        assert!(!covers(Some(&unresolved), &write("/a")));
+    }
+
+    #[test]
+    fn covers_a_call_of_the_same_function() {
+        let call = obj(r#"{"kind": "call", "function": "notes::save"}"#);
+        assert!(covers(Some(&call), &Thing::Call("notes::save".into())));
+        assert!(!covers(Some(&call), &Thing::Call("notes::get".into())));
+    }
+
+    #[test]
+    fn a_read_and_the_memory_are_not_visible() {
+        assert!(!visible(&obj(r#"{"kind": "read", "folder": "/a"}"#)));
+        assert!(visible(&obj(r#"{"kind": "delete", "file": "/a"}"#)));
+        assert!(!visible(&obj(r#"{"kind": "write", "memory": "notes"}"#)));
+        assert!(visible(&obj(r#"{"kind": "post", "env": "URL"}"#)));
+        assert!(visible(&obj(r#"{"kind": "call", "function": "a::b"}"#)));
+    }
+
+    #[test]
+    fn judge_takes_the_types_whose_line_ran() {
+        let types = vec![
+            found(
+                "Write<Orders>",
+                r#"{"kind": "write", "host": "pg", "port": 5432}"#,
+                (10, 12),
+                &["o::f"],
+            ),
+            found(
+                "Post<Fiscal>",
+                r#"{"kind": "post", "host": "fiscal", "port": 443}"#,
+                (20, 20),
+                &["o::f"],
+            ),
+        ];
+        let seen = vec![external("pg", 5432), external("fiscal", 443)];
+        let ran: Ran = [("worker.ts".to_string(), vec![11])].into();
+        let (judged, active) = judge(&types, &[0, 1], &seen, Some(&ran));
+        assert_eq!(active, vec![0]);
+        assert_eq!(judged[&seen[0]], vec![0]);
+        assert!(judged[&seen[1]].is_empty());
+        // No coverage: every line counts.
+        let (judged, active) = judge(&types, &[0, 1], &seen, None);
+        assert_eq!((active.len(), judged[&seen[1]].clone()), (2, vec![1]));
+    }
+
+    #[test]
+    fn things_are_one_per_method_of_a_mock() {
+        let flow = |host: &str, port| Flow {
+            protocol: "tcp".into(),
+            host: host.into(),
+            port,
+            action: "forwarded".into(),
+            count: 1,
+        };
+        let request = |method: Option<&str>| Request {
+            kind: "http".into(),
+            host: "carrier.mock".into(),
+            port: 8080,
+            method: method.map(str::to_string),
+            ..Request::default()
+        };
+        let requests = [
+            request(Some("POST")),
+            request(Some("GET")),
+            request(Some("POST")),
+            request(None),
+        ];
+        assert_eq!(
+            things(
+                &[flow("carrier.mock", 8080), flow("sms.example", 443)],
+                &requests
+            ),
+            vec![
+                Thing::Http {
+                    host: "carrier.mock".into(),
+                    port: 8080,
+                    method: "GET".into()
+                },
+                Thing::Http {
+                    host: "carrier.mock".into(),
+                    port: 8080,
+                    method: "POST".into()
+                },
+                external("sms.example", 443),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_files_of_the_sdk_and_python_caches_are_not_listed() {
+        assert_eq!(not_listed("/.iii/run/1"), Some("iii SDK"));
+        assert_eq!(not_listed("/.iiix"), None);
+        assert_eq!(
+            not_listed("/work/__pycache__/a.cpython-312.pyc"),
+            Some("iii SDK").and(Some("Python cache"))
+        );
+        assert_eq!(not_listed("/work/data/a"), None);
+    }
+
+    #[test]
+    fn a_thing_sorts_as_its_python_tuple() {
+        assert_eq!(external("h", 443).repr(), "('external', 'tcp', 'h', 443)");
+        assert_eq!(
+            Thing::File {
+                access: "write".into(),
+                path: "/it's".into()
+            }
+            .repr(),
+            r#"('file', 'write', "/it's")"#
+        );
+    }
+
+    #[test]
+    fn a_call_type_on_the_statement_says_the_call() {
+        let types = vec![found(
+            "Call<NotesSave>",
+            r#"{"kind": "call", "function": "notes::save"}"#,
+            (5, 7),
+            &["o::f"],
+        )];
+        let site = |line, target: Option<&str>| Call {
+            file: "worker.ts".into(),
+            line,
+            target: target.map(str::to_string),
+            how: "fixed text".into(),
+            text: String::new(),
+            functions: vec!["o::f".into()],
+        };
+        let sites = vec![
+            site(6, Some("notes::save")),
+            site(6, None),
+            site(9, Some("audit::log")),
+            site(10, None),
+        ];
+        let calls = calls_of("o::f", &types, &sites);
+        assert_eq!(
+            calls.into_iter().collect::<Vec<_>>(),
+            vec![
+                (
+                    Some("notes::save".into()),
+                    (Some("worker.ts:5".into()), Some(0))
+                ),
+                (
+                    Some("audit::log".into()),
+                    (Some("worker.ts:9".into()), None)
+                ),
+                (None, (Some("worker.ts:10".into()), None)),
+            ]
+        );
+        assert!(calls_of("o::g", &types, &sites).is_empty());
+    }
+
+    #[test]
+    fn named_takes_the_name_of_the_type_or_of_the_key() {
+        let table = found(
+            "Write<Orders>",
+            r#"{"kind": "write", "table": "orders", "host": "pg", "port": 5432, "test_host": "x"}"#,
+            (1, 1),
+            &[],
+        );
+        assert_eq!(
+            Json::from(named(&table, "orders")),
+            json(
+                r#"{"kind": "write", "table": "orders", "host": "pg", "port": 5432, "name": "orders:Orders"}"#
+            )
+        );
+        let keyed = found(
+            "fx.Post[Carrier]",
+            r#"{"kind": "post", "env": "CARRIER_URL", "host": "a", "port": 1}"#,
+            (1, 1),
+            &[],
+        );
+        assert_eq!(
+            named(&keyed, "orders").get("name"),
+            Some(&json(r#""orders:CARRIER_URL""#))
+        );
+        let folder = found(
+            "Write<Entry>",
+            r#"{"kind": "write", "folder": "data/state", "config": "adapter.config.file_path"}"#,
+            (1, 1),
+            &[],
+        );
+        assert_eq!(
+            named(&folder, "state").get("name"),
+            Some(&json(r#""state:Entry""#))
+        );
+    }
+
+    fn project() -> Project {
+        let notes = vec![
+            found(
+                "Write<Notes>",
+                r#"{"kind": "write", "memory": "notes"}"#,
+                (1, 1),
+                &["notes::save"],
+            ),
+            found(
+                "Call<Get>",
+                r#"{"kind": "call", "function": "notes::get"}"#,
+                (2, 2),
+                &["notes::save"],
+            ),
+            found(
+                "Read<Notes>",
+                r#"{"kind": "read", "memory": "notes"}"#,
+                (3, 3),
+                &["notes::get"],
+            ),
+        ];
+        let sites = vec![Call {
+            file: "worker.ts".into(),
+            line: 4,
+            target: Some("state::get".into()),
+            how: "fixed text".into(),
+            text: String::new(),
+            functions: vec!["notes::get".into()],
+        }];
+        let functions: BTreeMap<String, Vec<(String, usize, usize)>> = [
+            ("notes::save".to_string(), vec![]),
+            ("notes::get".to_string(), vec![]),
+        ]
+        .into();
+        let mut interfaces = IndexMap::new();
+        interfaces.insert(
+            "audit".to_string(),
+            obj(
+                r#"{"worker": "audit", "functions": [
+                    {"id": "audit::log", "effects": [
+                        {"kind": "write", "name": "audit:Log", "place": {"file": "/work/audit.log"}, "grade": "seen"},
+                        {"kind": "call", "function": "state::set", "grade": "seen"},
+                        {"kind": "unknown", "function": "state::set", "by": "state::set"}]},
+                    {"id": "audit::blind", "effects": null}]}"#,
+            ),
+        );
+        project_of(
+            &[Scanned {
+                name: "notes",
+                types: &notes,
+                sites: &sites,
+                functions: &functions,
+            }],
+            &interfaces,
+        )
+    }
+
+    #[test]
+    fn does_follows_the_calls_and_reads_the_interfaces() {
+        let project = project();
+        let texts = |effects: Vec<Obj>| {
+            effects
+                .into_iter()
+                .map(|e| super::super::json::dumps(&Json::Object(e)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts(does("notes::save", &project)),
+            vec![
+                r#"{"kind": "write", "memory": "notes", "name": "notes:Notes"}"#,
+                r#"{"function": "notes::get", "kind": "call"}"#,
+                r#"{"kind": "read", "memory": "notes", "name": "notes:Notes"}"#,
+                r#"{"function": "state::get", "kind": "unknown"}"#,
+            ]
+        );
+        // An interface: its place beside the other keys, no call that is unknown.
+        assert_eq!(
+            texts(does("audit::log", &project)),
+            vec![
+                r#"{"file": "/work/audit.log", "kind": "write", "name": "audit:Log"}"#,
+                r#"{"function": "state::set", "kind": "unknown"}"#,
+            ]
+        );
+        // No effects known: the order of Python's dict, not sorted.
+        assert_eq!(
+            texts(does("audit::blind", &project)),
+            vec![r#"{"kind": "unknown", "function": "audit::blind"}"#]
+        );
+        assert_eq!(
+            texts(does("x::y", &project)),
+            vec![r#"{"kind": "unknown", "function": "x::y"}"#]
+        );
+        assert_eq!(
+            texts(reads_of("notes::save", &project)),
+            vec![
+                r#"{"kind": "read", "memory": "notes", "name": "notes:Notes"}"#,
+                r#"{"function": "state::get", "kind": "unknown"}"#,
+            ]
+        );
+    }
+}

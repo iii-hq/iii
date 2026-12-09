@@ -1,0 +1,209 @@
+--- demo-boundary/validate.py
++++ demo-boundary/validate_fxdump.py
+@@ -57,8 +57,11 @@
+ # Run in it when it is there.
+ VENV = Path(__file__).resolve().parent / ".run" / "venv"
+ if (VENV / "bin" / "python").exists() and Path(sys.prefix).resolve() != VENV.resolve():
+-    os.execv(str(VENV / "bin" / "python"), [str(VENV / "bin" / "python"), *sys.argv])
++    os.execv(str(VENV / "bin" / "python"), [str(VENV / "bin" / "python"), "-I", *sys.argv])
++sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
++import copy
++import dataclasses
+ import functools
+ import hashlib
+ import http.server
+@@ -86,6 +89,7 @@
+ 
+ HERE =Path(__file__).resolve().parent
+ PROJECT = HERE / "project"
++COMPOSE = Path(os.environ.get("FX_COMPOSE") or PROJECT / "worker-compose.yaml")
+ RUN = HERE / ".run"
+ PORT = int(os.environ.get("PORT", "49330"))
+ CALLS_FILE = RUN / "calls.jsonl"
+@@ -402,6 +406,47 @@
+ COVERAGE_TOOLS = {"javascript": "v8", "typescript": "v8", "python": "coverage.py", "go": "go cover", "rust": "llvm"}
+ 
+ 
++DUMP = {"scans": {}, "given": {}, "runs": []}
++
++
++def dump_scan(read):
++    """A scan of scan.py in the JSON shape of iii_fx_scan::Scan (as the scan-dump tool)."""
++    calls, types, functions, observers, private, laws = read
++    return {
++        "calls": [dataclasses.asdict(call) for call in calls],
++        "types": [{**dataclasses.asdict(found), "lines": list(found.lines)} for found in types],
++        "functions": {fid: [list(span) for span in spans] for fid, spans in functions.items()},
++        "observers": [dataclasses.asdict(observer) for observer in observers],
++        "private": sorted(private),
++        "laws": {fid: laws[fid] for fid in sorted(laws)},
++    }
++
++
++def dump_step(found, dns_only, files):
++    return {
++        "found": [{"protocol": p, "host": h, "port": port, **entry} for (p, h, port), entry in found.items()],
++        "dns_only": list(dns_only),
++        "files": [{"access": access, "path": path, "detail": detail} for (access, path), detail in files.items()],
++    }
++
++
++def dump_write(name, listed, interface):
++    out = Path(os.environ["FX_DUMP"])
++    out.mkdir(parents=True, exist_ok=True)
++    (out / "effects.json").write_text(to_json(as_written(listed)) + "\n")
++    if interface is not None:
++        (out / "interface.json").write_text(to_json(interface) + "\n")
++    others = {w: {**DUMP["given"][w], "scan": s} for w, s in DUMP["scans"].items() if w != name}
++    (out / "project.json").write_text(to_json({"interfaces": DUMP["interfaces"], "workers": others}) + "\n")
++    if name in DUMP["scans"]:
++        (out / "scan.json").write_text(to_json(DUMP["scans"][name]) + "\n")
++    observed = {key: DUMP[key] for key in ("worker", "tool", "has_source", "source", "compose", "test", "cases",
++                                           "start", "catalog", "runs", "refused", "client_problems") if key in DUMP}
++    (out / "observed.json").write_text(to_json(observed) + "\n")
++    checked = {key: DUMP[key] for key in ("resolved", "errors", "warnings") if key in DUMP}
++    (out / "check.json").write_text(to_json(checked) + "\n")
++
++
+ def fail(message):
+     print(f"validate: {message}", file=sys.stderr)
+     sys.exit(2)
+@@ -703,7 +748,7 @@
+     under test starts after it: it can observe a function of it, as a route of
+     `http`.
+     """
+-    compose = yaml.safe_load((PROJECT / "worker-compose.yaml").read_text())
++    compose = yaml.safe_load(COMPOSE.read_text())
+     containers = compose.get("containers") or {}
+     if target not in containers:
+         fail(f"the compose file has no container `{target}`. It has: {', '.join(containers)}")
+@@ -880,7 +925,7 @@
+ 
+ def bindings_of(name):
+     """The interface of each worker that `name` depends on: ({worker: (file, interface)}, the workers with none)."""
+-    containers = (yaml.safe_load((PROJECT / "worker-compose.yaml").read_text()).get("containers") or {})
++    containers = (yaml.safe_load(COMPOSE.read_text()).get("containers") or {})
+     if name not in containers:
+         fail(f"the compose file has no container `{name}`. It has: {', '.join(containers)}")
+     found, missing = {}, []
+@@ -1296,7 +1341,7 @@
+ 
+ def generate(name):
+     """Writes the typed bindings of the workers that `name` depends on, in the language of `name`."""
+-    containers = (yaml.safe_load((PROJECT / "worker-compose.yaml").read_text()).get("containers") or {})
++    containers = (yaml.safe_load(COMPOSE.read_text()).get("containers") or {})
+     interfaces, missing = bindings_of(name)
+     folder = interface_file(name, containers[name]).parent
+     manifest = yaml.safe_load((folder / "iii.worker.yaml").read_text()) if (folder / "iii.worker.yaml").exists() else {}
+@@ -2501,6 +2546,7 @@
+     """
+     from_test, cases = cases_of(target)
+     mine = set()
++    DUMP['cases'] = copy.deepcopy([case for items in cases.values() for case in items])
+     vms = []
+     start_types = [t for t in types if scan.START in t.functions]
+     start = {"seen": {}, "ran": set()}
+@@ -2574,6 +2620,8 @@
+             snapshot = vm.coverage()  # the lines that ran at start
+             ran = snapshot["last"] if snapshot else None
+             judged, active = judge(start_types, seen, ran)
++            DUMP['start'] = {'mine': sorted(mine), **dump_step(found, dns_only, files), 'calls': list(calls),
++                             'snapshot': copy.deepcopy(snapshot)}
+             start = {"seen": judged, "ran": {id(t) for t in active}, "lines": ran}
+             known = calls_of(scan.START, types, sites)
+             print("\n".join(seen_lines(found, dns_only, files, calls, judged, start_types, known, mine)) or "   (nothing)")
+@@ -2585,6 +2633,7 @@
+             if ok and isinstance(detail, dict):
+                 catalog[function_id] = detail
+ 
++        DUMP['catalog'] = copy.deepcopy(catalog)
+         print_told(stack, [vm.worker for vm in vms if vm is not under_test])
+ 
+         dependencies = [vm for vm in vms if vm is not under_test]
+@@ -2678,6 +2727,11 @@
+                             lines.append(f"        in the VM of {vm.name}: file {path} {detail}")
+                     if given and not ok:
+                         lines.append(f"        it ended at {ended}" if ended else "        it ended with an error")
++                    DUMP['runs'].append({
++                        'function': function_id, 'case': case['name'], 'with_mocks': with_mocks, 'ok': ok,
++                        **dump_step(found, dns_only, files), 'requests': copy.deepcopy(requests), 'calls': list(calls),
++                        'delivered': [{'function_id': c['function_id'], 'caller_function': c.get('caller_function')} for c in delivered],
++                        'mocked': sorted(mocked), 'used': sorted(mocks.used), 'snapshot': copy.deepcopy(snapshot)})
+                     if given and not with_mocks:
+                         before = ran
+                 if given:
+@@ -2717,6 +2771,7 @@
+                     into["seen"].setdefault(thing, []).extend(t for t in by if t not in into["seen"][thing])
+         # At the end, so a client that the worker made at a call counts too.
+         start["refused"] = stack.refused(target["name"])
++        DUMP["refused"] = start["refused"]
+     finally:
+         for vm in vms:
+             vm.stop()
+@@ -2995,8 +3050,14 @@
+             read[worker["name"]] = scan.scan(worker["folder"], bound if worker is target else None)
+             # A type can name a key in place of a host, a folder or a file: an env has the value, or the configuration.
+             real, test = {"env": worker["environment"], "config": worker["config"]}, cases_of(worker)[0] if worker is target else {}
++            DUMP["scans"][worker["name"]] = dump_scan(copy.deepcopy(read[worker["name"]]))
++            DUMP["given"][worker["name"]] = copy.deepcopy(real)
++            if worker is target:
++                DUMP["compose"], DUMP["test"] = copy.deepcopy(real), copy.deepcopy(test)
+             resolve_addresses(read[worker["name"]][1], real, test)
+             resolve_paths(read[worker["name"]][1], real, test)
++            if worker is target:
++                DUMP['resolved'] = [{'effect': copy.deepcopy(t.effect), 'why': t.why} for t in read[worker['name']][1]]
+             private |= read[worker["name"]][4]
+             for found in read[worker["name"]][3]:
+                 sites_of[(found.source, found.target)] = (f"{worker['name']}/{found.file}:{found.line}", found.args)
+@@ -3009,6 +3070,8 @@
+         if worker_name == name:
+             sites, types, observing = calls, found, observers
+     # A worker of the project says what its functions do in its interface.json.
++    DUMP['interfaces'] = {w: copy.deepcopy(interface) for w, (_, interface) in interfaces.items()}
++    DUMP['worker'], DUMP['tool'] = name, target.get('coverage')
+     for _, interface in interfaces.values():
+         for entry in interface["functions"]:
+             project[entry["id"]] = {"interface": entry}
+@@ -3020,6 +3083,7 @@
+         stack.stop()
+     listed, errors, warnings = build_list(name, types, sites, start, functions, coverage, project, observing, private,
+                                           read[name][2] if name in read else None, read[name][5] if name in read else None)
++    DUMP['errors'], DUMP['warnings'] = list(errors), list(warnings)
+     print_types(name, types, sites, observing, sites_of, mine)
+     print_list(listed)
+     print_grades(listed)
+@@ -3030,26 +3094,29 @@
+         counted.setdefault(site.file, {})[site.line] = "call"
+     print_coverage(target["name"], coverage, counted)
+     effects_file = (target["folder"] if target["source"].startswith("path://") else PROJECT / name) / "effects.json"
+-    effects_file.write_text(to_json(as_written(listed)) + "\n")
+-    print(f"\nwrote {shown(effects_file)}")
+     warnings += stale_bindings(name, effects_file.parent) + stale_interfaces(interfaces)
+     # A worker with bindings has one client, in its `client` module.
+     language = next((l for l in BINDINGS if target.get("how", "").startswith(l)), None)
+     if language and (effects_file.parent / BINDINGS[language][0]).exists():
+         errors += client_problems(effects_file.parent, language)
++        DUMP['client_problems'] = client_problems(effects_file.parent, language)
+     if start.get("refused"):
+         errors.append(REFUSED.format(name=name))
+     has_source = target["source"].startswith("path://")
++    DUMP["has_source"] = has_source
++    DUMP["source"] = scan.source_files(target["folder"]) if has_source else None
++    interface = None
+     if not errors or not has_source:
+         # What a caller needs: the schemas that the worker registered, and its effects.
+         # A worker with no source has no types, so its effects are not known: the
+         # file has its schemas, and the errors of the check stay.
+         interface = interface_of(name, listed, catalog, private, has_source, scan.source_files(target["folder"]) if has_source else None)
+-        (effects_file.parent / "interface.json").write_text(to_json(interface) + "\n")
+         callable_ = [entry for entry in interface["functions"] if not entry.get("private")]
+         typed = sum(1 for entry in callable_ if entry["request"] is not None and entry["response"] is not None)
+-        print(f"wrote {shown(effects_file.parent / 'interface.json')}: "
++        print("interface: "
+               f"{typed} of {len(callable_)} functions registered the schema of the request and of the response")
++    dump_write(name, listed, interface)
++    print(f"dump: {os.environ['FX_DUMP']}")
+     print_check(errors, warnings)
+     if errors:
+         sys.exit(1)

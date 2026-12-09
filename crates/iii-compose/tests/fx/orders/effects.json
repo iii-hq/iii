@@ -1,0 +1,749 @@
+{
+  "worker": "orders",
+  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run). grade of a function: confirmed (the cases ran each line of it), declared (a line did not run). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran.",
+  "functions": {
+    "start": {
+      "effects": [
+        {
+          "kind": "connect",
+          "host": "pg.orders.internal",
+          "port": 5432,
+          "name": "orders:Pg",
+          "type": "Connect<Pg>",
+          "at": "worker.ts:43",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "folder": "/work/data",
+          "name": "orders:Data",
+          "type": "Write<Data>",
+          "at": "worker.ts:47",
+          "grade": "seen"
+        },
+        {
+          "kind": "observe",
+          "function": "http::on-request",
+          "private": false,
+          "target": "orders::create",
+          "args": "{ method: 'POST', path: '/orders' }",
+          "type": null,
+          "at": "worker.ts:51",
+          "grade": "ran"
+        },
+        {
+          "function": "http::on-request",
+          "kind": "unknown",
+          "observing": "http::on-request"
+        },
+        {
+          "kind": "observe",
+          "function": "http::on-request",
+          "private": false,
+          "target": "orders::get",
+          "args": "{ method: 'GET', path: '/orders/:id' }",
+          "type": null,
+          "at": "worker.ts:52",
+          "grade": "ran"
+        },
+        {
+          "function": "http::on-request",
+          "kind": "unknown",
+          "observing": "http::on-request"
+        }
+      ]
+    },
+    "orders::price": {
+      "grade": "confirmed",
+      "laws": ["deterministic"],
+      "effects": [],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "worker.ts": "55"
+      }
+    },
+    "orders::get": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "table": "orders",
+          "host": "pg.orders.internal",
+          "port": 5432,
+          "name": "orders:Orders",
+          "type": "Read<Orders>",
+          "at": "worker.ts:59",
+          "grade": "seen"
+        }
+      ],
+      "cases": 1,
+      "stopped": true,
+      "lines": {
+        "worker.ts": "29-33,35,38,58-60"
+      },
+      "mocks": {
+        "given": 1,
+        "used": 1,
+        "new_lines": {
+          "worker.ts": "32-33,60"
+        }
+      }
+    },
+    "orders::track": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "get",
+          "host": "api.shipfast.example",
+          "port": 443,
+          "name": "orders:ShipFast",
+          "type": "Get<ShipFast>",
+          "at": "worker.ts:65",
+          "grade": "seen"
+        }
+      ],
+      "cases": 1,
+      "stopped": true,
+      "lines": {
+        "worker.ts": "64-65"
+      },
+      "not_reached": {
+        "worker.ts": "66"
+      }
+    },
+    "orders::notify": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "post",
+          "host": "sms.gateway.example",
+          "port": 443,
+          "name": "orders:Sms",
+          "type": "Post<Sms>",
+          "at": "worker.ts:72",
+          "grade": "seen"
+        },
+        {
+          "kind": "connect",
+          "host": "smtp.mail.example",
+          "port": 587,
+          "name": "orders:Smtp",
+          "type": "Connect<Smtp>",
+          "at": "worker.ts:75",
+          "grade": "in code"
+        }
+      ],
+      "cases": 1,
+      "stopped": true,
+      "lines": {
+        "worker.ts": "70-72"
+      },
+      "not_reached": {
+        "worker.ts": "74-75,77"
+      }
+    },
+    "orders::create": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "post",
+          "host": "api.fiscal.example",
+          "port": 443,
+          "name": "orders:Fiscal",
+          "type": "Post<Fiscal>",
+          "at": "worker.ts:83",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "table": "orders",
+          "host": "pg.orders.internal",
+          "port": 5432,
+          "name": "orders:Orders",
+          "type": "Write<Orders>",
+          "at": "worker.ts:87",
+          "grade": "seen"
+        },
+        {
+          "kind": "post",
+          "host": "api.shipfast.example",
+          "port": 443,
+          "name": "orders:ShipFast",
+          "type": "Post<ShipFast>",
+          "at": "worker.ts:88",
+          "grade": "in code"
+        },
+        {
+          "kind": "call",
+          "function": "notes::save",
+          "type": null,
+          "at": "worker.ts:85",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "by": "notes::save"
+        },
+        {
+          "function": "state::get",
+          "kind": "unknown",
+          "by": "notes::save"
+        }
+      ],
+      "cases": 1,
+      "stopped": true,
+      "lines": {
+        "worker.ts": "29-31,35,38,81-82,87"
+      },
+      "not_reached": {
+        "worker.ts": "83-85,88-89"
+      }
+    },
+    "orders::save-draft": {
+      "grade": "confirmed",
+      "laws": ["idempotent"],
+      "effects": [
+        {
+          "kind": "write",
+          "folder": "/work/data/drafts",
+          "name": "orders:Drafts",
+          "type": "Write<Drafts>",
+          "at": "worker.ts:94",
+          "grade": "seen"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "worker.ts": "93-96"
+      }
+    },
+    "orders::read-draft": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "folder": "/work/data/drafts",
+          "name": "orders:Drafts",
+          "type": "Read<Drafts>",
+          "at": "worker.ts:100",
+          "grade": "ran"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "worker.ts": "99-101"
+      }
+    },
+    "orders::export": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "file": "/work/data/export.csv",
+          "name": "orders:Export",
+          "type": "Write<Export>",
+          "at": "worker.ts:106",
+          "grade": "seen"
+        },
+        {
+          "kind": "connect",
+          "host": "sftp.partner.example",
+          "port": 22,
+          "name": "orders:Sftp",
+          "type": "Connect<Sftp>",
+          "at": "worker.ts:107",
+          "grade": "seen"
+        }
+      ],
+      "cases": 1,
+      "stopped": true,
+      "lines": {
+        "worker.ts": "29-31,35,105-107"
+      },
+      "not_reached": {
+        "worker.ts": "108"
+      }
+    },
+    "orders::clear-drafts": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "folder": "/work/data/drafts",
+          "name": "orders:Drafts",
+          "type": "Read<Drafts>",
+          "at": "worker.ts:113",
+          "grade": "ran"
+        },
+        {
+          "kind": "delete",
+          "folder": "/work/data/drafts",
+          "name": "orders:Drafts",
+          "type": "Delete<Drafts>",
+          "at": "worker.ts:115",
+          "grade": "seen"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "worker.ts": "112-115,117"
+      }
+    },
+    "orders::add-note": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "notes::save",
+          "type": null,
+          "at": "worker.ts:122",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "by": "notes::save"
+        },
+        {
+          "function": "state::get",
+          "kind": "unknown",
+          "by": "notes::save"
+        },
+        {
+          "kind": "call",
+          "function": "audit::log",
+          "type": null,
+          "at": "worker.ts:123",
+          "grade": "seen"
+        },
+        {
+          "file": "/work/audit.log",
+          "kind": "write",
+          "name": "audit:AuditLog",
+          "by": "audit::log"
+        },
+        {
+          "function": "notes::get",
+          "kind": "call",
+          "by": "audit::log"
+        },
+        {
+          "kind": "read",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "by": "audit::log"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "worker.ts": "121-124"
+      }
+    },
+    "orders::summary": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "notes::get",
+          "type": null,
+          "at": "worker.ts:129",
+          "grade": "seen"
+        },
+        {
+          "kind": "read",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "by": "notes::get"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "worker.ts": "128-129"
+      }
+    },
+    "orders::reserve": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::reserve",
+          "type": null,
+          "at": "worker.ts:134",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "memory": "stock",
+          "name": "stock:Stock",
+          "by": "stock::reserve"
+        },
+        {
+          "function": "audit::log",
+          "kind": "call",
+          "by": "stock::reserve"
+        },
+        {
+          "file": "/work/audit.log",
+          "kind": "write",
+          "name": "audit:AuditLog",
+          "by": "stock::reserve"
+        },
+        {
+          "function": "notes::get",
+          "kind": "call",
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "read",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "by": "stock::reserve"
+        },
+        {
+          "function": "stock::on-reserved",
+          "kind": "call",
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "read",
+          "memory": "stock",
+          "name": "stock:Stock",
+          "by": "stock::reserve"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "worker.ts": "133-134"
+      }
+    },
+    "orders::remember": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "state::set",
+          "type": null,
+          "at": "worker.ts:142",
+          "grade": "seen"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::set",
+          "by": "state::set"
+        },
+        {
+          "kind": "call",
+          "function": "state::get",
+          "type": null,
+          "at": "worker.ts:143",
+          "grade": "seen"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::get",
+          "by": "state::get"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "worker.ts": "138,141-143"
+      }
+    },
+    "orders::ship": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "post",
+          "env": "CARRIER_URL",
+          "host": "api.carrier.example",
+          "port": 443,
+          "name": "orders:CARRIER_URL",
+          "type": "Post<Carrier>",
+          "at": "worker.ts:152",
+          "grade": "seen"
+        },
+        {
+          "kind": "post",
+          "host": "sms.gateway.example",
+          "port": 443,
+          "name": "orders:Sms",
+          "type": "Post<Sms>",
+          "at": "worker.ts:158",
+          "grade": "seen"
+        },
+        {
+          "kind": "call",
+          "function": "notes::save",
+          "type": null,
+          "at": "worker.ts:157",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "by": "notes::save"
+        },
+        {
+          "function": "state::get",
+          "kind": "unknown",
+          "by": "notes::save"
+        }
+      ],
+      "cases": 2,
+      "stopped": true,
+      "lines": {
+        "worker.ts": "151-154,156-158"
+      },
+      "mocks": {
+        "given": 2,
+        "used": 2,
+        "new_lines": {
+          "worker.ts": "153-154,156-158"
+        }
+      },
+      "not_reached": {
+        "worker.ts": "159"
+      }
+    },
+    "orders::cache-health": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "connect",
+          "host": "cache.orders.internal",
+          "port": 6379,
+          "name": "orders:Cache",
+          "type": "Connect<Cache>",
+          "at": "worker.ts:180",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "file": "/work/data/health.log",
+          "name": "orders:HealthLog",
+          "type": "Write<HealthLog>",
+          "at": "worker.ts:184",
+          "grade": "seen"
+        }
+      ],
+      "cases": 2,
+      "stopped": true,
+      "lines": {
+        "worker.ts": "166-171,173-174,179-182,184-185"
+      },
+      "mocks": {
+        "given": 2,
+        "used": 2,
+        "new_lines": {
+          "worker.ts": "170-171,181-182,184-185"
+        }
+      }
+    },
+    "orders::fulfil": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "folder": "/work/data/drafts",
+          "name": "orders:Drafts",
+          "type": "Read<Drafts>",
+          "at": "worker.ts:191",
+          "grade": "ran"
+        },
+        {
+          "kind": "write",
+          "table": "orders",
+          "host": "pg.orders.internal",
+          "port": 5432,
+          "name": "orders:Orders",
+          "type": "Write<Orders>",
+          "at": "worker.ts:197",
+          "grade": "seen"
+        },
+        {
+          "kind": "post",
+          "env": "CARRIER_URL",
+          "host": "api.carrier.example",
+          "port": 443,
+          "name": "orders:CARRIER_URL",
+          "type": "Post<Carrier>",
+          "at": "worker.ts:199",
+          "grade": "seen"
+        },
+        {
+          "kind": "call",
+          "function": "stock::reserve",
+          "type": null,
+          "at": "worker.ts:193",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "memory": "stock",
+          "name": "stock:Stock",
+          "by": "stock::reserve"
+        },
+        {
+          "function": "audit::log",
+          "kind": "call",
+          "by": "stock::reserve"
+        },
+        {
+          "file": "/work/audit.log",
+          "kind": "write",
+          "name": "audit:AuditLog",
+          "by": "stock::reserve"
+        },
+        {
+          "function": "notes::get",
+          "kind": "call",
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "read",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "by": "stock::reserve"
+        },
+        {
+          "function": "stock::on-reserved",
+          "kind": "call",
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "read",
+          "memory": "stock",
+          "name": "stock:Stock",
+          "by": "stock::reserve"
+        }
+      ],
+      "cases": 3,
+      "stopped": false,
+      "lines": {
+        "worker.ts": "29-33,35,38,190-195,197-200"
+      },
+      "mocks": {
+        "given": 8,
+        "used": 5,
+        "new_lines": {
+          "worker.ts": "29-33,35,38,192-195,197-200"
+        }
+      }
+    }
+  },
+  "coverage": {
+    "tool": "v8",
+    "files": {
+      "worker.ts": {
+        "lines": 116,
+        "ran": 97,
+        "partly": [
+          {
+            "line": 43,
+            "code": "await pg() satisfies Fx<Connect<Pg>>"
+          },
+          {
+            "line": 44,
+            "code": "} catch (e) {"
+          },
+          {
+            "line": 65,
+            "code": "const res = await fetch(`https://api.shipfast.example/v1/track/${id}`) satisfies Fx<Get<ShipFast>>"
+          },
+          {
+            "line": 72,
+            "code": "await fetch('https://sms.gateway.example/send', { method: 'POST', body: id }) satisfies Fx<Post<Sms>>"
+          },
+          {
+            "line": 82,
+            "code": "if (country === 'BR') {"
+          },
+          {
+            "line": 87,
+            "code": "await pg() satisfies Fx<Write<Orders>>"
+          },
+          {
+            "line": 107,
+            "code": "await connect('sftp.partner.example', 22) satisfies Fx<Connect<Sftp>>"
+          },
+          {
+            "line": 158,
+            "code": "await fetch('https://sms.gateway.example/send', { method: 'POST', body: tracking }) satisfies Fx<Post<Sms>>"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 66,
+            "code": "return res.json()"
+          },
+          {
+            "line": 74,
+            "code": "if (channel === 'email') {"
+          },
+          {
+            "line": 75,
+            "code": "await connect('smtp.mail.example', 587) satisfies Fx<Connect<Smtp>>"
+          },
+          {
+            "line": 77,
+            "code": "return { sent: channel }"
+          },
+          {
+            "line": 83,
+            "code": "await fetch('https://api.fiscal.example/nfe', { method: 'POST', body: id }) satisfies Fx<Post<Fiscal>>"
+          },
+          {
+            "line": 84,
+            "code": "const note = { tenant: 'fiscal', id, text: 'nfe sent' }"
+          },
+          {
+            "line": 85,
+            "code": "await iii.call({ function_id: 'notes::save', payload: note })"
+          },
+          {
+            "line": 88,
+            "code": "await fetch('https://api.shipfast.example/v1/shipments', { method: 'POST', body: id }) satisfies Fx<Post<ShipFast>>"
+          },
+          {
+            "line": 89,
+            "code": "return { id }"
+          },
+          {
+            "line": 108,
+            "code": "return { id }"
+          },
+          {
+            "line": 159,
+            "code": "return { id, tracking }"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,737 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The list of a worker (what each function does, and how the test knows it)
+//! and its `interface.json` (what a caller needs).
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+use std::sync::LazyLock;
+
+use iii_fx_scan::START;
+use indexmap::IndexMap;
+use regex::Regex;
+
+use super::json::{Json, Obj, dumps_sorted};
+use super::judge::{Found, Thing, calls_of, does, kind_of, named, reads_of, visible};
+use super::run::{Coverage, Plan, RunResult, spans};
+use crate::fx_obj;
+
+/// The note at the top of the list.
+pub const NOTE: &str = "Written by the boundary test. Each effect comes from a type in the source, or from a call \
+    to another worker (`by`: what that function does). name: the worker and the type. \
+    grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run). \
+    grade of a function: confirmed (the cases ran each line of it), declared (a line did not run). \
+    laws: what the author states on the registration; no test proves a law. \
+    not_reached: the lines of the function that no case ran.";
+
+/// The grades of an effect, the strongest first.
+pub const EFFECT_GRADES: [&str; 3] = ["seen", "ran", "in code"];
+
+/// The keys of the place of an effect: the detail of the proof.
+const PLACE: [&str; 9] = [
+    "table", "folder", "file", "memory", "env", "config", "default", "host", "port",
+];
+
+/// The result of a check.
+#[derive(Clone, Debug, Default)]
+pub struct Checked {
+    pub run: RunResult,
+    /// The list, as `effects.json` of the demo has it.
+    pub list: Obj,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    /// The interface; None when an error stops it.
+    pub interface: Option<Obj>,
+}
+
+impl Checked {
+    /// The bytes of `interface.json`.
+    pub fn interface_text(&self) -> Option<String> {
+        self.interface
+            .as_ref()
+            .map(|interface| super::json::to_json(&Json::Object(interface.clone())) + "\n")
+    }
+
+    /// The bytes of the list, as the demo wrote `effects.json`.
+    pub fn list_text(&self) -> String {
+        super::json::to_json(&Json::Object(self.list.clone())) + "\n"
+    }
+}
+
+/// The lines of a function that no case ran: `{file: "83-85,89"}`. `handler` has
+/// the lines of its handler and of the local functions that it names.
+pub fn not_reached(
+    handler: &[(String, usize, usize)],
+    coverage: Option<&Coverage>,
+) -> IndexMap<String, String> {
+    let mut out: IndexMap<String, BTreeSet<u32>> = IndexMap::new();
+    for (file, first, last) in handler {
+        let numbers = coverage
+            .and_then(|c| c.files.get(file))
+            .map(|total| {
+                total
+                    .not_run
+                    .iter()
+                    .map(|(n, _)| *n)
+                    .filter(|&n| (*first..=*last).contains(&(n as usize)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        out.entry(file.clone()).or_default().extend(numbers);
+    }
+    out.into_iter()
+        .filter(|(_, numbers)| !numbers.is_empty())
+        .map(|(file, numbers)| (file, spans(&numbers)))
+        .collect()
+}
+
+/// An effect as `interface.json` has it: its kind, its name for a caller, and its place as a detail.
+pub fn filed(effect: &Obj) -> Obj {
+    let mut out = Obj::new();
+    out.insert(
+        "kind".into(),
+        effect.get("kind").cloned().unwrap_or_default(),
+    );
+    if let Some(name) = effect.get("name") {
+        out.insert("name".into(), name.clone());
+    }
+    let place: Obj = PLACE
+        .iter()
+        .filter_map(|key| {
+            effect
+                .get(*key)
+                .map(|value| (key.to_string(), value.clone()))
+        })
+        .collect();
+    if !place.is_empty() {
+        out.insert("place".into(), Json::Object(place));
+    }
+    for (key, value) in effect {
+        if !PLACE.contains(&key.as_str()) && !["kind", "name", "type", "at"].contains(&key.as_str())
+        {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    out
+}
+
+/// One entry for each effect (types on many lines can say the same one), with
+/// the strongest grade, in the place of the first.
+pub fn merged(effects: impl IntoIterator<Item = Obj>) -> Vec<Obj> {
+    let mut out: IndexMap<String, (usize, Obj)> = IndexMap::new();
+    for effect in effects {
+        let without: Obj = effect
+            .iter()
+            .filter(|(key, _)| *key != "grade")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let key = dumps_sorted(&Json::Object(without));
+        let rank = effect
+            .get("grade")
+            .and_then(Json::as_str)
+            .and_then(|grade| EFFECT_GRADES.iter().position(|g| *g == grade))
+            .unwrap_or(EFFECT_GRADES.len());
+        match out.get_mut(&key) {
+            Some(kept) if rank < kept.0 => *kept = (rank, effect),
+            Some(_) => {}
+            None => {
+                out.insert(key, (rank, effect));
+            }
+        }
+    }
+    out.into_values().map(|(_, effect)| effect).collect()
+}
+
+/// The interface of the worker: for each function that it registered, what the
+/// engine has for it (its description and its schemas) and what the list says.
+/// Without source no effect and no law is known: `null` says "not known", `[]` "none".
+pub fn interface_of(plan: &Plan, list: &Obj, catalog: &IndexMap<String, Json>) -> Obj {
+    let has_source = plan.has_source();
+    let listed = list.get("functions").and_then(Json::as_obj);
+    let mut ids: Vec<&String> = catalog.keys().collect();
+    ids.sort();
+    let mut functions = Vec::new();
+    for function_id in ids {
+        let detail = &catalog[function_id];
+        let mut entry = fx_obj! { "id" => function_id.as_str() };
+        if plan.private.contains(function_id) || detail.get("private").is_some_and(Json::truthy) {
+            entry.insert("private".into(), true.into()); // only its own worker calls it
+        }
+        for (key, from) in [
+            ("description", "description"),
+            ("request", "request_schema"),
+            ("response", "response_schema"),
+        ] {
+            entry.insert(key.into(), detail.get(from).cloned().unwrap_or_default());
+        }
+        let found = listed
+            .and_then(|l| l.get(function_id))
+            .and_then(Json::as_obj);
+        let field = |key: &str| found.and_then(|f| f.get(key)).cloned();
+        if has_source {
+            entry.insert(
+                "grade".into(),
+                field("grade").unwrap_or_else(|| "declared".into()),
+            );
+            entry.insert(
+                "laws".into(),
+                field("laws").unwrap_or_else(|| Json::Array(vec![])),
+            );
+            let effects = match field("effects") {
+                Some(Json::Array(effects)) => effects,
+                _ => vec![],
+            };
+            let filed_effects = effects
+                .iter()
+                .filter_map(Json::as_obj)
+                .filter(|e| kind_of(e) != Some("observe") && !e.contains_key("observing"))
+                .map(filed);
+            entry.insert(
+                "effects".into(),
+                Json::Array(
+                    merged(filed_effects)
+                        .into_iter()
+                        .map(Json::Object)
+                        .collect(),
+                ),
+            );
+        } else {
+            entry.insert("grade".into(), "unknown".into());
+            entry.insert("laws".into(), Json::Null);
+            entry.insert("effects".into(), Json::Null);
+        }
+        functions.push(Json::Object(entry));
+    }
+    let mut out = fx_obj! { "worker" => plan.name.as_str() };
+    if let Some(source) = plan.source.as_ref().filter(|s| !s.is_empty()) {
+        out.insert("source".into(), Json::Object(source.clone()));
+    }
+    out.insert("functions".into(), Json::Array(functions));
+    out
+}
+
+fn coverage_json(coverage: Option<&Coverage>) -> Json {
+    let Some(coverage) = coverage else {
+        return Json::Null;
+    };
+    let lines = |rows: &[(u32, String)]| {
+        Json::Array(
+            rows.iter()
+                .map(|(line, code)| {
+                    Json::Object(fx_obj! { "line" => *line, "code" => code.as_str() })
+                })
+                .collect(),
+        )
+    };
+    let files: Obj = coverage
+        .files
+        .iter()
+        .map(|(file, total)| {
+            let entry = fx_obj! {
+                "lines" => total.lines,
+                "ran" => total.ran,
+                "partly" => lines(&total.partly),
+                "not_run" => lines(&total.not_run),
+            };
+            (file.clone(), Json::Object(entry))
+        })
+        .collect();
+    Json::Object(fx_obj! { "tool" => coverage.tool.as_str(), "files" => files })
+}
+
+/// The list of the worker: what each function does, from its types and from what
+/// the test saw. Returns the list, the errors and the warnings.
+///
+/// An effect is `seen` (the test saw it), `ran` (its line ran, and the test
+/// cannot see it or did not) or `in code` (its line did not run: it counts).
+/// A connection or a write that the test saw with no type is an error. A call
+/// needs no type: the function gets what the called function does (`by`). An
+/// observer reads the event of its source (see [`reads_of`]). A function is
+/// `confirmed` when the cases ran each line of it, else `declared`; `laws` are
+/// stated by the author, and no test proves them.
+pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<String>, Vec<String>) {
+    let types = &plan.types;
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut out = Obj::new();
+
+    let in_source: BTreeSet<&String> = types
+        .iter()
+        .flat_map(|t| &t.functions)
+        .chain(plan.sites.iter().flat_map(|s| &s.functions))
+        .chain(plan.observing.iter().flat_map(|o| &o.functions))
+        .collect();
+    let mut names: Vec<String> = vec![START.to_string()];
+    names.extend(run.functions.keys().cloned());
+    names.extend(
+        in_source
+            .into_iter()
+            .filter(|f| !run.functions.contains_key(*f) && f.as_str() != START)
+            .cloned(),
+    );
+    let empty = super::run::Function::default();
+    for function_id in &names {
+        let is_start = function_id == START;
+        let function = run.functions.get(function_id);
+        let (seen, ran) = if is_start {
+            (&run.start.seen, &run.start.ran)
+        } else {
+            let data = function.unwrap_or(&empty);
+            (&data.seen, &data.ran)
+        };
+        let own: Vec<usize> = (0..types.len())
+            .filter(|&t| {
+                types[t].functions.contains(function_id)
+                    && types[t]
+                        .effect
+                        .as_ref()
+                        .is_some_and(|e| kind_of(e) != Some("call"))
+            })
+            .collect();
+        let seen_by: HashSet<usize> = seen.values().flatten().copied().collect();
+        let mut effects: Vec<Json> = Vec::new();
+        for &t in &own {
+            let found = &types[t];
+            let grade = if seen_by.contains(&t) {
+                "seen"
+            } else if ran.contains(&t) {
+                "ran"
+            } else {
+                "in code"
+            };
+            let mut effect = named(found, &plan.name);
+            effect.insert("type".into(), found.text.as_str().into());
+            effect.insert("at".into(), found.place().into());
+            effect.insert("grade".into(), grade.into());
+            effects.push(Json::Object(effect));
+            if grade == "ran" && found.effect.as_ref().is_some_and(visible) {
+                warnings.push(format!(
+                    "{function_id}: {}, {}: its line ran, the test did not see it",
+                    found.text,
+                    found.place()
+                ));
+            }
+        }
+
+        let mut known = calls_of(function_id, types, &plan.sites);
+        let seen_calls: Vec<&String> = seen
+            .keys()
+            .filter_map(|thing| match thing {
+                Thing::Call(called) => Some(called),
+                _ => None,
+            })
+            .collect();
+        for called in &seen_calls {
+            known.entry(Some((*called).clone())).or_insert((None, None)); // the engine saw it, the scan did not
+        }
+        for (called, (at, typed)) in &known {
+            let Some(called) = called else {
+                effects.push(Json::Object(fx_obj! {
+                    "kind" => "unknown", "function" => "an id not known", "type" => Json::Null,
+                    "at" => at.clone(), "grade" => "in code",
+                }));
+                warnings.push(format!(
+                    "{}: a call with an id not known: the test cannot tell what it does. A Call type can say it.",
+                    at.as_deref().unwrap_or("None")
+                ));
+                continue;
+            };
+            let typed_ran = typed.is_some_and(|t| ran.contains(&t));
+            // The engine records no call to its own functions. A worker reads its configuration
+            // with one of them when it starts: the line ran, and nothing shows the call.
+            let at_start = is_start && {
+                let (file, line) = at
+                    .as_deref()
+                    .unwrap_or("")
+                    .rsplit_once(':')
+                    .unwrap_or(("", ""));
+                let line: u32 = line.parse().unwrap_or(0);
+                run.start
+                    .lines
+                    .as_ref()
+                    .and_then(|lines| lines.get(file))
+                    .is_some_and(|lines| lines.contains(&line))
+            };
+            let grade = if seen_calls.contains(&called) {
+                "seen"
+            } else if typed_ran || at_start {
+                "ran"
+            } else {
+                "in code"
+            };
+            let typed: Option<&Found> = typed.map(|t| &types[t]);
+            if grade == "ran"
+                && typed_ran
+                && let Some(typed) = typed
+            {
+                warnings.push(format!(
+                    "{function_id}: {}, {}: its line ran, the test did not see it",
+                    typed.text,
+                    at.as_deref().unwrap_or("None")
+                ));
+            }
+            effects.push(Json::Object(fx_obj! {
+                "kind" => "call", "function" => called.as_str(),
+                "type" => typed.map(|t| t.text.as_str()), "at" => at.clone(), "grade" => grade,
+            }));
+            for mut effect in does(called, &plan.project) {
+                effect.insert("by".into(), called.as_str().into());
+                effects.push(Json::Object(effect));
+            }
+        }
+
+        let mut unexplained: Vec<&Thing> = seen
+            .iter()
+            .filter(|(thing, by)| by.is_empty() && !matches!(thing, Thing::Call(_)))
+            .map(|(thing, _)| thing)
+            .collect();
+        unexplained.sort_by_cached_key(|thing| thing.repr());
+        for thing in unexplained {
+            let mut item = match thing {
+                Thing::External {
+                    protocol,
+                    host,
+                    port,
+                } => fx_obj! {
+                    "kind" => "connection", "protocol" => protocol.as_str(), "host" => host.as_str(), "port" => *port,
+                },
+                Thing::Http { host, port, method } => fx_obj! {
+                    "kind" => "connection", "protocol" => "http", "host" => host.as_str(), "port" => *port,
+                    "method" => method.as_str(),
+                },
+                Thing::File { access, path } => {
+                    fx_obj! { "kind" => access.as_str(), "file" => path.as_str() }
+                }
+                Thing::Call(_) => continue,
+            };
+            item.insert("type".into(), Json::Null);
+            item.insert("grade".into(), "seen".into());
+            item.insert("error".into(), "no type on a line that ran".into());
+            effects.push(Json::Object(item));
+            errors.push(format!(
+                "{function_id}: {}: seen, no type on a line that ran",
+                thing.text()
+            ));
+        }
+
+        // The observers that this function makes: what each one reads.
+        for o in &plan.observing {
+            let owners_has = if o.functions.is_empty() {
+                is_start
+            } else {
+                o.functions.contains(function_id)
+            };
+            if !owners_has {
+                continue;
+            }
+            let grade = match (is_start, run.start.lines.as_ref()) {
+                (true, Some(lines)) => {
+                    let line = u32::try_from(o.line).unwrap_or(u32::MAX);
+                    if lines.get(&o.file).is_some_and(|l| l.contains(&line)) {
+                        "ran"
+                    } else {
+                        "in code"
+                    }
+                }
+                _ => "ran",
+            };
+            let mut effect = fx_obj! {
+                "kind" => "observe", "function" => o.source.as_str(),
+                "private" => plan.private.contains(&o.source), "target" => o.target.as_str(),
+            };
+            if !o.args.is_empty() {
+                effect.insert("args".into(), o.args.as_str().into());
+            }
+            effect.insert("type".into(), Json::Null);
+            effect.insert("at".into(), format!("{}:{}", o.file, o.line).into());
+            effect.insert("grade".into(), grade.into());
+            effects.push(Json::Object(effect));
+            for mut read in reads_of(&o.source, &plan.project) {
+                read.insert("observing".into(), o.source.as_str().into());
+                effects.push(Json::Object(read));
+            }
+        }
+
+        let mut entry = Obj::new();
+        if is_start {
+            entry.insert("effects".into(), Json::Array(effects));
+        } else if let Some(handlers) = &plan.handlers {
+            // Confirmed: the test called the function, it knows its lines, and each one ran.
+            let lines = handlers
+                .get(function_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let whole = function.is_some()
+                && run.coverage.is_some()
+                && !lines.is_empty()
+                && not_reached(lines, run.coverage.as_ref()).is_empty();
+            entry.insert(
+                "grade".into(),
+                if whole { "confirmed" } else { "declared" }.into(),
+            );
+            let laws = plan.laws.get(function_id).cloned().unwrap_or_default();
+            entry.insert(
+                "laws".into(),
+                Json::Array(laws.into_iter().map(Json::from).collect()),
+            );
+            entry.insert("effects".into(), Json::Array(effects));
+        } else {
+            // No source: the test reads no type and no law.
+            entry.insert("grade".into(), "unknown".into());
+            entry.insert("laws".into(), Json::Null);
+            entry.insert("effects".into(), Json::Array(effects));
+        }
+        if let Some(data) = function {
+            entry.insert("cases".into(), data.cases.into());
+            entry.insert("stopped".into(), data.stopped.into());
+            if !data.lines.is_empty() {
+                let lines: Obj = data
+                    .lines
+                    .iter()
+                    .map(|(file, spans)| (file.clone(), spans.as_str().into()))
+                    .collect();
+                entry.insert("lines".into(), lines.into());
+            }
+            if let Some(mocks) = &data.mocks {
+                let new_lines: Obj = mocks
+                    .new_lines
+                    .iter()
+                    .map(|(file, numbers)| (file.clone(), spans(numbers).into()))
+                    .collect();
+                entry.insert(
+                    "mocks".into(),
+                    fx_obj! { "given" => mocks.given, "used" => mocks.used, "new_lines" => new_lines }.into(),
+                );
+            }
+            let handler = plan
+                .handlers
+                .as_ref()
+                .and_then(|h| h.get(function_id))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let missing = not_reached(handler, run.coverage.as_ref());
+            if !missing.is_empty() {
+                let missing: Obj = missing
+                    .into_iter()
+                    .map(|(file, spans)| (file, spans.into()))
+                    .collect();
+                entry.insert("not_reached".into(), missing.into());
+            }
+            warnings.extend(data.warnings.iter().cloned());
+        }
+        out.insert(function_id.clone(), Json::Object(entry));
+    }
+
+    for found in types.iter().filter(|t| t.effect.is_none()) {
+        errors.push(format!(
+            "{}: {}: the test cannot read it: {}",
+            found.place(),
+            found.text,
+            found.why
+        ));
+    }
+    // A Call type on a call to the engine must say the same function.
+    for site in &plan.sites {
+        let typed: Vec<&Found> = types
+            .iter()
+            .filter(|t| {
+                t.file == site.file
+                    && t.lines.0 <= site.line
+                    && site.line <= t.lines.1
+                    && t.effect
+                        .as_ref()
+                        .is_some_and(|e| kind_of(e) == Some("call"))
+            })
+            .collect();
+        let function_of = |t: &Found| t.effect.as_ref().and_then(|e| e.get("function")).cloned();
+        if let (Some(first), Some(target)) = (typed.first(), &site.target)
+            && typed
+                .iter()
+                .all(|t| function_of(t).as_ref().and_then(Json::as_str) != Some(target.as_str()))
+        {
+            errors.push(format!(
+                "{}:{}: the type says {}, the call is to {target}",
+                site.file,
+                site.line,
+                function_of(first).map_or_else(|| "None".into(), |f| super::json::py_str(&f))
+            ));
+        }
+    }
+
+    let list = fx_obj! {
+        "worker" => plan.name.as_str(),
+        "note" => NOTE,
+        "functions" => out,
+        "coverage" => coverage_json(run.coverage.as_ref()),
+    };
+    (list, errors, warnings)
+}
+
+/// The modules of a worker that make its client, the one connection of the bindings.
+const CLIENTS: [(&str, &str); 2] = [("python", "client.py"), ("go", "client/client.go")];
+
+static REGISTERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(registerWorker|register_worker|register_worker_from_env|RegisterWorker)\s*\(")
+        .expect("a valid regex")
+});
+
+/// Why the bindings of a worker cannot use its client: it has no `client`
+/// module, or another file makes one more client. The SDKs of Rust and Node keep
+/// the client, so their workers have no such module.
+pub fn client_problems(folder: &Path, language: &str) -> Vec<String> {
+    let Some((_, module)) = CLIENTS.iter().find(|(l, _)| *l == language) else {
+        return vec![];
+    };
+    let path = folder.join(module);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return vec![format!(
+            "{module} is not there. The bindings use the client that this module makes."
+        )];
+    };
+    let mut out = Vec::new();
+    if !REGISTERS.is_match(&text) {
+        out.push(format!("{module} makes no client."));
+    }
+    let Ok(sources) = iii_fx_scan::sources(folder) else {
+        return out;
+    };
+    for src in sources.iter().filter(|src| src.path != path) {
+        for (number, line) in String::from_utf8_lossy(&src.code).lines().enumerate() {
+            let comment = ["//", "#", "*"]
+                .iter()
+                .any(|mark| line.trim_start().starts_with(mark));
+            if REGISTERS.is_match(line) && !comment {
+                out.push(format!(
+                    "{}:{} makes one more client. The client of the worker is in {module}.",
+                    src.name,
+                    number + 1
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(text: &str) -> Obj {
+        serde_json::from_str::<Json>(text)
+            .expect("JSON")
+            .as_obj()
+            .cloned()
+            .expect("an object")
+    }
+
+    fn text(effects: &[Obj]) -> Vec<String> {
+        effects
+            .iter()
+            .map(|e| super::super::json::dumps(&Json::Object(e.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn merged_keeps_the_strongest_grade_in_the_first_place() {
+        let effects = vec![
+            obj(r#"{"kind": "write", "name": "s:E", "grade": "in code"}"#),
+            obj(r#"{"kind": "read", "name": "s:E", "grade": "ran"}"#),
+            obj(r#"{"kind": "write", "name": "s:E", "grade": "seen"}"#),
+            obj(r#"{"kind": "write", "name": "s:E", "grade": "ran"}"#),
+            obj(r#"{"kind": "call", "function": "a::b", "by": "x::y"}"#),
+            obj(r#"{"function": "a::b", "kind": "call", "by": "x::y"}"#),
+        ];
+        assert_eq!(
+            text(&merged(effects)),
+            vec![
+                r#"{"kind": "write", "name": "s:E", "grade": "seen"}"#,
+                r#"{"kind": "read", "name": "s:E", "grade": "ran"}"#,
+                r#"{"kind": "call", "function": "a::b", "by": "x::y"}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn merged_compares_the_place_in_any_order() {
+        let effects = vec![
+            obj(r#"{"kind": "write", "place": {"folder": "a", "config": "k"}, "grade": "ran"}"#),
+            obj(r#"{"kind": "write", "place": {"config": "k", "folder": "a"}, "grade": "seen"}"#),
+            obj(r#"{"kind": "write", "place": {"folder": "b", "config": "k"}, "grade": "seen"}"#),
+        ];
+        let out = merged(effects);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].get("grade"), Some(&Json::from("seen")));
+    }
+
+    #[test]
+    fn filed_puts_the_place_apart() {
+        let effect = obj(
+            r#"{"kind": "write", "folder": "data/state", "config": "adapter.config.file_path",
+                "default": "data/state", "name": "state:Entry", "type": "Write<Entry>", "at": "src/a.rs:1", "grade": "seen"}"#,
+        );
+        assert_eq!(
+            super::super::json::dumps(&Json::Object(filed(&effect))),
+            r#"{"kind": "write", "name": "state:Entry", "place": {"folder": "data/state", "config": "adapter.config.file_path", "default": "data/state"}, "grade": "seen"}"#
+        );
+        let by = obj(r#"{"function": "a::b", "kind": "unknown", "by": "a::b"}"#);
+        assert_eq!(
+            super::super::json::dumps(&Json::Object(filed(&by))),
+            r#"{"kind": "unknown", "function": "a::b", "by": "a::b"}"#
+        );
+    }
+
+    #[test]
+    fn not_reached_has_the_lines_of_the_handler_that_did_not_run() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let total = FileTotal {
+            lines: 10,
+            ran: 6,
+            partly: vec![],
+            not_run: vec![
+                (3, "a".into()),
+                (4, "b".into()),
+                (9, "c".into()),
+                (20, "d".into()),
+            ],
+        };
+        let coverage = Coverage {
+            tool: Tool::V8,
+            files: [("w.ts".to_string(), total)].into(),
+        };
+        let handler = vec![("w.ts".to_string(), 1, 10), ("x.ts".to_string(), 1, 5)];
+        let missing = not_reached(&handler, Some(&coverage));
+        assert_eq!(
+            missing.into_iter().collect::<Vec<_>>(),
+            vec![("w.ts".to_string(), "3-4,9".to_string())]
+        );
+        assert!(not_reached(&handler, None).is_empty());
+    }
+
+    #[test]
+    fn client_problems_of_a_python_worker() {
+        let folder = tempfile::tempdir().expect("a temp folder");
+        assert_eq!(
+            client_problems(folder.path(), "python"),
+            vec!["client.py is not there. The bindings use the client that this module makes."]
+        );
+        std::fs::write(
+            folder.path().join("client.py"),
+            "iii = register_worker('ws://x')\n",
+        )
+        .expect("write");
+        std::fs::write(
+            folder.path().join("worker.py"),
+            "from client import iii\n# register_worker(x) in a comment\nother = register_worker('ws://y')\n",
+        )
+        .expect("write");
+        assert_eq!(
+            client_problems(folder.path(), "python"),
+            vec!["worker.py:3 makes one more client. The client of the worker is in client.py."]
+        );
+        assert!(client_problems(folder.path(), "rust").is_empty());
+    }
+}

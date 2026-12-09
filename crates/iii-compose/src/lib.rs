@@ -31,6 +31,7 @@ pub mod edit;
 pub mod engine;
 pub mod engine_compat;
 pub mod error;
+pub mod fx;
 pub mod hooks;
 pub mod interpolate;
 pub mod lifecycle;

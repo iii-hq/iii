@@ -1,0 +1,183 @@
+{
+  "resolved": [
+    {
+      "effect": {
+        "kind": "connect",
+        "host": "pg.orders.internal",
+        "port": 5432
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "/work/data"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "table": "orders",
+        "host": "pg.orders.internal",
+        "port": 5432
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "get",
+        "host": "api.shipfast.example",
+        "port": 443
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "post",
+        "host": "sms.gateway.example",
+        "port": 443
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "connect",
+        "host": "smtp.mail.example",
+        "port": 587
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "post",
+        "host": "api.fiscal.example",
+        "port": 443
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "table": "orders",
+        "host": "pg.orders.internal",
+        "port": 5432
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "post",
+        "host": "api.shipfast.example",
+        "port": 443
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "/work/data/drafts"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "/work/data/drafts"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "file": "/work/data/export.csv"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "connect",
+        "host": "sftp.partner.example",
+        "port": 22
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "/work/data/drafts"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "delete",
+        "folder": "/work/data/drafts"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "post",
+        "env": "CARRIER_URL",
+        "host": "api.carrier.example",
+        "port": 443,
+        "test_host": "carrier.mock",
+        "test_port": 8080
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "post",
+        "host": "sms.gateway.example",
+        "port": 443
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "connect",
+        "host": "cache.orders.internal",
+        "port": 6379
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "file": "/work/data/health.log"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "/work/data/drafts"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "table": "orders",
+        "host": "pg.orders.internal",
+        "port": 5432
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "post",
+        "env": "CARRIER_URL",
+        "host": "api.carrier.example",
+        "port": 443,
+        "test_host": "carrier.mock",
+        "test_port": 8080
+      },
+      "why": ""
+    }
+  ],
+  "errors": [],
+  "warnings": []
+}

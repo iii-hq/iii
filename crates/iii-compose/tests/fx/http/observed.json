@@ -1,0 +1,374 @@
+{
+  "worker": "http",
+  "tool": null,
+  "has_source": false,
+  "source": null,
+  "cases": [
+    {
+      "function": "http::on-request",
+      "vm_command": [
+        "node",
+        "-e",
+        "fetch('http://127.0.0.1:3111/orders', { method: 'POST', body: '{}' }).then((r) => console.log('HTTP', r.status))"
+      ],
+      "name": "case 1",
+      "mocks": []
+    },
+    {
+      "function": "http::on-request",
+      "vm_command": [
+        "node",
+        "-e",
+        "fetch('http://127.0.0.1:3111/orders/ord_1').then((r) => console.log('HTTP', r.status))"
+      ],
+      "name": "case 2",
+      "mocks": []
+    },
+    {
+      "function": "http::on-request",
+      "vm_command": ["node", "-e", "fetch('http://127.0.0.1:3111/nothing').then((r) => console.log('HTTP', r.status))"],
+      "name": "case 3",
+      "mocks": []
+    }
+  ],
+  "start": {
+    "mine": [
+      "http::configuration-id",
+      "http::on-config-change",
+      "http::on-request",
+      "http::status",
+      "http::webhook-listener::status"
+    ],
+    "found": [],
+    "dns_only": [],
+    "files": [
+      {
+        "access": "write",
+        "path": "/.iii",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/.iii/run",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/.iii/run/worker-556-1.json",
+        "detail": "created"
+      }
+    ],
+    "calls": [],
+    "snapshot": null
+  },
+  "catalog": {
+    "http::configuration-id": {
+      "description": "Returns this HTTP instance's configuration entry ID, without its value.",
+      "function_id": "http::configuration-id",
+      "metadata": {
+        "internal": true
+      },
+      "namespace": "default",
+      "observer_count": 0,
+      "request_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ConfigurationIdentityRequest",
+        "type": "object"
+      },
+      "response_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "title": "ConfigurationIdentityResponse",
+        "type": "object"
+      },
+      "worker_name": "http"
+    },
+    "http::on-config-change": {
+      "description": "Internal: reload http configuration from the authoritative store on change.",
+      "function_id": "http::on-config-change",
+      "metadata": {
+        "internal": true
+      },
+      "namespace": "default",
+      "observer_count": 0,
+      "request_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ConfigChangeRequest",
+        "type": "object"
+      },
+      "response_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": ["ok"],
+        "title": "ConfigChangeAck",
+        "type": "object"
+      },
+      "worker_name": "http"
+    },
+    "http::on-request": {
+      "args_format": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "description": "Args of an `http::on-request` observer: the route it serves. `method` and `path` are required and unknown fields are refused, so the engine answers a typo with `INVALID_ARGS`; `path` is normalized (`/tasks/{tid}` becomes `/tasks/:tid`).",
+        "properties": {
+          "method": {
+            "description": "HTTP method of the route (`GET`, `POST`, \u2026), case insensitive.",
+            "type": "string"
+          },
+          "middleware_function_ids": {
+            "default": [],
+            "description": "Functions run before the target, in list order, after any global middleware.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "Route template, e.g. `/users/:id` or `/users/{id}`. `:name` segments arrive in `path_params`.",
+            "type": "string"
+          },
+          "public_webhook": {
+            "default": false,
+            "description": "Also expose this route on the restricted webhook listener. Explicit opt-in only; the default keeps the route on the normal listener.",
+            "type": "boolean"
+          }
+        },
+        "required": ["method", "path"],
+        "title": "HttpRouteArgs",
+        "type": "object"
+      },
+      "description": "One call per HTTP request the http worker receives (OPTIONS requests are answered by its CORS layer). Observe it with args { method, path } (plus optional public_webhook and middleware_function_ids) to serve that route: the worker calls the target with the HttpRequest (path template, path_params, query_params, headers, body, and the request_body and response channels), and its return value ({ status_code, headers, body }, or null after streaming to the response channel) is the response. A request without a route gets 404 (405 when the path has routes on other methods); a request the observer's filters reject gets 422. Filters read the request as the server received it: input.method, input.path, input.query_params, input.headers, input.body. Only the http worker calls it.",
+      "function_id": "http::on-request",
+      "namespace": "default",
+      "observer_count": 2,
+      "private": true,
+      "request_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "One HTTP request as the server received it: the input of `http::on-request` and its output (the handler returns its input). An observer's filters read it as `input`.",
+        "properties": {
+          "body": {
+            "description": "The body parsed as JSON; `null` when it is empty, not JSON, or over the server's body limit."
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "method": {
+            "type": "string"
+          },
+          "path": {
+            "description": "The request's path, e.g. `/orders/42`.",
+            "type": "string"
+          },
+          "query_params": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": ["body", "headers", "method", "path", "query_params"],
+        "title": "InboundRequest",
+        "type": "object"
+      },
+      "response_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "One HTTP request as the server received it: the input of `http::on-request` and its output (the handler returns its input). An observer's filters read it as `input`.",
+        "properties": {
+          "body": {
+            "description": "The body parsed as JSON; `null` when it is empty, not JSON, or over the server's body limit."
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "method": {
+            "type": "string"
+          },
+          "path": {
+            "description": "The request's path, e.g. `/orders/42`.",
+            "type": "string"
+          },
+          "query_params": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": ["body", "headers", "method", "path", "query_params"],
+        "title": "InboundRequest",
+        "type": "object"
+      },
+      "worker_name": "http"
+    },
+    "http::status": {
+      "description": "Where the public HTTP server listens: its host, its port and the base URL to open from this machine (for example http://127.0.0.1:3111). Read-only; use it instead of assuming port 3111.",
+      "function_id": "http::status",
+      "namespace": "default",
+      "observer_count": 0,
+      "request_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ConfigurationIdentityRequest",
+        "type": "object"
+      },
+      "response_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Where the public HTTP server listens in this process.",
+        "properties": {
+          "host": {
+            "description": "The bound interface (`0.0.0.0` serves every network interface). None while the server is stopped.",
+            "type": ["string", "null"]
+          },
+          "last_reload_error": {
+            "description": "Last configuration reload failure, e.g. the port is already in use; cleared by the next successful reload.",
+            "type": ["string", "null"]
+          },
+          "port": {
+            "description": "The bound port (the OS-assigned one for port 0). None while stopped.",
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": ["integer", "null"]
+          },
+          "url": {
+            "description": "The base URL to open from this machine, e.g. `http://127.0.0.1:3111`: loopback when the server listens on every interface.",
+            "type": ["string", "null"]
+          }
+        },
+        "title": "HttpStatus",
+        "type": "object"
+      },
+      "worker_name": "http"
+    },
+    "http::webhook-listener::status": {
+      "description": "Internal: the restricted webhook listener this process has actually bound and the last reload error.",
+      "function_id": "http::webhook-listener::status",
+      "metadata": {
+        "internal": true
+      },
+      "namespace": "default",
+      "observer_count": 0,
+      "request_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ConfigurationIdentityRequest",
+        "type": "object"
+      },
+      "response_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "WebhookListenerConfig": {
+            "additionalProperties": false,
+            "description": "Binding for the opt-in-only HTTP listener. Never inherits the normal host.",
+            "properties": {
+              "host": {
+                "default": "127.0.0.1",
+                "description": "Loopback by default; expose only this listener through a reverse proxy.",
+                "type": "string"
+              },
+              "port": {
+                "default": 3112,
+                "description": "Restricted port, separate from the normal listener (3111).",
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "description": "What the restricted webhook listener is actually doing in this process.",
+        "properties": {
+          "applied": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WebhookListenerConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The listener this process has bound: the last successfully applied configuration (a failed bind keeps the previous one). None when the listener is off or the server is stopped."
+          },
+          "last_reload_error": {
+            "description": "Last configuration reload failure, e.g. the port is already in use; cleared by the next successful reload.",
+            "type": ["string", "null"]
+          }
+        },
+        "title": "WebhookListenerStatus",
+        "type": "object"
+      },
+      "worker_name": "http"
+    }
+  },
+  "runs": [
+    {
+      "function": "http::on-request",
+      "case": "case 1",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [
+        {
+          "function_id": "orders::create",
+          "caller_function": "http::on-request"
+        }
+      ],
+      "mocked": [],
+      "used": [],
+      "snapshot": null
+    },
+    {
+      "function": "http::on-request",
+      "case": "case 2",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [
+        {
+          "function_id": "orders::get",
+          "caller_function": "http::on-request"
+        }
+      ],
+      "mocked": [],
+      "used": [],
+      "snapshot": null
+    },
+    {
+      "function": "http::on-request",
+      "case": "case 3",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": null
+    }
+  ],
+  "refused": false
+}

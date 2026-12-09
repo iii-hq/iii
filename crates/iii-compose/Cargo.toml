@@ -27,6 +27,10 @@ iii-sdk = { workspace = true }
 iii-sandbox-contract = { path = "../iii-sandbox-contract" }
 # The registry client: tokens, authenticated resolve and artefact download.
 iii-registry = { path = "../iii-registry" }
+# fx::check: the scan of the source and the coverage of a call.
+iii-fx-scan = { path = "../iii-fx-scan" }
+iii-fx-coverage = { path = "../iii-fx-coverage" }
+regex = "1"
 reqwest = { workspace = true }
 url = { workspace = true }
 flate2 = "1"
