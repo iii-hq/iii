@@ -9,7 +9,8 @@
 //!
 //! ```text
 //! create    sandbox::create {image, network: true, memory_mb}, 3 tries
-//! upload    one tar.gz (sandbox::fs::write, a stream), then tar -xzf in /work
+//! upload    one tar.gz (sandbox::fs::write, a stream), then tar -xzf in /work;
+//!           the library worker-clients the same way, at /worker-clients, read-only
 //! disk      scan.sh in /run/.iii-fx: a listing of the disk, against the last one
 //! install   policy allow; the install command, run with nohup and polled
 //! start     policy observe (the engine's port open); nohup <start> > worker.log
@@ -40,6 +41,7 @@ use super::error::FxError;
 use super::mocks::FileMock;
 use super::run::FileChange;
 use super::stack::{Flows, NetworkReader, Stack, flows_of};
+use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
 
 /// The folder of the check in the VM. The disk listing skips it.
 pub const STATE: &str = "/run/.iii-fx";
@@ -339,6 +341,21 @@ impl Vm {
             )));
         }
         Ok(())
+    }
+
+    /// Puts the library `worker-clients` of the project at `/worker-clients`,
+    /// so a path from the worker folder (`../../worker-clients/javascript`)
+    /// reads the same files from `/work` as on the host. See [`library_script`].
+    pub async fn upload_library(&self, stack: &Stack, archive: Vec<u8>) -> Result<(), FxError> {
+        let staged = format!("{STATE}/worker-clients.tar.gz");
+        self.write(stack, &staged, Content::Bytes(archive)).await?;
+        self.must(
+            stack,
+            &library_script(&staged),
+            "the upload of worker-clients",
+        )
+        .await
+        .map(drop)
     }
 
     /// The URL of the engine of the check, as the guest reaches it.
@@ -732,6 +749,19 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// Unpacks the library archive `staged` at `/worker-clients` and makes it
+/// read-only: no write bit, then a read-only bind mount. `sandbox::fs::write`
+/// has no read-only mode, so the guest does it; a guest with no `mount` keeps
+/// only the mode, which root can still write through.
+pub fn library_script(staged: &str) -> String {
+    let guest = quote(WORKER_CLIENTS_GUEST_PATH);
+    format!(
+        "mkdir -p {guest} && tar -xzf {staged} -C {guest} && rm {staged} && chmod -R a-w {guest} && \
+         {{ {{ mount --bind {guest} {guest} && mount -o remount,bind,ro {guest}; }} 2>/dev/null || true; }}",
+        staged = quote(staged)
+    )
+}
+
 /// The start of a worker: in `/work`, with its env, apart from the exec.
 pub fn start_script(env: &[(String, String)], command: &str) -> String {
     let pairs: Vec<String> = env
@@ -858,6 +888,104 @@ mod tests {
                 ("interface.json".to_string(), false, b"{}".to_vec()),
             ]
         );
+    }
+
+    /// The library on this host, in a folder in place of `/worker-clients`: its
+    /// archive unpacks with the names of the library, with no write bit, and
+    /// the script asks for the read-only bind mount (`mount` is a stub here).
+    #[cfg(unix)]
+    #[test]
+    fn the_library_unpacks_read_only_at_its_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let folder = root.join("project/worker-clients");
+        std::fs::create_dir_all(folder.join("javascript/node_modules")).expect("mkdir");
+        std::fs::write(folder.join("javascript/state.js"), "// iii:generated\n").expect("write");
+        std::fs::write(folder.join("javascript/node_modules/x.js"), "").expect("write");
+        std::fs::write(folder.join("go.txt"), "go\n").expect("write");
+        let library = super::super::clients::Library {
+            base: root.join("project"),
+            folder,
+            workers: Vec::new(),
+        };
+        let files = super::super::clients::files(&library).expect("files");
+        let bytes = archive(&files).expect("archive");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let log = root.join("mount.log");
+        let run = |guest: &Path, mounts: bool| {
+            let staged = root.join("staged.tar.gz");
+            std::fs::write(&staged, &bytes).expect("write");
+            let stub = bin.join("mount");
+            let exit = if mounts { 0 } else { 1 };
+            std::fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> {}\nexit {exit}\n",
+                    quote(&log.display().to_string())
+                ),
+            )
+            .expect("write");
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            let script = library_script(&staged.display().to_string()).replace(
+                &quote(WORKER_CLIENTS_GUEST_PATH),
+                &quote(&guest.display().to_string()),
+            );
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("PATH", path)
+                .output()
+                .expect("sh");
+            assert!(out.status.success(), "{out:?}");
+            assert!(!staged.exists(), "the archive is removed");
+        };
+        let guest = root.join("guest");
+        run(&guest, false);
+        assert_eq!(
+            std::fs::read_to_string(guest.join("javascript/state.js")).expect("read"),
+            "// iii:generated\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(guest.join("go.txt")).expect("read"),
+            "go\n"
+        );
+        assert!(!guest.join("javascript/node_modules").exists());
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+        };
+        assert_eq!(mode(&guest.join("javascript/state.js")) & 0o222, 0);
+        assert_eq!(mode(&guest.join("javascript")) & 0o222, 0);
+        let g = guest.display().to_string();
+        assert_eq!(
+            std::fs::read_to_string(&log).expect("log"),
+            format!("--bind {g} {g}\n")
+        );
+        // A guest with `mount`: the bind mount, then read-only.
+        let other = root.join("other");
+        std::fs::remove_file(&log).expect("rm");
+        run(&other, true);
+        let o = other.display().to_string();
+        assert_eq!(
+            std::fs::read_to_string(&log).expect("log"),
+            format!("--bind {o} {o}\n-o remount,bind,ro {o}\n")
+        );
+        for folder in [&guest, &other] {
+            let status = std::process::Command::new("chmod")
+                .args(["-R", "u+w"])
+                .arg(folder)
+                .status()
+                .expect("chmod");
+            assert!(status.success());
+        }
     }
 
     /// The listing script on this host: two runs, a write, a change and a delete.

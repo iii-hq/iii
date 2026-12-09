@@ -11,7 +11,8 @@
 //! read      the target, its run, its cases; the packages; the scan, the plan
 //! build     each path:// worker, the target with its coverage
 //! stack     the engine with iii-calls-record, the adapter, the mocks
-//! VMs       create each; upload, then install, all at once (network open)
+//! VMs       create each; upload (and worker-clients/ at /worker-clients), then
+//!           install, all at once (network open)
 //! start     one at a time, in the order of the run (network observed);
 //!           the start step of the target at its turn
 //! cases     run::check, over this Driver
@@ -27,6 +28,7 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use super::build::{self, Host};
+use super::clients::{self, Library};
 use super::error::FxError;
 use super::json::{Json, py_str};
 use super::list::Checked;
@@ -394,6 +396,15 @@ impl Worker {
     }
 }
 
+/// The files of the library as one tar.gz, for each VM.
+async fn library_archive(library: Library) -> Result<Vec<u8>, FxError> {
+    let folder = library.folder.clone();
+    tokio::task::spawn_blocking(move || archive(&clients::files(&library)?))
+        .await
+        .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
+        .map_err(|error| FxError::bad(format!("the files of {}: {error}", folder.display())))
+}
+
 /// The live [`Driver`].
 pub struct Live {
     stack: Stack,
@@ -412,6 +423,8 @@ pub struct Live {
     test: Given,
     progress: Progress,
     runs: usize,
+    /// The library `worker-clients` of the project: each VM gets it.
+    library: Option<Library>,
 }
 
 impl Live {
@@ -448,6 +461,7 @@ impl Live {
             test: target.cases.test.clone(),
             progress,
             runs: 0,
+            library: target.library.clone(),
         }
     }
 
@@ -475,12 +489,20 @@ impl Live {
                 })?;
             archives.push(bytes);
         }
-        futures::future::try_join_all(
-            self.vms
-                .iter_mut()
-                .zip(archives)
-                .map(|(vm, bytes)| vm.upload(stack, bytes)),
-        )
+        let library = match &self.library {
+            Some(library) => Some(library_archive(library.clone()).await?),
+            None => None,
+        };
+        futures::future::try_join_all(self.vms.iter_mut().zip(archives).map(|(vm, bytes)| {
+            let library = library.clone();
+            async move {
+                vm.upload(stack, bytes).await?;
+                if let Some(library) = library {
+                    vm.upload_library(stack, library).await?;
+                }
+                Ok::<_, FxError>(())
+            }
+        }))
         .await?;
         let target = &self.vms[self.at];
         target.prepare_disk(stack).await?;
