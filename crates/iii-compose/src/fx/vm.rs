@@ -1,0 +1,908 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! One worker in its own VM, as the `Vm` class of the demo, over the
+//! ephemeral `sandbox::*` calls of the stack's adapter.
+//!
+//! ```text
+//! create    sandbox::create {image, network: true, memory_mb}, 3 tries
+//! upload    one tar.gz (sandbox::fs::write, a stream), then tar -xzf in /work
+//! disk      scan.sh in /run/.iii-fx: a listing of the disk, against the last one
+//! install   policy allow; the install command, run with nohup and polled
+//! start     policy observe (the engine's port open); nohup <start> > worker.log
+//! a step    its flows (sandbox::network::events), the disk, the coverage
+//! stop      sandbox::stop {wait}
+//! ```
+//!
+//! [`Measure`] is the coverage of the worker under test: the files and the
+//! env of its tool in the VM, and a snapshot after each step, whose archives
+//! come back with `sandbox::fs::read`.
+
+use std::collections::BTreeSet;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use iii_fx_coverage::{
+    HostCoverage, Snapshot, Tool, confirm_command, install_command, prepare_command, read_manifest,
+    snapshot_command, snapshot_failure, start_env, vm_files, without_fx,
+};
+use iii_sandbox_contract::{NetworkForward, NetworkMode, NetworkPolicy, NetworkSetRequest};
+use iii_sdk::InputStream;
+use iii_sdk::protocol::StreamChannelRef;
+use serde_json::{Value, json};
+
+use super::build;
+use super::error::FxError;
+use super::mocks::FileMock;
+use super::run::FileChange;
+use super::stack::{Flows, NetworkReader, Stack, flows_of};
+
+/// The folder of the check in the VM. The disk listing skips it.
+pub const STATE: &str = "/run/.iii-fx";
+/// The folder of the worker in the VM.
+pub const WORK: &str = "/work";
+
+/// The guest RAM cap: the root is a tmpfs, so uploads and installs use it.
+pub const MEMORY_MB: u32 = 2048;
+const CREATE_TRIES: u32 = 3;
+/// The first create pulls the image.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Under the adapter's `max_exec_timeout_ms` (300 s).
+pub const EXEC_TIMEOUT: Duration = Duration::from_secs(240);
+/// A short command.
+const SHORT: Duration = Duration::from_secs(30);
+/// An install, polled.
+pub const INSTALL_LIMIT: Duration = Duration::from_secs(900);
+const POLL: Duration = Duration::from_secs(1);
+const STOP: Duration = Duration::from_secs(60);
+/// The network record has an event once the packet arrives.
+const FLOW_DELAY: Duration = Duration::from_millis(250);
+const SNAPSHOT_TRIES: u32 = 3;
+const LOG_LINES: usize = 20;
+
+/// Prints what changed on the disk since its last run: C (created), M
+/// (changed) or D (deleted), a tab, and the path. It compares two listings, so
+/// it sees writes and not reads. The demo's `scan.sh`, as it is.
+pub const SCAN: &str = r#"#!/bin/sh
+state=/run/.iii-fx
+tab=$(printf '\t')
+find / /tmp /run /dev/shm -xdev \( -path "$state" -prune \) -o \( -type f -o -type l -o -type d \) \
+  -printf '%p\t%y\t%C@\t%s\n' 2>/dev/null | LC_ALL=C sort -u -t "$tab" -k1,1 > "$state/new"
+if [ -f "$state/old" ]; then
+  awk -F '\t' '
+    NR == FNR { kind[$1] = $2; mark[$1] = $3 FS $4; next }
+    !($1 in kind) { print "C\t" $1; next }
+    { if ($2 != "d" && mark[$1] != $3 FS $4) print "M\t" $1; delete kind[$1] }
+    END { for (path in kind) print "D\t" path }
+  ' "$state/old" "$state/new" | LC_ALL=C sort -t "$tab" -k2
+fi
+mv "$state/new" "$state/old"
+"#;
+
+/// The guest tools that the listing, the upload and the coverage scripts use.
+/// GNU `find`: the listing prints with `-printf`.
+pub const TOOLS: &str = r#"missing=''
+for t in find awk sort tar gzip sha256sum wc grep; do
+  command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+done
+command -v find >/dev/null 2>&1 && { find / -maxdepth 0 -printf '' >/dev/null 2>&1 || missing="$missing find(GNU)"; }
+[ -z "$missing" ] || { echo "missing:$missing"; exit 3; }"#;
+
+/// What an exec gave back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Exec {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    /// The adapter cut the stdout at its cap.
+    pub truncated: bool,
+}
+
+impl Exec {
+    pub fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    /// Its stdout, then its stderr.
+    pub fn output(&self) -> String {
+        let mut text = self.stdout.clone();
+        if !self.stderr.is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&self.stderr);
+        }
+        text
+    }
+}
+
+/// The body of a file to write.
+pub enum Content {
+    Text(String),
+    /// Sent as a stream: no size cap.
+    Bytes(Vec<u8>),
+}
+
+/// One worker's VM.
+pub struct Vm {
+    pub name: String,
+    pub id: String,
+    /// The host, as the guest sees it: its nameserver.
+    gateway: String,
+    network: NetworkReader,
+}
+
+fn sandbox_error(what: String) -> FxError {
+    FxError::NoSandbox(what)
+}
+
+impl Vm {
+    /// A VM with a network, for `name`. The stack stops it on its cleanup.
+    pub async fn create(stack: &Stack, name: &str, image: &str) -> Result<Vm, FxError> {
+        let request = json!({
+            "image": image,
+            "network": true,
+            "memory_mb": MEMORY_MB,
+        });
+        let mut last = String::new();
+        for _ in 0..CREATE_TRIES {
+            match stack
+                .call("sandbox::create", request.clone(), CREATE_TIMEOUT)
+                .await
+            {
+                Ok(created) => {
+                    let Some(id) = created.get("sandbox_id").and_then(Value::as_str) else {
+                        return Err(sandbox_error(format!(
+                            "sandbox::create for `{name}` gave no sandbox_id: {created}"
+                        )));
+                    };
+                    stack.vms().add(id);
+                    return Ok(Vm {
+                        name: name.to_string(),
+                        id: id.to_string(),
+                        gateway: String::new(),
+                        network: NetworkReader::new(id),
+                    });
+                }
+                Err(error) => last = error.to_string(),
+            }
+        }
+        Err(sandbox_error(format!(
+            "the VM of `{name}` did not start ({image} image): {last}"
+        )))
+    }
+
+    /// `/bin/sh -c script`. An error of the call is [`FxError::NoSandbox`]; a
+    /// command that fails is not an error here.
+    pub async fn exec(
+        &self,
+        stack: &Stack,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<Exec, FxError> {
+        let request = json!({
+            "sandbox_id": self.id,
+            "cmd": "/bin/sh",
+            "args": ["-c", script],
+            "timeout_ms": timeout.as_millis() as u64,
+        });
+        let reply = stack
+            .call("sandbox::exec", request, timeout + Duration::from_secs(10))
+            .await
+            .map_err(|error| {
+                sandbox_error(format!("an exec in the VM of `{}`: {error}", self.name))
+            })?;
+        let text = |key: &str| {
+            reply
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Ok(Exec {
+            code: reply
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .map(|code| code as i32),
+            stdout: text("stdout"),
+            stderr: text("stderr"),
+            truncated: reply
+                .get("stdout_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    /// An exec that must end with 0; else an error that says `what`.
+    async fn must(&self, stack: &Stack, script: &str, what: &str) -> Result<Exec, FxError> {
+        let done = self.exec(stack, script, EXEC_TIMEOUT).await?;
+        if done.ok() {
+            return Ok(done);
+        }
+        Err(sandbox_error(format!(
+            "{what} in the VM of `{}` failed ({}):\n{}",
+            self.name,
+            exit_text(done.code),
+            last_lines(&done.output(), LOG_LINES)
+        )))
+    }
+
+    /// Writes a file; its folders are made.
+    pub async fn write(&self, stack: &Stack, path: &str, content: Content) -> Result<(), FxError> {
+        let content = match content {
+            Content::Text(text) => Value::String(text),
+            Content::Bytes(bytes) => serde_json::to_value(InputStream::from_bytes(bytes))
+                .map_err(|error| sandbox_error(format!("a stream for {path}: {error}")))?,
+        };
+        let request = json!({
+            "sandbox_id": self.id,
+            "path": path,
+            "parents": true,
+            "content": content,
+        });
+        stack
+            .call("sandbox::fs::write", request, EXEC_TIMEOUT)
+            .await
+            .map(drop)
+            .map_err(|error| {
+                sandbox_error(format!(
+                    "cannot write {path} in the VM of `{}`: {error}",
+                    self.name
+                ))
+            })
+    }
+
+    /// Reads a file through the stream of `sandbox::fs::read`, bound to the
+    /// client of the check (R9): the handler's own client is another engine's.
+    pub async fn read(&self, stack: &Stack, path: &str) -> Result<Vec<u8>, FxError> {
+        let failed = |error: &dyn std::fmt::Display| {
+            sandbox_error(format!(
+                "cannot read {path} in the VM of `{}`: {error}",
+                self.name
+            ))
+        };
+        let reply = stack
+            .call(
+                "sandbox::fs::read",
+                json!({ "sandbox_id": self.id, "path": path }),
+                EXEC_TIMEOUT,
+            )
+            .await
+            .map_err(|error| failed(&error))?;
+        let channel: StreamChannelRef = reply
+            .get("content")
+            .cloned()
+            .ok_or_else(|| failed(&"no content"))
+            .and_then(|content| serde_json::from_value(content).map_err(|e| failed(&e)))?;
+        let stream = InputStream::from_ref(channel, stack.client()).map_err(|e| failed(&e))?;
+        tokio::time::timeout(EXEC_TIMEOUT, stream.read_all())
+            .await
+            .map_err(|_| failed(&"the stream did not end"))?
+            .map_err(|error| failed(&error))
+    }
+
+    /// R11: the tools of the scripts are in the image.
+    pub async fn check_tools(&self, stack: &Stack, image: &str) -> Result<(), FxError> {
+        let done = self.exec(stack, TOOLS, SHORT).await?;
+        if done.ok() {
+            return Ok(());
+        }
+        Err(sandbox_error(format!(
+            "the `{image}` image lacks tools that fx::check runs in its VM (GNU find, awk, \
+             sort, tar, gzip, sha256sum): {}",
+            done.output().trim()
+        )))
+    }
+
+    /// Puts the files of the worker in `/work`, and reads the address of the host.
+    pub async fn upload(&mut self, stack: &Stack, archive: Vec<u8>) -> Result<(), FxError> {
+        let staged = format!("{STATE}/worker.tar.gz");
+        self.write(stack, &staged, Content::Bytes(archive)).await?;
+        self.must(
+            stack,
+            &format!(
+                "mkdir -p {WORK} && cd {WORK} && tar -xzf {staged} && rm {staged}",
+                staged = quote(&staged)
+            ),
+            "the upload of the worker",
+        )
+        .await?;
+        let found = self
+            .must(
+                stack,
+                "awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf",
+                "the address of the host",
+            )
+            .await?;
+        self.gateway = found.stdout.trim().to_string();
+        if self.gateway.is_empty() {
+            return Err(sandbox_error(format!(
+                "the VM of `{}` has no nameserver in /etc/resolv.conf",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// The URL of the engine of the check, as the guest reaches it.
+    pub fn engine_url(&self, port: u16) -> String {
+        format!("ws://{}:{port}", self.gateway)
+    }
+
+    /// The listing script and the first listing.
+    pub async fn prepare_disk(&self, stack: &Stack) -> Result<(), FxError> {
+        self.write(
+            stack,
+            &format!("{STATE}/scan.sh"),
+            Content::Text(SCAN.into()),
+        )
+        .await?;
+        self.files(stack).await.map(drop)
+    }
+
+    /// What changed on the disk since the last listing.
+    pub async fn files(&self, stack: &Stack) -> Result<Vec<FileChange>, FxError> {
+        let changes = format!("{STATE}/changes");
+        let done = self
+            .must(
+                stack,
+                &format!(
+                    "sh {STATE}/scan.sh > {changes} 2>/dev/null; cat {changes}",
+                    changes = quote(&changes)
+                ),
+                "the listing of the disk",
+            )
+            .await?;
+        if !done.truncated {
+            return Ok(changes_of(&done.stdout));
+        }
+        // Over the cap of an exec's output: the stream has no cap.
+        let bytes = self.read(stack, &changes).await?;
+        Ok(changes_of(&String::from_utf8_lossy(&bytes)))
+    }
+
+    pub async fn policy(
+        &self,
+        stack: &Stack,
+        mode: NetworkMode,
+        open_ports: Vec<u16>,
+        forwards: Vec<NetworkForward>,
+    ) -> Result<(), FxError> {
+        let request = NetworkSetRequest {
+            sandbox_id: self.id.clone(),
+            policy: NetworkPolicy {
+                mode,
+                open_ports,
+                forwards,
+            },
+        };
+        let request = serde_json::to_value(request)
+            .map_err(|error| sandbox_error(format!("a network policy: {error}")))?;
+        stack
+            .call("sandbox::network::set", request, SHORT)
+            .await
+            .map(drop)
+            .map_err(|error| {
+                sandbox_error(format!(
+                    "the network policy of the VM of `{}`: {error}",
+                    self.name
+                ))
+            })
+    }
+
+    /// Runs `script` in `/work` with `nohup`, and polls for its end: an exec
+    /// that passes the adapter's timeout comes back with no output.
+    pub async fn run_long(
+        &self,
+        stack: &Stack,
+        name: &str,
+        script: &str,
+        limit: Duration,
+    ) -> Result<Exec, FxError> {
+        let log = format!("{STATE}/{name}.log");
+        let exit = format!("{STATE}/{name}.exit");
+        let inner = format!(
+            "cd {WORK} && sh -c {script} > {log} 2>&1 < /dev/null; echo $? > {exit}.tmp && mv {exit}.tmp {exit}",
+            script = quote(script),
+            log = quote(&log),
+            exit = quote(&exit),
+        );
+        self.must(
+            stack,
+            &format!(
+                "rm -f {exit}; nohup sh -c {inner} > /dev/null 2>&1 < /dev/null &",
+                exit = quote(&exit),
+                inner = quote(&inner)
+            ),
+            name,
+        )
+        .await?;
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            tokio::time::sleep(POLL).await;
+            let done = self
+                .exec(stack, &format!("cat {} 2>/dev/null", quote(&exit)), SHORT)
+                .await?;
+            if let Ok(code) = done.stdout.trim().parse::<i32>() {
+                let log = self
+                    .exec(
+                        stack,
+                        &format!("tail -n {LOG_LINES} {}", quote(&log)),
+                        SHORT,
+                    )
+                    .await?;
+                return Ok(Exec {
+                    code: Some(code),
+                    stdout: log.stdout,
+                    ..Exec::default()
+                });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(FxError::BuildFailed {
+                    message: format!(
+                        "`{name}` of `{}` did not end in {} s",
+                        self.name,
+                        limit.as_secs()
+                    ),
+                    log: None,
+                    tail: self.tail(stack, &log).await,
+                });
+            }
+        }
+    }
+
+    /// The install of the worker, with the network open.
+    pub async fn install(&self, stack: &Stack, command: &str) -> Result<(), FxError> {
+        if command.trim().is_empty() {
+            return Ok(());
+        }
+        let done = self
+            .run_long(stack, "install", command, INSTALL_LIMIT)
+            .await?;
+        if done.ok() {
+            return Ok(());
+        }
+        Err(FxError::BuildFailed {
+            message: format!(
+                "the install of `{}` failed in its VM ({}): {command}",
+                self.name,
+                exit_text(done.code)
+            ),
+            log: None,
+            tail: done.stdout,
+        })
+    }
+
+    /// Starts the worker in `/work`, its output in `worker.log`.
+    pub async fn start(
+        &self,
+        stack: &Stack,
+        env: &[(String, String)],
+        command: &str,
+    ) -> Result<(), FxError> {
+        self.must(
+            stack,
+            &start_script(env, command),
+            "the start of the worker",
+        )
+        .await
+        .map(drop)
+    }
+
+    /// A file of a `file` mock.
+    pub async fn put_file(&self, stack: &Stack, mock: &FileMock) -> Result<(), FxError> {
+        let text = String::from_utf8_lossy(&mock.content).into_owned();
+        self.write(stack, &mock.path, Content::Text(text)).await
+    }
+
+    pub async fn remove_file(&self, stack: &Stack, path: &str) -> Result<(), FxError> {
+        self.exec(stack, &format!("rm -f {}", quote(path)), SHORT)
+            .await
+            .map(drop)
+    }
+
+    /// The flows since the last read, without the traffic to the engine.
+    pub async fn flows(&mut self, stack: &Stack) -> Result<Flows, FxError> {
+        tokio::time::sleep(FLOW_DELAY).await;
+        let events = self.network.read(stack.client()).await?;
+        Ok(flows_of(&events, stack.port()))
+    }
+
+    /// The last lines of the worker's output.
+    pub async fn log_tail(&self, stack: &Stack) -> String {
+        self.tail(stack, &format!("{STATE}/worker.log")).await
+    }
+
+    async fn tail(&self, stack: &Stack, file: &str) -> String {
+        match self
+            .exec(
+                stack,
+                &format!("tail -n {LOG_LINES} {}", quote(file)),
+                SHORT,
+            )
+            .await
+        {
+            Ok(done) => done.output().trim_end().to_string(),
+            Err(error) => format!("({error})"),
+        }
+    }
+
+    /// Stops the VM. One that does not stop is left to the stack's cleanup.
+    pub async fn stop(&self, stack: &Stack) {
+        let stopped = stack
+            .call(
+                "sandbox::stop",
+                json!({ "sandbox_id": self.id, "wait": true }),
+                STOP,
+            )
+            .await;
+        if stopped.is_ok() {
+            stack.vms().remove(&self.id);
+        }
+    }
+}
+
+/// The coverage of the worker under test.
+pub struct Measure {
+    pub tool: Tool,
+    /// None only while a snapshot runs on its blocking thread.
+    host: Option<HostCoverage>,
+}
+
+impl Measure {
+    /// Its host side; `dir` is a folder of the check for the raw data.
+    pub async fn new(coverage: &build::Coverage, dir: &Path) -> Result<Measure, FxError> {
+        let (tool, folder, binary, dir) = (
+            coverage.tool,
+            coverage.folder.clone(),
+            coverage.binary.clone(),
+            dir.to_path_buf(),
+        );
+        let host =
+            tokio::task::spawn_blocking(move || HostCoverage::new(tool, &folder, &dir, binary))
+                .await
+                .map_err(|error| FxError::CoverageLost(format!("the coverage: {error}")))?
+                .map_err(|error| FxError::CoverageLost(format!("the coverage: {error:#}")))?;
+        Ok(Measure {
+            tool,
+            host: Some(host),
+        })
+    }
+
+    /// Its files in the VM, before the start.
+    pub async fn prepare(&self, vm: &Vm, stack: &Stack) -> Result<(), FxError> {
+        for (name, content) in vm_files(self.tool) {
+            vm.write(
+                stack,
+                &format!("{STATE}/{name}"),
+                Content::Text(content.into()),
+            )
+            .await?;
+        }
+        vm.must(
+            stack,
+            &prepare_command(STATE),
+            "the folders of the coverage",
+        )
+        .await
+        .map(drop)
+    }
+
+    /// After the worker's install: coverage.py.
+    pub async fn install(&self, vm: &Vm, stack: &Stack) -> Result<(), FxError> {
+        let Some(command) = install_command(self.tool) else {
+            return Ok(());
+        };
+        let done = vm
+            .run_long(stack, "coverage-install", &command, INSTALL_LIMIT)
+            .await?;
+        if done.ok() {
+            return Ok(());
+        }
+        Err(FxError::BuildFailed {
+            message: format!(
+                "cannot install {} in the VM of `{}` ({})",
+                self.tool,
+                vm.name,
+                exit_text(done.code)
+            ),
+            log: None,
+            tail: done.stdout,
+        })
+    }
+
+    /// The env of the worker's start.
+    pub fn env(&self) -> Vec<(String, String)> {
+        start_env(self.tool, STATE, WORK)
+    }
+
+    /// The lines that ran since the last snapshot. With no good snapshot after
+    /// a few tries: [`FxError::CoverageLost`], with the note of the host.
+    pub async fn snapshot(
+        &mut self,
+        vm: &Vm,
+        stack: &Stack,
+        step: &str,
+    ) -> Result<Snapshot, FxError> {
+        let mut note = String::new();
+        for _ in 0..SNAPSHOT_TRIES {
+            match self.try_snapshot(vm, stack).await? {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(why) => note = why,
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err(FxError::CoverageLost(format!(
+            "no coverage of `{}` for {step}: {note}",
+            vm.name
+        )))
+    }
+
+    /// One snapshot; the inner error says why it gave none.
+    async fn try_snapshot(
+        &mut self,
+        vm: &Vm,
+        stack: &Stack,
+    ) -> Result<Result<Snapshot, String>, FxError> {
+        let done = vm
+            .exec(
+                stack,
+                &snapshot_command(self.tool, STATE, WORK),
+                EXEC_TIMEOUT,
+            )
+            .await?;
+        let output = done.output();
+        let Some(manifest) = read_manifest(&done.stdout) else {
+            return Ok(Err(snapshot_failure(&output).map_or_else(
+                || format!("no manifest ({})", last_lines(&output, 3)),
+                str::to_string,
+            )));
+        };
+        let Some(mut host) = self.host.take() else {
+            return Ok(Err("the coverage is gone".into()));
+        };
+        let mut archives = Vec::new();
+        for archive in manifest.archives {
+            if archive.seq <= host.taken() {
+                continue;
+            }
+            match vm.read(stack, &archive.path).await {
+                Ok(bytes) => archives.push((archive, bytes)),
+                // It stays in the VM: the next manifest has it.
+                Err(error) => {
+                    self.host = Some(host);
+                    return Ok(Err(error.to_string()));
+                }
+            }
+        }
+        let (host, snapshot) = tokio::task::spawn_blocking(move || {
+            let snapshot = host.add(&archives);
+            (host, snapshot)
+        })
+        .await
+        .map_err(|error| FxError::CoverageLost(format!("the coverage: {error}")))?;
+        let taken = host.taken();
+        let note = host.note().map(str::to_string);
+        self.host = Some(host);
+        if taken > 0 {
+            // An archive it did not remove is in the next manifest, and skipped.
+            let _ = vm.exec(stack, &confirm_command(STATE, taken), SHORT).await;
+        }
+        Ok(match without_fx(snapshot) {
+            Some(snapshot) => Ok(snapshot),
+            None => Err(note.unwrap_or_else(|| "no snapshot".into())),
+        })
+    }
+}
+
+/// The disk changes of a listing: `C\t/path` and the like.
+pub fn changes_of(output: &str) -> Vec<FileChange> {
+    let mut seen = BTreeSet::new();
+    output
+        .lines()
+        .filter_map(|line| {
+            let (action, path) = line.split_once('\t')?;
+            let (access, detail) = match action {
+                "C" => ("write", "created"),
+                "M" => ("write", "changed"),
+                "D" => ("delete", "deleted"),
+                _ => return None,
+            };
+            (!path.is_empty() && seen.insert((access, path.to_string()))).then(|| FileChange {
+                access: access.into(),
+                path: path.into(),
+                detail: detail.into(),
+            })
+        })
+        .collect()
+}
+
+/// `text` in single quotes, for sh.
+pub fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The start of a worker: in `/work`, with its env, apart from the exec.
+pub fn start_script(env: &[(String, String)], command: &str) -> String {
+    let pairs: Vec<String> = env
+        .iter()
+        .map(|(key, value)| quote(&format!("{key}={value}")))
+        .collect();
+    format!(
+        "cd {WORK} && env {} nohup sh -c {} > {STATE}/worker.log 2>&1 < /dev/null &",
+        pairs.join(" "),
+        quote(command)
+    )
+}
+
+/// The files of a worker as one tar.gz: `(file on the host, name in /work)`.
+/// It follows a link to a file and keeps the mode, as Python's `tarfile`.
+pub fn archive(files: &[(PathBuf, String)]) -> std::io::Result<Vec<u8>> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(encoder);
+    tar.follow_symlinks(true);
+    for (path, name) in files {
+        tar.append_path_with_name(path, name)?;
+    }
+    let mut encoder = tar.into_inner()?;
+    encoder.flush()?;
+    encoder.finish()
+}
+
+fn exit_text(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("exit {code}"),
+        None => "no exit code: it timed out or was killed".into(),
+    }
+}
+
+fn last_lines(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+
+    use super::*;
+
+    #[test]
+    fn a_listing_gives_the_writes_and_the_deletes() {
+        let output =
+            "C\t/work/a.log\nM\t/tmp/x\nD\t/work/old\nbad line\nC\t\nX\t/y\nC\t/work/a.log\n";
+        let changes = changes_of(output);
+        let got: Vec<(&str, &str, &str)> = changes
+            .iter()
+            .map(|c| (c.access.as_str(), c.path.as_str(), c.detail.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("write", "/work/a.log", "created"),
+                ("write", "/tmp/x", "changed"),
+                ("delete", "/work/old", "deleted"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_start_quotes_each_value_and_the_command() {
+        let env = vec![
+            ("III_URL".to_string(), "ws://100.96.0.1:4000".to_string()),
+            ("NOTE".to_string(), "it's $HOME".to_string()),
+        ];
+        assert_eq!(
+            start_script(&env, "python worker.py --name 'a b'"),
+            "cd /work && env 'III_URL=ws://100.96.0.1:4000' 'NOTE=it'\\''s $HOME' nohup sh -c \
+             'python worker.py --name '\\''a b'\\''' > /run/.iii-fx/worker.log 2>&1 < /dev/null &"
+        );
+    }
+
+    #[test]
+    fn the_start_runs_in_sh() {
+        let script = start_script(&[("A".into(), "x y".into())], "echo \"$A\" > out");
+        let dir = tempfile::tempdir().expect("dir");
+        let local = script
+            .replace("cd /work", &format!("cd {}", dir.path().display()))
+            .replace("/run/.iii-fx/worker.log", "/dev/null");
+        let local = local.strip_suffix(" &").expect("in the background");
+        let status = std::process::Command::new("sh")
+            .args(["-c", local])
+            .status()
+            .expect("sh");
+        assert!(status.success());
+        let out = std::fs::read_to_string(dir.path().join("out")).expect("out");
+        assert_eq!(out, "x y\n");
+    }
+
+    #[test]
+    fn the_archive_keeps_the_names_and_the_mode() {
+        let dir = tempfile::tempdir().expect("dir");
+        let bin = dir.path().join("stock");
+        std::fs::write(&bin, b"\x7fELF").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let interface = dir.path().join("i.json");
+        std::fs::write(&interface, b"{}").expect("write");
+        let bytes = archive(&[(bin, "stock".into()), (interface, "interface.json".into())])
+            .expect("archive");
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+        let mut seen = Vec::new();
+        for entry in tar.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let name = entry.path().expect("path").display().to_string();
+            let mode = entry.header().mode().expect("mode");
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).expect("body");
+            seen.push((name, mode & 0o111 != 0, body));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("stock".to_string(), cfg!(unix), b"\x7fELF".to_vec()),
+                ("interface.json".to_string(), false, b"{}".to_vec()),
+            ]
+        );
+    }
+
+    /// The listing script on this host: two runs, a write, a change and a delete.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_listing_script_sees_writes_on_a_gnu_host() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&state).expect("state");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("keep"), "1").expect("write");
+        std::fs::write(root.join("gone"), "1").expect("write");
+        let script = SCAN
+            .replace("state=/run/.iii-fx", &format!("state={}", state.display()))
+            .replace(
+                "find / /tmp /run /dev/shm -xdev",
+                &format!("find {}", root.display()),
+            );
+        let run = || {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .expect("sh");
+            assert!(out.status.success(), "{out:?}");
+            changes_of(&String::from_utf8_lossy(&out.stdout))
+        };
+        assert!(run().is_empty(), "the first listing prints nothing");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(root.join("keep"), "22").expect("write");
+        std::fs::write(root.join("new"), "1").expect("write");
+        std::fs::remove_file(root.join("gone")).expect("rm");
+        let changes: Vec<(String, String)> =
+            run().into_iter().map(|c| (c.detail, c.path)).collect();
+        let path = |name: &str| root.join(name).display().to_string();
+        assert_eq!(
+            changes,
+            vec![
+                ("deleted".to_string(), path("gone")),
+                ("changed".to_string(), path("keep")),
+                ("created".to_string(), path("new")),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tools_of_a_gnu_host_pass() {
+        let out = std::process::Command::new("sh")
+            .args(["-c", TOOLS])
+            .output()
+            .expect("sh");
+        assert!(out.status.success(), "{out:?}");
+    }
+}

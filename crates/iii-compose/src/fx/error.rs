@@ -8,16 +8,18 @@
 //! have (see [`crate::error::ComposeError::code`]): `iii call` shows it, and a
 //! tool matches on it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::build::{BuildError, BuildErrorKind};
 use super::json::Obj;
+use super::run::RunError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FxError {
     /// The check found errors. No `interface.json` is written.
-    #[error("{}", failed_text(errors))]
+    #[error("{}", failed_text(errors, warnings))]
     CheckFailed {
         errors: Vec<String>,
         warnings: Vec<String>,
@@ -31,7 +33,7 @@ pub enum FxError {
 
     /// The build of a worker failed. The fields are those of the build
     /// step's own error, so a `From` for it is a plain move.
-    #[error("{message}")]
+    #[error("{}", with_log(message, log.as_deref(), tail))]
     BuildFailed {
         message: String,
         log: Option<PathBuf>,
@@ -52,7 +54,7 @@ pub enum FxError {
     },
 
     /// A worker did not register its functions in time.
-    #[error("{message}")]
+    #[error("{}", with_log(message, None, tail))]
     WorkerNotUp {
         message: String,
         /// The last lines of the worker's log.
@@ -79,16 +81,60 @@ pub enum FxError {
     Cancelled { operation_id: String },
 }
 
-fn failed_text(errors: &[String]) -> String {
-    let mut text = match errors.len() {
-        1 => "the check found 1 error".to_string(),
-        n => format!("the check found {n} errors"),
+fn failed_text(errors: &[String], warnings: &[String]) -> String {
+    let count = |n: usize, what: &str| match n {
+        1 => format!("1 {what}"),
+        n => format!("{n} {what}s"),
     };
+    let mut text = format!(
+        "the check found {} and {}",
+        count(errors.len(), "error"),
+        count(warnings.len(), "warning")
+    );
     for error in errors {
         text.push_str("\n- ");
         text.push_str(error);
     }
     text
+}
+
+/// A message, then the log it points at and the last lines of it.
+fn with_log(message: &str, log: Option<&Path>, tail: &str) -> String {
+    let mut text = message.to_string();
+    match (log, tail.trim().is_empty()) {
+        (Some(log), true) => text.push_str(&format!(" Its log: {}.", log.display())),
+        (Some(log), false) => text.push_str(&format!("\nIts log, {}:\n{tail}", log.display())),
+        (None, false) => text.push_str(&format!("\nIts log:\n{tail}")),
+        (None, true) => {}
+    }
+    text
+}
+
+impl From<BuildError> for FxError {
+    fn from(error: BuildError) -> Self {
+        match error.kind {
+            BuildErrorKind::NoGuest => Self::NoSandbox(error.message),
+            BuildErrorKind::Worker => Self::BadRequest(error.message),
+            BuildErrorKind::Tools | BuildErrorKind::Failed => Self::BuildFailed {
+                message: error.message,
+                log: error.log,
+                tail: error.tail,
+            },
+        }
+    }
+}
+
+impl From<RunError> for FxError {
+    fn from(error: RunError) -> Self {
+        match error {
+            RunError::Fx(error) => error,
+            // Not a live driver's: a replay out of step, in a test.
+            other => Self::EngineFailed {
+                message: other.to_string(),
+                log: None,
+            },
+        }
+    }
 }
 
 impl FxError {
@@ -226,7 +272,10 @@ mod tests {
             warnings: vec!["w".into()],
             list: Obj::new(),
         };
-        assert_eq!(error.to_string(), "the check found 2 errors\n- a\n- b");
+        assert_eq!(
+            error.to_string(),
+            "the check found 2 errors and 1 warning\n- a\n- b"
+        );
         assert_eq!(
             error.data(),
             Some(json!({ "errors": ["a", "b"], "warnings": ["w"], "list": {} }))
@@ -240,5 +289,52 @@ mod tests {
         };
         assert_eq!(error.to_string(), "operation cancelled");
         assert_eq!(error.data(), Some(json!({ "operation_id": "op-7" })));
+    }
+
+    #[test]
+    fn a_build_error_keeps_its_code() {
+        let error = |kind| BuildError {
+            kind,
+            message: "m".into(),
+            log: Some(PathBuf::from("/t/logs/build-a.log")),
+            tail: "error[E0425]".into(),
+        };
+        let codes: Vec<&str> = [
+            BuildErrorKind::NoGuest,
+            BuildErrorKind::Worker,
+            BuildErrorKind::Tools,
+            BuildErrorKind::Failed,
+        ]
+        .into_iter()
+        .map(|kind| FxError::from(error(kind)).code())
+        .collect();
+        assert_eq!(
+            codes,
+            [
+                "FX_NO_SANDBOX",
+                "FX_BAD_REQUEST",
+                "FX_BUILD_FAILED",
+                "FX_BUILD_FAILED"
+            ]
+        );
+        assert_eq!(
+            FxError::from(error(BuildErrorKind::Failed)).to_string(),
+            "m\nIts log, /t/logs/build-a.log:\nerror[E0425]"
+        );
+    }
+
+    #[test]
+    fn a_driver_error_keeps_its_code() {
+        let error = FxError::from(RunError::Fx(FxError::CoverageLost("lost".into())));
+        assert_eq!(
+            (error.code(), error.to_string().as_str()),
+            ("FX_COVERAGE_LOST", "lost")
+        );
+        let not_up = FxError::WorkerNotUp {
+            message: "not up.".into(),
+            tail: "panic".into(),
+            refused: false,
+        };
+        assert_eq!(not_up.to_string(), "not up.\nIts log:\npanic");
     }
 }

@@ -29,6 +29,7 @@ use iii_fx_scan::{Call, Observer, START, Scan};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use super::error::FxError;
 use super::json::{Json, Obj, py_str};
 use super::judge::{
     Found, Handlers, Project, Ran as RanLines, Scanned, Thing, judge, project_of, seen_of,
@@ -157,6 +158,9 @@ pub enum RunError {
     Replay(String),
     #[error("{0}")]
     Driver(String),
+    /// An error of the check, with its code: the live driver's.
+    #[error(transparent)]
+    Fx(#[from] FxError),
 }
 
 /// What runs the workers for the check. The run loop ([`run_cases`]) is the

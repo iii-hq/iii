@@ -22,6 +22,7 @@
 //! judge   what a call did, against the types of its function
 //! list    the list of the worker, and its interface
 //! json    an ordered JSON value, and the text of Python's json module
+//! vm      one worker in its VM: upload, install, start, the disk, the coverage
 //! ```
 
 pub mod build;
@@ -34,3 +35,4 @@ pub mod places;
 pub mod run;
 pub mod stack;
 pub mod target;
+pub mod vm;
