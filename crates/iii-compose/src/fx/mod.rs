@@ -81,11 +81,12 @@ interface.json in the worker folder; one with an ERROR fails with FX_CHECK_FAILE
 #[serde(default)]
 pub struct CheckRequest {
     /// The worker folder, with its `iii.worker.yaml` and `cases.json`. A relative path is
-    /// relative to the folder of the daemon's compose file, else to the daemon's working folder.
+    /// relative to the folder of the compose file of the check, else to the daemon's working
+    /// folder.
     pub path: String,
     /// The compose file that runs the worker, with its dependencies and dependents. Default: the
-    /// daemon's own file. With no file, or no entry whose `path://` is the folder, the worker
-    /// runs alone.
+    /// daemon's own file. A relative file is relative to the daemon's working folder. With no
+    /// file, or no entry whose `path://` is the folder, the worker runs alone.
     pub file: Option<String>,
     /// The id of the operation, so `compose::cancel` can stop the check.
     pub operation_id: Option<String>,

@@ -64,11 +64,11 @@ pub struct Settings {
 }
 
 /// The temp folder of one check: `build/`, `coverage/`, `logs/`, and the
-/// folder of its stack. A check that ends well removes it all; any other end
-/// keeps `logs/`.
+/// folder of its stack. A check that fails keeps `logs/`, which its error
+/// names; any other end (success, cancel, panic) removes it all.
 pub struct Scratch {
     dir: PathBuf,
-    ok: bool,
+    keep: bool,
 }
 
 impl Scratch {
@@ -78,7 +78,7 @@ impl Scratch {
             message: format!("cannot make {}: {error}", dir.display()),
             log: None,
         })?;
-        Ok(Scratch { dir, ok: false })
+        Ok(Scratch { dir, keep: false })
     }
 
     pub fn dir(&self) -> &Path {
@@ -89,19 +89,20 @@ impl Scratch {
         self.dir.join("logs")
     }
 
-    pub fn succeeded(&mut self) {
-        self.ok = true;
+    pub fn failed(&mut self) {
+        self.keep = true;
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if self.ok {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        } else {
+        let logs = std::fs::read_dir(self.logs()).is_ok_and(|mut logs| logs.next().is_some());
+        if self.keep && logs {
             for part in ["build", "coverage"] {
                 let _ = std::fs::remove_dir_all(self.dir.join(part));
             }
+        } else {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 }
@@ -155,9 +156,11 @@ pub async fn check(
     progress: &Progress,
 ) -> Result<Checked, FxError> {
     let mut scratch = Scratch::new()?;
-    let checked = check_in(folder, compose, settings, progress, &scratch).await?;
-    scratch.succeeded();
-    Ok(checked)
+    let checked = check_in(folder, compose, settings, progress, &scratch).await;
+    if checked.is_err() {
+        scratch.failed();
+    }
+    checked
 }
 
 async fn check_in(
@@ -805,5 +808,43 @@ impl Driver for Live {
         self.pending.extend(calls);
         self.progress.done(&self.target, "checked").await;
         Ok(self.calls.refused(&self.target))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_with(log: bool) -> (Scratch, PathBuf) {
+        let scratch = Scratch::new().expect("scratch");
+        std::fs::create_dir_all(scratch.dir().join("build")).expect("build");
+        if log {
+            std::fs::write(scratch.logs().join("build-a.log"), "x").expect("log");
+        }
+        let dir = scratch.dir().to_path_buf();
+        (scratch, dir)
+    }
+
+    #[test]
+    fn a_failed_check_keeps_only_its_logs() {
+        let (mut scratch, dir) = scratch_with(true);
+        scratch.failed();
+        drop(scratch);
+        assert!(dir.join("logs/build-a.log").is_file());
+        assert!(!dir.join("build").exists());
+        std::fs::remove_dir_all(&dir).expect("clean");
+    }
+
+    #[test]
+    fn any_other_end_removes_the_folder() {
+        // Success, cancel or panic.
+        let (scratch, dir) = scratch_with(true);
+        drop(scratch);
+        assert!(!dir.exists());
+        // A failure with no log.
+        let (mut scratch, dir) = scratch_with(false);
+        scratch.failed();
+        drop(scratch);
+        assert!(!dir.exists());
     }
 }
