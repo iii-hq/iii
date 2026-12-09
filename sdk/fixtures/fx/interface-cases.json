@@ -108,6 +108,294 @@
       }
     },
     {
+      "name": "a file in the plan format: `source`, `build` and `errors` are not sent; each function sends only its list, its grade and its laws, `from` items as they are",
+      "files": {
+        "stock/iii.worker.yaml": "name: stock\nlanguage: rust\nbuild:\n  features: [supplier]\n",
+        "stock/interface.json": {
+          "worker": "stock",
+          "source": {
+            "../crates/worker-paths/Cargo.toml": "sha256:5c0f5f1f1325dccf097b50c89147c57c88aa2eeddb1714f945a5327cef3afccd",
+            "../crates/worker-paths/src/lib.rs": "sha256:9f28862d6d030ee32de07477327a6ab321efe01f5087b999b49c940a7fced611",
+            "Cargo.lock": "sha256:13ee4b2252c9e516a0547f2891aa2105c3ca71c6d7a1e682c69be97998dfc87e",
+            "Cargo.toml": "sha256:2e9d962a08321605940b5a657135052fbcef87b5e360662bb527c96d9a615542",
+            "cases.json": "sha256:15cb97e16622b7883ab3c733d4cda682ac89ab41a22ff94bd6d98079971f611c",
+            "iii.worker.yaml": "sha256:88efab89db89f4df4e4d0d45396d64837015a270091f819ed9bbe8d2bc581a4e",
+            "src/main.rs": "sha256:42cb6807ad74b3e201c5a7ca98b911c5fa08380e942be6e4ac5807f8377f87fc"
+          },
+          "build": {
+            "features": [
+              "supplier"
+            ]
+          },
+          "functions": [
+            {
+              "id": "stock::reserve",
+              "description": "Reserve stock for an order",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "declared",
+              "laws": [
+                "commutative"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "stock:Stock",
+                  "place": {
+                    "memory": "stock"
+                  },
+                  "grade": "seen"
+                },
+                {
+                  "kind": "call",
+                  "function": "audit::log",
+                  "grade": "in code"
+                },
+                {
+                  "kind": "write",
+                  "name": "audit:AuditLog",
+                  "place": {
+                    "file": "/work/audit.log"
+                  },
+                  "from": {
+                    "function": "audit::log",
+                    "grade": "declared"
+                  }
+                },
+                {
+                  "kind": "call",
+                  "function": "notes::get",
+                  "from": {
+                    "function": "audit::log",
+                    "grade": "declared"
+                  }
+                },
+                {
+                  "kind": "unknown",
+                  "function": "notes::get",
+                  "from": {
+                    "function": "notes::get",
+                    "grade": "unknown"
+                  }
+                },
+                {
+                  "kind": "call",
+                  "function": "configuration::get",
+                  "grade": "in code"
+                }
+              ]
+            },
+            {
+              "id": "stock::refill",
+              "grade": "unknown",
+              "errors": [
+                "stock::refill: a connection to api.supplier.example:443: seen, no type on a line that ran"
+              ],
+              "laws": [],
+              "effects": []
+            }
+          ]
+        }
+      },
+      "program": "stock",
+      "register": [
+        "stock::reserve"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "stock::reserve": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "stock:Stock",
+                "place": {
+                  "memory": "stock"
+                },
+                "grade": "seen"
+              },
+              {
+                "kind": "call",
+                "function": "audit::log",
+                "grade": "in code"
+              },
+              {
+                "kind": "write",
+                "name": "audit:AuditLog",
+                "place": {
+                  "file": "/work/audit.log"
+                },
+                "from": {
+                  "function": "audit::log",
+                  "grade": "declared"
+                }
+              },
+              {
+                "kind": "call",
+                "function": "notes::get",
+                "from": {
+                  "function": "audit::log",
+                  "grade": "declared"
+                }
+              },
+              {
+                "kind": "unknown",
+                "function": "notes::get",
+                "from": {
+                  "function": "notes::get",
+                  "grade": "unknown"
+                }
+              },
+              {
+                "kind": "call",
+                "function": "configuration::get",
+                "grade": "in code"
+              }
+            ],
+            "grade": "declared",
+            "laws": [
+              "commutative"
+            ]
+          }
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a function with an ERROR sends the grade unknown and the list that the check knows; the other functions keep their grade",
+      "files": {
+        "stock/iii.worker.yaml": "name: stock\n",
+        "stock/interface.json": {
+          "worker": "stock",
+          "source": {
+            "main.go": "sha256:2873f79a86c0d8b3335cd7731b0ecf7dd4301eb19a82ef7a1cba7589b5252261"
+          },
+          "build": {},
+          "functions": [
+            {
+              "id": "stock::count",
+              "grade": "confirmed",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "stock:Stock",
+                  "place": {
+                    "memory": "stock"
+                  },
+                  "grade": "seen"
+                }
+              ]
+            },
+            {
+              "id": "stock::refill",
+              "description": "Order more stock",
+              "request": {
+                "type": "object"
+              },
+              "response": null,
+              "grade": "unknown",
+              "errors": [
+                "stock::refill: write of the file /work/x.log: seen, no type on a line that ran"
+              ],
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "post",
+                  "name": "stock:Supplier",
+                  "place": {
+                    "host": "api.supplier.example",
+                    "port": 443
+                  },
+                  "grade": "seen"
+                },
+                {
+                  "kind": "call",
+                  "function": "audit::log",
+                  "grade": "ran"
+                },
+                {
+                  "kind": "write",
+                  "name": "audit:AuditLog",
+                  "place": {
+                    "file": "/work/audit.log"
+                  },
+                  "from": {
+                    "function": "audit::log",
+                    "grade": "declared"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "stock",
+      "register": [
+        "stock::refill",
+        "stock::count"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "stock::refill": {
+            "list": [
+              {
+                "kind": "post",
+                "name": "stock:Supplier",
+                "place": {
+                  "host": "api.supplier.example",
+                  "port": 443
+                },
+                "grade": "seen"
+              },
+              {
+                "kind": "call",
+                "function": "audit::log",
+                "grade": "ran"
+              },
+              {
+                "kind": "write",
+                "name": "audit:AuditLog",
+                "place": {
+                  "file": "/work/audit.log"
+                },
+                "from": {
+                  "function": "audit::log",
+                  "grade": "declared"
+                }
+              }
+            ],
+            "grade": "unknown",
+            "laws": [
+              "idempotent"
+            ]
+          },
+          "stock::count": {
+            "list": [
+              {
+                "kind": "read",
+                "name": "stock:Stock",
+                "place": {
+                  "memory": "stock"
+                },
+                "grade": "seen"
+              }
+            ],
+            "grade": "confirmed",
+            "laws": []
+          }
+        },
+        "warned": []
+      }
+    },
+    {
       "name": "a registered function that is not in the file registers without a list and warns once",
       "files": {
         "notes/iii.worker.yaml": "name: notes\n",
