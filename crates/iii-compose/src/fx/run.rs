@@ -34,7 +34,7 @@ use super::json::{Json, Obj, py_str};
 use super::judge::{
     Found, Handlers, Project, Ran as RanLines, Scanned, Thing, judge, project_of, seen_of,
 };
-use super::list::{Checked, build_list, interface_of};
+use super::list::{Checked, Fault, build_list, called, interface_of};
 use super::places::{Given, resolve_addresses, resolve_paths};
 
 /// An outside connection of a step, without the traffic to the engine.
@@ -184,6 +184,14 @@ pub trait Driver {
 
     /// True when the engine refused a second client of the target.
     fn refused(&mut self) -> impl Future<Output = Result<bool, RunError>> + Send;
+
+    /// Of `functions`, the ones that the engine hosts (`configuration::get`,
+    /// `engine::*`): it has them, and no worker of the run registered them.
+    /// The engine records no call to them, and they have no `interface.json`.
+    fn hosted(
+        &mut self,
+        functions: &BTreeSet<String>,
+    ) -> impl Future<Output = Result<BTreeSet<String>, RunError>> + Send;
 }
 
 /// A recorded step of one run of a case.
@@ -205,6 +213,8 @@ pub struct Observed {
     pub has_source: bool,
     /// The files that the scan reads, each with its hash.
     pub source: Option<Obj>,
+    /// The `build` of the manifest of the target.
+    pub build: Option<Obj>,
     /// What the compose file gives to the target.
     pub compose: Given,
     /// What its `cases.json` gives to it.
@@ -216,6 +226,8 @@ pub struct Observed {
     pub refused: bool,
     /// What the check of the client module of the bindings found.
     pub client_problems: Vec<String>,
+    /// The functions that the engine of the run hosts (see [`Driver::hosted`]).
+    pub hosted: BTreeSet<String>,
 }
 
 /// The driver of a recorded run: it gives back the recorded steps, in order.
@@ -288,6 +300,15 @@ impl Driver for Replay {
     async fn refused(&mut self) -> Result<bool, RunError> {
         Ok(self.observed.refused)
     }
+
+    async fn hosted(&mut self, functions: &BTreeSet<String>) -> Result<BTreeSet<String>, RunError> {
+        Ok(self
+            .observed
+            .hosted
+            .intersection(functions)
+            .cloned()
+            .collect())
+    }
 }
 
 /// A path:// worker of the run, whose source the check reads.
@@ -317,17 +338,24 @@ pub struct Plan {
     /// The private functions of the workers of the project.
     pub private: BTreeSet<String>,
     pub project: Project,
-    /// The files of the target that the scan reads, each with its hash.
+    /// The `interface.json` of the other workers, by name: what each called
+    /// function does (its `from` items).
+    pub files: IndexMap<String, Obj>,
+    /// The files of the target that its interface depends on, each with its hash.
     pub source: Option<Obj>,
+    /// The `build` of the manifest of the target: the build that the check ran.
+    pub build: Option<Obj>,
     /// Errors of the source of the target that the run does not change (the
     /// client module of its bindings).
     pub problems: Vec<String>,
+    /// Warnings of the source of the target (a local path dependency).
+    pub warnings: Vec<String>,
 }
 
 impl Plan {
     /// `read` has each path:// worker of the run, in the order of the start; the
     /// target is the one named `name`, when it has source. `interfaces` are the
-    /// `interface.json` of the dependencies of the target.
+    /// `interface.json` of the dependencies of the target; they are its `files` too.
     pub fn new(
         name: &str,
         tool: Option<Tool>,
@@ -364,6 +392,7 @@ impl Plan {
                 .flat_map(|worker| worker.scan.private.iter().cloned())
                 .collect(),
             project: project_of(&scanned, interfaces),
+            files: interfaces.clone(),
             ..Plan::default()
         };
         if let Some(at) = read.iter().position(|worker| worker.name == name) {
@@ -744,25 +773,30 @@ pub fn refused_text(name: &str) -> String {
     )
 }
 
-/// The check after the scan: the run, the list, and the interface when no error
-/// stops it. A target with no source gets an interface with its schemas and no
-/// effects, even with errors.
+/// The check after the scan: the run, the list, and the interface. An ERROR
+/// does not stop the interface: it makes its function `unknown`. The client of
+/// the worker and the refusal of a client name each function.
 pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, RunError> {
     let run = run_cases(plan, driver).await?;
-    let (list, mut errors, warnings) = build_list(plan, &run);
-    errors.extend(plan.problems.iter().cloned());
+    let (list, mut errors, mut warnings) = build_list(plan, &run);
+    errors.extend(plan.problems.iter().map(Fault::all));
     if run.start.refused {
-        errors.push(refused_text(&plan.name));
+        errors.push(Fault::all(refused_text(&plan.name)));
     }
-    let interface =
-        (errors.is_empty() || !plan.has_source()).then(|| interface_of(plan, &list, &run.catalog));
+    warnings.extend(plan.warnings.iter().cloned());
+    let hosted = if plan.has_source() {
+        driver.hosted(&called(&list, &plan.files)).await?
+    } else {
+        BTreeSet::new()
+    };
+    let (interface, more) = interface_of(plan, &list, &run.catalog, &errors, &hosted);
+    warnings.extend(more);
     Ok(Checked {
         run,
         list,
         errors,
         warnings,
         interface,
-        logs: None,
     })
 }
 
@@ -916,6 +950,10 @@ mod tests {
 
         async fn refused(&mut self) -> Result<bool, RunError> {
             Ok(false)
+        }
+
+        async fn hosted(&mut self, _: &BTreeSet<String>) -> Result<BTreeSet<String>, RunError> {
+            Ok(BTreeSet::new())
         }
     }
 

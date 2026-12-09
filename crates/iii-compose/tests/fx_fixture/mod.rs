@@ -102,6 +102,7 @@ impl Fixture {
             &project.interfaces,
         );
         plan.source = observed.source.clone();
+        plan.build = observed.build.clone();
         plan.problems = observed.client_problems.clone();
         plan
     }

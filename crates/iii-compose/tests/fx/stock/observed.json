@@ -3,10 +3,15 @@
   "tool": "go cover",
   "has_source": true,
   "source": {
+    "cases.json": "sha256:12c2a13d9f1da960c23b0a8ac9a278ef21bc49d22de535cb1db17fa878bde339",
     "client/client.go": "sha256:f5e058deea45855315502dea0850a2addaf31fe7126424ab6e29b2c63ff65f21",
     "fx/fx.go": "sha256:1bf066803daeda3e66c8dbd835859db96ce35c552134f235b98ba465f3a02416",
+    "go.mod": "sha256:0174fc437374f1f76ea701434286c435d4dfffe858d6234dabe36f8ead742e2d",
+    "go.sum": "sha256:7b0f4c6edf23adc81c9fe7773e7fdbb4f1c7e79447a0f8360012102152856462",
+    "iii.worker.yaml": "sha256:e31fcbe015df50b44755048fd2c94a4ef3fa2a694f51ca28f3850d292b72d585",
     "main.go": "sha256:719b6c312d213a6d01dd6d42a53ad6720668b69ab023af587c81fb1aee6f7c03"
   },
+  "build": {},
   "compose": {
     "env": {
       "III_CONFIG_NAME": "stock"

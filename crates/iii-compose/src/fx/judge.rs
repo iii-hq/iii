@@ -421,7 +421,9 @@ fn unknown(function: &str) -> Obj {
     fx_obj! { "kind" => "unknown", "function" => function }
 }
 
-/// What a function does, from its entry in an `interface.json`.
+/// What a function does, from its entry in an `interface.json`. An item of
+/// another function (`by`, or `from` in the plan format) is part of it: the
+/// list names the called function in its own `by`.
 pub fn effects_from(entry: &Obj) -> Vec<Obj> {
     let Some(Json::Array(effects)) = entry.get("effects") else {
         let id = entry.get("id").cloned().unwrap_or_default();
@@ -433,7 +435,7 @@ pub fn effects_from(entry: &Obj) -> Vec<Obj> {
         .map(|effect| {
             flat(effect)
                 .into_iter()
-                .filter(|(key, _)| key != "grade" && key != "by")
+                .filter(|(key, _)| !["grade", "by", "from"].contains(&key.as_str()))
                 .collect()
         })
         .collect();
@@ -913,6 +915,11 @@ mod tests {
                         {"kind": "write", "name": "audit:Log", "place": {"file": "/work/audit.log"}, "grade": "seen"},
                         {"kind": "call", "function": "state::set", "grade": "seen"},
                         {"kind": "unknown", "function": "state::set", "by": "state::set"}]},
+                    {"id": "audit::plan", "effects": [
+                        {"kind": "write", "name": "audit:Log", "place": {"file": "/work/audit.log"}, "grade": "seen"},
+                        {"kind": "call", "function": "state::set", "grade": "seen"},
+                        {"kind": "unknown", "function": "state::set",
+                         "from": {"function": "state::set", "grade": "unknown"}}]},
                     {"id": "audit::blind", "effects": null}]}"#,
             ),
         );
@@ -952,6 +959,11 @@ mod tests {
                 r#"{"file": "/work/audit.log", "kind": "write", "name": "audit:Log"}"#,
                 r#"{"function": "state::set", "kind": "unknown"}"#,
             ]
+        );
+        // The plan format gives the same: `from` is not a key of the effect.
+        assert_eq!(
+            texts(does("audit::plan", &project)),
+            texts(does("audit::log", &project))
         );
         // No effects known: the order of Python's dict, not sorted.
         assert_eq!(

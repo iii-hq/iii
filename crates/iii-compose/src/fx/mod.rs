@@ -20,7 +20,8 @@
 //! run     the Driver (VMs, or a replay) and the run of the cases
 //! stack   the engine, the sandbox adapter and the client of the check; the records
 //! judge   what a call did, against the types of its function
-//! list    the list of the worker, and its interface
+//! list    the list of the worker, and its interface (with `from` items)
+//! source  the files that the interface depends on (`source`), with their hashes
 //! json    an ordered JSON value, and the text of Python's json module
 //! vm      one worker in its VM: upload, install, start, the disk, the coverage
 //! live    the live Driver: the build, the stack and a VM for each worker
@@ -29,7 +30,8 @@
 //!
 //! The function: the request, the folder of the worker (D5), one check of a
 //! folder at a time, the operation of the daemon (D7), and `interface.json`
-//! written only by a check with no ERROR (D1).
+//! in the plan format: an ERROR makes its function `unknown`, and the check
+//! writes the file and answers with its `errors`.
 
 pub mod build;
 pub mod error;
@@ -41,6 +43,7 @@ pub mod mocks;
 pub mod places;
 pub mod report;
 pub mod run;
+pub mod source;
 pub mod stack;
 pub mod target;
 pub mod vm;
@@ -73,8 +76,8 @@ const TIMEOUT_MS: u64 = 3_600_000;
 
 const DESCRIPTION: &str = "Check the effects of a worker. It builds the worker, runs it and the \
 workers of its compose run, each in its own microVM on an engine of the check, calls each case of \
-its cases.json, and records each connection, disk write and call. A check with no ERROR writes \
-interface.json in the worker folder; one with an ERROR fails with FX_CHECK_FAILED and writes nothing.";
+its cases.json, and records each connection, disk write and call. It writes interface.json in the \
+worker folder. An ERROR makes its function `unknown` in the file, and the result lists it in `errors`.";
 
 /// The request of `fx::check`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -106,6 +109,8 @@ pub struct CheckResult {
     pub interface: PathBuf,
     /// The new bytes differ from the file before.
     pub changed: bool,
+    /// Each ERROR of the check. Its functions are `unknown` in the file.
+    pub errors: Vec<String>,
     pub functions: Vec<FunctionResult>,
     /// The lines of the worker and the ones that ran. None for a worker with no source.
     pub coverage: Option<CoverageResult>,
@@ -117,6 +122,7 @@ pub struct CheckResult {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FunctionResult {
     pub id: String,
+    /// `confirmed`, `declared`, or `unknown` (no source, or an ERROR).
     pub grade: String,
     pub cases: u64,
     /// A case ended at a refused connection or a request with no mock.
@@ -224,19 +230,8 @@ pub async fn check_request<B: Bench>(
         &worker,
         &report::report(&checked.list, &checked.errors, &checked.warnings),
     );
-    let text = match (checked.failed(), checked.interface_text()) {
-        (false, Some(text)) => text,
-        _ => {
-            return Err(FxError::CheckFailed {
-                errors: checked.errors,
-                warnings: checked.warnings,
-                list: Box::new(checked.list),
-                logs: checked.logs,
-            });
-        }
-    };
     let file = folder.join(target::INTERFACE_FILE);
-    let changed = write_new(&file, &text)?;
+    let changed = write_new(&file, &checked.interface_text())?;
     Ok(result_of(worker, folder, file, changed, checked))
 }
 
@@ -290,7 +285,7 @@ fn result_of(
             let data = data.as_obj()?;
             Some(FunctionResult {
                 id: id.clone(),
-                grade: data.get("grade").map(py_str).unwrap_or_default(),
+                grade: checked.grade_of(id, data.get("grade").map(py_str).unwrap_or_default()),
                 cases: number(data.get("cases")),
                 stopped: data.get("stopped").is_some_and(Json::truthy),
                 not_reached: to_value(data.get("not_reached").unwrap_or(&Json::Null)),
@@ -328,6 +323,7 @@ fn result_of(
         path,
         interface,
         changed,
+        errors: checked.error_texts(),
         functions,
         coverage,
         warnings: checked.warnings,
@@ -444,15 +440,22 @@ async fn joined(
 }
 
 fn ending(result: &Result<CheckResult, FxError>) -> Ending {
+    let errors = |result: &CheckResult| match result.errors.len() {
+        0 => String::new(),
+        1 => " with 1 ERROR".into(),
+        n => format!(" with {n} ERRORs"),
+    };
     match result {
         Ok(result) if result.changed => Ending::Succeeded(format!(
-            "checked {}: wrote {}",
+            "checked {}{}: wrote {}",
             result.worker,
+            errors(result),
             result.interface.display()
         )),
         Ok(result) => Ending::Succeeded(format!(
-            "checked {}: {} did not change",
+            "checked {}{}: {} did not change",
             result.worker,
+            errors(result),
             result.interface.display()
         )),
         Err(FxError::Cancelled { .. }) => Ending::Cancelled("the check was cancelled".into()),

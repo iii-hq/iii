@@ -1,9 +1,13 @@
 {
   "worker": "orders",
   "source": {
+    "cases.json": "sha256:f71691faa36f8dd6b61a1c15d4bf5294d62772abd5b6206e7e41fc9379c27c31",
     "fx.ts": "sha256:75b7e9ef7779b3ec8fcd40329cd7c39763eb2231952ade8fc6427c31971ff747",
+    "iii.worker.yaml": "sha256:6961ec422d530555efe31b2bc7e5dba722a8c8abaa2788bc44cd30b8722d235e",
+    "package.json": "sha256:4b560ad058ccd88a070ff957cd3f999202a15cacc89ca03ec761b6b38d7998de",
     "worker.ts": "sha256:21d8c6a3bbfe7b3378662f8c8bc2edb3a7e9f4da8b7f03308e45689f39829757"
   },
+  "build": {},
   "functions": [
     {
       "id": "orders::add-note",
@@ -24,12 +28,26 @@
           "place": {
             "memory": "notes"
           },
-          "by": "notes::save"
+          "from": {
+            "function": "notes::save",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "call",
+          "function": "state::get",
+          "from": {
+            "function": "notes::save",
+            "grade": "confirmed"
+          }
         },
         {
           "kind": "unknown",
           "function": "state::get",
-          "by": "notes::save"
+          "from": {
+            "function": "state::get",
+            "grade": "unknown"
+          }
         },
         {
           "kind": "call",
@@ -42,12 +60,18 @@
           "place": {
             "file": "/work/audit.log"
           },
-          "by": "audit::log"
+          "from": {
+            "function": "audit::log",
+            "grade": "declared"
+          }
         },
         {
           "kind": "call",
           "function": "notes::get",
-          "by": "audit::log"
+          "from": {
+            "function": "audit::log",
+            "grade": "declared"
+          }
         },
         {
           "kind": "read",
@@ -55,7 +79,10 @@
           "place": {
             "memory": "notes"
           },
-          "by": "audit::log"
+          "from": {
+            "function": "notes::get",
+            "grade": "confirmed"
+          }
         }
       ]
     },
@@ -159,12 +186,26 @@
           "place": {
             "memory": "notes"
           },
-          "by": "notes::save"
+          "from": {
+            "function": "notes::save",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "call",
+          "function": "state::get",
+          "from": {
+            "function": "notes::save",
+            "grade": "confirmed"
+          }
         },
         {
           "kind": "unknown",
           "function": "state::get",
-          "by": "notes::save"
+          "from": {
+            "function": "state::get",
+            "grade": "unknown"
+          }
         }
       ]
     },
@@ -242,12 +283,18 @@
           "place": {
             "memory": "stock"
           },
-          "by": "stock::reserve"
+          "from": {
+            "function": "stock::reserve",
+            "grade": "declared"
+          }
         },
         {
           "kind": "call",
           "function": "audit::log",
-          "by": "stock::reserve"
+          "from": {
+            "function": "stock::reserve",
+            "grade": "declared"
+          }
         },
         {
           "kind": "write",
@@ -255,12 +302,18 @@
           "place": {
             "file": "/work/audit.log"
           },
-          "by": "stock::reserve"
+          "from": {
+            "function": "audit::log",
+            "grade": "declared"
+          }
         },
         {
           "kind": "call",
           "function": "notes::get",
-          "by": "stock::reserve"
+          "from": {
+            "function": "audit::log",
+            "grade": "declared"
+          }
         },
         {
           "kind": "read",
@@ -268,12 +321,18 @@
           "place": {
             "memory": "notes"
           },
-          "by": "stock::reserve"
+          "from": {
+            "function": "notes::get",
+            "grade": "confirmed"
+          }
         },
         {
           "kind": "call",
           "function": "stock::on-reserved",
-          "by": "stock::reserve"
+          "from": {
+            "function": "stock::reserve",
+            "grade": "declared"
+          }
         },
         {
           "kind": "read",
@@ -281,7 +340,10 @@
           "place": {
             "memory": "stock"
           },
-          "by": "stock::reserve"
+          "from": {
+            "function": "stock::on-reserved",
+            "grade": "declared"
+          }
         }
       ]
     },
@@ -376,7 +438,10 @@
         {
           "kind": "unknown",
           "function": "state::set",
-          "by": "state::set"
+          "from": {
+            "function": "state::set",
+            "grade": "unknown"
+          }
         },
         {
           "kind": "call",
@@ -386,7 +451,10 @@
         {
           "kind": "unknown",
           "function": "state::get",
-          "by": "state::get"
+          "from": {
+            "function": "state::get",
+            "grade": "unknown"
+          }
         }
       ]
     },
@@ -409,12 +477,18 @@
           "place": {
             "memory": "stock"
           },
-          "by": "stock::reserve"
+          "from": {
+            "function": "stock::reserve",
+            "grade": "declared"
+          }
         },
         {
           "kind": "call",
           "function": "audit::log",
-          "by": "stock::reserve"
+          "from": {
+            "function": "stock::reserve",
+            "grade": "declared"
+          }
         },
         {
           "kind": "write",
@@ -422,12 +496,18 @@
           "place": {
             "file": "/work/audit.log"
           },
-          "by": "stock::reserve"
+          "from": {
+            "function": "audit::log",
+            "grade": "declared"
+          }
         },
         {
           "kind": "call",
           "function": "notes::get",
-          "by": "stock::reserve"
+          "from": {
+            "function": "audit::log",
+            "grade": "declared"
+          }
         },
         {
           "kind": "read",
@@ -435,12 +515,18 @@
           "place": {
             "memory": "notes"
           },
-          "by": "stock::reserve"
+          "from": {
+            "function": "notes::get",
+            "grade": "confirmed"
+          }
         },
         {
           "kind": "call",
           "function": "stock::on-reserved",
-          "by": "stock::reserve"
+          "from": {
+            "function": "stock::reserve",
+            "grade": "declared"
+          }
         },
         {
           "kind": "read",
@@ -448,7 +534,10 @@
           "place": {
             "memory": "stock"
           },
-          "by": "stock::reserve"
+          "from": {
+            "function": "stock::on-reserved",
+            "grade": "declared"
+          }
         }
       ]
     },
@@ -508,12 +597,26 @@
           "place": {
             "memory": "notes"
           },
-          "by": "notes::save"
+          "from": {
+            "function": "notes::save",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "call",
+          "function": "state::get",
+          "from": {
+            "function": "notes::save",
+            "grade": "confirmed"
+          }
         },
         {
           "kind": "unknown",
           "function": "state::get",
-          "by": "notes::save"
+          "from": {
+            "function": "state::get",
+            "grade": "unknown"
+          }
         }
       ]
     },
@@ -536,7 +639,10 @@
           "place": {
             "memory": "notes"
           },
-          "by": "notes::get"
+          "from": {
+            "function": "notes::get",
+            "grade": "confirmed"
+          }
         }
       ]
     },

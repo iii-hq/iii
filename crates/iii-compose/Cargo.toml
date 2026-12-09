@@ -68,6 +68,8 @@ fslock = "0.2"
 # `iii ps` reads other processes' command lines and environments, which every
 # platform exposes differently.
 sysinfo = "0.38"
+# fx::check: the path dependencies of a Rust worker, for the `source` of its interface.
+toml = "1"
 
 # Teardown signals whole process groups, which std cannot express.
 [target.'cfg(unix)'.dependencies]

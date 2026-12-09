@@ -172,6 +172,7 @@ fn request(name: &str, folder: &Path, language: &str, coverage: bool) -> Request
         deploy: Some("binary".to_string()),
         bin: Some(name.to_string()),
         coverage,
+        ..Request::default()
     }
 }
 
@@ -408,6 +409,7 @@ async fn a_real_worker_builds_with_coverage_and_its_folder_does_not_change() {
         deploy: manifest_field(&manifest, "deploy"),
         bin: manifest_field(&manifest, "bin"),
         coverage: true,
+        ..Request::default()
     };
     let status = git_status(&folder);
     let before = listing(&folder);

@@ -13,21 +13,12 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::build::{BuildError, BuildErrorKind};
-use super::json::Obj;
 use super::run::RunError;
 
+/// An ERROR of the check is not one of these: the check writes
+/// `interface.json`, with its function `unknown`, and answers with `errors`.
 #[derive(Debug, thiserror::Error)]
 pub enum FxError {
-    /// The check found errors. No `interface.json` is written.
-    #[error("{}", failed_text(errors, warnings, logs.as_deref()))]
-    CheckFailed {
-        errors: Vec<String>,
-        warnings: Vec<String>,
-        list: Box<Obj>,
-        /// The logs of the live check, kept.
-        logs: Option<PathBuf>,
-    },
-
     /// The request, the worker folder, its manifest, its compose entry or its
     /// `cases.json` cannot be checked.
     #[error("{0}")]
@@ -83,29 +74,6 @@ pub enum FxError {
     Cancelled { operation_id: String },
 }
 
-fn failed_text(errors: &[String], warnings: &[String], logs: Option<&Path>) -> String {
-    let count = |n: usize, what: &str| match n {
-        1 => format!("1 {what}"),
-        n => format!("{n} {what}s"),
-    };
-    let mut text = format!(
-        "the check found {} and {}",
-        count(errors.len(), "error"),
-        count(warnings.len(), "warning")
-    );
-    for error in errors {
-        text.push_str("\n- ");
-        text.push_str(error);
-    }
-    if let Some(logs) = logs {
-        text.push_str(&format!(
-            "\nThe logs of the check are in {}.",
-            logs.display()
-        ));
-    }
-    text
-}
-
 /// A message, then the log it points at and the last lines of it.
 fn with_log(message: &str, log: Option<&Path>, tail: &str) -> String {
     let mut text = message.to_string();
@@ -148,7 +116,6 @@ impl From<RunError> for FxError {
 impl FxError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::CheckFailed { .. } => "FX_CHECK_FAILED",
             Self::BadRequest(_) => "FX_BAD_REQUEST",
             Self::BuildFailed { .. } => "FX_BUILD_FAILED",
             Self::NoSandbox(_) => "FX_NO_SANDBOX",
@@ -168,14 +135,6 @@ impl FxError {
     /// What the error carries beside its message, or None.
     pub fn data(&self) -> Option<Value> {
         match self {
-            Self::CheckFailed {
-                errors,
-                warnings,
-                list,
-                logs,
-            } => {
-                Some(json!({ "errors": errors, "warnings": warnings, "list": list, "logs": logs }))
-            }
             Self::BuildFailed { log, tail, .. } => Some(json!({ "log": log, "tail": tail })),
             Self::EngineFailed { log, .. } => Some(json!({ "log": log })),
             Self::WorkerNotUp { tail, refused, .. } => {
@@ -206,15 +165,6 @@ mod tests {
     #[test]
     fn each_error_has_its_code() {
         let cases = [
-            (
-                FxError::CheckFailed {
-                    errors: vec![],
-                    warnings: vec![],
-                    list: Box::default(),
-                    logs: None,
-                },
-                "FX_CHECK_FAILED",
-            ),
             (FxError::bad("no path"), "FX_BAD_REQUEST"),
             (
                 FxError::BuildFailed {
@@ -275,36 +225,6 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn a_failed_check_lists_its_errors_in_the_message_and_the_data() {
-        let error = FxError::CheckFailed {
-            errors: vec!["a".into(), "b".into()],
-            warnings: vec!["w".into()],
-            list: Box::default(),
-            logs: None,
-        };
-        assert_eq!(
-            error.to_string(),
-            "the check found 2 errors and 1 warning\n- a\n- b"
-        );
-        assert_eq!(
-            error.data(),
-            Some(json!({ "errors": ["a", "b"], "warnings": ["w"], "list": {}, "logs": null }))
-        );
-        // A live check keeps its logs, and says where.
-        let error = FxError::CheckFailed {
-            errors: vec!["a".into()],
-            warnings: vec![],
-            list: Box::default(),
-            logs: Some(PathBuf::from("/t/logs")),
-        };
-        assert_eq!(
-            error.to_string(),
-            "the check found 1 error and 0 warnings\n- a\nThe logs of the check are in /t/logs."
-        );
-        assert_eq!(error.data().expect("data")["logs"], json!("/t/logs"));
     }
 
     #[test]

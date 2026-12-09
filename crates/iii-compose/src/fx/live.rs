@@ -157,11 +157,7 @@ pub async fn check(
 ) -> Result<Checked, FxError> {
     let mut scratch = Scratch::new()?;
     let checked = check_in(folder, compose, settings, progress, &scratch).await;
-    let keep = match &checked {
-        Ok(checked) => checked.logs.is_some(),
-        Err(_) => true,
-    };
-    if keep {
+    if checked.is_err() {
         scratch.failed();
     }
     checked
@@ -197,9 +193,12 @@ async fn check_in(
 
     progress.phase("reading the source").await;
     let interfaces = target.interfaces(&folders)?;
+    let (files, unread) = target.files(&folders);
     let (target, plan) = tokio::task::spawn_blocking(move || {
         let reads = target.reads(&interfaces)?;
-        let plan = target.plan(&reads, &interfaces)?;
+        let mut plan = target.plan(&reads, &interfaces)?;
+        plan.files = files;
+        plan.warnings.extend(unread);
         Ok::<_, FxError>((target, plan))
     })
     .await
@@ -259,14 +258,7 @@ async fn check_in(
     }
     let mut live = Live::new(stack, &target, workers, measure, mocks, progress.clone());
     let result = match run::check(&plan, &mut live).await {
-        Ok(mut checked) => {
-            // A failed verdict keeps the logs, saved while the VMs run.
-            if checked.failed() {
-                save_logs(&live.stack, &live.vms, &scratch.logs()).await;
-                checked.logs = Some(scratch.logs());
-            }
-            Ok(checked)
-        }
+        Ok(checked) => Ok(checked),
         Err(error) => {
             save_logs(&live.stack, &live.vms, &scratch.logs()).await;
             Err(noted(error.into(), &scratch.logs()))
@@ -328,6 +320,8 @@ async fn build_member(
         deploy: manifest.deploy,
         bin: manifest.bin,
         coverage: is_target,
+        features: manifest.build.features,
+        tags: manifest.build.tags,
     };
     Ok(build::build(host, &request, temp).await?)
 }
@@ -899,6 +893,36 @@ impl Driver for Live {
         self.progress.done(&self.target, "checked").await;
         Ok(self.calls.refused(&self.target))
     }
+
+    async fn hosted(&mut self, functions: &BTreeSet<String>) -> Result<BTreeSet<String>, RunError> {
+        let mut out = BTreeSet::new();
+        for function_id in functions {
+            if self.calls.is_worker_function(function_id) {
+                continue;
+            }
+            let reply = self
+                .stack
+                .call(
+                    "engine::functions::info",
+                    json!({ "function_id": function_id }),
+                    SHORT,
+                )
+                .await;
+            if is_hosted(function_id, reply)? {
+                out.insert(function_id.clone());
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The engine has a function that no worker of the run registered: it hosts
+/// it. A function that it does not have is of no worker of the run.
+fn is_hosted(function_id: &str, reply: Result<Value, iii_sdk::Error>) -> Result<bool, FxError> {
+    match reply {
+        Err(iii_sdk::Error::Remote { code, .. }) if code == "NOT_FOUND" => Ok(false),
+        reply => catalog_entry(function_id, reply).map(|_| true),
+    }
 }
 
 #[cfg(test)]
@@ -938,6 +962,22 @@ mod tests {
             let error = catalog_entry("w::f", reply).expect_err("an error");
             assert_eq!(error.code(), "FX_ENGINE_FAILED");
             assert!(error.to_string().contains("`w::f`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_function_the_engine_has_and_no_worker_registered_is_hosted() {
+        let remote = |code: &str| iii_sdk::Error::Remote {
+            code: code.into(),
+            message: "m".into(),
+            stacktrace: None,
+        };
+        assert!(is_hosted("configuration::get", Ok(json!({"worker_name": "engine"}))).expect("ok"));
+        assert!(!is_hosted("billing::pay", Err(remote("NOT_FOUND"))).expect("ok"));
+        // Any other answer: the check cannot tell, and fails.
+        for reply in [Err(remote("TIMEOUT")), Ok(json!(null))] {
+            let error = is_hosted("a::b", reply).expect_err("an error");
+            assert_eq!(error.code(), "FX_ENGINE_FAILED");
         }
     }
 
