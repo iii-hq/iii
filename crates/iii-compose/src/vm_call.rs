@@ -18,7 +18,7 @@
 
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
-use iii_sandbox_contract::{SandboxBuildRequest, SandboxStartRequest, WorkerSource};
+use iii_sandbox_contract::{SandboxBuildRequest, SandboxStartRequest, WorkerMount, WorkerSource};
 use serde_json::{Map, Value};
 
 /// The scoped `worker::*` token of the container's own VM.
@@ -61,6 +61,10 @@ pub const CALL_NAMESPACE: &str = "default";
 /// The source a build started from was replaced before its `build.json` was written: nothing is
 /// recorded, and building again fixes it.
 pub const BUILD_INPUT_CHANGED: &str = "BUILD_INPUT_CHANGED";
+/// The project's generated client libraries, beside the compose file.
+pub const WORKER_CLIENTS_DIR: &str = "worker-clients";
+/// Where every VM of the project sees [`WORKER_CLIENTS_DIR`], read-only.
+pub const WORKER_CLIENTS_GUEST_PATH: &str = "/worker-clients";
 
 const URL_ENV: &str = "III_URL";
 const WORKER_NAME_ENV: &str = "III_WORKER_NAME";
@@ -180,6 +184,27 @@ fn worker_source(vars: &BTreeMap<String, String>) -> Result<WorkerSource, String
     })
 }
 
+/// What the VM mounts: `<project>/worker-clients` at `/worker-clients`, read-only, when the folder
+/// exists, so `../../worker-clients` from the worker reads the same files on the host and from
+/// `/workspace`. No folder: no mount, and no field, which an adapter older than contract 1.6
+/// accepts.
+fn mounts(vars: &BTreeMap<String, String>) -> Vec<WorkerMount> {
+    let Some(project) =
+        present(vars, BUILD_COMPOSE_FILE_ENV).and_then(|file| Path::new(file).parent())
+    else {
+        return Vec::new();
+    };
+    let clients = project.join(WORKER_CLIENTS_DIR);
+    if !clients.is_dir() {
+        return Vec::new();
+    }
+    vec![WorkerMount {
+        host_path: clients.to_string_lossy().into_owned(),
+        guest_path: WORKER_CLIENTS_GUEST_PATH.to_string(),
+        read_only: true,
+    }]
+}
+
 /// The image the container's last build wrote, as its `build.json` records it; `None` without
 /// one, and `sandbox::start` is then left out: Compose builds a container before it runs it.
 fn built_image(build_dir: &str) -> Option<String> {
@@ -201,6 +226,7 @@ pub(crate) fn call_defaults(vars: &BTreeMap<String, String>) -> Result<Value, St
     let build_dir = required(vars, BUILD_DIR_ENV)?;
     let source = worker_source(vars)?;
     let env = worker_env(vars);
+    let mounts = mounts(vars);
     let stop_grace =
         millis(vars, STOP_TIMEOUT_ENV)?.map_or(DEFAULT_STOP_GRACE, Duration::from_millis) * 9 / 10;
 
@@ -219,7 +245,7 @@ pub(crate) fn call_defaults(vars: &BTreeMap<String, String>) -> Result<Value, St
             millis(vars, BUILD_TIMEOUT_ENV)?
                 .unwrap_or(crate::config::DEFAULT_BUILD_TIMEOUT.as_millis() as u64),
         ),
-        mounts: Vec::new(),
+        mounts: mounts.clone(),
         stdout: None,
         stderr: None,
     };
@@ -241,7 +267,7 @@ pub(crate) fn call_defaults(vars: &BTreeMap<String, String>) -> Result<Value, St
             engine_url: required(vars, URL_ENV)?,
             stop_grace_ms: Some(stop_grace.as_millis() as u64),
             command: None,
-            mounts: Vec::new(),
+            mounts,
             stdout: None,
             stderr: None,
         };
@@ -345,11 +371,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn start_is_there_once_a_build_is_recorded() {
-        let dir = tempfile::tempdir().unwrap();
-        let build_dir = dir.path().join("api");
-        std::fs::create_dir_all(&build_dir).unwrap();
+    /// A `build.json` for `api` in `build_dir`, so the defaults have a `sandbox::start` entry.
+    fn record_build(build_dir: &Path) {
+        std::fs::create_dir_all(build_dir).unwrap();
         std::fs::write(
             build_dir.join("build.json"),
             serde_json::json!({
@@ -366,6 +390,13 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn start_is_there_once_a_build_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let build_dir = dir.path().join("api");
+        record_build(&build_dir);
         let mut vars = compose_vars();
         vars.insert(
             BUILD_DIR_ENV.to_string(),
@@ -376,6 +407,68 @@ mod tests {
         assert_eq!(start["build_id"], "sha256:1");
         assert_eq!(start["engine_url"], "ws://127.0.0.1:49134");
         assert_eq!(start["stop_grace_ms"], 9000);
+    }
+
+    /// The variables of container `api` of the project in `project`, built once.
+    fn project_vars(project: &Path) -> BTreeMap<String, String> {
+        let build_dir = project.join(".iii/build/api");
+        record_build(&build_dir);
+        let mut vars = compose_vars();
+        vars.insert(
+            BUILD_DIR_ENV.to_string(),
+            build_dir.to_string_lossy().into_owned(),
+        );
+        vars.insert(
+            BUILD_COMPOSE_FILE_ENV.to_string(),
+            project
+                .join("worker-compose.yaml")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        vars
+    }
+
+    #[test]
+    fn the_worker_clients_folder_is_mounted_read_only_in_the_build_and_the_run() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("worker-clients/javascript")).unwrap();
+        let defaults = call_defaults(&project_vars(project.path())).unwrap();
+        let clients = project.path().join("worker-clients");
+        let expected = serde_json::json!([{
+            "host_path": clients.to_string_lossy(),
+            "guest_path": "/worker-clients",
+            "read_only": true
+        }]);
+        assert_eq!(defaults["sandbox::build"]["mounts"], expected);
+        assert_eq!(defaults["sandbox::start"]["mounts"], expected);
+        let mounts: Vec<WorkerMount> =
+            serde_json::from_value(defaults["sandbox::start"]["mounts"].clone()).unwrap();
+        assert_eq!(iii_sandbox_contract::validate_mounts(&mounts), Ok(()));
+    }
+
+    /// No folder, no field: an adapter older than contract 1.6 gets the request it always got.
+    #[test]
+    fn without_the_folder_no_mounts_are_sent() {
+        let project = tempfile::tempdir().unwrap();
+        let vars = project_vars(project.path());
+        let defaults = call_defaults(&vars).unwrap();
+        for function in ["sandbox::build", "sandbox::start"] {
+            assert!(
+                defaults[function].get("mounts").is_none(),
+                "{function}: {}",
+                defaults[function]
+            );
+        }
+
+        // A file of that name is no folder, and a folder elsewhere is not the project's.
+        std::fs::write(project.path().join("worker-clients"), "").unwrap();
+        std::fs::create_dir_all(project.path().join("api/worker-clients")).unwrap();
+        let defaults = call_defaults(&vars).unwrap();
+        assert!(defaults["sandbox::build"].get("mounts").is_none());
+
+        // Nor without the compose file's path.
+        let defaults = call_defaults(&compose_vars()).unwrap();
+        assert!(defaults["sandbox::build"].get("mounts").is_none());
     }
 
     #[test]
