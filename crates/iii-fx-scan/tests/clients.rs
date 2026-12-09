@@ -282,6 +282,57 @@ fn python_module_imports_star_and_explicit_client() {
 }
 
 #[test]
+fn python_imports_of_a_worker_module_and_of_its_functions() {
+    let folder = worker(
+        "py-dotted",
+        &[
+            (
+                "worker.py",
+                "import worker_clients.state as s\n\
+                 import worker_clients.http.webhook_listener as wl\n\
+                 from worker_clients.state import set, set_async as later\n\
+                 from worker_clients.http import webhook_listener\n\
+                 from worker_clients import with_client\n\
+                 s.set({})\n\
+                 s.set_async({})\n\
+                 wl.status({})\n\
+                 set({})\n\
+                 later({})\n\
+                 webhook_listener.status_async({})\n\
+                 with_client(client).state.set({})\n",
+            ),
+            (
+                "alias.py",
+                "from worker_clients.state import set as put\n\
+                 from worker_clients.state import *\n\
+                 put({})\n\
+                 set_async({})\n\
+                 state.set({})\n",
+            ),
+        ],
+    );
+    let found = scan(&folder, Some(&python())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            // `from worker_clients.state import *` is not read.
+            row(3, "state::set", "put"),
+            row(6, "state::set", "s.set"),
+            row(7, "state::set", "s.set_async"),
+            row(8, "http::webhook-listener::status", "wl.status"),
+            row(9, "state::set", "set"),
+            row(10, "state::set", "later"),
+            row(
+                11,
+                "http::webhook-listener::status",
+                "webhook_listener.status_async"
+            ),
+            row(12, "state::set", "with_client(client).state.set"),
+        ]
+    );
+}
+
+#[test]
 fn python_names_that_are_not_generated_calls_give_nothing() {
     let folder = worker(
         "py-not",
@@ -290,10 +341,18 @@ fn python_names_that_are_not_generated_calls_give_nothing() {
             "from worker_clients import state\n\
              from other import http\n\
              import worker_clients.state as st\n\
+             import other.state as o\n\
+             import other.state\n\
+             from other.state import set\n\
+             from worker_clients.state import get\n\
              state.get({})\n\
              http.webhook_listener.status({})\n\
-             st.set({})\n\
+             st.get({})\n\
              st.state.set({})\n\
+             o.set({})\n\
+             o.state.set({})\n\
+             set({})\n\
+             get({})\n\
              other.with_client(client).state.set({})\n\
              with_client(client).state.set({})\n",
         )],
@@ -392,14 +451,57 @@ fn rust_glob_function_use_and_explicit_client() {
 }
 
 #[test]
+fn rust_use_of_functions_lists_and_aliases() {
+    let mut bindings = rust();
+    bindings
+        .names
+        .insert(vec!["state".into(), "get".into()], "state::get".into());
+    let folder = worker(
+        "rs-functions",
+        &[(
+            "src/main.rs",
+            "use worker_clients::state::{get, set};\n\
+             use worker_clients::state::set as put;\n\
+             use worker_clients::{http::webhook_listener, state::set as store};\n\
+             async fn main() {\n\
+             \x20   set(input).await;\n\
+             \x20   get(input).await;\n\
+             \x20   put(input).await;\n\
+             \x20   store(input).await;\n\
+             \x20   webhook_listener::status(input).await;\n\
+             }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&bindings)).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(5, "state::set", "set"),
+            row(6, "state::get", "get"),
+            row(7, "state::set", "put"),
+            row(8, "state::set", "store"),
+            row(
+                9,
+                "http::webhook-listener::status",
+                "webhook_listener::status"
+            ),
+        ]
+    );
+}
+
+#[test]
 fn rust_names_that_are_not_generated_calls_give_nothing() {
     let folder = worker(
         "rs-not",
         &[(
             "src/main.rs",
             "use other::state;\n\
+             use other::state::set as put;\n\
+             use worker_clients::state::delete;\n\
              async fn main() {\n\
              \x20   state::set(input).await;\n\
+             \x20   put(input).await;\n\
+             \x20   delete(input).await;\n\
              \x20   http::webhook_listener::status(input).await;\n\
              \x20   worker_clients::state::get(input).await;\n\
              \x20   other::with_client(&client).state().set(input).await;\n\

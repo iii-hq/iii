@@ -130,6 +130,8 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
     //   import worker_clients                    worker_clients.state.set(payload)
     //   import worker_clients as w               w.state.set(payload)
     //   from worker_clients import *             state.set(payload)
+    //   from worker_clients.state import set     set(payload), with `as`
+    //   import worker_clients.state as s         s.set(payload)
     //   from workers import notes                notes.get(payload)
     //   from .workers import notes               notes.get(payload)
     // And with one client: with_client(other).state.set(payload).
@@ -138,18 +140,17 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
     for node in root.walk() {
         // `from .workers import notes`: the module of the bindings beside this file.
         if node.kind() == "import_from_statement"
-            && matches!(
-                text(node.field("module_name")).as_str(),
-                LIBRARY | "workers" | ".workers"
-            )
+            && let Some(prefix) = library_path(&text(node.field("module_name")))
         {
+            let path = |name: String| prefix.iter().cloned().chain([name]).collect();
             for part in node.named().into_iter().skip(1) {
                 if part.kind() == "wildcard_import" {
-                    star = true;
+                    // `from worker_clients.state import *` is not read.
+                    star |= prefix.is_empty();
                 } else if part.kind() == "aliased_import" {
-                    names.insert(text(part.field("alias")), vec![text(part.field("name"))]);
+                    names.insert(text(part.field("alias")), path(text(part.field("name"))));
                 } else {
-                    names.insert(part.text(), vec![part.text()]);
+                    names.insert(part.text(), path(part.text()));
                 }
             }
         } else if node.kind() == "import_statement" {
@@ -160,15 +161,18 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
                 } else {
                     part.text()
                 };
-                // `import worker_clients.state` binds `worker_clients`.
-                let dotted = !aliased && name.starts_with(&format!("{LIBRARY}."));
-                if name == "workers" || name == LIBRARY || dotted {
-                    let alias = if aliased {
-                        text(part.field("alias"))
-                    } else {
-                        name.split('.').next().unwrap_or_default().to_string()
-                    };
-                    names.insert(alias, vec![]);
+                // `import worker_clients.state` binds `worker_clients`;
+                // `import worker_clients.state as s` binds `s` to `state`.
+                let dotted = name.starts_with(&format!("{LIBRARY}."));
+                if aliased {
+                    if let Some(prefix) = library_path(&name) {
+                        names.insert(text(part.field("alias")), prefix);
+                    }
+                } else if name == "workers" || name == LIBRARY || dotted {
+                    names.insert(
+                        name.split('.').next().unwrap_or_default().to_string(),
+                        vec![],
+                    );
                 }
             }
         }
@@ -186,10 +190,8 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if node.kind() != "call" {
             continue;
         }
+        // `set(payload)` after `from worker_clients.state import set` has no members.
         let (part, members) = attributes(node.field("function"));
-        if members.is_empty() {
-            continue;
-        }
         if let Some(p) = part.filter(|p| p.kind() == "call") {
             // The chain starts at a call. `with_client(other)` gives the bindings with one client.
             let (maker, made) = attributes(p.field("function"));
@@ -214,6 +216,18 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         }
     }
     out
+}
+
+/// The path in the bindings of a module: `worker_clients` and the demo module
+/// are `[]`, `worker_clients.state` is `[state]`. None for another module.
+fn library_path(module: &str) -> Option<Vec<String>> {
+    match module {
+        LIBRARY | "workers" | ".workers" => Some(Vec::new()),
+        _ => module
+            .strip_prefix(LIBRARY)?
+            .strip_prefix('.')
+            .map(|rest| rest.split('.').map(str::to_string).collect()),
+    }
 }
 
 /// The names of a chain of attributes, and the node it starts at: `a.b.c` is (`a`, [b, c]).
