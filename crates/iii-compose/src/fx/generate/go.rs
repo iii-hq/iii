@@ -28,7 +28,7 @@ use super::select::Interface;
 use super::text::{
     GENERATED, comment_text, function_doc, header, id_of, public_functions, worker_line,
 };
-use super::typed::{Def, Namer, Shape, is_identifier, literal_kind, type_name, unique};
+use super::typed::{Def, DefField, Namer, Shape, is_identifier, literal_kind, type_name, unique};
 use super::{Exports, File, Found, Writer, files_in, found_by_header, shell_word};
 use crate::config::ComposeFile;
 
@@ -130,14 +130,18 @@ impl Writer for Go {
         _shown_file: &dyn Fn(&str) -> String,
     ) -> Result<Exports, FxError> {
         Ok(Exports {
-            calls: vec![worker.to_string()],
+            calls: vec![package_of(worker)],
             types: Vec::new(),
         })
     }
 
-    /// A package per container: the compose file refuses two keys that differ in case only.
+    /// One package name, one container: `foo-bar` and `foobar` both give
+    /// `foobar`, and a file that imports both must rename one.
     fn clash(&self, first: &str, worker: &str, name: &str) -> String {
-        format!("`{first}` and `{worker}` both give the folder `{name}`.")
+        format!(
+            "`{first}` and `{worker}` both give the Go package `{name}`: the library has one \
+             package of a name. Give one of the containers another key."
+        )
     }
 
     fn common_files(
@@ -366,7 +370,7 @@ fn worker_file(interface: &Interface) -> Result<(File, String), FxError> {
             name: format!("{worker}/{package}.go"),
             text,
         },
-        worker.clone(),
+        package,
     ))
 }
 
@@ -446,11 +450,7 @@ fn definition(def: &Def) -> Vec<String> {
             flush(&mut run, &mut out);
             out.extend(doc);
         }
-        let pointer = field.optional && !matches!(field.shape, Shape::Nullable(_));
-        let ty = match &field.shape {
-            shape if pointer => go_type(shape, true),
-            shape => go_type(shape, false),
-        };
+        let ty = field_type(field);
         let key = if field.key == "-" { "-," } else { &field.key };
         let tag = if field.optional {
             format!("`json:\"{key},omitempty\"`")
@@ -462,6 +462,23 @@ fn definition(def: &Def) -> Vec<String> {
     flush(&mut run, &mut out);
     out.push("}".into());
     out
+}
+
+/// The type of a field. An optional field is a pointer when its zero value
+/// is a value: `omitempty` leaves out a nil pointer and keeps `""`, `0`, and
+/// an empty array or map that it points to.
+fn field_type(field: &DefField) -> String {
+    let value = match &field.shape {
+        Shape::Nullable(inner) => inner.as_ref(),
+        shape => shape,
+    };
+    match value {
+        Shape::Array(_) | Shape::Map(_) if field.optional => format!("*{}", go_type(value, false)),
+        _ if field.optional && !matches!(field.shape, Shape::Nullable(_)) => {
+            go_type(&field.shape, true)
+        }
+        _ => go_type(&field.shape, false),
+    }
 }
 
 /// The lines of a run of fields, each column as wide as its widest cell.
@@ -631,6 +648,27 @@ mod tests {
             ty: Ty::Kind("string"),
         }]);
         assert_eq!(go_root(&ty), Ty::Record(Box::new(Ty::Unknown)));
+    }
+
+    #[test]
+    fn an_optional_array_or_map_is_a_pointer_so_an_empty_one_is_sent() {
+        let field = |optional: bool, shape: Shape| super::super::typed::DefField {
+            key: "items".into(),
+            doc: None,
+            optional,
+            shape,
+        };
+        let array = Shape::Array(Box::new(Shape::Kind("string")));
+        let map = Shape::Map(Box::new(Shape::Kind("integer")));
+        let nullable = Shape::Nullable(Box::new(array.clone()));
+        assert_eq!(field_type(&field(true, array.clone())), "*[]string");
+        assert_eq!(field_type(&field(true, map.clone())), "*map[string]int64");
+        assert_eq!(field_type(&field(true, nullable.clone())), "*[]string");
+        assert_eq!(field_type(&field(false, array)), "[]string");
+        assert_eq!(field_type(&field(false, map)), "map[string]int64");
+        assert_eq!(field_type(&field(false, nullable)), "[]string");
+        assert_eq!(field_type(&field(true, Shape::Kind("string"))), "*string");
+        assert_eq!(field_type(&field(true, Shape::Unknown)), "any");
     }
 
     #[test]

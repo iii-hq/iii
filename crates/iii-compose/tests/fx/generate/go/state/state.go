@@ -352,7 +352,7 @@ type UpdateInput struct {
 // Result of an atomic update operation
 type UpdateOutput struct {
 	// Errors encountered while applying ops. Successfully applied ops are still reflected in `new_value`. Field is omitted from JSON when empty for backward compatibility.
-	Errors []UpdateOutputErrorsItem `json:"errors,omitempty"`
+	Errors *[]UpdateOutputErrorsItem `json:"errors,omitempty"`
 	// The value after the update
 	NewValue any `json:"new_value"`
 	// Previous value (if it existed).

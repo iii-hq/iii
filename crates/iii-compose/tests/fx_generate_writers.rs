@@ -377,8 +377,9 @@ fn two_workers_with_one_module_are_an_error_with_a_kept_file_too() {
         assert_eq!(files(&library(&project, target)), before, "nothing changes");
     }
     // Two names that are one name in NFC are one module, a kept file too.
+    // Python names the module in NFKC (composed).
     let nfc: [(&str, &[&str]); 2] = [("a", &["caf\u{e9}::x"]), ("b", &["cafe\u{301}::y"])];
-    for target in ["rust", "python"] {
+    for (target, module) in [("rust", "cafe\u{301}"), ("python", "caf\u{e9}")] {
         let root = tempfile::tempdir().expect("a temp folder");
         let project = small_project(root.path(), target, &nfc);
         run(&project, target, &["a"]);
@@ -386,7 +387,7 @@ fn two_workers_with_one_module_are_an_error_with_a_kept_file_too() {
         assert!(
             error
                 .to_string()
-                .starts_with("`a` and `b` both give the module `cafe\u{301}`"),
+                .starts_with(&format!("`a` and `b` both give the module `{module}`")),
             "{target}: {error}"
         );
     }
@@ -398,11 +399,91 @@ fn two_workers_with_one_module_are_an_error_with_a_kept_file_too() {
         names(&library(&project, "go")),
         ["a/a.go", "b/b.go", "client/client.go", "go.mod"]
     );
+    // Two containers with one package name are an error, a kept package too.
+    let expected = "`foo-bar` and `foobar` both give the Go package `foobar`: the library has one package of a name. Give one of the containers another key.";
+    let root = tempfile::tempdir().expect("a temp folder");
+    let one: [(&str, &[&str]); 2] = [("foo-bar", &["shop::get"]), ("foobar", &["shop::list"])];
+    let project = small_project(root.path(), "go", &one);
+    assert_eq!(
+        run_err(&project, "go", &["foo-bar", "foobar"]).to_string(),
+        expected
+    );
+    run(&project, "go", &["foo-bar"]);
+    let before = files(&library(&project, "go"));
+    let error = run_err(&project, "go", &["foobar"]);
+    assert_eq!(
+        (error.code(), error.to_string().as_str()),
+        ("FX_BAD_REQUEST", expected)
+    );
+    assert_eq!(files(&library(&project, "go")), before, "nothing changes");
+}
+
+#[test]
+fn a_python_module_has_the_name_that_python_reads() {
+    // `ｓｔａｔｅ` is `state` in Python (NFKC); the call keeps the function id.
+    // `a_b` and `a.b` both give the class `ABCalls`: the second is `ABCalls2`.
+    let ids: &[&str] = &[
+        "\u{ff53}\u{ff54}\u{ff41}\u{ff54}\u{ff45}::get",
+        "shop::a-b::x",
+        "shop::a::b::y",
+    ];
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), "python", &[("w", ids)]);
+    run(&project, "python", &["w"]);
+    let library = library(&project, "python");
+    assert_eq!(
+        names(&library),
+        [
+            "pyproject.toml",
+            "worker_clients/__init__.py",
+            "worker_clients/client.py",
+            "worker_clients/py.typed",
+            "worker_clients/shop.py",
+            "worker_clients/state.py",
+        ]
+    );
+    let text = |name: &str| fs::read_to_string(library.join(name)).expect("read");
+    assert!(text("worker_clients/__init__.py").contains("from . import shop, state\n"));
+    assert!(text("worker_clients/__init__.py").contains("\"state\""));
+    assert!(
+        text("worker_clients/state.py")
+            .contains("\"\u{ff53}\u{ff54}\u{ff41}\u{ff54}\u{ff45}::get\"")
+    );
+    let shop = text("worker_clients/shop.py");
+    for line in [
+        "class ABCalls:",
+        "class ABCalls2:",
+        "        self.a_b = ABCalls(client)",
+        "        self.b = ABCalls2(client)",
+        "    \"\"\"The calls of `shop.a_b` with one client. See `worker_clients.with_client`.\"\"\"",
+        "    \"\"\"The calls of `shop.a.b` with one client. See `worker_clients.with_client`.\"\"\"",
+    ] {
+        assert!(shop.contains(line), "{line}\n{shop}");
+    }
+    let cases: [(&[&str], &str); 2] = [
+        (
+            &["\u{ff43}lient::get"],
+            "`w`: `\u{ff43}lient::get` gives the module `client`, a name that the package cannot give a module.",
+        ),
+        (
+            &["state::a", "\u{ff53}tate::b"],
+            "`w`: `\u{ff53}tate::b` gives the module `state` (as Python or the file system reads it), the module of another function of the worker.",
+        ),
+    ];
+    for (ids, expected) in cases {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let project = small_project(root.path(), "python", &[("w", ids)]);
+        let error = run_err(&project, "python", &["w"]);
+        assert_eq!(
+            (error.code(), error.to_string().as_str()),
+            ("FX_BAD_REQUEST", expected)
+        );
+    }
 }
 
 #[test]
 fn two_names_that_the_language_reads_as_one_are_an_error() {
-    let cases: [(&str, &[&str], &str); 5] = [
+    let cases: [(&str, &[&str], &str); 6] = [
         (
             "rust",
             &["shop::caf\u{e9}", "shop::cafe\u{301}"],
@@ -412,6 +493,11 @@ fn two_names_that_the_language_reads_as_one_are_an_error() {
             "python",
             &["shop::file", "shop::\u{fb01}le"],
             "`a`: `shop::\u{fb01}le` gives the Python name `shop.\u{fb01}le`, the name of another call of the module.",
+        ),
+        (
+            "python",
+            &["shop::x-foo", "shop::\u{ff46}\u{ff4f}\u{ff4f}"],
+            "`a`: `shop::\u{ff46}\u{ff4f}\u{ff4f}` gives the Python type `X\u{ff26}\u{ff4f}\u{ff4f}Input`, the name of another type of the module `shop`.",
         ),
         (
             "python",

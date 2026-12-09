@@ -73,6 +73,8 @@ pub struct Namer {
     /// The defs in post-order: a def after the defs of its fields (Python
     /// reads a class name when it reads the class).
     post: bool,
+    /// Two names are one name in NFKC (Python reads a name in NFKC).
+    nfkc: bool,
 }
 
 impl Namer {
@@ -84,6 +86,7 @@ impl Namer {
             root: String::new(),
             cut: 0,
             post: false,
+            nfkc: false,
         }
     }
 
@@ -93,14 +96,28 @@ impl Namer {
         self
     }
 
+    /// Names that are one name in NFKC are one name.
+    pub fn nfkc(mut self) -> Self {
+        self.nfkc = true;
+        self
+    }
+
+    fn key(&self, name: &str) -> String {
+        if self.nfkc {
+            folded(name, true)
+        } else {
+            name.to_string()
+        }
+    }
+
     /// A name that no type of the module can get: a function, or a fixed
     /// name of the module.
     pub fn reserve(&mut self, name: &str) {
-        self.taken.insert(name.to_string());
+        self.taken.insert(self.key(name));
     }
 
     pub fn is_taken(&self, name: &str) -> bool {
-        self.taken.contains(name)
+        self.taken.contains(&self.key(name))
     }
 
     /// The defs and the shape of the type of a root, `name` (reserved before).
@@ -128,11 +145,11 @@ impl Namer {
         };
         let mut name = base.clone();
         let mut n = 2;
-        while self.taken.contains(&name) {
+        while self.is_taken(&name) {
             name = format!("{base}{n}");
             n += 1;
         }
-        self.taken.insert(name.clone());
+        self.reserve(&name);
         name
     }
 
@@ -408,6 +425,22 @@ mod tests {
             .map(|def| def.name)
             .collect();
         assert_eq!(names, ["ABC", "AB", "AD", "A"]);
+    }
+
+    #[test]
+    fn an_nfkc_namer_reads_two_names_of_one_nfkc_form_as_one() {
+        let ty = Ty::Object(vec![field(
+            "shop",
+            false,
+            Ty::Object(vec![field("a", false, Ty::Unknown)]),
+        )]);
+        let mut namer = Namer::new(true).nfkc();
+        namer.reserve("X\u{ff33}hop"); // fullwidth S
+        assert!(namer.is_taken("XShop"));
+        assert_eq!(namer.root("X", &ty).0[1].name, "XShop2");
+        let mut namer = Namer::new(true);
+        namer.reserve("X\u{ff33}hop");
+        assert!(!namer.is_taken("XShop"));
     }
 
     #[test]

@@ -168,6 +168,7 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
     let mut schemas = Schemas::new(&PythonLang);
     let mut files = Vec::new();
     let mut exports = Exports::default();
+    let mut modules = HashSet::new();
     for (name, node) in &tree {
         let Node::Group(children) = node else {
             let Node::Function { entry, .. } = node else {
@@ -181,6 +182,10 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
         };
         let id = first_id(children);
         check_name(worker, name, id)?;
+        // Python reads a name in NFKC: `from worker_clients import ｓｔａｔｅ`
+        // reads `state.py`. The SDK call keeps the function id.
+        let name = folded(name, true);
+        check_name(worker, &name, id)?;
         if ROOT.contains(&name.as_str())
             || super::rust::WINDOWS.contains(&name.to_lowercase().as_str())
         {
@@ -189,11 +194,17 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
                  give a module."
             )));
         }
+        if !modules.insert(name.to_lowercase()) {
+            return Err(bad(format!(
+                "`{worker}`: `{id}` gives the module `{name}` (as Python or the file system reads \
+                 it), the module of another function of the worker."
+            )));
+        }
         files.push(File {
             name: format!("{PACKAGE}/{name}.py"),
-            text: module(interface, name, children, &mut schemas)?,
+            text: module(interface, &name, children, &mut schemas)?,
         });
-        exports.calls.push(name.clone());
+        exports.calls.push(name);
     }
     Ok((files, exports))
 }
@@ -229,6 +240,8 @@ fn module(
         class: "Calls".into(),
         node,
     }];
+    // Two paths can give one class name (`a_b` and `a.b`): the second gets a number.
+    let mut classes = HashSet::from([folded("Calls", true)]);
     let mut at = 0;
     while at < groups.len() {
         let path = groups[at].path.clone();
@@ -256,8 +269,15 @@ fn module(
             if let Node::Group(children) = item {
                 let mut inside = path.clone();
                 inside.push(key.clone());
+                let base = format!("{}Calls", type_name(&inside[1..]));
+                let mut class = base.clone();
+                let mut n = 2;
+                while !classes.insert(folded(&class, true)) {
+                    class = format!("{base}{n}");
+                    n += 1;
+                }
                 groups.push(Group {
-                    class: format!("{}Calls", type_name(&inside[1..])),
+                    class,
                     path: inside,
                     node: children,
                 });
@@ -272,6 +292,7 @@ fn module(
             Node::Function { .. } => vec![key.clone(), format!("{key}{ASYNC}")],
             Node::Group(_) => vec![key.clone()],
         })
+        .map(|key| folded(&key, true))
         .collect();
     let shadowed: Vec<&str> = BUILTINS
         .iter()
@@ -281,7 +302,7 @@ fn module(
     let names = Names {
         shadowed: shadowed.iter().map(|name| name.to_string()).collect(),
     };
-    let mut namer = Namer::new(true).post_order();
+    let mut namer = Namer::new(true).post_order().nfkc();
     for name in TYPING {
         namer.reserve(name);
     }
