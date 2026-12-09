@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime};
 
-use iii_compose::fx::build::{Arch, BuildErrorKind, Built, Host, Kind, Request, build, elf_arch};
+use iii_compose::fx::build::{
+    Arch, BuildErrorKind, Built, Host, Kind, ProjectLibrary, Request, build, elf_arch,
+};
 use iii_compose::fx::live::build_request;
 use iii_compose::fx::target::read_manifest;
 use iii_fx_coverage::Tool;
@@ -410,10 +412,14 @@ fn go_library_fixture(root: &Path) -> (PathBuf, PathBuf) {
 #[ignore = "needs go"]
 async fn a_go_worker_with_a_relative_replace_to_the_library_builds() {
     let dir = temp();
-    let (folder, library) = go_library_fixture(&dir.path().join("project"));
+    let project = dir.path().join("project");
+    let (folder, library) = go_library_fixture(&project);
     let before = listing(&folder);
     let mut with_coverage = request("stock", &folder, "go", true);
-    with_coverage.library = Some(library);
+    with_coverage.library = Some(ProjectLibrary {
+        project: project.clone(),
+        folder: library,
+    });
     let check = dir.path().join("check");
     let built = build(Host::current().unwrap(), &with_coverage, &check)
         .await
@@ -456,6 +462,56 @@ async fn a_go_worker_with_a_relative_replace_to_the_library_builds() {
     .expect_err("the replace does not resolve");
     assert_eq!(alone.kind, BuildErrorKind::Failed);
     assert_same(&before, &folder);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs go"]
+async fn a_go_worker_builds_with_a_linked_library_and_says_when_its_place_is_lost() {
+    // `project/worker-clients` links to `shared/clients`: the check gives the
+    // canonical folders, and the project is the folder of the compose file.
+    let dir = temp();
+    let top = fs::canonicalize(dir.path()).unwrap();
+    let project = top.join("project");
+    let (folder, library) = go_library_fixture(&project);
+    fs::create_dir_all(top.join("shared")).unwrap();
+    fs::rename(&library, top.join("shared/clients")).unwrap();
+    std::os::unix::fs::symlink("../shared/clients", &library).unwrap();
+    let before = listing(&folder);
+    let mut with_coverage = request("stock", &folder, "go", true);
+    with_coverage.library = Some(ProjectLibrary {
+        project: project.clone(),
+        folder: fs::canonicalize(&library).unwrap(),
+    });
+    let built = build(Host::current().unwrap(), &with_coverage, &top.join("check"))
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{}", e.tail));
+    assert_program(&built);
+    assert_same(&before, &folder);
+
+    // The worker is a link to a folder out of the project: its canonical
+    // folder has no place in the project, and the error says so.
+    fs::rename(&folder, top.join("stock")).unwrap();
+    std::os::unix::fs::symlink("../../stock", &folder).unwrap();
+    let mut outside = with_coverage.clone();
+    outside.folder = fs::canonicalize(&folder).unwrap();
+    let error = build(
+        Host::current().unwrap(),
+        &outside,
+        &top.join("check-outside"),
+    )
+    .await
+    .expect_err("the replace does not resolve");
+    assert_eq!(error.kind, BuildErrorKind::Failed);
+    assert!(
+        error.message.ends_with(&format!(
+            "The copy for the coverage cannot keep the place of {} in the project {}: a relative `replace` to `worker-clients/go` does not resolve in it.",
+            top.join("stock").display(),
+            project.display()
+        )),
+        "{}",
+        error.message
+    );
 }
 
 fn git_status(folder: &Path) -> String {

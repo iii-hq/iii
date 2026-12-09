@@ -27,7 +27,7 @@ use iii_sandbox_contract::NetworkMode;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
-use super::build::{self, Host};
+use super::build::{self, Host, ProjectLibrary};
 use super::clients::{self, Library};
 use super::error::FxError;
 use super::json::{Json, py_str};
@@ -215,10 +215,10 @@ async fn check_in(
             Some(binary) => Worker::package(member, binary),
             None => {
                 progress.working(&member.name, "building").await;
-                let library = target
-                    .library
-                    .as_ref()
-                    .map(|library| library.folder.clone());
+                let library = target.library.as_ref().map(|library| ProjectLibrary {
+                    project: library.base.clone(),
+                    folder: library.folder.clone(),
+                });
                 let built = build_member(host, member, is_target, library, scratch.dir()).await;
                 let built = match built {
                     Ok(built) => built,
@@ -307,13 +307,13 @@ async fn save_logs(stack: &Stack, vms: &[Vm], logs: &Path) {
     let _ = std::fs::copy(stack.adapter_log(), logs.join("adapter.log"));
 }
 
-/// What the build of a path:// worker gives. `library`: the folder
-/// `worker-clients` of the project, when it is there.
+/// What the build of a path:// worker gives. `library`: the library of the
+/// project, when it is there.
 async fn build_member(
     host: Host,
     member: &Member,
     is_target: bool,
-    library: Option<PathBuf>,
+    library: Option<ProjectLibrary>,
     temp: &Path,
 ) -> Result<build::Built, FxError> {
     let folder = member
