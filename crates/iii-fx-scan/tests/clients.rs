@@ -234,6 +234,76 @@ fn javascript_a_key_in_brackets_is_a_string_with_its_escapes() {
     );
 }
 
+#[test]
+fn javascript_a_local_name_hides_the_import_in_its_scope() {
+    let folder = worker(
+        "js-shadow",
+        &[(
+            "worker.ts",
+            "import { state, withClient } from 'worker-clients'\n\
+             function f(state) { return state.set({}) }\n\
+             function g({ state }, [other = state]) { return state.set({}) }\n\
+             const h = (state) => state.set({})\n\
+             const i = state => state.set({})\n\
+             function j() { try { } catch (state) { state.set({}) } }\n\
+             function k() { for (const state of all) state.set({}) }\n\
+             function l() { if (x) { var state = 1 } return state.set({}) }\n\
+             function m(withClient) { return withClient(c).state.set({}) }\n\
+             function n() { const { a: state } = x; return state.set({}) }\n\
+             function o() { function state() {} return state.set({}) }\n\
+             function p(...state) { return state.set({}) }\n\
+             function q(input: { state: string }) { return state.set({}) }\n\
+             function r() { { let state = 1 } return state.set({}) }\n\
+             function s(other = state) { return state.set({}) }\n\
+             function u([other = state]) { return state.set({}) }\n\
+             await state.set({})\n\
+             await withClient(c).state.set({})\n",
+        )],
+    );
+    let found = scan(&folder, Some(&javascript())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(13, "state::set", "state.set"),
+            row(14, "state::set", "state.set"),
+            row(15, "state::set", "state.set"),
+            row(16, "state::set", "state.set"),
+            row(17, "state::set", "state.set"),
+            row(18, "state::set", "withClient(c).state.set"),
+        ]
+    );
+}
+
+/// A local object with the name of an import is not the library: its
+/// `set` is the local function, and the handler reaches it.
+#[test]
+fn javascript_a_shadowed_call_reaches_the_local_function() {
+    let folder = worker(
+        "js-shadow-reach",
+        &[(
+            "worker.ts",
+            "import { state } from 'worker-clients'\n\
+             function set(input) {\n\
+             \x20 return iii.call({ function_id: 'audit::log', payload: input })\n\
+             }\n\
+             iii.registerFunction('orders::save', async (input) => {\n\
+             \x20 const state = { set }\n\
+             \x20 return state.set(input)\n\
+             })\n",
+        )],
+    );
+    let found = scan(&folder, Some(&javascript())).expect("the scan");
+    let owners: Vec<(Option<String>, Vec<String>)> = found
+        .calls
+        .iter()
+        .map(|call| (call.target.clone(), call.functions.clone()))
+        .collect();
+    assert_eq!(
+        owners,
+        [(Some("audit::log".into()), vec!["orders::save".into()])]
+    );
+}
+
 // ---------------------------------------------------------------- Python
 
 fn python() -> Bindings {
@@ -557,6 +627,49 @@ fn rust_names_that_are_not_generated_calls_give_nothing() {
     assert_eq!(bound(&found), []);
 }
 
+#[test]
+fn rust_a_local_name_hides_a_function_of_a_use() {
+    let folder = worker(
+        "rs-shadow",
+        &[(
+            "src/main.rs",
+            "use worker_clients::state::set;\n\
+             use worker_clients::{state, with_client};\n\
+             async fn a(set: Setter) { set(input).await; }\n\
+             async fn b() {\n\
+             \x20   let set = |x| x;\n\
+             \x20   set(input).await;\n\
+             }\n\
+             async fn c() {\n\
+             \x20   set(input).await;\n\
+             \x20   let set = 1;\n\
+             }\n\
+             async fn d() { let f = |set| set(input); }\n\
+             async fn e() { if let Some(set) = x { set(input).await; } }\n\
+             async fn f() { match x { Some(set) => set(input), _ => {} } }\n\
+             async fn g() { for set in all { set(input).await; } }\n\
+             async fn h() { fn set() {} set(input).await; }\n\
+             async fn i() { let S { set, .. } = x; set(input).await; }\n\
+             async fn j(with_client: F) { with_client(&c).state().set(input).await; }\n\
+             async fn k() { let state = 1; state::set(input).await; }\n\
+             async fn l() { match x { Some(a) if set => set(input).await, _ => {} } }\n\
+             async fn m() { { let set = 1; } set(input).await; }\n\
+             async fn n() { with_client(&c).state().set(input).await; }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&rust())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(9, "state::set", "set"),
+            row(19, "state::set", "state::set"),
+            row(20, "state::set", "set"),
+            row(21, "state::set", "set"),
+            row(22, "state::set", "with_client(&c).state().set"),
+        ]
+    );
+}
+
 // ---------------------------------------------------------------- Go
 
 fn go() -> Bindings {
@@ -703,4 +816,122 @@ fn go_names_that_are_not_generated_calls_give_nothing() {
     );
     let found = scan(&folder, Some(&go())).expect("the scan");
     assert_eq!(bound(&found), []);
+}
+
+#[test]
+fn go_a_local_name_hides_the_package_in_its_scope() {
+    let folder = worker(
+        "go-shadow",
+        &[(
+            "main.go",
+            "package main\n\
+             import \"worker-clients/state\"\n\
+             func a(state *Local) { state.Set(ctx, input) }\n\
+             func (state *Local) b() { state.Set(ctx, input) }\n\
+             func c() (state *Local) { state.Set(ctx, input); return }\n\
+             func d() {\n\
+             \tstate := Local{}\n\
+             \tstate.Set(ctx, input)\n\
+             }\n\
+             func e() {\n\
+             \tvar state Local\n\
+             \tstate.Set(ctx, input)\n\
+             }\n\
+             func f() { for _, state := range all { state.Set(ctx, input) } }\n\
+             func g() { if state, ok := x(); ok { state.Set(ctx, input) } }\n\
+             func h() { for state := 0; ; { state.Set(ctx, input) } }\n\
+             func i() { switch state := x.(type) { default: state.Set(ctx, input) } }\n\
+             func j() { f := func(state Local) { state.Set(ctx, input) }; f() }\n\
+             func k() { state.With(c).Set(ctx, input); state := 1; _ = state }\n\
+             func l() { if x { state := 1; _ = state }; state.Set(ctx, input) }\n\
+             func m() { for _, state = range all { state.Set(ctx, input) } }\n\
+             func n() { state.Set(ctx, input) }\n\
+             func o(state *Local) { state.With(c).Set(ctx, input) }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&go())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(19, "state::set", "state.With(c).Set"),
+            row(20, "state::set", "state.Set"),
+            row(21, "state::set", "state.Set"),
+            row(22, "state::set", "state.Set"),
+        ]
+    );
+}
+
+/// A local value with the name of a package is not the library: its
+/// method `Set` is the local one, and the handler reaches it.
+#[test]
+fn go_a_shadowed_call_reaches_the_local_method() {
+    let folder = worker(
+        "go-shadow-reach",
+        &[(
+            "main.go",
+            "package main\n\
+             import \"worker-clients/state\"\n\
+             type Local struct{}\n\
+             func (l *Local) Set(ctx context.Context, input any) error {\n\
+             \t_, err := client.III.Call(ctx, iii.CallRequest{FunctionID: \"audit::log\", Payload: input})\n\
+             \treturn err\n\
+             }\n\
+             func main() {\n\
+             \tclient.III.RegisterFunction(\"orders::save\", func(ctx context.Context, data json.RawMessage) (any, error) {\n\
+             \t\tstate := &Local{}\n\
+             \t\treturn nil, state.Set(ctx, data)\n\
+             \t})\n\
+             \tclient.III.RegisterFunction(\"orders::keep\", func(ctx context.Context, data json.RawMessage) (any, error) {\n\
+             \t\treturn nil, state.Set(ctx, data)\n\
+             \t})\n\
+             }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&go())).expect("the scan");
+    let owners: Vec<(Option<String>, Vec<String>)> = found
+        .calls
+        .iter()
+        .map(|call| (call.target.clone(), call.functions.clone()))
+        .collect();
+    assert_eq!(
+        owners,
+        [
+            (Some("audit::log".into()), vec!["orders::save".into()]),
+            (Some("state::set".into()), vec!["orders::keep".into()]),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------- The demo module
+
+/// The demo module `workers` has the same rule as the library.
+#[test]
+fn a_local_name_hides_the_demo_module_too() {
+    let bindings = names(&[
+        (&["notes", "save"], "notes::save"),
+        (&["Audit", "Log"], "audit::log"),
+    ]);
+    let js = worker(
+        "demo-shadow-js",
+        &[(
+            "worker.ts",
+            "import { notes } from './workers.ts'\n\
+             function f(notes) { return notes.save({}) }\n\
+             await notes.save({})\n",
+        )],
+    );
+    let found = scan(&js, Some(&bindings)).expect("the scan");
+    assert_eq!(bound(&found), [row(3, "notes::save", "notes.save")]);
+    let go = worker(
+        "demo-shadow-go",
+        &[(
+            "main.go",
+            "package main\n\
+             import \"stock/workers\"\n\
+             func f(workers *Local) { workers.Audit.Log(ctx, input) }\n\
+             func g() { workers.Audit.Log(ctx, input) }\n",
+        )],
+    );
+    let found = scan(&go, Some(&bindings)).expect("the scan");
+    assert_eq!(bound(&found), [row(4, "audit::log", "workers.Audit.Log")]);
 }

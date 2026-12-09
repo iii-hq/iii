@@ -147,6 +147,10 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if node.kind() != "call_expression" {
             continue;
         }
+        // A local name hides the package: `func f(state *Local) { state.Set(..) }`.
+        if head(node).is_some_and(|head| shadowed(head, &head.text())) {
+            continue;
+        }
         if let Some(id) = demo_call(node, bindings, &packages, dot)
             .or_else(|| library_call(node, &library, &library_dot))
         {
@@ -154,6 +158,86 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         }
     }
     out
+}
+
+/// The name that a chain of calls and selectors starts at: `state` in
+/// `state.With(c).Set(..)`.
+fn head(call: N) -> Option<N> {
+    let mut part = call.field("function");
+    while let Some(p) = part {
+        part = match p.kind() {
+            "identifier" => return Some(p),
+            "selector_expression" => p.field("operand"),
+            "call_expression" => p.field("function"),
+            _ => return None,
+        };
+    }
+    None
+}
+
+/// A scope around `node` declares `name` before it: a parameter, a
+/// receiver, a named result, `:=`, `var`, `const`, a variable of `for`,
+/// `range`, `select` or a type switch.
+fn shadowed(node: N, name: &str) -> bool {
+    let at = node.start();
+    let mut part = node.parent();
+    while let Some(scope) = part {
+        let mut local = Vec::new();
+        if scope.is(&["function_declaration", "method_declaration", "func_literal"]) {
+            for list in ["receiver", "parameters", "result"] {
+                let list = scope.field(list).filter(|l| l.kind() == "parameter_list");
+                for parameter in list.map(|l| l.named()).unwrap_or_default() {
+                    local.extend(parameter.fields("name").into_iter().map(N::text));
+                }
+            }
+        }
+        if scope.kind() == "type_switch_statement" {
+            identifiers(scope.field("alias"), &mut local);
+        }
+        for child in scope.named() {
+            if child.end() <= at {
+                declared(child, &mut local);
+            }
+        }
+        if local.iter().any(|declared| declared == name) {
+            return true;
+        }
+        part = scope.parent();
+    }
+    false
+}
+
+/// The names that a statement declares in its block.
+fn declared(node: N, out: &mut Vec<String>) {
+    let defines = || node.children().iter().any(|c| c.kind() == ":=");
+    match node.kind() {
+        "short_var_declaration" => identifiers(node.field("left"), out),
+        "range_clause" | "receive_statement" if defines() => identifiers(node.field("left"), out),
+        "for_clause" => {
+            if let Some(initializer) = node.field("initializer") {
+                declared(initializer, out);
+            }
+        }
+        "var_declaration" | "const_declaration" | "var_spec_list" => {
+            for spec in node.named() {
+                if spec.is(&["var_spec", "const_spec"]) {
+                    out.extend(spec.fields("name").into_iter().map(N::text));
+                } else {
+                    declared(spec, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names of an expression list: `a, b` in `a, b := f()`.
+fn identifiers(node: Option<N>, out: &mut Vec<String>) {
+    for part in node.map(|n| n.named()).unwrap_or_default() {
+        if part.kind() == "identifier" {
+            out.push(part.text());
+        }
+    }
 }
 
 /// The name of the package of a worker in the library: the worker name in lower

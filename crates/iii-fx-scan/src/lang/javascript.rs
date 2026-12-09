@@ -151,7 +151,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
             // The chain starts at a call. `withClient(other)` gives the bindings with one client.
             let (maker, made) = chain(p.field("function"));
             let known = maker
-                .filter(|m| m.kind() == "identifier")
+                .filter(|m| m.kind() == "identifier" && !shadowed(*m, &m.text()))
                 .and_then(|m| names.get(&m.text()));
             if let Some(known) = known {
                 let path: Vec<String> = known.iter().chain(&made).cloned().collect();
@@ -172,12 +172,106 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         let Some(prefix) = names.get(&start.text()) else {
             continue;
         };
+        if shadowed(start, &start.text()) {
+            continue;
+        }
         let path: Vec<String> = prefix.iter().chain(&members).cloned().collect();
         if let Some(id) = bound(bindings, &path) {
             out.push((node, id));
         }
     }
     out
+}
+
+/// The nodes of a function: their parameters and their `var` names are theirs.
+const FUNCTIONS: [&str; 7] = [
+    "function_declaration",
+    "function_expression",
+    "function",
+    "generator_function_declaration",
+    "generator_function",
+    "arrow_function",
+    "method_definition",
+];
+
+/// A scope around `node` declares `name` again: a parameter, a `let`,
+/// `const`, `var`, function or class, a `catch` parameter, a variable of
+/// `for`. The top level is the import's own scope.
+fn shadowed(node: N, name: &str) -> bool {
+    let mut part = node.parent();
+    while let Some(scope) = part.filter(|p| p.kind() != "program") {
+        let mut local = Vec::new();
+        for child in scope.named() {
+            declared(child, &mut local);
+        }
+        if scope.is(&FUNCTIONS) {
+            pattern_names(scope.field("parameters"), &mut local);
+            pattern_names(scope.field("parameter"), &mut local);
+            // `var` belongs to the function, in any block of it.
+            let mut todo: Vec<N> = scope.field("body").into_iter().collect();
+            while let Some(n) = todo.pop() {
+                if n.kind() == "variable_declaration" {
+                    declared(n, &mut local);
+                }
+                if !n.is(&FUNCTIONS) && n.kind() != "class_body" {
+                    todo.extend(n.named());
+                }
+            }
+        }
+        match scope.kind() {
+            "catch_clause" => pattern_names(scope.field("parameter"), &mut local),
+            "for_in_statement" if scope.field("kind").is_some() => {
+                pattern_names(scope.field("left"), &mut local);
+            }
+            _ => {}
+        }
+        if local.iter().any(|declared| declared == name) {
+            return true;
+        }
+        part = scope.parent();
+    }
+    false
+}
+
+/// The names that a statement declares in its block.
+fn declared(node: N, out: &mut Vec<String>) {
+    match node.kind() {
+        "lexical_declaration" | "variable_declaration" => {
+            for declarator in node.named() {
+                if declarator.kind() == "variable_declarator" {
+                    pattern_names(declarator.field("name"), out);
+                }
+            }
+        }
+        "function_declaration" | "generator_function_declaration" | "class_declaration" => {
+            out.push(text(node.field("name")));
+        }
+        _ => {}
+    }
+}
+
+/// The names that a parameter list or a pattern binds: `a`, `{ a, b: c }`,
+/// `[a, ...b]`, `a = 1`. Not a key, a default value or a type.
+fn pattern_names(node: Option<N>, out: &mut Vec<String>) {
+    let Some(node) = node else {
+        return;
+    };
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => out.push(node.text()),
+        "assignment_pattern" | "object_assignment_pattern" => {
+            pattern_names(node.field("left"), out);
+        }
+        "required_parameter" | "optional_parameter" => {
+            pattern_names(node.field("pattern").or(node.field("name")), out);
+        }
+        "pair_pattern" => pattern_names(node.field("value"), out),
+        "formal_parameters" | "object_pattern" | "array_pattern" | "rest_pattern" => {
+            for part in node.named() {
+                pattern_names(Some(part), out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The names of a chain of members, and the node it starts at: `a.b['c']` is

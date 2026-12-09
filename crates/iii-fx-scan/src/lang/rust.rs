@@ -472,6 +472,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
             let with_client = vec!["with_client".to_string()];
             let starts = value.is_some_and(|v| {
                 v.is(&["identifier", "scoped_identifier"])
+                    && !shadowed(v)
                     && paths_of(v).contains(&Some(with_client.clone()))
             });
             if starts && let Some(id) = bound(bindings, &methods) {
@@ -479,7 +480,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
             }
             continue;
         }
-        if !function.is(&["identifier", "scoped_identifier"]) {
+        if !function.is(&["identifier", "scoped_identifier"]) || shadowed(function) {
             continue;
         }
         for path in paths_of(function).into_iter().flatten() {
@@ -490,6 +491,96 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         }
     }
     out
+}
+
+/// A local name hides a function of a `use`: `set(x)` is not the library's
+/// in `|set| set(x)`, or after `let set = ..;`. A path (`state::set`) is not a
+/// local value, so a local name does not hide it.
+fn shadowed(function: N) -> bool {
+    if function.kind() != "identifier" {
+        return false;
+    }
+    let name = function.text();
+    let at = function.start();
+    let mut part = function.parent();
+    while let Some(scope) = part {
+        let mut local = Vec::new();
+        match scope.kind() {
+            "function_item" => {
+                for parameter in scope
+                    .field("parameters")
+                    .map(|p| p.named())
+                    .unwrap_or_default()
+                {
+                    pattern_names(parameter.field("pattern"), &mut local);
+                }
+            }
+            "closure_expression" => pattern_names(scope.field("parameters"), &mut local),
+            "for_expression" => pattern_names(scope.field("pattern"), &mut local),
+            "match_arm" => pattern_names(scope.field("pattern"), &mut local),
+            "if_expression" | "while_expression" => {
+                let mut todo: Vec<N> = scope.field("condition").into_iter().collect();
+                while let Some(n) = todo.pop() {
+                    match n.kind() {
+                        "let_condition" => pattern_names(n.field("pattern"), &mut local),
+                        "let_chain" => todo.extend(n.named()),
+                        _ => {}
+                    }
+                }
+            }
+            "block" => {
+                for statement in scope.named() {
+                    match statement.kind() {
+                        "let_declaration" if statement.end() <= at => {
+                            pattern_names(statement.field("pattern"), &mut local);
+                        }
+                        // A function of a block is its name in all of the block.
+                        "function_item" => local.push(text(statement.field("name"))),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if local.contains(&name) {
+            return true;
+        }
+        part = scope.parent();
+    }
+    false
+}
+
+/// The names that a pattern binds: `a`, `(a, b)`, `Some(a)`, `S { a, b: c }`,
+/// `ref mut a`, `a @ 1..=9`, the parameters of a closure.
+fn pattern_names(node: Option<N>, out: &mut Vec<String>) {
+    let Some(node) = node else {
+        return;
+    };
+    match node.kind() {
+        "identifier" | "shorthand_field_identifier" => out.push(node.text()),
+        "field_pattern" => match node.field("pattern") {
+            Some(pattern) => pattern_names(Some(pattern), out),
+            None => pattern_names(node.field("name"), out),
+        },
+        "parameter" => pattern_names(node.field("pattern"), out),
+        // Not the path of `Some(a)`, or the guard of a match arm.
+        "tuple_struct_pattern" | "match_pattern" => {
+            let skip = node.field("type").or(node.field("condition"));
+            for part in node.named() {
+                if !skip.is_some_and(|skip| skip.same(part)) {
+                    pattern_names(Some(part), out);
+                }
+            }
+        }
+        "closure_parameters" | "tuple_pattern" | "slice_pattern" | "struct_pattern"
+        | "captured_pattern" | "mut_pattern" | "ref_pattern" | "reference_pattern"
+        | "or_pattern" => {
+            for part in node.named() {
+                pattern_names(Some(part), out);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
