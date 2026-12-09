@@ -188,8 +188,8 @@ A schema without `type` and with `properties` is an object; with `items`, an arr
 `description` of a schema is the comment of its type.
 
 A `$ref` expands again at each use. The schemas of one worker expand to at most 100000 types and 4
-MiB of property names, comments (the comment of a whole schema too), and literals; more fails with
-`FX_BAD_REQUEST` before the first write.
+MiB of property names, comments (the comment of a whole schema too), literals, and `$ref` texts
+(each `$ref` once); more fails with `FX_BAD_REQUEST` before the first write.
 
 ### The comment of a call
 
@@ -282,9 +282,14 @@ Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is 
 
 - Each `::` part is a Python name, as in Rust, with the keywords of Python. The first part is the
   module (a file); each other part but the last is a namespace (`http.webhook_listener.status`).
+- The module name is in NFKC, as Python reads an import: `ｓｔａｔｅ::get` is in `state.py`, and the
+  call keeps the function id `ｓｔａｔｅ::get`.
 - A name must be a Python name (XID). A module cannot be `client` or `with_client`, or a name that
-  Windows does not give a file. Two names of one namespace that are one name in NFKC fail with
-  `FX_BAD_REQUEST`, `<call>_async` included: `set` and `set-async` are a clash.
+  Windows does not give a file. Two modules of a worker that are one name in NFKC and lower case, or
+  two names of one namespace that are one name in NFKC, fail with `FX_BAD_REQUEST`, `<call>_async`
+  included: `set` and `set-async` are a clash.
+- The class of a namespace is its Pascal case name and `Calls` (`ABCalls` for `shop.a_b`). Two
+  namespaces with one class name (`shop.a_b` and `shop.a.b`) get a number: `ABCalls2`.
 - A module with a call named as a builtin of its types (`list`, `dict`, `str`, `int`, `float`,
   `bool`) reads that builtin as `_<name>` (`from builtins import list as _list`).
 - A `TypedDict` is a class when each key is an ASCII Python name that is not a keyword, does not
@@ -318,6 +323,8 @@ Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is 
   not a letter or a digit left out. It must start with a letter, and not be a Go keyword, `main`,
   `internal`, `vendor`, or `testdata`. A key that ends with `.` or that Windows does not give a
   folder fails with `FX_BAD_REQUEST`.
+- Two containers with one package name (`foo-bar` and `foobar`) fail with `FX_BAD_REQUEST`, a kept
+  package included.
 - The call name is the parts after the first, each in Pascal case, joined; for an id with one part,
   that part. It must start with an upper case letter.
 - The names of a package (calls, `Calls`, `With`, and the types) must differ: `a::b-c::d` and
@@ -327,19 +334,20 @@ Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is 
 
 ## Types of the Rust, Python, and Go libraries
 
-| JSON Schema                              | Rust                                 | Python                             | Go                                      |
-| ---------------------------------------- | ------------------------------------ | ---------------------------------- | --------------------------------------- |
-| No schema, `true`, `{}`, `false`         | `serde_json::Value`                  | `Any`                              | `any`                                   |
-| `string`, `integer`, `number`, `boolean` | `String`, `i64`, `f64`, `bool`       | `str`, `int`, `float`, `bool`      | `string`, `int64`, `float64`, `bool`    |
-| `null`                                   | `()`                                 | `None`                             | `any`                                   |
-| A type or `null`                         | `Option<T>`                          | `T \| None`                        | `*T`, or `T` when it has `nil`          |
-| A union of other types                   | `serde_json::Value`                  | `A \| B`                           | `any`                                   |
-| `const`, `enum` values of one base       | The base type                        | `Literal[...]` (a float: its base) | The base type                           |
-| `allOf` of objects                       | One struct with all the keys         | One `TypedDict`                    | One struct                              |
-| An object with `properties`              | A struct (serde, `rename` for a key) | A `TypedDict`                      | A struct (`json` tags)                  |
-| A key out of `required`                  | `Option<T>`, left out when `None`    | `NotRequired[T]`                   | `omitempty`, a pointer for a value type |
-| An object with no `properties`           | `BTreeMap<String, T>`                | `dict[str, T]`                     | `map[string]T`                          |
-| `array`                                  | `Vec<T>`                             | `list[T]`                          | `[]T`                                   |
+| JSON Schema                              | Rust                                 | Python                             | Go                                                               |
+| ---------------------------------------- | ------------------------------------ | ---------------------------------- | ---------------------------------------------------------------- |
+| No schema, `true`, `{}`, `false`         | `serde_json::Value`                  | `Any`                              | `any`                                                            |
+| `string`, `integer`, `number`, `boolean` | `String`, `i64`, `f64`, `bool`       | `str`, `int`, `float`, `bool`      | `string`, `int64`, `float64`, `bool`                             |
+| `null`                                   | `()`                                 | `None`                             | `any`                                                            |
+| A type or `null`                         | `Option<T>`                          | `T \| None`                        | `*T`, or `T` when it has `nil`                                   |
+| A union of other types                   | `serde_json::Value`                  | `A \| B`                           | `any`                                                            |
+| `const`, `enum` values of one base       | The base type                        | `Literal[...]` (a float: its base) | The base type                                                    |
+| `allOf` of objects                       | One struct with all the keys         | One `TypedDict`                    | One struct                                                       |
+| An object with `properties`              | A struct (serde, `rename` for a key) | A `TypedDict`                      | A struct (`json` tags)                                           |
+| A key out of `required`                  | `Option<T>`, left out when `None`    | `NotRequired[T]`                   | `omitempty`, a pointer for a value type                          |
+| An `array` or a map out of `required`    | `Option<T>`                          | `NotRequired[T]`                   | `*[]T`, `*map[string]T`: `nil` is left out, an empty one is sent |
+| An object with no `properties`           | `BTreeMap<String, T>`                | `dict[str, T]`                     | `map[string]T`                                                   |
+| `array`                                  | `Vec<T>`                             | `list[T]`                          | `[]T`                                                            |
 
 - An object is a named type, from its place: `SetInput`; the object at key `applied` of
   `StatusOutput` is `StatusOutputApplied`; an array item adds `Item`, a map value `Value`. A name
@@ -355,11 +363,11 @@ Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is 
 
 ## SDK version
 
-| Target   | The SDK of the library                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rust`   | The `iii-sdk` dependency of the Rust `path://` workers (by key or by `package = "iii-sdk"`, `workspace = true` read from the workspace): its `version`, `path`, `git`, `branch`, `tag`, `rev`, `registry`. A `path` is from the library folder. Two workers with two requirements fail with `FX_BAD_REQUEST`: Cargo would build two copies of the SDK, and the library would find no client. No Rust worker with `iii-sdk`: the version of this iii. |
-| `go`     | The version of `github.com/iii-hq/iii/sdk/packages/go/iii` in the `require` of the `go.mod` of the Go `path://` workers. Two versions fail with `FX_BAD_REQUEST`. None: `v` and the version of this iii.                                                                                                                                                                                                                                             |
-| `python` | `iii-sdk>=` the version of this iii, in PEP 440 (`0.28.0rc2`).                                                                                                                                                                                                                                                                                                                                                                                       |
+| Target   | The SDK of the library                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rust`   | The `iii-sdk` dependency of the Rust `path://` workers, in `[dependencies]` and in each `[target.<cfg>.dependencies]` (by key or by `package = "iii-sdk"`; a `workspace = true` entry is read from `[workspace.dependencies]` first, so `iii = { workspace = true }` can be the SDK): its `version`, `path`, `git`, `branch`, `tag`, `rev`, `registry`. A `path` is from the library folder. Two requirements, of two workers or of two tables of one worker, fail with `FX_BAD_REQUEST`: Cargo would build two copies of the SDK, and the library would find no client. No Rust worker with `iii-sdk`: the version of this iii. |
+| `go`     | The version of `github.com/iii-hq/iii/sdk/packages/go/iii` in the `require` of the `go.mod` of the Go `path://` workers. Two versions fail with `FX_BAD_REQUEST`. None: `v` and the version of this iii.                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `python` | `iii-sdk>=` the version of this iii, in PEP 440 (`0.28.0rc2`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ## The header
 
@@ -406,8 +414,8 @@ first key. The scan of `fx::check` skips a file that starts with `// iii:generat
 | `FX_BAD_REQUEST`     | An `interface.json` is not a JSON object with a `functions` list.                                                              |
 | `FX_BAD_REQUEST`     | The first name of a function id is not a JavaScript name, or it is reserved.                                                   |
 | `FX_BAD_REQUEST`     | A name is not a name of the language, or it is reserved; a Rust or Python function id has one part; a Go call is not exported. |
-| `FX_BAD_REQUEST`     | A container has no Go package name (see [The Go library](#the-go-library)).                                                    |
-| `FX_BAD_REQUEST`     | Two Rust or Go workers take two SDK requirements.                                                                              |
+| `FX_BAD_REQUEST`     | A container has no Go package name, or two containers have one (see [The Go library](#the-go-library)).                        |
+| `FX_BAD_REQUEST`     | Two Rust or Go workers, or two tables of one Rust worker, take two SDK requirements.                                           |
 | `FX_BAD_REQUEST`     | A function id has more than 32 `::` parts.                                                                                     |
 | `FX_BAD_REQUEST`     | Two functions give one call name or one type name; two workers give one export name or module, a kept worker file included.    |
 | `FX_BAD_REQUEST`     | A worker that the call keeps has a missing file, or a file without `// iii:generated`.                                         |
