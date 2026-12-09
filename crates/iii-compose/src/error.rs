@@ -334,6 +334,17 @@ pub enum ComposeError {
         message: String,
     },
 
+    /// The registry's own answer that no build of the version asked for runs on the engine it
+    /// was asked for (`409 incompatible_engine`): reported as [`Self::PackageNotResolved`] is,
+    /// and told apart from every other refusal by the engine update.
+    #[error("container '{container}': no version of '{name}' satisfies '{range}'. {message}")]
+    PackageEngineIncompatible {
+        container: String,
+        name: String,
+        range: String,
+        message: String,
+    },
+
     /// The registry answered with a name or version compose will not put in a
     /// path. Everything installed lands in a directory built from these, so a
     /// value carrying a separator or `..` writes outside the cache.
@@ -775,6 +786,63 @@ pub enum ComposeError {
          file=<PATH> to name one"
     )]
     ComposeFileAmbiguous { loaded: String },
+
+    /// `compose::engine-update` on a daemon that cannot replace and restart its engine: the
+    /// sentence says why, and what to do instead.
+    #[error("{reason}")]
+    EngineNotManaged { reason: String },
+
+    #[error("iii {version} is already running")]
+    EngineUpToDate { version: String },
+
+    #[error("iii has no release {version}")]
+    EngineVersionNotFound { version: String },
+
+    /// The release could not be looked up, or has no build or checksum for this machine.
+    #[error("{reason}")]
+    EngineReleaseUnavailable { reason: String },
+
+    #[error(
+        "iii {version} can't be installed from here: it predates self-update, which came with \
+         iii {minimum}. Update iii by hand"
+    )]
+    EngineVersionUnsupported { version: String, minimum: String },
+
+    /// A project's mutation lock is held, so an engine update cannot take it: names what holds
+    /// it when that is known.
+    #[error("{}", mutation_in_progress(.path, .holder.as_ref()))]
+    MutationInProgress {
+        path: PathBuf,
+        holder: Option<MutationHolder>,
+    },
+
+    /// An engine update runs in this daemon: names its operation once it has one.
+    #[error(
+        "an engine update is running{}; try again once it finished",
+        named_operation(.operation_id.as_deref())
+    )]
+    EngineUpdateRunning { operation_id: Option<String> },
+
+    /// Another daemon, still running, is in the middle of this project's engine update.
+    #[error(
+        "iii process {pid} is updating this project's engine (operation {operation_id}); wait \
+         for it to finish, or stop that process first"
+    )]
+    EngineUpdateInProgress { pid: u32, operation_id: String },
+
+    /// An engine update that stopped before it restarted anything.
+    #[error("{reason}")]
+    EngineUpdateFailed { reason: String },
+
+    /// Workers named for an engine update that it does not move: it never moves one back, nor
+    /// one the target does not run or that it cannot tell about.
+    #[error(
+        "the engine update does not move {}: {}. It moves a worker only forward, to a version \
+         that runs on the new engine; to move one back, use compose::update",
+        if refused.len() == 1 { "this worker" } else { "these workers" },
+        refused.join("; ")
+    )]
+    EngineUpdateWorkersRefused { refused: Vec<String> },
 }
 
 impl ComposeError {
@@ -835,7 +903,9 @@ impl ComposeError {
             Self::MissingWorkerDirectory { .. } => "MISSING_WORKER_DIRECTORY",
             Self::MissingEnvFile { .. } => "MISSING_ENV_FILE",
             Self::RegistryUnreachable { .. } => "REGISTRY_UNREACHABLE",
-            Self::PackageNotResolved { .. } => "PACKAGE_NOT_RESOLVED",
+            Self::PackageNotResolved { .. } | Self::PackageEngineIncompatible { .. } => {
+                "PACKAGE_NOT_RESOLVED"
+            }
             Self::RegistryNameRefused { .. } => "REGISTRY_NAME_REFUSED",
             Self::RegistryAuthFailed { .. } => "REGISTRY_AUTH_FAILED",
             Self::RegistryCredentialsInvalid { .. } => "REGISTRY_CREDENTIALS_INVALID",
@@ -892,15 +962,102 @@ impl ComposeError {
             Self::StateDirUnavailable => "STATE_DIR_UNAVAILABLE",
             Self::NoComposeFileHere { .. } => "NO_COMPOSE_FILE",
             Self::ComposeFileAmbiguous { .. } => "COMPOSE_FILE_AMBIGUOUS",
+            Self::EngineNotManaged { .. } => "ENGINE_NOT_MANAGED",
+            Self::EngineUpToDate { .. } => "ENGINE_UP_TO_DATE",
+            Self::EngineVersionNotFound { .. } => "ENGINE_VERSION_NOT_FOUND",
+            Self::EngineReleaseUnavailable { .. } => "ENGINE_RELEASE_UNAVAILABLE",
+            Self::EngineVersionUnsupported { .. } => "ENGINE_VERSION_UNSUPPORTED",
+            Self::MutationInProgress { .. } => "MUTATION_IN_PROGRESS",
+            Self::EngineUpdateRunning { .. } | Self::EngineUpdateInProgress { .. } => {
+                "ENGINE_UPDATE_RUNNING"
+            }
+            Self::EngineUpdateFailed { .. } => "ENGINE_UPDATE_FAILED",
+            Self::EngineUpdateWorkersRefused { .. } => "INVALID_WORKER_SPEC",
         }
     }
 }
 
 pub type Result<T> = std::result::Result<T, ComposeError>;
 
+/// What holds a project's mutation lock, as a `MUTATION_IN_PROGRESS` refusal names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationHolder {
+    /// The compose function holding it, such as `compose::update`.
+    pub kind: &'static str,
+    /// Its operation, when it is one a client can follow with `compose::operation`.
+    pub operation_id: Option<String>,
+}
+
+/// ` (operation <id>)`, the form every refusal names a running operation in, or nothing.
+fn named_operation(operation_id: Option<&str>) -> String {
+    operation_id
+        .map(|id| format!(" (operation {id})"))
+        .unwrap_or_default()
+}
+
+fn mutation_in_progress(path: &std::path::Path, holder: Option<&MutationHolder>) -> String {
+    match holder {
+        Some(holder) => format!(
+            "{} is running on {}{}; try again once it finished",
+            holder.kind,
+            path.display(),
+            named_operation(holder.operation_id.as_deref())
+        ),
+        None => format!(
+            "another add, update or remove is running on {}; try again once it finished",
+            path.display()
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_refusals_name_the_running_operation_when_they_know_it() {
+        let path = PathBuf::from("/srv/demo/iii.yaml");
+        let refused = |holder| ComposeError::MutationInProgress {
+            path: path.clone(),
+            holder,
+        };
+        assert_eq!(
+            refused(None).to_string(),
+            "another add, update or remove is running on /srv/demo/iii.yaml; try again once it \
+             finished"
+        );
+        assert_eq!(
+            refused(Some(MutationHolder {
+                kind: "compose::update",
+                operation_id: Some("compose:7f1c".to_string()),
+            }))
+            .to_string(),
+            "compose::update is running on /srv/demo/iii.yaml (operation compose:7f1c); try \
+             again once it finished"
+        );
+        assert_eq!(
+            refused(Some(MutationHolder {
+                kind: "compose::restart",
+                operation_id: None,
+            }))
+            .to_string(),
+            "compose::restart is running on /srv/demo/iii.yaml; try again once it finished"
+        );
+        assert_eq!(refused(None).code(), "MUTATION_IN_PROGRESS");
+
+        let running = |operation_id: Option<&str>| ComposeError::EngineUpdateRunning {
+            operation_id: operation_id.map(str::to_string),
+        };
+        assert_eq!(
+            running(Some("compose:9a2e")).to_string(),
+            "an engine update is running (operation compose:9a2e); try again once it finished"
+        );
+        assert_eq!(
+            running(None).to_string(),
+            "an engine update is running; try again once it finished"
+        );
+        assert_eq!(running(None).code(), "ENGINE_UPDATE_RUNNING");
+    }
 
     #[test]
     fn cancellation_message_does_not_expose_the_operation_id() {

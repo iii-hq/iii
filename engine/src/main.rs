@@ -484,6 +484,12 @@ fn main() -> anyhow::Result<()> {
     if iii_compose::process::reaper::requested() {
         iii_compose::process::reaper::run();
     }
+    // Started by compose's engine update to roll back a new binary that cannot; never a CLI
+    // call either.
+    #[cfg(unix)]
+    if let Some(record) = iii_compose::engine_update::guard_requested() {
+        std::process::exit(iii_compose::engine_update::run_guard(&record));
+    }
 
     let argv: Vec<String> = std::env::args().collect();
     let cli_args = match Cli::try_parse_from(&argv) {
@@ -542,7 +548,7 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
     cli::telemetry::record_cli_usage(&cli_usage_command_path(&cli_args));
 
     if cli_args.version {
-        println!("{}", env!("CARGO_PKG_VERSION"));
+        println!("{}", iii::version::current());
         return Ok(());
     }
 
@@ -593,7 +599,8 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
                 );
             }
             cli::telemetry::install_compose_reporter();
-            iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
+            iii_compose::set_host_version(iii::version::current());
+            iii_compose::engine_update::set_release_source(cli::engine_release::GithubReleases);
             #[cfg(unix)]
             if let Ok(exe) = std::env::current_exe() {
                 iii_compose::process::reaper::set_program(exe, Vec::new());
@@ -602,7 +609,7 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
             std::process::exit(exit_code);
         }
         Some(Commands::Registry(args)) => {
-            iii_registry::set_host_version(env!("CARGO_PKG_VERSION"));
+            iii_registry::set_host_version(iii::version::current());
             let exit_code = iii_registry::cli::run(args.clone()).await;
             std::process::exit(exit_code);
         }

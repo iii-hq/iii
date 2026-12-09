@@ -36,6 +36,64 @@ type: "reference"
   is retried. An artifact already in the package cache sends none. See
   [Following an operation](/next/using-iii/compose#following-an-operation).
 
+  ## Compose updates its own engine
+
+  `compose::engine-check` tells what the latest stable `iii` release, or the one `version` names,
+  would change: whether this daemon can install it, and whether each worker runs on it, needs a
+  newer version, or has none that does. `compose::engine-update version=<v>` downloads that release,
+  checks its SHA-256, runs its `--version` and a self-test that reads the project, prepares the
+  workers that need a newer version, then replaces the `iii` binary in place and restarts the daemon
+  on it under the same process id. The operation goes on after the restart with `verifying` until
+  every worker that was `ready` before connects again, and `compose::operation` answers for it
+  across the restart: a client connects again, observes again, and reads it once. See
+  [Updating the engine](/next/using-iii/compose#updating-the-engine).
+
+  - When the new binary does not start, stops, or a worker it waits for fails or does not connect
+    within 120 seconds of the project coming up, the daemon puts the old binary,
+    `worker-compose.yaml`, and its lock back, and the operation ends `failed` with
+    `rolled back to <from>: <reason>`. A guard process, started from the saved binary before
+    anything is replaced, rolls back a new binary that dies, and stops one that hangs.
+  - A stop during the update never leaves the new binary in place: the old one, the file, and the
+    lock go back, and nothing serves again until the daemon is started once more, a second Ctrl+C
+    included. A start that a supervisor makes after such a stop ends the update and exits 0 without
+    serving. The guard starts the old daemon only when no supervisor runs it and nobody stopped it,
+    and only once two looks in a row saw it gone; `kill -9` counts as a crash. A daemon counts as
+    supervised only when it is the process systemd or launchd itself starts again, and an update
+    runs only under a supervisor that starts it again after a crash (`Restart=on-failure` or
+    `always`, `KeepAlive`), or under none.
+  - The final `results`, succeeded or failed, also list the workers the new engine verified
+    (`verified`) and those left out of the verification with why (`excluded`, each
+    `{ key, reason, detail }`, with `reason` `incompatible` or `not-ready`). The `verifying` event
+    and each worker's `ready` event count them in `current` and `total`, and name in `awaiting`
+    the workers still waited for.
+  - `ENGINE_UPDATE_RUNNING` names the running update's operation, `(operation <id>)`, so a client
+    can follow it; `MUTATION_IN_PROGRESS` names the change that holds the project, by its function
+    and, when a client can follow it, its operation.
+  - `compose::engine-check` looks the latest stable release up at most once every 10 minutes for
+    all its callers, so apps on several devices stay within GitHub's 60 unauthenticated lookups an
+    hour. `fresh: true` looks it up again now; a named `version` is always looked up.
+  - `compose::engine-update` with `workers: []` moves no worker: the engine alone.
+  - `compose::operation` with `events: true` also answers the operation's latest events (at most
+    128), so a client that was away reads what it missed; an engine update's go across its
+    restarts.
+  - When the old binary cannot be put back, the old engine runs from its saved copy, and every start
+    of the new binary at that path puts it back first, or runs the copy.
+  - A worker never moves backwards, named in `workers` or not, and one the registry cannot answer
+    for is left as it is. An older release is installed only when `version` names it.
+  - Only a daemon that started its engine updates it. A binary installed by Homebrew, Nix, or a
+    system package, in a directory the user cannot write, or replaced since the daemon started
+    answers `ENGINE_NOT_MANAGED` with the command to run instead. Releases before 0.28.0 cannot
+    finish an update, so they are refused with `ENGINE_VERSION_UNSUPPORTED`.
+  - While the update runs, other project changes, and a second daemon for the same project, are
+    refused with `ENGINE_UPDATE_RUNNING`.
+  - Under systemd, the guard runs in a scope of its own unless the unit has `KillMode=process`. When
+    it can do neither, or `systemctl` cannot answer, `compose::engine-check` says so and names the
+    unit.
+  - The engine update sends the GitHub token only to GitHub's API, never with a download. In
+    `iii update` too, when `/releases/latest` is not an `iii` release, the newest final `iii`
+    release is found across the pages of releases, drafts and pre-releases left out; past the last
+    page read, it asks for the version instead of guessing.
+
   ## `iii call` draws for its terminal
 
   - When a stream is bound, a request field marked `x-iii-terminal` gets what `iii call` knows of

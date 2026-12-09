@@ -2035,6 +2035,16 @@ async fn resolve_response(
         if status == reqwest::StatusCode::NOT_FOUND {
             push_private_hint(&mut message, name, registry, &auth);
         }
+        if status == reqwest::StatusCode::CONFLICT
+            && registry_code(&body).as_deref() == Some("incompatible_engine")
+        {
+            return Err(ComposeError::PackageEngineIncompatible {
+                container: container.to_string(),
+                name: name.to_string(),
+                range: version_range.to_string(),
+                message,
+            });
+        }
         return Err(ComposeError::PackageNotResolved {
             container: container.to_string(),
             name: name.to_string(),
@@ -2345,6 +2355,12 @@ async fn resolve(
 /// the raw body instead would put a JSON blob in the operator's terminal; a
 /// body we do not recognise falls back to it anyway, since even that beats a
 /// bare status code.
+/// The `error.code` of a registry error body, such as `incompatible_engine`.
+fn registry_code(body: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    Some(parsed.get("error")?.get("code")?.as_str()?.to_string())
+}
+
 fn registry_message(status: u16, body: &str) -> String {
     let Some(error) = serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -3833,8 +3849,9 @@ mod tests {
         .await
         .unwrap_err();
 
+        assert_eq!(error.code(), "PACKAGE_NOT_RESOLVED");
         match error {
-            ComposeError::PackageNotResolved { message, .. } => {
+            ComposeError::PackageEngineIncompatible { message, .. } => {
                 assert!(message.contains("requires iii >=0.26.0, running 0.25.0; run: iii update"));
             }
             other => panic!("unexpected error: {other:?}"),
