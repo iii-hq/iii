@@ -91,10 +91,12 @@ from .iii_types import (
 from .invocation_context import (
     ActiveInvocation,
     InvocationContext,
+    add_client,
     current_context,
     guard_exit,
     original_error,
     public_context,
+    remove_client,
     reset_context,
     run_in_thread,
     set_context,
@@ -745,6 +747,8 @@ class III:
         self._initial_connect_task = self._loop.create_task(self.connect_async())
         self._initial_connect_task.add_done_callback(self._background_done)
         self._thread.start()
+        # For `current_client()`.
+        add_client(self)
 
     def _run_on_loop(self, coro: Coroutine[Any, Any, TResult]) -> TResult:
         if threading.current_thread() is self._thread:
@@ -789,7 +793,9 @@ class III:
         Cancels any pending reconnection attempts, rejects all in-flight
         invocations with an error, closes the WebSocket connection, and
         stops the background event-loop thread.  After this call the
-        instance must not be reused.
+        instance must not be reused. The client leaves the clients of the
+        process: out of a handler, ``current_client()`` no longer gives it. A
+        handler of it that still runs (or work that has its context) keeps it.
 
         Examples:
             >>> worker = register_worker('ws://localhost:49134')
@@ -842,7 +848,9 @@ class III:
         Cancels any pending reconnection attempts, rejects all in-flight
         invocations with an error, closes the WebSocket connection, and
         stops the background event-loop thread.  After this call the
-        instance must not be reused.
+        instance must not be reused. The client leaves the clients of the
+        process: out of a handler, ``current_client()`` no longer gives it. A
+        handler of it that still runs (or work that has its context) keeps it.
 
         Examples:
             >>> worker = register_worker('ws://localhost:49134')
@@ -852,6 +860,7 @@ class III:
         await self._on_sdk_loop(self._shutdown_on_loop())
 
     async def _shutdown_on_loop(self) -> None:
+        remove_client(self)
         self._running = False
         self._remove_process_marker()
 
@@ -2045,6 +2054,7 @@ class III:
                 caller=caller,
                 activation=activation,
                 metadata=metadata,
+                client=self,
             )
         )
         try:
@@ -3417,6 +3427,7 @@ class III:
             caller=caller,
             metadata=metadata,
             local_depth=(parent.local_depth if parent is not None else 0) + 1,
+            client=self,
         )
         # Matched against the observers active when the call starts.
         local = _LocalInvocation(
@@ -4154,5 +4165,11 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
         >>> other = register_worker('ws://localhost:49134', InitOptions(worker_name='my-worker'))
     """
     client = III(resolve_engine_url(address), options)
-    client._wait_until_connected()
+    try:
+        client._wait_until_connected()
+    except BaseException:
+        # The caller gets no client to shut down: it leaves the process here.
+        # A client still connecting after the wait is returned, and stays.
+        remove_client(client)
+        raise
     return client

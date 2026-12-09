@@ -74,8 +74,8 @@ const sentHolder = ^uint64(0)
 // =====================================================================================
 
 // liveClients are the clients of this process not yet closed: a received stream that
-// is bound to none binds to the only one. Weak, so a client dropped without Close does
-// not stay in memory for it.
+// is bound to none binds to the only one, and CurrentClient gives the only one out of a
+// handler. Weak, so a client dropped without Close does not stay in memory for it.
 var liveClients struct {
 	mu  sync.Mutex
 	set map[weak.Pointer[Client]]struct{}
@@ -96,24 +96,29 @@ func removeLiveClient(c *Client) {
 	liveClients.mu.Unlock()
 }
 
-// onlyLiveClient is the only client of this process not yet closed, if there is exactly
-// one.
-func onlyLiveClient() *Client {
+// processClients are the clients of this process not yet closed.
+func processClients() []*Client {
 	liveClients.mu.Lock()
 	defer liveClients.mu.Unlock()
-	var only *Client
+	var clients []*Client
 	for p := range liveClients.set {
 		c := p.Value()
 		if c == nil {
 			delete(liveClients.set, p)
 			continue
 		}
-		if only != nil {
-			return nil
-		}
-		only = c
+		clients = append(clients, c)
 	}
-	return only
+	return clients
+}
+
+// onlyLiveClient is the only client of this process not yet closed, if there is exactly
+// one.
+func onlyLiveClient() *Client {
+	if clients := processClients(); len(clients) == 1 {
+		return clients[0]
+	}
+	return nil
 }
 
 const unboundMessage = "the stream is not bound to a client: it was received outside a handler and " +

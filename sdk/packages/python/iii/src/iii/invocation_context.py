@@ -6,6 +6,9 @@ calls (``caller``, ``observe_depth``). It lives in a
 :class:`contextvars.ContextVar`, so it follows asyncio tasks, and sync
 handlers and hooks start their thread with :func:`contextvars.copy_context`
 to carry it (with the OpenTelemetry context).
+
+The context also has the client that runs the handler: :func:`current_client`
+gives it, so code called from a handler needs no client argument.
 """
 
 from __future__ import annotations
@@ -15,7 +18,10 @@ import contextvars
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
+
+if TYPE_CHECKING:
+    from .iii import III
 
 T = TypeVar("T")
 
@@ -35,6 +41,8 @@ class ActiveInvocation:
     metadata: Any = None
     #: Local calls this one is nested in (the re-entrancy guard); 0 for a remote invocation.
     local_depth: int = 0
+    #: The client that runs the handler.
+    client: III | None = None
 
 
 @dataclass(frozen=True)
@@ -107,6 +115,63 @@ def current_invocation() -> InvocationContext | None:
         ...     return {"id": inv.invocation_id if inv else None}
     """
     return public_context(_CURRENT.get())
+
+
+#: The clients of this process: each one made and not shut down.
+_CLIENTS: list[III] = []
+_CLIENTS_LOCK = threading.Lock()
+
+
+def add_client(client: III) -> None:
+    """A client enters the clients of the process when it is made."""
+    with _CLIENTS_LOCK:
+        _CLIENTS.append(client)
+
+
+def remove_client(client: III) -> None:
+    """A client leaves the clients of the process at its shutdown."""
+    with _CLIENTS_LOCK:
+        _CLIENTS[:] = [known for known in _CLIENTS if known is not client]
+
+
+def current_client() -> III:
+    """The client of the place where the caller runs.
+
+    1. In a handler (and in a task or a sync handler's thread that has its
+       context): the client that runs it.
+    2. Out of a handler, when the process has one client: that client.
+    3. Else an error: the process has no client, or more than one and the SDK
+       does not pick one. Pass the client to the call.
+
+    A client is of the process from the time it is made until its
+    ``shutdown`` or ``shutdown_async``. The shutdown takes it out of step 2
+    only: a handler of it that still runs keeps it in step 1.
+
+    Returns:
+        The client of the handler, or the only client of the process.
+
+    Raises:
+        RuntimeError: Out of a handler, when the process has no client or more
+            than one.
+
+    Examples:
+        >>> from iii import current_client, register_worker
+        >>> worker = register_worker()
+        >>> current_client() is worker
+        True
+    """
+    ctx = _CURRENT.get()
+    if ctx is not None and ctx.client is not None:
+        return ctx.client
+    with _CLIENTS_LOCK:
+        clients = list(_CLIENTS)
+    if len(clients) == 1:
+        return clients[0]
+    if not clients:
+        raise RuntimeError("this process has no iii client: call register_worker first")
+    raise RuntimeError(
+        f"this process has {len(clients)} iii clients and no handler runs here: pass the client to the call"
+    )
 
 
 class HandlerExit(Exception):

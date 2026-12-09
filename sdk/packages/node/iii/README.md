@@ -39,6 +39,7 @@ const result = await iii.call({ function_id: 'hello::greet', payload: { name: 'w
 | Observer hooks           | `onObserverAdded`, `onObserverRemoved`, `onObservationMatch`, `onObservationDeliver` | Change what observing a function this worker hosts means       |
 | Call through an observer | `await iii.call({ observer, payload })`                                       | Run an observer's target from a deliver hook                    |
 | Current invocation       | `iii.currentInvocation()`                                                     | The invocation the running handler serves (caller, activation)  |
+| Current client           | `currentClient()`                                                             | The client of the running handler, else the only client of the process |
 
 `iii.trigger`, `TriggerAction` and `TriggerRequest` are deprecated aliases of
 `iii.call`, `CallAction` and `CallRequest`: the same function, object and type.

@@ -84,7 +84,7 @@ fn resolve_endpoint(bound: &Mutex<Option<Endpoint>>) -> Result<Endpoint, Error> 
     if let Some(endpoint) = bound.lock_or_recover().clone() {
         return Ok(endpoint);
     }
-    let client = context::current_client()
+    let client = context::handler_client()
         .or_else(IIIClient::only_live)
         .ok_or_else(|| Error::Runtime(UNBOUND.to_string()))?;
     let endpoint = Endpoint::of(&client);
@@ -765,7 +765,7 @@ impl InputStream {
                 InputStream::from_inner(InputInner::new(Some(wire.into_ref()), None))
             }
         };
-        if let Some(client) = context::current_client() {
+        if let Some(client) = context::handler_client() {
             let mut bound = stream.inner.bound.lock_or_recover();
             if bound.is_none() {
                 *bound = Some(Endpoint::of(&client));
@@ -1799,7 +1799,7 @@ impl<'de> Deserialize<'de> for OutputStream {
                 )))
             }
         };
-        if let Some(client) = context::current_client() {
+        if let Some(client) = context::handler_client() {
             let mut bound = stream.inner.bound.lock_or_recover();
             if bound.is_none() {
                 *bound = Some(Endpoint::of(&client));

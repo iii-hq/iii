@@ -1806,6 +1806,7 @@ func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunc
 		observeDepth: msg.ObserveDepth,
 		metadata:     metadata,
 		trace:        tc,
+		client:       c,
 	}
 	if msg.InvocationID != nil {
 		inv.invocationID = msg.InvocationID.String()
@@ -2014,7 +2015,9 @@ func (c *Client) handleInvocationResult(msg *InvocationResultMessage) {
 //
 // Close is idempotent and implements io.Closer; it always returns nil. Called while a
 // Shutdown runs, it cuts that Shutdown short (as http.Server.Close does) and returns
-// once it has finished.
+// once it has finished. The client leaves the clients of the process: out of a handler,
+// [CurrentClient] no longer gives it. A handler of it that still runs (or work given the
+// handler's ctx) keeps it.
 func (c *Client) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), otelShutdownTimeout)
 	defer cancel()
@@ -2034,7 +2037,8 @@ func (c *Client) Close() error {
 // everything was delivered. A [Client.Close] called meanwhile cuts it short the same
 // way, and Shutdown then returns context.Canceled. Like Close it does not send
 // unregister frames. Shutdown is idempotent: a later Shutdown returns once the first
-// shutdown has finished, or ctx.Err() if its own ctx ends first.
+// shutdown has finished, or ctx.Err() if its own ctx ends first. The client leaves the
+// clients of the process, as with Close.
 func (c *Client) Shutdown(ctx context.Context) error {
 	return c.terminate(ctx, true)
 }
@@ -2080,6 +2084,8 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 		defer stop()
 	}
 	defer close(c.shutDone)
+	// CurrentClient and stream binding no longer give this client.
+	removeLiveClient(c)
 	c.mu.Lock()
 	c.terminating = true
 	c.stopSetup()
@@ -2111,7 +2117,6 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 	c.stopTelemetry(ctx) // otel_client.go: stop the worker gauges, flush and stop exporters
 	close(c.shutdown)
 	c.lifeCancel()
-	removeLiveClient(c)
 
 	// Cancel all pending invocations.
 	c.mu.Lock()
