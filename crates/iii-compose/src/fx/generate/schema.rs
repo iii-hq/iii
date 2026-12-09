@@ -114,12 +114,16 @@ impl Budget {
 pub struct Types<'a, 'l> {
     root: &'a Json,
     lang: &'l dyn Lang,
-    /// The `$ref`s on the way: a `$ref` to one of them is `Unknown`.
-    path: Vec<String>,
+    /// The schemas on the way, by address (0: not a `$ref`): a `$ref` to one
+    /// of them is `Unknown`.
+    path: Vec<usize>,
     pub budget: Budget,
     /// The `required` names of each object schema, by its address, read once:
     /// a `$ref` reads the same schema again at each use.
     required: HashMap<usize, Rc<HashSet<&'a str>>>,
+    /// The target of each `$ref`, by the address of its text: a `$ref` is
+    /// read, and its bytes spent, once.
+    targets: HashMap<usize, Option<&'a Json>>,
 }
 
 impl<'a, 'l> Types<'a, 'l> {
@@ -130,7 +134,25 @@ impl<'a, 'l> Types<'a, 'l> {
             path: Vec::new(),
             budget,
             required: HashMap::new(),
+            targets: HashMap::new(),
         }
+    }
+
+    /// The schema at a `$ref`; None when the document has none there or the
+    /// budget ran out.
+    fn target(&mut self, reference: &'a Json) -> Option<&'a Json> {
+        let address = std::ptr::from_ref(reference) as usize;
+        if let Some(target) = self.targets.get(&address) {
+            return *target;
+        }
+        let text = reference.as_str()?;
+        let target = if self.budget.spend(0, text.len()) {
+            pointer(self.root, text)
+        } else {
+            None
+        };
+        self.targets.insert(address, target);
+        target
     }
 
     fn required_of(&mut self, schema: &'a Json) -> Rc<HashSet<&'a str>> {
@@ -164,21 +186,22 @@ impl<'a, 'l> Types<'a, 'l> {
         if self.path.len() > DEPTH {
             return Ty::Unknown;
         }
-        if let Some(reference) = schema.get("$ref").and_then(Json::as_str) {
-            if self.path.iter().any(|seen| seen == reference) {
-                return Ty::Unknown; // a schema that holds itself
-            }
-            let Some(target) = pointer(self.root, reference) else {
+        if let Some(reference) = schema.get("$ref").filter(|r| r.as_str().is_some()) {
+            let Some(target) = self.target(reference) else {
                 return Ty::Unknown;
             };
-            self.path.push(reference.to_string());
+            let address = std::ptr::from_ref(target) as usize;
+            if self.path.contains(&address) {
+                return Ty::Unknown; // a schema that holds itself
+            }
+            self.path.push(address);
             let ty = self.of(target);
             self.path.pop();
             return ty;
         }
         for (key, join) in [("anyOf", false), ("oneOf", false), ("allOf", true)] {
             if let Some(items) = schema.get(key).and_then(Json::as_array) {
-                self.path.push(String::new());
+                self.path.push(0);
                 let types: Vec<Ty> = items.iter().map(|item| self.of(item)).collect();
                 self.path.pop();
                 return if join {
@@ -222,7 +245,7 @@ impl<'a, 'l> Types<'a, 'l> {
             "boolean" => Ty::Kind("boolean"),
             "null" => Ty::Kind("null"),
             "array" => {
-                self.path.push(String::new());
+                self.path.push(0);
                 let item = match schema.get("items") {
                     Some(item @ (Json::Object(_) | Json::Bool(_))) => self.of(item),
                     _ => Ty::Unknown,
@@ -233,7 +256,7 @@ impl<'a, 'l> Types<'a, 'l> {
             "object" => {
                 let properties = schema.get("properties").and_then(Json::as_obj);
                 let required = self.required_of(schema);
-                self.path.push(String::new());
+                self.path.push(0);
                 let ty = match properties.filter(|p| !p.is_empty()) {
                     Some(properties) => {
                         let mut fields = Vec::with_capacity(properties.len());
@@ -401,6 +424,48 @@ mod tests {
         assert_eq!(
             ty(serde_json::json!({ "enum": ["a", null] })),
             Ty::Union(vec![Ty::Literal(Json::from("a")), Ty::Kind("null")])
+        );
+    }
+
+    #[test]
+    fn a_ref_is_read_and_spent_once() {
+        // 20,000 uses of one `$ref` of 2 MiB: read at each use, it is 40 GiB
+        // of work; read once, its bytes count once.
+        let key = "k".repeat(2 << 20);
+        let long = format!("#/definitions/{key}");
+        let short = "#/definitions/big";
+        let uses = 20_000;
+        let schema = serde_json::json!({
+            "definitions": { "big": { "$ref": long }, key: { "type": "string" } },
+            "anyOf": vec![serde_json::json!({ "$ref": short }); uses]
+        });
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let schema = Json::from(&schema);
+            let mut types = Types::new(&schema, Budget::new(), &Plain);
+            let _ = done.send((types.of(&schema), types.budget));
+        });
+        let (ty, budget) = wait
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the type within 30 s");
+        assert_eq!(ty, Ty::Kind("string"));
+        assert!(!budget.over());
+        assert_eq!(MAX_TEXT - budget.text, uses * short.len() + long.len());
+    }
+
+    #[test]
+    fn a_ref_to_a_schema_on_the_way_is_unknown() {
+        let schema = serde_json::json!({
+            "definitions": {
+                "A": { "type": "array", "items": { "$ref": "#/definitions/B" } },
+                "B": { "$ref": "#/definitions/A" }
+            },
+            "$ref": "#/definitions/A"
+        });
+        assert_eq!(
+            ty(schema),
+            Ty::Array(Box::new(Ty::Unknown)),
+            "B reads A again: A is on the way"
         );
     }
 
