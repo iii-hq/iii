@@ -21,13 +21,13 @@ iii call fx::check path=./state
 
 ## Request
 
-| Field          | Type   | Required | Default                   | Description                                                                                                                                                                      |
-| -------------- | ------ | -------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `path`         | string | yes      |                           | The worker folder. It holds `iii.worker.yaml` and `cases.json`. A relative path is relative to the folder of the compose file of the check, else to the daemon's working folder. |
-| `file`         | string | no       | The daemon's compose file | The compose file of the run. A relative file is relative to the daemon's working folder. With no file, or no container whose `path://` is the folder, the worker runs alone.     |
-| `operation_id` | string | no       | A new id                  | The id of the check's operation, for `compose::cancel`. An id in use fails with `OPERATION_ID_ALREADY_EXISTS`.                                                                   |
-| `stderr`       | stream | no       | Bound by `iii call`       | The stream of the progress rows and of the report.                                                                                                                               |
-| `terminal`     | object | no       | Set by `iii call`         | What `iii call` says of its terminal, as for `compose::*`.                                                                                                                       |
+| Field          | Type   | Required | Default                   | Description                                                                                                                                                                                                                 |
+| -------------- | ------ | -------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `path`         | string | yes      |                           | The worker folder. It holds `iii.worker.yaml` and `cases.json`. A relative path is relative to the folder of the compose file of the check (its real folder, when the file is a link), else to the daemon's working folder. |
+| `file`         | string | no       | The daemon's compose file | The compose file of the run. A relative file is relative to the daemon's working folder. With no file, or no container whose `path://` is the folder, the worker runs alone.                                                |
+| `operation_id` | string | no       | A new id                  | The id of the check's operation, for `compose::cancel`. An id in use fails with `OPERATION_ID_ALREADY_EXISTS`.                                                                                                              |
+| `stderr`       | stream | no       | Bound by `iii call`       | The stream of the progress rows and of the report.                                                                                                                                                                          |
+| `terminal`     | object | no       | Set by `iii call`         | What `iii call` says of its terminal, as for `compose::*`.                                                                                                                                                                  |
 
 The function metadata sets `default_timeout_ms: 3600000`. With a `stderr` stream, `iii call` has no
 time limit unless `--timeout-ms` sets one. With or without a stream, the function answers once the
@@ -48,13 +48,16 @@ check ended.
 
 `functions[]`:
 
-| Field         | Type    | Description                                                                                   |
-| ------------- | ------- | --------------------------------------------------------------------------------------------- |
-| `id`          | string  | The function id.                                                                              |
-| `grade`       | string  | `confirmed` when the cases ran each line of the function, else `declared`.                    |
-| `cases`       | integer | The cases of the function.                                                                    |
-| `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered. |
-| `not_reached` | object  | The lines of each file that no case ran: `{ "<file>": "<line ranges>" }`.                     |
+| Field         | Type    | Description                                                                                           |
+| ------------- | ------- | ----------------------------------------------------------------------------------------------------- |
+| `id`          | string  | The function id.                                                                                      |
+| `grade`       | string  | `confirmed` when each line of the function ran in the run of the worker, else `declared`.             |
+| `cases`       | integer | The cases of the function.                                                                            |
+| `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.         |
+| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`. |
+
+`grade` and `not_reached` read the coverage of the whole run of the worker: its start and each case.
+A line of the function that ran only at the start counts as run.
 
 `coverage`:
 
@@ -118,11 +121,15 @@ start in `start_after` order. Each one gets `III_URL` (the check's engine), `III
 }
 ```
 
-| Key      | Type   | Required | Description                                                                                                                                                     |
-| -------- | ------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `env`    | object | no       | Env of the worker under test, over its compose env. Each value is sent as text.                                                                                 |
-| `config` | object | no       | Configuration of the worker under test, merged over its `config_override`. The places in the result come from compose or the type default, not from this value. |
-| `cases`  | array  | yes      | The cases, run in file order, grouped by function.                                                                                                              |
+| Key      | Type   | Required | Description                                                                                                                                                                              |
+| -------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env`    | object | no       | Env of the worker under test, over its compose env. Each value is sent as text: a text as it is, another value as Python's `str()` of it (`true` as `True`, `[1, null]` as `[1, None]`). |
+| `config` | object | no       | Configuration of the worker under test, merged over its `config_override`.                                                                                                               |
+| `cases`  | array  | yes      | The cases, run in file order, grouped by function.                                                                                                                                       |
+
+The place of an effect type that names an env or configuration key comes from the compose value of
+that key, else from the default of the type, else from the value in `cases.json`. When the
+`cases.json` value is another place, the check compares the run with that place.
 
 A case:
 
@@ -136,18 +143,23 @@ A case:
 
 ### Mock types
 
-| `type`     | Required keys  | `request`                                                                                                                         | `response`                                                                                                                                     |
-| ---------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `http`     | `host`, `port` | Optional match: `method`, `path`, `query` (object), `body`. An object or array `body` matches when the request JSON has its keys. | `status` (default `200`), `headers`, `body` (text as is, other values as JSON). `Content-Type` defaults to `text/plain` or `application/json`. |
-| `tcp`      | `host`, `port` | `data` (text) or `base64`: the bytes the connection starts with.                                                                  | `data` or `base64`: the bytes sent back.                                                                                                       |
-| `function` | `function`     | Optional `payload`: the payload to match.                                                                                         | `result`, or `error` with `code` and `message` (default `MOCK` and `an error of a mock`).                                                      |
-| `file`     | `path`         | Not read.                                                                                                                         | `content`: text as is, other values as JSON. The file is in the VM for the run with mocks, and absent for the run without them.                |
+| `type`     | Required keys  | `request`                                                                                                                         | `response`                                                                                                                                                                     |
+| ---------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `http`     | `host`, `port` | Optional match: `method`, `path`, `query` (object), `body`. An object or array `body` matches when the request JSON has its keys. | `status` (default `200`), `headers`, `body` (text as is, other values as JSON). `Content-Type` defaults to `text/plain` or `application/json`.                                 |
+| `tcp`      | `host`, `port` | `data` (text) or `base64`: the bytes the connection starts with.                                                                  | `data` or `base64`: the bytes sent back.                                                                                                                                       |
+| `function` | `function`     | Optional `payload`: the payload to match.                                                                                         | `result`, or `error` with `code` and `message` (default `MOCK` and `an error of a mock`).                                                                                      |
+| `file`     | `path`         | Not read.                                                                                                                         | `content`: text as is, other values as JSON. The file is in the VM for the run with mocks only: the check removes it before the run without mocks and after the run with them. |
 
 - `request` and `response` are objects when present.
 - `port` is an integer or its text, from 1 to 65535.
 - One `host:port` has one mock type across the file.
 - An `http` mock listener that receives a TLS handshake records the request as TLS and closes it.
-- An HTTP request that no mock answers gets `500`.
+- An HTTP request that no mock answers gets no response: the listener closes the connection, as for
+  a refused connection.
+- A `tcp` mock answers when the bytes received start with its `request` and no mock before it in the
+  case can still match. With no more bytes in 3 s, the first mock whose `request` the bytes start
+  with answers.
+- A request that starts in one run and ends in the next is not answered and not recorded.
 
 ## Worker kinds
 
@@ -155,13 +167,16 @@ A case:
 | -------------------------------------- | --------------------------------------------------------------------------------- | -------- | ------------- |
 | `language: rust`, `deploy: binary`     | `cargo rustc --release --locked --bin <bin>`, with coverage                       | `node`   | `llvm`        |
 | `language: go`, `deploy: binary`       | `go build -cover -covermode=atomic` in a copy of the source                       | `node`   | `go cover`    |
-| `deploy: binary`, no source            | None: the `bin` file beside the manifest                                          | `node`   | None          |
+| `deploy: binary`, no source            | None: the `bin` file, a path in the worker folder                                 | `node`   | None          |
 | `language: javascript` or `typescript` | None: the source files; `scripts.install`, else `npm install`                     | `node`   | `v8`          |
 | `language: python`                     | None: the source files; `scripts.install`, else `pip install -r requirements.txt` | `python` | `coverage.py` |
 | `package://` in the compose file       | None: the Linux build from the registry                                           | `node`   | None          |
 
 - Coverage applies to the worker under test only. The other workers build without it: Rust with
   `cargo build --release --locked --bin <bin>`, Go with `go build` in their folder.
+- A Rust build takes the place of the program from the JSON messages of cargo
+  (`--message-format=json-render-diagnostics`), so a `build.target` of the worker's cargo
+  configuration applies. The `bin` of a Rust or Go build is a file name.
 - A worker under test with no source fails with `FX_BAD_REQUEST`.
 - The install runs with the network open, before the record starts.
 - Each VM has 2048 MiB of memory and the network on.
@@ -193,22 +208,24 @@ The daemon reads these from its own environment.
 
 `iii call` exits with `1` and prints the code and the message. The error has no other field.
 
-| Code                  | When                                                                                                                                                                                                                                                                    |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `FX_CHECK_FAILED`     | The check found errors. No file is written. The message gives the count of errors and warnings, and each error; the `stderr` report gives the list.                                                                                                                     |
-| `FX_BAD_REQUEST`      | No `path`; not a folder; no `iii.worker.yaml`; no `cases.json`, or one that does not read; an unknown mock type or a mock key of the wrong type; a `vm_command` case; a `file` that is not there; a `package://` bundle in the run; a worker under test with no source. |
-| `FX_BUILD_FAILED`     | A tool is missing on the host, or the build of a worker failed. The message gives the log path and its last lines.                                                                                                                                                      |
-| `FX_NO_SANDBOX`       | No KVM or Hypervisor.framework; no adapter binary; an adapter without `network.policy`.                                                                                                                                                                                 |
-| `FX_ENGINE_FAILED`    | The engine of the check did not start, or the check stopped on a panic. The message gives the end of the engine log.                                                                                                                                                    |
-| `FX_WORKER_NOT_UP`    | A worker did not register its functions in 40 s. The worker under test must register each function of its cases. The message gives the end of its log.                                                                                                                  |
-| `FX_COVERAGE_LOST`    | A step of the run has no coverage snapshot.                                                                                                                                                                                                                             |
-| `FX_RECORD_LOST`      | `engine::calls::events` or `sandbox::network::events` lost events.                                                                                                                                                                                                      |
-| `FX_BUSY`             | A check of the same folder runs now.                                                                                                                                                                                                                                    |
-| `OPERATION_CANCELLED` | `compose::cancel` with the operation id, or the first `Ctrl+C` of `iii call`.                                                                                                                                                                                           |
+| Code                  | When                                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FX_CHECK_FAILED`     | The check found errors. No file is written. The message gives the count of errors and warnings, each error, and the folder of the logs of the check; the `stderr` report gives the list.                                                                                                                                                                                                  |
+| `FX_BAD_REQUEST`      | No `path`; not a folder; no `iii.worker.yaml`; no `cases.json`, or one that does not read; an unknown mock type or a mock key of the wrong type; a `vm_command` case; a `file` that is not there; a `package://` bundle in the run; a worker under test with no source; a `bin` that is not a path in the worker folder.                                                                  |
+| `FX_BUILD_FAILED`     | A tool is missing on the host, or the build of a worker failed. The message gives the log path and its last lines.                                                                                                                                                                                                                                                                        |
+| `FX_NO_SANDBOX`       | No KVM or Hypervisor.framework; no adapter binary; an adapter without `network.policy`.                                                                                                                                                                                                                                                                                                   |
+| `FX_ENGINE_FAILED`    | The engine of the check did not start; `engine::functions::info` failed for a function of the worker under test; or the check stopped on a panic. The message gives the end of the engine log.                                                                                                                                                                                            |
+| `FX_WORKER_NOT_UP`    | A worker did not register its functions in 40 s. At its turn in the start, the worker under test must register each function of its cases that does not start with the name of a later worker and `::`. Before the first case, the run must have each function of the cases. The message gives the end of the log of the worker, or of the worker under test for a missing case function. |
+| `FX_COVERAGE_LOST`    | A step of the run has no coverage snapshot.                                                                                                                                                                                                                                                                                                                                               |
+| `FX_RECORD_LOST`      | `engine::calls::events` or `sandbox::network::events` lost events.                                                                                                                                                                                                                                                                                                                        |
+| `FX_BUSY`             | A check of the same folder runs now.                                                                                                                                                                                                                                                                                                                                                      |
+| `OPERATION_CANCELLED` | `compose::cancel` with the operation id, or the first `Ctrl+C` of `iii call`.                                                                                                                                                                                                                                                                                                             |
 
-A failed check keeps `$TMPDIR/iii-fx-check-<uuid>/logs/` (`engine.log`, `adapter.log`,
-`build-<worker>.log`, `worker-<worker>.log`), and its message names that folder. Any other end
-removes the check's folder.
+A check that fails after it wrote a log keeps `$TMPDIR/iii-fx-check-<uuid>/logs/`:
+`build-<worker>.log` of each build, and from the start of the sandbox on, `engine.log`,
+`adapter.log`, and `worker-<worker>.log`. `FX_CHECK_FAILED` keeps them too: the check saves them
+before it stops the VMs. A check with no error, a cancel, a panic, and a failure before the first
+log remove the check's folder.
 
 ## Timeouts
 
