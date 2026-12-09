@@ -151,7 +151,8 @@ pub(crate) fn handler_client() -> Option<IIIClient> {
 ///
 /// A client is of the process from the time it is made until its
 /// [`shutdown`](IIIClient::shutdown) or
-/// [`shutdown_async`](IIIClient::shutdown_async).
+/// [`shutdown_async`](IIIClient::shutdown_async). The shutdown takes it out
+/// of step 2 only: a handler of it that still runs keeps it in step 1.
 ///
 /// # Examples
 /// ```rust,no_run

@@ -16,7 +16,7 @@ import pytest
 from observe_fake_engine import FakeEngine, answers, function_registered, invoke, wait_until
 
 import iii.invocation_context as invocation_context
-from iii import current_client
+from iii import InitOptions, current_client, register_worker
 from iii.iii import III
 
 CASES = Path(__file__).resolve().parents[4] / "fixtures" / "fx" / "current-client-cases.json"
@@ -143,8 +143,43 @@ def test_a_local_call_runs_its_handler_on_the_client_that_hosts_it(two: list[tup
     seen: dict[str, Answer] = {}
     b.register_function("b::where", _sync_handler(seen))
     b_engine.deliver(function_registered("b::where"))
-    wait_until(lambda: b._functions["b::where"].observe.confirmed, what="functionregistered")
+    # Set after `confirmed`, on the SDK thread: the call below needs it.
+    wait_until(lambda: b._functions["b::where"].observe.local_dispatch, what="local dispatch")
     b_engine.clear()
     b.call({"function_id": "b::where", "payload": {}})
     assert seen["answer"] == ("client", b)
     assert [f for f in b_engine.frames_of("invokefunction") if f.get("function_id") == "b::where"] == []
+
+
+_NO_ENGINE = "ws://127.0.0.1:1"
+_QUIET = InitOptions(worker_name="current-client-test", enable_metrics_reporting=False)
+
+
+def test_a_register_worker_that_raises_leaves_no_client(monkeypatch: pytest.MonkeyPatch, quiet_otel: None) -> None:
+    made: list[III] = []
+
+    def retries_exhausted(self: III) -> None:
+        made.append(self)
+        raise ConnectionError(f"Connection to {self._address} failed after max retries")
+
+    monkeypatch.setattr(III, "_wait_until_connected", retries_exhausted)
+    try:
+        with pytest.raises(ConnectionError):
+            register_worker(_NO_ENGINE, _QUIET)
+        got = _answer()
+        assert got[0] == "error" and "no iii client" in got[1], got
+    finally:
+        for client in made:
+            client.shutdown()
+
+
+def test_a_register_worker_that_returns_a_client_still_connecting_keeps_it(
+    monkeypatch: pytest.MonkeyPatch, quiet_otel: None
+) -> None:
+    # The 30 s wait ran out: the client is returned and keeps retrying.
+    monkeypatch.setattr(III, "_wait_until_connected", lambda self: None)
+    client = register_worker(_NO_ENGINE, _QUIET)
+    try:
+        assert _answer() == ("client", client)
+    finally:
+        client.shutdown()

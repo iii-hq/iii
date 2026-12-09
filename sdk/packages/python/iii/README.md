@@ -42,7 +42,7 @@ print(result)  # {"message": "Hello, world!"}
 | Observe                  | `iii.observe("fn::id", target, options?)`                                                  | Run `target` when the function runs                      |
 | Observer hooks           | `iii.on_observer_added`, `on_observer_removed`, `on_observation_match`, `on_observation_deliver` | Decide what observing a function this worker hosts means |
 | Current invocation       | `iii.current_invocation()`                                                                 | The invocation the running handler serves                |
-| Current client           | `iii.current_client()`                                                                     | The client of the running handler, else the only client  |
+| Current client           | `current_client()` (`from iii import current_client`)                                      | The client of the running handler, else the only client  |
 | Shutdown                 | `iii.shutdown()`                                                                           | Disconnect and stop background thread                    |
 
 `register_worker()` creates the SDK instance and auto-connects to the engine.

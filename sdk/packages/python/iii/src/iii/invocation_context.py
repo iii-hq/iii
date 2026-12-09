@@ -144,7 +144,8 @@ def current_client() -> III:
        does not pick one. Pass the client to the call.
 
     A client is of the process from the time it is made until its
-    ``shutdown`` or ``shutdown_async``.
+    ``shutdown`` or ``shutdown_async``. The shutdown takes it out of step 2
+    only: a handler of it that still runs keeps it in step 1.
 
     Returns:
         The client of the handler, or the only client of the process.

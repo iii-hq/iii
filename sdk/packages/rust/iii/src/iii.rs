@@ -2429,7 +2429,9 @@ impl IIIClient {
     /// This stops the connection loop, sends a shutdown signal, and joins
     /// the background connection thread. OpenTelemetry is flushed inside the
     /// connection thread before it exits. The client leaves the clients of
-    /// the process: [`current_client`](crate::current_client) no longer gives it.
+    /// the process: out of a handler, [`current_client`](crate::current_client)
+    /// no longer gives it. A handler of it that still runs (or a task it
+    /// spawned with [`scope`](crate::scope)) keeps it.
     ///
     /// # Examples
     /// ```rust,no_run

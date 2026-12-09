@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { IIIClient } from '../src/types'
 import { bridgeIII } from './bridge-utils'
 import type { FakeSocket } from './observe-fake-engine'
@@ -106,9 +106,25 @@ describe('currentClient (shared cases)', () => {
 })
 
 describe('currentClient', () => {
+  // Shut down after each test, also when an assertion fails: a client left
+  // over counts in the next test.
+  const live: Made[] = []
+  const own = (m: Made): Made => {
+    live.push(m)
+    return m
+  }
+  /** A shutdown that is a step of the test. */
+  const stop = async (m: Made): Promise<void> => {
+    live.splice(live.indexOf(m), 1)
+    await m.client.shutdown()
+  }
+  afterEach(async () => {
+    for (const m of live.splice(0)) await m.client.shutdown()
+  })
+
   it('is the client of a handler that a local call runs', async () => {
-    const a = make('a')
-    const b = make('b')
+    own(make('a'))
+    const b = own(make('b'))
     let got: Answer | undefined
     b.client.registerFunction('b::where', async () => {
       got = answer()
@@ -120,13 +136,11 @@ describe('currentClient', () => {
     await b.client.call({ function_id: 'b::where', payload: {} })
     expect(got?.client).toBe(b.client)
     expect(b.socket.framesOf('invokefunction')).toEqual([])
-    await a.client.shutdown()
-    await b.client.shutdown()
   })
 
   it('stays the client of the handler in a timer the handler starts', async () => {
-    const a = make('a')
-    const b = make('b')
+    own(make('a'))
+    const b = own(make('b'))
     const got = await inHandler(b, () => answer())
     expect(got.client).toBe(b.client)
     let later: Answer | undefined
@@ -142,8 +156,6 @@ describe('currentClient', () => {
     b.socket.deliver(fake.invokeFunction('b::later', null, { invocation_id: 'i-later' }))
     await vi.waitFor(() => expect(later).toBeDefined())
     expect(later?.client).toBe(b.client)
-    await a.client.shutdown()
-    await b.client.shutdown()
   })
 
   it('is published on globalThis, and a second copy of the SDK reads the same clients', async () => {
@@ -156,12 +168,12 @@ describe('currentClient', () => {
     // `??=`: a later copy keeps the function that is there.
     expect((globalThis as Record<symbol, unknown>)[PUBLISHED]).toBe(published)
 
-    const a = make('a')
+    const a = own(make('a'))
     expect(published()).toBe(a.client)
     expect(second.currentClient()).toBe(a.client)
 
     // A client of the second copy counts for every copy.
-    const b = make('b', second.registerWorker)
+    const b = own(make('b', second.registerWorker))
     expect(answer(published).error).toContain('this process has 2 iii clients')
     expect(answer(sdk.currentClient).error).toContain('this process has 2 iii clients')
 
@@ -169,9 +181,22 @@ describe('currentClient', () => {
     expect((await inHandler(b, () => answer(published))).client).toBe(b.client)
     expect((await inHandler(a, () => answer(second.currentClient))).client).toBe(a.client)
 
-    await a.client.shutdown()
+    await stop(a)
     expect(published()).toBe(b.client)
-    await b.client.shutdown()
+    await stop(b)
     expect(answer(published).error).toContain('this process has no iii client')
+  })
+
+  it('leaves no client in the process when registerWorker throws', async () => {
+    // The fake socket takes any URL; the real `ws` throws on a bad one.
+    vi.doUnmock('ws')
+    vi.resetModules()
+    try {
+      const real = await import('../src/index')
+      expect(() => real.registerWorker('not-a-url', options)).toThrow('Invalid URL')
+    } finally {
+      vi.doMock('ws', async () => (await import('./observe-fake-engine')).wsModule())
+    }
+    expect(answer().error).toContain('this process has no iii client')
   })
 })

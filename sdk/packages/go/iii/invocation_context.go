@@ -81,7 +81,8 @@ func InvocationFromContext(ctx context.Context) (Invocation, bool) {
 //     pick one. Pass the client to the call.
 //
 // A client is of the process from [New] (or [RegisterWorker]) until its [Client.Close]
-// or [Client.Shutdown].
+// or [Client.Shutdown]. The shutdown takes it out of step 2 only: a handler of it that
+// still runs keeps it in step 1.
 //
 //	func handler(ctx context.Context, data json.RawMessage) (any, error) {
 //	    client, err := iii.CurrentClient(ctx)

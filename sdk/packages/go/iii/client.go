@@ -2015,8 +2015,9 @@ func (c *Client) handleInvocationResult(msg *InvocationResultMessage) {
 //
 // Close is idempotent and implements io.Closer; it always returns nil. Called while a
 // Shutdown runs, it cuts that Shutdown short (as http.Server.Close does) and returns
-// once it has finished. The client leaves the clients of the process: [CurrentClient]
-// no longer gives it.
+// once it has finished. The client leaves the clients of the process: out of a handler,
+// [CurrentClient] no longer gives it. A handler of it that still runs (or work given the
+// handler's ctx) keeps it.
 func (c *Client) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), otelShutdownTimeout)
 	defer cancel()

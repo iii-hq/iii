@@ -794,7 +794,8 @@ class III:
         invocations with an error, closes the WebSocket connection, and
         stops the background event-loop thread.  After this call the
         instance must not be reused. The client leaves the clients of the
-        process: ``current_client()`` no longer gives it.
+        process: out of a handler, ``current_client()`` no longer gives it. A
+        handler of it that still runs (or work that has its context) keeps it.
 
         Examples:
             >>> worker = register_worker('ws://localhost:49134')
@@ -848,7 +849,8 @@ class III:
         invocations with an error, closes the WebSocket connection, and
         stops the background event-loop thread.  After this call the
         instance must not be reused. The client leaves the clients of the
-        process: ``current_client()`` no longer gives it.
+        process: out of a handler, ``current_client()`` no longer gives it. A
+        handler of it that still runs (or work that has its context) keeps it.
 
         Examples:
             >>> worker = register_worker('ws://localhost:49134')
@@ -4163,5 +4165,11 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
         >>> other = register_worker('ws://localhost:49134', InitOptions(worker_name='my-worker'))
     """
     client = III(resolve_engine_url(address), options)
-    client._wait_until_connected()
+    try:
+        client._wait_until_connected()
+    except BaseException:
+        # The caller gets no client to shut down: it leaves the process here.
+        # A client still connecting after the wait is returned, and stays.
+        remove_client(client)
+        raise
     return client

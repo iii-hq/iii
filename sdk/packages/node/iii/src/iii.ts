@@ -561,10 +561,11 @@ class Sdk implements IIIClient {
     // Lets `iii ps` find this worker however it was started.
     this.removeProcessMarker = announceProcess(this.address, this.workerName)
 
-    addClient(this)
-
     this.reporter.start()
     this.connect()
+
+    // Last: a constructor that throws (a bad URL) leaves no client in the process.
+    addClient(this)
   }
 
   /**

@@ -427,7 +427,7 @@ func (c *Client) Address() string
 
 Close shuts the client down at once: it stops the reconnect loop, gives buffered observe reports and telemetry a short, fixed time to go out (250ms for the reports, at most 10s for the telemetry flush), cancels all pending calls with ErrNotConnected, and drops the socket without a closing handshake. It does not send unregister frames (matching the reference SDKs). Use `Client.Shutdown` to wait for the flushes under a deadline of your own and close the socket gracefully.
 
-Close is idempotent and implements io.Closer; it always returns nil. Called while a Shutdown runs, it cuts that Shutdown short (as http.Server.Close does) and returns once it has finished. The client leaves the clients of the process: `CurrentClient` no longer gives it.
+Close is idempotent and implements io.Closer; it always returns nil. Called while a Shutdown runs, it cuts that Shutdown short (as http.Server.Close does) and returns once it has finished. The client leaves the clients of the process: out of a handler, `CurrentClient` no longer gives it. A handler of it that still runs (or work given the handler's ctx) keeps it.
 
 **Signature**
 
@@ -1036,6 +1036,31 @@ func APIKeyAuth(header, valueKey string) json.RawMessage
 
 #### Parameters
 
+<ParamField body="header" type="string" required>
+</ParamField>
+
+<ParamField body="valueKey" type="string" required>
+</ParamField>
+
+
+---
+
+### BearerAuth
+
+BearerAuth returns the `HTTPInvocationRef`.Auth that has the engine send "Authorization: Bearer &lt;token&gt;", the token being held in the engine's environment variable tokenKey: \{"type":"bearer","token_key":tokenKey\}. Same shape as the bearer variant of the Node SDK's HttpAuthConfig.
+
+**Signature**
+
+```go
+func BearerAuth(tokenKey string) json.RawMessage
+```
+
+#### Parameters
+
+<ParamField body="tokenKey" type="string" required>
+</ParamField>
+
+
 ---
 
 ### CurrentClient
@@ -1046,7 +1071,7 @@ CurrentClient returns the client of the place where the caller runs:
 2. Else, when the process has one client: that client.
 3. Else an error: the process has no client, or more than one and the SDK does not pick one. Pass the client to the call.
 
-A client is of the process from `New` (or `RegisterWorker`) until its `Client.Close` or `Client.Shutdown`.
+A client is of the process from `New` (or `RegisterWorker`) until its `Client.Close` or `Client.Shutdown`. The shutdown takes it out of step 2 only: a handler of it that still runs keeps it in step 1.
 
 **Signature**
 
@@ -1077,31 +1102,6 @@ func handler(ctx context.Context, data json.RawMessage) (any, error) {
 
   </Tab>
 </Tabs>
-
-<ParamField body="header" type="string" required>
-</ParamField>
-
-<ParamField body="valueKey" type="string" required>
-</ParamField>
-
-
----
-
-### BearerAuth
-
-BearerAuth returns the `HTTPInvocationRef`.Auth that has the engine send "Authorization: Bearer &lt;token&gt;", the token being held in the engine's environment variable tokenKey: \{"type":"bearer","token_key":tokenKey\}. Same shape as the bearer variant of the Node SDK's HttpAuthConfig.
-
-**Signature**
-
-```go
-func BearerAuth(tokenKey string) json.RawMessage
-```
-
-#### Parameters
-
-<ParamField body="tokenKey" type="string" required>
-</ParamField>
-
 
 ---
 

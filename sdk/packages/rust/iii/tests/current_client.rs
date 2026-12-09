@@ -260,3 +260,23 @@ async fn a_client_not_connected_counts_until_it_is_dropped() {
     let none = answer()["error"].as_str().unwrap_or_default().to_string();
     assert!(none.contains("no iii client"), "{none}");
 }
+
+/// A `register_worker` that panics (a blank namespace) leaves no client: the
+/// caller never got it, and the process holds its clients weakly.
+#[tokio::test]
+async fn a_register_worker_that_panics_leaves_no_client() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let panicked = std::panic::catch_unwind(|| {
+        register_worker(
+            "ws://127.0.0.1:1",
+            InitOptions {
+                namespace: Some("  ".into()),
+                identity: WorkerIdentityMode::Explicit,
+                ..InitOptions::default()
+            },
+        )
+    });
+    assert!(panicked.is_err(), "a blank namespace panics");
+    let none = answer()["error"].as_str().unwrap_or_default().to_string();
+    assert!(none.contains("no iii client"), "{none}");
+}

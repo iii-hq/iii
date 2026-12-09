@@ -69,8 +69,11 @@ export function removeClient(client: IIIClient): void {
  *    does not pick one. Pass the client to the call.
  *
  * A client is of the process from `registerWorker` until its `shutdown`. The
- * function is also at `globalThis[Symbol.for('iii-sdk.current-client')]`, for
- * code that does not import `iii-sdk`; every copy of the SDK in the process
+ * shutdown takes it out of step 2 only: a handler of it that still runs keeps
+ * it in step 1.
+ *
+ * The function is also at `globalThis[Symbol.for('iii-sdk.current-client')]`,
+ * for code that does not import `iii-sdk`; every copy of the SDK in the process
  * gives the same answer.
  *
  * @example
