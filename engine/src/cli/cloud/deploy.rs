@@ -557,21 +557,32 @@ fn repository_path(path: &str) -> bool {
     !path.contains('\\') && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
 }
 
+/// Where `dir` is in its git repository: `Some("")` at its top, `Some("services/a/")` in a folder
+/// of it, `None` outside one.
+fn repository_prefix(dir: &Path) -> Option<String> {
+    let out = git(
+        dir,
+        &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
+    )?;
+    let mut lines = out.lines();
+    (lines.next() == Some("true")).then(|| lines.next().unwrap_or("").to_owned())
+}
+
 /// What an environment built by its CI (`deploy_trigger: prebuilt`) deploys of `code`: the
 /// compose file and lock `iii build --publish` wrote to `.iii/cloud/`, and nothing else of the
 /// folder. They go where iii cloud reads the environment's manifest and its lock (from the
 /// repository root, so inside the root directory), or, where iii cloud does not say the manifest,
-/// at the paths of their sources in the folder. A commit, or a folder without those files, is
-/// refused here, before anything is sent.
+/// at the paths of their sources in the folder. A commit, a folder without those files, or files
+/// built from another compose file than the manifest, is refused here, before anything is sent.
 fn built_by_ci(target: &Target, code: Code) -> Result<Code, CliError> {
     let name = &target.environment_name;
-    let (shown, built) = match code {
+    let (dir, shown, built) = match code {
         Code::Commit(_) => {
             return Err(CliError::usage(format!(
                 "environment `{name}` is built by its CI and deploys what the CI sends, not a commit: drop --commit, and run `iii cloud deploy` after `iii build --publish`"
             )));
         }
-        Code::Folder { shown, built, .. } => (shown, built),
+        Code::Folder { dir, shown, built } => (dir, shown, built),
         built => return Ok(built),
     };
     let Ok([(source, compose), (source_lock, lock)]) = <[_; 2]>::try_from(built) else {
@@ -588,9 +599,19 @@ fn built_by_ci(target: &Target, code: Code) -> Result<Code, CliError> {
                 )));
             }
             let file = manifest.rsplit('/').next().unwrap_or(manifest);
-            if file != source {
+            // The source's path from the top of the repository, in one.
+            let from_top = repository_prefix(&dir).map(|prefix| format!("{prefix}{source}"));
+            let fits = match &from_top {
+                // From the top of the repository, or from the folder as the root of what is sent
+                // (as a folder is sent to `push` and `ci`).
+                Some(from_top) => manifest == from_top || *manifest == source,
+                // Outside a repository, where the folder sits is unknown: its name must match.
+                None => file == source,
+            };
+            if !fits {
+                let built_from = from_top.as_deref().unwrap_or(&source);
                 return Err(CliError::usage(format!(
-                    "environment `{name}` deploys {manifest}, but the files in .iii/cloud/ were built from {source}: run `iii build --publish -f {file}` in the folder of {manifest}, then `iii cloud deploy` there"
+                    "environment `{name}` deploys {manifest}, but the files in .iii/cloud/ were built from {built_from}: run `iii build --publish -f {file}` in the folder of {manifest}, then `iii cloud deploy` there"
                 )));
             }
             // As iii cloud names a manifest's lock.
@@ -1666,7 +1687,7 @@ mod tests {
     /// ([`crate::cli::cloud::fake`]).
     mod against_a_fake_cloud {
         use super::super::*;
-        use super::{PUBLISHED, args, write};
+        use super::{PUBLISHED, args, git_in, write};
         use crate::cli::cloud::fake::{FakeCloud, Key, Received, Uploads, key_answer};
         use crate::cli::cloud::out::Out;
         use crate::cli::cloud::session::{Session, Source};
@@ -2398,6 +2419,76 @@ mod tests {
             );
             assert!(fake.uploads.lock().unwrap().is_empty());
             assert!(fake.created().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn in_a_repository_the_build_must_be_of_the_compose_file_at_the_manifests_path() {
+            let repo = tempfile::tempdir().unwrap();
+            let (a, b) = (
+                repo.path().join("services/a"),
+                repo.path().join("services/b"),
+            );
+            for service in [&a, &b] {
+                write(service, "worker-compose.yaml", "containers: {}\n");
+                write(service, "worker-compose.lock", "source-lock");
+            }
+            git_in(repo.path(), &["init", "-q"]);
+            git_in(repo.path(), &["add", "."]);
+            git_in(repo.path(), &["commit", "-qm", "one"]);
+            // Built in services/a.
+            let built = format!(
+                "{}{PUBLISHED}",
+                BuiltFrom::of(&a, Path::new("worker-compose.yaml"))
+                    .unwrap()
+                    .header()
+            );
+            write(&a, ".iii/cloud/worker-compose.yaml", &built);
+            write(&a, ".iii/cloud/worker-compose.lock", "cloud-lock");
+            let code = || Code::Folder {
+                dir: a.clone(),
+                shown: "services/a".into(),
+                built: built_files(&a).unwrap(),
+            };
+            // Another service's compose file of the same name.
+            let dir = tempfile::tempdir().unwrap();
+            let fake_b = fake(
+                dir.path(),
+                Source::Env,
+                built_by_ci(Some("services/b/worker-compose.yaml")),
+            )
+            .await;
+            let error = deploy(&fake_b, &Out::plain(), None, code())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "environment `staging` deploys services/b/worker-compose.yaml, but the files in .iii/cloud/ were built from services/a/worker-compose.yaml: run `iii build --publish -f worker-compose.yaml` in the folder of services/b/worker-compose.yaml, then `iii cloud deploy` there"
+                )
+            );
+            assert!(fake_b.uploads.lock().unwrap().is_empty());
+            assert!(fake_b.created().is_empty());
+            // Its own, from the top of the repository; or the folder as the root of what is sent.
+            for (manifest, folders) in [
+                (
+                    "services/a/worker-compose.yaml",
+                    &["src/", "src/services/", "src/services/a/"][..],
+                ),
+                ("worker-compose.yaml", &["src/"][..]),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let fake = fake(dir.path(), Source::Env, built_by_ci(Some(manifest))).await;
+                assert_eq!(deploy(&fake, &Out::plain(), None, code()).await.unwrap(), 0);
+                let lock = manifest.replace(".yaml", ".lock");
+                let mut expected: Vec<_> = folders
+                    .iter()
+                    .map(|f| (f.to_string(), String::new()))
+                    .collect();
+                expected.push((format!("src/{lock}"), "cloud-lock".to_owned()));
+                expected.push((format!("src/{manifest}"), built.clone()));
+                assert_eq!(sent(&fake), expected, "{manifest}");
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]
