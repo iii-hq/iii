@@ -17,7 +17,10 @@ use crate::Bindings;
 use crate::tree::{N, strip_chars, text, unquote};
 use crate::value::{effect_kind, value_of};
 
-// The module of the bindings: `./workers.ts`. Python's `$` also matches before a last newline.
+/// The package of the library of `fx::generate`.
+const LIBRARY: &str = "worker-clients";
+
+// The demo module of the bindings: `./workers.ts`. Python's `$` also matches before a last newline.
 static WORKERS_MODULE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|/)workers(\.\w+)?\n?\z").expect("a valid regex"));
 
@@ -106,11 +109,13 @@ pub(super) fn omissible(node: N) -> Vec<bool> {
 }
 
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
-    // A call through a binding, with each form of import:
-    //   import { notes } from './workers.ts'         notes.save(input)
-    //   import { notes as n } from './workers.ts'    n.save(input)
-    //   import * as w from './workers.ts'            w.notes.save(input)
-    // And with one client: withClient(other).notes.save(input)
+    // A call through a binding, with each form of import, of the library or of the demo module:
+    //   import { state } from 'worker-clients'          state.set(input)
+    //   import { state as s } from 'worker-clients'     s.set(input)
+    //   import * as w from 'worker-clients'             w.state.set(input)
+    //   import { notes } from './workers.ts'            notes.save(input)
+    // And with one client: withClient(other).state.set(input). A name that is not a
+    // JavaScript name is a quoted key: state['1x'](input).
     let mut names: HashMap<String, Vec<String>> = HashMap::new(); // {a name of the file: its path in the module of the bindings}
     for node in root.walk() {
         let source = if node.kind() == "import_statement" {
@@ -118,7 +123,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         } else {
             None
         };
-        if !source.is_some_and(|s| WORKERS_MODULE.is_match(&s)) {
+        if !source.is_some_and(|s| s == LIBRARY || WORKERS_MODULE.is_match(&s)) {
             continue;
         }
         for part in node.walk() {
@@ -139,22 +144,12 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if node.kind() != "call_expression" {
             continue;
         }
-        let mut members = Vec::new();
-        let mut part = node.field("function");
-        while let Some(p) = part.filter(|p| p.kind() == "member_expression") {
-            members.insert(0, text(p.field("property")));
-            part = p.field("object");
-        }
+        let (part, members) = chain(node.field("function"));
         if let Some(p) = part.filter(|p| p.kind() == "call_expression")
             && !members.is_empty()
         {
             // The chain starts at a call. `withClient(other)` gives the bindings with one client.
-            let mut made = Vec::new();
-            let mut maker = p.field("function");
-            while let Some(m) = maker.filter(|m| m.kind() == "member_expression") {
-                made.insert(0, text(m.field("property")));
-                maker = m.field("object");
-            }
+            let (maker, made) = chain(p.field("function"));
             let known = maker
                 .filter(|m| m.kind() == "identifier")
                 .and_then(|m| names.get(&m.text()));
@@ -183,6 +178,26 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         }
     }
     out
+}
+
+/// The names of a chain of members, and the node it starts at: `a.b['c']` is
+/// (`a`, [b, c]). A key in brackets is a name only when it is a fixed text.
+fn chain(node: Option<N>) -> (Option<N>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut part = node;
+    while let Some(p) = part {
+        let name = match p.kind() {
+            "member_expression" => text(p.field("property")),
+            "subscript_expression" => match unquote(p.field("index")) {
+                Some(name) => name,
+                None => break,
+            },
+            _ => break,
+        };
+        names.insert(0, name);
+        part = p.field("object");
+    }
+    (part, names)
 }
 
 pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {

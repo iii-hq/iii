@@ -1,0 +1,424 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The library `worker-clients` of `fx::generate` in a check. It is beside
+//! the compose file, one folder per language:
+//!
+//! ```text
+//! interfaces  the interface.json of each container: the function ids of the calls that the scan reads
+//! stale       the files of a called worker whose `from` line has another SHA-256 than its interface now
+//! files       what each VM of the check gets at /worker-clients
+//! generated   a path dependency on the library: its manifest has the iii:generated mark
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use super::generate::text::MARK;
+use super::json::{Json, Obj};
+use super::source::relative;
+use super::target::INTERFACE_FILE;
+use crate::config::ComposeFile;
+use crate::vm_call::WORKER_CLIENTS_DIR;
+
+/// The manifests that a package of the library has, one per language.
+const MANIFESTS: [&str; 4] = ["package.json", "Cargo.toml", "pyproject.toml", "go.mod"];
+
+/// The library of a compose file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Library {
+    /// The folder of the compose file.
+    pub base: PathBuf,
+    /// `<base>/worker-clients`.
+    pub folder: PathBuf,
+    /// Each container with an `interface.json`, in the order of the compose file.
+    pub workers: Vec<Worker>,
+}
+
+/// A container with an `interface.json`: the library can have its calls.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Worker {
+    /// The container key.
+    pub name: String,
+    /// Its `interface.json`, as a canonical path when it is one.
+    pub interface: PathBuf,
+    /// The SHA-256 of its bytes, in hex.
+    pub sha256: String,
+    pub value: Obj,
+}
+
+/// The library beside a compose file, or None when there is no folder
+/// `worker-clients`. The interfaces are the ones that `fx::generate` reads:
+/// in the `path://` folder of a container, or in `.iii/workers/<container>/`
+/// for a package. A file that does not read is left out.
+pub fn library_of(compose: &ComposeFile) -> Option<Library> {
+    let folder = compose.base_dir.join(WORKER_CLIENTS_DIR);
+    if !folder.is_dir() {
+        return None;
+    }
+    let mut workers = Vec::new();
+    for (name, container) in &compose.containers {
+        let dir = crate::build_step::worker_dir(&compose.path, name, container);
+        let file = fs::canonicalize(&dir).unwrap_or(dir).join(INTERFACE_FILE);
+        let Ok(bytes) = fs::read(&file) else {
+            continue;
+        };
+        let Some(value) = serde_json::from_slice::<Json>(&bytes)
+            .ok()
+            .and_then(|value| value.as_obj().cloned())
+        else {
+            continue;
+        };
+        workers.push(Worker {
+            name: name.clone(),
+            interface: file,
+            sha256: hex::encode(Sha256::digest(&bytes)),
+            value,
+        });
+    }
+    Some(Library {
+        base: fs::canonicalize(&compose.base_dir).unwrap_or_else(|_| compose.base_dir.clone()),
+        folder: fs::canonicalize(&folder).unwrap_or(folder),
+        workers,
+    })
+}
+
+/// The folder of the library of a worker language: `typescript` is `javascript`.
+pub fn target_of(language: &str) -> Option<&'static str> {
+    match language {
+        "javascript" | "typescript" => Some("javascript"),
+        "rust" => Some("rust"),
+        "python" => Some("python"),
+        "go" => Some("go"),
+        _ => None,
+    }
+}
+
+/// The comment at the start of a text, each line without its mark (`//` or
+/// `#`) and one space, when the first line is the mark of `fx::generate`.
+/// None for a file of a person.
+fn generated_header(text: &str) -> Option<Vec<&str>> {
+    let text = text.trim_start();
+    let mark = ["//", "#"]
+        .into_iter()
+        .find(|mark| text.starts_with(mark))?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map_while(|line| line.trim_start().strip_prefix(mark))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect();
+    lines.first()?.starts_with(MARK).then_some(lines)
+}
+
+/// Each `from <path> sha256:<hex>` line of a generated file: (path, hex).
+fn sources_of(text: &str) -> Vec<(&str, &str)> {
+    generated_header(text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|line| line.strip_prefix("from "))
+        .filter_map(|line| line.rsplit_once(" sha256:"))
+        .collect()
+}
+
+/// Whether `dir` is a package of the library: a manifest there has the
+/// `iii:generated` mark. `package.json` has it as the value of its `//` key;
+/// `Cargo.toml`, `pyproject.toml` and `go.mod` as their first comment.
+pub fn generated_package(dir: &Path) -> bool {
+    MANIFESTS.iter().any(|name| {
+        let Ok(text) = fs::read_to_string(dir.join(name)) else {
+            return false;
+        };
+        if *name == "package.json" {
+            return serde_json::from_str::<Json>(&text).is_ok_and(|value| {
+                value
+                    .get("//")
+                    .and_then(Json::as_str)
+                    .is_some_and(|mark| mark.starts_with(MARK))
+            });
+        }
+        generated_header(&text).is_some()
+    })
+}
+
+/// A warning for each called worker whose files in the library of `target`
+/// (`javascript`, `rust`, `python`, `go`) are older than its `interface.json`:
+/// the `from` line of the file has another SHA-256 than the file now.
+/// `called`: the workers whose functions the scan found called through the
+/// library.
+pub fn stale(library: &Library, target: &str, called: &BTreeSet<&str>) -> Vec<String> {
+    let folder = library.folder.join(target);
+    let Ok(files) = super::build::source_files(&folder) else {
+        return Vec::new();
+    };
+    // {worker: its files older than its interface}
+    let mut old: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for file in files {
+        let Ok(text) = fs::read_to_string(&file) else {
+            continue;
+        };
+        for (path, sha256) in sources_of(&text) {
+            let named = library.base.join(path);
+            let named = fs::canonicalize(&named).unwrap_or(named);
+            let changed = library.workers.iter().filter(|worker| {
+                called.contains(worker.name.as_str())
+                    && worker.interface == named
+                    && !worker.sha256.eq_ignore_ascii_case(sha256)
+            });
+            for worker in changed {
+                old.entry(&worker.name)
+                    .or_default()
+                    .push(relative(&library.base, &file));
+            }
+        }
+    }
+    old.into_iter()
+        .map(|(name, files)| {
+            let worker = library.workers.iter().find(|w| w.name == name);
+            let interface = worker.map_or_else(String::new, |w| {
+                relative(&library.base, &w.interface)
+            });
+            let (are, them) = if files.len() == 1 {
+                ("is", "it")
+            } else {
+                ("are", "them")
+            };
+            format!(
+                "{} {are} older than {interface}. `iii call fx::generate target={target} worker={name}` makes {them} again.",
+                files.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// The files of the library for a VM: each file, and its name under
+/// `/worker-clients`. The names of [`super::build::source_files`] stay out.
+pub fn files(library: &Library) -> std::io::Result<Vec<(PathBuf, String)>> {
+    Ok(super::build::source_files(&library.folder)?
+        .into_iter()
+        .filter_map(|file| {
+            let name = file
+                .strip_prefix(&library.folder)
+                .ok()?
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            Some((file, name))
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Tree(tempfile::TempDir);
+
+    impl Tree {
+        fn new() -> Self {
+            Tree(tempfile::tempdir().expect("a temp folder"))
+        }
+
+        fn path(&self, relative: &str) -> PathBuf {
+            fs::canonicalize(self.0.path())
+                .expect("canonical")
+                .join(relative)
+        }
+
+        fn write(&self, relative: &str, text: &str) -> &Self {
+            let path = self.path(relative);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            fs::write(path, text).expect("write");
+            self
+        }
+
+        fn compose(&self) -> ComposeFile {
+            ComposeFile::load(self.path("worker-compose.yaml")).expect("a compose file")
+        }
+    }
+
+    fn sha(text: &str) -> String {
+        hex::encode(Sha256::digest(text.as_bytes()))
+    }
+
+    const STATE: &str = r#"{"worker": "state", "functions": [{"id": "state::set"}]}"#;
+
+    /// A project: `state` (path://), `notes` (path://, no interface), `http`
+    /// (a package in `.iii/workers/http/`), the library of JavaScript.
+    fn project() -> Tree {
+        let tree = Tree::new();
+        tree.write(
+            "worker-compose.yaml",
+            "containers:\n  state:\n    worker: path://./workers/state\n  \
+             notes:\n    worker: path://./workers/notes\n  \
+             http:\n    worker: package://http\n    version: \"1\"\n",
+        )
+        .write("workers/state/iii.worker.yaml", "name: state\n")
+        .write("workers/state/interface.json", STATE)
+        .write("workers/notes/iii.worker.yaml", "name: notes\n")
+        .write(
+            ".iii/workers/http/interface.json",
+            r#"{"functions": [{"id": "http::status"}]}"#,
+        )
+        .write(
+            "worker-clients/javascript/state.js",
+            &format!(
+                "// iii:generated by fx::generate. Do not edit.\n// from workers/state/interface.json sha256:{}\n\nexport const state = {{}}\n",
+                sha(STATE)
+            ),
+        );
+        tree
+    }
+
+    #[test]
+    fn the_library_has_each_container_with_an_interface() {
+        let tree = project();
+        let library = library_of(&tree.compose()).expect("a library");
+        assert_eq!(library.folder, tree.path("worker-clients"));
+        let workers: Vec<(&str, PathBuf)> = library
+            .workers
+            .iter()
+            .map(|w| (w.name.as_str(), w.interface.clone()))
+            .collect();
+        assert_eq!(
+            workers,
+            [
+                ("state", tree.path("workers/state/interface.json")),
+                ("http", tree.path(".iii/workers/http/interface.json")),
+            ]
+        );
+        assert_eq!(library.workers[0].sha256, sha(STATE));
+        // No folder: no library.
+        fs::remove_dir_all(tree.path("worker-clients")).expect("remove");
+        assert!(library_of(&tree.compose()).is_none());
+    }
+
+    #[test]
+    fn a_called_worker_whose_interface_changed_gives_a_warning() {
+        let tree = project();
+        let called = BTreeSet::from(["state"]);
+        let library = library_of(&tree.compose()).expect("a library");
+        assert!(stale(&library, "javascript", &called).is_empty());
+        // The interface changed after the file was made.
+        tree.write(
+            "workers/state/interface.json",
+            r#"{"functions": [{"id": "state::set"}, {"id": "state::get"}]}"#,
+        )
+        .write(
+            "worker-clients/javascript/state.d.ts",
+            &format!(
+                "// iii:generated by fx::generate. Do not edit.\n// from workers/state/interface.json sha256:{}\n",
+                sha(STATE)
+            ),
+        );
+        let library = library_of(&tree.compose()).expect("a library");
+        assert_eq!(
+            stale(&library, "javascript", &called),
+            [
+                "worker-clients/javascript/state.d.ts, worker-clients/javascript/state.js are older \
+                 than workers/state/interface.json. `iii call fx::generate target=javascript \
+                 worker=state` makes them again."
+            ]
+        );
+        // A worker that the target does not call, another language: no warning.
+        assert!(stale(&library, "javascript", &BTreeSet::from(["http"])).is_empty());
+        assert!(stale(&library, "python", &called).is_empty());
+        // A file of a person has no `from` line that counts.
+        tree.write(
+            "worker-clients/javascript/state.d.ts",
+            &format!(
+                "// from workers/state/interface.json sha256:{}\n",
+                sha("old")
+            ),
+        );
+        let library = library_of(&tree.compose()).expect("a library");
+        assert_eq!(stale(&library, "javascript", &called).len(), 1);
+        assert!(stale(&library, "javascript", &called)[0].starts_with(
+            "worker-clients/javascript/state.js is older than workers/state/interface.json. "
+        ));
+    }
+
+    #[test]
+    fn a_python_header_and_its_hash_in_upper_case() {
+        let tree = project();
+        tree.write(
+            "worker-clients/python/worker_clients/state.py",
+            &format!(
+                "# iii:generated by fx::generate. Do not edit.\n# from workers/state/interface.json sha256:{}\n",
+                sha(STATE).to_uppercase()
+            ),
+        );
+        let library = library_of(&tree.compose()).expect("a library");
+        assert!(stale(&library, "python", &BTreeSet::from(["state"])).is_empty());
+        tree.write("workers/state/interface.json", "{}");
+        let library = library_of(&tree.compose()).expect("a library");
+        assert_eq!(
+            stale(&library, "python", &BTreeSet::from(["state"])),
+            [
+                "worker-clients/python/worker_clients/state.py is older than \
+                 workers/state/interface.json. `iii call fx::generate target=python worker=state` \
+                 makes it again."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_package_of_the_library_has_the_mark_in_its_manifest() {
+        let tree = Tree::new();
+        tree.write(
+            "js/package.json",
+            r#"{"//": "iii:generated by fx::generate. Do not edit.", "name": "worker-clients"}"#,
+        )
+        .write(
+            "rs/Cargo.toml",
+            "# iii:generated by fx::generate. Do not edit.\n[package]\nname = \"worker-clients\"\n",
+        )
+        .write(
+            "py/pyproject.toml",
+            "\n# iii:generated by fx::generate. Do not edit.\n[project]\n",
+        )
+        .write(
+            "go/go.mod",
+            "// iii:generated by fx::generate. Do not edit.\nmodule worker-clients\n",
+        )
+        .write(
+            "mine/package.json",
+            r#"{"name": "x", "//": "not iii:generated"}"#,
+        )
+        .write(
+            "mine2/Cargo.toml",
+            "[package]\n# iii:generated by fx::generate. Do not edit.\n",
+        )
+        .write("mine3/package.json", "// iii:generated\n{");
+        for generated in ["js", "rs", "py", "go"] {
+            assert!(generated_package(&tree.path(generated)), "{generated}");
+        }
+        for mine in ["mine", "mine2", "mine3", "none"] {
+            assert!(!generated_package(&tree.path(mine)), "{mine}");
+        }
+    }
+
+    #[test]
+    fn the_files_of_a_vm_have_their_path_in_the_library() {
+        let tree = project();
+        tree.write("worker-clients/javascript/node_modules/x/index.js", "")
+            .write("worker-clients/rust/src/lib.rs", "")
+            .write("worker-clients/rust/target/debug/x", "");
+        let library = library_of(&tree.compose()).expect("a library");
+        let names: Vec<String> = files(&library)
+            .expect("files")
+            .into_iter()
+            .map(|(file, name)| {
+                assert_eq!(file, tree.path("worker-clients").join(&name));
+                name
+            })
+            .collect();
+        assert_eq!(names, ["javascript/state.js", "rust/src/lib.rs"]);
+    }
+}

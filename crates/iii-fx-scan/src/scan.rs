@@ -362,7 +362,7 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
     }
     // The calls through a generated binding. The name in one of them, as the `get`
     // of `notes.get(...)`, is a function of another worker, and not a local one.
-    let empty = Bindings::new();
+    let empty = Bindings::default();
     let bindings = bindings.unwrap_or(&empty);
     let bound: Vec<Vec<(N, String)>> = s
         .roots

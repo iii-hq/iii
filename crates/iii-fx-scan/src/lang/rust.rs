@@ -18,6 +18,9 @@ use crate::Bindings;
 use crate::tree::{N, last_part, starts_lower, starts_upper, strip, text, unquote};
 use crate::value::{dict_set, effect_field, value_of};
 
+/// The crate of the library of `fx::generate`.
+const LIBRARY: &str = "worker_clients";
+
 static GENERICS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<.*").expect("a valid regex"));
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
@@ -396,13 +399,14 @@ fn uses(
 }
 
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
-    // A call through a binding, with each form of `use`:
-    //   workers::state::get(input)
-    //   use workers::{audit, state};      state::get(input)
-    //   use workers::audit::record;       record(event)
-    //   use workers::state as st;         st::get(input)
-    //   use workers::*;                   state::get(input)
-    // And with one client: workers::with_client(&other).state().get(input)
+    // A call through a binding, with each form of `use`, of the library crate
+    // `worker_clients` or of the demo module `workers`:
+    //   worker_clients::state::get(input)
+    //   use worker_clients::{audit, state};      state::get(input)
+    //   use worker_clients::audit::record;       record(event)
+    //   use worker_clients::state as st;         st::get(input)
+    //   use worker_clients::*;                   state::get(input)
+    // And with one client: worker_clients::with_client(&other).state().get(input)
     let mut names = HashMap::new(); // {a name of the file: its path}
     let mut globs = Vec::new(); // the paths of each `use path::*`
     for node in root.walk() {
@@ -420,12 +424,14 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         .map(|n| text(n.field("name")))
         .collect();
 
+    // The path under the root of the bindings: the crate `worker_clients`, or the demo module `workers`.
     let under_workers = |path: Vec<String>| -> Option<Vec<String>> {
         let path: Vec<String> = path
             .into_iter()
-            .filter(|part| !["crate", "self", "super"].contains(&part.as_str()))
+            .filter(|part| !["", "crate", "self", "super"].contains(&part.as_str()))
             .collect();
-        (path.first().map(String::as_str) == Some("workers")).then(|| path[1..].to_vec())
+        matches!(path.first().map(String::as_str), Some(LIBRARY | "workers"))
+            .then(|| path[1..].to_vec())
     };
     // The paths that the name of a called function can have, with the `use` of the file.
     let paths_of = |function: N| -> Vec<Option<Vec<String>>> {

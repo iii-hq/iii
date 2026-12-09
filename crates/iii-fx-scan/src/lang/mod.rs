@@ -318,9 +318,9 @@ impl Lang {
     }
 }
 
-/// `bindings[path]`, when the path is there.
+/// The id of the names `path`, when the path is there.
 fn bound(bindings: &Bindings, path: &[String]) -> Option<String> {
-    bindings.get(path).cloned()
+    bindings.names.get(path).cloned()
 }
 
 /// The first two arguments, when there are two or more.

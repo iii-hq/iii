@@ -6,7 +6,7 @@
 
 //! Go.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
@@ -14,6 +14,11 @@ use super::{TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, strip_chars, text, unquote};
 use crate::value::{dict_set, effect_field, value_of};
+
+/// The module of the library of `fx::generate`: one package per worker, `worker-clients/<worker>`.
+const LIBRARY: &str = "worker-clients";
+/// The function of a package of the library that gives its calls with one client.
+const WITH: &str = "With";
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -86,10 +91,18 @@ pub(super) fn params(node: N) -> Vec<String> {
 }
 
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
-    // A call through a binding, with each form of import of the package `workers`:
+    // A call through the library, one package per worker:
+    //   import "worker-clients/state"        state.Set(ctx, input)
+    //   import st "worker-clients/state"     st.Set(ctx, input)
+    //   import . "worker-clients/state"      Set(ctx, input)
+    // And with one client: state.With(other).Set(ctx, input).
+    // A call through the demo package `workers`:
     //   import "stock/workers"      workers.Audit.Log(ctx, input)
     //   import w "stock/workers"    w.Audit.Log(ctx, input)
     //   import . "stock/workers"    Audit.Log(ctx, input)
+    let empty = BTreeMap::new();
+    let mut library: HashMap<String, &BTreeMap<String, String>> = HashMap::new(); // {a name of the file: the calls of its worker}
+    let mut library_dot = Vec::new();
     let mut packages = HashSet::new();
     let mut dot = false;
     for node in root.walk() {
@@ -97,7 +110,25 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
             continue;
         }
         let path = text(node.field("path"));
-        if last_part(strip_chars(&path, &['"', '`']), "/") != "workers" {
+        let path = strip_chars(&path, &['"', '`']);
+        if let Some(worker) = path
+            .strip_prefix(LIBRARY)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            let calls = bindings.packages.get(worker).unwrap_or(&empty);
+            match node.field("name") {
+                None => {
+                    library.insert(package_name(worker), calls);
+                }
+                Some(name) if name.kind() == "dot" => library_dot.push(calls),
+                Some(name) if name.kind() != "blank_identifier" => {
+                    library.insert(name.text(), calls);
+                }
+                Some(_) => {}
+            }
+            continue;
+        }
+        if last_part(path, "/") != "workers" {
             continue;
         }
         match node.field("name") {
@@ -116,27 +147,84 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if node.kind() != "call_expression" {
             continue;
         }
-        let mut names = Vec::new();
-        let mut part = node.field("function");
-        while let Some(p) = part.filter(|p| p.kind() == "selector_expression") {
-            names.insert(0, text(p.field("field")));
-            part = p.field("operand");
-        }
-        let Some(start) = part.filter(|p| p.kind() == "identifier") else {
-            continue;
-        };
-        let path: Vec<String> = if packages.contains(&start.text()) {
-            names
-        } else if dot {
-            std::iter::once(start.text()).chain(names).collect()
-        } else {
-            continue;
-        };
-        if let Some(id) = bound(bindings, &path) {
+        if let Some(id) = demo_call(node, bindings, &packages, dot)
+            .or_else(|| library_call(node, &library, &library_dot))
+        {
             out.push((node, id));
         }
     }
     out
+}
+
+/// The name of the package of a worker in the library: the worker name in lower
+/// case, with only its letters and digits: `iii-http` is `iiihttp`.
+fn package_name(worker: &str) -> String {
+    worker
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// The id of a call through the demo package `workers`.
+fn demo_call(
+    node: N,
+    bindings: &Bindings,
+    packages: &HashSet<String>,
+    dot: bool,
+) -> Option<String> {
+    let mut names = Vec::new();
+    let mut part = node.field("function");
+    while let Some(p) = part.filter(|p| p.kind() == "selector_expression") {
+        names.insert(0, text(p.field("field")));
+        part = p.field("operand");
+    }
+    let start = part.filter(|p| p.kind() == "identifier")?;
+    let path: Vec<String> = if packages.contains(&start.text()) {
+        names
+    } else if dot {
+        std::iter::once(start.text()).chain(names).collect()
+    } else {
+        return None;
+    };
+    bound(bindings, &path)
+}
+
+/// The id of a call through a package of the library: `state.Set(..)`,
+/// `state.With(c).Set(..)`, and `Set(..)`, `With(c).Set(..)` with a dot import.
+fn library_call(
+    node: N,
+    library: &HashMap<String, &BTreeMap<String, String>>,
+    dot: &[&BTreeMap<String, String>],
+) -> Option<String> {
+    let function = node.field("function")?;
+    let in_dot = |name: &str| dot.iter().find_map(|calls| calls.get(name).cloned());
+    if function.kind() == "identifier" {
+        return in_dot(&function.text());
+    }
+    if function.kind() != "selector_expression" {
+        return None;
+    }
+    let name = text(function.field("field"));
+    let operand = function.field("operand")?;
+    if operand.kind() == "identifier" {
+        return library.get(&operand.text())?.get(&name).cloned();
+    }
+    // `state.With(c)` gives the calls with one client.
+    if operand.kind() != "call_expression" {
+        return None;
+    }
+    let maker = operand.field("function")?;
+    match maker.kind() {
+        "selector_expression" if text(maker.field("field")) == WITH => {
+            let package = maker
+                .field("operand")
+                .filter(|p| p.kind() == "identifier")?;
+            library.get(&package.text())?.get(&name).cloned()
+        }
+        "identifier" if maker.text() == WITH => in_dot(&name),
+        _ => None,
+    }
 }
 
 pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {

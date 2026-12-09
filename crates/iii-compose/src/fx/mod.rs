@@ -13,6 +13,7 @@
 //!
 //! ```text
 //! target  the worker folder, its manifest, its compose entry, its cases
+//! clients the library worker-clients: the names that the scan reads, its stale files, its VM files
 //! mocks   the listeners of the http and tcp mocks, the function and file mocks
 //! build   the host build of a worker for the Linux of the VM
 //! error   the errors of the check, each with its code
@@ -35,6 +36,7 @@
 //! writes the file and answers with its `errors`.
 
 pub mod build;
+pub mod clients;
 pub mod error;
 pub mod generate;
 pub mod json;

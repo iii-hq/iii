@@ -1,0 +1,560 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The calls through the library `worker-clients` of `fx::generate`, in each
+//! language and each form of import. The names are the ones of
+//! `binding_names` in iii-compose: `state::set` and `http::webhook-listener::status`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use iii_fx_scan::{Bindings, Scan, scan};
+
+/// A new worker folder with these files, under the temp folder of the tests.
+fn worker(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("iii-fx-scan-clients")
+        .join(name);
+    if folder.exists() {
+        fs::remove_dir_all(&folder).expect("remove the old folder");
+    }
+    for (file, text) in files {
+        let path = folder.join(file);
+        fs::create_dir_all(path.parent().expect("a parent")).expect("make the folder");
+        fs::write(path, text).expect("write the file");
+    }
+    folder
+}
+
+/// The names of the library in a language, as iii-compose gives them.
+fn names(pairs: &[(&[&str], &str)]) -> Bindings {
+    pairs
+        .iter()
+        .map(|(path, id)| {
+            (
+                path.iter().map(|part| part.to_string()).collect(),
+                id.to_string(),
+            )
+        })
+        .collect()
+}
+
+/// (line, function id, the called expression) of each call through the library.
+fn bound(found: &Scan) -> Vec<(usize, String, String)> {
+    found
+        .calls
+        .iter()
+        .filter(|call| call.how == "binding")
+        .map(|call| {
+            (
+                call.line,
+                call.target.clone().unwrap_or_default(),
+                call.text.clone(),
+            )
+        })
+        .collect()
+}
+
+fn row(line: usize, id: &str, text: &str) -> (usize, String, String) {
+    (line, id.to_string(), text.to_string())
+}
+
+// ---------------------------------------------------------------- JavaScript
+
+fn javascript() -> Bindings {
+    names(&[
+        (&["state", "set"], "state::set"),
+        (&["state", "listKeys"], "state::list_keys"),
+        (&["state", "1x"], "state::1x"),
+        (
+            &["http", "webhookListener", "status"],
+            "http::webhook-listener::status",
+        ),
+    ])
+}
+
+#[test]
+fn javascript_named_import_and_nested_ids() {
+    let folder = worker(
+        "js-named",
+        &[(
+            "worker.ts",
+            "import { state, http } from 'worker-clients'\n\
+             await state.set({ key: 'a' })\n\
+             await state.listKeys({})\n\
+             await http.webhookListener.status({})\n\
+             await state['1x']({})\n",
+        )],
+    );
+    let found = scan(&folder, Some(&javascript())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(2, "state::set", "state.set"),
+            row(3, "state::list_keys", "state.listKeys"),
+            row(
+                4,
+                "http::webhook-listener::status",
+                "http.webhookListener.status"
+            ),
+            row(5, "state::1x", "state['1x']"),
+        ]
+    );
+}
+
+#[test]
+fn javascript_alias_namespace_and_explicit_client() {
+    let folder = worker(
+        "js-forms",
+        &[(
+            "worker.js",
+            "import { state as s, withClient } from 'worker-clients'\n\
+             import * as w from 'worker-clients'\n\
+             await s.set({})\n\
+             await w.state.set({})\n\
+             await withClient(client).state.set({})\n\
+             await w.withClient(client).http.webhookListener.status({})\n",
+        )],
+    );
+    let found = scan(&folder, Some(&javascript())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(3, "state::set", "s.set"),
+            row(4, "state::set", "w.state.set"),
+            row(5, "state::set", "withClient(client).state.set"),
+            row(
+                6,
+                "http::webhook-listener::status",
+                "w.withClient(client).http.webhookListener.status"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn javascript_names_that_are_not_generated_calls_give_nothing() {
+    let folder = worker(
+        "js-not",
+        &[(
+            "worker.ts",
+            "import { state } from 'worker-clients'\n\
+             import { http } from 'other'\n\
+             import { withClient } from 'worker-clients/index.js'\n\
+             await state.get({})\n\
+             await http.webhookListener.status({})\n\
+             await withClient(client).state.set({})\n\
+             await other.state.set({})\n\
+             withClient\n\
+             const set = state.set\n",
+        )],
+    );
+    let found = scan(&folder, Some(&javascript())).expect("the scan");
+    assert_eq!(bound(&found), []);
+}
+
+/// A call through the library names a function of another worker, not the
+/// local function with its name: the engine call in the local `set` is the
+/// start's, not the handler's.
+#[test]
+fn javascript_a_call_through_the_library_is_not_a_local_function() {
+    let folder = worker(
+        "js-local",
+        &[(
+            "worker.ts",
+            "import { state } from 'worker-clients'\n\
+             function set() {\n\
+             \x20 return iii.call({ function_id: 'audit::log', payload: {} })\n\
+             }\n\
+             iii.registerFunction('orders::save', async (input) => {\n\
+             \x20 return state.set(input)\n\
+             })\n",
+        )],
+    );
+    let found = scan(&folder, Some(&javascript())).expect("the scan");
+    let owners: Vec<(Option<String>, Vec<String>)> = found
+        .calls
+        .iter()
+        .map(|call| (call.target.clone(), call.functions.clone()))
+        .collect();
+    assert_eq!(
+        owners,
+        [
+            (Some("audit::log".into()), vec![]),
+            (Some("state::set".into()), vec!["orders::save".into()]),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------- Python
+
+fn python() -> Bindings {
+    names(&[
+        (&["state", "set"], "state::set"),
+        (&["state", "set_async"], "state::set"),
+        (
+            &["http", "webhook_listener", "status"],
+            "http::webhook-listener::status",
+        ),
+        (
+            &["http", "webhook_listener", "status_async"],
+            "http::webhook-listener::status",
+        ),
+    ])
+}
+
+#[test]
+fn python_from_import_alias_async_and_nested_ids() {
+    let folder = worker(
+        "py-from",
+        &[(
+            "worker.py",
+            "from worker_clients import state, http\n\
+             from worker_clients import state as s\n\
+             state.set({})\n\
+             await state.set_async({})\n\
+             http.webhook_listener.status({})\n\
+             s.set({})\n",
+        )],
+    );
+    let found = scan(&folder, Some(&python())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(3, "state::set", "state.set"),
+            row(4, "state::set", "state.set_async"),
+            row(
+                5,
+                "http::webhook-listener::status",
+                "http.webhook_listener.status"
+            ),
+            row(6, "state::set", "s.set"),
+        ]
+    );
+}
+
+#[test]
+fn python_module_imports_star_and_explicit_client() {
+    let folder = worker(
+        "py-module",
+        &[
+            (
+                "worker.py",
+                "import worker_clients\n\
+                 import worker_clients as wc\n\
+                 from worker_clients import with_client\n\
+                 worker_clients.state.set({})\n\
+                 wc.state.set_async({})\n\
+                 with_client(client).state.set({})\n\
+                 wc.with_client(client).http.webhook_listener.status({})\n",
+            ),
+            (
+                "star.py",
+                "import worker_clients.state\n\
+                 from worker_clients import *\n\
+                 state.set({})\n\
+                 with_client(client).state.set_async({})\n\
+                 worker_clients.state.set({})\n",
+            ),
+        ],
+    );
+    let found = scan(&folder, Some(&python())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(3, "state::set", "state.set"),
+            row(4, "state::set", "with_client(client).state.set_async"),
+            row(5, "state::set", "worker_clients.state.set"),
+            row(4, "state::set", "worker_clients.state.set"),
+            row(5, "state::set", "wc.state.set_async"),
+            row(6, "state::set", "with_client(client).state.set"),
+            row(
+                7,
+                "http::webhook-listener::status",
+                "wc.with_client(client).http.webhook_listener.status"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn python_names_that_are_not_generated_calls_give_nothing() {
+    let folder = worker(
+        "py-not",
+        &[(
+            "worker.py",
+            "from worker_clients import state\n\
+             from other import http\n\
+             import worker_clients.state as st\n\
+             state.get({})\n\
+             http.webhook_listener.status({})\n\
+             st.set({})\n\
+             st.state.set({})\n\
+             other.with_client(client).state.set({})\n\
+             with_client(client).state.set({})\n",
+        )],
+    );
+    let found = scan(&folder, Some(&python())).expect("the scan");
+    assert_eq!(bound(&found), []);
+}
+
+// ---------------------------------------------------------------- Rust
+
+fn rust() -> Bindings {
+    names(&[
+        (&["state", "set"], "state::set"),
+        (
+            &["http", "webhook_listener", "status"],
+            "http::webhook-listener::status",
+        ),
+    ])
+}
+
+#[test]
+fn rust_use_full_path_alias_and_nested_ids() {
+    let folder = worker(
+        "rs-use",
+        &[(
+            "src/main.rs",
+            "use worker_clients::state;\n\
+             use worker_clients::http;\n\
+             use worker_clients::state as st;\n\
+             async fn main() {\n\
+             \x20   state::set(input).await;\n\
+             \x20   worker_clients::state::set(input).await;\n\
+             \x20   ::worker_clients::state::set(input).await;\n\
+             \x20   http::webhook_listener::status(input).await;\n\
+             \x20   st::set(input).await;\n\
+             }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&rust())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(5, "state::set", "state::set"),
+            row(6, "state::set", "worker_clients::state::set"),
+            row(7, "state::set", "::worker_clients::state::set"),
+            row(
+                8,
+                "http::webhook-listener::status",
+                "http::webhook_listener::status"
+            ),
+            row(9, "state::set", "st::set"),
+        ]
+    );
+}
+
+#[test]
+fn rust_glob_function_use_and_explicit_client() {
+    let folder = worker(
+        "rs-client",
+        &[
+            (
+                "src/main.rs",
+                "use worker_clients::with_client;\n\
+                 use worker_clients::state::set;\n\
+                 async fn main() {\n\
+                 \x20   with_client(&client).state().set(input).await;\n\
+                 \x20   worker_clients::with_client(&client).http().webhook_listener().status(input).await;\n\
+                 \x20   set(input).await;\n\
+                 }\n",
+            ),
+            (
+                "src/glob.rs",
+                "use worker_clients::*;\n\
+                 async fn go() {\n\
+                 \x20   state::set(input).await;\n\
+                 \x20   with_client(&client).state().set(input).await;\n\
+                 }\n",
+            ),
+        ],
+    );
+    let found = scan(&folder, Some(&rust())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(3, "state::set", "state::set"),
+            row(4, "state::set", "with_client(&client).state().set"),
+            row(4, "state::set", "with_client(&client).state().set"),
+            row(
+                5,
+                "http::webhook-listener::status",
+                "worker_clients::with_client(&client).http().webhook_listener().status"
+            ),
+            row(6, "state::set", "set"),
+        ]
+    );
+}
+
+#[test]
+fn rust_names_that_are_not_generated_calls_give_nothing() {
+    let folder = worker(
+        "rs-not",
+        &[(
+            "src/main.rs",
+            "use other::state;\n\
+             async fn main() {\n\
+             \x20   state::set(input).await;\n\
+             \x20   http::webhook_listener::status(input).await;\n\
+             \x20   worker_clients::state::get(input).await;\n\
+             \x20   other::with_client(&client).state().set(input).await;\n\
+             \x20   worker_clients::with_client(&client).state().get(input).await;\n\
+             }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&rust())).expect("the scan");
+    assert_eq!(bound(&found), []);
+}
+
+// ---------------------------------------------------------------- Go
+
+fn go() -> Bindings {
+    Bindings {
+        names: BTreeMap::new(),
+        packages: BTreeMap::from([
+            (
+                "state".to_string(),
+                BTreeMap::from([("Set".to_string(), "state::set".to_string())]),
+            ),
+            (
+                "iii-http".to_string(),
+                BTreeMap::from([(
+                    "WebhookListenerStatus".to_string(),
+                    "http::webhook-listener::status".to_string(),
+                )]),
+            ),
+        ]),
+    }
+}
+
+#[test]
+fn go_package_per_worker_alias_and_explicit_client() {
+    let folder = worker(
+        "go-library",
+        &[
+            (
+                "main.go",
+                "package main\n\
+                 import (\n\
+                 \t\"worker-clients/state\"\n\
+                 \th \"worker-clients/iii-http\"\n\
+                 )\n\
+                 func run() {\n\
+                 \tstate.Set(ctx, input)\n\
+                 \th.WebhookListenerStatus(ctx, input)\n\
+                 \tstate.With(client).Set(ctx, input)\n\
+                 \th.With(client).WebhookListenerStatus(ctx, input)\n\
+                 }\n",
+            ),
+            (
+                "plain.go",
+                "package main\n\
+                 import \"worker-clients/iii-http\"\n\
+                 func plain() { iiihttp.WebhookListenerStatus(ctx, input) }\n",
+            ),
+        ],
+    );
+    let found = scan(&folder, Some(&go())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(7, "state::set", "state.Set"),
+            row(
+                8,
+                "http::webhook-listener::status",
+                "h.WebhookListenerStatus"
+            ),
+            row(9, "state::set", "state.With(client).Set"),
+            row(
+                10,
+                "http::webhook-listener::status",
+                "h.With(client).WebhookListenerStatus"
+            ),
+            row(
+                3,
+                "http::webhook-listener::status",
+                "iiihttp.WebhookListenerStatus"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn go_dot_import() {
+    let folder = worker(
+        "go-dot",
+        &[(
+            "main.go",
+            "package main\n\
+             import . \"worker-clients/state\"\n\
+             func run() {\n\
+             \tSet(ctx, input)\n\
+             \tWith(client).Set(ctx, input)\n\
+             }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&go())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(4, "state::set", "Set"),
+            row(5, "state::set", "With(client).Set"),
+        ]
+    );
+}
+
+#[test]
+fn go_package_name_is_the_key_in_lower_case_with_its_letters_and_digits() {
+    let mut bindings = go();
+    bindings.packages.insert(
+        "Audit_Log-2".to_string(),
+        BTreeMap::from([("Log".to_string(), "audit::log".to_string())]),
+    );
+    let folder = worker(
+        "go-name",
+        &[(
+            "main.go",
+            "package main\n\
+             import \"worker-clients/Audit_Log-2\"\n\
+             func run() { auditlog2.Log(ctx, input) }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&bindings)).expect("the scan");
+    assert_eq!(bound(&found), [row(3, "audit::log", "auditlog2.Log")]);
+}
+
+#[test]
+fn go_names_that_are_not_generated_calls_give_nothing() {
+    let folder = worker(
+        "go-not",
+        &[(
+            "main.go",
+            "package main\n\
+             import (\n\
+             \t\"worker-clients/state\"\n\
+             \th \"worker-clients/iii-http\"\n\
+             \t_ \"worker-clients/notes\"\n\
+             \t\"example.com/worker-clients/audit\"\n\
+             \t\"worker-clients/stock\"\n\
+             )\n\
+             func run() {\n\
+             \tstate.Get(ctx, input)\n\
+             \tiiihttp.WebhookListenerStatus(ctx, input)\n\
+             \th.Other(ctx, input)\n\
+             \taudit.Log(ctx, input)\n\
+             \tstock.Reserve(ctx, input)\n\
+             \tstock.Set(ctx, input)\n\
+             \tstock.WebhookListenerStatus(ctx, input)\n\
+             \tstate.Other(client).Set(ctx, input)\n\
+             \tSet(ctx, input)\n\
+             }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&go())).expect("the scan");
+    assert_eq!(bound(&found), []);
+}

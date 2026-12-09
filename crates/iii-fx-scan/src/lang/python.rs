@@ -15,6 +15,9 @@ use crate::Bindings;
 use crate::tree::{N, last_part, text, unquote};
 use crate::value::{dict_set, effect_field, effect_kind, value_of};
 
+/// The package of the library of `fx::generate`.
+const LIBRARY: &str = "worker_clients";
+
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
     for node in root.walk() {
@@ -121,13 +124,15 @@ pub(super) fn keyword_argument<'a>(call: N<'a>, key: &str) -> Option<N<'a>> {
 }
 
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
-    // A call through a binding, with each form of import:
-    //   from workers import notes         notes.get(payload)
-    //   from .workers import notes        notes.get(payload)
-    //   from workers import notes as n    n.get(payload)
-    //   import workers                    workers.notes.get(payload)
-    //   import workers as w               w.notes.get(payload)
-    //   from workers import *             notes.get(payload)
+    // A call through a binding, with each form of import, of the library or of the demo module:
+    //   from worker_clients import state         state.set(payload), state.set_async(payload)
+    //   from worker_clients import state as s    s.set(payload)
+    //   import worker_clients                    worker_clients.state.set(payload)
+    //   import worker_clients as w               w.state.set(payload)
+    //   from worker_clients import *             state.set(payload)
+    //   from workers import notes                notes.get(payload)
+    //   from .workers import notes               notes.get(payload)
+    // And with one client: with_client(other).state.set(payload).
     let mut names: HashMap<String, Vec<String>> = HashMap::new(); // {a name of the file: its path in the module of the bindings}
     let mut star = false;
     for node in root.walk() {
@@ -135,7 +140,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if node.kind() == "import_from_statement"
             && matches!(
                 text(node.field("module_name")).as_str(),
-                "workers" | ".workers"
+                LIBRARY | "workers" | ".workers"
             )
         {
             for part in node.named().into_iter().skip(1) {
@@ -155,45 +160,71 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
                 } else {
                     part.text()
                 };
-                if name == "workers" {
+                // `import worker_clients.state` binds `worker_clients`.
+                let dotted = !aliased && name.starts_with(&format!("{LIBRARY}."));
+                if name == "workers" || name == LIBRARY || dotted {
                     let alias = if aliased {
                         text(part.field("alias"))
                     } else {
-                        "workers".to_string()
+                        name.split('.').next().unwrap_or_default().to_string()
                     };
                     names.insert(alias, vec![]);
                 }
             }
         }
     }
+    // The path of a name of the file in the module of the bindings.
+    let path_of = |first: String, rest: Vec<String>| -> Option<Vec<String>> {
+        match names.get(&first) {
+            Some(prefix) => Some(prefix.iter().cloned().chain(rest).collect()),
+            None if star => Some(std::iter::once(first).chain(rest).collect()),
+            None => None,
+        }
+    };
     let mut out = Vec::new();
     for node in root.walk() {
         if node.kind() != "call" {
             continue;
         }
-        let mut members = Vec::new();
-        let mut part = node.field("function");
-        while let Some(p) = part.filter(|p| p.kind() == "attribute") {
-            members.insert(0, text(p.field("attribute")));
-            part = p.field("object");
+        let (part, members) = attributes(node.field("function"));
+        if members.is_empty() {
+            continue;
+        }
+        if let Some(p) = part.filter(|p| p.kind() == "call") {
+            // The chain starts at a call. `with_client(other)` gives the bindings with one client.
+            let (maker, made) = attributes(p.field("function"));
+            let made = maker
+                .filter(|m| m.kind() == "identifier")
+                .and_then(|m| path_of(m.text(), made));
+            if made.is_some_and(|path| path == ["with_client"])
+                && let Some(id) = bound(bindings, &members)
+            {
+                out.push((node, id));
+            }
+            continue;
         }
         let Some(start) = part.filter(|p| p.kind() == "identifier") else {
             continue;
         };
-        if members.is_empty() {
+        let Some(path) = path_of(start.text(), members) else {
             continue;
-        }
-        let first = start.text();
-        let path: Vec<String> = match names.get(&first) {
-            Some(prefix) => prefix.iter().chain(&members).cloned().collect(),
-            None if star => std::iter::once(first).chain(members).collect(),
-            None => continue,
         };
         if let Some(id) = bound(bindings, &path) {
             out.push((node, id));
         }
     }
     out
+}
+
+/// The names of a chain of attributes, and the node it starts at: `a.b.c` is (`a`, [b, c]).
+fn attributes(node: Option<N>) -> (Option<N>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut part = node;
+    while let Some(p) = part.filter(|p| p.kind() == "attribute") {
+        names.insert(0, text(p.field("attribute")));
+        part = p.field("object");
+    }
+    (part, names)
 }
 
 pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
