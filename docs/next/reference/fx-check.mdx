@@ -19,7 +19,7 @@ iii call fx::check path=./state
  │ read     iii.worker.yaml, the compose entry, cases.json; the source scan
  │ build    each path:// worker for the Linux of the VM; the worker under test with coverage
  │ stack    an engine with iii-calls-record, a sandbox adapter, the mock listeners
- │ VMs      one per worker: upload, install (network open), start in order (network observed)
+ │ VMs      one per worker: upload (and worker-clients/), install (network open), start in order
  │ cases    each case: mocks, call, connections, disk changes, calls, coverage
  ▼ write    interface.json; an ERROR makes its function unknown
 ```
@@ -105,8 +105,8 @@ tables below.
 
 ### `source`
 
-- The files that the scan reads: the code of the worker, without tests and without the generated
-  bindings module.
+- The files that the scan reads: the code of the worker, without tests and without a generated file:
+  a file that starts with `// iii:generated` or `# iii:generated`.
 - `iii.worker.yaml`, `cases.json`, and each of these files at the top of the worker folder:
   `Cargo.toml`, `Cargo.lock`, `go.mod`, `go.sum`, `go.work`, `package.json`, `package-lock.json`,
   `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`, `pyproject.toml`,
@@ -125,6 +125,10 @@ tables below.
   `dependencies`, `devDependencies`, `optionalDependencies`, or `peerDependencies`. Python: `-e` or
   a local folder in `requirements.txt`; `path` in `tool.uv.sources` or `tool.poetry.dependencies`;
   `@ file:` in `project.dependencies`.
+- A path dependency on a package of the library [`worker-clients`](#the-library-worker-clients) is
+  not in `source` and gives no warning, in each language. A package of the library is a folder whose
+  `package.json` has a `//` key that starts with `iii:generated`, or whose `Cargo.toml`,
+  `pyproject.toml`, or `go.mod` starts with a `#` or `//` comment that starts with `iii:generated`.
 
 ### `build`
 
@@ -155,12 +159,12 @@ manifest of each `path://` worker of the run is read the same way.
 A function that an ERROR names keeps the items that the check knows. The thing with no type is not
 an item.
 
-| ERROR                                           | The functions that it makes `unknown`                                  |
-| ----------------------------------------------- | ---------------------------------------------------------------------- |
-| A thing with no type on a line that ran         | The function of the case. At the start: each function.                 |
-| A type that the check cannot read               | The functions that reach the type. A type of the start: each function. |
-| A `Call` type that names another function       | The functions that reach the call.                                     |
-| One more client of the worker; a refused client | Each function.                                                         |
+| ERROR                                     | The functions that it makes `unknown`                                  |
+| ----------------------------------------- | ---------------------------------------------------------------------- |
+| A thing with no type on a line that ran   | The function of the case. At the start: each function.                 |
+| A type that the check cannot read         | The functions that reach the type. A type of the start: each function. |
+| A `Call` type that names another function | The functions that reach the call.                                     |
+| A refused client                          | Each function.                                                         |
 
 ### An item
 
@@ -240,6 +244,65 @@ The run holds the worker, the workers in its `start_after` and in its manifest `
 workers they need in turn, and the workers whose `start_after` names the worker under test. They
 start in `start_after` order. Each one gets `III_URL` (the check's engine), `III_WORKER_NAME`, and
 `III_CONFIG_NAME`. A dependency's `interface.json` goes beside its program in its VM.
+
+## The library `worker-clients`
+
+The library of [`fx::generate`](./fx-generate) is the folder `worker-clients/` beside the compose
+file. The check uses it when the worker under test has a compose entry and the folder is there.
+
+| Use      | What the check does                                                                                                                                                                                       |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The scan | Reads each call through the library as a call to its function id. See [Calls through the library](#calls-through-the-library).                                                                            |
+| The VMs  | Puts `worker-clients/` at `/worker-clients` in each VM of the run, read-only, before the install. A path from the worker folder, as `../../worker-clients/javascript`, reads the same files from `/work`. |
+| `source` | Leaves out a path dependency on a package of the library, with no warning. See [`source`](#source).                                                                                                       |
+| Warnings | A file of the library is older than the `interface.json` of a worker that the worker under test calls through it. See [Warnings of the library](#warnings-of-the-library).                                |
+
+### Calls through the library
+
+| Language               | Import                                                                                                                    | Calls                                                                                              |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| JavaScript, TypeScript | `import { state } from 'worker-clients'`, with `as`; `import * as w from 'worker-clients'`                                | `state.set(x)`, `w.state.set(x)`, `withClient(c).state.set(x)`, `state['1x'](x)`                   |
+| Python                 | `from worker_clients import state`, with `as`, or `*`; `import worker_clients`, with `as`; `import worker_clients.<name>` | `state.set(x)`, `state.set_async(x)`, `worker_clients.state.set(x)`, `with_client(c).state.set(x)` |
+| Rust                   | `use worker_clients::state;`, with `as`, a list, `*`, or a function: `use worker_clients::state::set;`                    | `state::set(x)`, `worker_clients::state::set(x)`, `with_client(&c).state().set(x)`                 |
+| Go                     | `import "worker-clients/state"`, with an alias or `.`                                                                     | `state.Set(ctx, x)`, `state.With(c).Set(ctx, x)`                                                   |
+
+- The function ids are the public functions of the `interface.json` of each container of the compose
+  file (in its `path://` folder, or in `.iii/workers/<container>/` for a package), and of each
+  dependency of the worker. An `interface.json` that does not read gives no call names.
+- JavaScript, Python, and Rust: each `::` part of the id is one name, as `fx::generate` names it:
+  `http::webhook-listener::status` is `http.webhookListener.status` in JavaScript and
+  `http.webhook_listener.status` in Python and Rust. Python also has `<name>_async`.
+- Go: one package per worker, `worker-clients/<container>`. Its name is the container key in lower
+  case with only its letters and digits: `iii-http` is `iiihttp`. An import alias takes its place.
+  The call is the parts of the id after the first, each in PascalCase, joined:
+  `WebhookListenerStatus`. An id with one part is that part.
+- A name that two function ids give is not read: the scan cannot tell which function the call is.
+- A call through the library is a call with a known id, as `iii.call` with a fixed text. A name that
+  is not a call of the library gives no call.
+
+### Warnings of the library
+
+Each file of `worker-clients/<language>/` that starts with the `iii:generated` mark has a `from`
+line for each `interface.json` that it was made from, with the SHA-256 of its bytes. The language is
+the one of the worker under test (`javascript` for TypeScript). When the worker under test calls a
+function of a worker through the library, and the SHA-256 of a `from` line of that worker is not the
+SHA-256 of its `interface.json` now, the check gives one warning for the worker:
+
+```text
+worker-clients/javascript/state.d.ts, worker-clients/javascript/state.js are older than workers/state/interface.json. `iii call fx::generate target=javascript worker=state` makes them again.
+```
+
+### `/worker-clients` in a VM
+
+The check uploads the files of `worker-clients/` as a second archive, after the files of the worker,
+and unpacks it at `/worker-clients`. The names that stay out of the upload of a worker stay out of
+it too. The files and folders lose their write bits, and the guest mounts the folder on itself
+read-only (`mount --bind`, then `remount,bind,ro`). The upload call of the sandbox has no read-only
+mode: a guest with no `mount` keeps only the modes, and root in the guest can write there.
+
+The Go build of the worker under test runs in a copy of its folder, so a `replace` of
+`worker-clients` to a relative path does not resolve there (see [Limits](#limits)). The Rust build
+runs in the worker folder, and a path dependency on `worker-clients/rust` resolves.
 
 ## `cases.json`
 
