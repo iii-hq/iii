@@ -914,8 +914,16 @@ refuses these lines when it loads the file, with `SANDBOX_UNSUPPORTED_PLATFORM`.
 with `SANDBOX_BUILD_UNSUPPORTED` when the adapter lacks one of `worker.build`, `worker.scoped_auth`,
 `worker.lease`, and `worker.logs_from_end`, with `SANDBOX_BINARY_UNSUPPORTED`
 for a binary package (and, for a build, a `runtime.base_image` of the container) when it does not
-advertise `worker.binary`, and with `SANDBOX_CONTRACT_UNSUPPORTED` when it implements another major
-version of the contract.
+advertise `worker.binary`, with `SANDBOX_MOUNTS_UNSUPPORTED` for a request with `mounts` when it
+does not advertise `worker.mounts`, and with `SANDBOX_CONTRACT_UNSUPPORTED` when it implements
+another major version of the contract.
+
+When the project has a `worker-clients/` folder beside the compose file, Compose adds it to both
+requests as `mounts`, and the adapter mounts it read-only at `/worker-clients`: in the build VM, so
+`scripts.install` can install from it, and in the VM that runs. A worker in
+`<project>/workers/orders/` names the folder `../../worker-clients` on the host, and the same path
+from `/workspace` reaches `/worker-clients` in the VM. Without the folder, Compose sends no
+`mounts`, and an adapter without `worker.mounts` runs the container as before.
 
 ### Build the image
 
@@ -1062,6 +1070,7 @@ never appear in the process's arguments.
 | `source`           | both    | What the VM boots: a `path://` worker's directory (`local`), or the package in `.iii/workers/<container>/` (`bundle` or `binary`). |
 | `env`              | both    | The worker's own variables, the guest's whole environment.                                                                    |
 | `build_dir`        | both    | `<project>/.iii/build/<container>`.                                                                                           |
+| `mounts`           | both    | `<project>/worker-clients` at `/worker-clients`, read-only, when the folder exists. Absent otherwise. See [Adapter contract 1.6](#adapter-contract-16). |
 | `base_image`       | build   | The container's `runtime.base_image`, when it sets one.                                                                       |
 | `timeout_ms`       | build   | `scripts.build_timeout` in milliseconds.                                                                                      |
 | `build_id`         | start   | The image `build.json` records. The `sandbox::start` entry is left out until the container has one.                         |
@@ -1093,9 +1102,10 @@ variables, never the host's environment.
 
 | Code                           | When                                                                                                                              |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| `SANDBOX_INVALID_REQUEST`      | The request does not read, such as a hand-run `sandbox::start` without `build_id`; `command` on a package; or a `stdout` or `stderr` that is not an open pipe. |
+| `SANDBOX_INVALID_REQUEST`      | The request does not read, such as a hand-run `sandbox::start` without `build_id`; `command` on a package; `mounts` that break the rules of [Adapter contract 1.6](#adapter-contract-16); or a `stdout` or `stderr` that is not an open pipe. |
 | `SANDBOX_BUILD_UNSUPPORTED`    | The adapter lacks `worker.build`, or another feature a container's VM needs from contract 1.4.                                   |
 | `SANDBOX_BINARY_UNSUPPORTED`   | A binary package, or a build with `base_image`, and the adapter does not advertise `worker.binary`.                               |
+| `SANDBOX_MOUNTS_UNSUPPORTED`   | A request with `mounts`, such as the `worker-clients/` mount, and the adapter does not advertise `worker.mounts`. The message names each folder. |
 | `SANDBOX_CONTRACT_UNSUPPORTED` | The adapter implements another major version of the sandbox contract.                                                            |
 | `ENGINE_CALL_FAILED`           | The adapter was not reached, or did not answer as it should.                                                                      |
 | `TIMED_OUT`                    | A build ran past its `timeout_ms`. The previous image stays.                                                                      |
@@ -1202,6 +1212,40 @@ which advertises two more features:
   stayed. `destroyed` is `true` when the destroy removed runtime state, or anything with `prune`. A
   VM that held only data answers a destroy without `prune` with `destroyed: false` and `kept` naming
   the data.
+
+### Adapter contract 1.6
+
+Contract 1.6 adds host folders that a VM sees besides its own `/workspace`. It is additive: a 1.5
+adapter ignores the new field. An adapter that implements it advertises the feature `worker.mounts`.
+
+`worker::build` and `worker::start` take an optional `mounts`, a list of objects. The list is sent
+only when it is not empty. A caller sends it only to an adapter that advertises `worker.mounts`:
+`sandbox::build` and `sandbox::start` refuse a request with `mounts` and an adapter without the
+feature with `SANDBOX_MOUNTS_UNSUPPORTED`, before any `worker::*` call.
+
+| Field        | Type    | Description                                                                                                 |
+| ------------ | ------- | ----------------------------------------------------------------------------------------------------------- |
+| `host_path`  | string  | Absolute path of a folder on the adapter's host, with no `..` part. Must be under the adapter's host roots. |
+| `guest_path` | string  | Absolute path in the guest, in plain form: no `.`, `..`, or empty part, and no `/` at the end.              |
+| `read_only`  | boolean | `true`: the guest mounts the folder read-only. Required: there is no default.                               |
+
+```json
+{ "host_path": "/home/you/shop/worker-clients", "guest_path": "/worker-clients", "read_only": true }
+```
+
+The rules are the same for every adapter (`validate_mounts` in the `iii-sandbox-contract` crate):
+
+- **Reserved guest paths.** `guest_path` is not `/`, and not at or under `/workspace` or a system
+  folder: `/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/proc`, `/run`,
+  `/sbin`, `/sys`, `/tmp`, `/usr`, `/var`. Paths compare part by part: `/library` is not under
+  `/lib`. An adapter may reserve more, such as the folders it uses itself.
+- **No overlap.** No two items have the same `guest_path`, and no `guest_path` is under another. Two
+  items may share a `host_path`.
+- **Refusals.** An item that breaks these rules gets [S001](#S001), and the message names the item,
+  such as `mounts[1].guest_path`. A `host_path` outside the adapter's host roots gets [S501](#S501).
+- **Build and run.** A `worker::build` with `mounts` shows the folders to `scripts.setup` and
+  `scripts.install`. A `worker::start` with `mounts` shows them to the guest at every boot. Compose
+  sends the same list to both.
 
 ## Error codes
 
