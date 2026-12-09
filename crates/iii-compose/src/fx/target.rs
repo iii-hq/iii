@@ -28,7 +28,6 @@ use regex::Regex;
 
 use super::error::FxError;
 use super::json::{Json, Obj, py_str};
-use super::list::client_problems;
 use super::mocks::{Destination, Kind, check_mock, destinations};
 use super::places::{Given, yaml_to_json};
 use super::run::{Case, Plan, Read};
@@ -1030,8 +1029,7 @@ impl Target {
         Ok(out)
     }
 
-    /// The plan of the check, with the source of the target and the problems
-    /// of the client module of its bindings.
+    /// The plan of the check, with the source of the target.
     pub fn plan(
         &self,
         reads: &[Read],
@@ -1049,15 +1047,6 @@ impl Target {
         plan.warnings = warnings;
         let manifest = read_manifest(&self.folder)?.unwrap_or_default();
         plan.build = Some(manifest.build.written);
-        if let Some(language) = self.bindings_language() {
-            let module = BINDINGS
-                .iter()
-                .find(|(name, _)| *name == language)
-                .map_or("", |(_, module)| *module);
-            if self.folder.join(module).exists() {
-                plan.problems = client_problems(&self.folder, language);
-            }
-        }
         Ok(plan)
     }
 }

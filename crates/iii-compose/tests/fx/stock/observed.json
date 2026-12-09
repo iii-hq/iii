@@ -383,6 +383,5 @@
       }
     }
   ],
-  "refused": false,
-  "client_problems": []
+  "refused": false
 }

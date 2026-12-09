@@ -230,8 +230,6 @@ pub struct Observed {
     pub catalog: IndexMap<String, Json>,
     pub runs: Vec<Recorded>,
     pub refused: bool,
-    /// What the check of the client module of the bindings found.
-    pub client_problems: Vec<String>,
     /// The functions that the engine of the run hosts (see [`Driver::hosted`]).
     pub hosted: BTreeSet<String>,
     /// Each function that a worker of the run registered, with the worker.
@@ -358,9 +356,6 @@ pub struct Plan {
     pub source: Option<Obj>,
     /// The `build` of the manifest of the target: the build that the check ran.
     pub build: Option<Obj>,
-    /// Errors of the source of the target that the run does not change (the
-    /// client module of its bindings).
-    pub problems: Vec<String>,
     /// Warnings of the source of the target (a local path dependency).
     pub warnings: Vec<String>,
 }
@@ -787,12 +782,11 @@ pub fn refused_text(name: &str) -> String {
 }
 
 /// The check after the scan: the run, the list, and the interface. An ERROR
-/// does not stop the interface: it makes its function `unknown`. The client of
-/// the worker and the refusal of a client name each function.
+/// does not stop the interface: it makes its function `unknown`. The refusal
+/// of a client names each function.
 pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, RunError> {
     let run = run_cases(plan, driver).await?;
     let (list, mut errors, mut warnings) = build_list(plan, &run);
-    errors.extend(plan.problems.iter().map(Fault::all));
     if run.start.refused {
         errors.push(Fault::all(refused_text(&plan.name)));
     }
