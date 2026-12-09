@@ -14,6 +14,7 @@
 //! ```text
 //! target  the worker folder, its manifest, its compose entry, its cases
 //! mocks   the listeners of the http and tcp mocks, the function and file mocks
+//! build   the host build of a worker for the Linux of the VM
 //! error   the errors of the check, each with its code
 //! places  the place of a type that names a key (an env, a key of the configuration)
 //! run     the Driver (VMs, or a replay) and the run of the cases
@@ -22,6 +23,7 @@
 //! json    an ordered JSON value, and the text of Python's json module
 //! ```
 
+pub mod build;
 pub mod error;
 pub mod json;
 pub mod judge;
