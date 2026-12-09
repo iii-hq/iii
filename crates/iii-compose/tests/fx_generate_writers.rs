@@ -422,8 +422,10 @@ fn two_workers_with_one_module_are_an_error_with_a_kept_file_too() {
 fn a_python_module_has_the_name_that_python_reads() {
     // `ｓｔａｔｅ` is `state` in Python (NFKC); the call keeps the function id.
     // `a_b` and `a.b` both give the class `ABCalls`: the second is `ABCalls2`.
+    // `clients` is no name of the package (its class is `Clients`).
     let ids: &[&str] = &[
         "\u{ff53}\u{ff54}\u{ff41}\u{ff54}\u{ff45}::get",
+        "clients::get",
         "shop::a-b::x",
         "shop::a::b::y",
     ];
@@ -437,13 +439,14 @@ fn a_python_module_has_the_name_that_python_reads() {
             "pyproject.toml",
             "worker_clients/__init__.py",
             "worker_clients/client.py",
+            "worker_clients/clients.py",
             "worker_clients/py.typed",
             "worker_clients/shop.py",
             "worker_clients/state.py",
         ]
     );
     let text = |name: &str| fs::read_to_string(library.join(name)).expect("read");
-    assert!(text("worker_clients/__init__.py").contains("from . import shop, state\n"));
+    assert!(text("worker_clients/__init__.py").contains("from . import clients, shop, state\n"));
     assert!(text("worker_clients/__init__.py").contains("\"state\""));
     assert!(
         text("worker_clients/state.py")
@@ -460,7 +463,7 @@ fn a_python_module_has_the_name_that_python_reads() {
     ] {
         assert!(shop.contains(line), "{line}\n{shop}");
     }
-    let cases: [(&[&str], &str); 3] = [
+    let cases: [(&[&str], &str); 4] = [
         (
             &["\u{ff43}lient::get"],
             "`w`: `\u{ff43}lient::get` gives the module `client`, a name that the package cannot give a module.",
@@ -469,6 +472,11 @@ fn a_python_module_has_the_name_that_python_reads() {
             // `ℂlient` is `Client`: the name of the client type of the package.
             &["\u{2102}lient::get"],
             "`w`: `\u{2102}lient::get` gives the module `Client`, a name that the package cannot give a module.",
+        ),
+        (
+            // `ℂlients` is `Clients`, the class of `with_client`.
+            &["\u{2102}lients::get"],
+            "`w`: `\u{2102}lients::get` gives the module `Clients`, a name that the package cannot give a module.",
         ),
         (
             &["state::a", "\u{ff53}tate::b"],

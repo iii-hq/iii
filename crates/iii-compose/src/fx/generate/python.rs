@@ -42,8 +42,14 @@ const PACKAGE: &str = "worker_clients";
 /// The end of the name of the async call of a function.
 const ASYNC: &str = "_async";
 
-/// The names of the package that no module of a worker can have.
-const ROOT: [&str; 2] = ["client", "with_client"];
+/// The names that `worker_clients/__init__.py` gives: no module of a worker
+/// can have one. (`binding_names` gives a name in lower case, with `_` first
+/// only before a digit; an upper-case letter comes from NFKC: `ℂ` is `C`.)
+const ROOT: [&str; 3] = ["Client", "Clients", "with_client"];
+
+/// The files of the package, in lower case: a file system that folds case
+/// reads `Client.py` as `client.py`.
+const FILES: [&str; 1] = ["client"];
 
 /// The keywords of Python: a key that is one is no name of a class field.
 const KEYWORDS: [&str; 35] = [
@@ -186,10 +192,10 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
         // reads `state.py`. The SDK call keeps the function id.
         let name = folded(name, true);
         check_name(worker, &name, id)?;
-        // Lower case: `Client` is the client type of the package, and a file
-        // system that folds case reads `Client.py` as `client.py`.
-        if ROOT.contains(&name.to_lowercase().as_str())
-            || super::rust::WINDOWS.contains(&name.to_lowercase().as_str())
+        let lower = name.to_lowercase();
+        if ROOT.contains(&name.as_str())
+            || FILES.contains(&lower.as_str())
+            || super::rust::WINDOWS.contains(&lower.as_str())
         {
             return Err(bad(format!(
                 "`{worker}`: `{id}` gives the module `{name}`, a name that the package cannot \
