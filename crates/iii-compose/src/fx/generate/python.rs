@@ -186,7 +186,9 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
         // reads `state.py`. The SDK call keeps the function id.
         let name = folded(name, true);
         check_name(worker, &name, id)?;
-        if ROOT.contains(&name.as_str())
+        // Lower case: `Client` is the client type of the package, and a file
+        // system that folds case reads `Client.py` as `client.py`.
+        if ROOT.contains(&name.to_lowercase().as_str())
             || super::rust::WINDOWS.contains(&name.to_lowercase().as_str())
         {
             return Err(bad(format!(

@@ -248,7 +248,8 @@ fn module(
 ) -> Result<(), FxError> {
     let shown = path.join("::");
     // The names of the types of the calls of this module.
-    let mut namer = Namer::new(false);
+    // Rust reads a name in NFC.
+    let mut namer = Namer::new(false).nfc();
     for name in FIXED {
         namer.reserve(name);
     }

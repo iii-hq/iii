@@ -73,8 +73,17 @@ pub struct Namer {
     /// The defs in post-order: a def after the defs of its fields (Python
     /// reads a class name when it reads the class).
     post: bool,
-    /// Two names are one name in NFKC (Python reads a name in NFKC).
-    nfkc: bool,
+    /// Two names that the compiler reads as one are one name: NFKC
+    /// (Python), NFC (Rust), or none (Go).
+    fold: Fold,
+}
+
+/// How a language reads a name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fold {
+    Exact,
+    Nfc,
+    Nfkc,
 }
 
 impl Namer {
@@ -86,7 +95,7 @@ impl Namer {
             root: String::new(),
             cut: 0,
             post: false,
-            nfkc: false,
+            fold: Fold::Exact,
         }
     }
 
@@ -98,15 +107,21 @@ impl Namer {
 
     /// Names that are one name in NFKC are one name.
     pub fn nfkc(mut self) -> Self {
-        self.nfkc = true;
+        self.fold = Fold::Nfkc;
+        self
+    }
+
+    /// Names that are one name in NFC are one name.
+    pub fn nfc(mut self) -> Self {
+        self.fold = Fold::Nfc;
         self
     }
 
     fn key(&self, name: &str) -> String {
-        if self.nfkc {
-            folded(name, true)
-        } else {
-            name.to_string()
+        match self.fold {
+            Fold::Exact => name.to_string(),
+            Fold::Nfc => folded(name, false),
+            Fold::Nfkc => folded(name, true),
         }
     }
 
@@ -441,6 +456,35 @@ mod tests {
         let mut namer = Namer::new(true);
         namer.reserve("X\u{ff33}hop");
         assert!(!namer.is_taken("XShop"));
+    }
+
+    #[test]
+    fn an_nfc_namer_reads_two_names_of_one_nfc_form_as_one() {
+        // `Å` (U+212B, the angstrom sign) is `Å` (U+00C5) in NFC.
+        let ty = Ty::Object(vec![
+            field(
+                "\u{212b}",
+                false,
+                Ty::Object(vec![field("a", false, Ty::Unknown)]),
+            ),
+            field(
+                "\u{c5}",
+                false,
+                Ty::Object(vec![field("a", false, Ty::Unknown)]),
+            ),
+        ]);
+        let names = |namer: Namer| -> Vec<String> {
+            let mut namer = namer;
+            namer
+                .root("X", &ty)
+                .0
+                .into_iter()
+                .map(|def| def.name)
+                .collect()
+        };
+        assert_eq!(names(Namer::new(false).nfc())[2], "X\u{c5}2");
+        // Exact comparison (Go) keeps two names.
+        assert_ne!(names(Namer::new(false))[2], "X\u{c5}2");
     }
 
     #[test]

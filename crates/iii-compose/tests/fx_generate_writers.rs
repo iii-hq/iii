@@ -460,10 +460,15 @@ fn a_python_module_has_the_name_that_python_reads() {
     ] {
         assert!(shop.contains(line), "{line}\n{shop}");
     }
-    let cases: [(&[&str], &str); 2] = [
+    let cases: [(&[&str], &str); 3] = [
         (
             &["\u{ff43}lient::get"],
             "`w`: `\u{ff43}lient::get` gives the module `client`, a name that the package cannot give a module.",
+        ),
+        (
+            // `ℂlient` is `Client`: the name of the client type of the package.
+            &["\u{2102}lient::get"],
+            "`w`: `\u{2102}lient::get` gives the module `Client`, a name that the package cannot give a module.",
         ),
         (
             &["state::a", "\u{ff53}tate::b"],
