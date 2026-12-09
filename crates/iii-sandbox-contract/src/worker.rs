@@ -160,17 +160,23 @@ pub fn validate_mounts(mounts: &[WorkerMount]) -> Result<(), String> {
             ));
         }
     }
-    for (first, a) in mounts.iter().enumerate() {
-        for (second, b) in mounts.iter().enumerate().skip(first + 1) {
-            if is_at_or_under(&a.guest_path, &b.guest_path)
-                || is_at_or_under(&b.guest_path, &a.guest_path)
-            {
-                return Err(format!(
-                    "mounts[{first}].guest_path {:?} and mounts[{second}].guest_path {:?} \
-                     overlap: one is at or under the other",
-                    a.guest_path, b.guest_path
-                ));
-            }
+    // Sorted by parts, a path at or under another comes right after it (or after
+    // another path under it), so one pass over neighbours finds every overlap.
+    let mut parts: Vec<(Vec<&str>, usize)> = mounts
+        .iter()
+        .enumerate()
+        .map(|(index, mount)| (mount.guest_path.split('/').collect(), index))
+        .collect();
+    parts.sort();
+    for pair in parts.windows(2) {
+        let ((above, i), (below, j)) = (&pair[0], &pair[1]);
+        if below.starts_with(above) {
+            let (first, second) = ((*i).min(*j), (*i).max(*j));
+            return Err(format!(
+                "mounts[{first}].guest_path {:?} and mounts[{second}].guest_path {:?} \
+                 overlap: one is at or under the other",
+                mounts[first].guest_path, mounts[second].guest_path
+            ));
         }
     }
     Ok(())
@@ -552,6 +558,25 @@ mod tests {
             validate_mounts(&[mount("/p/a", "/data"), mount("/p/a", "/data-copy")]),
             Ok(())
         );
+        // A path under another that is not its neighbour in sorted order.
+        let far = refusal(&[
+            mount("/p/a", "/data/z"),
+            mount("/p/b", "/data-x"),
+            mount("/p/c", "/data"),
+        ]);
+        assert_eq!(
+            far,
+            "mounts[0].guest_path \"/data/z\" and mounts[2].guest_path \"/data\" overlap: one \
+             is at or under the other"
+        );
+    }
+
+    #[test]
+    fn many_mounts_are_checked_in_one_sorted_pass() {
+        let mounts: Vec<WorkerMount> = (0..200_000)
+            .map(|n| mount("/p", &format!("/m{n:06}")))
+            .collect();
+        assert_eq!(validate_mounts(&mounts), Ok(()));
     }
 
     #[test]
