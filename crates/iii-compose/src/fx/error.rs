@@ -4,9 +4,9 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The errors of `fx::check`. Each one has a stable code, as compose errors
-//! have (see [`crate::error::ComposeError::code`]): `iii call` shows it, and a
-//! tool matches on it.
+//! The errors of `fx::check` and `fx::generate`. Each one has a stable code,
+//! as compose errors have (see [`crate::error::ComposeError::code`]): `iii
+//! call` shows it, and a tool matches on it.
 
 use std::path::{Path, PathBuf};
 
@@ -72,6 +72,10 @@ pub enum FxError {
     /// operation, as compose's own cancel error does not.
     #[error("operation cancelled")]
     Cancelled { operation_id: String },
+
+    /// `fx::generate` made a file that does not parse. It wrote nothing.
+    #[error("{0}")]
+    GenerateFailed(String),
 }
 
 /// A message, then the log it points at and the last lines of it.
@@ -125,6 +129,7 @@ impl FxError {
             Self::RecordLost { .. } => "FX_RECORD_LOST",
             Self::Busy { .. } => "FX_BUSY",
             Self::Cancelled { .. } => "OPERATION_CANCELLED",
+            Self::GenerateFailed(_) => "FX_GENERATE_FAILED",
         }
     }
 
@@ -143,7 +148,10 @@ impl FxError {
             Self::RecordLost { record, count } => Some(json!({ "record": record, "count": count })),
             Self::Busy { path } => Some(json!({ "path": path })),
             Self::Cancelled { operation_id } => Some(json!({ "operation_id": operation_id })),
-            Self::BadRequest(_) | Self::NoSandbox(_) | Self::CoverageLost(_) => None,
+            Self::BadRequest(_)
+            | Self::NoSandbox(_)
+            | Self::CoverageLost(_)
+            | Self::GenerateFailed(_) => None,
         }
     }
 
@@ -210,6 +218,7 @@ mod tests {
                 },
                 "OPERATION_CANCELLED",
             ),
+            (FxError::GenerateFailed(String::new()), "FX_GENERATE_FAILED"),
         ];
         for (error, code) in cases {
             assert_eq!(error.code(), code);

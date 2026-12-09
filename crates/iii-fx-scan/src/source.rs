@@ -93,6 +93,37 @@ impl Source {
     }
 }
 
+/// The first syntax error of `code` in the grammar of `suffix` (`.js`, `.ts`):
+/// its line and column, from 1. None when the code parses with no error.
+pub fn syntax_error(suffix: &str, code: &[u8]) -> Result<Option<(usize, usize)>> {
+    let (_, grammar) =
+        language_of(suffix).ok_or_else(|| anyhow!("no grammar reads `{suffix}` files"))?;
+    let mut parser = Parser::new();
+    parser
+        .set_language(&grammar)
+        .with_context(|| format!("the grammar of `{suffix}`"))?;
+    let tree = parser
+        .parse(code, None)
+        .ok_or_else(|| anyhow!("tree-sitter did not parse the code"))?;
+    let mut node = tree.root_node();
+    if !node.has_error() {
+        return Ok(None);
+    }
+    // Down to the first ERROR or MISSING node, through the nodes that hold one.
+    while !node.is_error() && !node.is_missing() {
+        let mut cursor = node.walk();
+        let Some(next) = node
+            .children(&mut cursor)
+            .find(|child| child.has_error() || child.is_missing())
+        else {
+            break;
+        };
+        node = next;
+    }
+    let at = node.start_position();
+    Ok(Some((at.row + 1, at.column + 1)))
+}
+
 /// `path.suffix` of Python: the part from the last dot, when the dot is not
 /// the first or the last character of the name.
 fn suffix(name: &str) -> &str {

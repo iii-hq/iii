@@ -13,7 +13,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use iii_fx_scan::{Bindings, EFFECT, LANGUAGES, START, language_of, scan, source_files};
+use iii_fx_scan::{
+    Bindings, EFFECT, LANGUAGES, START, language_of, scan, source_files, syntax_error,
+};
 use serde_json::{Value, json};
 
 /// A new worker folder with these files, under the temp folder of the tests.
@@ -1136,4 +1138,25 @@ fx[Connect[Pg]](connect())
         error.to_string().contains("18446744073709551616"),
         "{error}"
     );
+}
+
+#[test]
+fn a_syntax_error_is_found_at_its_line() {
+    let good = "export const { state } = calls(currentClient)\n";
+    assert_eq!(syntax_error(".js", good.as_bytes()).expect("parsed"), None);
+    let types = "interface Client {\n  call(r: { id: string }): Promise<unknown>\n}\nexport default function calls(c: () => Client): { a: { b(i: string): Promise<number> } }\nexport {}\n";
+    assert_eq!(syntax_error(".ts", types.as_bytes()).expect("parsed"), None);
+    // A comment that ends early leaves the rest of the line as code.
+    let bad = "/**\n * a */ b */\nexport const x = 1\n";
+    assert_eq!(
+        syntax_error(".js", bad.as_bytes()).expect("parsed"),
+        Some((2, 12))
+    );
+    let missing = "export type A = {\n  a: string\n";
+    assert!(
+        syntax_error(".ts", missing.as_bytes())
+            .expect("parsed")
+            .is_some()
+    );
+    assert!(syntax_error(".json", b"{}").is_err());
 }

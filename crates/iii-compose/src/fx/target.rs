@@ -1126,7 +1126,7 @@ fn snake(text: &str, keywords: &[&str]) -> String {
     name
 }
 
-fn pascal(text: &str) -> String {
+pub(crate) fn pascal(text: &str) -> String {
     PARTS
         .split(text)
         .filter(|part| !part.is_empty())
