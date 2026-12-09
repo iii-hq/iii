@@ -56,12 +56,11 @@ impl Progress {
         }
     }
 
-    /// Lines under the label of `worker`, such as the report.
+    /// The report, under the label of `worker`: each line reaches the caller,
+    /// as the output of a worker may not.
     pub fn lines(&self, worker: &str, lines: &[String]) {
         if let Some(operation) = &self.operation {
-            for line in lines {
-                operation.output(worker, line);
-            }
+            operation.output_whole(worker, lines);
         }
     }
 }

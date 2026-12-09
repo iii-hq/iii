@@ -19,11 +19,13 @@ use super::run::RunError;
 #[derive(Debug, thiserror::Error)]
 pub enum FxError {
     /// The check found errors. No `interface.json` is written.
-    #[error("{}", failed_text(errors, warnings))]
+    #[error("{}", failed_text(errors, warnings, logs.as_deref()))]
     CheckFailed {
         errors: Vec<String>,
         warnings: Vec<String>,
-        list: Obj,
+        list: Box<Obj>,
+        /// The logs of the live check, kept.
+        logs: Option<PathBuf>,
     },
 
     /// The request, the worker folder, its manifest, its compose entry or its
@@ -81,7 +83,7 @@ pub enum FxError {
     Cancelled { operation_id: String },
 }
 
-fn failed_text(errors: &[String], warnings: &[String]) -> String {
+fn failed_text(errors: &[String], warnings: &[String], logs: Option<&Path>) -> String {
     let count = |n: usize, what: &str| match n {
         1 => format!("1 {what}"),
         n => format!("{n} {what}s"),
@@ -94,6 +96,12 @@ fn failed_text(errors: &[String], warnings: &[String]) -> String {
     for error in errors {
         text.push_str("\n- ");
         text.push_str(error);
+    }
+    if let Some(logs) = logs {
+        text.push_str(&format!(
+            "\nThe logs of the check are in {}.",
+            logs.display()
+        ));
     }
     text
 }
@@ -164,7 +172,10 @@ impl FxError {
                 errors,
                 warnings,
                 list,
-            } => Some(json!({ "errors": errors, "warnings": warnings, "list": list })),
+                logs,
+            } => {
+                Some(json!({ "errors": errors, "warnings": warnings, "list": list, "logs": logs }))
+            }
             Self::BuildFailed { log, tail, .. } => Some(json!({ "log": log, "tail": tail })),
             Self::EngineFailed { log, .. } => Some(json!({ "log": log })),
             Self::WorkerNotUp { tail, refused, .. } => {
@@ -199,7 +210,8 @@ mod tests {
                 FxError::CheckFailed {
                     errors: vec![],
                     warnings: vec![],
-                    list: Obj::new(),
+                    list: Box::default(),
+                    logs: None,
                 },
                 "FX_CHECK_FAILED",
             ),
@@ -270,7 +282,8 @@ mod tests {
         let error = FxError::CheckFailed {
             errors: vec!["a".into(), "b".into()],
             warnings: vec!["w".into()],
-            list: Obj::new(),
+            list: Box::default(),
+            logs: None,
         };
         assert_eq!(
             error.to_string(),
@@ -278,8 +291,20 @@ mod tests {
         );
         assert_eq!(
             error.data(),
-            Some(json!({ "errors": ["a", "b"], "warnings": ["w"], "list": {} }))
+            Some(json!({ "errors": ["a", "b"], "warnings": ["w"], "list": {}, "logs": null }))
         );
+        // A live check keeps its logs, and says where.
+        let error = FxError::CheckFailed {
+            errors: vec!["a".into()],
+            warnings: vec![],
+            list: Box::default(),
+            logs: Some(PathBuf::from("/t/logs")),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the check found 1 error and 0 warnings\n- a\nThe logs of the check are in /t/logs."
+        );
+        assert_eq!(error.data().expect("data")["logs"], json!("/t/logs"));
     }
 
     #[test]

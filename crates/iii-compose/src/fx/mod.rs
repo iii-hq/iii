@@ -212,6 +212,9 @@ pub async fn check_request<B: Bench>(
         }
         None => place.compose.clone(),
     };
+    // As compose loads it: a relative worker path starts at the folder of the
+    // file itself, not of a link to it.
+    let compose = compose.map(|file| std::fs::canonicalize(&file).unwrap_or(file));
     let base = target::base_dir(compose.as_deref(), &place.working);
     let folder = target::worker_folder(&request.path, &base)?;
     let _running = Running::take(&folder)?;
@@ -221,13 +224,14 @@ pub async fn check_request<B: Bench>(
         &worker,
         &report::report(&checked.list, &checked.errors, &checked.warnings),
     );
-    let text = match (checked.errors.is_empty(), checked.interface_text()) {
-        (true, Some(text)) => text,
+    let text = match (checked.failed(), checked.interface_text()) {
+        (false, Some(text)) => text,
         _ => {
             return Err(FxError::CheckFailed {
                 errors: checked.errors,
                 warnings: checked.warnings,
-                list: checked.list,
+                list: Box::new(checked.list),
+                logs: checked.logs,
             });
         }
     };
@@ -239,17 +243,28 @@ pub async fn check_request<B: Bench>(
 /// Writes `text` to `file` when it differs from its bytes, through a temp file
 /// in its folder. True when it wrote.
 fn write_new(file: &Path, text: &str) -> Result<bool, FxError> {
+    write_new_with(file, text, |temp, text| std::fs::write(temp, text))
+}
+
+/// [`write_new`] with the write of the temp file given.
+fn write_new_with(
+    file: &Path,
+    text: &str,
+    write: impl FnOnce(&Path, &str) -> std::io::Result<()>,
+) -> Result<bool, FxError> {
     if std::fs::read(file).is_ok_and(|old| old == text.as_bytes()) {
         return Ok(false);
     }
     let failed =
         |error: std::io::Error| FxError::bad(format!("cannot write {}: {error}", file.display()));
     let temp = file.with_file_name(format!(".interface.json.{}", uuid::Uuid::new_v4()));
-    std::fs::write(&temp, text).map_err(failed)?;
-    std::fs::rename(&temp, file).map_err(|error| {
+    // Any write that fails removes its part of a file.
+    let removed = |error| {
         let _ = std::fs::remove_file(&temp);
         failed(error)
-    })?;
+    };
+    write(&temp, text).map_err(removed)?;
+    std::fs::rename(&temp, file).map_err(removed)?;
     Ok(true)
 }
 
@@ -488,5 +503,36 @@ async fn cancelled(operation: &Operation) {
     let mut cancel = operation.cancellation();
     if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
         std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_leaves_no_temp_file() {
+        let folder = tempfile::tempdir().expect("a temp folder");
+        let file = folder.path().join(target::INTERFACE_FILE);
+        std::fs::write(&file, "old\n").expect("write");
+        // A part of the file is on the disk, then the disk is full.
+        let full = |temp: &Path, text: &str| {
+            std::fs::write(temp, &text[..2])?;
+            Err(std::io::Error::other("no space left on device"))
+        };
+        assert!(write_new_with(&file, "new\n", full).is_err());
+        let names: Vec<_> = std::fs::read_dir(folder.path())
+            .expect("read")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from(target::INTERFACE_FILE)]
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "old\n");
+        // The same bytes: no write at all.
+        assert!(!write_new_with(&file, "old\n", |_, _| unreachable!()).expect("same"));
+        assert!(write_new(&file, "new\n").expect("written"));
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "new\n");
     }
 }

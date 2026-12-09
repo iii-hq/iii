@@ -121,10 +121,18 @@ fn has_check(engine: &str) -> bool {
 #[test]
 #[ignore = "needs KVM or HVF, a sandbox adapter, the network and the build tools"]
 fn fx_check_writes_the_interface_the_worker_has() {
-    let worker = PathBuf::from(std::env::var("III_FX_E2E_WORKER").expect("set III_FX_E2E_WORKER"));
+    // From the folder of this test: the daemon runs in another.
+    let absolute = |path: String, what: &str| {
+        std::fs::canonicalize(&path).unwrap_or_else(|error| panic!("{what} {path}: {error}"))
+    };
+    let worker = absolute(
+        std::env::var("III_FX_E2E_WORKER").expect("set III_FX_E2E_WORKER"),
+        "III_FX_E2E_WORKER",
+    );
     let compose = std::env::var("III_FX_E2E_COMPOSE")
         .ok()
-        .filter(|file| !file.is_empty());
+        .filter(|file| !file.is_empty())
+        .map(|file| absolute(file, "III_FX_E2E_COMPOSE"));
     let interface = worker.join("interface.json");
     let restore = Restore {
         bytes: std::fs::read(&interface).ok(),
@@ -171,7 +179,7 @@ fn fx_check_writes_the_interface_the_worker_has() {
         .args(["--timeout-ms", CHECK_TIMEOUT_MS])
         .arg(format!("path={}", worker.display()));
     if let Some(file) = &compose {
-        call.arg(format!("file={file}"));
+        call.arg(format!("file={}", file.display()));
     }
     let began = Instant::now();
     let out = call

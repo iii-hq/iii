@@ -457,12 +457,41 @@ async fn a_relative_path_starts_at_the_folder_of_the_compose_file() {
     assert_eq!(
         seen,
         vec![
-            (canonical(&in_project), Some(compose.clone())),
+            (canonical(&in_project), Some(canonical(&compose))),
             (canonical(&in_working), None),
-            (
-                canonical(&in_project),
-                Some(elsewhere.join("../project/worker-compose.yaml"))
-            ),
+            (canonical(&in_project), Some(canonical(&compose))),
         ]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_relative_path_starts_at_the_folder_of_the_file_a_link_names() {
+    let root = tempfile::tempdir().expect("root");
+    let project = root.path().join("project");
+    let links = root.path().join("links");
+    let in_project = copy("audit", &project);
+    // A folder of the same name beside the link, which is not the worker of the file.
+    copy("audit", &links);
+    let compose = project.join("worker-compose.yaml");
+    std::fs::write(&compose, "workers: {}\n").expect("compose");
+    let link = links.join("compose.yaml");
+    std::os::unix::fs::symlink(&compose, &link).expect("link");
+    let bench = Waiting::default();
+    bench.go(2);
+
+    let mut asked = request("./audit");
+    asked.file = Some(link.to_string_lossy().into_owned());
+    let _ = run(&bench, &asked, &place(root.path())).await;
+    // The daemon's compose file, as a link.
+    let daemon = Place {
+        compose: Some(link.clone()),
+        working: root.path().to_path_buf(),
+    };
+    let _ = run(&bench, &request("./audit"), &daemon).await;
+
+    let canonical = |path: &Path| path.canonicalize().expect("canonical");
+    let seen: Vec<Asked> = bench.seen.lock().expect("seen").clone();
+    let expected = (canonical(&in_project), Some(canonical(&compose)));
+    assert_eq!(seen, vec![expected.clone(), expected]);
 }

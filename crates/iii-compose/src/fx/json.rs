@@ -477,14 +477,33 @@ fn write_text(out: &mut String, value: &Json, pad: &str, used: usize) {
 }
 
 /// Python's `str(value)` of a value in a text: a text as it is, `None`,
-/// `True`, an integer or a float. A list or an object gets its JSON text.
+/// `True`, an integer or a float. A list or an object as Python writes it:
+/// `[True, None]`, `{'k': 'v'}`.
 pub fn py_str(value: &Json) -> String {
+    match value {
+        Json::String(text) => text.clone(),
+        _ => py_value_repr(value),
+    }
+}
+
+/// Python's `repr(value)` of a value of JSON.
+fn py_value_repr(value: &Json) -> String {
     match value {
         Json::Null => "None".to_string(),
         Json::Bool(value) => if *value { "True" } else { "False" }.to_string(),
-        Json::String(text) => text.clone(),
+        Json::String(text) => py_repr(text),
         Json::Number(number) => number_text(number),
-        _ => dumps(value),
+        Json::Array(items) => {
+            let items: Vec<String> = items.iter().map(py_value_repr).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Json::Object(object) => {
+            let items: Vec<String> = object
+                .iter()
+                .map(|(key, value)| format!("{}: {}", py_repr(key), py_value_repr(value)))
+                .collect();
+            format!("{{{}}}", items.join(", "))
+        }
     }
 }
 
@@ -614,5 +633,18 @@ mod tests {
         assert_eq!(py_str(&parse("8080")), "8080");
         assert_eq!(py_str(&parse("1.0")), "1.0");
         assert_eq!(py_str(&Json::from("x")), "x");
+        // A list or an object as Python's str() of it.
+        assert_eq!(
+            py_str(&parse("[true, null, 1.5, 2]")),
+            "[True, None, 1.5, 2]"
+        );
+        assert_eq!(
+            py_str(&parse(r#"[1e100, 1.0, -0.0, "a\nb"]"#)),
+            r"[1e+100, 1.0, -0.0, 'a\nb']"
+        );
+        assert_eq!(
+            py_str(&parse(r#"{"k": "v", "it's": [false, {}], "n": {"a": []}}"#)),
+            r#"{'k': 'v', "it's": [False, {}], 'n': {'a': []}}"#
+        );
     }
 }

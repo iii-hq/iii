@@ -316,6 +316,24 @@ impl Operation {
         });
     }
 
+    /// Lines that each subscriber gets, however far behind it is: a final report,
+    /// whose size the caller bounds. Ordinary output goes through [`Self::output`].
+    pub fn output_whole(&self, container: &str, lines: &[String]) {
+        let mut subscribers = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        subscribers.list.retain_mut(|subscriber| {
+            lines.iter().all(|line| {
+                subscriber.backlog.fetch_add(1, Ordering::AcqRel);
+                subscriber.send(Delivery::Output {
+                    container: container.to_string(),
+                    line: line.clone(),
+                })
+            })
+        });
+    }
+
     pub fn cancellation(&self) -> watch::Receiver<bool> {
         self.cancel.subscribe()
     }
@@ -536,6 +554,30 @@ mod tests {
         assert_eq!(lines, OUTPUT_BACKLOG, "the backlog bounds what is held");
         assert_eq!(omitted, 5, "and says what it did not hold");
         assert!(terminal, "the terminal event still arrives, last");
+        client.shutdown_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_whole_report_reaches_a_subscriber_that_fell_behind() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = OperationManager::new(&client).create(1).await;
+        let mut subscription = operation.subscribe();
+        for index in 0..OUTPUT_BACKLOG + 5 {
+            operation.output("web", &index.to_string());
+        }
+        operation.output_whole("web", &["a".to_string(), "summary".to_string()]);
+        operation.finish(OperationStatus::Succeeded, "done").await;
+
+        let mut out = Vec::new();
+        while let Some(delivery) = subscription.recv().await {
+            match delivery {
+                Delivery::Output { line, .. } => out.push(line),
+                Delivery::Omitted { lines } => out.push(format!("({lines} omitted)")),
+                Delivery::Event(_) => {}
+            }
+        }
+        assert_eq!(out.len(), OUTPUT_BACKLOG + 3);
+        assert_eq!(out[OUTPUT_BACKLOG..], ["(5 omitted)", "a", "summary"]);
         client.shutdown_async().await;
     }
 

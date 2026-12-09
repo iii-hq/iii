@@ -482,6 +482,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let catalog = driver.catalog(&mine).await?;
 
     let mut functions: IndexMap<String, Function> = IndexMap::new();
+    let mut lines_of: BTreeMap<String, BTreeMap<String, BTreeSet<u32>>> = BTreeMap::new();
     let mut total: Option<BTreeMap<String, FileTotal>> = None;
     for (function_id, cases) in by_function(&plan.cases) {
         // A case can call a function of another worker that the target
@@ -567,16 +568,26 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             .map(|(file, numbers)| (file.clone(), spans(numbers)))
             .collect();
         for key in keys {
-            let into = functions.entry(key).or_default();
+            let into = functions.entry(key.clone()).or_default();
             into.cases += data.cases;
             into.stopped |= data.stopped;
             into.ran.extend(data.ran.iter().copied());
-            if into.lines.is_empty() {
-                into.lines = data.lines.clone();
+            let lines = lines_of.entry(key.clone()).or_default();
+            for (file, numbers) in &ran_all {
+                lines.entry(file.clone()).or_default().extend(numbers);
             }
+            into.lines = lines.iter().map(|(f, n)| (f.clone(), spans(n))).collect();
             into.warnings.extend(data.warnings.iter().cloned());
-            if into.mocks.is_none() {
-                into.mocks = data.mocks.clone();
+            if let Some(mocks) = &data.mocks {
+                let sums = into.mocks.get_or_insert_with(MockSums::default);
+                sums.given += mocks.given;
+                sums.used += mocks.used;
+                for (file, numbers) in &mocks.new_lines {
+                    sums.new_lines
+                        .entry(file.clone())
+                        .or_default()
+                        .extend(numbers);
+                }
             }
             add_seen(&mut into.seen, &data.seen, types);
         }
@@ -751,6 +762,7 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
         errors,
         warnings,
         interface,
+        logs: None,
     })
 }
 
@@ -864,6 +876,86 @@ mod tests {
                 .map(|c| c.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["1", "3"]
+        );
+    }
+
+    /// A driver whose calls ran these lines of `w.ts`, one list per call.
+    struct Lines(Vec<Vec<u32>>);
+
+    impl Driver for Lines {
+        async fn start(&mut self) -> Result<Started, RunError> {
+            Ok(Started {
+                mine: BTreeSet::from(["w::a".to_string()]),
+                step: Step::default(),
+            })
+        }
+
+        async fn catalog(
+            &mut self,
+            _: &BTreeSet<String>,
+        ) -> Result<IndexMap<String, Json>, RunError> {
+            Ok(IndexMap::new())
+        }
+
+        async fn call(&mut self, run: Run<'_>) -> Result<Step, RunError> {
+            let last = BTreeMap::from([("w.ts".to_string(), self.0.remove(0))]);
+            Ok(Step {
+                ok: true,
+                used: if run.with_mocks { vec![0] } else { vec![] },
+                snapshot: Some(Snapshot {
+                    last,
+                    total: BTreeMap::new(),
+                }),
+                ..Step::default()
+            })
+        }
+
+        async fn clear_mocks(&mut self) -> Result<(), RunError> {
+            Ok(())
+        }
+
+        async fn refused(&mut self) -> Result<bool, RunError> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn a_function_has_the_lines_and_the_mocks_of_each_group_that_runs_it() {
+        let case = |function: &str, host: &str| Case {
+            function: function.into(),
+            name: host.into(),
+            mocks: vec![obj(&format!(
+                r#"{{"type": "http", "host": "{host}", "port": 80}}"#
+            ))],
+            ..Case::default()
+        };
+        // A direct call, then a call that its observer delivers.
+        let plan = Plan {
+            name: "w".into(),
+            cases: vec![case("w::a", "a"), case("src::emit", "b")],
+            observing: vec![Observer {
+                file: "w.ts".into(),
+                line: 9,
+                source: "src::emit".into(),
+                target: "w::a".into(),
+                args: String::new(),
+                functions: vec![],
+            }],
+            ..Plan::default()
+        };
+        let mut driver = Lines(vec![vec![1], vec![1, 2], vec![5], vec![5, 6]]);
+        let run = futures::executor::block_on(run_cases(&plan, &mut driver)).expect("run");
+        let function = &run.functions["w::a"];
+        assert_eq!(function.cases, 2);
+        assert_eq!(
+            function.lines,
+            IndexMap::from([("w.ts".to_string(), "1-2,5-6".to_string())])
+        );
+        let mocks = function.mocks.as_ref().expect("mocks");
+        assert_eq!((mocks.given, mocks.used), (2, 2));
+        assert_eq!(
+            mocks.new_lines,
+            BTreeMap::from([("w.ts".to_string(), BTreeSet::from([2, 6]))])
         );
     }
 }

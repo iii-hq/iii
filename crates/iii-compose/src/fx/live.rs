@@ -157,7 +157,11 @@ pub async fn check(
 ) -> Result<Checked, FxError> {
     let mut scratch = Scratch::new()?;
     let checked = check_in(folder, compose, settings, progress, &scratch).await;
-    if checked.is_err() {
+    let keep = match &checked {
+        Ok(checked) => checked.logs.is_some(),
+        Err(_) => true,
+    };
+    if keep {
         scratch.failed();
     }
     checked
@@ -255,7 +259,14 @@ async fn check_in(
     }
     let mut live = Live::new(stack, &target, workers, measure, mocks, progress.clone());
     let result = match run::check(&plan, &mut live).await {
-        Ok(checked) => Ok(checked),
+        Ok(mut checked) => {
+            // A failed verdict keeps the logs, saved while the VMs run.
+            if checked.failed() {
+                save_logs(&live.stack, &live.vms, &scratch.logs()).await;
+                checked.logs = Some(scratch.logs());
+            }
+            Ok(checked)
+        }
         Err(error) => {
             save_logs(&live.stack, &live.vms, &scratch.logs()).await;
             Err(noted(error.into(), &scratch.logs()))
@@ -555,11 +566,17 @@ impl Live {
             vm.start(stack, &env, &worker.start).await?;
 
             let name = worker.name.clone();
-            let case_ids = self.case_ids.clone();
+            let later: Vec<&str> = self.workers[index + 1..]
+                .iter()
+                .map(|worker| worker.name.as_str())
+                .collect();
+            let case_ids = cases_at_its_turn(&self.case_ids, &later);
+            // Each case function is of a later worker: the target is up with one of its own.
+            let any = case_ids.is_empty() && !self.case_ids.is_empty();
             let up = self
                 .calls
                 .wait_up(stack.client(), &name, WORKER_UP, |reader| {
-                    if is_target {
+                    if is_target && !any {
                         reader.has_all(case_ids.iter().map(String::as_str))
                     } else {
                         reader.has_any_of(&name)
@@ -615,7 +632,37 @@ impl Live {
                 },
             });
         }
-        started.ok_or_else(|| FxError::bad(format!("`{}` is not in its own run.", self.target)))
+        let started = started
+            .ok_or_else(|| FxError::bad(format!("`{}` is not in its own run.", self.target)))?;
+        // Each case function, of any worker of the run, before the first case.
+        let case_ids = self.case_ids.clone();
+        let up = self
+            .calls
+            .wait_up(stack.client(), &self.target, WORKER_UP, |reader| {
+                reader.has_all(case_ids.iter().map(String::as_str))
+            })
+            .await;
+        match up {
+            Ok(calls) => self.pending.extend(calls),
+            Err(FxError::WorkerNotUp { refused, .. }) => {
+                let missing: Vec<&str> = case_ids
+                    .iter()
+                    .filter(|id| !self.calls.is_worker_function(id))
+                    .map(String::as_str)
+                    .collect();
+                return Err(FxError::WorkerNotUp {
+                    message: format!(
+                        "no worker of the run registered the function of a case in {} s: {}.",
+                        WORKER_UP.as_secs(),
+                        missing.join(", ")
+                    ),
+                    tail: self.vms[self.at].log_tail(stack).await,
+                    refused,
+                });
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(started)
     }
 
     async fn call_once(&mut self, run: CaseRun<'_>) -> Result<Step, FxError> {
@@ -686,6 +733,13 @@ impl Live {
             }
             None => None,
         };
+        if run.with_mocks && !files_of_test.is_empty() {
+            // The files of the test end with their run: the next case does not read them.
+            for mock in &files_of_test {
+                vm.remove_file(stack, &mock.path).await?;
+            }
+            vm.files(stack).await?;
+        }
         let used: BTreeSet<usize> = taken.used.into_iter().chain(parts.used).collect();
         Ok(Step {
             ok,
@@ -716,6 +770,40 @@ impl Live {
         let stack = &self.stack;
         futures::future::join_all(self.vms.iter().map(|vm| vm.stop(stack))).await;
     }
+}
+
+/// The entry of a function in the catalog. A failed or odd answer is an
+/// error: the interface lists each function of the target.
+fn catalog_entry<E: std::fmt::Display>(
+    function_id: &str,
+    reply: Result<Value, E>,
+) -> Result<Json, FxError> {
+    let failed = |why: String| FxError::EngineFailed {
+        message: format!(
+            "the engine did not describe `{function_id}` (engine::functions::info): {why}"
+        ),
+        log: None,
+    };
+    match reply {
+        Ok(detail @ Value::Object(_)) => Ok(Json::from(&detail)),
+        Ok(other) => Err(failed(format!("it answered {other}, not an object"))),
+        Err(error) => Err(failed(error.to_string())),
+    }
+}
+
+/// The case functions that the target has at its turn in the start: each one
+/// but those named after a worker that starts later (`<worker>::...`).
+fn cases_at_its_turn(case_ids: &[String], later: &[&str]) -> Vec<String> {
+    case_ids
+        .iter()
+        .filter(|id| {
+            !later.iter().any(|worker| {
+                id.strip_prefix(worker)
+                    .is_some_and(|rest| rest.starts_with("::"))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// The error, with the folder of the logs of the check and the end of the
@@ -789,9 +877,8 @@ impl Driver for Live {
                     SHORT,
                 )
                 .await;
-            if let Ok(detail @ Value::Object(_)) = reply {
-                out.insert(function_id.clone(), Json::from(&detail));
-            }
+            let detail = catalog_entry(function_id, reply)?;
+            out.insert(function_id.clone(), detail);
         }
         Ok(out)
     }
@@ -824,6 +911,32 @@ mod tests {
         }
         let dir = scratch.dir().to_path_buf();
         (scratch, dir)
+    }
+
+    #[test]
+    fn a_case_function_of_a_later_worker_is_not_waited_for_at_the_turn_of_the_target() {
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let cases = ids(&["target::get", "source::emit", "sourcex::emit", "dep::get"]);
+        assert_eq!(
+            cases_at_its_turn(&cases, &["source"]),
+            ids(&["target::get", "sourcex::emit", "dep::get"])
+        );
+        assert_eq!(cases_at_its_turn(&cases, &[]), cases);
+        assert!(cases_at_its_turn(&ids(&["source::emit"]), &["source"]).is_empty());
+    }
+
+    #[test]
+    fn a_catalog_entry_is_an_object_or_an_error_that_names_the_function() {
+        let entry = catalog_entry::<String>("w::f", Ok(json!({"description": "d"})));
+        assert_eq!(
+            entry.expect("an entry"),
+            Json::from(&json!({"description": "d"}))
+        );
+        for reply in [Ok(json!(null)), Err("TIMEOUT".to_string())] {
+            let error = catalog_entry("w::f", reply).expect_err("an error");
+            assert_eq!(error.code(), "FX_ENGINE_FAILED");
+            assert!(error.to_string().contains("`w::f`"), "{error}");
+        }
     }
 
     #[test]

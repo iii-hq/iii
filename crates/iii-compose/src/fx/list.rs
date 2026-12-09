@@ -46,6 +46,15 @@ pub struct Checked {
     pub warnings: Vec<String>,
     /// The interface; None when an error stops it.
     pub interface: Option<Obj>,
+    /// The logs of a live check whose verdict failed: kept for the error.
+    pub logs: Option<std::path::PathBuf>,
+}
+
+impl Checked {
+    /// An error stops the interface: the check fails.
+    pub fn failed(&self) -> bool {
+        !self.errors.is_empty() || self.interface.is_none()
+    }
 }
 
 impl Checked {
@@ -600,11 +609,32 @@ pub fn client_problems(folder: &Path, language: &str) -> Vec<String> {
         return out;
     };
     for src in sources.iter().filter(|src| src.path != path) {
-        for (number, line) in String::from_utf8_lossy(&src.code).lines().enumerate() {
+        let text = String::from_utf8_lossy(&src.code);
+        // The parse tree has the bytes of the file: its places are exact only for UTF-8.
+        let exact = matches!(text, std::borrow::Cow::Borrowed(_));
+        let mut start = 0;
+        for (number, raw) in text.split_inclusive('\n').enumerate() {
+            let at = start;
+            start += raw.len();
+            let line = raw.strip_suffix('\n').unwrap_or(raw);
+            let line = line.strip_suffix('\r').unwrap_or(line);
             let comment = ["//", "#", "*"]
                 .iter()
                 .any(|mark| line.trim_start().starts_with(mark));
-            if REGISTERS.is_match(line) && !comment {
+            // A name in a text or a comment (a docstring) is not a call.
+            let in_code = |name: regex::Match| {
+                let (first, last) = (at + name.start(), at + name.end());
+                !exact
+                    || src
+                        .root()
+                        .descendant_for_byte_range(first, last)
+                        .is_some_and(|node| node.kind().ends_with("identifier"))
+            };
+            let called = REGISTERS
+                .captures_iter(line)
+                .filter_map(|found| found.get(1))
+                .any(in_code);
+            if called && !comment {
                 out.push(format!(
                     "{}:{} makes one more client. The client of the worker is in {module}.",
                     src.name,
@@ -733,5 +763,50 @@ mod tests {
             vec!["worker.py:3 makes one more client. The client of the worker is in client.py."]
         );
         assert!(client_problems(folder.path(), "rust").is_empty());
+    }
+
+    #[test]
+    fn a_registration_in_a_text_is_not_a_client() {
+        let folder = tempfile::tempdir().expect("a temp folder");
+        std::fs::write(
+            folder.path().join("client.py"),
+            "iii = register_worker('ws://x')\n",
+        )
+        .expect("write");
+        std::fs::write(
+            folder.path().join("worker.py"),
+            "\"\"\"How to start:\nregister_worker('ws://y')\n\"\"\"\nNOTE = 'register_worker(x)'\nfrom client import iii\n",
+        )
+        .expect("write");
+        assert!(client_problems(folder.path(), "python").is_empty());
+        // A real call on a line after a docstring still counts.
+        std::fs::write(
+            folder.path().join("worker.py"),
+            "\"\"\"register_worker(x)\"\"\"\nimport iii\nother = iii.register_worker('ws://y')\n",
+        )
+        .expect("write");
+        assert_eq!(
+            client_problems(folder.path(), "python"),
+            vec!["worker.py:3 makes one more client. The client of the worker is in client.py."]
+        );
+        // Go: a text, then a call.
+        let folder = tempfile::tempdir().expect("a temp folder");
+        std::fs::create_dir_all(folder.path().join("client")).expect("dir");
+        std::fs::write(
+            folder.path().join("client/client.go"),
+            "package client\n\nvar III = iii.RegisterWorker(\"ws://x\")\n",
+        )
+        .expect("write");
+        std::fs::write(
+            folder.path().join("main.go"),
+            "package main\n\nconst help = \"RegisterWorker(url)\"\n\nfunc main() {\n\tiii.RegisterWorker(\"ws://y\")\n}\n",
+        )
+        .expect("write");
+        assert_eq!(
+            client_problems(folder.path(), "go"),
+            vec![
+                "main.go:6 makes one more client. The client of the worker is in client/client.go."
+            ]
+        );
     }
 }
