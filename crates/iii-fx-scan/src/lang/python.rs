@@ -6,7 +6,7 @@
 
 //! Python.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
@@ -135,53 +135,85 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
     //   from workers import notes                notes.get(payload)
     //   from .workers import notes               notes.get(payload)
     // And with one client: with_client(other).state.set(payload).
+    // Python reads each name in NFKC: `ｓｔａｔｅ` is `state`.
+    let bindings = nfkc_bindings(bindings);
     let mut names: HashMap<String, Vec<String>> = HashMap::new(); // {a name of the file: its path in the module of the bindings}
     let mut star = false;
+    // The names that the module binds again after the `*`: another import, an assignment, a `def`.
+    let mut rebound: HashSet<String> = HashSet::new();
     for node in root.walk() {
-        // `from .workers import notes`: the module of the bindings beside this file.
-        if node.kind() == "import_from_statement"
-            && let Some(prefix) = library_path(&text(node.field("module_name")))
-        {
-            let path = |name: String| prefix.iter().cloned().chain([name]).collect();
+        let module_level = || scope_of(node).is_none();
+        if node.kind() == "import_from_statement" {
+            let library = library_path(&nfkc(&text(node.field("module_name"))));
             for part in node.named().into_iter().skip(1) {
-                if part.kind() == "wildcard_import" {
+                let (name, bound_as) = match part.kind() {
+                    "aliased_import" => (
+                        nfkc(&text(part.field("name"))),
+                        nfkc(&text(part.field("alias"))),
+                    ),
+                    "wildcard_import" => (String::new(), String::new()),
+                    _ => (nfkc(&part.text()), nfkc(&part.text())),
+                };
+                match &library {
                     // `from worker_clients.state import *` is not read.
-                    star |= prefix.is_empty();
-                } else if part.kind() == "aliased_import" {
-                    names.insert(text(part.field("alias")), path(text(part.field("name"))));
-                } else {
-                    names.insert(part.text(), path(part.text()));
+                    Some(prefix) if part.kind() == "wildcard_import" => {
+                        if prefix.is_empty() {
+                            star = true;
+                            rebound.clear();
+                        }
+                    }
+                    Some(prefix) => {
+                        let path = prefix.iter().cloned().chain([name]).collect();
+                        names.insert(bound_as, path);
+                    }
+                    None if part.kind() != "wildcard_import" && module_level() => {
+                        rebind(&mut names, &mut rebound, bound_as);
+                    }
+                    None => {}
                 }
             }
         } else if node.kind() == "import_statement" {
             for part in node.named() {
                 let aliased = part.kind() == "aliased_import";
-                let name = if aliased {
+                let name = nfkc(&if aliased {
                     text(part.field("name"))
                 } else {
                     part.text()
+                });
+                let bound_as = if aliased {
+                    nfkc(&text(part.field("alias")))
+                } else {
+                    name.split('.').next().unwrap_or_default().to_string()
                 };
-                // `import worker_clients.state` binds `worker_clients`;
-                // `import worker_clients.state as s` binds `s` to `state`.
-                let dotted = name.starts_with(&format!("{LIBRARY}."));
-                if aliased {
-                    if let Some(prefix) = library_path(&name) {
-                        names.insert(text(part.field("alias")), prefix);
+                match import_of(&name, aliased) {
+                    Some(prefix) => {
+                        names.insert(bound_as, prefix);
                     }
-                } else if name == "workers" || name == LIBRARY || dotted {
-                    names.insert(
-                        name.split('.').next().unwrap_or_default().to_string(),
-                        vec![],
-                    );
+                    None if module_level() => rebind(&mut names, &mut rebound, bound_as),
+                    None => {}
+                }
+            }
+        } else {
+            let mut bound_here = Vec::new();
+            binds(node, &mut bound_here);
+            if !bound_here.is_empty() && module_level() {
+                for name in bound_here {
+                    rebind(&mut names, &mut rebound, name);
                 }
             }
         }
     }
     // The path of a name of the file in the module of the bindings.
-    let path_of = |first: String, rest: Vec<String>| -> Option<Vec<String>> {
-        match names.get(&first) {
+    let path_of = |first: N, rest: Vec<String>| -> Option<Vec<String>> {
+        let name = nfkc(&first.text());
+        if shadowed(first, &name) {
+            return None;
+        }
+        match names.get(&name) {
             Some(prefix) => Some(prefix.iter().cloned().chain(rest).collect()),
-            None if star => Some(std::iter::once(first).chain(rest).collect()),
+            None if star && !rebound.contains(&name) => {
+                Some(std::iter::once(name).chain(rest).collect())
+            }
             None => None,
         }
     };
@@ -197,9 +229,9 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
             let (maker, made) = attributes(p.field("function"));
             let made = maker
                 .filter(|m| m.kind() == "identifier")
-                .and_then(|m| path_of(m.text(), made));
+                .and_then(|m| path_of(m, made));
             if made.is_some_and(|path| path == ["with_client"])
-                && let Some(id) = bound(bindings, &members)
+                && let Some(id) = bound(&bindings, &members)
             {
                 out.push((node, id));
             }
@@ -208,14 +240,221 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         let Some(start) = part.filter(|p| p.kind() == "identifier") else {
             continue;
         };
-        let Some(path) = path_of(start.text(), members) else {
+        let Some(path) = path_of(start, members) else {
             continue;
         };
-        if let Some(id) = bound(bindings, &path) {
+        if let Some(id) = bound(&bindings, &path) {
             out.push((node, id));
         }
     }
     out
+}
+
+/// A name in NFKC, as Python reads it.
+fn nfkc(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_string();
+    }
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfkc()
+        .normalize(name)
+        .into_owned()
+}
+
+/// The bindings with each name in NFKC. Two ids of one NFKC path give no name.
+fn nfkc_bindings(bindings: &Bindings) -> Bindings {
+    let mut names: BTreeMap<Vec<String>, Option<String>> = BTreeMap::new();
+    for (path, id) in &bindings.names {
+        let path = path.iter().map(|part| nfkc(part)).collect();
+        names
+            .entry(path)
+            .and_modify(|known| {
+                if known.as_ref() != Some(id) {
+                    *known = None;
+                }
+            })
+            .or_insert_with(|| Some(id.clone()));
+    }
+    names
+        .into_iter()
+        .filter_map(|(path, id)| Some((path, id?)))
+        .collect()
+}
+
+/// A name that the module binds again: it is not the import of the library.
+fn rebind(names: &mut HashMap<String, Vec<String>>, rebound: &mut HashSet<String>, name: String) {
+    names.remove(&name);
+    rebound.insert(name);
+}
+
+/// The function, lambda, class or comprehension around a node, or None in
+/// the module.
+fn scope_of(node: N) -> Option<N> {
+    let mut part = node.parent();
+    while let Some(p) = part {
+        if p.is(&SCOPES) {
+            return Some(p);
+        }
+        part = p.parent();
+    }
+    None
+}
+
+const SCOPES: [&str; 7] = [
+    "function_definition",
+    "lambda",
+    "class_definition",
+    "list_comprehension",
+    "set_comprehension",
+    "dictionary_comprehension",
+    "generator_expression",
+];
+
+/// The names that one node binds in its scope: an assignment, a `for`, an
+/// `as` (of `with`, `except` and `case`), `:=`, a `def` or `class`, an
+/// import of another module.
+fn binds(node: N, out: &mut Vec<String>) {
+    match node.kind() {
+        "assignment" | "augmented_assignment" | "for_statement" => targets(node.field("left"), out),
+        "named_expression" => out.push(nfkc(&text(node.field("name")))),
+        "as_pattern" => targets(
+            node.field("alias")
+                .and_then(|alias| alias.named().first().copied()),
+            out,
+        ),
+        "function_definition" | "class_definition" => out.push(nfkc(&text(node.field("name")))),
+        "import_statement" => {
+            for part in node.named() {
+                let aliased = part.kind() == "aliased_import";
+                let name = nfkc(&if aliased {
+                    text(part.field("name"))
+                } else {
+                    part.text()
+                });
+                if import_of(&name, aliased).is_none() {
+                    out.push(if aliased {
+                        nfkc(&text(part.field("alias")))
+                    } else {
+                        name.split('.').next().unwrap_or_default().to_string()
+                    });
+                }
+            }
+        }
+        "import_from_statement"
+            if library_path(&nfkc(&text(node.field("module_name")))).is_none() =>
+        {
+            for part in node.named().into_iter().skip(1) {
+                match part.kind() {
+                    "aliased_import" => out.push(nfkc(&text(part.field("alias")))),
+                    "wildcard_import" => {}
+                    _ => out.push(nfkc(&part.text())),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names of an assignment target: `a`, `a, b`, `[a, *b]`. Not `a.b` or `a[0]`.
+fn targets(node: Option<N>, out: &mut Vec<String>) {
+    let Some(node) = node else {
+        return;
+    };
+    match node.kind() {
+        "identifier" => out.push(nfkc(&node.text())),
+        "pattern_list"
+        | "tuple_pattern"
+        | "list_pattern"
+        | "list_splat_pattern"
+        | "parenthesized_expression"
+        | "tuple"
+        | "list" => {
+            for part in node.named() {
+                targets(Some(part), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names of the parameters of a function or a lambda.
+fn parameter_names(parameters: Option<N>, out: &mut Vec<String>) {
+    for part in parameters.map(|p| p.named()).unwrap_or_default() {
+        let name = match part.kind() {
+            "identifier" => Some(part),
+            "default_parameter" | "typed_default_parameter" => part.field("name"),
+            "typed_parameter" | "list_splat_pattern" | "dictionary_splat_pattern" => part
+                .named()
+                .into_iter()
+                .find(|n| n.kind() != "type")
+                .and_then(|n| {
+                    if n.kind() == "identifier" {
+                        Some(n)
+                    } else {
+                        n.named().into_iter().find(|i| i.kind() == "identifier")
+                    }
+                }),
+            _ => None,
+        };
+        if let Some(name) = name.filter(|n| n.kind() == "identifier") {
+            out.push(nfkc(&name.text()));
+        }
+    }
+}
+
+/// A scope around `node` binds `name` again: a parameter, or an assignment,
+/// a `for`, an `as`, a `def` or an import in a function around it, unless
+/// `global` or `nonlocal`; a variable of a comprehension around it.
+fn shadowed(node: N, name: &str) -> bool {
+    let mut part = node.parent();
+    while let Some(scope) = part {
+        let mut local = Vec::new();
+        match scope.kind() {
+            "function_definition" | "lambda" => {
+                parameter_names(scope.field("parameters"), &mut local);
+                let mut outside = Vec::new(); // `global` and `nonlocal` names
+                let mut todo: Vec<N> = scope.field("body").into_iter().collect();
+                while let Some(n) = todo.pop() {
+                    binds(n, &mut local);
+                    if n.is(&["global_statement", "nonlocal_statement"]) {
+                        outside.extend(n.named().into_iter().map(|i| nfkc(&i.text())));
+                    }
+                    // A nested function, class or comprehension has its own scope;
+                    // its name is bound here, and `:=` in a comprehension is too.
+                    if !n.is(&["function_definition", "lambda", "class_definition"]) {
+                        todo.extend(n.named());
+                    }
+                }
+                local.retain(|bound| !outside.contains(bound));
+            }
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                for clause in scope.named() {
+                    if clause.kind() == "for_in_clause" {
+                        targets(clause.field("left"), &mut local);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if local.iter().any(|bound| bound == name) {
+            return true;
+        }
+        part = scope.parent();
+    }
+    false
+}
+
+/// The path in the bindings of the name that `import <name>` binds (`as`:
+/// `aliased`). `import worker_clients.state` binds `worker_clients`, and
+/// `import worker_clients.state as s` binds `s` to `state`. None for another module.
+fn import_of(name: &str, aliased: bool) -> Option<Vec<String>> {
+    if aliased {
+        return library_path(name);
+    }
+    let dotted = name.starts_with(&format!("{LIBRARY}."));
+    (name == "workers" || name == LIBRARY || dotted).then(Vec::new)
 }
 
 /// The path in the bindings of a module: `worker_clients` and the demo module
@@ -230,12 +469,13 @@ fn library_path(module: &str) -> Option<Vec<String>> {
     }
 }
 
-/// The names of a chain of attributes, and the node it starts at: `a.b.c` is (`a`, [b, c]).
+/// The names of a chain of attributes, in NFKC, and the node it starts at:
+/// `a.b.c` is (`a`, [b, c]).
 fn attributes(node: Option<N>) -> (Option<N>, Vec<String>) {
     let mut names = Vec::new();
     let mut part = node;
     while let Some(p) = part.filter(|p| p.kind() == "attribute") {
-        names.insert(0, text(p.field("attribute")));
+        names.insert(0, nfkc(&text(p.field("attribute"))));
         part = p.field("object");
     }
     (part, names)

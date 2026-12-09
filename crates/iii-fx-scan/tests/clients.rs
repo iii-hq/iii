@@ -475,6 +475,173 @@ fn python_names_that_are_not_generated_calls_give_nothing() {
     assert_eq!(bound(&found), []);
 }
 
+#[test]
+fn python_a_later_import_or_assignment_hides_the_star() {
+    let folder = worker(
+        "py-rebound",
+        &[
+            (
+                "worker.py",
+                "from worker_clients import *\n\
+                 from other import state\n\
+                 import other as http\n\
+                 with_client = make_client\n\
+                 state.set({})\n\
+                 http.webhook_listener.status({})\n\
+                 with_client(client).state.set({})\n",
+            ),
+            (
+                "again.py",
+                "from other import state\n\
+                 import http\n\
+                 from worker_clients import *\n\
+                 state.set({})\n\
+                 http.webhook_listener.status({})\n",
+            ),
+            (
+                "named.py",
+                "from worker_clients import state, http\n\
+                 from worker_clients.state import set\n\
+                 if ready:\n\
+                 \x20   state = other_state\n\
+                 def http(): pass\n\
+                 for set in setters: pass\n\
+                 state.set({})\n\
+                 http.webhook_listener.status({})\n\
+                 set({})\n",
+            ),
+        ],
+    );
+    let found = scan(&folder, Some(&python())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(4, "state::set", "state.set"),
+            row(
+                5,
+                "http::webhook-listener::status",
+                "http.webhook_listener.status"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn python_a_local_name_hides_the_import_in_its_function() {
+    let folder = worker(
+        "py-shadow",
+        &[(
+            "worker.py",
+            "from worker_clients import state, with_client\n\
+             def a(state): state.set({})\n\
+             def b(x, *, state=None): state.set({})\n\
+             def c(*state): state.set({})\n\
+             def d(x):\n\
+             \x20   state.set({})\n\
+             \x20   state = make()\n\
+             def e():\n\
+             \x20   for state in all: pass\n\
+             \x20   state.set({})\n\
+             def f():\n\
+             \x20   with open(p) as state: state.set({})\n\
+             def g():\n\
+             \x20   try: pass\n\
+             \x20   except E as state: state.set({})\n\
+             def h():\n\
+             \x20   from other import state\n\
+             \x20   state.set({})\n\
+             def i(with_client): with_client(c).state.set({})\n\
+             def j():\n\
+             \x20   state = 1\n\
+             \x20   def inner(): state.set({})\n\
+             k = lambda state: state.set({})\n\
+             l = [state.set(x) for state in all]\n\
+             def m(x: state): state.set({})\n\
+             def n():\n\
+             \x20   global state\n\
+             \x20   state = state\n\
+             \x20   state.set({})\n\
+             def o():\n\
+             \x20   from worker_clients import state\n\
+             \x20   state.set({})\n\
+             def p(x=state): state.set({})\n\
+             def q():\n\
+             \x20   def inner(): state = 1\n\
+             \x20   state.set({})\n\
+             def r():\n\
+             \x20   import other as state\n\
+             \x20   state.set({})\n\
+             def s():\n\
+             \x20   if (state := make()): state.set({})\n\
+             def t():\n\
+             \x20   a, (b, state) = x\n\
+             \x20   state.set({})\n\
+             state.set({})\n\
+             with_client(c).state.set({})\n",
+        )],
+    );
+    let found = scan(&folder, Some(&python())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(25, "state::set", "state.set"),
+            row(29, "state::set", "state.set"),
+            row(32, "state::set", "state.set"),
+            row(33, "state::set", "state.set"),
+            row(36, "state::set", "state.set"),
+            row(45, "state::set", "state.set"),
+            row(46, "state::set", "with_client(c).state.set"),
+        ]
+    );
+}
+
+/// Python reads a name in NFKC: `ｓｔａｔｅ::get` is the module `state`.
+#[test]
+fn python_names_compare_in_nfkc() {
+    let wide = names(&[
+        (&["ｓｔａｔｅ", "get"], "ｓｔａｔｅ::get"),
+        (&["ｓｔａｔｅ", "get_async"], "ｓｔａｔｅ::get"),
+        (&["state", "ﬁnd"], "state::ﬁnd"),
+    ]);
+    let folder = worker(
+        "py-nfkc",
+        &[(
+            "worker.py",
+            "from worker_clients import state\n\
+             from worker_clients import ｓｔａｔｅ as wide\n\
+             from worker_clients.ｓｔａｔｅ import get\n\
+             state.get({})\n\
+             ｓｔａｔｅ.get_async({})\n\
+             wide.ｇｅｔ({})\n\
+             get({})\n\
+             state.find({})\n",
+        )],
+    );
+    let found = scan(&folder, Some(&wide)).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(4, "ｓｔａｔｅ::get", "state.get"),
+            row(5, "ｓｔａｔｅ::get", "ｓｔａｔｅ.get_async"),
+            row(6, "ｓｔａｔｅ::get", "wide.ｇｅｔ"),
+            row(7, "ｓｔａｔｅ::get", "get"),
+            row(8, "state::ﬁnd", "state.find"),
+        ]
+    );
+    // Two ids of one NFKC name: the scan cannot tell which one the call is.
+    let mut both = wide.clone();
+    for name in ["get", "get_async"] {
+        both.names
+            .insert(vec!["state".into(), name.into()], "state::get".into());
+    }
+    let found = scan(&folder, Some(&both)).expect("the scan");
+    assert!(
+        bound(&found).iter().all(|(_, id, _)| id == "state::ﬁnd"),
+        "{:?}",
+        bound(&found)
+    );
+}
+
 // ---------------------------------------------------------------- Rust
 
 fn rust() -> Bindings {
