@@ -66,3 +66,19 @@ folder in place of the worker folder. The variant stays with the demo, in the
 design repository.
 
 Run one check at a time: the demo uses fixed ports.
+
+## `fx::generate`
+
+`tests/fx_generate.rs` makes a project of the six interfaces above (`http` as a
+package in `.iii/workers/http/`, the others as `path://` folders) and calls
+`fx::generate target=javascript` on it.
+
+| Folder | What it has |
+|--------|-------------|
+| `generate/javascript/` | The library that the call writes for the six workers, byte for byte. |
+| `generate/consumer/` | A TypeScript project that uses the library: `typed.ts` compiles, `wrong.ts` must not, `run.mjs` runs the calls in Node with a client on `globalThis`. The test adds `each.ts`, a call of each public function. |
+
+`FX_GENERATE_BLESS=1 cargo test -p iii-compose --test fx_generate` writes
+`generate/javascript/` again. The test that runs `tsc` and `node` is ignored;
+it needs `pnpm install` at the root of the repository:
+`cargo test -p iii-compose --test fx_generate -- --ignored`.
