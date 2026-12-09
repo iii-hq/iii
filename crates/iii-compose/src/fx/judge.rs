@@ -12,7 +12,7 @@
 //! line that ran in that call. A call to another worker needs no type: the
 //! caller gets what the called function does ([`does`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iii_fx_scan::{Call, EFFECT, START, Type, Value};
 use indexmap::IndexMap;
@@ -158,7 +158,7 @@ pub fn not_listed(path: &str) -> Option<&'static str> {
     if path == "/.iii" || path.starts_with("/.iii/") {
         return Some("iii SDK");
     }
-    if path.contains("/__pycache__") || path.ends_with(".pyc") {
+    if path.split('/').any(|part| part == "__pycache__") || path.ends_with(".pyc") {
         return Some("Python cache");
     }
     None
@@ -519,26 +519,42 @@ pub fn project_of(scanned: &[Scanned], interfaces: &IndexMap<String, Obj>) -> Pr
 /// from the types and the calls in its source, following its calls. A function
 /// that the project does not have is unknown.
 pub fn does(function_id: &str, project: &Project) -> Vec<Obj> {
-    does_in(function_id, project, &[])
+    match project.get(function_id) {
+        None => vec![unknown(function_id)],
+        Some(Known::Interface(entry)) => effects_from(entry),
+        Some(Known::Source { .. }) => {
+            let mut out = Vec::new();
+            let mut expanded = HashSet::from([function_id]);
+            expand(function_id, project, &mut expanded, &mut out);
+            sorted_unique(out)
+        }
+    }
 }
 
-fn does_in(function_id: &str, project: &Project, chain: &[&str]) -> Vec<Obj> {
-    let Some(known) = project.get(function_id) else {
-        return vec![unknown(function_id)];
-    };
-    let (worker, types, calls) = match known {
-        Known::Interface(entry) => return effects_from(entry),
-        Known::Source {
+/// Adds what `function_id` does to `out`, then each call and what it does. A
+/// function is expanded once per query: its effects are already in `out`, so
+/// the first place of each effect is the demo's, which expands each path.
+fn expand<'a>(
+    function_id: &'a str,
+    project: &'a Project,
+    expanded: &mut HashSet<&'a str>,
+    out: &mut Vec<Obj>,
+) {
+    let (worker, types, calls) = match project.get(function_id) {
+        None => return out.push(unknown(function_id)),
+        Some(Known::Interface(entry)) => return out.extend(effects_from(entry)),
+        Some(Known::Source {
             worker,
             types,
             calls,
-        } => (worker, types, calls),
+        }) => (worker, types, calls),
     };
-    let mut out: Vec<Obj> = types
-        .iter()
-        .filter(|t| t.effect.is_some() && t.kind() != Some("call"))
-        .map(|t| named(t, worker))
-        .collect();
+    out.extend(
+        types
+            .iter()
+            .filter(|t| t.effect.is_some() && t.kind() != Some("call"))
+            .map(|t| named(t, worker)),
+    );
     for called in calls {
         let Some(called) = called.as_deref().filter(|c| project.contains_key(*c)) else {
             let name = called.as_deref().filter(|c| !c.is_empty());
@@ -549,13 +565,10 @@ fn does_in(function_id: &str, project: &Project, chain: &[&str]) -> Vec<Obj> {
         call.insert("kind".into(), "call".into());
         call.insert("function".into(), called.into());
         out.push(call);
-        if called != function_id && !chain.contains(&called) {
-            let mut deeper = chain.to_vec();
-            deeper.push(function_id);
-            out.extend(does_in(called, project, &deeper));
+        if expanded.insert(called) {
+            expand(called, project, expanded, out);
         }
     }
-    sorted_unique(out)
 }
 
 /// What an observer of `source` reads: each resource that `source` touches, read.
@@ -762,6 +775,10 @@ mod tests {
             Some("iii SDK").and(Some("Python cache"))
         );
         assert_eq!(not_listed("/work/data/a"), None);
+        // A whole part of the path, not a prefix of a name.
+        assert_eq!(not_listed("/work/__pycache__backup/a.json"), None);
+        assert_eq!(not_listed("/work/x__pycache__/a.json"), None);
+        assert_eq!(not_listed("/work/__pycache__/a.json"), Some("Python cache"));
     }
 
     #[test]
@@ -952,5 +969,118 @@ mod tests {
                 r#"{"function": "state::get", "kind": "unknown"}"#,
             ]
         );
+    }
+
+    /// A function of the source with one write of its own and these calls.
+    fn source(id: &str, calls: &[String]) -> Known {
+        Known::Source {
+            worker: "w".into(),
+            types: vec![found(
+                "Write",
+                &format!(r#"{{"kind": "write", "table": "{id}"}}"#),
+                (1, 1),
+                &[id],
+            )],
+            calls: calls.iter().cloned().map(Some).collect(),
+        }
+    }
+
+    /// The demo's walk: each path, with no function twice on one path.
+    fn does_each_path(function_id: &str, project: &Project, chain: &[&str]) -> Vec<Obj> {
+        let Some(known) = project.get(function_id) else {
+            return vec![unknown(function_id)];
+        };
+        let (worker, types, calls) = match known {
+            Known::Interface(entry) => return effects_from(entry),
+            Known::Source {
+                worker,
+                types,
+                calls,
+            } => (worker, types, calls),
+        };
+        let mut out: Vec<Obj> = types
+            .iter()
+            .filter(|t| t.effect.is_some() && t.kind() != Some("call"))
+            .map(|t| named(t, worker))
+            .collect();
+        for called in calls {
+            let Some(called) = called.as_deref().filter(|c| project.contains_key(*c)) else {
+                let name = called.as_deref().filter(|c| !c.is_empty());
+                out.push(unknown(name.unwrap_or("an id not known")));
+                continue;
+            };
+            out.push(fx_obj! { "kind" => "call", "function" => called });
+            if called != function_id && !chain.contains(&called) {
+                let mut deeper = chain.to_vec();
+                deeper.push(function_id);
+                out.extend(does_each_path(called, project, &deeper));
+            }
+        }
+        sorted_unique(out)
+    }
+
+    #[test]
+    fn does_expands_a_deep_diamond_once_per_function() {
+        // 25 layers of 2 functions; each calls both of the next layer: 2^25
+        // paths, 50 functions.
+        let id = |layer: usize, side: usize| format!("w::f{layer}{}", ["a", "b"][side]);
+        let mut project = Project::new();
+        project.insert("w::root".into(), source("w::root", &[id(0, 0), id(0, 1)]));
+        for layer in 0..25 {
+            for side in 0..2 {
+                let next = if layer == 24 {
+                    vec![]
+                } else {
+                    vec![id(layer + 1, 0), id(layer + 1, 1)]
+                };
+                project.insert(id(layer, side), source(&id(layer, side), &next));
+            }
+        }
+        let started = std::time::Instant::now();
+        let effects = does("w::root", &project);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Each function: its write, and a call to it.
+        assert_eq!(effects.len(), 1 + 50 * 2);
+    }
+
+    #[test]
+    fn does_gives_the_order_of_the_walk_of_each_path() {
+        // Small graphs with cycles, self calls, unknown ids and an interface.
+        let mut seed: u64 = 7;
+        let mut next = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..300 {
+            let size = 2 + next(6) as usize;
+            let mut project = Project::new();
+            for f in 0..size {
+                let calls: Vec<String> = (0..next(4))
+                    .map(|_| match next(size as u64 + 2) as usize {
+                        n if n < size => format!("w::f{n}"),
+                        n if n == size => "w::gone".to_string(),
+                        _ => "w::told".to_string(),
+                    })
+                    .collect();
+                let id = format!("w::f{f}");
+                project.insert(id.clone(), source(&id, &calls));
+            }
+            project.insert(
+                "w::told".into(),
+                Known::Interface(obj(
+                    r#"{"id": "w::told", "effects": [{"kind": "read", "name": "o:T", "place": {"table": "t"}}]}"#,
+                )),
+            );
+            for f in 0..size {
+                let id = format!("w::f{f}");
+                assert_eq!(
+                    does(&id, &project),
+                    does_each_path(&id, &project, &[]),
+                    "{id} of {project:?}"
+                );
+            }
+        }
     }
 }
