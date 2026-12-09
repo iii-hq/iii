@@ -332,6 +332,21 @@ impl Supervised {
     }
 }
 
+impl Supervised {
+    /// [`stop`](Self::stop) with no runtime, for a drop: the job at once.
+    pub fn stop_blocking(&self, _grace: Duration) {
+        if let Outcome::Exited(_) = self.poll() {
+            return;
+        }
+        match &self.job {
+            Some(job) => {
+                unsafe { TerminateJobObject(job.0, 1) };
+            }
+            None => terminate_process(self.pid),
+        }
+    }
+}
+
 /// Ends a single process by PID. Used only for adopted processes, which have
 /// no job to terminate.
 fn terminate_process(pid: u32) {
