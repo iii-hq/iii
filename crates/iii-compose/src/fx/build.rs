@@ -26,7 +26,10 @@
 //!  <temp>/build/<name>/            coverage.c, coverage.o, rustc-coverage, the Go binary
 //!                      target/     CARGO_TARGET_DIR
 //!                      profiles/   LLVM_PROFILE_FILE of the instrumented build scripts
-//!                      src/        the copy of the Go source
+//!                      src/        the copy of the Go source, with no library
+//!                      root/<path of the worker in the project>/  the copy of the Go
+//!                      root/worker-clients/go/                    source, and the
+//!                                  library at its place: a relative `replace` resolves
 //!  <temp>/logs/build-<name>.log    the output of each step
 //! ```
 //!
@@ -42,6 +45,7 @@ use std::process::Stdio;
 use iii_fx_coverage::{BuildAdditions, BuildFile, Cross, Tool, build_additions_for, llvm_tools};
 
 use crate::process::{Outcome, Supervised, spawn_supervised};
+use crate::vm_call::WORKER_CLIENTS_DIR as LIBRARY;
 
 /// The names of the files and folders of a worker that the check does not
 /// upload or copy, at any depth (as validate.py).
@@ -185,6 +189,9 @@ pub struct Request {
     pub features: Vec<String>,
     /// `build.tags` of `iii.worker.yaml`: `go build -tags`.
     pub tags: Vec<String>,
+    /// The folder `worker-clients` of the project, when it is there. The Go
+    /// copy keeps the place of the worker relative to it.
+    pub library: Option<PathBuf>,
 }
 
 impl Request {
@@ -253,6 +260,9 @@ pub struct Plan {
     pub dirs: Vec<PathBuf>,
     /// Go with coverage: the source is copied into this folder.
     pub copy: Option<PathBuf>,
+    /// Go with coverage and a library: `worker-clients/go`, and its copy
+    /// beside the copy of the source, at the same relative place.
+    pub library: Option<(PathBuf, PathBuf)>,
     /// Files to write after the copy, each into its folder.
     pub files: Vec<(PathBuf, BuildFile)>,
     pub steps: Vec<Command>,
@@ -347,6 +357,7 @@ fn plan_with(
         build: build.clone(),
         dirs: Vec::new(),
         copy: None,
+        library: None,
         files: Vec::new(),
         steps: Vec::new(),
         binary: None,
@@ -509,8 +520,16 @@ fn go(plan: &mut Plan, host: Host, request: &Request, bin: &str) {
         .flatten();
     if let Some(BuildAdditions::Go(additions)) = additions {
         // A copy of the source with one more file: the worker's folder does not change.
-        // Known limit: a relative `replace` in go.mod points outside the copy.
-        let source = build.join("src");
+        // With the library, the copy and `worker-clients/go` keep their places in
+        // the project. Known limit: another relative `replace` points outside it.
+        let source = match library_place(request) {
+            Some((place, library)) => {
+                let root = build.join("root");
+                plan.library = Some((library.join("go"), root.join(LIBRARY).join("go")));
+                root.join(place)
+            }
+            None => build.join("src"),
+        };
         plan.tool = Some(Tool::GoCover);
         plan.copy = Some(source.clone());
         plan.files.push((source.clone(), additions.file.clone()));
@@ -535,6 +554,18 @@ fn go(plan: &mut Plan, host: Host, request: &Request, bin: &str) {
         });
     }
     plan.binary = Some(binary);
+}
+
+/// The place of the worker in the project of its library, as plain parts,
+/// and the library. None with no library, or a worker outside the project.
+fn library_place(request: &Request) -> Option<(PathBuf, &Path)> {
+    use std::path::Component;
+    let library = request.library.as_deref()?;
+    let place = request.folder.strip_prefix(library.parent()?).ok()?;
+    let plain = place
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    (plain && !place.starts_with(LIBRARY)).then(|| (place.to_path_buf(), library))
 }
 
 /// The program of a prebuilt worker: `bin`, a path under its folder with no
@@ -762,14 +793,21 @@ async fn prepare(plan: &Plan, folder: &Path) -> Result<(), String> {
         for dir in &plan.dirs {
             fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         }
-        if let Some(copy) = &plan.copy {
-            copy_source(&folder, copy).map_err(|e| {
-                format!(
-                    "cannot copy {} to {}: {e}",
-                    folder.display(),
-                    copy.display()
-                )
-            })?;
+        // The source, then the library when the project has its Go folder.
+        let mut copies: Vec<(&Path, &Path)> = plan
+            .copy
+            .iter()
+            .map(|copy| (folder.as_path(), copy.as_path()))
+            .collect();
+        copies.extend(
+            plan.library
+                .iter()
+                .filter(|(from, _)| from.is_dir())
+                .map(|(from, to)| (from.as_path(), to.as_path())),
+        );
+        for (from, to) in copies {
+            copy_source(from, to)
+                .map_err(|e| format!("cannot copy {} to {}: {e}", from.display(), to.display()))?;
         }
         for (dir, file) in &plan.files {
             file.write(dir)
@@ -1403,6 +1441,99 @@ mod tests {
                 stdout: None,
             }]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_with_coverage_keeps_the_place_of_the_library() {
+        let with = |folder: &str, coverage: bool| {
+            let mut req = request("stock", "go", Some("binary"), coverage);
+            req.folder = PathBuf::from(folder);
+            req.library = Some(PathBuf::from("/p/worker-clients"));
+            plan_of(LINUX_X86, &req, &[&format!("{folder}/go.mod")]).unwrap()
+        };
+        let library = Some((
+            PathBuf::from("/p/worker-clients/go"),
+            PathBuf::from("/t/build/stock/root/worker-clients/go"),
+        ));
+        // `../../worker-clients/go` from the copy is the copy of the library.
+        for (folder, copy) in [
+            ("/p/workers/stock", "/t/build/stock/root/workers/stock"),
+            ("/p", "/t/build/stock/root"),
+        ] {
+            let plan = with(folder, true);
+            let copy = PathBuf::from(copy);
+            assert_eq!(plan.copy.as_ref(), Some(&copy));
+            assert_eq!(plan.library, library);
+            assert_eq!(file_names(&plan), [(copy.clone(), "zz_iii_fx_coverage.go")]);
+            assert_eq!(plan.steps[0].cwd, copy);
+        }
+        // Out of the project, or in the library: the copy of the source alone.
+        for folder in ["/q/stock", "/p/../stock", "/p/worker-clients/go/stock"] {
+            let plan = with(folder, true);
+            assert_eq!(
+                plan.copy,
+                Some(PathBuf::from("/t/build/stock/src")),
+                "{folder}"
+            );
+            assert_eq!(plan.library, None, "{folder}");
+        }
+        // A dependency builds in its folder: no copy.
+        let plan = with("/p/workers/stock", false);
+        assert_eq!((plan.copy, plan.library), (None, None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_go_copy_has_the_library_at_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p");
+        let folder = project.join("workers/stock");
+        for (file, text) in [
+            ("workers/stock/go.mod", "module stock\n"),
+            ("workers/stock/main.go", "package main\n"),
+            ("workers/stock/cases.json", "{}"),
+            (
+                "worker-clients/go/go.mod",
+                "// iii:generated\nmodule worker-clients\n",
+            ),
+            ("worker-clients/go/state/state.go", "package state\n"),
+            ("worker-clients/javascript/state.js", ""),
+        ] {
+            let path = project.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let mut req = request("stock", "go", Some("binary"), true);
+        req.folder = folder.clone();
+        req.library = Some(project.join("worker-clients"));
+        let temp = dir.path().join("t");
+        let plan = plan_with(LINUX_X86, &req, &temp, &|path| path.is_file()).unwrap();
+        prepare(&plan, &folder).await.unwrap();
+        let root = temp.join("build/stock/root");
+        let names = |dir: &Path| -> Vec<String> {
+            source_files(dir)
+                .unwrap()
+                .iter()
+                .map(|f| f.strip_prefix(dir).unwrap().display().to_string())
+                .collect()
+        };
+        assert_eq!(
+            names(&root),
+            [
+                "worker-clients/go/go.mod",
+                "worker-clients/go/state/state.go",
+                "workers/stock/go.mod",
+                "workers/stock/main.go",
+                "workers/stock/zz_iii_fx_coverage.go",
+            ]
+        );
+        // A project with no Go library: the copy of the source alone.
+        fs::remove_dir_all(project.join("worker-clients/go")).unwrap();
+        fs::remove_dir_all(&temp).unwrap();
+        prepare(&plan, &folder).await.unwrap();
+        assert_eq!(names(&root).len(), 3);
+        assert!(!root.join("worker-clients").exists());
     }
 
     #[cfg(unix)]

@@ -215,7 +215,11 @@ async fn check_in(
             Some(binary) => Worker::package(member, binary),
             None => {
                 progress.working(&member.name, "building").await;
-                let built = build_member(host, member, is_target, scratch.dir()).await;
+                let library = target
+                    .library
+                    .as_ref()
+                    .map(|library| library.folder.clone());
+                let built = build_member(host, member, is_target, library, scratch.dir()).await;
                 let built = match built {
                     Ok(built) => built,
                     Err(error) => {
@@ -303,18 +307,21 @@ async fn save_logs(stack: &Stack, vms: &[Vm], logs: &Path) {
     let _ = std::fs::copy(stack.adapter_log(), logs.join("adapter.log"));
 }
 
-/// What the build of a path:// worker gives.
+/// What the build of a path:// worker gives. `library`: the folder
+/// `worker-clients` of the project, when it is there.
 async fn build_member(
     host: Host,
     member: &Member,
     is_target: bool,
+    library: Option<PathBuf>,
     temp: &Path,
 ) -> Result<build::Built, FxError> {
     let folder = member
         .folder
         .clone()
         .ok_or_else(|| FxError::bad(format!("`{}` has no folder.", member.name)))?;
-    let request = build_request(&member.name, folder, is_target)?;
+    let mut request = build_request(&member.name, folder, is_target)?;
+    request.library = library;
     Ok(build::build(host, &request, temp).await?)
 }
 
@@ -335,6 +342,7 @@ pub fn build_request(
         coverage,
         features: manifest.build.features,
         tags: manifest.build.tags,
+        library: None,
     })
 }
 
