@@ -239,17 +239,54 @@ fn own_items(data: &Obj) -> Vec<Obj> {
     merged(items)
 }
 
+/// An item of a function in its own file: not one of another function
+/// (`from`, or `by` in the format before `from`).
+fn is_own(item: &Obj) -> bool {
+    !item.contains_key("from") && !item.contains_key("by")
+}
+
+/// The functions of the worker: each one of the catalog (it registered them),
+/// with its grade and its items of this run. One with no data in the list is
+/// `declared` and has no item. A function of another worker that a case ran
+/// is not one of them: its file says what it does.
+fn own_of(
+    list: &Obj,
+    catalog: &IndexMap<String, Json>,
+    faults: &[Fault],
+) -> IndexMap<String, (Json, Vec<Obj>)> {
+    let listed = list.get("functions").and_then(Json::as_obj);
+    catalog
+        .keys()
+        .map(|function_id| {
+            let data = listed
+                .and_then(|l| l.get(function_id))
+                .and_then(Json::as_obj);
+            let grade = if !errors_of(faults, function_id).is_empty() {
+                "unknown".into()
+            } else {
+                data.and_then(|d| d.get("grade"))
+                    .cloned()
+                    .unwrap_or_else(|| "declared".into())
+            };
+            let items = data.map(own_items).unwrap_or_default();
+            (function_id.clone(), (grade, items))
+        })
+        .collect()
+}
+
 /// What the check knows of each called function, for its `from` items.
 struct Callees<'a> {
     /// The functions of the worker: their grade and their items of this run.
     own: &'a IndexMap<String, (Json, Vec<Obj>)>,
-    /// The functions of the other workers: the worker and the entry in its file.
-    filed: HashMap<&'a str, (&'a str, &'a Obj)>,
+    /// The functions of the other workers: each worker whose file has the
+    /// function, and the entry there.
+    filed: HashMap<&'a str, Vec<(&'a str, &'a Obj)>>,
     /// The workers whose file has `by` items: the format before `from`.
     old: BTreeSet<&'a str>,
     /// The functions that the engine hosts.
     hosted: &'a BTreeSet<String>,
-    warned: BTreeSet<&'a str>,
+    /// The worker that registered each function in this run.
+    owners: &'a IndexMap<String, String>,
     warnings: Vec<String>,
 }
 
@@ -258,13 +295,17 @@ impl<'a> Callees<'a> {
         own: &'a IndexMap<String, (Json, Vec<Obj>)>,
         files: &'a IndexMap<String, Obj>,
         hosted: &'a BTreeSet<String>,
+        owners: &'a IndexMap<String, String>,
     ) -> Self {
-        let mut filed = HashMap::new();
+        let mut filed: HashMap<&str, Vec<(&str, &Obj)>> = HashMap::new();
         let mut old = BTreeSet::new();
         for (worker, interface) in files {
             for entry in entries_of(interface) {
                 if let Some(id) = entry.get("id").and_then(Json::as_str) {
-                    filed.insert(id, (worker.as_str(), entry));
+                    let listed = filed.entry(id).or_default();
+                    if !listed.iter().any(|(by, _)| *by == worker.as_str()) {
+                        listed.push((worker.as_str(), entry));
+                    }
                 }
                 let by = effects_of(entry)
                     .iter()
@@ -280,9 +321,33 @@ impl<'a> Callees<'a> {
             filed,
             old,
             hosted,
-            warned: BTreeSet::new(),
+            owners,
             warnings: Vec::new(),
         }
+    }
+
+    fn warn(&mut self, text: String) {
+        if !self.warnings.contains(&text) {
+            self.warnings.push(text);
+        }
+    }
+
+    /// The worker and the entry of `called` in a file. With more than one
+    /// file, the file of the worker that registered it in this run, not the
+    /// order of the files. Err: the run does not tell; the workers of the files.
+    fn entry(&self, called: &str) -> Result<Option<(&'a str, &'a Obj)>, Vec<&'a str>> {
+        let Some(listed) = self.filed.get(called) else {
+            return Ok(None);
+        };
+        if let [one] = listed.as_slice() {
+            return Ok(Some(*one));
+        }
+        let owner = self.owners.get(called).map(String::as_str);
+        listed
+            .iter()
+            .find(|(worker, _)| Some(*worker) == owner)
+            .map(|found| Some(*found))
+            .ok_or_else(|| listed.iter().map(|(worker, _)| *worker).collect())
     }
 
     /// The grade and the items of `called`, without the items of the
@@ -294,14 +359,23 @@ impl<'a> Callees<'a> {
         if self.hosted.contains(called) {
             return None;
         }
-        let Some(&(worker, entry)) = self.filed.get(called) else {
+        let entry = self.entry(called).unwrap_or_else(|workers| {
+            let workers: Vec<String> = workers.iter().map(|w| format!("`{w}`")).collect();
+            self.warn(format!(
+                "`{called}` is in the interface.json of {}, and the run does not show which \
+                 of them registered it: the check uses none of these files, and `{called}` is unknown.",
+                workers.join(" and ")
+            ));
+            None
+        });
+        let Some((worker, entry)) = entry else {
             return Some(("unknown".into(), vec![unknown_item(called)]));
         };
         let Some(Json::Array(items)) = entry.get("effects") else {
             return Some(("unknown".into(), vec![unknown_item(called)]));
         };
-        if self.old.contains(worker) && self.warned.insert(worker) {
-            self.warnings.push(format!(
+        if self.old.contains(worker) {
+            self.warn(format!(
                 "the interface.json of `{worker}` has `by` items, the format before `from`: \
                  the check reads its other items. A new check of `{worker}` writes it again."
             ));
@@ -313,7 +387,7 @@ impl<'a> Callees<'a> {
         let items = items
             .iter()
             .filter_map(Json::as_obj)
-            .filter(|item| !item.contains_key("from") && !item.contains_key("by"))
+            .filter(|item| is_own(item))
             .cloned()
             .collect();
         Some((grade, items))
@@ -339,6 +413,29 @@ impl<'a> Callees<'a> {
             }
         }
     }
+
+    /// Each function of another worker that the functions of the worker reach
+    /// through `call` items: their calls, then the calls in the file of each
+    /// called function. These are the ones [`Callees::of`] can ask about.
+    fn reachable(&self) -> BTreeSet<String> {
+        let own: &'a IndexMap<String, (Json, Vec<Obj>)> = self.own;
+        let mut next: Vec<&str> = own
+            .values()
+            .flat_map(|(_, items)| items)
+            .filter_map(call_target)
+            .collect();
+        let mut out = BTreeSet::new();
+        while let Some(called) = next.pop() {
+            if own.contains_key(called) || !out.insert(called.to_string()) {
+                continue;
+            }
+            if let Ok(Some((_, entry))) = self.entry(called) {
+                let items = effects_of(entry).iter().filter_map(Json::as_obj);
+                next.extend(items.filter(|item| is_own(item)).filter_map(call_target));
+            }
+        }
+        out
+    }
 }
 
 /// The item of a called function that the check does not know: no file has
@@ -347,22 +444,19 @@ fn unknown_item(called: &str) -> Obj {
     fx_obj! { "kind" => "unknown", "function" => called }
 }
 
-/// Each function that a `call` item names: in the list of the worker, and in
-/// the files of the other workers. The check asks the engine which of them it hosts.
-pub fn called(list: &Obj, files: &IndexMap<String, Obj>) -> BTreeSet<String> {
-    let listed = list
-        .get("functions")
-        .and_then(Json::as_obj)
-        .into_iter()
-        .flatten()
-        .filter_map(|(_, data)| data.as_obj());
-    listed
-        .chain(files.values().flat_map(entries_of))
-        .flat_map(effects_of)
-        .filter_map(Json::as_obj)
-        .filter_map(call_target)
-        .map(str::to_string)
-        .collect()
+/// Each function of another worker that the functions of the worker reach
+/// through `call` items, in this run and in the files of the other workers.
+/// The check asks the engine which of them it hosts. `owners`: the worker
+/// that registered each function in this run.
+pub fn called(
+    list: &Obj,
+    catalog: &IndexMap<String, Json>,
+    files: &IndexMap<String, Obj>,
+    owners: &IndexMap<String, String>,
+) -> BTreeSet<String> {
+    let own = own_of(list, catalog, &[]);
+    let hosted = BTreeSet::new();
+    Callees::new(&own, files, &hosted, owners).reachable()
 }
 
 /// The interface of the worker: for each function that it registered, what the
@@ -372,14 +466,16 @@ pub fn called(list: &Obj, files: &IndexMap<String, Obj>) -> BTreeSet<String> {
 /// After each `call` item come the items of the called function, each with
 /// `from` (see [`Callees`]): from this run for a function of the worker, from
 /// `plan.files` for another one, and none for a function that the engine
-/// hosts (`hosted`). An ERROR makes its function `unknown` and names it in
-/// `errors`. Returns the interface and its warnings.
+/// hosts (`hosted`). Of two files with one function, the one of the worker
+/// that registered it (`owners`) counts. An ERROR makes its function
+/// `unknown` and names it in `errors`. Returns the interface and its warnings.
 pub fn interface_of(
     plan: &Plan,
     list: &Obj,
     catalog: &IndexMap<String, Json>,
     faults: &[Fault],
     hosted: &BTreeSet<String>,
+    owners: &IndexMap<String, String>,
 ) -> (Obj, Vec<String>) {
     let has_source = plan.has_source();
     let listed = list.get("functions").and_then(Json::as_obj);
@@ -388,29 +484,11 @@ pub fn interface_of(
             .and_then(|l| l.get(function_id))
             .and_then(Json::as_obj)
     };
-    // The functions of the worker, with no item of another function.
     let mut ids: Vec<&String> = catalog.keys().collect();
     ids.sort();
-    let names = listed
-        .into_iter()
-        .flat_map(|l| l.keys())
-        .filter(|id| id.as_str() != START)
-        .chain(ids.iter().copied());
-    let mut own: IndexMap<String, (Json, Vec<Obj>)> = IndexMap::new();
-    for function_id in names {
-        let data = found(function_id);
-        let grade = if !errors_of(faults, function_id).is_empty() {
-            "unknown".into()
-        } else {
-            data.and_then(|d| d.get("grade"))
-                .cloned()
-                .unwrap_or_else(|| "declared".into())
-        };
-        let items = data.map(own_items).unwrap_or_default();
-        own.entry(function_id.clone()).or_insert((grade, items));
-    }
+    let own = own_of(list, catalog, faults);
 
-    let mut callees = Callees::new(&own, &plan.files, hosted);
+    let mut callees = Callees::new(&own, &plan.files, hosted, owners);
     let mut functions = Vec::new();
     for function_id in ids {
         let detail = &catalog[function_id];
@@ -1135,7 +1213,8 @@ mod tests {
     fn after_each_call_come_the_items_of_the_called_function_with_from() {
         let (plan, list, catalog) = plan_and_list();
         let hosted = BTreeSet::from(["engine::x".to_string()]);
-        let (interface, warnings) = interface_of(&plan, &list, &catalog, &[], &hosted);
+        let (interface, warnings) =
+            interface_of(&plan, &list, &catalog, &[], &hosted, &IndexMap::new());
         assert_eq!(
             interface.keys().collect::<Vec<_>>(),
             ["worker", "source", "build", "functions"]
@@ -1188,11 +1267,12 @@ mod tests {
               its other items. A new check of `o` writes it again."
             ]
         );
-        // Each called function, in the list and in the files: the engine is asked for these.
+        // Each function of another worker that the entries reach: the engine is asked for these.
         assert_eq!(
-            called(&list, &plan.files).into_iter().collect::<Vec<_>>(),
+            called(&list, &catalog, &plan.files, &IndexMap::new())
+                .into_iter()
+                .collect::<Vec<_>>(),
             [
-                "a::f",
                 "b::g",
                 "b::k",
                 "c::none",
@@ -1205,6 +1285,120 @@ mod tests {
     }
 
     #[test]
+    fn a_call_in_a_file_that_no_entry_reaches_is_not_asked_of_the_engine() {
+        let (mut plan, list, catalog) = plan_and_list();
+        plan.files.insert(
+            "z".into(),
+            obj(
+                r#"{"worker": "z", "functions": [{"id": "z::y", "grade": "declared", "effects": [
+                {"kind": "call", "function": "z::other", "grade": "seen"}]}]}"#,
+            ),
+        );
+        let asked = called(&list, &catalog, &plan.files, &IndexMap::new());
+        assert!(
+            !asked.contains("z::other") && !asked.contains("z::y"),
+            "{asked:?}"
+        );
+        // The chain of a reached file is followed: b::g calls b::k.
+        assert!(asked.contains("b::k"), "{asked:?}");
+    }
+
+    #[test]
+    fn a_case_of_a_function_of_another_worker_does_not_hide_its_file() {
+        let (plan, mut list, catalog) = plan_and_list();
+        // A case ran b::g directly: the list has it, the catalog does not.
+        let functions = list
+            .get_mut("functions")
+            .and_then(|f| match f {
+                Json::Object(functions) => Some(functions),
+                _ => None,
+            })
+            .expect("functions");
+        functions.insert(
+            "b::g".into(),
+            Json::Object(obj(
+                r#"{"grade": "declared", "laws": [], "effects": [], "cases": 1}"#,
+            )),
+        );
+        let (interface, _) = interface_of(
+            &plan,
+            &list,
+            &catalog,
+            &[],
+            &BTreeSet::new(),
+            &IndexMap::new(),
+        );
+        let f = effects_of_entry(&interface, "a::f");
+        assert_eq!(
+            f[2],
+            r#"{"kind": "read", "name": "b:R", "from": {"function": "b::g", "grade": "declared"}}"#
+        );
+        assert_eq!(f.len(), 7);
+        assert_eq!(
+            entries_of(&interface)
+                .filter_map(|e| e.get("id").and_then(Json::as_str))
+                .collect::<Vec<_>>(),
+            ["a::f", "a::h"]
+        );
+    }
+
+    #[test]
+    fn of_two_files_with_one_function_the_file_of_its_worker_counts() {
+        let (mut plan, list, catalog) = plan_and_list();
+        // `b2` is first: the order of the files does not choose.
+        let b = plan.files.shift_remove("b").expect("b");
+        plan.files.insert(
+            "b2".into(),
+            obj(
+                r#"{"worker": "b2", "functions": [{"id": "b::g", "grade": "confirmed", "effects": [
+                {"kind": "delete", "name": "b2:D", "grade": "seen"}]}]}"#,
+            ),
+        );
+        plan.files.insert("b".into(), b);
+        let interface = |owners: &IndexMap<String, String>| {
+            interface_of(&plan, &list, &catalog, &[], &BTreeSet::new(), owners)
+        };
+
+        let owners = IndexMap::from([("b::g".to_string(), "b2".to_string())]);
+        let of_b_g = |warnings: Vec<String>| -> Vec<String> {
+            warnings
+                .into_iter()
+                .filter(|w| w.contains("`b::g`"))
+                .collect()
+        };
+        let (two, warnings) = interface(&owners);
+        assert_eq!(
+            effects_of_entry(&two, "a::f")[2..],
+            [
+                r#"{"kind": "delete", "name": "b2:D", "from": {"function": "b::g", "grade": "confirmed"}}"#
+            ]
+        );
+        assert!(of_b_g(warnings).is_empty());
+        assert!(!called(&list, &catalog, &plan.files, &owners).contains("b::k"));
+
+        let owners = IndexMap::from([("b::g".to_string(), "b".to_string())]);
+        let (one, _) = interface(&owners);
+        assert_eq!(effects_of_entry(&one, "a::f").len(), 7);
+
+        // The run does not tell: a warning, and b::g is unknown.
+        let (none, warnings) = interface(&IndexMap::new());
+        assert_eq!(
+            effects_of_entry(&none, "a::f")[2..],
+            [
+                r#"{"kind": "unknown", "function": "b::g", "from": {"function": "b::g", "grade": "unknown"}}"#
+            ]
+        );
+        assert_eq!(
+            of_b_g(warnings),
+            [
+                "`b::g` is in the interface.json of `b2` and `b`, and the run does not show which of them \
+                 registered it: the check uses none of these files, and `b::g` is unknown."
+            ]
+        );
+        assert!(!called(&list, &catalog, &plan.files, &IndexMap::new()).contains("b::k"));
+    }
+
+    #[test]
     fn an_error_makes_its_function_unknown_with_its_known_items() {
         let (plan, list, catalog) = plan_and_list();
         let faults = [
@@ -1214,7 +1408,14 @@ mod tests {
             ),
             Fault::of("a type of nobody".into(), &[]),
         ];
-        let (interface, _) = interface_of(&plan, &list, &catalog, &faults[..1], &BTreeSet::new());
+        let (interface, _) = interface_of(
+            &plan,
+            &list,
+            &catalog,
+            &faults[..1],
+            &BTreeSet::new(),
+            &IndexMap::new(),
+        );
         let entry = |id: &str| {
             entries_of(&interface)
                 .find(|e| e.get("id").and_then(Json::as_str) == Some(id))
@@ -1256,7 +1457,14 @@ mod tests {
         // An ERROR with no function, or of the start: each function.
         assert!(faults[1].names("a::h") && faults[1].names("a::f"));
         assert!(Fault::of("s".into(), &[START.to_string(), "a::f".into()]).names("a::h"));
-        let (interface, _) = interface_of(&plan, &list, &catalog, &faults[1..], &BTreeSet::new());
+        let (interface, _) = interface_of(
+            &plan,
+            &list,
+            &catalog,
+            &faults[1..],
+            &BTreeSet::new(),
+            &IndexMap::new(),
+        );
         for entry in entries_of(&interface) {
             assert_eq!(entry["grade"], Json::from("unknown"));
             assert_eq!(
@@ -1271,7 +1479,14 @@ mod tests {
         let (mut plan, list, catalog) = plan_and_list();
         plan.handlers = None;
         plan.source = None;
-        let (interface, warnings) = interface_of(&plan, &list, &catalog, &[], &BTreeSet::new());
+        let (interface, warnings) = interface_of(
+            &plan,
+            &list,
+            &catalog,
+            &[],
+            &BTreeSet::new(),
+            &IndexMap::new(),
+        );
         assert_eq!(
             interface.keys().collect::<Vec<_>>(),
             ["worker", "functions"]

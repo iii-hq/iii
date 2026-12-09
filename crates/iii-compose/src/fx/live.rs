@@ -312,18 +312,28 @@ async fn build_member(
         .folder
         .clone()
         .ok_or_else(|| FxError::bad(format!("`{}` has no folder.", member.name)))?;
+    let request = build_request(&member.name, folder, is_target)?;
+    Ok(build::build(host, &request, temp).await?)
+}
+
+/// The build of the worker in `folder`, as its `iii.worker.yaml` says: with
+/// `build.features` and `build.tags`. `coverage`: the worker under test.
+pub fn build_request(
+    name: &str,
+    folder: PathBuf,
+    coverage: bool,
+) -> Result<build::Request, FxError> {
     let manifest = target::read_manifest(&folder)?.unwrap_or_default();
-    let request = build::Request {
-        name: member.name.clone(),
+    Ok(build::Request {
+        name: name.to_string(),
         folder,
         language: manifest.language,
         deploy: manifest.deploy,
         bin: manifest.bin,
-        coverage: is_target,
+        coverage,
         features: manifest.build.features,
         tags: manifest.build.tags,
-    };
-    Ok(build::build(host, &request, temp).await?)
+    })
 }
 
 /// A worker of the run, ready for its VM.
@@ -914,6 +924,10 @@ impl Driver for Live {
         }
         Ok(out)
     }
+
+    async fn registered(&mut self) -> Result<IndexMap<String, String>, RunError> {
+        Ok(self.calls.registered().clone())
+    }
 }
 
 /// The engine has a function that no worker of the run registered: it hosts
@@ -963,6 +977,37 @@ mod tests {
             assert_eq!(error.code(), "FX_ENGINE_FAILED");
             assert!(error.to_string().contains("`w::f`"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_build_request_has_the_features_and_the_tags_of_the_manifest() {
+        let folder = tempfile::tempdir().expect("a temp folder");
+        let manifest = folder.path().join("iii.worker.yaml");
+        std::fs::write(
+            &manifest,
+            "name: g\nlanguage: go\nbuild:\n  tags: [netgo, fx]\n",
+        )
+        .expect("write");
+        let request = build_request("g", folder.path().to_path_buf(), true).expect("a request");
+        assert_eq!(
+            (request.language.as_deref(), request.tags, request.coverage),
+            (
+                Some("go"),
+                vec!["netgo".to_string(), "fx".to_string()],
+                true
+            )
+        );
+        std::fs::write(
+            &manifest,
+            "name: r\nlanguage: rust\nbuild:\n  features: [a]\n",
+        )
+        .expect("write");
+        let request = build_request("r", folder.path().to_path_buf(), false).expect("a request");
+        assert_eq!(request.features, ["a"]);
+        // No build block: no flag.
+        std::fs::write(&manifest, "name: r\nlanguage: rust\n").expect("write");
+        let request = build_request("r", folder.path().to_path_buf(), false).expect("a request");
+        assert!(request.features.is_empty() && request.tags.is_empty());
     }
 
     #[test]

@@ -1325,12 +1325,16 @@ mod tests {
     #[test]
     fn the_build_block_gives_cargo_its_features_and_go_its_tags() {
         let with = |name: &str, language: &str, coverage: bool| Request {
-            features: (language == "rust")
-                .then(|| vec!["a".into(), "b".into()])
-                .unwrap_or_default(),
-            tags: (language == "go")
-                .then(|| vec!["netgo".into()])
-                .unwrap_or_default(),
+            features: if language == "rust" {
+                vec!["a".into(), "b".into()]
+            } else {
+                Vec::new()
+            },
+            tags: if language == "go" {
+                vec!["netgo".into()]
+            } else {
+                Vec::new()
+            },
             ..request(name, language, Some("binary"), coverage)
         };
         let after = |args: &[String], option: &str| {

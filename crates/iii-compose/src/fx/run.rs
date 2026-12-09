@@ -192,6 +192,12 @@ pub trait Driver {
         &mut self,
         functions: &BTreeSet<String>,
     ) -> impl Future<Output = Result<BTreeSet<String>, RunError>> + Send;
+
+    /// Each function that a worker of the run registered, with the worker:
+    /// of two `interface.json` with one function, the one of its worker counts.
+    fn registered(
+        &mut self,
+    ) -> impl Future<Output = Result<IndexMap<String, String>, RunError>> + Send;
 }
 
 /// A recorded step of one run of a case.
@@ -228,6 +234,9 @@ pub struct Observed {
     pub client_problems: Vec<String>,
     /// The functions that the engine of the run hosts (see [`Driver::hosted`]).
     pub hosted: BTreeSet<String>,
+    /// Each function that a worker of the run registered, with the worker.
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub registered: IndexMap<String, String>,
 }
 
 /// The driver of a recorded run: it gives back the recorded steps, in order.
@@ -308,6 +317,10 @@ impl Driver for Replay {
             .intersection(functions)
             .cloned()
             .collect())
+    }
+
+    async fn registered(&mut self) -> Result<IndexMap<String, String>, RunError> {
+        Ok(self.observed.registered.clone())
     }
 }
 
@@ -784,12 +797,14 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
         errors.push(Fault::all(refused_text(&plan.name)));
     }
     warnings.extend(plan.warnings.iter().cloned());
-    let hosted = if plan.has_source() {
-        driver.hosted(&called(&list, &plan.files)).await?
+    let (owners, hosted) = if plan.has_source() {
+        let owners = driver.registered().await?;
+        let called = called(&list, &run.catalog, &plan.files, &owners);
+        (owners, driver.hosted(&called).await?)
     } else {
-        BTreeSet::new()
+        Default::default()
     };
-    let (interface, more) = interface_of(plan, &list, &run.catalog, &errors, &hosted);
+    let (interface, more) = interface_of(plan, &list, &run.catalog, &errors, &hosted, &owners);
     warnings.extend(more);
     Ok(Checked {
         run,
@@ -954,6 +969,10 @@ mod tests {
 
         async fn hosted(&mut self, _: &BTreeSet<String>) -> Result<BTreeSet<String>, RunError> {
             Ok(BTreeSet::new())
+        }
+
+        async fn registered(&mut self) -> Result<IndexMap<String, String>, RunError> {
+            Ok(IndexMap::new())
         }
     }
 

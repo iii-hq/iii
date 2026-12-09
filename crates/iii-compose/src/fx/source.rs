@@ -13,6 +13,8 @@
 //! the lockfile             the worker's own, at the top of its folder
 //! Rust path dependencies   their code and their Cargo.toml (not their lockfile),
 //!                          each one also of a path dependency: `../crates/x/src/lib.rs`
+//! Rust workspace roots     the Cargo.toml of each root that a `{ workspace = true }`
+//!                          dependency reads (not its lockfile): `../Cargo.toml`
 //! ```
 //!
 //! A key is a path from the worker folder. A local path dependency of Go,
@@ -76,10 +78,15 @@ pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
     let mut files = code(folder, "")?;
     files.extend(top_files(folder, "", &FILES)?);
     let mut seen = BTreeSet::from([folder.to_path_buf()]);
-    for dependency in path_dependencies(folder, &mut seen)? {
-        let prefix = format!("{}/", relative(folder, &dependency));
+    let mut roots = BTreeSet::new();
+    for dependency in path_dependencies(folder, &mut seen, &mut roots)? {
+        let prefix = prefix_of(folder, &dependency);
         files.extend(code(&dependency, &prefix)?);
         files.extend(top_files(&dependency, &prefix, &["Cargo.toml"])?);
+    }
+    // A workspace gives the version and the features of a dependency too.
+    for root in &roots {
+        files.extend(top_files(root, &prefix_of(folder, root), &["Cargo.toml"])?);
     }
     let warnings = local_dependencies(folder);
     files.sort_by(|(a, _), (b, _)| a.split('/').cmp(b.split('/')));
@@ -139,6 +146,14 @@ fn relative(from: &Path, to: &Path) -> String {
     }
 }
 
+/// The prefix of the keys of the files in `dir`: `../crates/x/`, or none for `folder`.
+fn prefix_of(folder: &Path, dir: &Path) -> String {
+    match relative(folder, dir).as_str() {
+        "." => String::new(),
+        path => format!("{path}/"),
+    }
+}
+
 fn read_toml(path: &Path) -> Result<toml::Table, FxError> {
     let text = fs::read_to_string(path)
         .map_err(|e| bad(format!("cannot read {}: {e}", path.display())))?;
@@ -147,8 +162,13 @@ fn read_toml(path: &Path) -> Result<toml::Table, FxError> {
 }
 
 /// The folders of the Rust path dependencies of the crate in `folder`, and of
-/// theirs in turn, each once (`seen`), as canonical paths.
-fn path_dependencies(folder: &Path, seen: &mut BTreeSet<PathBuf>) -> Result<Vec<PathBuf>, FxError> {
+/// theirs in turn, each once (`seen`), as canonical paths. `roots` gets the
+/// root of each workspace that a `{ workspace = true }` dependency reads.
+fn path_dependencies(
+    folder: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+    roots: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<PathBuf>, FxError> {
     let manifest = folder.join("Cargo.toml");
     if !manifest.is_file() {
         return Ok(Vec::new());
@@ -166,6 +186,8 @@ fn path_dependencies(folder: &Path, seen: &mut BTreeSet<PathBuf>) -> Result<Vec<
                 .filter_map(|key| target.get(*key).and_then(toml::Value::as_table)),
         );
     }
+    // Read once, at the first `{ workspace = true }`.
+    let mut workspace: Option<Option<(PathBuf, toml::Table)>> = None;
     let mut out = Vec::new();
     for (name, spec) in tables.into_iter().flatten() {
         let Some(spec) = spec.as_table() else {
@@ -174,7 +196,14 @@ fn path_dependencies(folder: &Path, seen: &mut BTreeSet<PathBuf>) -> Result<Vec<
         let path = match spec.get("path").and_then(toml::Value::as_str) {
             Some(path) => folder.join(path),
             None if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
-                match workspace_path(folder, &table, name)? {
+                if workspace.is_none() {
+                    workspace = Some(workspace_root(folder, &table)?);
+                }
+                let Some(Some((root, root_table))) = &workspace else {
+                    continue;
+                };
+                roots.insert(root.clone());
+                match workspace_path(root, root_table, name) {
                     Some(path) => path,
                     None => continue,
                 }
@@ -191,48 +220,70 @@ fn path_dependencies(folder: &Path, seen: &mut BTreeSet<PathBuf>) -> Result<Vec<
         if !seen.insert(dependency.clone()) {
             continue;
         }
-        let more = path_dependencies(&dependency, seen)?;
+        let more = path_dependencies(&dependency, seen, roots)?;
         out.push(dependency);
         out.extend(more);
     }
     Ok(out)
 }
 
-/// The path of a dependency that its workspace gives (`name = { workspace =
-/// true }`), or None when the workspace gives it no path. The root is the
-/// crate itself when it has `[workspace]`, else the first folder above with one.
-fn workspace_path(
+/// The root of the workspace of the crate in `folder` (its manifest is
+/// `table`), with the root's manifest: the crate itself when it has
+/// `[workspace]`, else the folder of `package.workspace`, else the first
+/// folder above with `[workspace]`. None: the crate is in no workspace.
+fn workspace_root(
     folder: &Path,
     table: &toml::Table,
-    name: &str,
-) -> Result<Option<PathBuf>, FxError> {
-    let mut root: Option<(PathBuf, toml::Table)> = table
-        .contains_key("workspace")
-        .then(|| (folder.to_path_buf(), table.clone()));
+) -> Result<Option<(PathBuf, toml::Table)>, FxError> {
+    if table.contains_key("workspace") {
+        return Ok(Some((folder.to_path_buf(), table.clone())));
+    }
+    let named = table
+        .get("package")
+        .and_then(|p| p.get("workspace"))
+        .and_then(toml::Value::as_str);
+    if let Some(named) = named {
+        let manifest = folder.join("Cargo.toml");
+        let root = fs::canonicalize(folder.join(named)).map_err(|e| {
+            bad(format!(
+                "the workspace `{named}` of {}: {e}",
+                manifest.display()
+            ))
+        })?;
+        let root_table = read_toml(&root.join("Cargo.toml"))?;
+        if !root_table.contains_key("workspace") {
+            return Err(bad(format!(
+                "the workspace `{named}` of {}: {} has no [workspace].",
+                manifest.display(),
+                root.join("Cargo.toml").display()
+            )));
+        }
+        return Ok(Some((root, root_table)));
+    }
     let mut above = folder.parent();
-    while root.is_none() {
-        let Some(dir) = above else {
-            return Ok(None);
-        };
+    while let Some(dir) = above {
         let manifest = dir.join("Cargo.toml");
         if manifest.is_file() {
-            let table = read_toml(&manifest)?;
-            if table.contains_key("workspace") {
-                root = Some((dir.to_path_buf(), table));
+            let root_table = read_toml(&manifest)?;
+            if root_table.contains_key("workspace") {
+                return Ok(Some((dir.to_path_buf(), root_table)));
             }
         }
         above = dir.parent();
     }
-    let Some((dir, table)) = root else {
-        return Ok(None);
-    };
-    let path = table
+    Ok(None)
+}
+
+/// The path that the workspace in `root` gives to the dependency `name`
+/// (`[workspace.dependencies]`), or None: a version.
+fn workspace_path(root: &Path, table: &toml::Table, name: &str) -> Option<PathBuf> {
+    table
         .get("workspace")
         .and_then(|w| w.get("dependencies"))
         .and_then(|d| d.get(name))
         .and_then(|d| d.get("path"))
-        .and_then(toml::Value::as_str);
-    Ok(path.map(|path| dir.join(path)))
+        .and_then(toml::Value::as_str)
+        .map(|path| root.join(path))
 }
 
 fn is_archive(path: &str) -> bool {
@@ -336,14 +387,19 @@ fn node_paths(text: &str) -> Vec<String> {
             .any(|p| spec.starts_with(p));
         protocol || ((spec.starts_with("file:") || is_local(spec)) && !is_archive(path))
     };
-    ["dependencies", "optionalDependencies", "peerDependencies"]
-        .iter()
-        .filter_map(|key| package.get(*key).and_then(Json::as_obj))
-        .flatten()
-        .filter_map(|(name, spec)| Some((name, spec.as_str()?)))
-        .filter(|(_, spec)| local(spec))
-        .map(|(name, spec)| format!("`{name}` (`{spec}`)"))
-        .collect()
+    [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ]
+    .iter()
+    .filter_map(|key| package.get(*key).and_then(Json::as_obj))
+    .flatten()
+    .filter_map(|(name, spec)| Some((name, spec.as_str()?)))
+    .filter(|(_, spec)| local(spec))
+    .map(|(name, spec)| format!("`{name}` (`{spec}`)"))
+    .collect()
 }
 
 /// The lines of a `requirements.txt` that install a local folder.
@@ -528,6 +584,72 @@ mod tests {
     }
 
     #[test]
+    fn package_workspace_names_the_root_before_the_folders_above() {
+        let tree = Tree::new();
+        // A workspace above that is not the one of `w`.
+        tree.write(
+            "Cargo.toml",
+            "[workspace]\n[workspace.dependencies]\ndep = { path = \"wrong\" }\n",
+        )
+        .write("wrong/Cargo.toml", "[package]\nname = \"dep\"\n")
+        .write("wrong/src/lib.rs", "pub fn w() {}\n")
+        .write(
+            "w/Cargo.toml",
+            "[package]\nname = \"w\"\nworkspace = \"../ws\"\n[dependencies]\ndep = { workspace = true }\n",
+        )
+        .write("w/src/main.rs", "fn main() {}\n")
+        .write(
+            "ws/Cargo.toml",
+            "[workspace]\nmembers = [\"../w\"]\n[workspace.dependencies]\ndep = { path = \"../dep\" }\n",
+        )
+        .write("dep/Cargo.toml", "[package]\nname = \"dep\"\n")
+        .write("dep/src/lib.rs", "pub fn d() {}\n");
+        let (source, _) = source_of(&tree.path("w")).expect("source");
+        assert_eq!(
+            keys(&source),
+            [
+                "../dep/Cargo.toml",
+                "../dep/src/lib.rs",
+                "../ws/Cargo.toml",
+                "Cargo.toml",
+                "src/main.rs"
+            ]
+        );
+        // A named folder with no [workspace] fails, with its name.
+        tree.write("ws/Cargo.toml", "[package]\nname = \"ws\"\n");
+        let error = source_of(&tree.path("w")).expect_err("no workspace");
+        assert_eq!(error.code(), "FX_BAD_REQUEST");
+        assert!(
+            error.to_string().contains("the workspace `../ws`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_manifest_of_a_workspace_that_gives_a_dependency_is_in_the_source() {
+        let tree = Tree::new();
+        let root = "[workspace]\nmembers = [\"w\"]\n\
+                    [workspace.dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n";
+        tree.write("Cargo.toml", root)
+            .write("Cargo.lock", "lock")
+            .write(
+                "w/Cargo.toml",
+                "[package]\nname = \"w\"\n[dependencies]\nserde = { workspace = true }\n",
+            )
+            .write("w/src/main.rs", "fn main() {}\n");
+        let (source, _) = source_of(&tree.path("w")).expect("source");
+        // Its manifest, not its lockfile.
+        assert_eq!(
+            keys(&source),
+            ["../Cargo.toml", "Cargo.toml", "src/main.rs"]
+        );
+        assert_eq!(
+            source["../Cargo.toml"],
+            Json::String(digest(root.as_bytes()))
+        );
+    }
+
+    #[test]
     fn the_source_is_in_the_order_of_python_paths() {
         let tree = Tree::new();
         tree.write("w/src/fx.rs", "fn a() {}\n")
@@ -608,6 +730,7 @@ mod tests {
                 "go.work: `use` `../lib` is a local path dependency: its code is not in `source`.",
                 "package.json: `x` (`file:../x`) is a local path dependency: its code is not in `source`.",
                 "package.json: `z` (`link:./z`) is a local path dependency: its code is not in `source`.",
+                "package.json: `d` (`file:../d`) is a local path dependency: its code is not in `source`.",
                 "requirements.txt: `-e ../lib` is a local path dependency: its code is not in `source`.",
                 "requirements.txt: `./pkg` is a local path dependency: its code is not in `source`.",
                 "pyproject.toml: `k` (`../k`) is a local path dependency: its code is not in `source`.",

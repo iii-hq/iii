@@ -114,12 +114,15 @@ tables below.
 - Each path dependency of a Rust worker, and each path dependency of those in turn: its code and its
   `Cargo.toml`, not its lockfile. The check reads `dependencies`, `build-dependencies`, and the
   `target` tables, not `dev-dependencies`. A `{ workspace = true }` dependency takes its `path` from
-  `[workspace.dependencies]` of the workspace root.
+  `[workspace.dependencies]` of the workspace root: the crate itself with `[workspace]`, else the
+  folder of `package.workspace`, else the first folder above with `[workspace]`. The `Cargo.toml` of
+  that root is in `source`, not its lockfile.
 - A key is the path from the worker folder, with `/`: `../crates/worker-paths/src/lib.rs`. The keys
   are in the order of their path parts.
 - A local path dependency of a Go, JavaScript, or Python worker is a warning; its code is not in
   `source`. Go: a `replace` to a local folder, a `use` of `go.work` other than `.`. JavaScript: a
-  `file:` dependency on a folder, `link:`, `portal:`, `workspace:`. Python: `-e` or a local folder
+  `file:` dependency on a folder, `link:`, `portal:`, `workspace:`, in `dependencies`,
+  `devDependencies`, `optionalDependencies`, or `peerDependencies`. Python: `-e` or a local folder
   in `requirements.txt`; `path` in `tool.uv.sources` or `tool.poetry.dependencies`; `@ file:` in
   `project.dependencies`.
 
@@ -206,6 +209,14 @@ The items of a called function come from the first of these:
 | A function of the engine: no worker of the run registered it, and `engine::functions::info` has it | None.                                                                                                                                        |
 | A function in the `interface.json` of another worker                                               | Its items with no `from`, and its `grade`. The files: each `path://` container of the compose file, and each `package://` worker of the run. |
 | A function that no file has, or an entry with `effects: null`                                      | `{ "kind": "unknown", "function": "<id>", "from": { "function": "<id>", "grade": "unknown" } }`                                              |
+
+A function of the worker is one that it registered in the run. A case that runs a function of
+another worker does not make it one. When more than one file has the function, the check uses the
+file of the worker that registered it in the run. When the run does not show that worker, the check
+gives a warning and uses no file: the function gets the `unknown` item.
+
+The engine is asked only about the functions that the entries reach: their calls, and the calls in
+the file of each called function.
 
 A file with `by` items, the format before `from`, gives one warning. The check reads its other
 items.

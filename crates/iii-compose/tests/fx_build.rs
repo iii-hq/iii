@@ -21,6 +21,8 @@ use std::process::Command;
 use std::time::{Instant, SystemTime};
 
 use iii_compose::fx::build::{Arch, BuildErrorKind, Built, Host, Kind, Request, build, elf_arch};
+use iii_compose::fx::live::build_request;
+use iii_compose::fx::target::read_manifest;
 use iii_fx_coverage::Tool;
 use tempfile::TempDir;
 
@@ -384,14 +386,6 @@ fn git_status(folder: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// A field of `iii.worker.yaml`.
-fn manifest_field(manifest: &serde_yaml::Value, key: &str) -> Option<String> {
-    manifest
-        .get(key)
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-}
-
 #[tokio::test]
 #[ignore = "needs III_FX_BUILD_WORKER=<a worker folder> and its build tools"]
 async fn a_real_worker_builds_with_coverage_and_its_folder_does_not_change() {
@@ -399,18 +393,12 @@ async fn a_real_worker_builds_with_coverage_and_its_folder_does_not_change() {
         std::env::var_os("III_FX_BUILD_WORKER").expect("III_FX_BUILD_WORKER: a worker folder"),
     );
     let folder = fs::canonicalize(folder).unwrap();
-    let manifest: serde_yaml::Value =
-        serde_yaml::from_str(&fs::read_to_string(folder.join("iii.worker.yaml")).unwrap()).unwrap();
-    let name = manifest_field(&manifest, "name").unwrap();
-    let request = Request {
-        name: name.clone(),
-        folder: folder.clone(),
-        language: manifest_field(&manifest, "language"),
-        deploy: manifest_field(&manifest, "deploy"),
-        bin: manifest_field(&manifest, "bin"),
-        coverage: true,
-        ..Request::default()
-    };
+    // The request of the live check: with `build.features` and `build.tags`.
+    let name = read_manifest(&folder)
+        .unwrap()
+        .and_then(|manifest| manifest.name)
+        .expect("a name in iii.worker.yaml");
+    let request = build_request(&name, folder.clone(), true).unwrap();
     let status = git_status(&folder);
     let before = listing(&folder);
     let dir = temp();
