@@ -120,11 +120,11 @@ tables below.
 - A key is the path from the worker folder, with `/`: `../crates/worker-paths/src/lib.rs`. The keys
   are in the order of their path parts.
 - A local path dependency of a Go, JavaScript, or Python worker is a warning; its code is not in
-  `source`. Go: a `replace` to a local folder, a `use` of `go.work` other than `.`. JavaScript: a
-  `file:` dependency on a folder, `link:`, `portal:`, `workspace:`, in `dependencies`,
-  `devDependencies`, `optionalDependencies`, or `peerDependencies`. Python: `-e` or a local folder
-  in `requirements.txt`; `path` in `tool.uv.sources` or `tool.poetry.dependencies`; `@ file:` in
-  `project.dependencies`.
+  `source`. Go: a `replace` to a local folder (`go.mod` or `go.work`), a `use` of `go.work` other
+  than `.`. JavaScript: a `file:` dependency on a folder, `link:`, `portal:`, `workspace:`, in
+  `dependencies`, `devDependencies`, `optionalDependencies`, or `peerDependencies`. Python: `-e` or
+  a local folder in `requirements.txt`; `path` in `tool.uv.sources` or `tool.poetry.dependencies`;
+  `@ file:` in `project.dependencies`.
 
 ### `build`
 

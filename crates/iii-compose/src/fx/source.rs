@@ -304,6 +304,7 @@ pub fn local_dependencies(folder: &Path) -> Vec<String> {
     }
     if let Some(text) = read("go.work") {
         found.extend(go_uses(&text).into_iter().map(|path| ("go.work", path)));
+        found.extend(go_replaces(&text).into_iter().map(|path| ("go.work", path)));
     }
     if let Some(text) = read("package.json") {
         found.extend(node_paths(&text).into_iter().map(|d| ("package.json", d)));
@@ -354,12 +355,25 @@ fn go_lines<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
     out
 }
 
-/// The local folders of the `replace` directives of a `go.mod`.
+/// The first token of a Go directive operand: a quoted path (`"..."` or
+/// a backquoted one) without its quotes, or the first word.
+fn go_token(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    for quote in ['"', '`'] {
+        if let Some(rest) = text.strip_prefix(quote) {
+            return rest.find(quote).map(|end| &rest[..end]);
+        }
+    }
+    text.split_whitespace().next()
+}
+
+/// The local folders of the `replace` directives of a `go.mod` or a
+/// `go.work`.
 fn go_replaces(text: &str) -> Vec<String> {
     go_lines(text, "replace")
         .into_iter()
         .filter_map(|line| line.split("=>").nth(1))
-        .filter_map(|right| right.split_whitespace().next())
+        .filter_map(go_token)
         .filter(|path| is_local(path))
         .map(|path| format!("`replace` => `{path}`"))
         .collect()
@@ -369,7 +383,7 @@ fn go_replaces(text: &str) -> Vec<String> {
 fn go_uses(text: &str) -> Vec<String> {
     go_lines(text, "use")
         .into_iter()
-        .filter_map(|line| line.split_whitespace().next())
+        .filter_map(go_token)
         .filter(|path| !matches!(*path, "." | "./"))
         .map(|path| format!("`use` `{path}`"))
         .collect()
@@ -705,9 +719,12 @@ mod tests {
         let tree = Tree::new();
         tree.write(
             "w/go.mod",
-            "module w\n\nreplace a => ../a // a fork\nreplace (\n\tb v1 => ./b\n\tc => c.org/c v1.0.0\n)\n",
+            "module w\n\nreplace a => ../a // a fork\nreplace (\n\tb v1 => ./b\n\tc => c.org/c v1.0.0\n\te => \"../local e\"\n)\n",
         )
-        .write("w/go.work", "go 1.26\n\nuse (\n\t.\n\t../lib\n)\n")
+        .write(
+            "w/go.work",
+            "go 1.26\n\nuse (\n\t.\n\t../lib\n)\n\nreplace f => `/work/f`\n",
+        )
         .write(
             "w/package.json",
             r#"{"dependencies": {"x": "file:../x", "y": "^1", "z": "link:./z", "t": "file:t.tgz"},
@@ -727,7 +744,9 @@ mod tests {
             [
                 "go.mod: `replace` => `../a` is a local path dependency: its code is not in `source`.",
                 "go.mod: `replace` => `./b` is a local path dependency: its code is not in `source`.",
+                "go.mod: `replace` => `../local e` is a local path dependency: its code is not in `source`.",
                 "go.work: `use` `../lib` is a local path dependency: its code is not in `source`.",
+                "go.work: `replace` => `/work/f` is a local path dependency: its code is not in `source`.",
                 "package.json: `x` (`file:../x`) is a local path dependency: its code is not in `source`.",
                 "package.json: `z` (`link:./z`) is a local path dependency: its code is not in `source`.",
                 "package.json: `d` (`file:../d`) is a local path dependency: its code is not in `source`.",
