@@ -190,6 +190,50 @@ fn javascript_a_call_through_the_library_is_not_a_local_function() {
     );
 }
 
+#[test]
+fn javascript_a_key_in_brackets_is_a_string_with_its_escapes() {
+    let folder = worker(
+        "js-escapes",
+        &[(
+            "worker.ts",
+            "import { state, http } from 'worker-clients'\n\
+             await state[\"set\"]({})\n\
+             await state['s\\u0065t']({})\n\
+             await state[\"\\x73et\"]({})\n\
+             await http['webhook\\u{4c}istener'][\"st\\141tus\"]({})\n\
+             await state['l\\\n\
+             istKeys']({})\n\
+             await state[key]({})\n\
+             await state[`set`]({})\n\
+             await state['s' + 'et']({})\n\
+             await state['s\\uD800et']({})\n\
+             await state['\\u{1D4B3}']({})\n\
+             await state['\\uD835\\uDCB3']({})\n",
+        )],
+    );
+    let mut bindings = javascript();
+    bindings
+        .names
+        .insert(vec!["state".into(), "𝒳".into()], "state::𝒳".into());
+    let found = scan(&folder, Some(&bindings)).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(2, "state::set", "state[\"set\"]"),
+            row(3, "state::set", "state['s\\u0065t']"),
+            row(4, "state::set", "state[\"\\x73et\"]"),
+            row(
+                5,
+                "http::webhook-listener::status",
+                "http['webhook\\u{4c}istener'][\"st\\141tus\"]"
+            ),
+            row(6, "state::list_keys", "state['l\\\nistKeys']"),
+            row(12, "state::𝒳", "state['\\u{1D4B3}']"),
+            row(13, "state::𝒳", "state['\\uD835\\uDCB3']"),
+        ]
+    );
+}
+
 // ---------------------------------------------------------------- Python
 
 fn python() -> Bindings {

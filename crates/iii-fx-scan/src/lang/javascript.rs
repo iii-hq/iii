@@ -181,14 +181,14 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
 }
 
 /// The names of a chain of members, and the node it starts at: `a.b['c']` is
-/// (`a`, [b, c]). A key in brackets is a name only when it is a fixed text.
+/// (`a`, [b, c]). A key in brackets is a name only when it is a string literal.
 fn chain(node: Option<N>) -> (Option<N>, Vec<String>) {
     let mut names = Vec::new();
     let mut part = node;
     while let Some(p) = part {
         let name = match p.kind() {
             "member_expression" => text(p.field("property")),
-            "subscript_expression" => match unquote(p.field("index")) {
+            "subscript_expression" => match string_value(p.field("index")) {
                 Some(name) => name,
                 None => break,
             },
@@ -198,6 +198,49 @@ fn chain(node: Option<N>) -> (Option<N>, Vec<String>) {
         part = p.field("object");
     }
     (part, names)
+}
+
+/// The value of a string literal, with its escapes: `'s\u0065t'` is `set`.
+/// None for another node, or a string that is not text (a lone surrogate).
+fn string_value(node: Option<N>) -> Option<String> {
+    let node = node.filter(|n| n.kind() == "string")?;
+    let mut units: Vec<u16> = Vec::new(); // UTF-16, as JavaScript reads a string
+    for part in node.named() {
+        match part.kind() {
+            "string_fragment" => units.extend(part.text().encode_utf16()),
+            "escape_sequence" => units.extend(escape(&part.text())?),
+            _ => return None,
+        }
+    }
+    String::from_utf16(&units).ok()
+}
+
+/// The UTF-16 units of one escape sequence of a string literal.
+fn escape(sequence: &str) -> Option<Vec<u16>> {
+    let body = sequence.strip_prefix('\\')?;
+    let hex = |digits: &str| u32::from_str_radix(digits, 16).ok();
+    let unit = |code: u32| u16::try_from(code).ok().map(|unit| vec![unit]);
+    let mut chars = body.chars();
+    let first = chars.next()?;
+    let rest = chars.as_str();
+    match first {
+        'u' if rest.starts_with('{') => {
+            let code = hex(rest.strip_prefix('{')?.strip_suffix('}')?)?;
+            Some(char::from_u32(code)?.encode_utf16(&mut [0; 2]).to_vec())
+        }
+        'u' | 'x' => unit(hex(rest)?),
+        'n' => unit(0x0a),
+        'r' => unit(0x0d),
+        't' => unit(0x09),
+        'b' => unit(0x08),
+        'f' => unit(0x0c),
+        'v' => unit(0x0b),
+        // A legacy octal escape; `\0` is NUL.
+        '0'..='7' => unit(u32::from_str_radix(body, 8).ok()?),
+        // A line continuation is no text.
+        '\n' | '\r' | '\u{2028}' | '\u{2029}' => Some(Vec::new()),
+        other => Some(other.encode_utf16(&mut [0; 2]).to_vec()),
+    }
 }
 
 pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
