@@ -993,7 +993,8 @@ Shutdown the III client and wait for the connection thread to finish.
 
 This stops the connection loop, sends a shutdown signal, and joins
 the background connection thread. OpenTelemetry is flushed inside the
-connection thread before it exits.
+connection thread before it exits. The client leaves the clients of
+the process: `current_client` no longer gives it.
 
 **Signature**
 
@@ -1015,7 +1016,8 @@ worker.shutdown();
 Shutdown the III client.
 
 This stops the connection loop and sends a shutdown signal, but it
-does not join `connection_thread`.
+does not join `connection_thread`. The client leaves the clients of
+the process, as with `shutdown`.
 
 This method returns without waiting for `run_connection()` to finish,
 making it safe to call from an async context without stalling the
@@ -1077,6 +1079,37 @@ capture_fires(capture: &[Capture], success: bool) -> bool
 <ParamField body="capture" type="&[Capture]" required>
 
   <Expandable title="`Capture` fields">
+---
+
+### current_client
+
+The client of the place where the caller runs:
+
+1. In a handler (and in a task spawned from it with `scope`): the client
+   that runs the handler.
+2. Out of a handler, when the process has one client: that client.
+3. Else an error: the process has no client, or more than one and the SDK
+   does not pick one. Pass the client to the call.
+
+A client is of the process from the time it is made until its
+`shutdown` or
+`shutdown_async`.
+
+**Signature**
+
+```rust
+current_client() -> Result<IIIClient, Error>
+```
+
+#### Example
+
+```rust
+let worker = register_worker("ws://localhost:49134", InitOptions::default());
+let same = iii_sdk::current_client().expect("one client in this process");
+assert_eq!(same.address(), worker.address());
+```
+
+
     <ParamField body="Input" type="unit" required>
     </ParamField>
     <ParamField body="Output" type="unit" required>

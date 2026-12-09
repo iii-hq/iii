@@ -1091,7 +1091,8 @@ Gracefully shut down the client, releasing all resources.
 Cancels any pending reconnection attempts, rejects all in-flight
 invocations with an error, closes the WebSocket connection, and
 stops the background event-loop thread.  After this call the
-instance must not be reused.
+instance must not be reused. The client leaves the clients of the
+process: ``current_client()`` no longer gives it.
 
 **Signature**
 
@@ -1117,7 +1118,8 @@ Gracefully shut down the client, releasing all resources.
 Cancels any pending reconnection attempts, rejects all in-flight
 invocations with an error, closes the WebSocket connection, and
 stops the background event-loop thread.  After this call the
-instance must not be reused.
+instance must not be reused. The client leaves the clients of the
+process: ``current_client()`` no longer gives it.
 
 **Signature**
 

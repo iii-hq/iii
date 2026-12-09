@@ -87,6 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Observe with args, filters | `iii.observe(Source::function(id).args(..).filters(..), target)`             | Args for the function's worker, filters for which calls         |
 | Observer hooks             | `iii.on_observer_added_for(id, h)`, `..._removed_for`, `..._match_for`, `..._deliver_for` | What the worker hosting a function does when it is observed |
 | Call through an observer   | `iii.call(CallRequest::observer(&obs, payload)).await?`                      | Run an observer's target from a deliver hook                    |
+| Current client             | `iii_sdk::current_client()?`                                                 | The client of the running handler, else the only client of the process |
 
 `trigger`, `TriggerRequest` and `TriggerAction` are `call`, `CallRequest` and
 `CallAction` under their 0.25 names.
