@@ -28,7 +28,7 @@ iii [OPTIONS] [COMMAND]
 | ------- | ----------- |
 | [`build`](#iii-build) | Build the `path://` containers of a compose file as bundles, and publish them |
 | [`call`](#iii-call) | Call a function on a running iii engine |
-| [`cloud`](#iii-cloud) | iii cloud: sign in, and deploy (`iii cloud login \| logout \| whoami \| deploy`) |
+| [`cloud`](#iii-cloud) | iii cloud: sign in, deploy and roll back (`iii cloud login \| logout \| whoami \| deploy \| rollback`) |
 | [`compose`](#iii-compose) | Serve worker-compose projects or prepare their registry packages |
 | [`kill`](#iii-kill) | Stop iii processes by engine port, by compose project, or every orphaned worker |
 | [`observe`](#iii-observe) | Observe a function on a running iii engine, printing each call as JSON |
@@ -90,7 +90,7 @@ iii call [OPTIONS] [FUNCTION_PATH] [KV]...
 
 ### `iii cloud`
 
-iii cloud: sign in, and deploy (`iii cloud login | logout | whoami | deploy`)
+iii cloud: sign in, deploy and roll back (`iii cloud login | logout | whoami | deploy | rollback`)
 
 ```text
 iii cloud <COMMAND>
@@ -102,7 +102,7 @@ Send the folder's code and deploy it to an iii cloud environment, or deploy a co
 
 Without `--commit`, the code of the folder (`--dir`, else the current one) is sent and deployed: its files but `.git/`, `.iii/` and what its `.gitignore` files or a `.iiicloudignore` at its root (gitignore syntax) leave out, at most 100 MB packed. The compose file and lock `iii build --publish` wrote to `.iii/cloud/` are sent in place of the ones they were built from. With `--commit <sha>`, iii cloud deploys that commit of the project's GitHub repository instead. In a CI, the run that asks (GitHub Actions, GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another) goes with it.
 
-`III_TOKEN` (an API key, `iii_…`) names the environment. In GitHub Actions without it, a job with `permissions: id-token: write` signs in with GitHub's OIDC token, which the environment's GitHub Actions key (created in the console) trusts; `--env` picks one when several environments deploy the branch. Otherwise, sign in with `iii cloud login` and pass `--env`.
+`III_TOKEN` (an API key, `iii_…`) names the environment, or, for a key of several environments, `--env` picks one of them. In GitHub Actions without it, a job with `permissions: id-token: write` signs in with GitHub's OIDC token, which the environment's GitHub Actions key (created in the console) trusts; `--env` picks one when several environments deploy the branch. Otherwise, sign in with `iii cloud login` and pass `--env`.
 
 Exit codes: 0 live (without `--wait`: created), 1 failed, canceled or replaced, or the API failed, 2 bad usage, code iii cloud can't take, or a credential that is missing, not valid or lacks a permission, 3 needs your action (the console URL is printed), 4 `--wait` timed out.
 
@@ -113,7 +113,7 @@ iii cloud deploy [OPTIONS]
 | Option | Description |
 | ------ | ----------- |
 | `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
-| `--env <NAME>` | The environment to deploy, by name (`production`, `staging`...). Not needed with an API key: the key is for one environment |
+| `--env <NAME>` | The environment to deploy, by name (`production`, `staging`...). With an API key, only for a key of several environments: a key of one names it |
 | `--project <NAME>` | The project, by name. Default: the project of this repository's `origin` remote |
 | `--team <SLUG\|ID>` | The team, by slug or id. Default: your only team |
 | `--dir <PATH>` | The folder to send and deploy: its files but what .gitignore and .iiicloudignore leave out [default: the current folder] |
@@ -148,6 +148,35 @@ iii cloud logout [OPTIONS]
 | Option | Description |
 | ------ | ----------- |
 | `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+
+#### `iii cloud rollback`
+
+Roll an iii cloud environment back to an earlier deployment
+
+The rollback is a new deployment that runs that deployment's code, worker images, config version and machine groups again; data, secrets, resources created since, group sizes and the environment's settings stay as they are. Without a number, it goes back to the newest deployment before the current one that iii cloud can roll back to (one that was Ready and kept its images). It first prints what returns, what stays, the side effects and the queue, then asks to confirm on a terminal; without one (in CI), or with `--json`, pass `--yes`.
+
+Where, as for `iii cloud deploy`: an API key (`III_TOKEN`, with the `deploy` and `read` permissions) names its environment, or `--env` picks one of a key's several; in GitHub Actions, GitHub's OIDC token; otherwise the saved session and `--env`.
+
+Exit codes: 0 live (without `--wait`: started), 1 failed, canceled or replaced, the API failed, or not confirmed, 2 bad usage, no deployment to roll back to, or a credential that is missing, not valid or lacks a permission, 3 needs your action (the console URL is printed), 4 `--wait` timed out.
+
+```text
+iii cloud rollback [OPTIONS] [DEPLOYMENT]
+```
+
+| Argument | Description |
+| -------- | ----------- |
+| `[DEPLOYMENT]` | The deployment to roll back to, by its number (45 or #45) [default: the newest deployment before the current one that iii cloud can roll back to] |
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+| `--env <NAME>` | The environment to roll back, by name (`production`, `staging`...). With an API key, only for a key of several environments: a key of one names it |
+| `--project <NAME>` | The project, by name. Default: the project of this repository's `origin` remote |
+| `--team <SLUG\|ID>` | The team, by slug or id. Default: your only team |
+| `--wait` | Follow the rollback, one line per stage, until it is live, fails or needs your action |
+| `--timeout <DURATION>` | How long `--wait` follows the rollback, such as 90s, 30m or 1h30m [default: 30m] |
+| `--json` | Print the result as JSON on stdout (`url`, `deployment`, `target`, and `timed_out` on a timeout); the preview and the progress lines go to stderr. Needs `--yes` |
+| `--yes` | Roll back without asking: needed without a terminal (in CI) and with `--json` |
 
 #### `iii cloud whoami`
 

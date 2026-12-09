@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! `iii cloud login | logout | whoami | deploy`: the CLI of iii cloud.
+//! `iii cloud login | logout | whoami | deploy | rollback`: the CLI of iii cloud.
 //!
 //! iii cloud's API is iii functions on `wss://<host>/_iii/ws`, one per OpenAPI operation
 //! (`deployments.create` is `cloud::deployments::create`), called with the session or API key
@@ -14,10 +14,13 @@
 
 mod ci;
 mod deploy;
+#[cfg(test)]
+mod fake;
 mod login;
 mod oidc;
 mod out;
 mod pack;
+mod rollback;
 mod session;
 
 use std::collections::HashMap;
@@ -33,6 +36,7 @@ use out::{Out, Paint};
 use serde_json::Value;
 
 pub use deploy::{BuiltFrom, DeployArgs};
+pub use rollback::RollbackArgs;
 use session::{Source, TOKEN_ENV};
 
 #[derive(Args, Debug, Clone)]
@@ -88,17 +92,37 @@ pub enum CloudCommand {
     /// the project's GitHub repository instead. In a CI, the run that asks (GitHub Actions,
     /// GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another) goes with it.
     ///
-    /// `III_TOKEN` (an API key, `iii_…`) names the environment. In GitHub Actions without it, a
-    /// job with `permissions: id-token: write` signs in with GitHub's OIDC token, which the
-    /// environment's GitHub Actions key (created in the console) trusts; `--env` picks one when
-    /// several environments deploy the branch. Otherwise, sign in with `iii cloud login` and pass
-    /// `--env`.
+    /// `III_TOKEN` (an API key, `iii_…`) names the environment, or, for a key of several
+    /// environments, `--env` picks one of them. In GitHub Actions without it, a job with
+    /// `permissions: id-token: write` signs in with GitHub's OIDC token, which the environment's
+    /// GitHub Actions key (created in the console) trusts; `--env` picks one when several
+    /// environments deploy the branch. Otherwise, sign in with `iii cloud login` and pass `--env`.
     ///
     /// Exit codes: 0 live (without --wait: created), 1 failed, canceled or replaced, or the API
     /// failed, 2 bad usage, code iii cloud can't take, or a credential that is missing, not valid
     /// or lacks a permission, 3 needs your action (the console URL is printed), 4 --wait timed
     /// out.
     Deploy(DeployArgs),
+
+    /// Roll an iii cloud environment back to an earlier deployment
+    ///
+    /// The rollback is a new deployment that runs that deployment's code, worker images, config
+    /// version and machine groups again; data, secrets, resources created since, group sizes and
+    /// the environment's settings stay as they are. Without a number, it goes back to the newest
+    /// deployment before the current one that iii cloud can roll back to (one that was Ready and
+    /// kept its images). It first prints what returns, what stays, the side effects and the
+    /// queue, then asks to confirm on a terminal; without one (in CI), or with --json, pass
+    /// --yes.
+    ///
+    /// Where, as for `iii cloud deploy`: an API key (`III_TOKEN`, with the `deploy` and `read`
+    /// permissions) names its environment, or `--env` picks one of a key's several; in GitHub
+    /// Actions, GitHub's OIDC token; otherwise the saved session and `--env`.
+    ///
+    /// Exit codes: 0 live (without --wait: started), 1 failed, canceled or replaced, the API
+    /// failed, or not confirmed, 2 bad usage, no deployment to roll back to, or a credential that
+    /// is missing, not valid or lacks a permission, 3 needs your action (the console URL is
+    /// printed), 4 --wait timed out.
+    Rollback(RollbackArgs),
 }
 
 /// What ends the command: an exit code, and what to tell the person.
@@ -132,6 +156,7 @@ pub async fn run_cloud(args: &CloudArgs) -> i32 {
         CloudCommand::Logout(url) => finish(logout(&url.cloud_url).await),
         CloudCommand::Whoami(whoami) => finish(self::whoami(whoami).await),
         CloudCommand::Deploy(deploy) => finish(deploy::run(deploy).await),
+        CloudCommand::Rollback(rollback) => finish(rollback::run(rollback).await),
     }
 }
 
@@ -178,39 +203,13 @@ async fn whoami(args: &WhoamiArgs) -> Result<i32, CliError> {
     let out = Out::from_env(args.json);
     let cloud = Cloud::connect(&args.cloud.cloud_url, None).await?;
     if cloud.source == Source::Env {
-        // An API key belongs to one environment and cannot ask who it is: ask what it is for.
+        // An API key cannot ask who it is: ask what it is for.
         let answer = cloud.call("keys::current", serde_json::json!({})).await?;
         let key = deploy::KeyInfo::read(&answer)?;
-        out.json(&answer);
-        let label = |text: &str| out.paint(Paint::Dim, &format!("{text:<13}"));
-        out.line(&format!(
-            "{}{} ({})",
-            label("Team"),
-            key.team.name,
-            key.team.slug
-        ));
-        out.line(&format!("{}{}", label("Project"), key.project.name));
-        out.line(&format!(
-            "{}{}",
-            label("Environment"),
-            key.environment.text()
-        ));
-        out.line(&format!(
-            "{}{} (key id {})",
-            label("API key"),
-            key.key.name,
-            key.key.key_id
-        ));
-        out.line(&format!(
-            "{}{}",
-            label("Permissions"),
-            out.paint(Paint::Bold, &key.key.permissions_text())
-        ));
-        out.line(&format!(
-            "{}{}",
-            label("Expires"),
-            key.key.expires_at.as_deref().unwrap_or("never")
-        ));
+        out.json(&key_json(answer));
+        for line in key_lines(&out, &key) {
+            out.line(&line);
+        }
         return Ok(0);
     }
     let me = cloud.call("identity::me", serde_json::json!({})).await?;
@@ -241,6 +240,67 @@ async fn whoami(args: &WhoamiArgs) -> Result<i32, CliError> {
         ));
     }
     Ok(0)
+}
+
+/// What `whoami --json` prints for an API key: the answer of `keys.current`, with `environments`
+/// made of its `environment` when it lists none (an older iii cloud sends only that one), as
+/// [`deploy::KeyInfo::read`] reads it.
+fn key_json(mut answer: Value) -> Value {
+    if answer["environments"]
+        .as_array()
+        .is_none_or(|all| all.is_empty())
+    {
+        answer["environments"] = Value::Array(vec![answer["environment"].clone()]);
+    }
+    answer
+}
+
+/// What `whoami` says of an API key: its team, project, environments, permissions and expiry.
+fn key_lines(out: &Out, key: &deploy::KeyInfo) -> Vec<String> {
+    const WIDTH: usize = 13;
+    let label = |text: &str| out.paint(Paint::Dim, &format!("{text:<WIDTH$}"));
+    let mut lines = vec![
+        format!("{}{} ({})", label("Team"), key.team.name, key.team.slug),
+        format!("{}{}", label("Project"), key.project.name),
+    ];
+    match key.environments.as_slice() {
+        [one] => lines.push(format!("{}{}", label("Environment"), one.text())),
+        several => {
+            for (i, environment) in several.iter().enumerate() {
+                let head = if i == 0 {
+                    label("Environments")
+                } else {
+                    " ".repeat(WIDTH)
+                };
+                lines.push(format!("{head}{}", environment.text()));
+            }
+            lines.push(format!(
+                "{}{}",
+                " ".repeat(WIDTH),
+                out.paint(
+                    Paint::Dim,
+                    "deploy and rollback take --env <name> to pick one"
+                )
+            ));
+        }
+    }
+    lines.push(format!(
+        "{}{} (key id {})",
+        label("API key"),
+        key.key.name,
+        key.key.key_id
+    ));
+    lines.push(format!(
+        "{}{}",
+        label("Permissions"),
+        out.paint(Paint::Bold, &key.key.permissions_text())
+    ));
+    lines.push(format!(
+        "{}{}",
+        label("Expires"),
+        key.key.expires_at.as_deref().unwrap_or("never")
+    ));
+    lines
 }
 
 fn finish(result: Result<i32, CliError>) -> i32 {
@@ -582,17 +642,26 @@ pub fn git(dir: &std::path::Path, args: &[&str]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The HTTP answer an error of a cloud function carries in `stacktrace`: its status and error body
+/// (`{code, message, fix}`). `None` for an error of the engine or the transport.
+fn http_answer(error: &Error) -> Option<(u16, Value)> {
+    let Error::Remote {
+        stacktrace: Some(stacktrace),
+        ..
+    } = error
+    else {
+        return None;
+    };
+    let mut answer = serde_json::from_str::<Value>(stacktrace).ok()?;
+    let status = u16::try_from(answer["status"].as_u64()?).ok()?;
+    Some((status, answer["body"].take()))
+}
+
 /// An error of a cloud function carries `stacktrace` = `{"status", "body"}`: the HTTP answer.
 fn api_error(error: Error) -> CliError {
+    let status = http_answer(&error).map(|(status, _)| status);
     match error {
-        Error::Remote {
-            code,
-            message,
-            stacktrace,
-        } => {
-            let status = stacktrace
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v["status"].as_u64());
+        Error::Remote { code, message, .. } => {
             match status {
                 // A commit where only code sent deploys: the fix is to drop --commit.
                 Some(422) if code == "UPLOAD_REQUIRED" => CliError::usage(
@@ -775,6 +844,65 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn whoami_lists_every_environment_of_a_key_of_several() {
+        use fake::{Key, key_answer};
+        let out = Out::plain();
+        let two = key_answer(Key::Two, &["deploy", "read"]);
+        let lines = key_lines(&out, &deploy::KeyInfo::read(&two).unwrap());
+        assert_eq!(
+            lines,
+            [
+                "Team         Acme (acme)",
+                "Project      web",
+                "Environments staging (branch main)",
+                "             production (production, branch main)",
+                "             deploy and rollback take --env <name> to pick one",
+                "API key      ci (key id k1)",
+                "Permissions  deploy, read",
+                "Expires      never",
+            ]
+        );
+        // --json carries them as iii cloud lists them.
+        assert_eq!(key_json(two.clone()), two);
+        // A key of one: one line, as before; from an older iii cloud, `environments` is added.
+        let older = key_answer(Key::Older, &["deploy"]);
+        let lines = key_lines(&out, &deploy::KeyInfo::read(&older).unwrap());
+        assert_eq!(lines[2], "Environment  staging (branch main)");
+        assert_eq!(lines.len(), 6);
+        assert_eq!(
+            key_json(older.clone())["environments"],
+            serde_json::json!([fake::staging()])
+        );
+        // So is a list that is empty or null: what the lines show.
+        for none in [serde_json::json!([]), Value::Null] {
+            let mut answer = older.clone();
+            answer["environments"] = none;
+            let key = deploy::KeyInfo::read(&answer).unwrap();
+            assert_eq!(
+                key_lines(&out, &key)[2],
+                "Environment  staging (branch main)"
+            );
+            assert_eq!(
+                key_json(answer)["environments"],
+                serde_json::json!([fake::staging()])
+            );
+        }
+    }
+
+    #[test]
+    fn the_http_answer_of_a_cloud_error_is_its_status_and_body() {
+        let error = fake::refusal(404, "NOT_FOUND", "No such deployment.", "Check it.");
+        assert_eq!(
+            http_answer(&error),
+            Some((
+                404,
+                serde_json::json!({"code": "NOT_FOUND", "message": "No such deployment.", "fix": "Check it."})
+            ))
+        );
+        assert_eq!(http_answer(&Error::Timeout), None);
     }
 
     #[test]

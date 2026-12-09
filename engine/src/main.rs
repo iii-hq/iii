@@ -200,7 +200,7 @@ enum Commands {
     /// sends.
     Build(cli::build::BuildArgs),
 
-    /// iii cloud: sign in, and deploy (`iii cloud login | logout | whoami | deploy`)
+    /// iii cloud: sign in, deploy and roll back (`iii cloud login | logout | whoami | deploy | rollback`)
     Cloud(cli::cloud::CloudArgs),
 
     /// Manage iii projects (init, generate-docker)
@@ -280,6 +280,7 @@ fn cli_usage_command_path(cli: &Cli) -> String {
             cli::cloud::CloudCommand::Logout(_) => "cloud logout".to_string(),
             cli::cloud::CloudCommand::Whoami(_) => "cloud whoami".to_string(),
             cli::cloud::CloudCommand::Deploy(_) => "cloud deploy".to_string(),
+            cli::cloud::CloudCommand::Rollback(_) => "cloud rollback".to_string(),
         },
         Some(Commands::Project(args)) => match args.action {
             cli::project::ProjectAction::Init(_) => "project init".to_string(),
@@ -868,7 +869,7 @@ mod tests {
         let cli = Cli::try_parse_from(["iii", "cloud", "deploy", "--env", "production"])
             .expect("should parse cloud deploy");
         assert_eq!(cli_usage_command_path(&cli), "cloud deploy");
-        for command in ["login", "logout", "whoami"] {
+        for command in ["login", "logout", "whoami", "rollback"] {
             let cli = Cli::try_parse_from(["iii", "cloud", command]).expect("should parse");
             assert_eq!(cli_usage_command_path(&cli), format!("cloud {command}"));
         }
@@ -1045,6 +1046,38 @@ mod tests {
                 "iii", "cloud", "deploy", "--env", "x", "--commit", "abc1234", "--dir", "."
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn cloud_rollback_parses_its_flags() {
+        let cli = Cli::try_parse_from([
+            "iii",
+            "cloud",
+            "rollback",
+            "#45",
+            "--env",
+            "production",
+            "--wait",
+            "--timeout",
+            "10m",
+            "--json",
+            "--yes",
+        ])
+        .expect("should parse cloud rollback");
+        let Some(Commands::Cloud(args)) = cli.command else {
+            panic!("expected Cloud subcommand")
+        };
+        let cli::cloud::CloudCommand::Rollback(rollback) = args.command else {
+            panic!("expected rollback")
+        };
+        assert_eq!(rollback.deployment, Some(45));
+        assert_eq!(rollback.env.as_deref(), Some("production"));
+        assert!(rollback.wait && rollback.json && rollback.yes);
+        assert_eq!(rollback.timeout, std::time::Duration::from_secs(600));
+        assert!(
+            Cli::try_parse_from(["iii", "cloud", "rollback"]).is_ok(),
+            "the deployment is optional: the newest earlier one"
         );
     }
 

@@ -21,7 +21,7 @@ The generated [CLI reference](../cli-reference/index) publishes the same surface
 | `iii project`                               | Scaffold projects and generate Docker assets.                                                       |
 | `iii registry`                              | Sign in to a worker registry, so Compose can install private workers.                               |
 | `iii build`                                 | Build and publish the `path://` containers of a compose file as private bundles.                    |
-| `iii cloud`                                 | Sign in to iii cloud (`login`, `logout`, `whoami`) and deploy (`deploy`).                           |
+| `iii cloud`                                 | Sign in to iii cloud (`login`, `logout`, `whoami`), deploy (`deploy`) and roll back (`rollback`).   |
 | `iii update`                                | Update iii.                                                                                         |
 
 The `iii console` command was removed. The iii console is ADE, a standalone application published
@@ -37,19 +37,37 @@ iii compose --namespace dev --up --file worker-compose.yaml
 
 ## Managing iii Cloud deployments
 
-`iii cloud login` signs in with a code you approve in the console; `iii cloud whoami` shows who is signed in, and `iii cloud logout` ends the session and forgets it. In CI, set `III_TOKEN` to an API key of the environment (`iii_…`, permission `deploy`, plus `read` to follow the deployment with `--wait`). Any other `III_TOKEN` value is ignored. In GitHub Actions, a job with `permissions: id-token: write` needs no secret: without `III_TOKEN`, the CLI asks GitHub for an OIDC token and iii cloud exchanges it for a short-lived token of the environment's GitHub Actions key. A person creates that key once in the console, and it trusts the workflows of the project's repository on the environment's branch.
+`iii cloud login` signs in with a code you approve in the console; `iii cloud whoami` shows who is signed in, and `iii cloud logout` ends the session and forgets it. In CI, set `III_TOKEN` to an API key of the environment, or of several environments of the project (`iii_…`, permission `deploy`, plus `read` to follow the deployment with `--wait`). Any other `III_TOKEN` value is ignored. In GitHub Actions, a job with `permissions: id-token: write` needs no secret: without `III_TOKEN`, the CLI asks GitHub for an OIDC token and iii cloud exchanges it for a short-lived token of the environment's GitHub Actions key. A person creates that key once in the console, and it trusts the workflows of the project's repository on the environment's branch.
 
-`iii cloud deploy` sends the code of the folder it runs in (`--dir <path>` for another one), and iii cloud deploys it. It sends the folder's files except `.git/`, `.iii/` and what its `.gitignore` files or a `.iiicloudignore` at its root (gitignore syntax) leave out, at most 100 MB packed. iii cloud keeps code it receives for 24 hours: that is the time to approve a deployment that waits for you. With `--commit <sha>`, iii cloud deploys that commit of the project's GitHub repository instead, and nothing is sent. A project without a repository deploys only code that was sent. In a CI, the run that asks for the deployment goes with it (GitHub Actions, GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another), and the console shows it. An API key names its own environment, so `--env` is not needed with one; with a session, pass `--env <name>`.
+`iii cloud deploy` sends the code of the folder it runs in (`--dir <path>` for another one), and iii cloud deploys it. It sends the folder's files except `.git/`, `.iii/` and what its `.gitignore` files or a `.iiicloudignore` at its root (gitignore syntax) leave out, at most 100 MB packed. iii cloud keeps code it receives for 24 hours: that is the time to approve a deployment that waits for you. With `--commit <sha>`, iii cloud deploys that commit of the project's GitHub repository instead, and nothing is sent. A project without a repository deploys only code that was sent. In a CI, the run that asks for the deployment goes with it (GitHub Actions, GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another), and the console shows it. An API key for one environment names it, so `--env` is not needed with one; with a key for several environments or a session, pass `--env <name>`.
 
 `iii build --publish` publishes each `path://` container as a private registry worker (with the key `registry login` saves, or `REGISTRY_API_KEY`). `iii cloud deploy` then sends the compose file and lock it wrote to `.iii/cloud/` in place of the project's own (not with `--commit`, which sends nothing). `--wait` follows the deployment until it ends, for at most `--timeout` (`30m` by default), and `--json` prints the result on stdout and the progress lines on stderr. See [Deployment](./deployment#iii-cloud-deployments).
+
+`iii cloud rollback` rolls the environment back to an earlier deployment, as Roll back does in the console. `iii cloud rollback 45` (or `iii cloud rollback '#45'`, quoted: unquoted, a shell reads `#45` as a comment) goes back to deployment #45. Without a number, it goes back to the newest deployment before the current one that iii cloud can roll back to: one that was Ready and kept its images. The rollback is a new deployment that runs that deployment's code, worker images and config version again; data, secrets and resources created since stay as they are. The command first prints what returns, what stays, the side effects and the queue, then asks you to confirm. In CI, or with `--json`, pass `--yes` instead. It takes the credentials, `--env`, `--wait`, `--timeout` and `--json` of `iii cloud deploy`, and an API key needs the `deploy` and `read` permissions:
+
+```bash
+iii cloud rollback --env production
+iii cloud rollback 45 --env production --yes --wait
+```
+
+An API key can be for several environments of one project, so one secret deploys to staging and then to production. With such a key, `iii cloud deploy` and `iii cloud rollback` refuse to run without `--env <name>`, and `iii cloud whoami` lists the key's environments:
+
+```yaml
+- run: iii cloud deploy --env staging --wait
+  env:
+    III_TOKEN: ${{ secrets.III_TOKEN }}
+- run: iii cloud deploy --env production --wait
+  env:
+    III_TOKEN: ${{ secrets.III_TOKEN }}
+```
 
 Exit codes:
 
 | Code | Meaning                                                                                      |
 | ---- | -------------------------------------------------------------------------------------------- |
 | 0    | Live (without `--wait`: created)                                                             |
-| 1    | Failed, canceled or replaced, or the API failed                                              |
-| 2    | Bad usage, code iii cloud can't take, or a key that is missing, not valid, revoked, expired or lacks a permission |
+| 1    | Failed, canceled or replaced, the API failed, or a rollback you did not confirm              |
+| 2    | Bad usage, code iii cloud can't take, no deployment to roll back to, or a key that is missing, not valid, revoked, expired or lacks a permission |
 | 3    | Needs your action in the console (the reason and the link are printed)                       |
 | 4    | `--wait` timed out (the deployment goes on; the link is printed)                             |
 
