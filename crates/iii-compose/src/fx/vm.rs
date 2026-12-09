@@ -66,12 +66,14 @@ const LOG_LINES: usize = 20;
 
 /// Prints what changed on the disk since its last run: C (created), M
 /// (changed) or D (deleted), a tab, and the path. It compares two listings, so
-/// it sees writes and not reads. The demo's `scan.sh`, as it is.
+/// it sees writes and not reads. The demo's `scan.sh`, with the status of `find` checked.
 pub const SCAN: &str = r#"#!/bin/sh
 state=/run/.iii-fx
 tab=$(printf '\t')
-find / /tmp /run /dev/shm -xdev \( -path "$state" -prune \) -o \( -type f -o -type l -o -type d \) \
-  -printf '%p\t%y\t%C@\t%s\n' 2>/dev/null | LC_ALL=C sort -u -t "$tab" -k1,1 > "$state/new" || exit 1
+# Not a pipe: sh gives the status of its last command. A file deleted on the way is no error.
+find / /tmp /run /dev/shm -xdev -ignore_readdir_race \( -path "$state" -prune \) -o \
+  \( -type f -o -type l -o -type d \) -printf '%p\t%y\t%C@\t%s\n' > "$state/found" 2>/dev/null || exit 1
+LC_ALL=C sort -u -t "$tab" -k1,1 "$state/found" > "$state/new" || exit 1
 if [ -f "$state/old" ]; then
   awk -F '\t' '
     NR == FNR { kind[$1] = $2; mark[$1] = $3 FS $4; next }
@@ -901,13 +903,11 @@ mod tests {
         );
     }
 
-    /// A listing that cannot write fails, and keeps the last one as its base.
+    /// `scan.sh` in `dir/state`, over `dir/root` only: (state, root, the listing).
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_failed_listing_fails_the_step_and_keeps_its_base() {
-        let dir = tempfile::tempdir().expect("dir");
-        let state = dir.path().join("state");
-        let root = dir.path().join("root");
+    fn scan_in(dir: &Path) -> (PathBuf, PathBuf, String) {
+        let state = dir.join("state");
+        let root = dir.join("root");
         std::fs::create_dir_all(&state).expect("state");
         std::fs::create_dir_all(&root).expect("root");
         let script = SCAN
@@ -918,6 +918,15 @@ mod tests {
             );
         std::fs::write(state.join("scan.sh"), script).expect("scan.sh");
         let command = listing(&state.display().to_string());
+        (state, root, command)
+    }
+
+    /// A listing that cannot write fails, and keeps the last one as its base.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_listing_fails_the_step_and_keeps_its_base() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (state, root, command) = scan_in(dir.path());
         let run = || {
             std::process::Command::new("sh")
                 .args(["-c", &command])
@@ -942,6 +951,52 @@ mod tests {
         // The next good listing has the change.
         std::fs::remove_dir(state.join("new")).expect("rm");
         let out = run();
+        assert!(out.status.success(), "{out:?}");
+        let changes: Vec<String> = changes_of(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        assert_eq!(changes, vec![root.join("new").display().to_string()]);
+    }
+
+    /// A `find` that fails after part of the disk fails the step, and keeps the base.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_find_fails_the_step_and_keeps_its_base() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let (state, root, command) = scan_in(dir.path());
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let find = bin.join("find");
+        std::fs::write(
+            &find,
+            "#!/bin/sh\nprintf '/partial\\tf\\t0\\t0\\n'\nexit 1\n",
+        )
+        .expect("find");
+        std::fs::set_permissions(&find, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |path: Option<&str>| {
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", &command]);
+            if let Some(path) = path {
+                sh.env("PATH", path);
+            }
+            sh.output().expect("sh")
+        };
+        assert!(run(None).status.success());
+        std::fs::write(root.join("new"), "1").expect("write");
+        let base = std::fs::read(state.join("old")).expect("old");
+        let out = run(Some(&path));
+        assert!(!out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(std::fs::read(state.join("old")).expect("old"), base);
+        // The next good listing has the change.
+        let out = run(None);
         assert!(out.status.success(), "{out:?}");
         let changes: Vec<String> = changes_of(&String::from_utf8_lossy(&out.stdout))
             .into_iter()

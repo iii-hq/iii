@@ -929,6 +929,9 @@ async fn serve_tcp(mut stream: TcpStream, destination: Destination, shared: Arc<
     let Some((index, _, answer)) = chosen.map(|place| candidates[place].clone()) else {
         return; // no mock for what the worker sent: the connection closes
     };
+    if shared.run() != run {
+        return; // the request ended in the next run: no answer, as for http
+    }
     let sent = if !answer.is_empty() && stream.write_all(&answer).await.is_ok() {
         answer.len() as u64
     } else {
@@ -1485,6 +1488,27 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         mocks.give(&case(&[CARRIER]).mocks);
         stream.write_all(rest).await.expect("rest");
+        let _ = stream.shutdown().await;
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out)).await;
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        let taken = mocks.taken();
+        assert!(taken.requests.is_empty(), "{:?}", taken.requests);
+        assert!(taken.used.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tcp_request_that_ends_in_the_next_run_gets_no_answer() {
+        let ping = r#"{"type": "tcp", "host": "db", "port": 6379, "request": {"data": "PING"}, "response": {"data": "PONG"}}"#;
+        let mocks = start(&[ping]).await;
+        let mut stream = TcpStream::connect(("127.0.0.1", port(&mocks, "db")))
+            .await
+            .expect("connect");
+        stream.write_all(b"PI").await.expect("head");
+        // The listener waits for more; the next run, with the same mock, starts.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        mocks.give(&case(&[ping]).mocks);
+        stream.write_all(b"NG").await.expect("rest");
         let _ = stream.shutdown().await;
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out)).await;

@@ -632,7 +632,7 @@ impl Live {
                 },
             });
         }
-        let started = started
+        let mut started = started
             .ok_or_else(|| FxError::bad(format!("`{}` is not in its own run.", self.target)))?;
         // Each case function, of any worker of the run, before the first case.
         let case_ids = self.case_ids.clone();
@@ -662,6 +662,8 @@ impl Live {
             }
             Err(error) => return Err(error),
         }
+        // The target can register more while later workers start.
+        started.mine = self.calls.functions_of(&self.target);
         Ok(started)
     }
 
