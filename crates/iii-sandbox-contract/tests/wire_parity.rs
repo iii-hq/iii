@@ -1,15 +1,16 @@
 use iii_sandbox_contract::{
     AdapterInfo, AdapterInfoRequest, BaseImageRef, CONTRACT_MAJOR, CONTRACT_MINOR,
     CatalogListRequest, ChannelDirection, ContractVersion, DOCS_BASE, EnvShape, ExecRequest,
-    ExecResponse, FEATURE_BINARY, FEATURE_BUILD, FEATURE_LOGS_FROM_END, FEATURE_NETWORK_POLICY,
-    FEATURE_PRUNE, FEATURE_SCOPED_AUTH, FlowAction, FlowPeer, GrepRequest, ListRequest, LogRecord,
-    LogStream, MkdirRequest, NetworkEvent, NetworkEventsRequest, NetworkEventsResponse,
-    NetworkMode, NetworkPolicy, NetworkSetRequest, NetworkSetResponse, OPERATIONS, ReadResponse,
-    RouterInfo, RunResponse, SandboxErrorCode, SedRequest, State, StopRequest, StreamChannelRef,
-    WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse, WorkerDestroyRequest,
-    WorkerDestroyResponse, WorkerLogsRequest, WorkerLogsResponse, WorkerPrepareRequest,
-    WorkerPrepareResponse, WorkerSource, WorkerStartRequest, WorkerStartResponse, WorkerStatus,
-    WorkerStatusRequest, WorkerStopRequest, WriteContent, WriteRequest, code_of, error_payload,
+    ExecResponse, FEATURE_BINARY, FEATURE_BUILD, FEATURE_LOGS_FROM_END, FEATURE_MOUNTS,
+    FEATURE_NETWORK_POLICY, FEATURE_PRUNE, FEATURE_SCOPED_AUTH, FlowAction, FlowPeer, GrepRequest,
+    ListRequest, LogRecord, LogStream, MkdirRequest, NetworkEvent, NetworkEventsRequest,
+    NetworkEventsResponse, NetworkMode, NetworkPolicy, NetworkSetRequest, NetworkSetResponse,
+    OPERATIONS, ReadResponse, RouterInfo, RunResponse, SandboxErrorCode, SedRequest, State,
+    StopRequest, StreamChannelRef, WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse,
+    WorkerDestroyRequest, WorkerDestroyResponse, WorkerLogsRequest, WorkerLogsResponse,
+    WorkerMount, WorkerPrepareRequest, WorkerPrepareResponse, WorkerSource, WorkerStartRequest,
+    WorkerStartResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest, WriteContent,
+    WriteRequest, code_of, error_payload, validate_mounts,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_value, json, to_value};
@@ -381,7 +382,7 @@ fn router_info_unbound_json() {
     };
     assert_eq!(
         to_value(unbound).unwrap(),
-        json!({"adapter": null, "namespace": null, "contract": {"major": 1, "minor": 5}, "info": null})
+        json!({"adapter": null, "namespace": null, "contract": {"major": 1, "minor": 6}, "info": null})
     );
 }
 
@@ -390,12 +391,13 @@ fn wire_examples() -> BTreeMap<String, Value> {
 }
 
 #[test]
-fn contract_1_5_announces_its_features() {
-    assert_eq!((CONTRACT_MAJOR, CONTRACT_MINOR), (1, 5));
+fn contract_1_6_announces_its_features() {
+    assert_eq!((CONTRACT_MAJOR, CONTRACT_MINOR), (1, 6));
     assert_eq!(FEATURE_BUILD, "worker.build");
     assert_eq!(FEATURE_BINARY, "worker.binary");
     assert_eq!(FEATURE_PRUNE, "worker.prune");
     assert_eq!(FEATURE_NETWORK_POLICY, "network.policy");
+    assert_eq!(FEATURE_MOUNTS, "worker.mounts");
 
     let examples = wire_examples();
     let version: ContractVersion = from_value(examples["ContractVersion"].clone()).unwrap();
@@ -412,6 +414,75 @@ fn contract_1_5_announces_its_features() {
     assert!(info.supports(FEATURE_BINARY));
     assert!(info.supports(FEATURE_PRUNE));
     assert!(info.supports(FEATURE_NETWORK_POLICY));
+    assert!(info.supports(FEATURE_MOUNTS));
+}
+
+/// A 1.5 peer sends no `mounts`: a 1.5 request reads as no mounts and serializes again unchanged,
+/// and a 1.5 adapter announces no `worker.mounts`, so a caller with mounts must not use it.
+#[test]
+fn mounts_read_as_absent_from_a_1_5_peer() {
+    let info: AdapterInfo = from_value(json!({
+        "adapter": "sandbox-libkrun",
+        "adapter_version": "0.5.2",
+        "contract": {"major": 1, "minor": 5},
+        "features": [FEATURE_SCOPED_AUTH, FEATURE_BUILD, FEATURE_BINARY, FEATURE_PRUNE,
+                     FEATURE_NETWORK_POLICY]
+    }))
+    .unwrap();
+    assert!(!info.supports(FEATURE_MOUNTS));
+
+    let examples = wire_examples();
+    let build_1_5 = &examples["WorkerBuildRequest@1.5"];
+    let build: WorkerBuildRequest = from_value(build_1_5.clone()).unwrap();
+    assert!(build.mounts.is_empty());
+    assert_eq!(&to_value(&build).unwrap(), build_1_5);
+
+    let start_1_5 = &examples["WorkerStartRequest@1.5"];
+    let start: WorkerStartRequest = from_value(start_1_5.clone()).unwrap();
+    assert!(start.mounts.is_empty());
+    assert_eq!(&to_value(&start).unwrap(), start_1_5);
+}
+
+/// The 1.6 examples carry the one mount Compose sends, and it meets the rules.
+#[test]
+fn the_requests_carry_the_worker_clients_mount() {
+    let clients = WorkerMount {
+        host_path: "/work/proj/worker-clients".into(),
+        guest_path: "/worker-clients".into(),
+        read_only: true,
+    };
+    let examples = wire_examples();
+    let build: WorkerBuildRequest = from_value(examples["WorkerBuildRequest"].clone()).unwrap();
+    let start: WorkerStartRequest = from_value(examples["WorkerStartRequest"].clone()).unwrap();
+    assert_eq!(build.mounts, std::slice::from_ref(&clients));
+    assert_eq!(start.mounts, [clients]);
+    assert_eq!(validate_mounts(&build.mounts), Ok(()));
+}
+
+/// A mount names its three keys; `read_only` has no default to fall back on.
+#[test]
+fn a_mount_names_every_key() {
+    let mount = json!({"host_path": "/p/w", "guest_path": "/w", "read_only": false});
+    let parsed: WorkerMount = from_value(mount.clone()).unwrap();
+    assert!(!parsed.read_only);
+    assert_eq!(to_value(&parsed).unwrap(), mount);
+    for key in ["host_path", "guest_path", "read_only"] {
+        let mut without = mount.clone();
+        without.as_object_mut().unwrap().remove(key);
+        let error = from_value::<WorkerMount>(without).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("missing field `{key}`")),
+            "{error}"
+        );
+    }
+    assert!(
+        from_value::<WorkerMount>(
+            json!({"host_path": "/p/w", "guest_path": "/w", "read_only": "yes"})
+        )
+        .is_err()
+    );
 }
 
 /// A 1.4 adapter announces no network policy: a caller checks the feature before
@@ -845,6 +916,7 @@ fn wire_examples_round_trip() {
             WorkerBuildResponse,
             BaseImageRef,
             WorkerStartRequest,
+            WorkerMount,
             WorkerBuildRef,
             WorkerSource,
             WorkerStartResponse,

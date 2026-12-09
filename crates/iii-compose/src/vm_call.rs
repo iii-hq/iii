@@ -219,6 +219,7 @@ pub(crate) fn call_defaults(vars: &BTreeMap<String, String>) -> Result<Value, St
             millis(vars, BUILD_TIMEOUT_ENV)?
                 .unwrap_or(crate::config::DEFAULT_BUILD_TIMEOUT.as_millis() as u64),
         ),
+        mounts: Vec::new(),
         stdout: None,
         stderr: None,
     };
@@ -240,6 +241,7 @@ pub(crate) fn call_defaults(vars: &BTreeMap<String, String>) -> Result<Value, St
             engine_url: required(vars, URL_ENV)?,
             stop_grace_ms: Some(stop_grace.as_millis() as u64),
             command: None,
+            mounts: Vec::new(),
             stdout: None,
             stderr: None,
         };
