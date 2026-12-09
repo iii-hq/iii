@@ -18,26 +18,26 @@
 //! is `state.listKeys` (see [`binding_names`]). The other names of a module
 //! start with `__iii_`, which no call name starts with.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::rc::Rc;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use regex::Regex;
 
 use super::super::error::FxError;
-use super::super::json::{Json, Obj};
+use super::super::json::Json;
 use super::super::target::{binding_names, pascal};
+use super::calls::{self, Node};
+use super::schema::{Lang, MAX_NODES, MAX_TEXT, Schemas, Ty};
 use super::select::Interface;
-use super::text::{MARK, function_doc, header, id_of, public_functions};
+use super::text::{function_doc, header, id_of, public_functions};
+use super::{Exports, File, Found, Writer, is_generated, shell_word};
+use crate::config::ComposeFile;
 
 /// The language of [`binding_names`] for this library.
 const NAMES: &str = "typescript";
-
-/// The most `::` parts of a function id: each part is one level of objects
-/// in the files. Real ids have two to four.
-const MAX_PARTS: usize = 32;
 
 /// The key of `globalThis` where the SDK puts its `currentClient`.
 const CURRENT_CLIENT: &str = "iii-sdk.current-client";
@@ -113,22 +113,17 @@ const RESERVED: &[&str] = &[
     "Client",
 ];
 
-/// A file of the library: its name in the folder and its text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct File {
-    pub name: String,
-    pub text: String,
-}
-
-/// The names that the files of a worker export: its calls and its types.
-#[derive(Clone, Debug, Default)]
-pub struct Exports {
-    pub calls: Vec<String>,
-    pub types: Vec<String>,
-}
-
 fn bad(message: impl Into<String>) -> FxError {
     FxError::bad(message)
+}
+
+/// The schemas of a worker expand past the budget, at the function `id`.
+pub(crate) fn too_big(worker: &str, id: &str) -> FxError {
+    bad(format!(
+        "`{worker}`: the schemas of its functions expand to more than {MAX_NODES} types \
+         or {MAX_TEXT} bytes of names and comments, at `{id}`: a `$ref` expands again at \
+         each use. Make the schemas smaller."
+    ))
 }
 
 /// The worker of a file of the folder, `state.js` or `state.d.ts`, when it is
@@ -145,68 +140,118 @@ pub fn files_of(worker: &str) -> [String; 2] {
     [format!("{worker}.js"), format!("{worker}.d.ts")]
 }
 
-/// The common files of the library.
-pub fn common_names() -> [&'static str; 4] {
-    ["package.json", "client.js", "index.js", "index.d.ts"]
-}
+/// The JavaScript writer.
+pub struct JavaScript;
 
-/// Whether the bytes of a file of the folder are a file of the generator.
-pub fn is_generated(file_name: &str, bytes: &[u8]) -> bool {
-    if file_name == "package.json" {
-        return serde_json::from_slice::<Json>(bytes).is_ok_and(|value| {
-            value
-                .get("//")
-                .and_then(Json::as_str)
-                .is_some_and(|text| text.starts_with(MARK))
-        });
+impl Writer for JavaScript {
+    /// The workers with a file in the library now (`<key>.js` or `<key>.d.ts`),
+    /// and a warning for each such file that the generator did not write.
+    fn existing(
+        &self,
+        folder: &Path,
+        shown_file: &dyn Fn(&str) -> String,
+    ) -> Result<Found, FxError> {
+        let mut found = Found::default();
+        let entries = match std::fs::read_dir(folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+            Err(error) => {
+                return Err(bad(format!("cannot read {}: {error}", folder.display())));
+            }
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(worker) = worker_of(&name) else {
+                continue;
+            };
+            let bytes = std::fs::read(entry.path())
+                .map_err(|error| bad(format!("cannot read {}: {error}", shown_file(&name))))?;
+            if is_generated(&name, &bytes) {
+                found
+                    .workers
+                    .entry(worker.to_string())
+                    .or_default()
+                    .push(name);
+            } else {
+                found.warnings.push(format!(
+                    "{} has no iii:generated header: fx::generate leaves it as it is, and the index does not export it.",
+                    shown_file(&name)
+                ));
+            }
+        }
+        // `<key>.js`, then `<key>.d.ts`: the order of `files_of`.
+        for files in found.workers.values_mut() {
+            files.sort_by_key(|name| name.ends_with(".d.ts"));
+        }
+        found.warnings.sort();
+        Ok(found)
     }
-    let start = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(bytes.len());
-    bytes[start..].starts_with(format!("// {MARK}").as_bytes())
+
+    fn worker_files(&self, interface: &Interface) -> Result<(Vec<File>, Exports), FxError> {
+        worker_files(interface)
+    }
+
+    /// The index imports both files of a worker, so each must be there, with
+    /// the iii:generated header.
+    fn kept_exports(
+        &self,
+        folder: &Path,
+        worker: &str,
+        _files: &[String],
+        shown_file: &dyn Fn(&str) -> String,
+    ) -> Result<Exports, FxError> {
+        let read = |name: &str| {
+            let problem = match std::fs::read(folder.join(name)) {
+                Ok(bytes) if is_generated(name, &bytes) => {
+                    return Ok(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                Ok(_) => "has no iii:generated header",
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => "is not there",
+                Err(error) => {
+                    return Err(bad(format!("cannot read {}: {error}", shown_file(name))));
+                }
+            };
+            Err(bad(format!(
+                "`{worker}` stays in the library, and {} {problem}: the index imports both files \
+                 of a worker. Name `{worker}` to make its files again, or remove its other file.",
+                shown_file(name)
+            )))
+        };
+        let [js, ts] = files_of(worker);
+        let (js, ts) = (read(&js)?, read(&ts)?);
+        Ok(exports_on_disk(Some(&js), Some(&ts)))
+    }
+
+    fn clash(&self, first: &str, worker: &str, name: &str) -> String {
+        format!("`{first}` and `{worker}` both give `{name}`: the index exports one name once.")
+    }
+
+    fn common_files(
+        &self,
+        _compose: &ComposeFile,
+        _folder: &Path,
+        workers: &[(String, Exports)],
+    ) -> Result<(Vec<File>, Vec<String>), FxError> {
+        let names: Vec<String> = workers.iter().map(|(worker, _)| worker.clone()).collect();
+        Ok((common_files(&names), Vec::new()))
+    }
+
+    fn marker(&self) -> &'static str {
+        "index.js"
+    }
+
+    fn installs_in(&self, language: &str) -> bool {
+        matches!(language, "javascript" | "typescript")
+    }
+
+    fn install(&self, path: &str, windows: bool) -> String {
+        format!("npm install {}", shell_word(path, windows))
+    }
 }
 
 // ---------------------------------------------------------------------------
 // The files of a worker
 // ---------------------------------------------------------------------------
-
-/// A function, or a group of names: `http.webhookListener.status`.
-enum Node<'a> {
-    Function { entry: &'a Obj, base: String },
-    Group(IndexMap<String, Node<'a>>),
-}
-
-/// The calls of the public functions of an interface, as a tree of names.
-fn tree<'a>(interface: &'a Interface) -> Result<IndexMap<String, Node<'a>>, FxError> {
-    let mut root = IndexMap::new();
-    for entry in public_functions(&interface.value) {
-        let id = id_of(entry);
-        let names = binding_names(id, NAMES);
-        if names.len() > MAX_PARTS {
-            let start: String = id.chars().take(64).collect();
-            return Err(bad(format!(
-                "`{}`: the function id `{start}…` has {} parts; a function id has at most {MAX_PARTS}.",
-                interface.worker,
-                names.len()
-            )));
-        }
-        if names.iter().any(String::is_empty) {
-            return Err(bad(format!(
-                "`{}`: the function id `{id}` has an empty part.",
-                interface.worker
-            )));
-        }
-        insert(&mut root, &names, entry, type_base(&names)).map_err(|()| {
-            bad(format!(
-                "`{}`: the call `{}` of `{id}` is the name of another function of the worker.",
-                interface.worker,
-                names.join(".")
-            ))
-        })?;
-    }
-    Ok(root)
-}
 
 /// The start of the type names of a call: `StateListKeys` of `state.listKeys`.
 /// A name that would start with a digit starts with `_`.
@@ -218,36 +263,11 @@ fn type_base(names: &[String]) -> String {
     }
 }
 
-fn insert<'a>(
-    node: &mut IndexMap<String, Node<'a>>,
-    names: &[String],
-    entry: &'a Obj,
-    base: String,
-) -> Result<(), ()> {
-    let Some((first, rest)) = names.split_first() else {
-        return Err(());
-    };
-    if rest.is_empty() {
-        if node.contains_key(first) {
-            return Err(());
-        }
-        node.insert(first.clone(), Node::Function { entry, base });
-        return Ok(());
-    }
-    match node
-        .entry(first.clone())
-        .or_insert_with(|| Node::Group(IndexMap::new()))
-    {
-        Node::Group(children) => insert(children, rest, entry, base),
-        Node::Function { .. } => Err(()),
-    }
-}
-
 /// The two files of a worker, `<worker>.js` and `<worker>.d.ts`, and the
 /// names that they export.
 pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxError> {
     let worker = &interface.worker;
-    let tree = tree(interface)?;
+    let tree = calls::tree(interface, NAMES, ".")?;
     for name in tree.keys() {
         if !IDENTIFIER.is_match(name)
             || RESERVED.contains(&name.as_str())
@@ -298,7 +318,7 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
     ts.push("/** What a call needs of an iii client. The client of iii-sdk has it. */".into());
     ts.push(CLIENT_TYPE.into());
     let mut seen = BTreeSet::new();
-    let mut budget = Budget::new();
+    let mut schemas = Schemas::new(&TypeScript);
     for entry in public_functions(&interface.value) {
         let base = type_base(&binding_names(id_of(entry), NAMES));
         ts.push(String::new());
@@ -310,30 +330,14 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
                     id_of(entry)
                 )));
             }
-            let too_big = || {
-                bad(format!(
-                    "`{worker}`: the schemas of its functions expand to more than {MAX_NODES} types \
-                     or {MAX_TEXT} bytes of names and comments, at `{}`: a `$ref` expands again at \
-                     each use. Make the schemas smaller.",
-                    id_of(entry)
-                ))
-            };
             let schema = entry.get(key).unwrap_or(&Json::Null);
-            let description = schema.get("description").and_then(Json::as_str);
-            // The comment of the type counts before it is made.
-            if !budget.spend(0, description.map_or(0, str::len)) {
-                return Err(too_big());
-            }
-            if let Some(text) = description {
+            let root = schemas
+                .root(schema)
+                .ok_or_else(|| too_big(worker, id_of(entry)))?;
+            if let Some(text) = root.doc {
                 ts.extend(doc_block(&lines_of(text), ""));
             }
-            let mut types = Types::new(schema, budget);
-            let ty = types.of(schema);
-            budget = types.budget;
-            if budget.over {
-                return Err(too_big());
-            }
-            ts.push(format!("export type {name} = {}", ty.render("")));
+            ts.push(format!("export type {name} = {}", render(&root.ty, "")));
             exports.types.push(name);
         }
     }
@@ -398,7 +402,8 @@ fn js_members(node: &IndexMap<String, Node>, pad: &str, out: &mut Vec<String>) {
 fn ts_members(node: &IndexMap<String, Node>, pad: &str, out: &mut Vec<String>) {
     for (key, item) in node {
         match item {
-            Node::Function { entry, base } => {
+            Node::Function { entry, names } => {
+                let base = type_base(names);
                 out.extend(doc_block(&function_doc(entry), pad));
                 out.push(format!(
                     "{pad}{}(input: {base}Input): Promise<{base}Output>",
@@ -445,24 +450,6 @@ pub fn exports_on_disk(js: Option<&str>, ts: Option<&str>) -> Exports {
         calls: calls.into_iter().collect(),
         types: types.into_iter().collect(),
     }
-}
-
-/// Two workers of one library cannot export the same name: the index exports
-/// each name of each worker file.
-pub fn check_exports(workers: &[(String, Exports)]) -> Result<(), FxError> {
-    let mut owner: IndexMap<&str, &str> = IndexMap::new();
-    for (worker, exports) in workers {
-        for name in exports.calls.iter().chain(&exports.types) {
-            if let Some(first) = owner.insert(name, worker)
-                && first != worker
-            {
-                return Err(bad(format!(
-                    "`{first}` and `{worker}` both give `{name}`: the index exports one name once."
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -642,353 +629,80 @@ fn property(key: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// JSON Schema as a TypeScript type
+// A type as TypeScript
 // ---------------------------------------------------------------------------
 
-/// A TypeScript type.
-#[derive(Clone, Debug, PartialEq)]
-enum Ty {
-    Unknown,
-    Never,
-    Name(&'static str),
-    Literal(String),
-    Array(Box<Ty>),
-    Record(Box<Ty>),
-    Object(Vec<Field>),
-    Union(Vec<Ty>),
-    Intersection(Vec<Ty>),
-}
+/// The rules of a type in TypeScript: two types with one text are one type.
+pub(crate) struct TypeScript;
 
-#[derive(Clone, Debug, PartialEq)]
-struct Field {
-    key: String,
-    optional: bool,
-    doc: Option<String>,
-    ty: Ty,
-}
-
-/// The deepest schema that the generator reads; deeper is `unknown`.
-const DEPTH: usize = 32;
-
-/// The most types that the schemas of one worker expand to: a `$ref` expands
-/// again at each use, so a small schema can expand to billions.
-const MAX_NODES: usize = 100_000;
-
-/// The most bytes of property names, comments and literals that they expand to.
-const MAX_TEXT: usize = 4 << 20;
-
-/// What the schemas of one worker can still expand to.
-#[derive(Clone, Copy, Debug)]
-struct Budget {
-    nodes: usize,
-    text: usize,
-    /// It ran out: each type after is `unknown`, and the worker is an error.
-    over: bool,
-}
-
-impl Budget {
-    fn new() -> Self {
-        Budget {
-            nodes: MAX_NODES,
-            text: MAX_TEXT,
-            over: false,
-        }
+impl Lang for TypeScript {
+    fn key(&self, ty: &Ty) -> String {
+        render(ty, "")
     }
 
-    /// Takes `nodes` and `text` from the budget; false when it ran out.
-    fn spend(&mut self, nodes: usize, text: usize) -> bool {
-        match (self.nodes.checked_sub(nodes), self.text.checked_sub(text)) {
-            (Some(nodes), Some(text)) if !self.over => {
-                self.nodes = nodes;
-                self.text = text;
-                true
-            }
-            _ => {
-                self.over = true;
-                false
-            }
-        }
+    fn literal_len(&self, value: &Json) -> usize {
+        literal(value).len()
     }
 }
 
-/// The types of one schema: `root` is the schema whose `$ref`s it reads.
-struct Types<'a> {
-    root: &'a Json,
-    /// The `$ref`s on the way: a `$ref` to one of them is `unknown`.
-    path: Vec<String>,
-    budget: Budget,
-    /// The `required` names of each object schema, by its address, read once:
-    /// a `$ref` reads the same schema again at each use.
-    required: HashMap<usize, Rc<HashSet<&'a str>>>,
-}
-
-impl<'a> Types<'a> {
-    fn new(root: &'a Json, budget: Budget) -> Self {
-        Types {
-            root,
-            path: Vec::new(),
-            budget,
-            required: HashMap::new(),
-        }
-    }
-
-    fn required_of(&mut self, schema: &'a Json) -> Rc<HashSet<&'a str>> {
-        let names = self
-            .required
-            .entry(std::ptr::from_ref(schema) as usize)
-            .or_insert_with(|| {
-                Rc::new(
-                    schema
-                        .get("required")
-                        .and_then(Json::as_array)
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(Json::as_str)
-                        .collect(),
-                )
-            });
-        Rc::clone(names)
-    }
-
-    /// The type of a schema. A schema that the generator does not read is `unknown`.
-    fn of(&mut self, schema: &'a Json) -> Ty {
-        if !self.budget.spend(1, 0) {
-            return Ty::Unknown;
-        }
-        match schema {
-            Json::Bool(false) => return Ty::Never,
-            Json::Object(map) if !map.is_empty() => {}
-            _ => return Ty::Unknown,
-        }
-        if self.path.len() > DEPTH {
-            return Ty::Unknown;
-        }
-        if let Some(reference) = schema.get("$ref").and_then(Json::as_str) {
-            if self.path.iter().any(|seen| seen == reference) {
-                return Ty::Unknown; // a schema that holds itself
-            }
-            let Some(target) = pointer(self.root, reference) else {
-                return Ty::Unknown;
-            };
-            self.path.push(reference.to_string());
-            let ty = self.of(target);
-            self.path.pop();
-            return ty;
-        }
-        for (key, join) in [("anyOf", false), ("oneOf", false), ("allOf", true)] {
-            if let Some(items) = schema.get(key).and_then(Json::as_array) {
-                self.path.push(String::new());
-                let types: Vec<Ty> = items.iter().map(|item| self.of(item)).collect();
-                self.path.pop();
-                return if join {
-                    intersection(types)
-                } else {
-                    union(types)
-                };
-            }
-        }
-        if let Some(value) = schema.get("const") {
-            return self.literal(value);
-        }
-        if let Some(values) = schema.get("enum").and_then(Json::as_array) {
-            return union(values.iter().map(|value| self.literal(value)).collect());
-        }
-        match schema.get("type") {
-            Some(Json::String(kind)) => self.of_kind(kind, schema),
-            Some(Json::Array(kinds)) => {
-                let kinds: Vec<&str> = kinds.iter().filter_map(Json::as_str).collect();
-                union(
-                    kinds
-                        .into_iter()
-                        .map(|kind| self.of_kind(kind, schema))
-                        .collect(),
-                )
-            }
-            _ if schema.get("properties").is_some() => self.of_kind("object", schema),
-            _ if schema.get("items").is_some() => self.of_kind("array", schema),
-            _ => Ty::Unknown,
-        }
-    }
-
-    fn of_kind(&mut self, kind: &str, schema: &'a Json) -> Ty {
-        if !self.budget.spend(1, 0) {
-            return Ty::Unknown;
-        }
-        match kind {
-            "string" => Ty::Name("string"),
-            "integer" | "number" => Ty::Name("number"),
-            "boolean" => Ty::Name("boolean"),
-            "null" => Ty::Name("null"),
-            "array" => {
-                self.path.push(String::new());
-                let item = match schema.get("items") {
-                    Some(item @ (Json::Object(_) | Json::Bool(_))) => self.of(item),
-                    _ => Ty::Unknown,
-                };
-                self.path.pop();
-                Ty::Array(Box::new(item))
-            }
-            "object" => {
-                let properties = schema.get("properties").and_then(Json::as_obj);
-                let required = self.required_of(schema);
-                self.path.push(String::new());
-                let ty = match properties.filter(|p| !p.is_empty()) {
-                    Some(properties) => {
-                        let mut fields = Vec::with_capacity(properties.len());
-                        for (key, value) in properties {
-                            let doc = value.get("description").and_then(Json::as_str);
-                            if !self.budget.spend(0, key.len() + doc.map_or(0, str::len)) {
-                                break;
-                            }
-                            fields.push(Field {
-                                key: key.clone(),
-                                optional: !required.contains(key.as_str()),
-                                doc: doc.map(str::to_string),
-                                ty: self.of(value),
-                            });
-                        }
-                        Ty::Object(fields)
-                    }
-                    None => match schema.get("additionalProperties") {
-                        Some(extra @ Json::Object(_)) => Ty::Record(Box::new(self.of(extra))),
-                        _ => Ty::Record(Box::new(Ty::Unknown)),
-                    },
-                };
-                self.path.pop();
-                ty
-            }
-            _ => Ty::Unknown,
-        }
-    }
-
-    fn literal(&mut self, value: &Json) -> Ty {
-        let ty = literal(value);
-        let text = match &ty {
-            Ty::Literal(text) => text.len(),
-            _ => 0,
-        };
-        if self.budget.spend(1, text) {
-            ty
-        } else {
-            Ty::Unknown
-        }
-    }
-}
-
-/// The schema at a `$ref` of this document: `#/definitions/Expect`.
-fn pointer<'a>(root: &'a Json, reference: &str) -> Option<&'a Json> {
-    let path = reference.strip_prefix('#')?;
-    if path.is_empty() {
-        return Some(root);
-    }
-    let mut at = root;
-    for part in path.strip_prefix('/')?.split('/') {
-        let part = part.replace("~1", "/").replace("~0", "~");
-        at = match at {
-            Json::Object(map) => map.get(&part)?,
-            Json::Array(items) => items.get(part.parse::<usize>().ok()?)?,
-            _ => return None,
-        };
-    }
-    Some(at)
-}
-
-fn literal(value: &Json) -> Ty {
+/// A literal as TypeScript: a string, a number or a boolean.
+fn literal(value: &Json) -> String {
     match value {
-        Json::String(text) => Ty::Literal(js_string(text)),
-        Json::Number(number) => Ty::Literal(number.to_string()),
-        Json::Bool(value) => Ty::Literal(value.to_string()),
-        Json::Null => Ty::Name("null"),
-        _ => Ty::Unknown,
+        Json::String(text) => js_string(text),
+        Json::Number(number) => number.to_string(),
+        Json::Bool(value) => value.to_string(),
+        _ => "unknown".into(),
     }
 }
 
-/// A union with no nested union and each type once.
-fn union(types: Vec<Ty>) -> Ty {
-    let mut out: Vec<Ty> = Vec::new();
-    let mut seen = HashSet::new();
-    for ty in types {
-        let parts = match ty {
-            Ty::Union(parts) => parts,
-            other => vec![other],
-        };
-        for part in parts {
-            if seen.insert(part.render("")) {
-                out.push(part);
-            }
-        }
-    }
-    match out.len() {
-        0 => Ty::Never,
-        1 => out.remove(0),
-        _ => Ty::Union(out),
-    }
-}
-
-fn intersection(types: Vec<Ty>) -> Ty {
-    let mut out: Vec<Ty> = Vec::new();
-    let mut seen = HashSet::new();
-    for ty in types {
-        if seen.insert(ty.render("")) {
-            out.push(ty);
-        }
-    }
-    match out.len() {
-        0 => Ty::Unknown,
-        1 => out.remove(0),
-        _ => Ty::Intersection(out),
-    }
-}
-
-impl Ty {
-    /// The type as text; `pad` is the indent of its line.
-    fn render(&self, pad: &str) -> String {
-        match self {
-            Ty::Unknown => "unknown".into(),
-            Ty::Never => "never".into(),
-            Ty::Name(name) => (*name).into(),
-            Ty::Literal(text) => text.clone(),
-            Ty::Array(item) => match **item {
-                Ty::Union(_) | Ty::Intersection(_) => format!("({})[]", item.render(pad)),
-                _ => format!("{}[]", item.render(pad)),
-            },
-            Ty::Record(value) => format!("Record<string, {}>", value.render(pad)),
-            Ty::Object(fields) => {
-                let inner = format!("{pad}  ");
-                let mut out = String::from("{\n");
-                for field in fields {
-                    if let Some(doc) = &field.doc {
-                        for line in doc_block(&lines_of(doc), &inner) {
-                            out.push_str(&line);
-                            out.push('\n');
-                        }
+/// The type as TypeScript; `pad` is the indent of its line.
+fn render(ty: &Ty, pad: &str) -> String {
+    match ty {
+        Ty::Unknown => "unknown".into(),
+        Ty::Never => "never".into(),
+        Ty::Kind("integer" | "number") => "number".into(),
+        Ty::Kind(kind) => (*kind).into(),
+        Ty::Literal(value) => literal(value),
+        Ty::Array(item) => match **item {
+            Ty::Union(_) | Ty::Intersection(_) => format!("({})[]", render(item, pad)),
+            _ => format!("{}[]", render(item, pad)),
+        },
+        Ty::Record(value) => format!("Record<string, {}>", render(value, pad)),
+        Ty::Object(fields) => {
+            let inner = format!("{pad}  ");
+            let mut out = String::from("{\n");
+            for field in fields {
+                if let Some(doc) = &field.doc {
+                    for line in doc_block(&lines_of(doc), &inner) {
+                        out.push_str(&line);
+                        out.push('\n');
                     }
-                    let _ = writeln!(
-                        out,
-                        "{inner}{}{}: {}",
-                        property(&field.key),
-                        if field.optional { "?" } else { "" },
-                        field.ty.render(&inner)
-                    );
                 }
-                out.push_str(pad);
-                out.push('}');
-                out
+                let _ = writeln!(
+                    out,
+                    "{inner}{}{}: {}",
+                    property(&field.key),
+                    if field.optional { "?" } else { "" },
+                    render(&field.ty, &inner)
+                );
             }
-            Ty::Union(types) => types
-                .iter()
-                .map(|ty| ty.render(pad))
-                .collect::<Vec<_>>()
-                .join(" | "),
-            Ty::Intersection(types) => types
-                .iter()
-                .map(|ty| match ty {
-                    Ty::Union(_) => format!("({})", ty.render(pad)),
-                    _ => ty.render(pad),
-                })
-                .collect::<Vec<_>>()
-                .join(" & "),
+            out.push_str(pad);
+            out.push('}');
+            out
         }
+        Ty::Union(types) => types
+            .iter()
+            .map(|ty| render(ty, pad))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        Ty::Intersection(types) => types
+            .iter()
+            .map(|ty| match ty {
+                Ty::Union(_) => format!("({})", render(ty, pad)),
+                _ => render(ty, pad),
+            })
+            .collect::<Vec<_>>()
+            .join(" & "),
     }
 }
 
@@ -996,9 +710,15 @@ impl Ty {
 mod tests {
     use super::*;
 
+    use super::super::calls::MAX_PARTS;
+    use super::super::schema::{Budget, Types};
+
     fn ty(schema: serde_json::Value) -> String {
         let schema = Json::from(&schema);
-        Types::new(&schema, Budget::new()).of(&schema).render("")
+        render(
+            &Types::new(&schema, Budget::new(), &TypeScript).of(&schema),
+            "",
+        )
     }
 
     #[test]
@@ -1313,6 +1033,19 @@ mod tests {
     #[test]
     fn generated_files_are_known_by_their_header() {
         assert!(is_generated("a.js", b"\n// iii:generated by fx::generate."));
+        assert!(is_generated(
+            "src/a.rs",
+            b"// iii:generated by fx::generate."
+        ));
+        assert!(is_generated("a/b.py", b"# iii:generated by fx::generate."));
+        assert!(!is_generated(
+            "a/b.py",
+            b"// iii:generated by fx::generate."
+        ));
+        assert!(is_generated(
+            "Cargo.toml",
+            b"# iii:generated by fx::generate."
+        ));
         assert!(!is_generated("a.js", b"// my own file"));
         assert!(is_generated(
             "package.json",

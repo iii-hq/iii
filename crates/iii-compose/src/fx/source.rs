@@ -183,7 +183,7 @@ fn prefix_of(folder: &Path, dir: &Path) -> String {
     }
 }
 
-fn read_toml(path: &Path) -> Result<toml::Table, FxError> {
+pub(crate) fn read_toml(path: &Path) -> Result<toml::Table, FxError> {
     let text = fs::read_to_string(path)
         .map_err(|e| bad(format!("cannot read {}: {e}", path.display())))?;
     text.parse::<toml::Table>()
@@ -260,7 +260,7 @@ fn path_dependencies(
 /// `table`), with the root's manifest: the crate itself when it has
 /// `[workspace]`, else the folder of `package.workspace`, else the first
 /// folder above with `[workspace]`. None: the crate is in no workspace.
-fn workspace_root(
+pub(crate) fn workspace_root(
     folder: &Path,
     table: &toml::Table,
 ) -> Result<Option<(PathBuf, toml::Table)>, FxError> {

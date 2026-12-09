@@ -398,17 +398,16 @@ fn a_target_that_is_not_there_is_an_error() {
     let cases = [
         (
             "",
-            "`target` is empty. It names the language of the library: javascript.",
+            "`target` is empty. It names the language of the library: javascript, rust, python, go.",
         ),
         (
             "typescript",
-            "TypeScript is `javascript`: the library has `.d.ts` types. The targets: javascript.",
+            "TypeScript is `javascript`: the library has `.d.ts` types. The targets: javascript, rust, python, go.",
         ),
         (
-            "rust",
-            "`rust` comes in a later version. The targets: javascript.",
+            "cobol",
+            "`cobol` is not a target. The targets: javascript, rust, python, go.",
         ),
-        ("cobol", "`cobol` is not a target. The targets: javascript."),
     ];
     for (target, message) in cases {
         let mut request = request(&["state"]);

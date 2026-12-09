@@ -70,6 +70,10 @@ fslock = "0.2"
 sysinfo = "0.38"
 # fx::check: the path dependencies of a Rust worker, for the `source` of its interface.
 toml = "1"
+# fx::generate: a name of a call is a name of Rust, Python and Go (XID), and two
+# names that the compiler reads as one (NFC, NFKC) are a clash.
+unicode-ident = "1"
+icu_normalizer = "2"
 
 # Teardown signals whole process groups, which std cannot express.
 [target.'cfg(unix)'.dependencies]
