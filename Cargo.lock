@@ -1749,6 +1749,8 @@ dependencies = [
 name = "iii-compose"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "bytes",
  "clap",
  "colored",
  "console 0.15.11",
@@ -1757,6 +1759,11 @@ dependencies = [
  "fslock",
  "futures",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "iii-fx-coverage",
+ "iii-fx-scan",
  "iii-registry",
  "iii-sandbox-contract",
  "iii-sdk",
@@ -1764,6 +1771,7 @@ dependencies = [
  "jiff",
  "jsonschema",
  "nix 0.31.3",
+ "regex",
  "reqwest 0.12.28",
  "schemars",
  "semver",

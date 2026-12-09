@@ -1245,7 +1245,7 @@ fn resolve_relative(base_dir: &Path, path: &Path) -> PathBuf {
 /// Drops `.` components so diagnostics read `/srv/app/workers/api` instead of
 /// `/srv/app/./workers/api`. `..` is left alone: resolving it lexically would
 /// lie in the presence of symlinks, and these paths are shown to operators.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     use std::path::Component;
 
     let mut out = PathBuf::new();

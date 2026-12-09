@@ -1,0 +1,705 @@
+{
+  "worker": "audit",
+  "tool": "coverage.py",
+  "has_source": true,
+  "source": {
+    "client.py": "sha256:fc4f8c7e02b277208cbea7da320462e7ba266408118d890871a13baf635d3c4f",
+    "fx.py": "sha256:f68cd50764a0cced7a98b42bd49df614216c18d6c5a71704498cd78413736dc8",
+    "worker.py": "sha256:2470a588b84932b181515a011f8258681d47a76bd2918681cbb205ad782adf6c"
+  },
+  "compose": {
+    "env": {
+      "III_CONFIG_NAME": "audit"
+    },
+    "config": {
+      "log_service": {
+        "url": "https://logs.audit.example"
+      }
+    }
+  },
+  "test": {
+    "env": {},
+    "config": {
+      "log_service": {
+        "url": "http://logs.mock:8080"
+      }
+    }
+  },
+  "cases": [
+    {
+      "function": "audit::log",
+      "payload": {
+        "event": "note-added",
+        "id": "ord_1"
+      },
+      "name": "case 1",
+      "mocks": []
+    },
+    {
+      "function": "notes::save",
+      "payload": {
+        "tenant": "42",
+        "id": "n1",
+        "text": "fragile"
+      },
+      "name": "case 2",
+      "mocks": []
+    },
+    {
+      "function": "stock::reserve",
+      "payload": {
+        "sku": "tea-100",
+        "qty": 2
+      },
+      "name": "case 3",
+      "mocks": []
+    },
+    {
+      "function": "audit::ship",
+      "name": "the log service takes the event",
+      "payload": {
+        "event": "note-added",
+        "id": "ord_1"
+      },
+      "mocks": [
+        {
+          "type": "http",
+          "host": "logs.mock",
+          "port": 8080,
+          "request": {
+            "method": "POST",
+            "path": "/v1/events",
+            "body": {
+              "id": "ord_1"
+            }
+          },
+          "response": {
+            "status": 202
+          }
+        }
+      ]
+    }
+  ],
+  "start": {
+    "mine": ["audit::log", "audit::record", "audit::ship"],
+    "found": [],
+    "dns_only": [],
+    "files": [
+      {
+        "access": "write",
+        "path": "/.iii",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/.iii/run",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/.iii/run/worker-571-1.json",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/__pycache__/contextvars.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/__pycache__/pprint.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/__pycache__/secrets.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/__init__.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/base_events.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/base_futures.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/base_subprocess.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/base_tasks.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/constants.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/coroutines.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/events.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/exceptions.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/format_helpers.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/futures.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/locks.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/log.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/mixins.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/protocols.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/queues.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/runners.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/selector_events.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/sslproto.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/staggered.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/streams.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/subprocess.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/taskgroups.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/tasks.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/threads.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/timeouts.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/transports.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/trsock.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/asyncio/__pycache__/unix_events.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/concurrent/__pycache__/__init__.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/concurrent/futures/__pycache__/__init__.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/concurrent/futures/__pycache__/_base.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/concurrent/futures/__pycache__/thread.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/ctypes/__pycache__/__init__.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/ctypes/__pycache__/_endian.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/multiprocessing/__pycache__/__init__.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/multiprocessing/__pycache__/context.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/multiprocessing/__pycache__/process.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/multiprocessing/__pycache__/reduction.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/sqlite3/__pycache__/__init__.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/sqlite3/__pycache__/dbapi2.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/xml/dom/__pycache__/NodeFilter.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/xml/dom/__pycache__/__init__.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/xml/dom/__pycache__/domreg.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/xml/dom/__pycache__/minicompat.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/xml/dom/__pycache__/minidom.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/xml/dom/__pycache__/xmlbuilder.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/zoneinfo/__pycache__/__init__.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/zoneinfo/__pycache__/_common.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/usr/local/lib/python3.12/zoneinfo/__pycache__/_tzpath.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/work/__pycache__",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/work/__pycache__/client.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/work/__pycache__/fx.cpython-312.pyc",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/work/__pycache__/workers.cpython-312.pyc",
+        "detail": "created"
+      }
+    ],
+    "calls": [],
+    "snapshot": {
+      "last": {
+        "client.py": [1, 6, 8, 10],
+        "worker.py": [1, 8, 9, 10, 11, 13, 14, 15, 22, 23, 28, 37, 43, 44, 47, 49, 54, 55, 58, 59, 63, 70, 72, 73]
+      },
+      "total": {
+        "client.py": {
+          "lines": 3,
+          "ran": 3,
+          "partly": [],
+          "not_run": []
+        },
+        "worker.py": {
+          "lines": 36,
+          "ran": 23,
+          "partly": [],
+          "not_run": [
+            [29, "if event.get(\"event\") == \"restore\":"],
+            [30, "payload: NotesGetInput = {\"tenant\": event.get(\"tenant\"), \"id\": event.get(\"id\")}"],
+            [31, "return notes.get(payload)"],
+            [32, "with fx[Write[AuditLog]](open(\"audit.log\", \"a\")) as file:"],
+            [33, "file.write(json.dumps(event) + \"\\n\")"],
+            [34, "return {\"ok\": True}"],
+            [38, "with fx[Write[AuditLog]](open(\"audit.log\", \"a\")) as file:"],
+            [39, "file.write(json.dumps(event) + \"\\n\")"],
+            [40, "return {\"ok\": True}"],
+            [64, "url = f\"{config['log_service']['url']}/v1/events\""],
+            [65, "request = urllib.request.Request(url, data=json.dumps(event).encode(), method=\"POST\")"],
+            [66, "with fx[Post[LogService]](urllib.request.urlopen(request, timeout=5)) as response:"],
+            [67, "return {\"status\": response.status}"]
+          ]
+        }
+      }
+    }
+  },
+  "catalog": {
+    "audit::log": {
+      "function_id": "audit::log",
+      "namespace": "default",
+      "observer_count": 0,
+      "worker_name": "audit"
+    },
+    "audit::record": {
+      "function_id": "audit::record",
+      "namespace": "default",
+      "observer_count": 0,
+      "worker_name": "audit"
+    },
+    "audit::ship": {
+      "function_id": "audit::ship",
+      "namespace": "default",
+      "observer_count": 0,
+      "worker_name": "audit"
+    }
+  },
+  "runs": [
+    {
+      "function": "audit::log",
+      "case": "case 1",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [
+        {
+          "access": "write",
+          "path": "/work/audit.log",
+          "detail": "created"
+        }
+      ],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "client.py": [],
+          "worker.py": [29, 32, 33, 34]
+        },
+        "total": {
+          "client.py": {
+            "lines": 3,
+            "ran": 3,
+            "partly": [],
+            "not_run": []
+          },
+          "worker.py": {
+            "lines": 36,
+            "ran": 26,
+            "partly": [
+              [29, "if event.get(\"event\") == \"restore\":"]
+            ],
+            "not_run": [
+              [30, "payload: NotesGetInput = {\"tenant\": event.get(\"tenant\"), \"id\": event.get(\"id\")}"],
+              [31, "return notes.get(payload)"],
+              [38, "with fx[Write[AuditLog]](open(\"audit.log\", \"a\")) as file:"],
+              [39, "file.write(json.dumps(event) + \"\\n\")"],
+              [40, "return {\"ok\": True}"],
+              [64, "url = f\"{config['log_service']['url']}/v1/events\""],
+              [65, "request = urllib.request.Request(url, data=json.dumps(event).encode(), method=\"POST\")"],
+              [66, "with fx[Post[LogService]](urllib.request.urlopen(request, timeout=5)) as response:"],
+              [67, "return {\"status\": response.status}"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "notes::save",
+      "case": "case 2",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [
+        {
+          "access": "write",
+          "path": "/work/audit.log",
+          "detail": "changed"
+        }
+      ],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "client.py": [],
+          "worker.py": [38, 39, 40]
+        },
+        "total": {
+          "client.py": {
+            "lines": 3,
+            "ran": 3,
+            "partly": [],
+            "not_run": []
+          },
+          "worker.py": {
+            "lines": 36,
+            "ran": 29,
+            "partly": [
+              [29, "if event.get(\"event\") == \"restore\":"]
+            ],
+            "not_run": [
+              [30, "payload: NotesGetInput = {\"tenant\": event.get(\"tenant\"), \"id\": event.get(\"id\")}"],
+              [31, "return notes.get(payload)"],
+              [64, "url = f\"{config['log_service']['url']}/v1/events\""],
+              [65, "request = urllib.request.Request(url, data=json.dumps(event).encode(), method=\"POST\")"],
+              [66, "with fx[Post[LogService]](urllib.request.urlopen(request, timeout=5)) as response:"],
+              [67, "return {\"status\": response.status}"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "stock::reserve",
+      "case": "case 3",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [
+        {
+          "access": "write",
+          "path": "/work/audit.log",
+          "detail": "changed"
+        }
+      ],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "client.py": [],
+          "worker.py": [38, 39, 40]
+        },
+        "total": {
+          "client.py": {
+            "lines": 3,
+            "ran": 3,
+            "partly": [],
+            "not_run": []
+          },
+          "worker.py": {
+            "lines": 36,
+            "ran": 29,
+            "partly": [
+              [29, "if event.get(\"event\") == \"restore\":"]
+            ],
+            "not_run": [
+              [30, "payload: NotesGetInput = {\"tenant\": event.get(\"tenant\"), \"id\": event.get(\"id\")}"],
+              [31, "return notes.get(payload)"],
+              [64, "url = f\"{config['log_service']['url']}/v1/events\""],
+              [65, "request = urllib.request.Request(url, data=json.dumps(event).encode(), method=\"POST\")"],
+              [66, "with fx[Post[LogService]](urllib.request.urlopen(request, timeout=5)) as response:"],
+              [67, "return {\"status\": response.status}"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "audit::ship",
+      "case": "the log service takes the event",
+      "with_mocks": false,
+      "ok": false,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "logs.mock",
+          "port": 8080,
+          "action": "refused",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "client.py": [],
+          "worker.py": [64, 65, 66]
+        },
+        "total": {
+          "client.py": {
+            "lines": 3,
+            "ran": 3,
+            "partly": [],
+            "not_run": []
+          },
+          "worker.py": {
+            "lines": 36,
+            "ran": 32,
+            "partly": [
+              [29, "if event.get(\"event\") == \"restore\":"]
+            ],
+            "not_run": [
+              [30, "payload: NotesGetInput = {\"tenant\": event.get(\"tenant\"), \"id\": event.get(\"id\")}"],
+              [31, "return notes.get(payload)"],
+              [67, "return {\"status\": response.status}"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "audit::ship",
+      "case": "the log service takes the event",
+      "with_mocks": true,
+      "ok": true,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "logs.mock",
+          "port": 8080,
+          "action": "forwarded",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [
+        {
+          "type": "http",
+          "host": "logs.mock",
+          "port": 8080,
+          "method": "POST",
+          "path": "/v1/events",
+          "query": "",
+          "status": 202,
+          "mock": 0
+        }
+      ],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [0],
+      "snapshot": {
+        "last": {
+          "client.py": [],
+          "worker.py": [64, 65, 66, 67]
+        },
+        "total": {
+          "client.py": {
+            "lines": 3,
+            "ran": 3,
+            "partly": [],
+            "not_run": []
+          },
+          "worker.py": {
+            "lines": 36,
+            "ran": 33,
+            "partly": [
+              [29, "if event.get(\"event\") == \"restore\":"]
+            ],
+            "not_run": [
+              [30, "payload: NotesGetInput = {\"tenant\": event.get(\"tenant\"), \"id\": event.get(\"id\")}"],
+              [31, "return notes.get(payload)"]
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "refused": false,
+  "client_problems": []
+}

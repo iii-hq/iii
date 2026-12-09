@@ -1,0 +1,961 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The run of the cases of a worker, over a [`Driver`].
+//!
+//! A driver starts the workers and makes each call; it gives back what each
+//! step did ([`Step`]). The live driver runs the workers in VMs. The
+//! [`Replay`] driver gives back the steps of a recorded run, so the rest of
+//! the check (the judge, the list, the interface and its bytes) runs in CI.
+//!
+//! ```text
+//! Plan ──► run_cases(driver) ──► build_list ──► interface_of ──► to_json
+//!             │
+//!             ├─ start ─────────► Started { mine, step }
+//!             ├─ catalog ───────► engine::functions::info of each function
+//!             ├─ call × each case (two runs with mocks: without, with)
+//!             ├─ clear_mocks after the cases of a function
+//!             └─ refused
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+
+use iii_fx_coverage::{FileTotal, Snapshot, Tool};
+use iii_fx_scan::{Call, Observer, START, Scan};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+use super::error::FxError;
+use super::json::{Json, Obj, py_str};
+use super::judge::{
+    Found, Handlers, Project, Ran as RanLines, Scanned, Thing, judge, project_of, seen_of,
+};
+use super::list::{Checked, build_list, interface_of};
+use super::places::{Given, resolve_addresses, resolve_paths};
+
+/// An outside connection of a step, without the traffic to the engine.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Flow {
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    /// `allowed`, `refused`, or `forwarded` (to a mock).
+    pub action: String,
+    #[serde(default)]
+    pub count: u64,
+}
+
+/// A write or a delete on the disk of the VM.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileChange {
+    /// `write` or `delete`.
+    pub access: String,
+    pub path: String,
+    /// `created`, `changed` or `deleted`.
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// What a mock listener got: an HTTP request, a TCP connection, or a TLS start.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    /// `http` or `tcp`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// The place of the mock in its case that answered, or None.
+    #[serde(default)]
+    pub mock: Option<usize>,
+    #[serde(default)]
+    pub tls: bool,
+    /// The bytes that a tcp mock sent.
+    #[serde(default)]
+    pub sent: Option<u64>,
+}
+
+/// A call to the target that went through an observer of the target.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Delivered {
+    pub function_id: String,
+    #[serde(default)]
+    pub caller_function: Option<String>,
+}
+
+/// What the worker under test did in one step: its start, or one run of a case.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Step {
+    /// The call (or the command of the case) ended with no error.
+    pub ok: bool,
+    pub found: Vec<Flow>,
+    /// The names that were resolved and never connected to.
+    pub dns_only: Vec<String>,
+    pub files: Vec<FileChange>,
+    pub requests: Vec<Request>,
+    /// The function ids that the target called, not through an observer.
+    pub calls: Vec<String>,
+    pub delivered: Vec<Delivered>,
+    /// The function ids whose call a function mock answered.
+    pub mocked: Vec<String>,
+    /// The places of the mocks of the case that answered.
+    pub used: Vec<usize>,
+    /// The coverage since the last step, without the effect types and the bindings.
+    pub snapshot: Option<Snapshot>,
+}
+
+/// The start of the target.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Started {
+    /// The functions that the target registered.
+    pub mine: BTreeSet<String>,
+    #[serde(flatten)]
+    pub step: Step,
+}
+
+/// A case of `cases.json`: `{"function", "name", "payload", "mocks"}`, or a
+/// command in the VM (`vm_command`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Case {
+    pub function: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Json>,
+    #[serde(default)]
+    pub mocks: Vec<Obj>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_command: Option<Vec<String>>,
+}
+
+/// One run of a case.
+#[derive(Clone, Copy, Debug)]
+pub struct Run<'a> {
+    pub function: &'a str,
+    pub case: &'a Case,
+    /// The second run of a case with mocks.
+    pub with_mocks: bool,
+    /// The case calls a function of another worker that the target observes:
+    /// the observer runs after the call, and nobody waits for it.
+    pub observed: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// The replay has no step for this run, or the next step is of another run.
+    #[error("the replay: {0}")]
+    Replay(String),
+    #[error("{0}")]
+    Driver(String),
+    /// An error of the check, with its code: the live driver's.
+    #[error(transparent)]
+    Fx(#[from] FxError),
+}
+
+/// What runs the workers for the check. The run loop ([`run_cases`]) is the
+/// same for each driver; a driver owns the VMs and their cleanup.
+pub trait Driver {
+    /// Starts each worker in order, and waits until the target has registered
+    /// the functions of its cases. Returns what the target did at its start.
+    fn start(&mut self) -> impl Future<Output = Result<Started, RunError>> + Send;
+
+    /// What the engine has for each function (`engine::functions::info`), by id.
+    fn catalog(
+        &mut self,
+        functions: &BTreeSet<String>,
+    ) -> impl Future<Output = Result<IndexMap<String, Json>, RunError>> + Send;
+
+    /// Runs a case once, with its mocks or without them.
+    fn call(&mut self, run: Run<'_>) -> impl Future<Output = Result<Step, RunError>> + Send;
+
+    /// After the cases of a function: no mock stays.
+    fn clear_mocks(&mut self) -> impl Future<Output = Result<(), RunError>> + Send;
+
+    /// True when the engine refused a second client of the target.
+    fn refused(&mut self) -> impl Future<Output = Result<bool, RunError>> + Send;
+}
+
+/// A recorded step of one run of a case.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recorded {
+    pub function: String,
+    pub case: String,
+    pub with_mocks: bool,
+    #[serde(flatten)]
+    pub step: Step,
+}
+
+/// A recorded run: the `observed.json` of a replay fixture, as the dump of the demo writes it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Observed {
+    pub worker: String,
+    pub tool: Option<Tool>,
+    pub has_source: bool,
+    /// The files that the scan reads, each with its hash.
+    pub source: Option<Obj>,
+    /// What the compose file gives to the target.
+    pub compose: Given,
+    /// What its `cases.json` gives to it.
+    pub test: Given,
+    pub cases: Vec<Case>,
+    pub start: Started,
+    pub catalog: IndexMap<String, Json>,
+    pub runs: Vec<Recorded>,
+    pub refused: bool,
+    /// What the check of the client module of the bindings found.
+    pub client_problems: Vec<String>,
+}
+
+/// The driver of a recorded run: it gives back the recorded steps, in order.
+pub struct Replay {
+    observed: Observed,
+    next: usize,
+}
+
+impl Replay {
+    pub fn new(observed: Observed) -> Self {
+        Replay { observed, next: 0 }
+    }
+
+    /// The runs that no call asked for.
+    pub fn left(&self) -> usize {
+        self.observed.runs.len() - self.next
+    }
+}
+
+impl Driver for Replay {
+    async fn start(&mut self) -> Result<Started, RunError> {
+        Ok(self.observed.start.clone())
+    }
+
+    async fn catalog(
+        &mut self,
+        functions: &BTreeSet<String>,
+    ) -> Result<IndexMap<String, Json>, RunError> {
+        Ok(self
+            .observed
+            .catalog
+            .iter()
+            .filter(|(id, _)| functions.contains(*id))
+            .map(|(id, detail)| (id.clone(), detail.clone()))
+            .collect())
+    }
+
+    async fn call(&mut self, run: Run<'_>) -> Result<Step, RunError> {
+        let recorded = self.observed.runs.get(self.next).ok_or_else(|| {
+            RunError::Replay(format!(
+                "no step for `{}` of {}",
+                run.case.name, run.function
+            ))
+        })?;
+        if (
+            recorded.function.as_str(),
+            recorded.case.as_str(),
+            recorded.with_mocks,
+        ) != (run.function, run.case.name.as_str(), run.with_mocks)
+        {
+            return Err(RunError::Replay(format!(
+                "the step {} is `{}` of {} (with mocks: {}), and the run is `{}` of {} (with mocks: {})",
+                self.next,
+                recorded.case,
+                recorded.function,
+                recorded.with_mocks,
+                run.case.name,
+                run.function,
+                run.with_mocks
+            )));
+        }
+        self.next += 1;
+        Ok(recorded.step.clone())
+    }
+
+    async fn clear_mocks(&mut self) -> Result<(), RunError> {
+        Ok(())
+    }
+
+    async fn refused(&mut self) -> Result<bool, RunError> {
+        Ok(self.observed.refused)
+    }
+}
+
+/// A path:// worker of the run, whose source the check reads.
+#[derive(Clone, Debug, Default)]
+pub struct Read {
+    pub name: String,
+    pub scan: Scan,
+    /// What the compose file gives to it.
+    pub compose: Given,
+    /// What its `cases.json` gives to it: the target only.
+    pub test: Given,
+}
+
+/// What the check knows before the run: the target, its types with their
+/// places, and what each function of the project does.
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    pub name: String,
+    pub tool: Option<Tool>,
+    pub cases: Vec<Case>,
+    pub types: Vec<Found>,
+    pub sites: Vec<Call>,
+    pub observing: Vec<Observer>,
+    /// The lines of the handler of each function. None: the target has no source.
+    pub handlers: Option<Handlers>,
+    pub laws: BTreeMap<String, Vec<String>>,
+    /// The private functions of the workers of the project.
+    pub private: BTreeSet<String>,
+    pub project: Project,
+    /// The files of the target that the scan reads, each with its hash.
+    pub source: Option<Obj>,
+    /// Errors of the source of the target that the run does not change (the
+    /// client module of its bindings).
+    pub problems: Vec<String>,
+}
+
+impl Plan {
+    /// `read` has each path:// worker of the run, in the order of the start; the
+    /// target is the one named `name`, when it has source. `interfaces` are the
+    /// `interface.json` of the dependencies of the target.
+    pub fn new(
+        name: &str,
+        tool: Option<Tool>,
+        cases: Vec<Case>,
+        read: &[Read],
+        interfaces: &IndexMap<String, Obj>,
+    ) -> Self {
+        let resolved: Vec<Vec<Found>> = read
+            .iter()
+            .map(|worker| {
+                let mut types: Vec<Found> = worker.scan.types.iter().map(Found::from).collect();
+                // A type can name a key in place of a host, a folder or a file.
+                resolve_addresses(&mut types, &worker.compose, &worker.test);
+                resolve_paths(&mut types, &worker.compose, &worker.test);
+                types
+            })
+            .collect();
+        let scanned: Vec<Scanned> = read
+            .iter()
+            .zip(&resolved)
+            .map(|(worker, types)| Scanned {
+                name: &worker.name,
+                types,
+                sites: &worker.scan.calls,
+                functions: &worker.scan.functions,
+            })
+            .collect();
+        let mut plan = Plan {
+            name: name.to_string(),
+            tool,
+            cases,
+            private: read
+                .iter()
+                .flat_map(|worker| worker.scan.private.iter().cloned())
+                .collect(),
+            project: project_of(&scanned, interfaces),
+            ..Plan::default()
+        };
+        if let Some(at) = read.iter().position(|worker| worker.name == name) {
+            let scan = &read[at].scan;
+            plan.types = resolved[at].clone();
+            plan.sites = scan.calls.clone();
+            plan.observing = scan.observers.clone();
+            plan.handlers = Some(scan.functions.clone());
+            plan.laws = scan.laws.clone();
+        }
+        plan
+    }
+
+    /// The target has source: a path:// worker.
+    pub fn has_source(&self) -> bool {
+        self.handlers.is_some()
+    }
+}
+
+/// What the target did at its start.
+#[derive(Clone, Debug, Default)]
+pub struct Start {
+    pub seen: IndexMap<Thing, Vec<usize>>,
+    /// The types of `start` whose line ran.
+    pub ran: BTreeSet<usize>,
+    /// The lines that ran at the start, or None without coverage.
+    pub lines: Option<RanLines>,
+    /// The engine refused a second client of the target.
+    pub refused: bool,
+}
+
+/// What the mocks of the cases of a function did.
+#[derive(Clone, Debug, Default)]
+pub struct MockSums {
+    pub given: usize,
+    pub used: usize,
+    /// The lines that ran only with the mocks.
+    pub new_lines: BTreeMap<String, BTreeSet<u32>>,
+}
+
+/// What the cases of one function did.
+#[derive(Clone, Debug, Default)]
+pub struct Function {
+    pub cases: usize,
+    /// A run ended at a refused connection, or at a request with no mock.
+    pub stopped: bool,
+    /// The lines that the cases ran: `{file: "12-14,20"}`.
+    pub lines: IndexMap<String, String>,
+    pub seen: IndexMap<Thing, Vec<usize>>,
+    /// The types whose line ran.
+    pub ran: BTreeSet<usize>,
+    pub warnings: Vec<String>,
+    pub mocks: Option<MockSums>,
+}
+
+/// The coverage of the target since its start.
+#[derive(Clone, Debug)]
+pub struct Coverage {
+    pub tool: Tool,
+    pub files: BTreeMap<String, FileTotal>,
+}
+
+/// What the run gives to the list.
+#[derive(Clone, Debug, Default)]
+pub struct RunResult {
+    pub start: Start,
+    pub functions: IndexMap<String, Function>,
+    pub coverage: Option<Coverage>,
+    pub mine: BTreeSet<String>,
+    pub catalog: IndexMap<String, Json>,
+}
+
+/// The cases by function id, in the order of the file.
+pub fn by_function(cases: &[Case]) -> IndexMap<&str, Vec<&Case>> {
+    let mut out: IndexMap<&str, Vec<&Case>> = IndexMap::new();
+    for case in cases {
+        out.entry(case.function.as_str()).or_default().push(case);
+    }
+    out
+}
+
+/// Adds the types that explain each thing, once each: an equal type counts once.
+fn add_seen(
+    into: &mut IndexMap<Thing, Vec<usize>>,
+    judged: &IndexMap<Thing, Vec<usize>>,
+    types: &[Found],
+) {
+    for (thing, by) in judged {
+        let list = into.entry(thing.clone()).or_default();
+        for &t in by {
+            if !list.iter().any(|&u| types[u] == types[t]) {
+                list.push(t);
+            }
+        }
+    }
+}
+
+/// Runs the cases of the target. A case with mocks runs two times: without
+/// them, then with them; the difference is what the mocks made run.
+pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResult, RunError> {
+    let types = &plan.types;
+    let started = driver.start().await?;
+    let mine = started.mine.clone();
+    let is_mine = |id: &str| mine.contains(id);
+    let start_types: Vec<usize> = (0..types.len())
+        .filter(|&t| types[t].functions.iter().any(|f| f == START))
+        .collect();
+    let ran = started.step.snapshot.as_ref().map(|s| &s.last);
+    let (judged, active) = judge(types, &start_types, &seen_of(&started.step, &is_mine), ran);
+    let mut start = Start {
+        seen: judged,
+        ran: active.into_iter().collect(),
+        lines: ran.cloned(),
+        refused: false,
+    };
+    let catalog = driver.catalog(&mine).await?;
+
+    let mut functions: IndexMap<String, Function> = IndexMap::new();
+    let mut lines_of: BTreeMap<String, BTreeMap<String, BTreeSet<u32>>> = BTreeMap::new();
+    let mut total: Option<BTreeMap<String, FileTotal>> = None;
+    for (function_id, cases) in by_function(&plan.cases) {
+        // A case can call a function of another worker that the target
+        // observes: what runs here is the target of its observer.
+        let keys: Vec<String> = if !mine.contains(function_id) && !plan.observing.is_empty() {
+            plan.observing
+                .iter()
+                .map(|o| o.target.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            vec![function_id.to_string()]
+        };
+        let observed = keys.len() != 1 || keys[0] != function_id;
+        let own: Vec<usize> = (0..types.len())
+            .filter(|&t| keys.iter().any(|key| types[t].functions.contains(key)))
+            .collect();
+        let mut data = Function {
+            cases: cases.len(),
+            ..Function::default()
+        };
+        let mut ran_all: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        for case in cases {
+            let given = &case.mocks;
+            let mut before: Option<RanLines> = None;
+            let mut after: Option<RanLines> = None;
+            let mut used: Vec<usize> = Vec::new();
+            let runs: &[bool] = if given.is_empty() {
+                &[false]
+            } else {
+                &[false, true]
+            };
+            for &with_mocks in runs {
+                let step = driver
+                    .call(Run {
+                        function: function_id,
+                        case,
+                        with_mocks,
+                        observed,
+                    })
+                    .await?;
+                let ended = !step.ok
+                    && (step.found.iter().any(|f| f.action == "refused")
+                        || step.requests.iter().any(|r| r.mock.is_none()));
+                data.stopped |= ended;
+                let seen = seen_of(&step, &is_mine);
+                let ran = step.snapshot.as_ref().map(|s| s.last.clone());
+                if let Some(snapshot) = &step.snapshot {
+                    total = Some(snapshot.total.clone());
+                    for (file, numbers) in &snapshot.last {
+                        ran_all.entry(file.clone()).or_default().extend(numbers);
+                    }
+                }
+                let (judged, active) = judge(types, &own, &seen, ran.as_ref());
+                add_seen(&mut data.seen, &judged, types);
+                data.ran.extend(active);
+                used = step.used.clone();
+                if !with_mocks {
+                    before = ran.clone();
+                }
+                after = ran;
+            }
+            if !given.is_empty() {
+                let (warned, new) = gain_of(given, &used, before.as_ref(), after.as_ref());
+                data.warnings.extend(
+                    warned
+                        .into_iter()
+                        .map(|w| format!("{function_id}, case `{}`: {w}", case.name)),
+                );
+                let sums = data.mocks.get_or_insert_with(MockSums::default);
+                sums.given += given.len();
+                sums.used += used.len();
+                for (file, numbers) in new {
+                    sums.new_lines.entry(file).or_default().extend(numbers);
+                }
+            }
+        }
+        // After the cases of the function: no mock stays.
+        driver.clear_mocks().await?;
+        data.lines = ran_all
+            .iter()
+            .map(|(file, numbers)| (file.clone(), spans(numbers)))
+            .collect();
+        for key in keys {
+            let into = functions.entry(key.clone()).or_default();
+            into.cases += data.cases;
+            into.stopped |= data.stopped;
+            into.ran.extend(data.ran.iter().copied());
+            let lines = lines_of.entry(key.clone()).or_default();
+            for (file, numbers) in &ran_all {
+                lines.entry(file.clone()).or_default().extend(numbers);
+            }
+            into.lines = lines.iter().map(|(f, n)| (f.clone(), spans(n))).collect();
+            into.warnings.extend(data.warnings.iter().cloned());
+            if let Some(mocks) = &data.mocks {
+                let sums = into.mocks.get_or_insert_with(MockSums::default);
+                sums.given += mocks.given;
+                sums.used += mocks.used;
+                for (file, numbers) in &mocks.new_lines {
+                    sums.new_lines
+                        .entry(file.clone())
+                        .or_default()
+                        .extend(numbers);
+                }
+            }
+            add_seen(&mut into.seen, &data.seen, types);
+        }
+    }
+    // At the end, so a client that the worker made at a call counts too.
+    start.refused = driver.refused().await?;
+    let coverage = match (plan.tool, total) {
+        (Some(tool), Some(files)) if !files.is_empty() => Some(Coverage { tool, files }),
+        _ => None,
+    };
+    Ok(RunResult {
+        start,
+        functions,
+        coverage,
+        mine,
+        catalog,
+    })
+}
+
+/// `[50, 51, 52, 54]` -> `"50-52,54"`.
+pub fn spans<'a>(numbers: impl IntoIterator<Item = &'a u32>) -> String {
+    let mut sorted: Vec<u32> = numbers.into_iter().copied().collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for n in sorted {
+        match out.last_mut() {
+            Some(last) if n == last.1 + 1 => last.1 = n,
+            _ => out.push((n, n)),
+        }
+    }
+    out.iter()
+        .map(|&(a, b)| {
+            if a == b {
+                a.to_string()
+            } else {
+                format!("{a}-{b}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The bytes of the `request` or the `response` of a tcp mock: `{"data": text}`
+/// or `{"base64": text}`. Only the count matters here.
+fn data_len(part: Option<&Json>) -> usize {
+    let part = part.and_then(Json::as_obj);
+    if let Some(encoded) = part.and_then(|p| p.get("base64")) {
+        let digits = py_str(encoded)
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/'))
+            .count();
+        return digits * 3 / 4;
+    }
+    part.and_then(|p| p.get("data"))
+        .map_or(0, |data| py_str(data).len())
+}
+
+/// One mock in one line: `http carrier.mock:8080 POST /v1/shipments -> 201`.
+pub fn mock_text(mock: &Obj) -> String {
+    let field = |key: &str| mock.get(key).map(py_str).unwrap_or_else(|| "None".into());
+    let part = |key: &str| mock.get(key).and_then(Json::as_obj);
+    let asked = part("request");
+    let response = part("response");
+    match mock.get("type").and_then(Json::as_str) {
+        Some("http") => {
+            let what: Vec<String> = ["method", "path"]
+                .iter()
+                .filter_map(|key| asked.and_then(|a| a.get(*key)))
+                .filter(|value| value.truthy())
+                .map(py_str)
+                .collect();
+            let what = if what.is_empty() {
+                "any request".to_string()
+            } else {
+                what.join(" ")
+            };
+            let status = response
+                .and_then(|r| r.get("status"))
+                .map_or_else(|| "200".to_string(), py_str);
+            format!(
+                "http {}:{} {what} -> {status}",
+                field("host"),
+                field("port")
+            )
+        }
+        Some("tcp") => {
+            let sends = data_len(mock.get("response"));
+            let what = if sends > 0 {
+                format!("{sends} bytes")
+            } else {
+                "accepts".to_string()
+            };
+            format!("tcp {}:{} -> {what}", field("host"), field("port"))
+        }
+        Some("function") => {
+            let answer = if response.is_some_and(|r| r.contains_key("error")) {
+                "error"
+            } else {
+                "result"
+            };
+            format!("function {} -> {answer}", field("function"))
+        }
+        _ => format!("file {}", field("path")),
+    }
+}
+
+/// What the mocks of a case made run: the warnings, and the lines that ran only
+/// with them. `used` has the places of the mocks that answered; `before` and
+/// `after` are the lines that ran without the mocks and with them.
+pub fn gain_of(
+    mocks: &[Obj],
+    used: &[usize],
+    before: Option<&RanLines>,
+    after: Option<&RanLines>,
+) -> (Vec<String>, BTreeMap<String, BTreeSet<u32>>) {
+    let mut warnings = Vec::new();
+    for (index, mock) in mocks.iter().enumerate() {
+        // The VM does not see a read: the test cannot tell if the worker read a file mock.
+        if mock.get("type").and_then(Json::as_str) == Some("file") {
+            continue;
+        }
+        if !used.contains(&index) {
+            warnings.push(format!("the mock {} was not used", mock_text(mock)));
+        }
+    }
+    let (Some(before), Some(after)) = (before, after) else {
+        return (warnings, BTreeMap::new());
+    };
+    let new: BTreeMap<String, BTreeSet<u32>> = after
+        .iter()
+        .map(|(file, numbers)| {
+            let old = before.get(file);
+            let fresh = numbers
+                .iter()
+                .copied()
+                .filter(|n| !old.is_some_and(|old| old.contains(n)))
+                .collect::<BTreeSet<_>>();
+            (file.clone(), fresh)
+        })
+        .filter(|(_, numbers)| !numbers.is_empty())
+        .collect();
+    if new.is_empty() {
+        warnings.push("the mocks made no new line run".to_string());
+    }
+    (warnings, new)
+}
+
+/// The engine refused a client of the worker: the worker made two clients with one name.
+pub fn refused_text(name: &str) -> String {
+    format!(
+        "the engine refused a client of `{name}`: the worker made two clients with one name. \
+         The engine keeps the one that arrives first. The other is dead: its functions are not registered, and its calls fail."
+    )
+}
+
+/// The check after the scan: the run, the list, and the interface when no error
+/// stops it. A target with no source gets an interface with its schemas and no
+/// effects, even with errors.
+pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, RunError> {
+    let run = run_cases(plan, driver).await?;
+    let (list, mut errors, warnings) = build_list(plan, &run);
+    errors.extend(plan.problems.iter().cloned());
+    if run.start.refused {
+        errors.push(refused_text(&plan.name));
+    }
+    let interface =
+        (errors.is_empty() || !plan.has_source()).then(|| interface_of(plan, &list, &run.catalog));
+    Ok(Checked {
+        run,
+        list,
+        errors,
+        warnings,
+        interface,
+        logs: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(text: &str) -> Obj {
+        serde_json::from_str::<Json>(text)
+            .expect("JSON")
+            .as_obj()
+            .cloned()
+            .expect("an object")
+    }
+
+    #[test]
+    fn spans_join_the_lines_in_a_row() {
+        assert_eq!(spans(&[54, 50, 51, 52]), "50-52,54");
+        assert_eq!(spans(&[7]), "7");
+        assert_eq!(spans(&[]), "");
+    }
+
+    #[test]
+    fn a_mock_in_one_line() {
+        assert_eq!(
+            mock_text(&obj(
+                r#"{"type": "http", "host": "carrier.mock", "port": 8080,
+                    "request": {"method": "POST", "path": "/v1/shipments"}, "response": {"status": 201}}"#
+            )),
+            "http carrier.mock:8080 POST /v1/shipments -> 201"
+        );
+        assert_eq!(
+            mock_text(&obj(r#"{"type": "http", "host": "a", "port": 80}"#)),
+            "http a:80 any request -> 200"
+        );
+        assert_eq!(
+            mock_text(&obj(
+                r#"{"type": "tcp", "host": "c", "port": 6379, "response": {"data": "+PONG\r\n"}}"#
+            )),
+            "tcp c:6379 -> 7 bytes"
+        );
+        assert_eq!(
+            mock_text(&obj(
+                r#"{"type": "tcp", "host": "c", "port": 6379, "response": {"base64": "AAEC"}}"#
+            )),
+            "tcp c:6379 -> 3 bytes"
+        );
+        assert_eq!(
+            mock_text(&obj(r#"{"type": "tcp", "host": "c", "port": 1}"#)),
+            "tcp c:1 -> accepts"
+        );
+        assert_eq!(
+            mock_text(&obj(
+                r#"{"type": "function", "function": "a::b", "response": {"error": {}}}"#
+            )),
+            "function a::b -> error"
+        );
+        assert_eq!(
+            mock_text(&obj(r#"{"type": "file", "path": "/work/x"}"#)),
+            "file /work/x"
+        );
+    }
+
+    #[test]
+    fn the_gain_of_the_mocks() {
+        let mocks = vec![
+            obj(r#"{"type": "http", "host": "a", "port": 80}"#),
+            obj(r#"{"type": "file", "path": "/x"}"#),
+            obj(r#"{"type": "tcp", "host": "c", "port": 1}"#),
+        ];
+        let before: RanLines = [("w.ts".to_string(), vec![1, 2])].into();
+        let after: RanLines = [
+            ("w.ts".to_string(), vec![1, 2, 3, 5]),
+            ("x.ts".to_string(), vec![]),
+        ]
+        .into();
+        let (warnings, new) = gain_of(&mocks, &[0], Some(&before), Some(&after));
+        assert_eq!(warnings, vec!["the mock tcp c:1 -> accepts was not used"]);
+        assert_eq!(new, [("w.ts".to_string(), [3, 5].into())].into());
+        let (warnings, new) = gain_of(&mocks, &[0, 2], Some(&before), Some(&before));
+        assert_eq!(warnings, vec!["the mocks made no new line run"]);
+        assert!(new.is_empty());
+        let (warnings, _) = gain_of(&mocks, &[0, 2], None, Some(&after));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn the_check_can_run_on_a_spawned_task() {
+        fn send<T: Send>(_: &T) {}
+        let plan = Plan::default();
+        let mut replay = Replay::new(Observed::default());
+        send(&check(&plan, &mut replay));
+    }
+
+    #[test]
+    fn cases_group_by_function_in_the_order_of_the_file() {
+        let case = |function: &str, name: &str| Case {
+            function: function.into(),
+            name: name.into(),
+            ..Case::default()
+        };
+        let cases = vec![case("a::x", "1"), case("b::y", "2"), case("a::x", "3")];
+        let grouped = by_function(&cases);
+        assert_eq!(
+            grouped.keys().copied().collect::<Vec<_>>(),
+            vec!["a::x", "b::y"]
+        );
+        assert_eq!(
+            grouped["a::x"]
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "3"]
+        );
+    }
+
+    /// A driver whose calls ran these lines of `w.ts`, one list per call.
+    struct Lines(Vec<Vec<u32>>);
+
+    impl Driver for Lines {
+        async fn start(&mut self) -> Result<Started, RunError> {
+            Ok(Started {
+                mine: BTreeSet::from(["w::a".to_string()]),
+                step: Step::default(),
+            })
+        }
+
+        async fn catalog(
+            &mut self,
+            _: &BTreeSet<String>,
+        ) -> Result<IndexMap<String, Json>, RunError> {
+            Ok(IndexMap::new())
+        }
+
+        async fn call(&mut self, run: Run<'_>) -> Result<Step, RunError> {
+            let last = BTreeMap::from([("w.ts".to_string(), self.0.remove(0))]);
+            Ok(Step {
+                ok: true,
+                used: if run.with_mocks { vec![0] } else { vec![] },
+                snapshot: Some(Snapshot {
+                    last,
+                    total: BTreeMap::new(),
+                }),
+                ..Step::default()
+            })
+        }
+
+        async fn clear_mocks(&mut self) -> Result<(), RunError> {
+            Ok(())
+        }
+
+        async fn refused(&mut self) -> Result<bool, RunError> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn a_function_has_the_lines_and_the_mocks_of_each_group_that_runs_it() {
+        let case = |function: &str, host: &str| Case {
+            function: function.into(),
+            name: host.into(),
+            mocks: vec![obj(&format!(
+                r#"{{"type": "http", "host": "{host}", "port": 80}}"#
+            ))],
+            ..Case::default()
+        };
+        // A direct call, then a call that its observer delivers.
+        let plan = Plan {
+            name: "w".into(),
+            cases: vec![case("w::a", "a"), case("src::emit", "b")],
+            observing: vec![Observer {
+                file: "w.ts".into(),
+                line: 9,
+                source: "src::emit".into(),
+                target: "w::a".into(),
+                args: String::new(),
+                functions: vec![],
+            }],
+            ..Plan::default()
+        };
+        let mut driver = Lines(vec![vec![1], vec![1, 2], vec![5], vec![5, 6]]);
+        let run = futures::executor::block_on(run_cases(&plan, &mut driver)).expect("run");
+        let function = &run.functions["w::a"];
+        assert_eq!(function.cases, 2);
+        assert_eq!(
+            function.lines,
+            IndexMap::from([("w.ts".to_string(), "1-2,5-6".to_string())])
+        );
+        let mocks = function.mocks.as_ref().expect("mocks");
+        assert_eq!((mocks.given, mocks.used), (2, 2));
+        assert_eq!(
+            mocks.new_lines,
+            BTreeMap::from([("w.ts".to_string(), BTreeSet::from([2, 6]))])
+        );
+    }
+}

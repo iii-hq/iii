@@ -11,8 +11,9 @@ use std::sync::LazyLock;
 
 use anyhow::{Result, anyhow, bail};
 use regex::Regex;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::tree::{N, last_name, last_part, python_int, squeeze, strip, text, unquote};
 
@@ -62,6 +63,51 @@ impl Serialize for Value {
     }
 }
 
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+struct ValueVisitor;
+
+impl<'de> Visitor<'de> for ValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a text, an integer, or an array of a ref or an address")
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Value, E> {
+        Ok(Value::Text(text.to_string()))
+    }
+
+    fn visit_i64<E: de::Error>(self, number: i64) -> Result<Value, E> {
+        Ok(Value::Int(number.into()))
+    }
+
+    fn visit_u64<E: de::Error>(self, number: u64) -> Result<Value, E> {
+        Ok(Value::Int(number.into()))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let kind: String = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::custom("an empty array"))?;
+        let mut parts: Vec<Option<Value>> = Vec::new();
+        while let Some(part) = seq.next_element()? {
+            parts.push(part);
+        }
+        // `["ref", "Pg"]`: an address kind is never "ref".
+        if kind == "ref"
+            && let [Some(Value::Text(name))] = parts.as_slice()
+        {
+            return Ok(Value::Ref(name.clone()));
+        }
+        Ok(Value::Address { kind, parts })
+    }
+}
+
 /// What an effect type means, as `{"kind": "write", "table": "orders", "host": ..}`,
 /// with its keys in the order of the reference scanner.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,6 +129,31 @@ impl Serialize for Effect {
             map.serialize_entry(key, value)?;
         }
         map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Effect {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EffectVisitor;
+
+        impl<'de> Visitor<'de> for EffectVisitor {
+            type Value = Effect;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            // The keys stay in the order of the text.
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Effect, A::Error> {
+                let mut out = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, Option<Value>>()? {
+                    out.push((key, value));
+                }
+                Ok(Effect(out))
+            }
+        }
+
+        deserializer.deserialize_map(EffectVisitor)
     }
 }
 

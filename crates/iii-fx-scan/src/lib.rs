@@ -63,7 +63,7 @@ mod value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub use source::{LANGUAGES, Source, language_of, source_files, sources};
 pub use value::{EFFECT, Effect, Value};
@@ -76,7 +76,7 @@ pub const START: &str = "start";
 pub type Bindings = BTreeMap<Vec<String>, String>;
 
 /// An engine call, or a call through a binding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
     pub file: String,
     pub line: usize,
@@ -91,7 +91,7 @@ pub struct Call {
 }
 
 /// An observer: `iii.observe(source, target)`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observer {
     pub file: String,
     pub line: usize,
@@ -105,7 +105,7 @@ pub struct Observer {
 }
 
 /// An effect type.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Type {
     pub file: String,
     pub line: usize,
@@ -121,7 +121,7 @@ pub struct Type {
 }
 
 /// What the scan of a worker folder finds.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scan {
     /// The engine calls, in the order of the source.
     pub calls: Vec<Call>,

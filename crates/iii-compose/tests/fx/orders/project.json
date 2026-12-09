@@ -1,0 +1,1576 @@
+{
+  "interfaces": {
+    "notes": {
+      "worker": "notes",
+      "source": {
+        "src/fx.rs": "sha256:44efdcc79f6404708bf22e54aa0015195453e111463022fbacec146c2cbb7aa5",
+        "src/main.rs": "sha256:b311fa947166961706f7f58aeb575b8d429a55cc9c7e4cf8f318460b312e0a71"
+      },
+      "functions": [
+        {
+          "id": "notes::delete",
+          "description": "Delete one note",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "tenant"],
+            "title": "DeleteInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "The result of `notes::delete`. `deleted` is false when the note was not there.",
+            "properties": {
+              "deleted": {
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["deleted", "id"],
+            "title": "Deleted",
+            "type": "object"
+          },
+          "grade": "confirmed",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "delete",
+              "name": "notes:Notes",
+              "place": {
+                "memory": "notes"
+              },
+              "grade": "ran"
+            },
+            {
+              "kind": "call",
+              "function": "audit::record",
+              "grade": "seen"
+            },
+            {
+              "kind": "write",
+              "name": "audit:AuditLog",
+              "place": {
+                "file": "/work/audit.log"
+              },
+              "by": "audit::record"
+            }
+          ]
+        },
+        {
+          "id": "notes::get",
+          "description": "Read one note",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "tenant"],
+            "title": "GetInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "One note. `text` is null when the note is not there.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "text": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "tenant"],
+            "title": "Note",
+            "type": "object"
+          },
+          "grade": "confirmed",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "read",
+              "name": "notes:Notes",
+              "place": {
+                "memory": "notes"
+              },
+              "grade": "ran"
+            }
+          ]
+        },
+        {
+          "id": "notes::pull",
+          "description": "Pull one note from the feed",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["id"],
+            "title": "PullInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "The result of `notes::pull`.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "pulled": {
+                "type": "boolean"
+              }
+            },
+            "required": ["id", "pulled"],
+            "title": "PullOutput",
+            "type": "object"
+          },
+          "grade": "declared",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "get",
+              "name": "notes:FEED_URL",
+              "place": {
+                "env": "FEED_URL",
+                "host": "feed.notes.example",
+                "port": 443
+              },
+              "grade": "seen"
+            },
+            {
+              "kind": "write",
+              "name": "notes:Pulled",
+              "place": {
+                "file": "/work/pulled.txt"
+              },
+              "grade": "seen"
+            }
+          ]
+        },
+        {
+          "id": "notes::save",
+          "description": "Save one note",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "tenant", "text"],
+            "title": "SaveInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "The result of `notes::save`. `kept` is what `state` has, for an empty note.",
+            "properties": {
+              "kept": true,
+              "ok": {
+                "type": "boolean"
+              }
+            },
+            "required": ["ok"],
+            "title": "Saved",
+            "type": "object"
+          },
+          "grade": "confirmed",
+          "laws": ["idempotent"],
+          "effects": [
+            {
+              "kind": "write",
+              "name": "notes:Notes",
+              "place": {
+                "memory": "notes"
+              },
+              "grade": "ran"
+            },
+            {
+              "kind": "call",
+              "function": "state::get",
+              "grade": "seen"
+            },
+            {
+              "kind": "unknown",
+              "function": "state::get",
+              "by": "state::get"
+            }
+          ]
+        }
+      ]
+    },
+    "audit": {
+      "worker": "audit",
+      "source": {
+        "client.py": "sha256:fc4f8c7e02b277208cbea7da320462e7ba266408118d890871a13baf635d3c4f",
+        "fx.py": "sha256:f68cd50764a0cced7a98b42bd49df614216c18d6c5a71704498cd78413736dc8",
+        "worker.py": "sha256:2470a588b84932b181515a011f8258681d47a76bd2918681cbb205ad782adf6c"
+      },
+      "functions": [
+        {
+          "id": "audit::log",
+          "description": null,
+          "request": null,
+          "response": null,
+          "grade": "declared",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "write",
+              "name": "audit:AuditLog",
+              "place": {
+                "file": "/work/audit.log"
+              },
+              "grade": "seen"
+            },
+            {
+              "kind": "call",
+              "function": "notes::get",
+              "grade": "in code"
+            },
+            {
+              "kind": "read",
+              "name": "notes:Notes",
+              "place": {
+                "memory": "notes"
+              },
+              "by": "notes::get"
+            }
+          ]
+        },
+        {
+          "id": "audit::record",
+          "description": null,
+          "request": null,
+          "response": null,
+          "grade": "confirmed",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "write",
+              "name": "audit:AuditLog",
+              "place": {
+                "file": "/work/audit.log"
+              },
+              "grade": "seen"
+            }
+          ]
+        },
+        {
+          "id": "audit::ship",
+          "description": null,
+          "request": null,
+          "response": null,
+          "grade": "confirmed",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "post",
+              "name": "audit:log_service.url",
+              "place": {
+                "config": "log_service.url",
+                "host": "logs.audit.example",
+                "port": 443
+              },
+              "grade": "seen"
+            }
+          ]
+        }
+      ]
+    },
+    "stock": {
+      "worker": "stock",
+      "source": {
+        "client/client.go": "sha256:f5e058deea45855315502dea0850a2addaf31fe7126424ab6e29b2c63ff65f21",
+        "fx/fx.go": "sha256:1bf066803daeda3e66c8dbd835859db96ce35c552134f235b98ba465f3a02416",
+        "main.go": "sha256:719b6c312d213a6d01dd6d42a53ad6720668b69ab023af587c81fb1aee6f7c03"
+      },
+      "functions": [
+        {
+          "id": "stock::on-reserved",
+          "private": true,
+          "description": null,
+          "request": null,
+          "response": null,
+          "grade": "declared",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "read",
+              "name": "stock:Stock",
+              "place": {
+                "memory": "stock"
+              },
+              "grade": "in code"
+            }
+          ]
+        },
+        {
+          "id": "stock::refill",
+          "description": null,
+          "request": null,
+          "response": null,
+          "grade": "confirmed",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "post",
+              "name": "stock:supplier.url",
+              "place": {
+                "config": "supplier.url",
+                "host": "api.supplier.example",
+                "port": 443
+              },
+              "grade": "seen"
+            }
+          ]
+        },
+        {
+          "id": "stock::reserve",
+          "description": null,
+          "request": null,
+          "response": null,
+          "grade": "declared",
+          "laws": ["commutative"],
+          "effects": [
+            {
+              "kind": "write",
+              "name": "stock:Stock",
+              "place": {
+                "memory": "stock"
+              },
+              "grade": "ran"
+            },
+            {
+              "kind": "call",
+              "function": "audit::log",
+              "grade": "in code"
+            },
+            {
+              "kind": "write",
+              "name": "audit:AuditLog",
+              "place": {
+                "file": "/work/audit.log"
+              },
+              "by": "audit::log"
+            },
+            {
+              "kind": "call",
+              "function": "notes::get",
+              "by": "audit::log"
+            },
+            {
+              "kind": "read",
+              "name": "notes:Notes",
+              "place": {
+                "memory": "notes"
+              },
+              "by": "audit::log"
+            },
+            {
+              "kind": "call",
+              "function": "stock::on-reserved",
+              "grade": "in code"
+            },
+            {
+              "kind": "read",
+              "name": "stock:Stock",
+              "place": {
+                "memory": "stock"
+              },
+              "by": "stock::on-reserved"
+            }
+          ]
+        }
+      ]
+    },
+    "state": {
+      "worker": "state",
+      "functions": [
+        {
+          "id": "state::barrier",
+          "description": "Fan-in gate for a binding condition: record one arrival and answer `skip` until the expected set has arrived, then `allow` exactly once carrying every arrival's payload.",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "BarrierConfig": {
+                "description": "The caller-authored half: what this barrier is and how to read an arrival out of the event.",
+                "properties": {
+                  "carry": {
+                    "default": null,
+                    "description": "JSON pointer into the event for the value to accumulate (default: the whole event).",
+                    "type": ["string", "null"]
+                  },
+                  "expect": {
+                    "allOf": [
+                      {
+                        "$ref": "#/definitions/Expect"
+                      }
+                    ],
+                    "description": "A count, or the exact set of arrival keys."
+                  },
+                  "id": {
+                    "description": "Barrier identity. Two bindings sharing an id share the barrier \u2014 that is how several predecessors feed one downstream.",
+                    "type": "string"
+                  },
+                  "key_from": {
+                    "default": null,
+                    "description": "JSON pointer into the event for the arrival key (default `/key`); a pointer that resolves to nothing is an error.",
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["expect", "id"],
+                "type": "object"
+              },
+              "Expect": {
+                "anyOf": [
+                  {
+                    "format": "uint64",
+                    "maximum": 10000.0,
+                    "minimum": 1.0,
+                    "type": "integer"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 10000,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                ],
+                "description": "What the barrier is waiting for: a COUNT, or a named set. A named set is stricter and better: it catches the arrival that was never going to come."
+              }
+            },
+            "description": "The condition-contract envelope. `event` is the fired event; the rest of the envelope (binding, context) is accepted and ignored so the same function works as a condition and as a direct call.",
+            "properties": {
+              "condition_config": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/BarrierConfig"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "event": {
+                "default": null
+              }
+            },
+            "title": "BarrierInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "The typed decision a condition returns.",
+            "oneOf": [
+              {
+                "properties": {
+                  "decision": {
+                    "enum": ["allow"],
+                    "type": "string"
+                  },
+                  "payload": true,
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["decision", "reason"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "decision": {
+                    "enum": ["skip"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["decision", "reason"],
+                "type": "object"
+              }
+            ],
+            "title": "Decision"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::claim-namespace",
+          "description": "Reserve a private state namespace for the calling worker (its own worker name only): its scopes leave public state::* and trigger fan-out, and `<prefix>::state::{get, list, compare-and-set}` accessors are registered. Idempotent.",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Input for [`CLAIM_NAMESPACE_ID`]. `_caller_worker_id` is engine-stamped (overwritten on every dispatch, so a caller cannot forge it); the handler resolves it to the caller's worker NAME and requires it to equal `functions_prefix`.",
+            "properties": {
+              "_caller_worker_id": {
+                "default": null,
+                "type": ["string", "null"]
+              },
+              "functions_prefix": {
+                "description": "Must equal the calling worker's name.",
+                "type": "string"
+              },
+              "scopes": {
+                "description": "Storage scopes to reserve for this namespace.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["functions_prefix", "scopes"],
+            "title": "ClaimNamespaceInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "claimed": {
+                "description": "False when the namespace already owned everything asked for.",
+                "type": "boolean"
+              },
+              "functions": {
+                "description": "The accessor ids now serving this namespace.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "scopes": {
+                "description": "Every scope this namespace owns after the call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["claimed", "functions", "scopes"],
+            "title": "ClaimNamespaceResult",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::compare-and-set",
+          "description": "Atomically set a value only if it currently equals `expected` (omit `expected` to mean 'only if absent'). Returns { swapped, current }; on a miss `current` is the stored value, so the caller can recompute and retry.",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Everything a function handler needs; one Arc cloned per registration.",
+            "properties": {
+              "expected": {
+                "default": null,
+                "description": "The value the caller believes is there. Omit to mean \"expect absent\" \u2014 the set-if-absent form."
+              },
+              "key": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string"
+              },
+              "value": true
+            },
+            "required": ["key", "scope", "value"],
+            "title": "CompareAndSetInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "current": {
+                "description": "What is actually stored, when the swap did not happen."
+              },
+              "swapped": {
+                "type": "boolean"
+              }
+            },
+            "required": ["swapped"],
+            "title": "CompareAndSetResult",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::delete",
+          "description": "Delete the value stored at a key in a state scope",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "key": {
+                "description": "Identifier for the value to delete within the scope.",
+                "type": "string"
+              },
+              "scope": {
+                "description": "Namespace that groups related keys.",
+                "type": "string"
+              }
+            },
+            "required": ["key", "scope"],
+            "title": "StateDeleteInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "The value that was deleted (read before delete), or null if it did not exist.",
+            "title": "StateDeleteResponse",
+            "type": ["string", "number", "boolean", "object", "array", "null"]
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::get",
+          "description": "Read the value stored at a key in a state scope",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "key": {
+                "description": "Identifier for the value within the scope.",
+                "type": "string"
+              },
+              "scope": {
+                "description": "Namespace that groups related keys.",
+                "type": "string"
+              }
+            },
+            "required": ["key", "scope"],
+            "title": "StateGetInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "The raw value stored at scope/key, or null if absent.",
+            "title": "StateGetResponse",
+            "type": ["string", "number", "boolean", "object", "array", "null"]
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::list",
+          "description": "List every value stored in a state scope",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "scope": {
+                "description": "Namespace whose keys should be listed as a group.",
+                "type": "string"
+              }
+            },
+            "required": ["scope"],
+            "title": "StateGetGroupInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "The values in the given scope, as a JSON array (or null on the rare serialization failure).",
+            "title": "StateListResponse",
+            "type": ["string", "number", "boolean", "object", "array", "null"]
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::list_groups",
+          "description": "List all state scopes (groups) that hold values",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "title": "StateListGroupsInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "groups": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["groups"],
+            "title": "StateListGroupsResult",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::list_keys",
+          "description": "List the keys stored in a state scope",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "scope": {
+                "description": "Namespace whose keys should be listed as a group.",
+                "type": "string"
+              }
+            },
+            "required": ["scope"],
+            "title": "StateGetGroupInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "keys": {
+                "description": "Keys stored in the scope, in the adapter's natural order.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["keys"],
+            "title": "StateListKeysResult",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::on-config-change",
+          "description": "Internal: reload state configuration from the authoritative store on change.",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "title": "ConfigChangeRequest",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "ok": {
+                "type": "boolean"
+              }
+            },
+            "required": ["ok"],
+            "title": "ConfigChangeAck",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::set",
+          "description": "Store or write a value at a key in a state scope; it persists across sessions",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "key": {
+                "description": "Identifier for the value within the scope.",
+                "type": "string"
+              },
+              "scope": {
+                "description": "Namespace that groups related keys (e.g. `users`, `orders`).",
+                "type": "string"
+              },
+              "value": {
+                "description": "Arbitrary JSON value to store. Replaces any existing value at `scope`/`key`."
+              }
+            },
+            "required": ["key", "scope", "value"],
+            "title": "StateSetInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Result of a stream set operation.",
+            "properties": {
+              "new_value": {
+                "description": "The value after the update"
+              },
+              "old_value": {
+                "description": "Previous value (if it existed)."
+              }
+            },
+            "required": ["new_value"],
+            "title": "StreamSetResult",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::ui-content",
+          "description": "Serve the state worker's injected console UI assets (content function for its console:script / console:style triggers).",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Input of the content function: the console asks for one asset by path.",
+            "properties": {
+              "path": {
+                "description": "The asset path from the trigger config (e.g. `state/page.js`).",
+                "type": "string"
+              }
+            },
+            "required": ["path"],
+            "title": "UiContentInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Output of the content function.",
+            "properties": {
+              "content": {
+                "description": "The asset source, verbatim.",
+                "type": "string"
+              },
+              "content_type": {
+                "description": "MIME type the console should serve the asset with.",
+                "type": "string"
+              }
+            },
+            "required": ["content", "content_type"],
+            "title": "UiContentResult",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "state::update",
+          "description": "Update part of a stored value: set, merge, increment, append or remove fields",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "MergePath": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ],
+                "description": "Path target for a [`UpdateOp::Merge`] operation. Accepts either a single string (legacy / first-level field) or an array of literal segments (nested path).\n\nPath normalization rules applied by the engine: - absent / `Single(\"\")` / `Segments(vec![])` \u2192 root merge - `Single(\"foo\")` is equivalent to `Segments(vec![\"foo\".into()])` - `Segments([\"a\", \"b\", \"c\"])` walks three literal keys, never interpreting dots specially. `Segments(vec![\"a.b\".into()])` is a single literal key named `\"a.b\"`.\n\n**Variant ordering is load-bearing.** `#[serde(untagged)]` tries variants in declaration order, `Single` MUST come before `Segments` so a JSON string deserializes into `Single` rather than failing the array match first."
+              },
+              "UpdateOp": {
+                "description": "Operations that can be performed atomically on a stream value",
+                "oneOf": [
+                  {
+                    "description": "Set a value at path (overwrite)",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "enum": ["set"],
+                        "type": "string"
+                      },
+                      "value": true
+                    },
+                    "required": ["path", "type"],
+                    "type": "object"
+                  },
+                  {
+                    "description": "Merge object into existing value (object-only). Path may be omitted (root merge), a single first-level key, or an array of literal segments for nested merge. See [`MergePath`].",
+                    "properties": {
+                      "path": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/definitions/MergePath"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "type": {
+                        "enum": ["merge"],
+                        "type": "string"
+                      },
+                      "value": true
+                    },
+                    "required": ["type", "value"],
+                    "type": "object"
+                  },
+                  {
+                    "description": "Increment numeric value",
+                    "properties": {
+                      "by": {
+                        "format": "int64",
+                        "type": "integer"
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "enum": ["increment"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["by", "path", "type"],
+                    "type": "object"
+                  },
+                  {
+                    "description": "Decrement numeric value",
+                    "properties": {
+                      "by": {
+                        "format": "int64",
+                        "type": "integer"
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "enum": ["decrement"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["by", "path", "type"],
+                    "type": "object"
+                  },
+                  {
+                    "description": "Append an element to an array or concatenate a string at the optional path. Path may be omitted (root append), a single first-level key, or an array of literal segments for nested append. See [`MergePath`] for the variant shape.",
+                    "properties": {
+                      "path": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/definitions/MergePath"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "type": {
+                        "enum": ["append"],
+                        "type": "string"
+                      },
+                      "value": true
+                    },
+                    "required": ["type", "value"],
+                    "type": "object"
+                  },
+                  {
+                    "description": "Remove a field",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "enum": ["remove"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["path", "type"],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "properties": {
+              "key": {
+                "description": "Identifier for the value to update within the scope.",
+                "type": "string"
+              },
+              "ops": {
+                "description": "Ordered list of update operations applied atomically to the existing value.",
+                "items": {
+                  "$ref": "#/definitions/UpdateOp"
+                },
+                "type": "array"
+              },
+              "scope": {
+                "description": "Namespace that groups related keys.",
+                "type": "string"
+              }
+            },
+            "required": ["key", "ops", "scope"],
+            "title": "StateUpdateInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "UpdateOpError": {
+                "description": "Per-op error reported by an atomic update operation.",
+                "properties": {
+                  "code": {
+                    "description": "Stable error code, e.g. `\"merge.path.too_deep\"`.",
+                    "type": "string"
+                  },
+                  "doc_url": {
+                    "description": "Optional documentation URL for this error class.",
+                    "type": ["string", "null"]
+                  },
+                  "message": {
+                    "description": "Human-readable description with concrete numbers when applicable.",
+                    "type": "string"
+                  },
+                  "op_index": {
+                    "description": "Index of the offending op within the original `ops` array.",
+                    "format": "uint",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                },
+                "required": ["code", "message", "op_index"],
+                "type": "object"
+              }
+            },
+            "description": "Result of an atomic update operation",
+            "properties": {
+              "errors": {
+                "description": "Errors encountered while applying ops. Successfully applied ops are still reflected in `new_value`. Field is omitted from JSON when empty for backward compatibility.",
+                "items": {
+                  "$ref": "#/definitions/UpdateOpError"
+                },
+                "type": "array"
+              },
+              "new_value": {
+                "description": "The value after the update"
+              },
+              "old_value": {
+                "description": "Previous value (if it existed)."
+              }
+            },
+            "required": ["new_value"],
+            "title": "StreamUpdateResult",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        }
+      ]
+    },
+    "http": {
+      "worker": "http",
+      "functions": [
+        {
+          "id": "http::configuration-id",
+          "description": "Returns this HTTP instance's configuration entry ID, without its value.",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "title": "ConfigurationIdentityRequest",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["id"],
+            "title": "ConfigurationIdentityResponse",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "http::on-config-change",
+          "description": "Internal: reload http configuration from the authoritative store on change.",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "title": "ConfigChangeRequest",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "ok": {
+                "type": "boolean"
+              }
+            },
+            "required": ["ok"],
+            "title": "ConfigChangeAck",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "http::on-request",
+          "private": true,
+          "description": "One call per HTTP request the http worker receives (OPTIONS requests are answered by its CORS layer). Observe it with args { method, path } (plus optional public_webhook and middleware_function_ids) to serve that route: the worker calls the target with the HttpRequest (path template, path_params, query_params, headers, body, and the request_body and response channels), and its return value ({ status_code, headers, body }, or null after streaming to the response channel) is the response. A request without a route gets 404 (405 when the path has routes on other methods); a request the observer's filters reject gets 422. Filters read the request as the server received it: input.method, input.path, input.query_params, input.headers, input.body. Only the http worker calls it.",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "One HTTP request as the server received it: the input of `http::on-request` and its output (the handler returns its input). An observer's filters read it as `input`.",
+            "properties": {
+              "body": {
+                "description": "The body parsed as JSON; `null` when it is empty, not JSON, or over the server's body limit."
+              },
+              "headers": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "method": {
+                "type": "string"
+              },
+              "path": {
+                "description": "The request's path, e.g. `/orders/42`.",
+                "type": "string"
+              },
+              "query_params": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              }
+            },
+            "required": ["body", "headers", "method", "path", "query_params"],
+            "title": "InboundRequest",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "One HTTP request as the server received it: the input of `http::on-request` and its output (the handler returns its input). An observer's filters read it as `input`.",
+            "properties": {
+              "body": {
+                "description": "The body parsed as JSON; `null` when it is empty, not JSON, or over the server's body limit."
+              },
+              "headers": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "method": {
+                "type": "string"
+              },
+              "path": {
+                "description": "The request's path, e.g. `/orders/42`.",
+                "type": "string"
+              },
+              "query_params": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              }
+            },
+            "required": ["body", "headers", "method", "path", "query_params"],
+            "title": "InboundRequest",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "http::status",
+          "description": "Where the public HTTP server listens: its host, its port and the base URL to open from this machine (for example http://127.0.0.1:3111). Read-only; use it instead of assuming port 3111.",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "title": "ConfigurationIdentityRequest",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "Where the public HTTP server listens in this process.",
+            "properties": {
+              "host": {
+                "description": "The bound interface (`0.0.0.0` serves every network interface). None while the server is stopped.",
+                "type": ["string", "null"]
+              },
+              "last_reload_error": {
+                "description": "Last configuration reload failure, e.g. the port is already in use; cleared by the next successful reload.",
+                "type": ["string", "null"]
+              },
+              "port": {
+                "description": "The bound port (the OS-assigned one for port 0). None while stopped.",
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": ["integer", "null"]
+              },
+              "url": {
+                "description": "The base URL to open from this machine, e.g. `http://127.0.0.1:3111`: loopback when the server listens on every interface.",
+                "type": ["string", "null"]
+              }
+            },
+            "title": "HttpStatus",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        },
+        {
+          "id": "http::webhook-listener::status",
+          "description": "Internal: the restricted webhook listener this process has actually bound and the last reload error.",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "title": "ConfigurationIdentityRequest",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": {
+              "WebhookListenerConfig": {
+                "additionalProperties": false,
+                "description": "Binding for the opt-in-only HTTP listener. Never inherits the normal host.",
+                "properties": {
+                  "host": {
+                    "default": "127.0.0.1",
+                    "description": "Loopback by default; expose only this listener through a reverse proxy.",
+                    "type": "string"
+                  },
+                  "port": {
+                    "default": 3112,
+                    "description": "Restricted port, separate from the normal listener (3111).",
+                    "format": "uint16",
+                    "minimum": 0.0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "description": "What the restricted webhook listener is actually doing in this process.",
+            "properties": {
+              "applied": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/WebhookListenerConfig"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The listener this process has bound: the last successfully applied configuration (a failed bind keeps the previous one). None when the listener is off or the server is stopped."
+              },
+              "last_reload_error": {
+                "description": "Last configuration reload failure, e.g. the port is already in use; cleared by the next successful reload.",
+                "type": ["string", "null"]
+              }
+            },
+            "title": "WebhookListenerStatus",
+            "type": "object"
+          },
+          "grade": "unknown",
+          "laws": null,
+          "effects": null
+        }
+      ]
+    }
+  },
+  "workers": {
+    "notes": {
+      "env": {
+        "III_CONFIG_NAME": "notes",
+        "FEED_URL": "https://feed.notes.example"
+      },
+      "config": {},
+      "scan": {
+        "calls": [],
+        "types": [
+          {
+            "file": "src/main.rs",
+            "line": 47,
+            "lines": [42, 47],
+            "text": "Read<Notes>",
+            "effect": {
+              "kind": "read",
+              "memory": "notes"
+            },
+            "why": "",
+            "functions": ["notes::get"]
+          },
+          {
+            "file": "src/main.rs",
+            "line": 69,
+            "lines": [65, 69],
+            "text": "Write<Notes>",
+            "effect": {
+              "kind": "write",
+              "memory": "notes"
+            },
+            "why": "",
+            "functions": ["notes::save"]
+          },
+          {
+            "file": "src/main.rs",
+            "line": 88,
+            "lines": [84, 88],
+            "text": "Delete<Notes>",
+            "effect": {
+              "kind": "delete",
+              "memory": "notes"
+            },
+            "why": "",
+            "functions": ["notes::delete"]
+          },
+          {
+            "file": "src/main.rs",
+            "line": 161,
+            "lines": [159, 162],
+            "text": "Get<Feed>",
+            "effect": {
+              "kind": "get",
+              "env": "FEED_URL"
+            },
+            "why": "",
+            "functions": ["notes::pull"]
+          },
+          {
+            "file": "src/main.rs",
+            "line": 174,
+            "lines": [173, 175],
+            "text": "Write<Pulled>",
+            "effect": {
+              "kind": "write",
+              "file": "/work/pulled.txt"
+            },
+            "why": "",
+            "functions": ["notes::pull"]
+          }
+        ],
+        "functions": {
+          "notes::delete": [
+            ["src/fx.rs", 90, 92],
+            ["src/main.rs", 83, 95],
+            ["src/main.rs", 123, 124]
+          ],
+          "notes::get": [
+            ["src/fx.rs", 90, 92],
+            ["src/main.rs", 41, 53],
+            ["src/main.rs", 106, 107]
+          ],
+          "notes::pull": [
+            ["src/fx.rs", 90, 92],
+            ["src/main.rs", 129, 130],
+            ["src/main.rs", 157, 180]
+          ],
+          "notes::save": [
+            ["src/fx.rs", 90, 92],
+            ["src/main.rs", 55, 74],
+            ["src/main.rs", 115, 117],
+            ["src/main.rs", 201, 206]
+          ]
+        },
+        "observers": [],
+        "private": [],
+        "laws": {
+          "notes::save": ["idempotent"]
+        }
+      }
+    },
+    "stock": {
+      "env": {
+        "III_CONFIG_NAME": "stock"
+      },
+      "config": {
+        "supplier": {
+          "url": "https://api.supplier.example"
+        }
+      },
+      "scan": {
+        "calls": [
+          {
+            "file": "main.go",
+            "line": 62,
+            "target": "stock::on-reserved",
+            "how": "fixed text",
+            "text": "\"stock::on-reserved\"",
+            "functions": ["stock::reserve"]
+          },
+          {
+            "file": "main.go",
+            "line": 103,
+            "target": "configuration::get",
+            "how": "fixed text",
+            "text": "\"configuration::get\"",
+            "functions": ["start"]
+          }
+        ],
+        "types": [
+          {
+            "file": "main.go",
+            "line": 58,
+            "lines": [58, 58],
+            "text": "fx.Write[Stock]",
+            "effect": {
+              "kind": "write",
+              "memory": "stock"
+            },
+            "why": "",
+            "functions": ["stock::reserve"]
+          },
+          {
+            "file": "main.go",
+            "line": 71,
+            "lines": [71, 71],
+            "text": "fx.Read[Stock]",
+            "effect": {
+              "kind": "read",
+              "memory": "stock"
+            },
+            "why": "",
+            "functions": ["stock::on-reserved"]
+          },
+          {
+            "file": "main.go",
+            "line": 113,
+            "lines": [113, 113],
+            "text": "fx.Post[Supplier]",
+            "effect": {
+              "kind": "post",
+              "config": "supplier.url"
+            },
+            "why": "",
+            "functions": ["stock::refill"]
+          }
+        ],
+        "functions": {
+          "stock::on-reserved": [
+            ["main.go", 70, 72]
+          ],
+          "stock::refill": [
+            ["main.go", 83, 83],
+            ["main.go", 111, 120]
+          ],
+          "stock::reserve": [
+            ["main.go", 42, 66]
+          ]
+        },
+        "observers": [],
+        "private": ["stock::on-reserved"],
+        "laws": {
+          "stock::reserve": ["commutative"]
+        }
+      }
+    },
+    "audit": {
+      "env": {
+        "III_CONFIG_NAME": "audit"
+      },
+      "config": {
+        "log_service": {
+          "url": "https://logs.audit.example"
+        }
+      },
+      "scan": {
+        "calls": [
+          {
+            "file": "worker.py",
+            "line": 58,
+            "target": "configuration::get",
+            "how": "fixed text",
+            "text": "\"configuration::get\"",
+            "functions": ["start"]
+          }
+        ],
+        "types": [
+          {
+            "file": "worker.py",
+            "line": 32,
+            "lines": [32, 33],
+            "text": "Write[AuditLog]",
+            "effect": {
+              "kind": "write",
+              "file": "/work/audit.log"
+            },
+            "why": "",
+            "functions": ["audit::log"]
+          },
+          {
+            "file": "worker.py",
+            "line": 38,
+            "lines": [38, 39],
+            "text": "Write[AuditLog]",
+            "effect": {
+              "kind": "write",
+              "file": "/work/audit.log"
+            },
+            "why": "",
+            "functions": ["audit::record"]
+          },
+          {
+            "file": "worker.py",
+            "line": 66,
+            "lines": [66, 67],
+            "text": "Post[LogService]",
+            "effect": {
+              "kind": "post",
+              "config": "log_service.url"
+            },
+            "why": "",
+            "functions": ["audit::ship"]
+          }
+        ],
+        "functions": {
+          "audit::log": [
+            ["worker.py", 28, 34],
+            ["worker.py", 43, 43]
+          ],
+          "audit::record": [
+            ["worker.py", 37, 40],
+            ["worker.py", 44, 44]
+          ],
+          "audit::ship": [
+            ["worker.py", 63, 67],
+            ["worker.py", 70, 70]
+          ]
+        },
+        "observers": [
+          {
+            "file": "worker.py",
+            "line": 47,
+            "source": "notes::save",
+            "target": "audit::record",
+            "args": "",
+            "functions": ["start"]
+          },
+          {
+            "file": "worker.py",
+            "line": 49,
+            "source": "stock::on-reserved",
+            "target": "audit::record",
+            "args": "",
+            "functions": ["start"]
+          }
+        ],
+        "private": [],
+        "laws": {}
+      }
+    }
+  }
+}

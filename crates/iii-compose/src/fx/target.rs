@@ -1,0 +1,1822 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The inputs of `fx::check`: the worker folder, its `iii.worker.yaml`, its
+//! compose entry and the workers that run with it, and its `cases.json`. A
+//! port of `load_project`, `describe`, `bindings_of` and `cases_of` of the
+//! demo. Nothing here builds, starts or downloads a worker; see
+//! [`fetch_package`] for the one download.
+//!
+//! ```text
+//! path ─► worker_folder ─► compose entry? ─┬─ yes: load_project (target + needs + dependents)
+//!                                          └─ no:  the target alone
+//!      ─► read_cases ─► Target ─► interfaces ─► reads (scan) ─► plan
+//! ```
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use iii_fx_coverage::Tool;
+use iii_fx_scan::Bindings;
+use indexmap::IndexMap;
+use regex::Regex;
+
+use super::error::FxError;
+use super::json::{Json, Obj, py_str};
+use super::list::client_problems;
+use super::mocks::{Destination, Kind, check_mock, destinations};
+use super::places::{Given, yaml_to_json};
+use super::run::{Case, Plan, Read};
+use crate::config::{ComposeFile, Container, WorkerSource};
+use crate::registry::{Payload, Platform};
+
+pub use crate::manifest::MANIFEST_FILE;
+
+pub const CASES_FILE: &str = "cases.json";
+pub const INTERFACE_FILE: &str = "interface.json";
+
+/// The image of a binary: a Linux with glibc, and no more.
+pub const BINARY_IMAGE: &str = "node";
+
+/// The image of each source language.
+const IMAGES: [(&str, &str); 3] = [
+    ("javascript", "node"),
+    ("typescript", "node"),
+    ("python", "python"),
+];
+
+/// The install command when the manifest has none, by the file that asks for it.
+const INSTALLS: [(&str, &str); 2] = [
+    ("package.json", "npm install"),
+    ("requirements.txt", "pip install -r requirements.txt"),
+];
+
+/// The languages that have bindings, and the module of the bindings.
+const BINDINGS: [(&str, &str); 4] = [
+    ("typescript", "workers.ts"),
+    ("rust", "src/workers.rs"),
+    ("python", "workers.py"),
+    ("go", "workers/workers.go"),
+];
+
+const RUST_KEYWORDS: [&str; 39] = [
+    "as", "async", "await", "box", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+    "mut", "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "yield",
+];
+
+/// `keyword.kwlist` of Python 3.13.
+const PYTHON_KEYWORDS: [&str; 35] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+fn bad(message: impl Into<String>) -> FxError {
+    FxError::bad(message)
+}
+
+// ---------------------------------------------------------------------------
+// The folder and the manifest
+// ---------------------------------------------------------------------------
+
+/// The folder that a relative `path` is relative to: the folder of the
+/// daemon's compose file, else the daemon's working folder.
+pub fn base_dir(compose_file: Option<&Path>, working: &Path) -> PathBuf {
+    compose_file
+        .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(working)
+        .to_path_buf()
+}
+
+/// `path` as given, or under `base` when it is relative, with no `.` part. It
+/// reads no file.
+pub fn resolve_path(path: &str, base: &Path) -> PathBuf {
+    crate::config::normalize(&base.join(path))
+}
+
+/// The worker folder of a request: a folder with an `iii.worker.yaml`, as its
+/// canonical path.
+pub fn worker_folder(path: &str, base: &Path) -> Result<PathBuf, FxError> {
+    if path.trim().is_empty() {
+        return Err(bad("`path` is empty. It names the folder of the worker."));
+    }
+    let joined = resolve_path(path, base);
+    let folder = fs::canonicalize(&joined)
+        .ok()
+        .filter(|folder| folder.is_dir())
+        .ok_or_else(|| bad(format!("{} is not a folder.", joined.display())))?;
+    if !folder.join(MANIFEST_FILE).is_file() {
+        return Err(bad(format!("{} has no {MANIFEST_FILE}.", folder.display())));
+    }
+    Ok(folder)
+}
+
+/// What the check reads of an `iii.worker.yaml`. Other keys are not read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkerManifest {
+    pub name: Option<String>,
+    pub language: Option<String>,
+    pub deploy: Option<String>,
+    pub bin: Option<String>,
+    /// `scripts.install`.
+    pub install: Option<String>,
+    /// `scripts.start`.
+    pub start: Option<String>,
+    /// The keys of `dependencies` (or its items, when it is a list).
+    pub dependencies: Vec<String>,
+}
+
+/// The manifest in `folder`, or None when there is none.
+pub fn read_manifest(folder: &Path) -> Result<Option<WorkerManifest>, FxError> {
+    let path = folder.join(MANIFEST_FILE);
+    let Some(value) = manifest_yaml(&path)? else {
+        return Ok(None);
+    };
+    manifest_of(&value, &path).map(Some)
+}
+
+/// The `dependencies` of the manifest in `folder`, and no other key: a worker
+/// out of the run is not checked.
+fn read_dependencies(folder: &Path) -> Result<Vec<String>, FxError> {
+    let path = folder.join(MANIFEST_FILE);
+    let Some(value) = manifest_yaml(&path)? else {
+        return Ok(Vec::new());
+    };
+    let empty = serde_yaml::Mapping::new();
+    dependencies_of(mapping_of(&value, &path, &empty)?, &path)
+}
+
+fn manifest_yaml(path: &Path) -> Result<Option<serde_yaml::Value>, FxError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(bad(format!("cannot read {}: {error}", path.display()))),
+    };
+    serde_yaml::from_str(&text)
+        .map(Some)
+        .map_err(|error| bad(format!("{} is not YAML: {error}", path.display())))
+}
+
+fn mapping_of<'a>(
+    value: &'a serde_yaml::Value,
+    path: &Path,
+    empty: &'a serde_yaml::Mapping,
+) -> Result<&'a serde_yaml::Mapping, FxError> {
+    match value {
+        serde_yaml::Value::Mapping(map) => Ok(map),
+        serde_yaml::Value::Null => Ok(empty),
+        _ => Err(bad(format!("{} must be a mapping.", path.display()))),
+    }
+}
+
+/// The keys of `dependencies` (or its items, when it is a list).
+fn dependencies_of(map: &serde_yaml::Mapping, path: &Path) -> Result<Vec<String>, FxError> {
+    use serde_yaml::Value;
+    let names = |items: &mut dyn Iterator<Item = &Value>| -> Result<Vec<String>, FxError> {
+        items
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    bad(format!(
+                        "each of the `dependencies` in {} must be a name.",
+                        path.display()
+                    ))
+                })
+            })
+            .collect()
+    };
+    match map.get("dependencies") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Mapping(deps)) => names(&mut deps.keys()),
+        Some(Value::Sequence(deps)) => names(&mut deps.iter()),
+        Some(_) => Err(bad(format!(
+            "`dependencies` in {} must be a mapping.",
+            path.display()
+        ))),
+    }
+}
+
+fn manifest_of(value: &serde_yaml::Value, path: &Path) -> Result<WorkerManifest, FxError> {
+    use serde_yaml::Value;
+    let empty = serde_yaml::Mapping::new();
+    let map = mapping_of(value, path, &empty)?;
+    let text = |map: &serde_yaml::Mapping, key: &str| -> Result<Option<String>, FxError> {
+        match map.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(bad(format!(
+                "`{key}` in {} must be a text.",
+                path.display()
+            ))),
+        }
+    };
+    let scripts = match map.get("scripts") {
+        None | Some(Value::Null) => &empty,
+        Some(Value::Mapping(scripts)) => scripts,
+        Some(_) => {
+            return Err(bad(format!(
+                "`scripts` in {} must be a mapping.",
+                path.display()
+            )));
+        }
+    };
+    let dependencies = dependencies_of(map, path)?;
+    Ok(WorkerManifest {
+        name: text(map, "name")?,
+        language: text(map, "language")?,
+        deploy: text(map, "deploy")?,
+        bin: text(map, "bin")?,
+        install: text(scripts, "install")?,
+        start: text(scripts, "start")?,
+        dependencies,
+    })
+}
+
+/// Loads a compose file for the check.
+pub fn load_compose(path: &Path) -> Result<ComposeFile, FxError> {
+    ComposeFile::load(path).map_err(|error| bad(format!("the compose file: {error}")))
+}
+
+/// The key of the compose entry whose `path://` is `folder` (a canonical path).
+pub fn entry_of<'a>(compose: &'a ComposeFile, folder: &Path) -> Result<Option<&'a str>, FxError> {
+    let found: Vec<&str> = compose
+        .containers
+        .iter()
+        .filter(|(_, container)| match &container.worker {
+            WorkerSource::Path { dir, .. } => fs::canonicalize(dir).is_ok_and(|dir| dir == folder),
+            WorkerSource::Package { .. } => false,
+        })
+        .map(|(key, _)| key.as_str())
+        .collect();
+    match found.as_slice() {
+        [] => Ok(None),
+        [key] => Ok(Some(key)),
+        keys => Err(bad(format!(
+            "{} runs {} in {} containers: {}. The check takes a folder of one container.",
+            compose.path.display(),
+            folder.display(),
+            keys.len(),
+            keys.join(", ")
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The workers of the run
+// ---------------------------------------------------------------------------
+
+/// How a worker gets to its VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Run {
+    /// JavaScript, TypeScript or Python source. The VM installs and starts it.
+    /// Its files are the build's ([`super::build::source_files`]).
+    Source {
+        language: String,
+        install: String,
+        start: String,
+    },
+    /// A `deploy: binary` worker whose source the build step builds: Rust with
+    /// a `Cargo.toml`, Go with a `go.mod`.
+    Build {
+        language: String,
+        bin: String,
+        start: String,
+    },
+    /// A `deploy: binary` worker with its binary beside its manifest.
+    Binary { path: PathBuf, start: String },
+    /// A `package://` worker: the Linux build of the registry (see [`fetch_package`]).
+    /// It starts as `./<the name of its binary>`.
+    Package { reference: String, version: String },
+}
+
+impl Run {
+    /// The image of the VM.
+    pub fn image(&self) -> &'static str {
+        match self {
+            Run::Source { language, .. } => image_of(language).unwrap_or(BINARY_IMAGE),
+            _ => BINARY_IMAGE,
+        }
+    }
+
+    /// The language of a worker with source.
+    pub fn language(&self) -> Option<&str> {
+        match self {
+            Run::Source { language, .. } | Run::Build { language, .. } => Some(language),
+            _ => None,
+        }
+    }
+}
+
+fn image_of(language: &str) -> Option<&'static str> {
+    IMAGES
+        .iter()
+        .find(|(name, _)| *name == language)
+        .map(|(_, image)| *image)
+}
+
+/// A worker of the run: the target, a dependency or a dependent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    /// The compose key, or the name of the target that runs alone.
+    pub name: String,
+    /// The folder of a `path://` worker.
+    pub folder: Option<PathBuf>,
+    /// The env from compose: `III_CONFIG_NAME` first, then `environment`.
+    pub environment: IndexMap<String, String>,
+    /// `config_override`, or `{}`.
+    pub config: Json,
+    /// `start_after`, then the `dependencies` of its manifest.
+    pub needs: Vec<String>,
+    pub run: Run,
+    /// The `interface.json` of a `path://` worker that is not the target: it
+    /// goes beside its program, and its SDK reads it.
+    pub interface: Option<PathBuf>,
+}
+
+impl Member {
+    /// What compose gives to the worker.
+    pub fn compose(&self) -> Given {
+        Given {
+            env: Json::Object(
+                self.environment
+                    .iter()
+                    .map(|(key, value)| (key.clone(), Json::from(value.as_str())))
+                    .collect(),
+            ),
+            config: self.config.clone(),
+        }
+    }
+
+    /// The name of the configuration of the worker.
+    pub fn config_name(&self) -> &str {
+        self.environment
+            .get("III_CONFIG_NAME")
+            .map_or(self.name.as_str(), String::as_str)
+    }
+}
+
+fn describe(name: &str, container: &Container, is_target: bool) -> Result<Member, FxError> {
+    let mut environment = IndexMap::new();
+    environment.insert(
+        "III_CONFIG_NAME".to_string(),
+        container
+            .config_name
+            .clone()
+            .unwrap_or_else(|| name.to_string()),
+    );
+    environment.extend(container.environment.clone());
+    let config = container
+        .config_override
+        .as_ref()
+        .map(yaml_to_json)
+        .filter(Json::truthy)
+        .unwrap_or_else(|| Json::Object(Obj::new()));
+    let mut member = Member {
+        name: name.to_string(),
+        folder: None,
+        environment,
+        config,
+        needs: container.start_after.clone(),
+        run: Run::Package {
+            reference: String::new(),
+            version: String::new(),
+        },
+        interface: None,
+    };
+    match &container.worker {
+        WorkerSource::Package { reference } => {
+            member.run = Run::Package {
+                reference: reference.clone(),
+                version: container.version.clone().unwrap_or_else(|| "*".into()),
+            };
+        }
+        WorkerSource::Path { dir, .. } => {
+            let folder = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            let manifest = read_manifest(&folder)?.unwrap_or_default();
+            member.needs.extend(manifest.dependencies.iter().cloned());
+            let interface = folder.join(INTERFACE_FILE);
+            member.interface = (!is_target && interface.is_file()).then_some(interface);
+            member.run = run_of(name, &folder, &manifest, container.scripts.run.as_deref())?;
+            member.folder = Some(folder);
+        }
+    }
+    Ok(member)
+}
+
+/// The target with no compose entry: it runs alone.
+fn alone(name: &str, folder: &Path, manifest: &WorkerManifest) -> Result<Member, FxError> {
+    let mut environment = IndexMap::new();
+    environment.insert("III_CONFIG_NAME".to_string(), name.to_string());
+    Ok(Member {
+        name: name.to_string(),
+        folder: Some(folder.to_path_buf()),
+        environment,
+        config: Json::Object(Obj::new()),
+        needs: Vec::new(),
+        run: run_of(name, folder, manifest, None)?,
+        interface: None,
+    })
+}
+
+/// How a `path://` worker runs. `run`: the compose `scripts.run`.
+fn run_of(
+    name: &str,
+    folder: &Path,
+    manifest: &WorkerManifest,
+    run: Option<&str>,
+) -> Result<Run, FxError> {
+    if manifest.deploy.as_deref() == Some("binary") {
+        let Some(bin) = manifest.bin.clone() else {
+            return Err(bad(format!(
+                "`{name}` is a binary worker (`deploy: binary`), and its manifest has no `bin`."
+            )));
+        };
+        let file_name = Path::new(&bin)
+            .file_name()
+            .map_or_else(|| bin.clone(), |n| n.to_string_lossy().into_owned());
+        let start = run.map_or_else(|| format!("./{file_name}"), str::to_string);
+        let language = manifest.language.clone().unwrap_or_default();
+        let source = match language.as_str() {
+            "rust" => "Cargo.toml",
+            "go" => "go.mod",
+            _ => "",
+        };
+        if !source.is_empty() && folder.join(source).exists() {
+            return Ok(Run::Build {
+                language,
+                bin,
+                start,
+            });
+        }
+        let path =
+            super::build::prebuilt(folder, &bin).map_err(|m| bad(format!("`{name}`: {m}")))?;
+        if !path.is_file() {
+            return Err(bad(format!(
+                "`{name}` is a binary worker, and {} is not there.",
+                path.display()
+            )));
+        }
+        return Ok(Run::Binary { path, start });
+    }
+    let language = manifest.language.clone().unwrap_or_else(|| {
+        if folder.join("package.json").exists() {
+            "javascript".into()
+        } else {
+            "python".into()
+        }
+    });
+    if image_of(&language).is_none() {
+        let names: Vec<&str> = IMAGES.iter().map(|(name, _)| *name).collect();
+        return Err(bad(format!(
+            "`{name}` is source in `{language}`. The check has an image for: {}.",
+            names.join(", ")
+        )));
+    }
+    let install = manifest.install.clone().unwrap_or_else(|| {
+        INSTALLS
+            .iter()
+            .find(|(file, _)| folder.join(file).exists())
+            .map_or_else(String::new, |(_, command)| command.to_string())
+    });
+    let Some(start) = run.map(str::to_string).or_else(|| manifest.start.clone()) else {
+        return Err(bad(format!("`{name}` has no start command.")));
+    };
+    Ok(Run::Source {
+        language,
+        install,
+        start,
+    })
+}
+
+/// The workers that a container needs: its `start_after`, and the
+/// `dependencies` of its manifest. It builds nothing, and reads no other key.
+fn needs_of(container: &Container) -> Result<Vec<String>, FxError> {
+    let mut needs = container.start_after.clone();
+    if let WorkerSource::Path { dir, .. } = &container.worker {
+        needs.extend(read_dependencies(dir)?);
+    }
+    Ok(needs)
+}
+
+/// The target, the workers it needs, and the workers that need it, in the
+/// order of the start. A worker that needs the target starts after it: it can
+/// observe a function of it.
+pub fn load_project(compose: &ComposeFile, target: &str) -> Result<Vec<Member>, FxError> {
+    let containers = &compose.containers;
+    let mut workers: IndexMap<String, Option<Member>> = IndexMap::new();
+
+    fn visit(
+        name: &str,
+        target: &str,
+        compose: &ComposeFile,
+        workers: &mut IndexMap<String, Option<Member>>,
+    ) -> Result<(), FxError> {
+        let Some(container) = compose.containers.get(name) else {
+            return Ok(());
+        };
+        if workers.contains_key(name) {
+            return Ok(());
+        }
+        // Two workers can need each other: one calls, the other observes.
+        workers.insert(name.to_string(), None);
+        let member = describe(name, container, name == target)?;
+        for need in &member.needs {
+            visit(need, target, compose, workers)?;
+        }
+        workers.insert(name.to_string(), Some(member));
+        Ok(())
+    }
+
+    if !containers.contains_key(target) {
+        return Err(bad(format!(
+            "the compose file has no container `{target}`."
+        )));
+    }
+    visit(target, target, compose, &mut workers)?;
+    for (name, container) in containers {
+        if needs_of(container)?.iter().any(|need| need == target) {
+            visit(name, target, compose, &mut workers)?;
+        }
+    }
+
+    // The order of the start is the order of `start_after`.
+    fn place(
+        name: &str,
+        compose: &ComposeFile,
+        workers: &IndexMap<String, Option<Member>>,
+        placing: &mut HashSet<String>,
+        ordered: &mut Vec<String>,
+    ) {
+        if ordered.iter().any(|placed| placed == name)
+            || !workers.contains_key(name)
+            || !placing.insert(name.to_string())
+        {
+            return;
+        }
+        if let Some(container) = compose.containers.get(name) {
+            for before in &container.start_after {
+                place(before, compose, workers, placing, ordered);
+            }
+        }
+        ordered.push(name.to_string());
+    }
+
+    let mut ordered = Vec::new();
+    let mut placing = HashSet::new();
+    for name in workers.keys() {
+        place(name, compose, &workers, &mut placing, &mut ordered);
+    }
+    Ok(ordered
+        .iter()
+        .filter_map(|name| workers.get_mut(name).and_then(Option::take))
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// cases.json
+// ---------------------------------------------------------------------------
+
+/// The `cases.json` of the target.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cases {
+    /// What the file gives to the target: `{"env", "config"}`.
+    pub test: Given,
+    /// In the order of the file. A case with no `payload` is called with `{}`.
+    pub cases: Vec<Case>,
+    /// The destination of each http and tcp mock: one listener each.
+    pub destinations: Vec<(Destination, Kind)>,
+}
+
+/// The `cases.json` in the worker folder.
+pub fn read_cases(folder: &Path, name: &str) -> Result<Cases, FxError> {
+    let path = folder.join(CASES_FILE);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(bad(format!(
+                "`{name}` has no {CASES_FILE} in its folder {}.",
+                folder.display()
+            )));
+        }
+        Err(error) => return Err(bad(format!("cannot read {}: {error}", path.display()))),
+    };
+    let file: Json = serde_json::from_str(&text)
+        .map_err(|error| bad(format!("the {CASES_FILE} of `{name}` is not JSON: {error}")))?;
+    cases_of(&file, name)
+}
+
+/// The cases of a `cases.json`: `{"env": {...}, "config": {...}, "cases": [case]}`,
+/// a case `{"function", "name", "payload", "mocks"}`.
+pub fn cases_of(file: &Json, name: &str) -> Result<Cases, FxError> {
+    let shape = || {
+        bad(format!(
+            "the {CASES_FILE} of `{name}` must be {{\"env\": {{...}}, \"config\": {{...}}, \"cases\": [...]}}."
+        ))
+    };
+    let map = file.as_obj().ok_or_else(shape)?;
+    let list = map
+        .get("cases")
+        .and_then(Json::as_array)
+        .ok_or_else(shape)?;
+    let mut cases = Vec::with_capacity(list.len());
+    for (number, case) in (1..).zip(list) {
+        let Some(case) = case.as_obj() else {
+            return Err(bad(format!("case {number} of `{name}` must be an object.")));
+        };
+        let Some(function) = case.get("function") else {
+            return Err(bad(format!("case {number} of `{name}` has no `function`.")));
+        };
+        let Some(function) = function.as_str() else {
+            return Err(bad(format!(
+                "the `function` of case {number} of `{name}` must be a text."
+            )));
+        };
+        let case_name = match case.get("name") {
+            None => format!("case {number}"),
+            Some(Json::String(text)) => text.clone(),
+            Some(_) => {
+                return Err(bad(format!(
+                    "the `name` of case {number} of `{name}` must be a text."
+                )));
+            }
+        };
+        if case.contains_key("vm_command") {
+            return Err(bad(format!(
+                "case `{case_name}` of `{name}` runs a command in the VM (`vm_command`). \
+                 fx::check does not run such cases yet."
+            )));
+        }
+        let mocks = match case.get("mocks") {
+            None => &[][..],
+            Some(Json::Array(mocks)) => mocks.as_slice(),
+            Some(_) => return Err(bad(format!("case `{case_name}`: `mocks` must be a list."))),
+        };
+        for mock in mocks {
+            check_mock(&case_name, mock)?;
+        }
+        cases.push(Case {
+            function: function.to_string(),
+            name: case_name,
+            payload: case.get("payload").cloned(),
+            mocks: mocks.iter().filter_map(Json::as_obj).cloned().collect(),
+            vm_command: None,
+        });
+    }
+    let config = match map.get("config") {
+        Some(config @ Json::Object(_)) => config.clone(),
+        Some(config) if config.truthy() => {
+            return Err(bad(format!(
+                "the `config` of the {CASES_FILE} of `{name}` must be an object."
+            )));
+        }
+        _ => Json::Object(Obj::new()),
+    };
+    let env = match map.get("env") {
+        Some(Json::Object(env)) => env
+            .iter()
+            .map(|(key, value)| (key.clone(), Json::String(py_str(value))))
+            .collect(),
+        Some(env) if env.truthy() => {
+            return Err(bad(format!(
+                "the `env` of the {CASES_FILE} of `{name}` must be an object."
+            )));
+        }
+        _ => Obj::new(),
+    };
+    let destinations = destinations(&cases)?;
+    Ok(Cases {
+        test: Given {
+            env: Json::Object(env),
+            config,
+        },
+        cases,
+        destinations,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The target
+// ---------------------------------------------------------------------------
+
+/// The worker of the check, with the workers that run with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub name: String,
+    pub folder: PathBuf,
+    /// The compose file whose entry runs the folder. None: the worker runs alone.
+    pub compose: Option<PathBuf>,
+    /// The workers of the run, in the order of the start.
+    pub members: Vec<Member>,
+    /// The place of the target in `members`.
+    at: usize,
+    pub cases: Cases,
+}
+
+/// Reads the target of a request. `path` is relative to `base` (see
+/// [`base_dir`]); `compose` is the compose file that can run the folder.
+pub fn read_target(
+    path: &str,
+    base: &Path,
+    compose: Option<&ComposeFile>,
+) -> Result<Target, FxError> {
+    let folder = worker_folder(path, base)?;
+    let manifest = read_manifest(&folder)?.unwrap_or_default();
+    let entry = match compose {
+        Some(file) => entry_of(file, &folder)?.map(|key| (file, key)),
+        None => None,
+    };
+    let (name, members, compose) = match entry {
+        Some((file, key)) => (
+            key.to_string(),
+            load_project(file, key)?,
+            Some(file.path.clone()),
+        ),
+        None => {
+            let name = manifest.name.clone().unwrap_or_else(|| {
+                folder
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            });
+            let member = alone(&name, &folder, &manifest)?;
+            (name, vec![member], None)
+        }
+    };
+    let at = members
+        .iter()
+        .position(|member| member.name == name)
+        .ok_or_else(|| bad(format!("`{name}` is not in its own run.")))?;
+    let cases = read_cases(&folder, &name)?;
+    Ok(Target {
+        name,
+        folder,
+        compose,
+        members,
+        at,
+        cases,
+    })
+}
+
+impl Target {
+    pub fn target(&self) -> &Member {
+        &self.members[self.at]
+    }
+
+    /// The coverage tool of the target.
+    pub fn tool(&self) -> Option<Tool> {
+        match &self.target().run {
+            Run::Source { language, .. } | Run::Build { language, .. } => {
+                Tool::for_language(language)
+            }
+            _ => None,
+        }
+    }
+
+    /// The `package://` workers of the run: each needs the Linux build of its
+    /// package (see [`fetch_package`]).
+    pub fn packages(&self) -> impl Iterator<Item = &Member> {
+        self.members
+            .iter()
+            .filter(|member| matches!(member.run, Run::Package { .. }))
+    }
+
+    /// The workers that the target needs, once each, in its order.
+    pub fn needed(&self) -> Vec<&Member> {
+        let mut seen = HashSet::new();
+        self.target()
+            .needs
+            .iter()
+            .filter(|need| seen.insert(need.as_str()))
+            .filter_map(|need| self.members.iter().find(|member| &member.name == need))
+            .collect()
+    }
+
+    /// The `interface.json` of each worker that the target needs, by name. A
+    /// `path://` worker has it in its folder; a package beside its binary,
+    /// whose folder `packages` gives by name. A worker with none is skipped.
+    pub fn interfaces(
+        &self,
+        packages: &HashMap<String, PathBuf>,
+    ) -> Result<IndexMap<String, Obj>, FxError> {
+        let mut out = IndexMap::new();
+        for member in self.needed() {
+            let file = match &member.folder {
+                Some(folder) => folder.join(INTERFACE_FILE),
+                None => match packages.get(&member.name) {
+                    Some(folder) => folder.join(INTERFACE_FILE),
+                    None => continue,
+                },
+            };
+            let text = match fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(bad(format!("cannot read {}: {error}", file.display())));
+                }
+            };
+            let interface = serde_json::from_str::<Json>(&text)
+                .ok()
+                .and_then(|value| value.as_obj().cloned())
+                .ok_or_else(|| bad(format!("{} is not a JSON object.", file.display())))?;
+            out.insert(member.name.clone(), interface);
+        }
+        Ok(out)
+    }
+
+    /// The language of the bindings of the target, or None.
+    fn bindings_language(&self) -> Option<&'static str> {
+        let language = self.target().run.language()?;
+        BINDINGS
+            .iter()
+            .find(|(name, _)| *name == language)
+            .map(|(name, _)| *name)
+    }
+
+    /// The bindings of the target: a call such as `notes.save(...)` is a call
+    /// to `notes::save`. Empty for a language with no bindings.
+    pub fn bindings(&self, interfaces: &IndexMap<String, Obj>) -> Bindings {
+        let Some(language) = self.bindings_language() else {
+            return Bindings::new();
+        };
+        let mut out = Bindings::new();
+        let entries = interfaces
+            .values()
+            .filter_map(|interface| interface.get("functions").and_then(Json::as_array))
+            .flatten()
+            .filter_map(Json::as_obj);
+        for entry in entries {
+            if entry.get("private").is_some_and(Json::truthy) {
+                continue;
+            }
+            if let Some(id) = entry.get("id").and_then(Json::as_str) {
+                out.insert(binding_names(id, language), id.to_string());
+            }
+        }
+        out
+    }
+
+    /// The scan of each `path://` worker of the run, in the order of the start.
+    /// The target is scanned with its bindings and gets the place of its test.
+    pub fn reads(&self, interfaces: &IndexMap<String, Obj>) -> Result<Vec<Read>, FxError> {
+        let bindings = self.bindings(interfaces);
+        let mut out = Vec::new();
+        for (index, member) in self.members.iter().enumerate() {
+            let Some(folder) = &member.folder else {
+                continue;
+            };
+            let is_target = index == self.at;
+            let scan = iii_fx_scan::scan(folder, is_target.then_some(&bindings))
+                .map_err(|error| bad(format!("the scan of `{}`: {error:#}", member.name)))?;
+            out.push(Read {
+                name: member.name.clone(),
+                scan,
+                compose: member.compose(),
+                test: if is_target {
+                    self.cases.test.clone()
+                } else {
+                    Given::default()
+                },
+            });
+        }
+        Ok(out)
+    }
+
+    /// The plan of the check, with the source of the target and the problems
+    /// of the client module of its bindings.
+    pub fn plan(
+        &self,
+        reads: &[Read],
+        interfaces: &IndexMap<String, Obj>,
+    ) -> Result<Plan, FxError> {
+        let mut plan = Plan::new(
+            &self.name,
+            self.tool(),
+            self.cases.cases.clone(),
+            reads,
+            interfaces,
+        );
+        plan.source = Some(source_of(&self.folder)?);
+        if let Some(language) = self.bindings_language() {
+            let module = BINDINGS
+                .iter()
+                .find(|(name, _)| *name == language)
+                .map_or("", |(_, module)| *module);
+            if self.folder.join(module).exists() {
+                plan.problems = client_problems(&self.folder, language);
+            }
+        }
+        Ok(plan)
+    }
+}
+
+/// The files that the scan reads, each with its hash, in the order of their
+/// paths as Python sorts them (`a/b.rs` before `a.rs`), as scan.py gives them.
+pub fn source_of(folder: &Path) -> Result<Obj, FxError> {
+    let files = iii_fx_scan::source_files(folder)
+        .map_err(|error| bad(format!("the source of {}: {error:#}", folder.display())))?;
+    Ok(files
+        .into_iter()
+        .map(|(name, digest)| (name, Json::String(digest)))
+        .collect())
+}
+
+/// The Linux build of a package worker, for its VM: the path of its binary.
+/// It is in compose's package cache, or the registry gives it.
+pub async fn fetch_package(member: &Member, cache: &Path) -> Result<PathBuf, FxError> {
+    let Run::Package { reference, version } = &member.run else {
+        return Err(bad(format!("`{}` is not a package worker.", member.name)));
+    };
+    let installed =
+        crate::registry::install_on(&member.name, reference, version, Platform::Vm, cache)
+            .await
+            .map_err(|error| FxError::BuildFailed {
+                message: format!("the Linux build of `{}`: {error}", member.name),
+                log: None,
+                tail: String::new(),
+            })?;
+    match installed.payload {
+        Payload::Binary(binary) => Ok(binary),
+        Payload::Bundle(_) => Err(bad(format!(
+            "`{}` is a bundle package. fx::check runs binary packages only.",
+            member.name
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The names of the bindings
+// ---------------------------------------------------------------------------
+
+static NOT_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\W+").expect("a valid regex"));
+static CAMEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[-_]+(\w)").expect("a valid regex"));
+static PARTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\W+|_").expect("a valid regex"));
+
+/// The names of a binding in a language: `notes::save-all` is
+/// `notes.saveAll` in TypeScript.
+pub fn binding_names(function_id: &str, language: &str) -> Vec<String> {
+    function_id
+        .split("::")
+        .map(|part| match language {
+            "typescript" => CAMEL
+                .replace_all(part, |caps: &regex::Captures| caps[1].to_uppercase())
+                .into_owned(),
+            "rust" => snake(part, &RUST_KEYWORDS),
+            "python" => snake(part, &PYTHON_KEYWORDS),
+            _ => pascal(part),
+        })
+        .collect()
+}
+
+/// A name of JSON as a Rust or a Python name: `claim-namespace` is
+/// `claim_namespace`, and `type` is `type_`.
+fn snake(text: &str, keywords: &[&str]) -> String {
+    let name = NOT_WORD.replace_all(text, "_");
+    let mut name = name.trim_matches('_').to_lowercase();
+    if name.is_empty() {
+        name = "value".into();
+    }
+    if name.chars().next().is_some_and(char::is_numeric) {
+        name.insert(0, '_');
+    }
+    if keywords.contains(&name.as_str()) {
+        name.push('_');
+    }
+    name
+}
+
+fn pascal(text: &str) -> String {
+    PARTS
+        .split(text)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::Digest;
+
+    struct Tree {
+        root: tempfile::TempDir,
+    }
+
+    impl Tree {
+        fn new() -> Self {
+            Tree {
+                root: tempfile::tempdir().expect("a temp folder"),
+            }
+        }
+
+        fn path(&self, relative: &str) -> PathBuf {
+            fs::canonicalize(self.root.path())
+                .expect("canonical")
+                .join(relative)
+        }
+
+        fn write(&self, relative: &str, text: &str) -> &Self {
+            let path = self.path(relative);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            fs::write(path, text).expect("write");
+            self
+        }
+
+        fn compose(&self, text: &str) -> ComposeFile {
+            self.write("worker-compose.yaml", text);
+            ComposeFile::load(self.path("worker-compose.yaml")).expect("a compose file")
+        }
+    }
+
+    fn json(text: &str) -> Json {
+        serde_json::from_str(text).expect("JSON")
+    }
+
+    fn refused<T: std::fmt::Debug>(result: Result<T, FxError>) -> String {
+        match result {
+            Err(FxError::BadRequest(message)) => message,
+            other => panic!("expected FX_BAD_REQUEST, got {other:?}"),
+        }
+    }
+
+    const NODE: &str = "language: typescript\nscripts:\n  start: node worker.ts\n";
+    const CASES: &str = r#"{"cases": [{"function": "w::f", "payload": {}}]}"#;
+
+    // ---- the folder
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_is_under_the_base() {
+        assert_eq!(
+            resolve_path("./state", Path::new("/p/."))
+                .display()
+                .to_string(),
+            "/p/state"
+        );
+        assert_eq!(
+            resolve_path("/w/state", Path::new("/p")),
+            PathBuf::from("/w/state")
+        );
+        // The folder of the daemon's compose file, else its working folder.
+        assert_eq!(
+            base_dir(Some(Path::new("/p/worker-compose.yaml")), Path::new("/cwd")),
+            PathBuf::from("/p")
+        );
+        assert_eq!(base_dir(None, Path::new("/cwd")), PathBuf::from("/cwd"));
+        assert_eq!(
+            base_dir(Some(Path::new("worker-compose.yaml")), Path::new("/cwd")),
+            PathBuf::from("/cwd")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_must_hold_a_manifest() {
+        let tree = Tree::new();
+        tree.write("w/iii.worker.yaml", NODE).write("x/file", "");
+        let base = tree.path("");
+        assert_eq!(worker_folder("w", &base).expect("a folder"), tree.path("w"));
+        assert_eq!(
+            worker_folder("./x/../w/", &base).expect("a folder"),
+            tree.path("w")
+        );
+        assert_eq!(
+            refused(worker_folder(" ", &base)),
+            "`path` is empty. It names the folder of the worker."
+        );
+        assert!(refused(worker_folder("nope", &base)).ends_with("/nope is not a folder."));
+        assert_eq!(
+            refused(worker_folder("./nothing", &tree.path("w/."))),
+            format!("{}/nothing is not a folder.", tree.path("w").display())
+        );
+        assert!(refused(worker_folder("x/file", &base)).ends_with("/x/file is not a folder."));
+        assert_eq!(
+            refused(worker_folder("x", &base)),
+            format!("{} has no iii.worker.yaml.", tree.path("x").display())
+        );
+    }
+
+    #[test]
+    fn the_manifest_gives_what_the_check_reads() {
+        let tree = Tree::new();
+        tree.write(
+            "w/iii.worker.yaml",
+            "iii: v1\nname: state\nlanguage: rust\ndeploy: binary\nbin: state\nconfig:\n  a: 1\n\
+             scripts:\n  install: make\n  start: ./state\ndependencies:\n  configuration: latest\n  http: '1'\n",
+        );
+        assert_eq!(
+            read_manifest(&tree.path("w")).expect("read"),
+            Some(WorkerManifest {
+                name: Some("state".into()),
+                language: Some("rust".into()),
+                deploy: Some("binary".into()),
+                bin: Some("state".into()),
+                install: Some("make".into()),
+                start: Some("./state".into()),
+                dependencies: vec!["configuration".into(), "http".into()],
+            })
+        );
+        tree.write("l/iii.worker.yaml", "dependencies: [a, b]\n");
+        assert_eq!(
+            read_manifest(&tree.path("l"))
+                .expect("read")
+                .map(|m| m.dependencies),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(read_manifest(&tree.path("none")).expect("no file"), None);
+        tree.write("bad/iii.worker.yaml", "bin: [1]\n");
+        assert!(refused(read_manifest(&tree.path("bad"))).starts_with("`bin` in "));
+    }
+
+    // ---- how a worker runs
+
+    #[test]
+    fn a_source_worker_runs_with_the_install_and_start_it_has() {
+        let tree = Tree::new();
+        tree.write("w/iii.worker.yaml", "scripts:\n  start: node worker.js\n")
+            .write("w/package.json", "{}")
+            .write("w/worker.js", "");
+        let folder = tree.path("w");
+        let run = run_of(
+            "w",
+            &folder,
+            &read_manifest(&folder).unwrap().unwrap(),
+            None,
+        )
+        .unwrap();
+        // Its files are the build's (`build::source_files`).
+        assert_eq!(
+            run,
+            Run::Source {
+                language: "javascript".into(),
+                install: "npm install".into(),
+                start: "node worker.js".into(),
+            }
+        );
+        assert_eq!(run.image(), "node");
+        // The compose `run` wins over the manifest's start.
+        let run = run_of(
+            "w",
+            &folder,
+            &read_manifest(&folder).unwrap().unwrap(),
+            Some("node other.js"),
+        )
+        .unwrap();
+        assert!(matches!(run, Run::Source { start, .. } if start == "node other.js"));
+    }
+
+    #[test]
+    fn a_python_worker_and_the_refusals_of_describe() {
+        let tree = Tree::new();
+        tree.write("py/requirements.txt", "")
+            .write("py/worker.py", "");
+        let manifest = WorkerManifest {
+            start: Some("python worker.py".into()),
+            ..WorkerManifest::default()
+        };
+        let run = run_of("py", &tree.path("py"), &manifest, None).unwrap();
+        assert!(
+            matches!(&run, Run::Source { language, install, .. }
+                if language == "python" && install == "pip install -r requirements.txt"),
+            "{run:?}"
+        );
+        assert_eq!(run.image(), "python");
+        assert_eq!(
+            refused(run_of(
+                "py",
+                &tree.path("py"),
+                &WorkerManifest::default(),
+                None
+            )),
+            "`py` has no start command."
+        );
+        let ruby = WorkerManifest {
+            language: Some("ruby".into()),
+            start: Some("ruby w.rb".into()),
+            ..WorkerManifest::default()
+        };
+        assert_eq!(
+            refused(run_of("rb", &tree.path("py"), &ruby, None)),
+            "`rb` is source in `ruby`. The check has an image for: javascript, typescript, python."
+        );
+    }
+
+    #[test]
+    fn a_binary_worker_is_built_from_its_source_or_found_beside_its_manifest() {
+        let tree = Tree::new();
+        tree.write("rs/Cargo.toml", "")
+            .write("go/go.mod", "")
+            .write("bin/bin/tool", "");
+        let binary = |language: &str| WorkerManifest {
+            language: Some(language.into()),
+            deploy: Some("binary".into()),
+            bin: Some("bin/tool".into()),
+            ..WorkerManifest::default()
+        };
+        assert_eq!(
+            run_of("rs", &tree.path("rs"), &binary("rust"), None).unwrap(),
+            Run::Build {
+                language: "rust".into(),
+                bin: "bin/tool".into(),
+                start: "./tool".into()
+            }
+        );
+        assert!(matches!(
+            run_of("go", &tree.path("go"), &binary("go"), Some("./tool --x")).unwrap(),
+            Run::Build { language, start, .. } if language == "go" && start == "./tool --x"
+        ));
+        assert_eq!(
+            run_of("b", &tree.path("bin"), &binary("rust"), None).unwrap(),
+            Run::Binary {
+                path: tree.path("bin/bin/tool"),
+                start: "./tool".into()
+            }
+        );
+        assert_eq!(
+            refused(run_of("x", &tree.path("go"), &binary("rust"), None)),
+            format!(
+                "`x` is a binary worker, and {} is not there.",
+                tree.path("go/bin/tool").display()
+            )
+        );
+        // The build takes the same path; one out of the folder is refused here too.
+        for bin in ["../tool", "/bin/sh"] {
+            let outside = WorkerManifest {
+                bin: Some(bin.into()),
+                ..binary("rust")
+            };
+            assert_eq!(
+                refused(run_of("b", &tree.path("bin"), &outside, None)),
+                format!("`b`: `bin` `{bin}` is not a path in the folder of the worker.")
+            );
+        }
+        let no_bin = WorkerManifest {
+            deploy: Some("binary".into()),
+            ..WorkerManifest::default()
+        };
+        assert_eq!(
+            refused(run_of("x", &tree.path("rs"), &no_bin, None)),
+            "`x` is a binary worker (`deploy: binary`), and its manifest has no `bin`."
+        );
+    }
+
+    // ---- the project of the demo
+
+    /// The project of the demo (`demo-boundary/project`), with its manifests.
+    fn demo_project(state: &str) -> Tree {
+        let tree = Tree::new();
+        tree.write(
+            "worker-compose.yaml",
+            &format!(
+                "containers:
+  notes:
+    worker: path://./notes
+    start_after: [state]
+    environment:
+      FEED_URL: https://feed.notes.example
+  stock:
+    worker: path://./stock
+    start_after: [notes]
+    config_override:
+      supplier:
+        url: https://api.supplier.example
+  audit:
+    worker: path://./audit
+    start_after: [notes, stock]
+    config_override:
+      log_service:
+        url: https://logs.audit.example
+  state:
+{state}
+  http:
+    worker: package://http
+    version: \"0.23.6\"
+  orders:
+    worker: path://./orders
+    start_after: [notes, audit, stock, state, http]
+    environment:
+      CARRIER_URL: https://api.carrier.example
+"
+            ),
+        )
+        .write(
+            "orders/iii.worker.yaml",
+            "name: orders\nlanguage: typescript\nscripts:\n  install: npm install --omit=dev\n  start: node worker.ts\n\
+             dependencies:\n  notes: latest\n  audit: latest\n  stock: latest\n  state: latest\n  http: latest\n",
+        )
+        .write(
+            "notes/iii.worker.yaml",
+            "name: notes\nlanguage: rust\ndeploy: binary\nbin: notes\ndependencies:\n  audit: latest\n",
+        )
+        .write("notes/Cargo.toml", "")
+        .write(
+            "stock/iii.worker.yaml",
+            "name: stock\nlanguage: go\ndeploy: binary\nbin: stock\ndependencies:\n  audit: latest\n",
+        )
+        .write("stock/go.mod", "")
+        .write(
+            "audit/iii.worker.yaml",
+            "name: audit\nlanguage: python\nscripts:\n  install: pip install -r requirements.txt\n  start: python worker.py\n",
+        )
+        .write(
+            "state/iii.worker.yaml",
+            "name: state\nlanguage: rust\ndeploy: binary\nbin: state\ndependencies:\n  configuration: latest\n",
+        )
+        .write("state/Cargo.toml", "");
+        for worker in ["orders", "notes", "stock", "audit", "state"] {
+            tree.write(&format!("{worker}/cases.json"), CASES);
+        }
+        tree
+    }
+
+    const STATE_PACKAGE: &str = "    worker: package://state\n    version: \"0.22.17\"";
+    const STATE_PATH: &str = "    worker: path://./state";
+
+    /// What the demo gave each worker of the run: the replay fixture of `worker`.
+    fn demo_givens(worker: &str) -> (Vec<(String, Given)>, Given, Vec<String>) {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fx")
+            .join(worker);
+        let read = |file: &str| -> Json {
+            serde_json::from_str(&fs::read_to_string(fixture.join(file)).expect(file)).expect(file)
+        };
+        let project = read("project.json");
+        let others = project
+            .get("workers")
+            .and_then(Json::as_obj)
+            .expect("workers")
+            .iter()
+            .map(|(name, worker)| {
+                let part = |key: &str| worker.get(key).cloned().unwrap_or_default();
+                (
+                    name.clone(),
+                    Given {
+                        env: part("env"),
+                        config: part("config"),
+                    },
+                )
+            })
+            .collect();
+        let observed = read("observed.json");
+        let compose = observed.get("compose").expect("compose");
+        let given = Given {
+            env: compose.get("env").cloned().unwrap_or_default(),
+            config: compose.get("config").cloned().unwrap_or_default(),
+        };
+        let interfaces = project
+            .get("interfaces")
+            .and_then(Json::as_obj)
+            .expect("interfaces")
+            .keys()
+            .cloned()
+            .collect();
+        (others, given, interfaces)
+    }
+
+    #[test]
+    fn the_run_of_each_demo_worker_is_the_one_of_the_demo() {
+        for (worker, state, order) in [
+            (
+                "orders",
+                STATE_PACKAGE,
+                "state notes stock audit http orders",
+            ),
+            (
+                "notes",
+                STATE_PACKAGE,
+                "state notes stock audit http orders",
+            ),
+            (
+                "stock",
+                STATE_PACKAGE,
+                "state notes stock audit http orders",
+            ),
+            (
+                "audit",
+                STATE_PACKAGE,
+                "state notes stock audit http orders",
+            ),
+            ("state", STATE_PATH, "state notes stock audit http orders"),
+        ] {
+            let tree = demo_project(state);
+            let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+            let target = read_target(worker, &compose.base_dir, Some(&compose)).expect(worker);
+            let names: Vec<&str> = target.members.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(names.join(" "), order, "{worker}: the order of the start");
+            let (others, given, interfaces) = demo_givens(worker);
+            // The path:// workers in the order of the scan, the target apart.
+            let read: Vec<(String, Given)> = target
+                .members
+                .iter()
+                .filter(|m| m.folder.is_some() && m.name != worker)
+                .map(|m| (m.name.clone(), m.compose()))
+                .collect();
+            assert_eq!(read, others, "{worker}: the other workers");
+            assert_eq!(
+                target.target().compose(),
+                given,
+                "{worker}: what compose gives"
+            );
+            let needed: Vec<String> = target.needed().iter().map(|m| m.name.clone()).collect();
+            assert_eq!(
+                needed, interfaces,
+                "{worker}: the interfaces of its dependencies"
+            );
+            assert_eq!(target.compose, Some(compose.path.clone()));
+        }
+    }
+
+    #[test]
+    fn how_each_demo_worker_runs() {
+        let tree = demo_project(STATE_PACKAGE);
+        let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+        let target = read_target("./orders", &compose.base_dir, Some(&compose)).expect("orders");
+        let run = |name: &str| {
+            target
+                .members
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| (m.run.clone(), m.interface.is_some()))
+                .expect(name)
+        };
+        assert!(matches!(run("notes").0, Run::Build { language, .. } if language == "rust"));
+        assert!(matches!(run("stock").0, Run::Build { language, .. } if language == "go"));
+        assert!(matches!(run("audit").0, Run::Source { language, .. } if language == "python"));
+        assert_eq!(
+            run("state").0,
+            Run::Package {
+                reference: "state".into(),
+                version: "0.22.17".into()
+            }
+        );
+        assert_eq!(
+            target
+                .packages()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["state", "http"]
+        );
+        assert_eq!(target.tool(), Some(Tool::V8));
+        assert_eq!(target.target().config_name(), "orders");
+        // A dependency carries its interface.json, the target does not.
+        tree.write("notes/interface.json", "{}")
+            .write("orders/interface.json", "{}");
+        let target = read_target("./orders", &compose.base_dir, Some(&compose)).expect("orders");
+        let interface = |name: &str| {
+            target
+                .members
+                .iter()
+                .find(|m| m.name == name)
+                .and_then(|m| m.interface.clone())
+        };
+        assert_eq!(interface("notes"), Some(tree.path("notes/interface.json")));
+        assert_eq!(interface("orders"), None);
+    }
+
+    #[test]
+    fn a_folder_with_no_compose_entry_runs_alone() {
+        let tree = demo_project(STATE_PACKAGE);
+        tree.write("solo/iii.worker.yaml", &format!("name: solo\n{NODE}"))
+            .write("solo/cases.json", CASES);
+        let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+        for compose in [Some(&compose), None] {
+            let target = read_target("solo", &tree.path(""), compose).expect("solo");
+            assert_eq!(target.name, "solo");
+            assert_eq!(target.compose, None);
+            assert_eq!(target.members.len(), 1);
+            assert_eq!(
+                target.target().compose(),
+                Given {
+                    env: json(r#"{"III_CONFIG_NAME": "solo"}"#),
+                    config: json("{}"),
+                }
+            );
+        }
+        // No name in the manifest: the name of the folder.
+        tree.write("anon/iii.worker.yaml", NODE)
+            .write("anon/cases.json", CASES);
+        assert_eq!(
+            read_target("anon", &tree.path(""), None)
+                .expect("anon")
+                .name,
+            "anon"
+        );
+    }
+
+    #[test]
+    fn the_compose_entry_gives_its_config_name_and_one_folder_has_one_entry() {
+        let tree = Tree::new();
+        tree.write("w/iii.worker.yaml", NODE)
+            .write("w/cases.json", CASES);
+        let compose = tree.compose(
+            "containers:\n  api:\n    worker: path://./w\n    config_name: api-config\n    \
+             environment:\n      Z: '1'\n      A: '2'\n",
+        );
+        let target = read_target(
+            tree.path("w").to_str().expect("text"),
+            Path::new("/elsewhere"),
+            Some(&compose),
+        )
+        .expect("api");
+        assert_eq!(target.name, "api");
+        assert_eq!(target.target().config_name(), "api-config");
+        assert_eq!(
+            target.target().environment.keys().collect::<Vec<_>>(),
+            vec!["III_CONFIG_NAME", "A", "Z"]
+        );
+        let compose = tree
+            .compose("containers:\n  a:\n    worker: path://./w\n  b:\n    worker: path://w/\n");
+        let message = refused(read_target("w", &tree.path(""), Some(&compose)));
+        assert!(
+            message
+                .ends_with("w in 2 containers: a, b. The check takes a folder of one container."),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn interfaces_of_the_dependencies_and_of_a_package() {
+        let tree = demo_project(STATE_PACKAGE);
+        tree.write(
+            "notes/interface.json",
+            r#"{"worker": "notes", "functions": []}"#,
+        )
+        .write(
+            "pkg/state/interface.json",
+            r#"{"worker": "state", "functions": []}"#,
+        )
+        .write("audit/interface.json", "[]");
+        let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+        let target = read_target("orders", &compose.base_dir, Some(&compose)).expect("orders");
+        assert_eq!(
+            refused(target.interfaces(&HashMap::new())),
+            format!(
+                "{} is not a JSON object.",
+                tree.path("audit/interface.json").display()
+            )
+        );
+        tree.write(
+            "audit/interface.json",
+            r#"{"worker": "audit", "functions": []}"#,
+        );
+        let packages = HashMap::from([("state".to_string(), tree.path("pkg/state"))]);
+        let found = target.interfaces(&packages).expect("interfaces");
+        // In the order of its needs; stock and http have none.
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            vec!["notes", "audit", "state"]
+        );
+    }
+
+    // ---- cases.json
+
+    fn cases(text: &str) -> Result<Cases, FxError> {
+        cases_of(&json(text), "w")
+    }
+
+    #[test]
+    fn cases_have_the_defaults_of_the_demo() {
+        let read = cases(
+            r#"{"env": {"URL": "http://a.mock:8080", "N": 3, "ON": true, "F": 1.0, "X": null},
+                "config": {"a": {"b": 1}},
+                "cases": [{"function": "w::f"}, {"function": "w::g", "name": "named", "payload": {"x": 1},
+                           "mocks": [{"type": "http", "host": "A.mock", "port": 8080}]}]}"#,
+        )
+        .expect("cases");
+        assert_eq!(
+            read.test,
+            Given {
+                // Each value as Python's `str()` writes it.
+                env: json(
+                    r#"{"URL": "http://a.mock:8080", "N": "3", "ON": "True", "F": "1.0", "X": "None"}"#
+                ),
+                config: json(r#"{"a": {"b": 1}}"#),
+            }
+        );
+        assert_eq!(read.cases[0].name, "case 1");
+        assert_eq!(read.cases[0].payload, None);
+        assert!(read.cases[0].mocks.is_empty());
+        assert_eq!(read.cases[1].name, "named");
+        assert_eq!(read.cases[1].payload, Some(json(r#"{"x": 1}"#)));
+        assert_eq!(
+            read.destinations,
+            vec![(
+                Destination {
+                    host: "a.mock".into(),
+                    port: 8080
+                },
+                Kind::Http
+            )]
+        );
+        let empty = cases(r#"{"cases": [], "env": null, "config": []}"#).expect("empty");
+        assert_eq!(
+            empty.test,
+            Given {
+                env: json("{}"),
+                config: json("{}")
+            }
+        );
+    }
+
+    #[test]
+    fn each_refusal_of_cases_json() {
+        let shape =
+            r#"the cases.json of `w` must be {"env": {...}, "config": {...}, "cases": [...]}."#;
+        for (text, why) in [
+            ("[]", shape),
+            (r#"{"cases": {}}"#, shape),
+            (r#"{"env": {}}"#, shape),
+            (r#"{"cases": [1]}"#, "case 1 of `w` must be an object."),
+            (
+                r#"{"cases": [{"function": "a"}, {"name": "x"}]}"#,
+                "case 2 of `w` has no `function`.",
+            ),
+            (
+                r#"{"cases": [{"function": 1}]}"#,
+                "the `function` of case 1 of `w` must be a text.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "name": 2}]}"#,
+                "the `name` of case 1 of `w` must be a text.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "name": "ping", "vm_command": ["curl", "x"]}]}"#,
+                "case `ping` of `w` runs a command in the VM (`vm_command`). fx::check does not run such cases yet.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "mocks": {}}]}"#,
+                "case `case 1`: `mocks` must be a list.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "mocks": [{"type": "smtp"}]}]}"#,
+                "case `case 1`: a mock has the type `smtp`. The types are: http, tcp, function, file.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "mocks": [{"type": "tcp", "port": 1}]}]}"#,
+                "case `case 1`: a `tcp` mock has no `host`.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "mocks": [{"type": "tcp", "host": "h", "port": 1}]},
+                              {"function": "a", "mocks": [{"type": "http", "host": "H", "port": 1}]}]}"#,
+                "h:1 has an http mock and a tcp mock. A destination has one type.",
+            ),
+            (
+                r#"{"cases": [], "config": "x"}"#,
+                "the `config` of the cases.json of `w` must be an object.",
+            ),
+            (
+                r#"{"cases": [], "env": ["A"]}"#,
+                "the `env` of the cases.json of `w` must be an object.",
+            ),
+        ] {
+            assert_eq!(refused(cases(text)), why, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_broken_cases_json_is_refused() {
+        let tree = Tree::new();
+        tree.write("w/iii.worker.yaml", NODE);
+        assert_eq!(
+            refused(read_target("w", &tree.path(""), None)),
+            format!(
+                "`w` has no cases.json in its folder {}.",
+                tree.path("w").display()
+            )
+        );
+        tree.write("w/cases.json", "{");
+        assert!(
+            refused(read_cases(&tree.path("w"), "w"))
+                .starts_with("the cases.json of `w` is not JSON: "),
+        );
+    }
+
+    #[test]
+    fn a_worker_out_of_the_run_is_read_for_its_dependencies_only() {
+        let tree = Tree::new();
+        tree.write("api/iii.worker.yaml", NODE)
+            // Not in the run of `api`: its bad `scripts` is not read.
+            .write(
+                "metrics/iii.worker.yaml",
+                "scripts: [1]\ndependencies: [other]\n",
+            )
+            .write(
+                "user/iii.worker.yaml",
+                &format!("{NODE}dependencies: [api]\n"),
+            );
+        let compose = tree.compose(
+            "containers:\n  api:\n    worker: path://./api\n  metrics:\n    worker: path://./metrics\n",
+        );
+        let names = |members: Vec<Member>| members.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(load_project(&compose, "api").expect("api")),
+            vec!["api"]
+        );
+        // In the run, it is read whole.
+        let compose = tree.compose(
+            "containers:\n  api:\n    worker: path://./api\n  metrics:\n    worker: path://./metrics\n    start_after: [api]\n",
+        );
+        assert!(refused(load_project(&compose, "api")).contains("`scripts` in "));
+        // A dependency that cannot be read leaves the run unknown.
+        tree.write("metrics/iii.worker.yaml", "dependencies: 3\n");
+        let compose = tree.compose(
+            "containers:\n  api:\n    worker: path://./api\n  metrics:\n    worker: path://./metrics\n",
+        );
+        assert!(refused(load_project(&compose, "api")).contains("`dependencies` in "));
+        // A worker that needs the target by its manifest is in the run.
+        let compose = tree.compose(
+            "containers:\n  api:\n    worker: path://./api\n  user:\n    worker: path://./user\n",
+        );
+        assert_eq!(
+            names(load_project(&compose, "api").expect("api")),
+            vec!["api", "user"]
+        );
+    }
+
+    // ---- the source and the bindings
+
+    #[test]
+    fn the_source_is_in_the_order_of_python_paths() {
+        let tree = Tree::new();
+        tree.write("w/src/fx.rs", "fn a() {}\n")
+            .write("w/src/fx/mod.rs", "fn b() {}\n")
+            .write("w/src/fx-x.rs", "fn c() {}\n")
+            .write("w/README.md", "");
+        let source = source_of(&tree.path("w")).expect("source");
+        assert_eq!(
+            source.keys().collect::<Vec<_>>(),
+            vec!["src/fx/mod.rs", "src/fx-x.rs", "src/fx.rs"]
+        );
+        // sha256("fn a() {}\n")
+        let digest = hex::encode(sha2::Sha256::digest(b"fn a() {}\n"));
+        assert_eq!(
+            source["src/fx.rs"],
+            Json::String(format!("sha256:{digest}"))
+        );
+    }
+
+    #[test]
+    fn the_names_of_a_binding_in_each_language() {
+        let names = |id: &str, language: &str| binding_names(id, language).join(".");
+        assert_eq!(names("notes::save-all", "typescript"), "notes.saveAll");
+        assert_eq!(names("a-b::x__y-z", "typescript"), "aB.xYZ");
+        assert_eq!(
+            names("state::claim-namespace", "rust"),
+            "state.claim_namespace"
+        );
+        assert_eq!(names("w::type", "rust"), "w.type_");
+        assert_eq!(names("w::9lives", "rust"), "w._9lives");
+        assert_eq!(names("w::--", "rust"), "w.value");
+        assert_eq!(names("w::class", "python"), "w.class_");
+        assert_eq!(names("w::type", "python"), "w.type");
+        assert_eq!(names("notes::save-all", "go"), "Notes.SaveAll");
+        assert_eq!(names("w::get_by-id", "go"), "W.GetById");
+    }
+
+    #[test]
+    fn the_target_is_scanned_with_its_bindings_and_its_test() {
+        let tree = demo_project(STATE_PACKAGE);
+        tree.write(
+            "notes/interface.json",
+            r#"{"worker": "notes", "functions": [{"id": "notes::save-all"}, {"id": "notes::on-x", "private": true}]}"#,
+        );
+        tree.write(
+            "orders/cases.json",
+            r#"{"env": {"CARRIER_URL": "http://carrier.mock:8080"}, "cases": [{"function": "orders::get"}]}"#,
+        );
+        let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+        let target = read_target("orders", &compose.base_dir, Some(&compose)).expect("orders");
+        let interfaces = target.interfaces(&HashMap::new()).expect("interfaces");
+        assert_eq!(
+            target.bindings(&interfaces),
+            Bindings::from([(
+                vec!["notes".to_string(), "saveAll".to_string()],
+                "notes::save-all".to_string()
+            )])
+        );
+        let reads = target.reads(&interfaces).expect("reads");
+        assert_eq!(
+            reads.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["notes", "stock", "audit", "orders"]
+        );
+        assert_eq!(reads[3].test, target.cases.test);
+        assert_eq!(reads[0].test, Given::default());
+        assert_eq!(reads[0].compose, target.members[1].compose());
+        let plan = target.plan(&reads, &interfaces).expect("plan");
+        assert_eq!(plan.name, "orders");
+        assert_eq!(plan.tool, Some(Tool::V8));
+        assert_eq!(plan.cases.len(), 1);
+        assert!(plan.has_source());
+    }
+}

@@ -304,6 +304,52 @@ fn the_inputs_take_the_engine_stamp_and_refuse_other_keys() {
     assert!(serde_json::from_value::<CallsEventsInput>(json!({ "since": 1 })).is_err());
 }
 
+/// The function mocks of a case of `fx::check` (iii-compose) are an input of
+/// `engine::calls::set`, and the place of the mock that answers leads back to
+/// the case.
+#[test]
+fn the_function_mocks_of_fx_check_are_a_set_input() {
+    use iii_compose::fx::{json::Obj, mocks::FunctionMocks};
+
+    let case: Vec<Obj> = serde_json::from_value(json!([
+        { "type": "file", "path": "/work/a.json" },
+        { "type": "function", "function": "stock::reserve",
+          "request": { "payload": { "sku": "tea" } }, "response": { "result": { "reserved": 2 } } },
+        { "type": "function", "function": "stock::reserve",
+          "response": { "error": { "code": "OUT_OF_STOCK", "message": "no tea" } } },
+        { "type": "function", "function": "a::b", "response": { "error": {} } },
+        { "type": "function", "function": "a::c" },
+    ]))
+    .unwrap();
+    let mocks = FunctionMocks::of(&case);
+    let set: CallsSetInput = serde_json::from_value(mocks.set_request()).expect("a set input");
+    assert_eq!(set.mocks.len(), 4);
+    let record = CallRecord::default();
+    record.start();
+    record.set_mocks(set.mocks);
+
+    let answer = |function_id: &str, payload: Value| {
+        let (index, response) = record.mock_for(function_id, &payload).expect("a mock");
+        (mocks.case_index(index), response)
+    };
+    assert_eq!(
+        answer("stock::reserve", json!({ "sku": "tea", "qty": 2 })),
+        (Some(1), MockResponse::Result(json!({ "reserved": 2 })))
+    );
+    let (place, response) = answer("stock::reserve", json!({ "sku": "mate" }));
+    assert_eq!(place, Some(2));
+    let (_, error) = response.into_parts();
+    assert_eq!(error.map(|e| e.code), Some("OUT_OF_STOCK".to_string()));
+    let (place, response) = answer("a::b", json!(null));
+    assert_eq!(place, Some(3));
+    let (_, error) = response.into_parts();
+    assert_eq!(error.map(|e| e.code), Some("MOCK".to_string()));
+    assert_eq!(
+        answer("a::c", json!({})),
+        (Some(4), MockResponse::Result(Value::Null))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The worker
 // ---------------------------------------------------------------------------

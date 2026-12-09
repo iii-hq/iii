@@ -6,7 +6,6 @@
 
 //! The files of a worker folder that the scan reads.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -195,9 +194,10 @@ pub fn sources(folder: &Path) -> Result<Vec<Source>> {
 }
 
 /// The files of a worker folder that the scan reads, each with its SHA-256:
-/// `{"src/main.rs": "sha256:9f86d0.."}`.
-pub fn source_files(folder: &Path) -> Result<BTreeMap<String, String>> {
-    let mut out = BTreeMap::new();
+/// `("src/main.rs", "sha256:9f86d0..")`, in the order of [`sources`] (by path
+/// parts, as Python sorts them: `src/fx/mod.rs` before `src/fx-x.rs`).
+pub fn source_files(folder: &Path) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
     for src in sources(folder)? {
         let digest = Sha256::digest(&src.code);
         let mut hex = String::with_capacity(7 + 64);
@@ -205,7 +205,7 @@ pub fn source_files(folder: &Path) -> Result<BTreeMap<String, String>> {
         for byte in digest {
             let _ = write!(hex, "{byte:02x}");
         }
-        out.insert(src.name, hex);
+        out.push((src.name, hex));
     }
     Ok(out)
 }

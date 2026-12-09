@@ -1,0 +1,538 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! `fx::check`: the boundary test of a worker. It runs the cases of the worker,
+//! sees what each call did (connections, writes, calls), and checks each thing
+//! against the effect types in the source.
+//!
+//! A port of `check` of the demo `validate.py`, with its output: the list
+//! (`effects.json`) and the `interface.json` of the worker, byte for byte.
+//!
+//! ```text
+//! target  the worker folder, its manifest, its compose entry, its cases
+//! mocks   the listeners of the http and tcp mocks, the function and file mocks
+//! build   the host build of a worker for the Linux of the VM
+//! error   the errors of the check, each with its code
+//! places  the place of a type that names a key (an env, a key of the configuration)
+//! run     the Driver (VMs, or a replay) and the run of the cases
+//! stack   the engine, the sandbox adapter and the client of the check; the records
+//! judge   what a call did, against the types of its function
+//! list    the list of the worker, and its interface
+//! json    an ordered JSON value, and the text of Python's json module
+//! vm      one worker in its VM: upload, install, start, the disk, the coverage
+//! live    the live Driver: the build, the stack and a VM for each worker
+//! report  the progress rows and the end report of the demo
+//! ```
+//!
+//! The function: the request, the folder of the worker (D5), one check of a
+//! folder at a time, the operation of the daemon (D7), and `interface.json`
+//! written only by a check with no ERROR (D1).
+
+pub mod build;
+pub mod error;
+pub mod json;
+pub mod judge;
+pub mod list;
+pub mod live;
+pub mod mocks;
+pub mod places;
+pub mod report;
+pub mod run;
+pub mod stack;
+pub mod target;
+pub mod vm;
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use futures::FutureExt;
+use iii_sdk::{OutputStream, RegisterFunction};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::caller_report::{CallerReport, CallerTerminal, Ending};
+use crate::daemon::Daemon;
+use crate::error::ComposeError;
+use crate::operation::{Operation, OperationStatus};
+use error::FxError;
+use json::{Json, py_str};
+use list::Checked;
+use report::Progress;
+
+/// The id of the function.
+pub const FUNCTION_ID: &str = "fx::check";
+
+/// A check runs VMs and builds: the caller waits up to an hour.
+const TIMEOUT_MS: u64 = 3_600_000;
+
+const DESCRIPTION: &str = "Check the effects of a worker. It builds the worker, runs it and the \
+workers of its compose run, each in its own microVM on an engine of the check, calls each case of \
+its cases.json, and records each connection, disk write and call. A check with no ERROR writes \
+interface.json in the worker folder; one with an ERROR fails with FX_CHECK_FAILED and writes nothing.";
+
+/// The request of `fx::check`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct CheckRequest {
+    /// The worker folder, with its `iii.worker.yaml` and `cases.json`. A relative path is
+    /// relative to the folder of the compose file of the check, else to the daemon's working
+    /// folder.
+    pub path: String,
+    /// The compose file that runs the worker, with its dependencies and dependents. Default: the
+    /// daemon's own file. A relative file is relative to the daemon's working folder. With no
+    /// file, or no entry whose `path://` is the folder, the worker runs alone.
+    pub file: Option<String>,
+    /// The id of the operation, so `compose::cancel` can stop the check.
+    pub operation_id: Option<String>,
+    /// The stream the progress and the report are drawn into.
+    pub stderr: Option<OutputStream>,
+    /// What `iii call` says of its terminal.
+    pub terminal: Option<CallerTerminal>,
+}
+
+/// What `fx::check` answers.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CheckResult {
+    pub worker: String,
+    /// The worker folder, absolute.
+    pub path: PathBuf,
+    /// The `interface.json` that the check wrote.
+    pub interface: PathBuf,
+    /// The new bytes differ from the file before.
+    pub changed: bool,
+    pub functions: Vec<FunctionResult>,
+    /// The lines of the worker and the ones that ran. None for a worker with no source.
+    pub coverage: Option<CoverageResult>,
+    pub warnings: Vec<String>,
+    /// The list of the worker: what the demo wrote to `effects.json`.
+    pub list: Value,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FunctionResult {
+    pub id: String,
+    pub grade: String,
+    pub cases: u64,
+    /// A case ended at a refused connection or a request with no mock.
+    pub stopped: bool,
+    /// The lines of each file that no case ran.
+    pub not_reached: Value,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CoverageResult {
+    pub tool: String,
+    pub lines: u64,
+    pub ran: u64,
+}
+
+/// Where the relative paths of a request start: the daemon's compose file,
+/// and its working folder.
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub compose: Option<PathBuf>,
+    pub working: PathBuf,
+}
+
+/// What runs the check of a folder: the VMs, or a replay in a test.
+pub trait Bench: Send + Sync + 'static {
+    fn check(
+        &self,
+        folder: &Path,
+        compose: Option<&Path>,
+        progress: &Progress,
+    ) -> impl Future<Output = Result<Checked, FxError>> + Send;
+}
+
+/// The check in VMs.
+#[derive(Clone, Debug, Default)]
+pub struct LiveBench(pub live::Settings);
+
+impl Bench for LiveBench {
+    fn check(
+        &self,
+        folder: &Path,
+        compose: Option<&Path>,
+        progress: &Progress,
+    ) -> impl Future<Output = Result<Checked, FxError>> + Send {
+        live::check(folder, compose, &self.0, progress)
+    }
+}
+
+/// The folders that a check runs on now.
+static RUNNING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+/// One check of a folder at a time: the folder is free again on drop.
+struct Running(PathBuf);
+
+impl Running {
+    fn take(folder: &Path) -> Result<Running, FxError> {
+        let mut running = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
+        if !running.insert(folder.to_path_buf()) {
+            return Err(FxError::Busy {
+                path: folder.to_path_buf(),
+            });
+        }
+        Ok(Running(folder.to_path_buf()))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// The check of a request: the folder, the bench, the report, the file.
+pub async fn check_request<B: Bench>(
+    request: &CheckRequest,
+    place: &Place,
+    bench: &B,
+    progress: &Progress,
+) -> Result<CheckResult, FxError> {
+    let compose = match request.file.as_deref().filter(|f| !f.trim().is_empty()) {
+        Some(file) => {
+            let file = target::resolve_path(file, &place.working);
+            if !file.is_file() {
+                return Err(FxError::bad(format!(
+                    "the compose file {} is not there.",
+                    file.display()
+                )));
+            }
+            Some(file)
+        }
+        None => place.compose.clone(),
+    };
+    // As compose loads it: a relative worker path starts at the folder of the
+    // file itself, not of a link to it.
+    let compose = compose.map(|file| std::fs::canonicalize(&file).unwrap_or(file));
+    let base = target::base_dir(compose.as_deref(), &place.working);
+    let folder = target::worker_folder(&request.path, &base)?;
+    let _running = Running::take(&folder)?;
+    let checked = bench.check(&folder, compose.as_deref(), progress).await?;
+    let worker = checked.list.get("worker").map(py_str).unwrap_or_default();
+    progress.lines(
+        &worker,
+        &report::report(&checked.list, &checked.errors, &checked.warnings),
+    );
+    let text = match (checked.failed(), checked.interface_text()) {
+        (false, Some(text)) => text,
+        _ => {
+            return Err(FxError::CheckFailed {
+                errors: checked.errors,
+                warnings: checked.warnings,
+                list: Box::new(checked.list),
+                logs: checked.logs,
+            });
+        }
+    };
+    let file = folder.join(target::INTERFACE_FILE);
+    let changed = write_new(&file, &text)?;
+    Ok(result_of(worker, folder, file, changed, checked))
+}
+
+/// Writes `text` to `file` when it differs from its bytes, through a temp file
+/// in its folder. True when it wrote.
+fn write_new(file: &Path, text: &str) -> Result<bool, FxError> {
+    write_new_with(file, text, |temp, text| std::fs::write(temp, text))
+}
+
+/// [`write_new`] with the write of the temp file given.
+fn write_new_with(
+    file: &Path,
+    text: &str,
+    write: impl FnOnce(&Path, &str) -> std::io::Result<()>,
+) -> Result<bool, FxError> {
+    if std::fs::read(file).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(false);
+    }
+    let failed =
+        |error: std::io::Error| FxError::bad(format!("cannot write {}: {error}", file.display()));
+    let temp = file.with_file_name(format!(".interface.json.{}", uuid::Uuid::new_v4()));
+    // Any write that fails removes its part of a file.
+    let removed = |error| {
+        let _ = std::fs::remove_file(&temp);
+        failed(error)
+    };
+    write(&temp, text).map_err(removed)?;
+    std::fs::rename(&temp, file).map_err(removed)?;
+    Ok(true)
+}
+
+fn number(value: Option<&Json>) -> u64 {
+    value.and_then(Json::as_i64).map_or(0, |n| n.max(0) as u64)
+}
+
+fn result_of(
+    worker: String,
+    path: PathBuf,
+    interface: PathBuf,
+    changed: bool,
+    checked: Checked,
+) -> CheckResult {
+    let functions = checked
+        .list
+        .get("functions")
+        .and_then(Json::as_obj)
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| id.as_str() != iii_fx_scan::START)
+        .filter_map(|(id, data)| {
+            let data = data.as_obj()?;
+            Some(FunctionResult {
+                id: id.clone(),
+                grade: data.get("grade").map(py_str).unwrap_or_default(),
+                cases: number(data.get("cases")),
+                stopped: data.get("stopped").is_some_and(Json::truthy),
+                not_reached: to_value(data.get("not_reached").unwrap_or(&Json::Null)),
+            })
+        })
+        .map(|mut function| {
+            if function.not_reached.is_null() {
+                function.not_reached = json!({});
+            }
+            function
+        })
+        .collect();
+    let coverage = checked
+        .list
+        .get("coverage")
+        .and_then(Json::as_obj)
+        .map(|coverage| {
+            let files = coverage.get("files").and_then(Json::as_obj);
+            let sum = |key: &str| {
+                files
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, file)| file.as_obj())
+                    .map(|file| number(file.get(key)))
+                    .sum()
+            };
+            CoverageResult {
+                tool: coverage.get("tool").map(py_str).unwrap_or_default(),
+                lines: sum("lines"),
+                ran: sum("ran"),
+            }
+        });
+    CheckResult {
+        worker,
+        path,
+        interface,
+        changed,
+        functions,
+        coverage,
+        warnings: checked.warnings,
+        list: to_value(&Json::Object(checked.list)),
+    }
+}
+
+fn to_value(value: &Json) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+// ---------------------------------------------------------------------------
+// The function in the daemon
+// ---------------------------------------------------------------------------
+
+/// Registers `fx::check` on the daemon's engine.
+pub fn register(daemon: &Arc<Daemon>) {
+    let shared = Arc::clone(daemon);
+    let mut registration = RegisterFunction::new_async(move |request: CheckRequest| {
+        let daemon = Arc::clone(&shared);
+        async move { handle(daemon, request).await }
+    })
+    .description(DESCRIPTION)
+    .metadata(json!({ "default_timeout_ms": TIMEOUT_MS, "idempotent": false }));
+    if let Some(schema) =
+        crate::remote::with_progress(crate::remote::schema_for_value::<CheckRequest>())
+    {
+        registration = registration.request_format(schema);
+    }
+    if let Some(schema) = crate::remote::schema_for_value::<CheckResult>() {
+        registration = registration.response_format(schema);
+    }
+    daemon
+        .engine()
+        .client()
+        .register_function(FUNCTION_ID, registration);
+}
+
+/// The compose file of the daemon (D5), unless the request names one.
+async fn place_of(daemon: &Daemon, request: &CheckRequest) -> Result<Place, FxError> {
+    let working = std::env::current_dir()
+        .map_err(|error| FxError::bad(format!("the working folder of the daemon: {error}")))?;
+    if request
+        .file
+        .as_deref()
+        .is_some_and(|f| !f.trim().is_empty())
+    {
+        return Ok(Place {
+            compose: None,
+            working,
+        });
+    }
+    let compose = match daemon.resolve_file(None).await {
+        Ok(file) => Some(target::resolve_path(&file.to_string_lossy(), &working)),
+        Err(ComposeError::NoComposeFileHere { .. }) => None,
+        Err(error) => return Err(FxError::bad(error.to_string())),
+    };
+    Ok(Place { compose, working })
+}
+
+async fn handle(daemon: Arc<Daemon>, mut request: CheckRequest) -> Result<Value, iii_sdk::Error> {
+    let stderr = request.stderr.take();
+    let terminal = request.terminal.take().unwrap_or_default();
+    let operation = match request.operation_id.clone() {
+        Some(id) => daemon
+            .operations
+            .create_with_id(id.clone(), 1)
+            .await
+            .map_err(|_| iii_sdk::Error::Remote {
+                code: "OPERATION_ID_ALREADY_EXISTS".into(),
+                message: format!("compose operation '{id}' already exists"),
+                stacktrace: None,
+            })?,
+        None => daemon.operations.create(1).await,
+    };
+    let events = stderr.is_some().then(|| operation.subscribe());
+    let title = format!("checking the effects of {}", request.path);
+    let place = place_of(&daemon, &request).await;
+    let task = tokio::spawn(run_operation(
+        Arc::clone(&operation),
+        request,
+        place,
+        LiveBench::default(),
+    ));
+    let result = match (stderr, events) {
+        (Some(stderr), Some(events)) => {
+            let mut report = CallerReport::start(stderr, terminal, title).await;
+            report.follow(&operation, events).await;
+            let result = joined(task, &operation).await;
+            report.finish(&ending(&result)).await;
+            result
+        }
+        _ => joined(task, &operation).await,
+    };
+    result
+        .map(|result| serde_json::to_value(result).unwrap_or(Value::Null))
+        .map_err(|error| error.to_remote())
+}
+
+async fn joined(
+    task: tokio::task::JoinHandle<Result<CheckResult, FxError>>,
+    operation: &Operation,
+) -> Result<CheckResult, FxError> {
+    match task.await {
+        Ok(result) => result,
+        Err(error) => {
+            let message = format!("the check stopped: {error}");
+            operation
+                .finish(OperationStatus::Failed, message.clone())
+                .await;
+            Err(FxError::EngineFailed { message, log: None })
+        }
+    }
+}
+
+fn ending(result: &Result<CheckResult, FxError>) -> Ending {
+    match result {
+        Ok(result) if result.changed => Ending::Succeeded(format!(
+            "checked {}: wrote {}",
+            result.worker,
+            result.interface.display()
+        )),
+        Ok(result) => Ending::Succeeded(format!(
+            "checked {}: {} did not change",
+            result.worker,
+            result.interface.display()
+        )),
+        Err(FxError::Cancelled { .. }) => Ending::Cancelled("the check was cancelled".into()),
+        Err(error) => Ending::Failed(format!("the check failed ({})", error.code())),
+    }
+}
+
+/// The check as one operation: `compose::cancel` stops it, and the end of the
+/// operation comes after the last line of its report.
+async fn run_operation<B: Bench>(
+    operation: Arc<Operation>,
+    request: CheckRequest,
+    place: Result<Place, FxError>,
+    bench: B,
+) -> Result<CheckResult, FxError> {
+    let progress = Progress::new(Arc::clone(&operation));
+    let cancelled = cancelled(&operation);
+    let work = async {
+        let place = place?;
+        std::panic::AssertUnwindSafe(check_request(&request, &place, &bench, &progress))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                Err(FxError::EngineFailed {
+                    message: "the check stopped on a panic".into(),
+                    log: None,
+                })
+            })
+    };
+    let result = tokio::select! {
+        result = work => result,
+        () = cancelled => Err(FxError::Cancelled { operation_id: operation.id().to_string() }),
+    };
+    let (status, detail) = match &result {
+        Ok(_) => (OperationStatus::Succeeded, "checked".to_string()),
+        Err(FxError::Cancelled { .. }) => (
+            OperationStatus::Cancelled,
+            "operation cancelled".to_string(),
+        ),
+        Err(error) => (OperationStatus::Failed, error.code().to_string()),
+    };
+    operation.finish(status, detail).await;
+    result
+}
+
+/// Resolves when the operation is cancelled; never when it is not.
+async fn cancelled(operation: &Operation) {
+    let mut cancel = operation.cancellation();
+    if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_leaves_no_temp_file() {
+        let folder = tempfile::tempdir().expect("a temp folder");
+        let file = folder.path().join(target::INTERFACE_FILE);
+        std::fs::write(&file, "old\n").expect("write");
+        // A part of the file is on the disk, then the disk is full.
+        let full = |temp: &Path, text: &str| {
+            std::fs::write(temp, &text[..2])?;
+            Err(std::io::Error::other("no space left on device"))
+        };
+        assert!(write_new_with(&file, "new\n", full).is_err());
+        let names: Vec<_> = std::fs::read_dir(folder.path())
+            .expect("read")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from(target::INTERFACE_FILE)]
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "old\n");
+        // The same bytes: no write at all.
+        assert!(!write_new_with(&file, "old\n", |_, _| unreachable!()).expect("same"));
+        assert!(write_new(&file, "new\n").expect("written"));
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "new\n");
+    }
+}

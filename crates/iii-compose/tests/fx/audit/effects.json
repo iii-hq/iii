@@ -1,0 +1,173 @@
+{
+  "worker": "audit",
+  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run). grade of a function: confirmed (the cases ran each line of it), declared (a line did not run). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran.",
+  "functions": {
+    "start": {
+      "effects": [
+        {
+          "kind": "call",
+          "function": "configuration::get",
+          "type": null,
+          "at": "worker.py:58",
+          "grade": "ran"
+        },
+        {
+          "kind": "unknown",
+          "function": "configuration::get",
+          "by": "configuration::get"
+        },
+        {
+          "kind": "observe",
+          "function": "notes::save",
+          "private": false,
+          "target": "audit::record",
+          "type": null,
+          "at": "worker.py:47",
+          "grade": "ran"
+        },
+        {
+          "kind": "read",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "observing": "notes::save"
+        },
+        {
+          "function": "state::get",
+          "kind": "unknown",
+          "observing": "notes::save"
+        },
+        {
+          "kind": "observe",
+          "function": "stock::on-reserved",
+          "private": true,
+          "target": "audit::record",
+          "type": null,
+          "at": "worker.py:49",
+          "grade": "ran"
+        },
+        {
+          "kind": "read",
+          "memory": "stock",
+          "name": "stock:Stock",
+          "observing": "stock::on-reserved"
+        }
+      ]
+    },
+    "audit::log": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "file": "/work/audit.log",
+          "name": "audit:AuditLog",
+          "type": "Write[AuditLog]",
+          "at": "worker.py:32",
+          "grade": "seen"
+        },
+        {
+          "kind": "call",
+          "function": "notes::get",
+          "type": null,
+          "at": "worker.py:31",
+          "grade": "in code"
+        },
+        {
+          "kind": "read",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "by": "notes::get"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "client.py": "",
+        "worker.py": "29,32-34"
+      },
+      "not_reached": {
+        "worker.py": "30-31"
+      }
+    },
+    "audit::record": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "file": "/work/audit.log",
+          "name": "audit:AuditLog",
+          "type": "Write[AuditLog]",
+          "at": "worker.py:38",
+          "grade": "seen"
+        }
+      ],
+      "cases": 2,
+      "stopped": false,
+      "lines": {
+        "client.py": "",
+        "worker.py": "38-40"
+      }
+    },
+    "audit::ship": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "post",
+          "config": "log_service.url",
+          "host": "logs.audit.example",
+          "port": 443,
+          "name": "audit:log_service.url",
+          "type": "Post[LogService]",
+          "at": "worker.py:66",
+          "grade": "seen"
+        }
+      ],
+      "cases": 1,
+      "stopped": true,
+      "lines": {
+        "client.py": "",
+        "worker.py": "64-67"
+      },
+      "mocks": {
+        "given": 1,
+        "used": 1,
+        "new_lines": {
+          "worker.py": "67"
+        }
+      }
+    }
+  },
+  "coverage": {
+    "tool": "coverage.py",
+    "files": {
+      "client.py": {
+        "lines": 3,
+        "ran": 3,
+        "partly": [],
+        "not_run": []
+      },
+      "worker.py": {
+        "lines": 36,
+        "ran": 33,
+        "partly": [
+          {
+            "line": 29,
+            "code": "if event.get(\"event\") == \"restore\":"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 30,
+            "code": "payload: NotesGetInput = {\"tenant\": event.get(\"tenant\"), \"id\": event.get(\"id\")}"
+          },
+          {
+            "line": 31,
+            "code": "return notes.get(payload)"
+          }
+        ]
+      }
+    }
+  }
+}

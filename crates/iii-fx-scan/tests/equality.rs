@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use iii_fx_scan::{Bindings, scan};
+use iii_fx_scan::{Bindings, Scan, scan};
 use serde_json::Value;
 
 fn fixtures() -> PathBuf {
@@ -44,6 +44,13 @@ fn assert_equal(folder: &Path, bindings: Option<&Bindings>, expected: &Path) {
         wanted_text,
         "the JSON text of {} differs",
         folder.display()
+    );
+    let read: Scan = serde_json::from_str(&wanted_text).expect("the expected JSON as a scan");
+    assert_eq!(
+        read,
+        found,
+        "{} does not read back as the scan",
+        expected.display()
     );
 }
 

@@ -1,0 +1,323 @@
+{
+  "resolved": [
+    {
+      "effect": {
+        "kind": "connect",
+        "config": "adapter.config.redis_url",
+        "default": "redis://localhost:6379",
+        "host": "localhost",
+        "port": 6379
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "call",
+        "function": "configuration::register"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "call",
+        "function": "configuration::get"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "call",
+        "function": "configuration::ensure"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "delete",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "delete",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "delete",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "folder": "data/state",
+        "config": "adapter.config.file_path",
+        "default": "data/state",
+        "test_folder": "/tmp/state"
+      },
+      "why": ""
+    }
+  ],
+  "errors": [],
+  "warnings": [
+    "start: Call<ConfigurationRegister>, src/configuration.rs:100: its line ran, the test did not see it",
+    "start: Call<ConfigurationGet>, src/configuration.rs:99: its line ran, the test did not see it",
+    "start: Call<ConfigurationEnsure>, src/configuration.rs:98: its line ran, the test did not see it",
+    "state::delete: Delete<Entry>, src/functions.rs:603: its line ran, the test did not see it",
+    "state::claim-namespace: Write<Entry>, src/functions.rs:984: its line ran, the test did not see it"
+  ]
+}

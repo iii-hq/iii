@@ -27,6 +27,16 @@ iii-sdk = { workspace = true }
 iii-sandbox-contract = { path = "../iii-sandbox-contract" }
 # The registry client: tokens, authenticated resolve and artefact download.
 iii-registry = { path = "../iii-registry" }
+# fx::check: the scan of the source and the coverage of a call.
+iii-fx-scan = { path = "../iii-fx-scan" }
+iii-fx-coverage = { path = "../iii-fx-coverage" }
+# fx::check: the HTTP mocks answer the worker in the VM from a port of the host.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+base64 = "0.22"
+regex = "1"
 reqwest = { workspace = true }
 url = { workspace = true }
 flate2 = "1"
@@ -42,7 +52,8 @@ futures = "0.3"
 # io-util drains hook pipes while waiting; sync carries a child's exit status to
 # every waiter (stop and the lifecycle both need it).
 # signal: the foreground daemon stops its children on Ctrl-C.
-tokio = { workspace = true, features = ["io-util", "sync", "signal"] }
+# net: the listeners of the fx::check mocks.
+tokio = { workspace = true, features = ["io-util", "sync", "signal", "net"] }
 # Container order is part of the diagnostics contract: validation errors and
 # topological output must be reproducible, which a HashMap cannot promise.
 indexmap = { version = "2", features = ["serde"] }

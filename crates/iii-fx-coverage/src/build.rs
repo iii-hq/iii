@@ -85,17 +85,24 @@ pub struct RustBuild {
     pub rustc_args: Vec<String>,
     /// Where the build puts the binary.
     pub binary: PathBuf,
+    /// The program that runs `rustc`: `cargo`, or the one of [`Cross`].
+    pub cargo: String,
+    /// The `--target` value of a [`Cross`] build.
+    pub target: Option<String>,
 }
 
 impl RustBuild {
-    /// `cargo rustc --release <cargo_options> --bin <bin> -- -C link-arg=<coverage.o>`,
-    /// in the worker's folder, with [`RustBuild::env`].
+    /// `cargo rustc --release [--target <triple>] <cargo_options> --bin <bin> --
+    /// -C link-arg=<coverage.o>`, in the worker's folder, with [`RustBuild::env`].
     pub fn command(&self, cargo_options: &[String]) -> Vec<String> {
         let mut command = vec![
-            "cargo".to_string(),
+            self.cargo.clone(),
             "rustc".to_string(),
             "--release".to_string(),
         ];
+        if let Some(target) = &self.target {
+            command.extend(["--target".to_string(), target.clone()]);
+        }
         command.extend(cargo_options.iter().cloned());
         command.extend(["--bin".to_string(), self.bin.clone(), "--".to_string()]);
         command.extend(self.rustc_args.iter().cloned());
@@ -103,11 +110,40 @@ impl RustBuild {
     }
 }
 
+/// A Rust build for a machine that is not the host: the Linux of the VM, built
+/// on a Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cross {
+    /// The program that runs `rustc` with a C toolchain for the target, e.g.
+    /// `cargo-zigbuild`.
+    pub cargo: String,
+    /// The `--target` value, e.g. `aarch64-unknown-linux-gnu.2.28` (cargo-zigbuild
+    /// reads a glibc floor after the triple).
+    pub target: String,
+    /// The Rust target, e.g. `aarch64-unknown-linux-gnu`: the folder of the
+    /// output under `target/`.
+    pub triple: String,
+    /// The C compiler of `coverage.c` for the target, e.g.
+    /// `zig cc -target aarch64-linux-gnu.2.28`.
+    pub cc: Vec<String>,
+}
+
 /// What the build of a Go or Rust worker adds, or `None` for a tool with no
 /// build. `build` is a folder of the check for this worker; `bin` is the name
 /// of the Rust binary. Before a Rust build, call [`llvm_tools`]: the read of
 /// the data needs them.
 pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAdditions> {
+    build_additions_for(tool, build, bin, None)
+}
+
+/// [`build_additions`] for a [`Cross`] build, or for the host with `None`.
+/// Go needs no change: its target is the env of `go build` (`GOOS`, `GOARCH`).
+pub fn build_additions_for(
+    tool: Tool,
+    build: &Path,
+    bin: &str,
+    cross: Option<&Cross>,
+) -> Option<BuildAdditions> {
     match tool {
         Tool::GoCover => Some(BuildAdditions::Go(GoBuild {
             file: BuildFile {
@@ -120,6 +156,26 @@ pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAddit
         Tool::Llvm => {
             let path = |name: &str| build.join(name).display().to_string();
             let target = build.join("target");
+            // Cargo puts the output of a `--target` build in a folder of its name.
+            let release = match cross {
+                Some(cross) => target.join(&cross.triple).join("release"),
+                None => target.join("release"),
+            };
+            let mut compile = match cross {
+                Some(cross) => cross.cc.clone(),
+                None => vec!["cc".to_string()],
+            };
+            compile.extend(
+                [
+                    "-c",
+                    "-fPIC",
+                    "-O2",
+                    "-o",
+                    &path("coverage.o"),
+                    &path("coverage.c"),
+                ]
+                .map(str::to_string),
+            );
             Some(BuildAdditions::Rust(RustBuild {
                 files: vec![
                     BuildFile {
@@ -133,17 +189,7 @@ pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAddit
                         executable: true,
                     },
                 ],
-                compile: [
-                    "cc",
-                    "-c",
-                    "-fPIC",
-                    "-O2",
-                    "-o",
-                    &path("coverage.o"),
-                    &path("coverage.c"),
-                ]
-                .map(str::to_string)
-                .to_vec(),
+                compile,
                 env: vec![
                     ("CARGO_TARGET_DIR".to_string(), target.display().to_string()),
                     (
@@ -153,7 +199,9 @@ pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAddit
                 ],
                 bin: bin.to_string(),
                 rustc_args: vec!["-C".to_string(), format!("link-arg={}", path("coverage.o"))],
-                binary: target.join("release").join(bin),
+                binary: release.join(bin),
+                cargo: cross.map_or("cargo", |cross| &cross.cargo).to_string(),
+                target: cross.map(|cross| cross.target.clone()),
             }))
         }
         Tool::V8 | Tool::CoveragePy => None,
@@ -281,6 +329,75 @@ mod tests {
         assert_eq!(
             rust.binary,
             Path::new("/run/build/orders/target/release/orders")
+        );
+    }
+
+    fn zig() -> Cross {
+        Cross {
+            cargo: "cargo-zigbuild".to_string(),
+            target: "aarch64-unknown-linux-gnu.2.28".to_string(),
+            triple: "aarch64-unknown-linux-gnu".to_string(),
+            cc: ["zig", "cc", "-target", "aarch64-linux-gnu.2.28"]
+                .map(str::to_string)
+                .to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_cross_rust_build_has_its_target_and_its_cc() {
+        let build = Path::new("/run/build/orders");
+        let Some(BuildAdditions::Rust(rust)) =
+            build_additions_for(Tool::Llvm, build, "orders", Some(&zig()))
+        else {
+            panic!("no Rust additions");
+        };
+        assert_eq!(
+            rust.compile,
+            [
+                "zig",
+                "cc",
+                "-target",
+                "aarch64-linux-gnu.2.28",
+                "-c",
+                "-fPIC",
+                "-O2",
+                "-o",
+                "/run/build/orders/coverage.o",
+                "/run/build/orders/coverage.c"
+            ]
+        );
+        assert_eq!(
+            rust.command(&[]),
+            [
+                "cargo-zigbuild",
+                "rustc",
+                "--release",
+                "--target",
+                "aarch64-unknown-linux-gnu.2.28",
+                "--bin",
+                "orders",
+                "--",
+                "-C",
+                "link-arg=/run/build/orders/coverage.o"
+            ]
+        );
+        assert_eq!(
+            rust.binary,
+            Path::new("/run/build/orders/target/aarch64-unknown-linux-gnu/release/orders")
+        );
+        // The same files and env as a host build.
+        let Some(BuildAdditions::Rust(host)) = build_additions(Tool::Llvm, build, "orders") else {
+            panic!("no Rust additions");
+        };
+        assert_eq!((rust.files, rust.env), (host.files, host.env));
+        assert_eq!((host.cargo.as_str(), host.target), ("cargo", None));
+    }
+
+    #[test]
+    fn a_cross_go_build_adds_the_same() {
+        assert_eq!(
+            build_additions_for(Tool::GoCover, Path::new("/b"), "w", Some(&zig())),
+            build_additions(Tool::GoCover, Path::new("/b"), "w")
         );
     }
 

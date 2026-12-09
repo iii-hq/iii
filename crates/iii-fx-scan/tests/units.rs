@@ -1037,6 +1037,24 @@ fn an_unreadable_folder_stops_the_scan() {
     assert!(source_files(&folder).is_err());
 }
 
+/// The source files come in the order of Python's `Path` sort: by path parts.
+#[test]
+fn source_files_sort_by_path_parts() {
+    let folder = worker(
+        "order",
+        &[
+            ("src/fx-x.rs", "fn a() {}\n"),
+            ("src/fx/mod.rs", "fn b() {}\n"),
+        ],
+    );
+    let names: Vec<String> = source_files(&folder)
+        .expect("the source files")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, ["src/fx/mod.rs", "src/fx-x.rs"]);
+}
+
 /// `${x}` in a quoted string is text: only a template string has interpolation.
 #[test]
 fn dollar_brace_in_a_quoted_string_is_text() {

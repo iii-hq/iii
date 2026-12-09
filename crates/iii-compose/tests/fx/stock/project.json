@@ -1,0 +1,934 @@
+{
+  "interfaces": {
+    "notes": {
+      "worker": "notes",
+      "source": {
+        "src/fx.rs": "sha256:44efdcc79f6404708bf22e54aa0015195453e111463022fbacec146c2cbb7aa5",
+        "src/main.rs": "sha256:b311fa947166961706f7f58aeb575b8d429a55cc9c7e4cf8f318460b312e0a71"
+      },
+      "functions": [
+        {
+          "id": "notes::delete",
+          "description": "Delete one note",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "tenant"],
+            "title": "DeleteInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "The result of `notes::delete`. `deleted` is false when the note was not there.",
+            "properties": {
+              "deleted": {
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["deleted", "id"],
+            "title": "Deleted",
+            "type": "object"
+          },
+          "grade": "confirmed",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "delete",
+              "name": "notes:Notes",
+              "place": {
+                "memory": "notes"
+              },
+              "grade": "ran"
+            },
+            {
+              "kind": "call",
+              "function": "audit::record",
+              "grade": "seen"
+            },
+            {
+              "kind": "write",
+              "name": "audit:AuditLog",
+              "place": {
+                "file": "/work/audit.log"
+              },
+              "by": "audit::record"
+            }
+          ]
+        },
+        {
+          "id": "notes::get",
+          "description": "Read one note",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "tenant"],
+            "title": "GetInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "One note. `text` is null when the note is not there.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "text": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "tenant"],
+            "title": "Note",
+            "type": "object"
+          },
+          "grade": "confirmed",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "read",
+              "name": "notes:Notes",
+              "place": {
+                "memory": "notes"
+              },
+              "grade": "ran"
+            }
+          ]
+        },
+        {
+          "id": "notes::pull",
+          "description": "Pull one note from the feed",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["id"],
+            "title": "PullInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "The result of `notes::pull`.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "pulled": {
+                "type": "boolean"
+              }
+            },
+            "required": ["id", "pulled"],
+            "title": "PullOutput",
+            "type": "object"
+          },
+          "grade": "declared",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "get",
+              "name": "notes:FEED_URL",
+              "place": {
+                "env": "FEED_URL",
+                "host": "feed.notes.example",
+                "port": 443
+              },
+              "grade": "seen"
+            },
+            {
+              "kind": "write",
+              "name": "notes:Pulled",
+              "place": {
+                "file": "/work/pulled.txt"
+              },
+              "grade": "seen"
+            }
+          ]
+        },
+        {
+          "id": "notes::save",
+          "description": "Save one note",
+          "request": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "tenant", "text"],
+            "title": "SaveInput",
+            "type": "object"
+          },
+          "response": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "description": "The result of `notes::save`. `kept` is what `state` has, for an empty note.",
+            "properties": {
+              "kept": true,
+              "ok": {
+                "type": "boolean"
+              }
+            },
+            "required": ["ok"],
+            "title": "Saved",
+            "type": "object"
+          },
+          "grade": "confirmed",
+          "laws": ["idempotent"],
+          "effects": [
+            {
+              "kind": "write",
+              "name": "notes:Notes",
+              "place": {
+                "memory": "notes"
+              },
+              "grade": "ran"
+            },
+            {
+              "kind": "call",
+              "function": "state::get",
+              "grade": "seen"
+            },
+            {
+              "kind": "unknown",
+              "function": "state::get",
+              "by": "state::get"
+            }
+          ]
+        }
+      ]
+    },
+    "audit": {
+      "worker": "audit",
+      "source": {
+        "client.py": "sha256:fc4f8c7e02b277208cbea7da320462e7ba266408118d890871a13baf635d3c4f",
+        "fx.py": "sha256:f68cd50764a0cced7a98b42bd49df614216c18d6c5a71704498cd78413736dc8",
+        "worker.py": "sha256:2470a588b84932b181515a011f8258681d47a76bd2918681cbb205ad782adf6c"
+      },
+      "functions": [
+        {
+          "id": "audit::log",
+          "description": null,
+          "request": null,
+          "response": null,
+          "grade": "declared",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "write",
+              "name": "audit:AuditLog",
+              "place": {
+                "file": "/work/audit.log"
+              },
+              "grade": "seen"
+            },
+            {
+              "kind": "call",
+              "function": "notes::get",
+              "grade": "in code"
+            },
+            {
+              "kind": "read",
+              "name": "notes:Notes",
+              "place": {
+                "memory": "notes"
+              },
+              "by": "notes::get"
+            }
+          ]
+        },
+        {
+          "id": "audit::record",
+          "description": null,
+          "request": null,
+          "response": null,
+          "grade": "confirmed",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "write",
+              "name": "audit:AuditLog",
+              "place": {
+                "file": "/work/audit.log"
+              },
+              "grade": "seen"
+            }
+          ]
+        },
+        {
+          "id": "audit::ship",
+          "description": null,
+          "request": null,
+          "response": null,
+          "grade": "confirmed",
+          "laws": [],
+          "effects": [
+            {
+              "kind": "post",
+              "name": "audit:log_service.url",
+              "place": {
+                "config": "log_service.url",
+                "host": "logs.audit.example",
+                "port": 443
+              },
+              "grade": "seen"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "workers": {
+    "notes": {
+      "env": {
+        "III_CONFIG_NAME": "notes",
+        "FEED_URL": "https://feed.notes.example"
+      },
+      "config": {},
+      "scan": {
+        "calls": [],
+        "types": [
+          {
+            "file": "src/main.rs",
+            "line": 47,
+            "lines": [42, 47],
+            "text": "Read<Notes>",
+            "effect": {
+              "kind": "read",
+              "memory": "notes"
+            },
+            "why": "",
+            "functions": ["notes::get"]
+          },
+          {
+            "file": "src/main.rs",
+            "line": 69,
+            "lines": [65, 69],
+            "text": "Write<Notes>",
+            "effect": {
+              "kind": "write",
+              "memory": "notes"
+            },
+            "why": "",
+            "functions": ["notes::save"]
+          },
+          {
+            "file": "src/main.rs",
+            "line": 88,
+            "lines": [84, 88],
+            "text": "Delete<Notes>",
+            "effect": {
+              "kind": "delete",
+              "memory": "notes"
+            },
+            "why": "",
+            "functions": ["notes::delete"]
+          },
+          {
+            "file": "src/main.rs",
+            "line": 161,
+            "lines": [159, 162],
+            "text": "Get<Feed>",
+            "effect": {
+              "kind": "get",
+              "env": "FEED_URL"
+            },
+            "why": "",
+            "functions": ["notes::pull"]
+          },
+          {
+            "file": "src/main.rs",
+            "line": 174,
+            "lines": [173, 175],
+            "text": "Write<Pulled>",
+            "effect": {
+              "kind": "write",
+              "file": "/work/pulled.txt"
+            },
+            "why": "",
+            "functions": ["notes::pull"]
+          }
+        ],
+        "functions": {
+          "notes::delete": [
+            ["src/fx.rs", 90, 92],
+            ["src/main.rs", 83, 95],
+            ["src/main.rs", 123, 124]
+          ],
+          "notes::get": [
+            ["src/fx.rs", 90, 92],
+            ["src/main.rs", 41, 53],
+            ["src/main.rs", 106, 107]
+          ],
+          "notes::pull": [
+            ["src/fx.rs", 90, 92],
+            ["src/main.rs", 129, 130],
+            ["src/main.rs", 157, 180]
+          ],
+          "notes::save": [
+            ["src/fx.rs", 90, 92],
+            ["src/main.rs", 55, 74],
+            ["src/main.rs", 115, 117],
+            ["src/main.rs", 201, 206]
+          ]
+        },
+        "observers": [],
+        "private": [],
+        "laws": {
+          "notes::save": ["idempotent"]
+        }
+      }
+    },
+    "audit": {
+      "env": {
+        "III_CONFIG_NAME": "audit"
+      },
+      "config": {
+        "log_service": {
+          "url": "https://logs.audit.example"
+        }
+      },
+      "scan": {
+        "calls": [
+          {
+            "file": "worker.py",
+            "line": 58,
+            "target": "configuration::get",
+            "how": "fixed text",
+            "text": "\"configuration::get\"",
+            "functions": ["start"]
+          }
+        ],
+        "types": [
+          {
+            "file": "worker.py",
+            "line": 32,
+            "lines": [32, 33],
+            "text": "Write[AuditLog]",
+            "effect": {
+              "kind": "write",
+              "file": "/work/audit.log"
+            },
+            "why": "",
+            "functions": ["audit::log"]
+          },
+          {
+            "file": "worker.py",
+            "line": 38,
+            "lines": [38, 39],
+            "text": "Write[AuditLog]",
+            "effect": {
+              "kind": "write",
+              "file": "/work/audit.log"
+            },
+            "why": "",
+            "functions": ["audit::record"]
+          },
+          {
+            "file": "worker.py",
+            "line": 66,
+            "lines": [66, 67],
+            "text": "Post[LogService]",
+            "effect": {
+              "kind": "post",
+              "config": "log_service.url"
+            },
+            "why": "",
+            "functions": ["audit::ship"]
+          }
+        ],
+        "functions": {
+          "audit::log": [
+            ["worker.py", 28, 34],
+            ["worker.py", 43, 43]
+          ],
+          "audit::record": [
+            ["worker.py", 37, 40],
+            ["worker.py", 44, 44]
+          ],
+          "audit::ship": [
+            ["worker.py", 63, 67],
+            ["worker.py", 70, 70]
+          ]
+        },
+        "observers": [
+          {
+            "file": "worker.py",
+            "line": 47,
+            "source": "notes::save",
+            "target": "audit::record",
+            "args": "",
+            "functions": ["start"]
+          },
+          {
+            "file": "worker.py",
+            "line": 49,
+            "source": "stock::on-reserved",
+            "target": "audit::record",
+            "args": "",
+            "functions": ["start"]
+          }
+        ],
+        "private": [],
+        "laws": {}
+      }
+    },
+    "orders": {
+      "env": {
+        "III_CONFIG_NAME": "orders",
+        "CARRIER_URL": "https://api.carrier.example"
+      },
+      "config": {},
+      "scan": {
+        "calls": [
+          {
+            "file": "worker.ts",
+            "line": 85,
+            "target": "notes::save",
+            "how": "fixed text",
+            "text": "'notes::save'",
+            "functions": ["orders::create"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 123,
+            "target": "audit::log",
+            "how": "fixed text",
+            "text": "'audit::log'",
+            "functions": ["orders::add-note"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 134,
+            "target": "stock::reserve",
+            "how": "fixed text",
+            "text": "'stock::reserve'",
+            "functions": ["orders::reserve"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 142,
+            "target": "state::set",
+            "how": "helper",
+            "text": "'state::set'",
+            "functions": ["orders::remember"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 143,
+            "target": "state::get",
+            "how": "helper",
+            "text": "'state::get'",
+            "functions": ["orders::remember"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 157,
+            "target": "notes::save",
+            "how": "fixed text",
+            "text": "'notes::save'",
+            "functions": ["orders::ship"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 193,
+            "target": "stock::reserve",
+            "how": "fixed text",
+            "text": "'stock::reserve'",
+            "functions": ["orders::fulfil"]
+          }
+        ],
+        "types": [
+          {
+            "file": "worker.ts",
+            "line": 43,
+            "lines": [43, 43],
+            "text": "Connect<Pg>",
+            "effect": {
+              "kind": "connect",
+              "host": "pg.orders.internal",
+              "port": 5432
+            },
+            "why": "",
+            "functions": ["start"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 47,
+            "lines": [47, 47],
+            "text": "Write<Data>",
+            "effect": {
+              "kind": "write",
+              "folder": "/work/data"
+            },
+            "why": "",
+            "functions": ["start"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 59,
+            "lines": [59, 59],
+            "text": "Read<Orders>",
+            "effect": {
+              "kind": "read",
+              "table": "orders",
+              "host": "pg.orders.internal",
+              "port": 5432
+            },
+            "why": "",
+            "functions": ["orders::get"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 65,
+            "lines": [65, 65],
+            "text": "Get<ShipFast>",
+            "effect": {
+              "kind": "get",
+              "host": "api.shipfast.example",
+              "port": 443
+            },
+            "why": "",
+            "functions": ["orders::track"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 72,
+            "lines": [72, 72],
+            "text": "Post<Sms>",
+            "effect": {
+              "kind": "post",
+              "host": "sms.gateway.example",
+              "port": 443
+            },
+            "why": "",
+            "functions": ["orders::notify"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 75,
+            "lines": [75, 75],
+            "text": "Connect<Smtp>",
+            "effect": {
+              "kind": "connect",
+              "host": "smtp.mail.example",
+              "port": 587
+            },
+            "why": "",
+            "functions": ["orders::notify"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 83,
+            "lines": [83, 83],
+            "text": "Post<Fiscal>",
+            "effect": {
+              "kind": "post",
+              "host": "api.fiscal.example",
+              "port": 443
+            },
+            "why": "",
+            "functions": ["orders::create"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 87,
+            "lines": [87, 87],
+            "text": "Write<Orders>",
+            "effect": {
+              "kind": "write",
+              "table": "orders",
+              "host": "pg.orders.internal",
+              "port": 5432
+            },
+            "why": "",
+            "functions": ["orders::create"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 88,
+            "lines": [88, 88],
+            "text": "Post<ShipFast>",
+            "effect": {
+              "kind": "post",
+              "host": "api.shipfast.example",
+              "port": 443
+            },
+            "why": "",
+            "functions": ["orders::create"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 94,
+            "lines": [94, 94],
+            "text": "Write<Drafts>",
+            "effect": {
+              "kind": "write",
+              "folder": "/work/data/drafts"
+            },
+            "why": "",
+            "functions": ["orders::save-draft"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 100,
+            "lines": [100, 100],
+            "text": "Read<Drafts>",
+            "effect": {
+              "kind": "read",
+              "folder": "/work/data/drafts"
+            },
+            "why": "",
+            "functions": ["orders::read-draft"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 106,
+            "lines": [106, 106],
+            "text": "Write<Export>",
+            "effect": {
+              "kind": "write",
+              "file": "/work/data/export.csv"
+            },
+            "why": "",
+            "functions": ["orders::export"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 107,
+            "lines": [107, 107],
+            "text": "Connect<Sftp>",
+            "effect": {
+              "kind": "connect",
+              "host": "sftp.partner.example",
+              "port": 22
+            },
+            "why": "",
+            "functions": ["orders::export"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 113,
+            "lines": [113, 113],
+            "text": "Read<Drafts>",
+            "effect": {
+              "kind": "read",
+              "folder": "/work/data/drafts"
+            },
+            "why": "",
+            "functions": ["orders::clear-drafts"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 115,
+            "lines": [115, 115],
+            "text": "Delete<Drafts>",
+            "effect": {
+              "kind": "delete",
+              "folder": "/work/data/drafts"
+            },
+            "why": "",
+            "functions": ["orders::clear-drafts"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 152,
+            "lines": [152, 152],
+            "text": "Post<Carrier>",
+            "effect": {
+              "kind": "post",
+              "env": "CARRIER_URL"
+            },
+            "why": "",
+            "functions": ["orders::ship"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 158,
+            "lines": [158, 158],
+            "text": "Post<Sms>",
+            "effect": {
+              "kind": "post",
+              "host": "sms.gateway.example",
+              "port": 443
+            },
+            "why": "",
+            "functions": ["orders::ship"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 180,
+            "lines": [180, 180],
+            "text": "Connect<Cache>",
+            "effect": {
+              "kind": "connect",
+              "host": "cache.orders.internal",
+              "port": 6379
+            },
+            "why": "",
+            "functions": ["orders::cache-health"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 184,
+            "lines": [184, 184],
+            "text": "Write<HealthLog>",
+            "effect": {
+              "kind": "write",
+              "file": "/work/data/health.log"
+            },
+            "why": "",
+            "functions": ["orders::cache-health"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 191,
+            "lines": [191, 191],
+            "text": "Read<Drafts>",
+            "effect": {
+              "kind": "read",
+              "folder": "/work/data/drafts"
+            },
+            "why": "",
+            "functions": ["orders::fulfil"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 197,
+            "lines": [197, 197],
+            "text": "Write<Orders>",
+            "effect": {
+              "kind": "write",
+              "table": "orders",
+              "host": "pg.orders.internal",
+              "port": 5432
+            },
+            "why": "",
+            "functions": ["orders::fulfil"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 199,
+            "lines": [199, 199],
+            "text": "Post<Carrier>",
+            "effect": {
+              "kind": "post",
+              "env": "CARRIER_URL"
+            },
+            "why": "",
+            "functions": ["orders::fulfil"]
+          }
+        ],
+        "functions": {
+          "orders::add-note": [
+            ["worker.ts", 121, 125]
+          ],
+          "orders::cache-health": [
+            ["worker.ts", 29, 37],
+            ["worker.ts", 166, 176],
+            ["worker.ts", 179, 186]
+          ],
+          "orders::clear-drafts": [
+            ["worker.ts", 112, 118]
+          ],
+          "orders::create": [
+            ["worker.ts", 29, 37],
+            ["worker.ts", 38, 38],
+            ["worker.ts", 81, 90]
+          ],
+          "orders::export": [
+            ["worker.ts", 29, 37],
+            ["worker.ts", 105, 109]
+          ],
+          "orders::fulfil": [
+            ["worker.ts", 29, 37],
+            ["worker.ts", 38, 38],
+            ["worker.ts", 190, 201]
+          ],
+          "orders::get": [
+            ["worker.ts", 29, 37],
+            ["worker.ts", 38, 38],
+            ["worker.ts", 58, 61]
+          ],
+          "orders::notify": [
+            ["worker.ts", 29, 37],
+            ["worker.ts", 70, 78]
+          ],
+          "orders::price": [
+            ["worker.ts", 55, 55]
+          ],
+          "orders::read-draft": [
+            ["worker.ts", 99, 102]
+          ],
+          "orders::remember": [
+            ["worker.ts", 138, 138],
+            ["worker.ts", 141, 144]
+          ],
+          "orders::reserve": [
+            ["worker.ts", 133, 135]
+          ],
+          "orders::save-draft": [
+            ["worker.ts", 93, 96]
+          ],
+          "orders::ship": [
+            ["worker.ts", 151, 160]
+          ],
+          "orders::summary": [
+            ["worker.ts", 128, 130]
+          ],
+          "orders::track": [
+            ["worker.ts", 64, 67]
+          ]
+        },
+        "observers": [
+          {
+            "file": "worker.ts",
+            "line": 51,
+            "source": "http::on-request",
+            "target": "orders::create",
+            "args": "{ method: 'POST', path: '/orders' }",
+            "functions": ["start"]
+          },
+          {
+            "file": "worker.ts",
+            "line": 52,
+            "source": "http::on-request",
+            "target": "orders::get",
+            "args": "{ method: 'GET', path: '/orders/:id' }",
+            "functions": ["start"]
+          }
+        ],
+        "private": [],
+        "laws": {
+          "orders::price": ["deterministic"],
+          "orders::save-draft": ["idempotent"]
+        }
+      }
+    }
+  }
+}

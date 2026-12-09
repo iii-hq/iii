@@ -191,6 +191,10 @@ impl Rows {
         if row.state == state && row.said == said {
             return None;
         }
+        // A row that ended and works again times its new work from now.
+        if row.took.is_some() && matches!(state, RowState::Working(_)) {
+            row.began = now;
+        }
         row.said = said;
         row.took = match state {
             RowState::Working(_) => None,
@@ -756,6 +760,25 @@ mod tests {
         assert_eq!(ready.state, RowState::Done("ready".into()));
         assert_eq!(ready.took, Some(Duration::from_millis(1200)));
         assert_eq!(plain_line(ready), "state: ready (1.2s)");
+    }
+
+    #[test]
+    fn a_row_that_works_again_times_its_new_work() {
+        let now = Instant::now();
+        let mut rows = Rows::default();
+        rows.apply("state", "working", "building", now);
+        rows.apply("state", "built", "built", now + Duration::from_secs(30));
+        let start = now + Duration::from_secs(50);
+        rows.apply("state", "working", "starting", start);
+        let ready = rows
+            .apply(
+                "state",
+                "ready",
+                "ready",
+                start + Duration::from_millis(1500),
+            )
+            .unwrap();
+        assert_eq!(plain_line(ready), "state: ready (1.5s)");
     }
 
     #[test]

@@ -1,0 +1,1512 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The stack that `fx::check` runs on, as the `Stack` of the demo: an engine
+//! of its own with the record of calls, a sandbox adapter of its own, and the
+//! client of the check.
+//!
+//! ```text
+//! Stack::start       temp dir, free port, engine (iii-calls-record), client
+//! start_sandbox      the adapter's configuration, its process, network.policy
+//! CallsReader        engine::calls::events, page by page (after / next)
+//! NetworkReader      sandbox::network::events of one VM, the same way
+//! calls_of, flows_of the records as the parts of a Step
+//! close              sandbox::stop each VM, the adapter group, the engine, the dir
+//! ```
+//!
+//! The cleanup runs on `close`. A stack dropped without it (an error, a
+//! cancel, a panic) cleans up on a thread of its own, with no runtime: it
+//! sends SIGTERM to the adapter's group at once (the adapter stops its VMs on
+//! it, and they are in its group), then waits, kills what is left, stops the
+//! engine and removes the directory. When the engine does not start, the
+//! directory stays, for its log.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use iii_sandbox_contract::{
+    AdapterInfo, DEFAULT_ADAPTER, FEATURE_NETWORK_POLICY, FlowPeer, NetworkEvent,
+    NetworkEventsRequest, NetworkEventsResponse, ROUTER_INFO_ID, RouterInfo,
+};
+use iii_sdk::{IIIClient, InitOptions, WorkerIdentityMode, protocol::CallRequest};
+use indexmap::IndexMap;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::error::FxError;
+use super::mocks::FunctionMocks;
+use super::run::{Delivered, Flow, refused_text};
+use crate::config::{EngineSpec, SandboxSpec};
+use crate::managed_engine::{Isolated, ManagedEngine};
+use crate::process::Supervised;
+
+/// A local build of the adapter, in place of the registry package.
+pub const ADAPTER_ENV: &str = "III_FX_SANDBOX_ADAPTER";
+/// The adapter, its package and its configuration id.
+pub const ADAPTER: &str = DEFAULT_ADAPTER;
+pub const NAMESPACE: &str = "default";
+/// The name of the client of the check.
+pub const CLIENT_NAME: &str = "iii-fx-check";
+
+pub const ENGINE_UP: Duration = Duration::from_secs(60);
+pub const ADAPTER_UP: Duration = Duration::from_secs(90);
+pub const WORKER_UP: Duration = Duration::from_secs(40);
+const STOP_GRACE: Duration = Duration::from_secs(10);
+const VM_STOP: Duration = Duration::from_secs(60);
+const SHORT: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(400);
+
+/// The images a VM of the check boots.
+pub const IMAGES: [&str; 2] = ["node", "python"];
+
+/// The environment of the adapter that is not the check's to give: who it
+/// is, where it reports, a token of another engine.
+const NOT_INHERITED: [&str; 7] = [
+    "III_NAMESPACE",
+    "III_WORKER_NAME",
+    "III_CONFIG_NAME",
+    "III_TOKEN",
+    "III_ISOLATION",
+    "III_INTERFACE",
+    "III_ENGINE_URL",
+];
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+/// How the stack starts.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// The `iii` binary that runs the engine.
+    pub iii: PathBuf,
+    /// The folder of the temp dir `iii-fx-<uuid>`.
+    pub temp_root: PathBuf,
+    /// Set in the engine's environment, over the check's.
+    pub engine_env: Vec<(OsString, OsString)>,
+}
+
+impl Options {
+    /// The running `iii`, under the system temp folder.
+    pub fn new() -> Result<Self, FxError> {
+        let iii = std::env::current_exe().map_err(|error| FxError::EngineFailed {
+            message: format!("the iii binary: {error}"),
+            log: None,
+        })?;
+        Ok(Self::with_binary(iii))
+    }
+
+    pub fn with_binary(iii: impl Into<PathBuf>) -> Self {
+        Options {
+            iii: iii.into(),
+            temp_root: std::env::temp_dir(),
+            engine_env: Vec::new(),
+        }
+    }
+}
+
+/// The adapter of the check.
+#[derive(Clone, Debug)]
+pub struct Sandbox {
+    pub binary: PathBuf,
+    /// Its `HOME`, where it keeps its images. None: the user's.
+    pub home: Option<PathBuf>,
+    /// The images a VM may boot.
+    pub images: Vec<String>,
+}
+
+impl Sandbox {
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
+        Sandbox {
+            binary: binary.into(),
+            home: None,
+            images: IMAGES.iter().map(|image| image.to_string()).collect(),
+        }
+    }
+}
+
+/// The adapter binary: the file that [`ADAPTER_ENV`] names, else the registry
+/// package `sandbox-libkrun` in `cache` (compose's package cache).
+pub async fn adapter_binary(cache: &Path) -> Result<PathBuf, FxError> {
+    if let Some(path) = std::env::var_os(ADAPTER_ENV).filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        return if path.is_file() {
+            Ok(path)
+        } else {
+            Err(FxError::NoSandbox(format!(
+                "{ADAPTER_ENV} names {}, which is not a file.",
+                path.display()
+            )))
+        };
+    }
+    let installed = crate::registry::install(
+        ADAPTER,
+        ADAPTER,
+        crate::sandbox::ADAPTER_RANGE,
+        cache,
+    )
+    .await
+    .map_err(|error| {
+        FxError::NoSandbox(format!(
+            "no sandbox adapter: {error}. Set {ADAPTER_ENV} to a build of {ADAPTER} 0.5.2 or later."
+        ))
+    })?;
+    match installed.payload {
+        crate::registry::Payload::Binary(binary) => Ok(binary),
+        crate::registry::Payload::Bundle(_) => Err(FxError::NoSandbox(format!(
+            "the package {ADAPTER} {} is not a binary.",
+            installed.version
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The stack
+// ---------------------------------------------------------------------------
+
+/// The sandbox ids that the cleanup stops. The VM driver adds each one it
+/// creates, and removes the one it stopped itself.
+#[derive(Clone, Debug, Default)]
+pub struct Vms(Arc<Mutex<Vec<String>>>);
+
+impl Vms {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn add(&self, sandbox_id: &str) {
+        let mut ids = self.lock();
+        if !ids.iter().any(|id| id == sandbox_id) {
+            ids.push(sandbox_id.to_string());
+        }
+    }
+
+    pub fn remove(&self, sandbox_id: &str) {
+        self.lock().retain(|id| id != sandbox_id);
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        self.lock().clone()
+    }
+}
+
+/// The engine, the adapter and the client of one check.
+pub struct Stack {
+    port: u16,
+    dir: PathBuf,
+    client: IIIClient,
+    vms: Vms,
+    parts: Parts,
+}
+
+impl Stack {
+    /// A temp dir, then an engine on a free port of 127.0.0.1 with
+    /// `iii-calls-record`, then the client of the check. Waits for the
+    /// record to answer ([`ENGINE_UP`]).
+    pub async fn start(options: &Options) -> Result<Stack, FxError> {
+        let dir = options
+            .temp_root
+            .join(format!("iii-fx-{}", uuid::Uuid::new_v4()));
+        let state_dir = dir.join("engine");
+        let failed = |message: String| FxError::EngineFailed { message, log: None };
+        std::fs::create_dir_all(&state_dir)
+            .map_err(|error| failed(format!("{}: {error}", state_dir.display())))?;
+        let mut parts = Parts::default();
+        parts.dir = Some(dir.clone());
+        let port = free_port().map_err(|error| failed(format!("no free port: {error}")))?;
+        let mut env: Vec<(OsString, OsString)> = vec![
+            ("III_TELEMETRY_ENABLED".into(), "false".into()),
+            ("DO_NOT_TRACK".into(), "1".into()),
+            ("NO_COLOR".into(), "1".into()),
+        ];
+        env.extend(options.engine_env.iter().cloned());
+        let isolated = Isolated {
+            executable: options.iii.clone(),
+            cwd: dir.clone(),
+            state_dir: state_dir.clone(),
+            env,
+        };
+        let log = state_dir.join("engine.log");
+        let engine =
+            match ManagedEngine::start_isolated(&engine_spec(port), NAMESPACE, &isolated).await {
+                Ok(engine) => engine,
+                Err(error) => {
+                    // The temp dir stays: the error points at its log.
+                    parts.dir = None;
+                    return Err(engine_failed(
+                        format!("the engine of the check did not start: {error}"),
+                        log,
+                    ));
+                }
+            };
+        parts.engine = Some(engine);
+        let client = iii_sdk::register_worker(
+            &format!("ws://127.0.0.1:{port}"),
+            InitOptions {
+                metadata: Some(iii_sdk::iii::WorkerMetadata {
+                    name: CLIENT_NAME.to_string(),
+                    description: Some("the client of fx::check".to_string()),
+                    ..Default::default()
+                }),
+                namespace: Some(NAMESPACE.to_string()),
+                identity: WorkerIdentityMode::Explicit,
+                ..Default::default()
+            },
+        );
+        parts.client = Some(client.clone());
+        let mut stack = Stack {
+            port,
+            dir,
+            client,
+            vms: parts.vms.clone(),
+            parts,
+        };
+        match stack.wait_engine(log).await {
+            Ok(()) => Ok(stack),
+            Err(error) => {
+                stack.parts.dir = None;
+                stack.close().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn wait_engine(&self, log: PathBuf) -> Result<(), FxError> {
+        let deadline = tokio::time::Instant::now() + ENGINE_UP;
+        loop {
+            if let Some(engine) = &self.parts.engine
+                && let crate::process::Outcome::Exited(status) = engine.poll()
+            {
+                return Err(engine_failed(
+                    format!("the engine of the check exited ({status})"),
+                    log,
+                ));
+            }
+            if self.client.get_connection_state() == iii_sdk::runtime::IIIConnectionState::Connected
+                && self
+                    .call("engine::calls::events", json!({ "after": 0 }), SHORT)
+                    .await
+                    .is_ok()
+            {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(engine_failed(
+                    format!(
+                        "the engine of the check did not answer in {} s",
+                        ENGINE_UP.as_secs()
+                    ),
+                    log,
+                ));
+            }
+            tokio::time::sleep(POLL / 2).await;
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The address of the engine, as the host sees it.
+    pub fn url(&self) -> String {
+        format!("ws://127.0.0.1:{}", self.port)
+    }
+
+    /// The temp dir: the engine's cwd, its state and the logs.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn engine_log(&self) -> PathBuf {
+        self.dir.join("engine").join("engine.log")
+    }
+
+    pub fn adapter_log(&self) -> PathBuf {
+        self.dir.join("adapter.log")
+    }
+
+    /// The client of the check: it calls the cases and reads the records. A
+    /// stream of a call it makes must be bound to it (`bind`).
+    pub fn client(&self) -> &IIIClient {
+        &self.client
+    }
+
+    /// The VMs the cleanup stops.
+    pub fn vms(&self) -> &Vms {
+        &self.vms
+    }
+
+    /// The pid of the engine, until the cleanup.
+    pub fn engine_pid(&self) -> Option<u32> {
+        self.parts.engine.as_ref().map(ManagedEngine::pid)
+    }
+
+    /// The pid of the adapter, which leads its process group, until the cleanup.
+    pub fn adapter_pid(&self) -> Option<u32> {
+        self.parts.adapter.as_ref().map(|adapter| adapter.pid)
+    }
+
+    /// A call through the client of the check.
+    pub async fn call(
+        &self,
+        function_id: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value, iii_sdk::Error> {
+        call(&self.client, function_id, payload, timeout).await
+    }
+
+    /// The configuration of the adapter, then its process; waits until the
+    /// router has its info ([`ADAPTER_UP`]), which must list `network.policy`.
+    pub async fn start_sandbox(&mut self, sandbox: &Sandbox) -> Result<AdapterInfo, FxError> {
+        if self.parts.adapter.is_some() {
+            return Err(FxError::NoSandbox(
+                "the adapter of the check is already started".into(),
+            ));
+        }
+        let mut images = sandbox.images.clone();
+        images.sort();
+        images.dedup();
+        self.call(
+            "configuration::register",
+            json!({
+                "id": ADAPTER,
+                "name": ADAPTER,
+                "description": "adapter configuration of fx::check",
+                "schema": { "type": "object" },
+                "initial_value": {
+                    "auto_install": true,
+                    "image_allowlist": images,
+                    "default_idle_timeout_secs": 1800,
+                    "max_exec_timeout_ms": 300000,
+                },
+            }),
+            SHORT,
+        )
+        .await
+        .map_err(|error| FxError::EngineFailed {
+            message: format!("the configuration of {ADAPTER}: {error}"),
+            log: Some(self.engine_log()),
+        })?;
+
+        let log = self.adapter_log();
+        let no_sandbox = |what: &str, error: &dyn std::fmt::Display| {
+            FxError::NoSandbox(format!("{what} {}: {error}", sandbox.binary.display()))
+        };
+        let out = std::fs::File::create(&log).map_err(|error| no_sandbox("the log of", &error))?;
+        let err = out
+            .try_clone()
+            .map_err(|error| no_sandbox("the log of", &error))?;
+        let mut command = tokio::process::Command::new(&sandbox.binary);
+        command
+            .current_dir(&self.dir)
+            .stdout(out)
+            .stderr(err)
+            .env("III_URL", self.url())
+            .env("III_TELEMETRY_ENABLED", "false")
+            .env("DO_NOT_TRACK", "1")
+            .env("NO_COLOR", "1");
+        for name in NOT_INHERITED
+            .iter()
+            .chain(iii_registry::credentials::CREDENTIAL_ENV)
+        {
+            command.env_remove(name);
+        }
+        if let Some(home) = &sandbox.home {
+            command.env("HOME", home);
+        }
+        let process = crate::process::spawn_supervised(command)
+            .map_err(|error| no_sandbox("cannot start", &error))?;
+        self.parts.adapter = Some(process);
+        self.wait_adapter().await
+    }
+
+    async fn wait_adapter(&self) -> Result<AdapterInfo, FxError> {
+        let deadline = tokio::time::Instant::now() + ADAPTER_UP;
+        let log = self.adapter_log();
+        loop {
+            if let Some(adapter) = &self.parts.adapter
+                && let crate::process::Outcome::Exited(status) = adapter.poll()
+            {
+                return Err(FxError::NoSandbox(format!(
+                    "the sandbox adapter exited ({status}). Its log, {}:\n{}",
+                    log.display(),
+                    tail(&log, 12)
+                )));
+            }
+            let info = self
+                .call(ROUTER_INFO_ID, json!({}), SHORT)
+                .await
+                .ok()
+                .and_then(|reply| serde_json::from_value::<RouterInfo>(reply).ok())
+                .and_then(|router| router.info);
+            if let Some(info) = info {
+                return if info.supports(FEATURE_NETWORK_POLICY) {
+                    Ok(info)
+                } else {
+                    Err(FxError::NoSandbox(no_policy_text(&info)))
+                };
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(FxError::NoSandbox(format!(
+                    "the sandbox adapter did not connect in {} s. Its log, {}:\n{}",
+                    ADAPTER_UP.as_secs(),
+                    log.display(),
+                    tail(&log, 12)
+                )));
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Stops each VM (`sandbox::stop` with `wait`), then the adapter's process
+    /// group, the client, the engine, and removes the temp dir.
+    pub async fn close(mut self) {
+        self.parts.close().await;
+    }
+}
+
+/// What the cleanup owns. Each part is taken once it is stopped, so a cleanup
+/// cut short leaves the rest to the drop.
+#[derive(Default)]
+struct Parts {
+    client: Option<IIIClient>,
+    vms: Vms,
+    adapter: Option<Supervised>,
+    engine: Option<ManagedEngine>,
+    dir: Option<PathBuf>,
+}
+
+impl Parts {
+    async fn close(&mut self) {
+        if let Some(client) = &self.client
+            && self.adapter.is_some()
+        {
+            for id in self.vms.ids() {
+                let _ = call(
+                    client,
+                    "sandbox::stop",
+                    json!({ "sandbox_id": id, "wait": true }),
+                    VM_STOP,
+                )
+                .await;
+                self.vms.remove(&id);
+            }
+        }
+        // Its VMs are in its group: what a stop missed goes with it.
+        if let Some(adapter) = &self.adapter {
+            adapter.stop(STOP_GRACE).await;
+        }
+        self.adapter = None;
+        if let Some(client) = &self.client {
+            client.shutdown_async().await;
+        }
+        self.client = None;
+        if let Some(engine) = &self.engine {
+            engine.stop(STOP_GRACE).await;
+        }
+        self.engine = None;
+        if let Some(dir) = self.dir.take() {
+            let _ = tokio::task::spawn_blocking(move || remove_dir(&dir)).await;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.client.is_none()
+            && self.adapter.is_none()
+            && self.engine.is_none()
+            && self.dir.is_none()
+    }
+
+    /// The cleanup with no runtime. Blocks.
+    fn close_blocking(&mut self) {
+        if let Some(adapter) = self.adapter.take() {
+            adapter.stop_blocking(STOP_GRACE);
+        }
+        if let Some(client) = self.client.take() {
+            client.shutdown();
+        }
+        if let Some(engine) = self.engine.take() {
+            engine.stop_blocking(STOP_GRACE);
+        }
+        if let Some(dir) = self.dir.take() {
+            remove_dir(&dir);
+        }
+    }
+}
+
+impl Drop for Parts {
+    fn drop(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+        // At once, so the VMs stop even when this process ends soon.
+        if let Some(adapter) = &self.adapter {
+            terminate(adapter);
+        }
+        let rest = Arc::new(Mutex::new(std::mem::take(self)));
+        let on_thread = rest.clone();
+        let spawned = std::thread::Builder::new()
+            .name("iii-fx-cleanup".into())
+            .spawn(move || lock(&on_thread).close_blocking());
+        // No thread: here, though it blocks.
+        if spawned.is_err() {
+            lock(&rest).close_blocking();
+        }
+    }
+}
+
+/// SIGTERM to the adapter's group, with no wait. The adapter stops its VMs on it.
+#[cfg(unix)]
+fn terminate(process: &Supervised) {
+    use crate::process::unix::{is_running, is_same_process, signal_group};
+    if is_running(process.pid) && is_same_process(process.pid, &process.birth) {
+        signal_group(process.pgid, nix::sys::signal::Signal::SIGTERM);
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate(_process: &Supervised) {}
+
+fn lock(parts: &Mutex<Parts>) -> std::sync::MutexGuard<'_, Parts> {
+    parts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn remove_dir(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn call(
+    client: &IIIClient,
+    function_id: &str,
+    payload: Value,
+    timeout: Duration,
+) -> Result<Value, iii_sdk::Error> {
+    let request = CallRequest {
+        function_id: function_id.to_string(),
+        payload,
+        action: None,
+        timeout_ms: Some(timeout.as_millis() as u64),
+    };
+    match tokio::time::timeout(timeout + Duration::from_secs(5), client.call(request)).await {
+        Ok(result) => result,
+        Err(_) => Err(iii_sdk::Error::Timeout),
+    }
+}
+
+fn free_port() -> std::io::Result<u16> {
+    Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port())
+}
+
+/// The engine of the check: the worker manager on `port`, the record of
+/// calls, and the router bound to the adapter in [`NAMESPACE`].
+fn engine_spec(port: u16) -> EngineSpec {
+    let manager = serde_yaml::Mapping::from_iter([
+        ("host".into(), "127.0.0.1".into()),
+        ("port".into(), serde_yaml::Value::Number(port.into())),
+    ]);
+    EngineSpec {
+        url: format!("ws://127.0.0.1:{port}"),
+        registration_namespace_grace_ms: None,
+        observers: None,
+        workers: [
+            (
+                "iii-worker-manager".to_string(),
+                serde_yaml::Value::Mapping(manager),
+            ),
+            ("iii-calls-record".to_string(), serde_yaml::Value::Null),
+        ]
+        .into(),
+        sandbox: Some(SandboxSpec {
+            adapter: ADAPTER.to_string(),
+            namespace: Some(NAMESPACE.to_string()),
+        }),
+    }
+}
+
+fn engine_failed(message: String, log: PathBuf) -> FxError {
+    FxError::EngineFailed {
+        message: format!("{message}. Its log, {}:\n{}", log.display(), tail(&log, 12)),
+        log: Some(log),
+    }
+}
+
+fn no_policy_text(info: &AdapterInfo) -> String {
+    format!(
+        "the sandbox adapter {} {} (contract {}.{}) does not announce `{FEATURE_NETWORK_POLICY}`. \
+         fx::check needs {ADAPTER} 0.5.2 or later; set {ADAPTER_ENV} to such a build.",
+        info.adapter, info.adapter_version, info.contract.major, info.contract.minor
+    )
+}
+
+/// The last `lines` lines of a log, or a note when it cannot be read.
+pub fn tail(path: &Path, lines: usize) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let all: Vec<&str> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            all[all.len().saturating_sub(lines)..].join("\n")
+        }
+        Err(error) => format!("({error})"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The records, page by page
+// ---------------------------------------------------------------------------
+
+/// A reply of `engine::calls::events` or `sandbox::network::events`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Page<E> {
+    pub events: Vec<E>,
+    pub next: u64,
+    #[serde(default)]
+    pub dropped: u64,
+}
+
+/// Every event after `*after`, page by page, until a page has none. A page
+/// that says the record dropped events is [`FxError::RecordLost`].
+pub async fn read_pages<E, F, Fut>(
+    record: &str,
+    after: &mut u64,
+    mut fetch: F,
+) -> Result<Vec<E>, FxError>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = Result<Page<E>, FxError>>,
+{
+    let mut out = Vec::new();
+    loop {
+        let page = fetch(*after).await?;
+        if page.dropped > 0 {
+            return Err(FxError::RecordLost {
+                record: record.to_string(),
+                count: page.dropped,
+            });
+        }
+        if page.events.is_empty() {
+            return Ok(out);
+        }
+        let moved = page.next > *after;
+        *after = page.next.max(*after);
+        out.extend(page.events);
+        if !moved {
+            return Ok(out);
+        }
+    }
+}
+
+/// One event of `engine::calls::events`, as the engine writes it
+/// (`engine/src/workers/calls_record`). An unknown kind is skipped.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum CallEvent {
+    Register(Registered),
+    Call(RecordedCall),
+    Rejected(Rejected),
+    #[serde(other)]
+    Other,
+}
+
+/// A worker registered a function.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Registered {
+    pub function_id: String,
+    /// The worker's name, or its connection id before it has one.
+    pub worker: String,
+    #[serde(default)]
+    pub namespace: String,
+}
+
+/// A worker called a function, or called through an observer.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RecordedCall {
+    /// Through an observer: the observer's target.
+    pub function_id: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub caller: Caller,
+    /// Through an observer: its id.
+    #[serde(default)]
+    pub observer: Option<String>,
+    /// The place in the list of `engine::calls::set` of the mock that answered.
+    #[serde(default)]
+    pub mock: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Caller {
+    pub worker: String,
+    /// The function whose handler made the call. Through an observer: the
+    /// observed function.
+    #[serde(default)]
+    pub function_id: Option<String>,
+}
+
+/// The engine refused a registration of a worker.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Rejected {
+    pub worker: String,
+    #[serde(default)]
+    pub function_id: Option<String>,
+    pub code: String,
+}
+
+/// The reader of `engine::calls::events`. It keeps each registration and
+/// refusal it reads, and gives back the calls.
+#[derive(Clone, Debug, Default)]
+pub struct CallsReader {
+    after: u64,
+    /// Each function a worker registered, with the worker, in the order of the record.
+    registered: IndexMap<String, String>,
+    rejected: Vec<Rejected>,
+}
+
+impl CallsReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The calls since the last read.
+    pub async fn read(&mut self, client: &IIIClient) -> Result<Vec<RecordedCall>, FxError> {
+        let events = read_pages("engine::calls::events", &mut self.after, |after| {
+            calls_page(client, after)
+        })
+        .await?;
+        Ok(self.take(events))
+    }
+
+    /// Keeps the registrations and the refusals; returns the calls.
+    pub fn take(&mut self, events: Vec<CallEvent>) -> Vec<RecordedCall> {
+        let mut calls = Vec::new();
+        for event in events {
+            match event {
+                CallEvent::Register(registered) => {
+                    self.registered
+                        .insert(registered.function_id, registered.worker);
+                }
+                CallEvent::Call(call) => calls.push(call),
+                CallEvent::Rejected(rejected) => self.rejected.push(rejected),
+                CallEvent::Other => {}
+            }
+        }
+        calls
+    }
+
+    /// `{function id: worker}`.
+    pub fn registered(&self) -> &IndexMap<String, String> {
+        &self.registered
+    }
+
+    /// The functions that `worker` registered.
+    pub fn functions_of(&self, worker: &str) -> BTreeSet<String> {
+        self.registered
+            .iter()
+            .filter(|(_, by)| by.as_str() == worker)
+            .map(|(function_id, _)| function_id.clone())
+            .collect()
+    }
+
+    /// A worker registered the function: the engine does not host it.
+    pub fn is_worker_function(&self, function_id: &str) -> bool {
+        self.registered.contains_key(function_id)
+    }
+
+    /// Each of `functions` is registered: the target is up.
+    pub fn has_all<'a>(&self, functions: impl IntoIterator<Item = &'a str>) -> bool {
+        functions
+            .into_iter()
+            .all(|function_id| self.registered.contains_key(function_id))
+    }
+
+    /// `worker` registered a function, or a function of its name is: a
+    /// dependency is up.
+    pub fn has_any_of(&self, worker: &str) -> bool {
+        let prefix = format!("{worker}::");
+        self.registered
+            .iter()
+            .any(|(function_id, by)| by == worker || function_id.starts_with(&prefix))
+    }
+
+    /// The engine refused a client of `worker`: another live client has its name.
+    pub fn refused(&self, worker: &str) -> bool {
+        self.rejected
+            .iter()
+            .any(|rejected| rejected.worker == worker)
+    }
+
+    /// Reads the record until `up` holds, up to `within`. Returns the calls
+    /// read on the way, which belong to the start. Out of time:
+    /// [`FxError::WorkerNotUp`], with no `tail`; the caller adds the log of the
+    /// worker.
+    pub async fn wait_up(
+        &mut self,
+        client: &IIIClient,
+        worker: &str,
+        within: Duration,
+        up: impl Fn(&CallsReader) -> bool,
+    ) -> Result<Vec<RecordedCall>, FxError> {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut calls = Vec::new();
+        loop {
+            calls.extend(self.read(client).await?);
+            if up(self) {
+                return Ok(calls);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let refused = self.refused(worker);
+                let mut message = format!(
+                    "the worker `{worker}` did not register its functions in {} s.",
+                    within.as_secs()
+                );
+                if refused {
+                    message.push(' ');
+                    message.push_str(&refused_text(worker));
+                }
+                return Err(FxError::WorkerNotUp {
+                    message,
+                    tail: String::new(),
+                    refused,
+                });
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+}
+
+async fn calls_page(client: &IIIClient, after: u64) -> Result<Page<CallEvent>, FxError> {
+    let reply = call(
+        client,
+        "engine::calls::events",
+        json!({ "after": after }),
+        SHORT,
+    )
+    .await;
+    match reply {
+        Ok(reply) => serde_json::from_value(reply).map_err(|error| FxError::EngineFailed {
+            message: format!("a page of engine::calls::events: {error}"),
+            log: None,
+        }),
+        // One event larger than a reply: the check cannot see it.
+        Err(error) if error.code() == Some("payload_too_large") => Err(FxError::RecordLost {
+            record: "engine::calls::events".into(),
+            count: 1,
+        }),
+        Err(error) => Err(FxError::EngineFailed {
+            message: format!("engine::calls::events: {error}"),
+            log: None,
+        }),
+    }
+}
+
+/// The reader of `sandbox::network::events` of one VM.
+#[derive(Clone, Debug)]
+pub struct NetworkReader {
+    sandbox_id: String,
+    after: u64,
+}
+
+impl NetworkReader {
+    pub fn new(sandbox_id: impl Into<String>) -> Self {
+        NetworkReader {
+            sandbox_id: sandbox_id.into(),
+            after: 0,
+        }
+    }
+
+    /// The events since the last read.
+    pub async fn read(&mut self, client: &IIIClient) -> Result<Vec<NetworkEvent>, FxError> {
+        let sandbox_id = self.sandbox_id.clone();
+        read_pages("sandbox::network::events", &mut self.after, |after| {
+            network_page(client, &sandbox_id, after)
+        })
+        .await
+    }
+}
+
+async fn network_page(
+    client: &IIIClient,
+    sandbox_id: &str,
+    after: u64,
+) -> Result<Page<NetworkEvent>, FxError> {
+    let request = NetworkEventsRequest {
+        sandbox_id: sandbox_id.to_string(),
+        after,
+    };
+    let reply = call(
+        client,
+        "sandbox::network::events",
+        serde_json::to_value(request).unwrap_or(Value::Null),
+        SHORT,
+    )
+    .await
+    .map_err(|error| {
+        FxError::NoSandbox(format!("sandbox::network::events of {sandbox_id}: {error}"))
+    })?;
+    let reply: NetworkEventsResponse = serde_json::from_value(reply).map_err(|error| {
+        FxError::NoSandbox(format!(
+            "a page of sandbox::network::events of {sandbox_id}: {error}"
+        ))
+    })?;
+    Ok(Page {
+        events: reply.events,
+        next: reply.next,
+        dropped: reply.dropped,
+    })
+}
+
+/// Replaces the function mocks (`engine::calls::set`). An empty list removes them.
+pub async fn set_mocks(client: &IIIClient, mocks: &FunctionMocks) -> Result<(), FxError> {
+    call(client, "engine::calls::set", mocks.set_request(), SHORT)
+        .await
+        .map(drop)
+        .map_err(|error| FxError::EngineFailed {
+            message: format!("engine::calls::set: {error}"),
+            log: None,
+        })
+}
+
+// ---------------------------------------------------------------------------
+// The records as the parts of a Step
+// ---------------------------------------------------------------------------
+
+/// What the record of calls says the target did in one step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallParts {
+    /// The functions it called, not through an observer, in order.
+    pub calls: Vec<String>,
+    /// Its calls through an observer of one of its functions.
+    pub delivered: Vec<Delivered>,
+    /// The functions whose call a mock answered, once each.
+    pub mocked: Vec<String>,
+    /// The places in the case of the function mocks that answered.
+    pub used: BTreeSet<usize>,
+}
+
+/// The calls of `target`, as the demo reads them. A call to a function the
+/// engine hosts (`configuration::get`, `engine::*`, `sandbox::*`) is not a
+/// call to another worker: only a function a worker registered, or one that
+/// a mock answered, stays (R3).
+pub fn calls_of(
+    target: &str,
+    calls: &[RecordedCall],
+    is_worker_function: impl Fn(&str) -> bool,
+    mocks: &FunctionMocks,
+) -> CallParts {
+    let mut parts = CallParts::default();
+    for call in calls.iter().filter(|call| call.caller.worker == target) {
+        if call.observer.is_some() {
+            parts.delivered.push(Delivered {
+                function_id: call.function_id.clone(),
+                caller_function: call.caller.function_id.clone(),
+            });
+            continue;
+        }
+        if call.mock.is_none() && !is_worker_function(&call.function_id) {
+            continue;
+        }
+        parts.calls.push(call.function_id.clone());
+        if let Some(mock) = call.mock {
+            if !parts.mocked.contains(&call.function_id) {
+                parts.mocked.push(call.function_id.clone());
+            }
+            parts.used.extend(mocks.case_index(mock));
+        }
+    }
+    parts
+}
+
+/// What the network record says one VM did, without the traffic to the engine.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Flows {
+    /// One per protocol, host and port, in the order they came; `count` is the
+    /// number of connections, `action` the first one's.
+    pub found: Vec<Flow>,
+    /// The names that were resolved and never connected to, sorted.
+    pub dns_only: Vec<String>,
+}
+
+/// The flows of a VM, as the demo's `new_flows` builds them. `engine_port`:
+/// the port of the engine on the host, whose traffic is not the worker's.
+pub fn flows_of(events: &[NetworkEvent], engine_port: u16) -> Flows {
+    let mut found: Vec<Flow> = Vec::new();
+    let mut resolved: BTreeSet<String> = BTreeSet::new();
+    let mut connected: BTreeSet<String> = BTreeSet::new();
+    for event in events {
+        let (protocol, flow) = match event {
+            NetworkEvent::Dns(query) => {
+                resolved.insert(query.name.clone());
+                continue;
+            }
+            NetworkEvent::Tcp(flow) => ("tcp", flow),
+            NetworkEvent::Udp(flow) => ("udp", flow),
+        };
+        if flow.to == FlowPeer::Host && flow.port == engine_port {
+            continue;
+        }
+        let host = flow
+            .name
+            .clone()
+            .unwrap_or_else(|| flow.address.to_string());
+        connected.insert(host.clone());
+        let at = found
+            .iter()
+            .position(|f| f.protocol == protocol && f.host == host && f.port == flow.port);
+        let entry = match at {
+            Some(at) => &mut found[at],
+            None => {
+                found.push(Flow {
+                    protocol: protocol.to_string(),
+                    host,
+                    port: flow.port,
+                    action: action_text(flow.action).to_string(),
+                    count: 0,
+                });
+                let last = found.len() - 1;
+                &mut found[last]
+            }
+        };
+        entry.count += 1;
+    }
+    Flows {
+        found,
+        dns_only: resolved.difference(&connected).cloned().collect(),
+    }
+}
+
+fn action_text(action: iii_sandbox_contract::FlowAction) -> &'static str {
+    match action {
+        iii_sandbox_contract::FlowAction::Allowed => "allowed",
+        iii_sandbox_contract::FlowAction::Refused => "refused",
+        iii_sandbox_contract::FlowAction::Forwarded => "forwarded",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use iii_sandbox_contract::{DnsQuery, FlowAction, NetworkFlow, NetworkMode};
+    use serde_json::from_value;
+
+    use super::*;
+    use crate::fx::json::{Json, Obj};
+
+    /// A page of `engine::calls::events` in the engine's own form: the
+    /// `CallEvent` of `engine/src/workers/calls_record`, as serde writes it.
+    fn calls_page_json() -> Value {
+        json!({
+            "events": [
+                { "kind": "register", "at_ms": 1, "namespace": "default",
+                  "function_id": "orders::create", "worker": "orders" },
+                { "kind": "register", "at_ms": 2, "namespace": "default",
+                  "function_id": "orders::on-created", "worker": "orders" },
+                { "kind": "register", "at_ms": 3, "namespace": "default",
+                  "function_id": "notes::save", "worker": "notes" },
+                { "kind": "register", "at_ms": 4, "namespace": "default",
+                  "function_id": "audit::record", "worker": "audit" },
+                // The check calls the target: not the target's call.
+                { "kind": "call", "at_ms": 5, "namespace": "default",
+                  "function_id": "orders::create", "payload": { "sku": "A-1" },
+                  "invocation_id": "11111111-1111-1111-1111-111111111111",
+                  "caller": { "worker": "iii-fx-check" } },
+                // An engine-hosted function: dropped (R3).
+                { "kind": "call", "at_ms": 6, "namespace": "default",
+                  "function_id": "configuration::get", "payload": { "id": "orders" },
+                  "invocation_id": "22222222-2222-2222-2222-222222222222",
+                  "caller": { "worker": "orders", "function_id": "orders::create",
+                              "invocation_id": "11111111-1111-1111-1111-111111111111" } },
+                { "kind": "call", "at_ms": 7, "namespace": "default",
+                  "function_id": "notes::save", "payload": { "text": "hi" },
+                  "invocation_id": "33333333-3333-3333-3333-333333333333",
+                  "caller": { "worker": "orders", "function_id": "orders::create",
+                              "invocation_id": "11111111-1111-1111-1111-111111111111" } },
+                // A mock answered: it stays though no worker registered it.
+                { "kind": "call", "at_ms": 8, "namespace": "default",
+                  "function_id": "stock::reserve", "payload": { "sku": "A-1" },
+                  "invocation_id": "44444444-4444-4444-4444-444444444444",
+                  "caller": { "worker": "orders", "function_id": "orders::create" },
+                  "mock": 1 },
+                { "kind": "call", "at_ms": 9, "namespace": "default",
+                  "function_id": "stock::reserve", "payload": { "sku": "B-2" },
+                  "caller": { "worker": "orders" }, "mock": 0 },
+                // A call to nobody's function: dropped.
+                { "kind": "call", "at_ms": 10, "namespace": "default",
+                  "function_id": "ghost::run", "payload": {},
+                  "caller": { "worker": "orders" } },
+                // Through an observer of the target's function.
+                { "kind": "call", "at_ms": 11, "namespace": "default",
+                  "function_id": "audit::record", "payload": { "id": 7 },
+                  "invocation_id": "55555555-5555-5555-5555-555555555555",
+                  "caller": { "worker": "orders", "function_id": "orders::on-created" },
+                  "observer": "obs-1" },
+                // Another worker's call.
+                { "kind": "call", "at_ms": 12, "namespace": "default",
+                  "function_id": "audit::record", "payload": {},
+                  "caller": { "worker": "notes", "function_id": "notes::save" } },
+                { "kind": "rejected", "at_ms": 13, "namespace": "default",
+                  "worker": "orders", "code": "WORKER_NAMESPACE_CONFLICT" },
+                // A kind this reader does not know.
+                { "kind": "later", "at_ms": 14 },
+            ],
+            "next": 14,
+        })
+    }
+
+    fn function_mocks() -> FunctionMocks {
+        let case: Vec<Obj> = serde_json::from_value::<Json>(json!([
+            { "type": "http", "host": "a", "port": 80 },
+            { "type": "function", "function": "stock::reserve",
+              "request": { "payload": { "sku": "B-2" } }, "response": { "result": 0 } },
+            { "type": "function", "function": "stock::reserve", "response": { "result": 1 } },
+        ]))
+        .expect("JSON")
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|mock| mock.as_obj().cloned().expect("an object"))
+        .collect();
+        FunctionMocks::of(&case)
+    }
+
+    #[test]
+    fn the_calls_of_the_target_as_the_parts_of_a_step() {
+        let page: Page<CallEvent> = from_value(calls_page_json()).expect("a page");
+        assert_eq!((page.next, page.dropped), (14, 0));
+        let mut reader = CallsReader::new();
+        let calls = reader.take(page.events);
+        assert_eq!(calls.len(), 8);
+        assert_eq!(
+            reader.functions_of("orders"),
+            ["orders::create", "orders::on-created"]
+                .map(String::from)
+                .into()
+        );
+        assert!(reader.refused("orders") && !reader.refused("notes"));
+        assert!(reader.has_all(["orders::create", "notes::save"]));
+        assert!(!reader.has_all(["orders::create", "orders::get"]));
+        assert!(reader.has_any_of("audit") && !reader.has_any_of("stock"));
+
+        let parts = calls_of(
+            "orders",
+            &calls,
+            |id| reader.is_worker_function(id),
+            &function_mocks(),
+        );
+        assert_eq!(
+            parts,
+            CallParts {
+                calls: ["notes::save", "stock::reserve", "stock::reserve"]
+                    .map(String::from)
+                    .into(),
+                delivered: vec![Delivered {
+                    function_id: "audit::record".into(),
+                    caller_function: Some("orders::on-created".into()),
+                }],
+                mocked: vec!["stock::reserve".into()],
+                // Engine mocks 1 and 0 are the case's mocks 2 and 1.
+                used: [1, 2].into(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_dependency_is_up_by_its_name_too() {
+        let mut reader = CallsReader::new();
+        reader.take(vec![CallEvent::Register(Registered {
+            function_id: "state::get".into(),
+            worker: "6b1f0c1e-connection".into(),
+            namespace: "default".into(),
+        })]);
+        assert!(reader.has_any_of("state"));
+    }
+
+    fn flow(
+        name: Option<&str>,
+        address: [u8; 4],
+        port: u16,
+        to: FlowPeer,
+        action: FlowAction,
+    ) -> NetworkFlow {
+        NetworkFlow {
+            at_ms: 1,
+            address: IpAddr::V4(Ipv4Addr::from(address)),
+            port,
+            name: name.map(String::from),
+            to,
+            action,
+            mode: NetworkMode::Observe,
+        }
+    }
+
+    fn dns(name: &str) -> NetworkEvent {
+        NetworkEvent::Dns(DnsQuery {
+            at_ms: 1,
+            name: name.into(),
+            record_type: "A".into(),
+            answers: vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))],
+            mode: NetworkMode::Observe,
+        })
+    }
+
+    #[test]
+    fn the_flows_of_a_vm_as_the_demo_builds_them() {
+        let events = vec![
+            dns("pg.orders.internal"),
+            dns("carrier.mock"),
+            dns("only.resolved"),
+            dns("a.resolved"),
+            // The engine: not the worker's.
+            NetworkEvent::Tcp(flow(
+                None,
+                [100, 96, 0, 1],
+                49330,
+                FlowPeer::Host,
+                FlowAction::Allowed,
+            )),
+            NetworkEvent::Tcp(flow(
+                Some("pg.orders.internal"),
+                [198, 18, 0, 2],
+                5432,
+                FlowPeer::Outside,
+                FlowAction::Forwarded,
+            )),
+            NetworkEvent::Tcp(flow(
+                Some("carrier.mock"),
+                [198, 18, 0, 3],
+                8080,
+                FlowPeer::Outside,
+                FlowAction::Forwarded,
+            )),
+            NetworkEvent::Tcp(flow(
+                Some("pg.orders.internal"),
+                [198, 18, 0, 2],
+                5432,
+                FlowPeer::Outside,
+                FlowAction::Refused,
+            )),
+            // No name: the address. Another port of the host is the worker's.
+            NetworkEvent::Udp(flow(
+                None,
+                [10, 0, 0, 9],
+                53,
+                FlowPeer::Outside,
+                FlowAction::Refused,
+            )),
+            NetworkEvent::Tcp(flow(
+                None,
+                [100, 96, 0, 1],
+                8080,
+                FlowPeer::Host,
+                FlowAction::Refused,
+            )),
+        ];
+        let flows = flows_of(&events, 49330);
+        let found: Vec<(&str, &str, u16, &str, u64)> = flows
+            .found
+            .iter()
+            .map(|f| {
+                (
+                    f.protocol.as_str(),
+                    f.host.as_str(),
+                    f.port,
+                    f.action.as_str(),
+                    f.count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("tcp", "pg.orders.internal", 5432, "forwarded", 2),
+                ("tcp", "carrier.mock", 8080, "forwarded", 1),
+                ("udp", "10.0.0.9", 53, "refused", 1),
+                ("tcp", "100.96.0.1", 8080, "refused", 1),
+            ]
+        );
+        assert_eq!(flows.dns_only, vec!["a.resolved", "only.resolved"]);
+    }
+
+    #[test]
+    fn a_page_of_network_events_in_the_contract_form() {
+        // As the adapter writes them: one JSON object per event.
+        let page: NetworkEventsResponse = from_value(json!({
+            "events": [
+                { "kind": "dns", "at_ms": 1, "name": "feed.mock", "record_type": "A",
+                  "answers": ["198.18.0.7"], "mode": "observe" },
+                { "kind": "tcp", "at_ms": 2, "address": "198.18.0.7", "port": 8080,
+                  "name": "feed.mock", "to": "outside", "action": "refused", "mode": "observe" },
+                { "kind": "udp", "at_ms": 3, "address": "100.96.0.1", "port": 49330,
+                  "to": "host", "action": "allowed", "mode": "observe" },
+            ],
+            "next": 3,
+        }))
+        .expect("a page");
+        let flows = flows_of(&page.events, 49330);
+        assert_eq!(
+            flows.found,
+            vec![Flow {
+                protocol: "tcp".into(),
+                host: "feed.mock".into(),
+                port: 8080,
+                action: "refused".into(),
+                count: 1,
+            }]
+        );
+        assert!(flows.dns_only.is_empty());
+    }
+
+    fn page(events: &[u64], next: u64, dropped: u64) -> Page<u64> {
+        Page {
+            events: events.to_vec(),
+            next,
+            dropped,
+        }
+    }
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn pages_are_read_until_one_is_empty() {
+        let pages = RefCell::new(vec![page(&[1, 2], 2, 0), page(&[3], 3, 0), page(&[], 3, 0)]);
+        let asked = RefCell::new(Vec::new());
+        let mut after = 0;
+        let events = block_on(read_pages("r", &mut after, |from| {
+            asked.borrow_mut().push(from);
+            let next = pages.borrow_mut().remove(0);
+            async move { Ok(next) }
+        }))
+        .expect("events");
+        assert_eq!(events, vec![1, 2, 3]);
+        assert_eq!(after, 3);
+        assert_eq!(*asked.borrow(), vec![0, 2, 3]);
+    }
+
+    #[test]
+    fn a_page_that_does_not_move_ends_the_read() {
+        let mut after = 5;
+        let events = block_on(read_pages("r", &mut after, |_| async {
+            Ok(page(&[9], 5, 0))
+        }))
+        .expect("events");
+        assert_eq!((events, after), (vec![9], 5));
+    }
+
+    #[test]
+    fn a_dropped_event_loses_the_record() {
+        let mut after = 0;
+        let error = block_on(read_pages("engine::calls::events", &mut after, |_| async {
+            Ok(page(&[4], 4, 3))
+        }))
+        .expect_err("lost");
+        assert_eq!(error.code(), "FX_RECORD_LOST");
+        assert_eq!(error.to_string(), "engine::calls::events lost 3 events");
+        assert_eq!(after, 0);
+    }
+
+    #[test]
+    fn the_engine_of_the_check_records_calls_and_routes_to_the_adapter() {
+        let spec = engine_spec(49555);
+        assert_eq!(spec.url, "ws://127.0.0.1:49555");
+        let manager = serde_yaml::to_string(&spec.workers["iii-worker-manager"]).expect("yaml");
+        assert_eq!(manager, "host: 127.0.0.1\nport: 49555\n");
+        assert!(spec.workers["iii-calls-record"].is_null());
+        assert_eq!(
+            spec.sandbox,
+            Some(SandboxSpec {
+                adapter: "sandbox-libkrun".into(),
+                namespace: Some("default".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn the_cleanup_keeps_each_vm_once() {
+        let vms = Vms::default();
+        vms.add("a");
+        vms.add("b");
+        vms.add("a");
+        vms.remove("b");
+        assert_eq!(vms.ids(), vec!["a"]);
+    }
+
+    #[test]
+    fn a_stack_with_nothing_left_drops_quietly() {
+        let parts = Parts::default();
+        assert!(parts.is_empty());
+        drop(parts);
+    }
+
+    #[test]
+    fn an_adapter_without_the_policy_is_named() {
+        let info: AdapterInfo = from_value(json!({
+            "adapter": "sandbox-libkrun",
+            "adapter_version": "0.5.1",
+            "contract": { "major": 1, "minor": 4 },
+            "features": ["worker.build"],
+        }))
+        .expect("info");
+        assert!(!info.supports(FEATURE_NETWORK_POLICY));
+        assert_eq!(
+            no_policy_text(&info),
+            "the sandbox adapter sandbox-libkrun 0.5.1 (contract 1.4) does not announce \
+             `network.policy`. fx::check needs sandbox-libkrun 0.5.2 or later; set \
+             III_FX_SANDBOX_ADAPTER to such a build."
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_engine_that_exits_keeps_its_log() {
+        let root = tempfile::tempdir().expect("dir");
+        let mut options = Options::with_binary("/bin/false");
+        options.temp_root = root.path().to_path_buf();
+        let error = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(Stack::start(&options))
+        {
+            Ok(_) => panic!("/bin/false is no engine"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), "FX_ENGINE_FAILED");
+        let FxError::EngineFailed { log: Some(log), .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(log.starts_with(root.path()) && log.is_file(), "{error}");
+        assert!(error.to_string().contains("Its log"), "{error}");
+    }
+
+    #[test]
+    fn the_tail_of_a_log() {
+        let dir = tempfile::tempdir().expect("dir");
+        let log = dir.path().join("a.log");
+        std::fs::write(&log, "1\n2\n\n3\n4\n").expect("write");
+        assert_eq!(tail(&log, 2), "3\n4");
+        assert_eq!(tail(&log, 9), "1\n2\n3\n4");
+        assert!(tail(&dir.path().join("none"), 2).starts_with('('));
+    }
+}

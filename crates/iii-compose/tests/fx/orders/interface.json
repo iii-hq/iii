@@ -1,0 +1,563 @@
+{
+  "worker": "orders",
+  "source": {
+    "fx.ts": "sha256:75b7e9ef7779b3ec8fcd40329cd7c39763eb2231952ade8fc6427c31971ff747",
+    "worker.ts": "sha256:21d8c6a3bbfe7b3378662f8c8bc2edb3a7e9f4da8b7f03308e45689f39829757"
+  },
+  "functions": [
+    {
+      "id": "orders::add-note",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "notes::save",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "name": "notes:Notes",
+          "place": {
+            "memory": "notes"
+          },
+          "by": "notes::save"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::get",
+          "by": "notes::save"
+        },
+        {
+          "kind": "call",
+          "function": "audit::log",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "name": "audit:AuditLog",
+          "place": {
+            "file": "/work/audit.log"
+          },
+          "by": "audit::log"
+        },
+        {
+          "kind": "call",
+          "function": "notes::get",
+          "by": "audit::log"
+        },
+        {
+          "kind": "read",
+          "name": "notes:Notes",
+          "place": {
+            "memory": "notes"
+          },
+          "by": "audit::log"
+        }
+      ]
+    },
+    {
+      "id": "orders::cache-health",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "connect",
+          "name": "orders:Cache",
+          "place": {
+            "host": "cache.orders.internal",
+            "port": 6379
+          },
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "name": "orders:HealthLog",
+          "place": {
+            "file": "/work/data/health.log"
+          },
+          "grade": "seen"
+        }
+      ]
+    },
+    {
+      "id": "orders::clear-drafts",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "orders:Drafts",
+          "place": {
+            "folder": "/work/data/drafts"
+          },
+          "grade": "ran"
+        },
+        {
+          "kind": "delete",
+          "name": "orders:Drafts",
+          "place": {
+            "folder": "/work/data/drafts"
+          },
+          "grade": "seen"
+        }
+      ]
+    },
+    {
+      "id": "orders::create",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "post",
+          "name": "orders:Fiscal",
+          "place": {
+            "host": "api.fiscal.example",
+            "port": 443
+          },
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "orders:Orders",
+          "place": {
+            "table": "orders",
+            "host": "pg.orders.internal",
+            "port": 5432
+          },
+          "grade": "seen"
+        },
+        {
+          "kind": "post",
+          "name": "orders:ShipFast",
+          "place": {
+            "host": "api.shipfast.example",
+            "port": 443
+          },
+          "grade": "in code"
+        },
+        {
+          "kind": "call",
+          "function": "notes::save",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "notes:Notes",
+          "place": {
+            "memory": "notes"
+          },
+          "by": "notes::save"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::get",
+          "by": "notes::save"
+        }
+      ]
+    },
+    {
+      "id": "orders::export",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "orders:Export",
+          "place": {
+            "file": "/work/data/export.csv"
+          },
+          "grade": "seen"
+        },
+        {
+          "kind": "connect",
+          "name": "orders:Sftp",
+          "place": {
+            "host": "sftp.partner.example",
+            "port": 22
+          },
+          "grade": "seen"
+        }
+      ]
+    },
+    {
+      "id": "orders::fulfil",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "orders:Drafts",
+          "place": {
+            "folder": "/work/data/drafts"
+          },
+          "grade": "ran"
+        },
+        {
+          "kind": "write",
+          "name": "orders:Orders",
+          "place": {
+            "table": "orders",
+            "host": "pg.orders.internal",
+            "port": 5432
+          },
+          "grade": "seen"
+        },
+        {
+          "kind": "post",
+          "name": "orders:CARRIER_URL",
+          "place": {
+            "env": "CARRIER_URL",
+            "host": "api.carrier.example",
+            "port": 443
+          },
+          "grade": "seen"
+        },
+        {
+          "kind": "call",
+          "function": "stock::reserve",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "stock"
+          },
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "call",
+          "function": "audit::log",
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "write",
+          "name": "audit:AuditLog",
+          "place": {
+            "file": "/work/audit.log"
+          },
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "call",
+          "function": "notes::get",
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "read",
+          "name": "notes:Notes",
+          "place": {
+            "memory": "notes"
+          },
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "call",
+          "function": "stock::on-reserved",
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "stock"
+          },
+          "by": "stock::reserve"
+        }
+      ]
+    },
+    {
+      "id": "orders::get",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "orders:Orders",
+          "place": {
+            "table": "orders",
+            "host": "pg.orders.internal",
+            "port": 5432
+          },
+          "grade": "seen"
+        }
+      ]
+    },
+    {
+      "id": "orders::notify",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "post",
+          "name": "orders:Sms",
+          "place": {
+            "host": "sms.gateway.example",
+            "port": 443
+          },
+          "grade": "seen"
+        },
+        {
+          "kind": "connect",
+          "name": "orders:Smtp",
+          "place": {
+            "host": "smtp.mail.example",
+            "port": 587
+          },
+          "grade": "in code"
+        }
+      ]
+    },
+    {
+      "id": "orders::price",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": ["deterministic"],
+      "effects": []
+    },
+    {
+      "id": "orders::read-draft",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "orders:Drafts",
+          "place": {
+            "folder": "/work/data/drafts"
+          },
+          "grade": "ran"
+        }
+      ]
+    },
+    {
+      "id": "orders::remember",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "state::set",
+          "grade": "seen"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::set",
+          "by": "state::set"
+        },
+        {
+          "kind": "call",
+          "function": "state::get",
+          "grade": "seen"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::get",
+          "by": "state::get"
+        }
+      ]
+    },
+    {
+      "id": "orders::reserve",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::reserve",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "stock"
+          },
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "call",
+          "function": "audit::log",
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "write",
+          "name": "audit:AuditLog",
+          "place": {
+            "file": "/work/audit.log"
+          },
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "call",
+          "function": "notes::get",
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "read",
+          "name": "notes:Notes",
+          "place": {
+            "memory": "notes"
+          },
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "call",
+          "function": "stock::on-reserved",
+          "by": "stock::reserve"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "stock"
+          },
+          "by": "stock::reserve"
+        }
+      ]
+    },
+    {
+      "id": "orders::save-draft",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": ["idempotent"],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "orders:Drafts",
+          "place": {
+            "folder": "/work/data/drafts"
+          },
+          "grade": "seen"
+        }
+      ]
+    },
+    {
+      "id": "orders::ship",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "post",
+          "name": "orders:CARRIER_URL",
+          "place": {
+            "env": "CARRIER_URL",
+            "host": "api.carrier.example",
+            "port": 443
+          },
+          "grade": "seen"
+        },
+        {
+          "kind": "post",
+          "name": "orders:Sms",
+          "place": {
+            "host": "sms.gateway.example",
+            "port": 443
+          },
+          "grade": "seen"
+        },
+        {
+          "kind": "call",
+          "function": "notes::save",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "name": "notes:Notes",
+          "place": {
+            "memory": "notes"
+          },
+          "by": "notes::save"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::get",
+          "by": "notes::save"
+        }
+      ]
+    },
+    {
+      "id": "orders::summary",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "notes::get",
+          "grade": "seen"
+        },
+        {
+          "kind": "read",
+          "name": "notes:Notes",
+          "place": {
+            "memory": "notes"
+          },
+          "by": "notes::get"
+        }
+      ]
+    },
+    {
+      "id": "orders::track",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "get",
+          "name": "orders:ShipFast",
+          "place": {
+            "host": "api.shipfast.example",
+            "port": 443
+          },
+          "grade": "seen"
+        }
+      ]
+    }
+  ]
+}

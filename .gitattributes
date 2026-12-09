@@ -23,3 +23,7 @@ sdk/packages/node/iii-browser/tests/integration/observe-local.test.ts linguist-g
 sdk/packages/node/iii-browser/tests/integration/observe-fault-tolerance.test.ts linguist-generated
 # Raw benchmark runs; bench-baseline.md is the readable summary.
 tech-specs/2026-10-29-observe-v2/bench-baseline.json linguist-generated
+# Recorded runs of the fx::check demo (crates/iii-compose/tests/fx/README.md).
+# The test compares bytes, so the checkout keeps LF on each OS.
+crates/iii-compose/tests/fx/** text eol=lf
+crates/iii-compose/tests/fx/*/*.json linguist-generated
