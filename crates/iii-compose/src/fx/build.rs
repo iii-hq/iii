@@ -56,6 +56,9 @@ pub const NOT_SOURCE: [&str; 8] = [
     "__pycache__",
 ];
 
+/// The cargo option of its JSON messages, on stdout; the errors stay text, on stderr.
+const MESSAGE_FORMAT: &str = "--message-format=json-render-diagnostics";
+
 /// The oldest glibc that a Mac build links against. The `node` image (Debian)
 /// has a newer one; cargo-zigbuild alone would take 2.17.
 const GLIBC_FLOOR: &str = "2.28";
@@ -212,6 +215,8 @@ pub struct Command {
     pub cwd: PathBuf,
     /// Added to the env of this process.
     pub env: Vec<(String, String)>,
+    /// Where its output goes: this file, or the log (None). Its errors go to the log.
+    pub stdout: Option<PathBuf>,
 }
 
 /// The build of one worker, before it runs.
@@ -229,8 +234,11 @@ pub struct Plan {
     /// Files to write after the copy, each into its folder.
     pub files: Vec<(PathBuf, BuildFile)>,
     pub steps: Vec<Command>,
-    /// The program of a binary worker.
+    /// The program of a binary worker. Rust: where cargo puts it by default;
+    /// the place that cargo names in [`Plan::messages`] wins.
     pub binary: Option<PathBuf>,
+    /// Rust: the JSON messages of cargo, with the place of the program.
+    pub messages: Option<PathBuf>,
 }
 
 /// A built worker.
@@ -320,6 +328,7 @@ fn plan_with(
         files: Vec::new(),
         steps: Vec::new(),
         binary: None,
+        messages: None,
     };
     if request.deploy.as_deref() != Some("binary") {
         let language = match request.language.as_deref() {
@@ -341,19 +350,23 @@ fn plan_with(
     let bin = request.bin.as_deref().ok_or_else(|| {
         format!("`{name}` is `deploy: binary`, and its iii.worker.yaml has no `bin`.")
     })?;
-    plain_name(bin, &format!("`bin` of `{name}`"))?;
+    let compiled = || plain_name(bin, &format!("`bin` of `{name}`"));
     match request.language.as_deref() {
         Some("rust") if exists(&folder.join("Cargo.toml")) => {
+            compiled()?;
             rust(&mut plan, host, request, bin)?;
         }
-        Some("go") if exists(&folder.join("go.mod")) => go(&mut plan, host, request, bin),
+        Some("go") if exists(&folder.join("go.mod")) => {
+            compiled()?;
+            go(&mut plan, host, request, bin);
+        }
         _ => {
             if request.coverage {
                 return Err(format!(
                     "`{name}` is a binary with no rust or go source beside it. The check measures the coverage of the worker under test, and that needs its source."
                 ));
             }
-            let binary = folder.join(bin);
+            let binary = prebuilt(folder, bin).map_err(|m| format!("`{name}`: {m}"))?;
             if !exists(&binary) {
                 return Err(format!(
                     "`{name}` is a binary worker, and {} is not there.",
@@ -380,6 +393,9 @@ fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(),
     }
     let build = plan.build.clone();
     plan.dirs.push(build.clone());
+    // A `build.target` in the worker's cargo config moves the program: cargo names its place.
+    let messages = build.join("cargo-messages.json");
+    plan.messages = Some(messages.clone());
     // Known limit: the target folder is new for each check, so each build is cold.
     if !request.coverage {
         let target = build.join("target");
@@ -393,11 +409,12 @@ fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(),
             args.extend(["--target".to_string(), cross.target.clone()]);
             release.push(&cross.triple);
         }
-        args.extend(["--locked", "--bin", bin].map(str::to_string));
+        args.extend(["--locked", MESSAGE_FORMAT, "--bin", bin].map(str::to_string));
         plan.steps.push(Command {
             args,
             cwd: request.folder.clone(),
             env: vec![("CARGO_TARGET_DIR".to_string(), path_text(&target))],
+            stdout: Some(messages),
         });
         plan.binary = Some(release.join("release").join(bin));
         return Ok(());
@@ -430,6 +447,7 @@ fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(),
         args: additions.compile.clone(),
         cwd: build.clone(),
         env: Vec::new(),
+        stdout: None,
     });
     // The wrapper instruments the build scripts of the worker too: their
     // profiles go here, not into the worker's folder.
@@ -439,9 +457,10 @@ fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(),
         path_text(&profiles.join("%p.profraw")),
     ));
     plan.steps.push(Command {
-        args: additions.command(&["--locked".to_string()]),
+        args: additions.command(&["--locked".to_string(), MESSAGE_FORMAT.to_string()]),
         cwd: request.folder.clone(),
         env,
+        stdout: Some(messages),
     });
     plan.binary = Some(additions.binary);
     Ok(())
@@ -473,6 +492,7 @@ fn go(plan: &mut Plan, host: Host, request: &Request, bin: &str) {
             args: additions.command(&binary),
             cwd: source,
             env,
+            stdout: None,
         });
     } else {
         plan.steps.push(Command {
@@ -485,9 +505,30 @@ fn go(plan: &mut Plan, host: Host, request: &Request, bin: &str) {
             ],
             cwd: request.folder.clone(),
             env,
+            stdout: None,
         });
     }
     plan.binary = Some(binary);
+}
+
+/// The program of a prebuilt worker: `bin`, a path under its folder with no
+/// `..` part. The planner and the build take it from here.
+pub fn prebuilt(folder: &Path, bin: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let path = Path::new(bin);
+    let parts: Vec<Component> = path.components().collect();
+    let inside = parts
+        .iter()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        && parts
+            .iter()
+            .any(|part| matches!(part, Component::Normal(_)));
+    if !inside {
+        return Err(format!(
+            "`bin` `{bin}` is not a path in the folder of the worker."
+        ));
+    }
+    Ok(folder.join(path))
 }
 
 /// A name that is one plain part of a path.
@@ -519,7 +560,13 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
             return Err(log.error(BuildErrorKind::Failed, message));
         }
     }
-    let (root, files) = match &plan.binary {
+    let binary = match (&plan.messages, &request.bin) {
+        (Some(messages), Some(bin)) => {
+            Some(reported(messages, bin).map_err(|m| log.error(BuildErrorKind::Failed, m))?)
+        }
+        _ => plan.binary.clone(),
+    };
+    let (root, files) = match &binary {
         Some(binary) => {
             if plan.kind != Kind::Binary {
                 is_program_for(binary, host.guest)
@@ -546,17 +593,46 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
     let coverage = plan.tool.map(|tool| Coverage {
         tool,
         folder: request.folder.clone(),
-        binary: plan.binary.clone().filter(|_| tool == Tool::Llvm),
+        binary: binary.clone().filter(|_| tool == Tool::Llvm),
         llvm_tools: llvm,
     });
     Ok(Built {
         kind: plan.kind,
         root,
         files,
-        binary: plan.binary,
+        binary,
         coverage,
         log: log.path,
     })
+}
+
+/// The program `bin` that cargo built, from its JSON messages in `messages`.
+fn reported(messages: &Path, bin: &str) -> Result<PathBuf, String> {
+    let text = fs::read_to_string(messages)
+        .map_err(|e| format!("cannot read {}: {e}", messages.display()))?;
+    executable_of(&text, bin).ok_or_else(|| {
+        format!(
+            "cargo named no program `{bin}` in its messages ({}).",
+            messages.display()
+        )
+    })
+}
+
+/// The `executable` of the `compiler-artifact` of the binary `bin`, in the
+/// JSON lines of cargo. A line that is not JSON is skipped.
+fn executable_of(messages: &str, bin: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| {
+            message["reason"] == "compiler-artifact"
+                && message["target"]["name"] == bin
+                && message["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+        })
+        .filter_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .next_back()
 }
 
 /// Checks each tool of `plan` on the host; the LLVM tools are added when the
@@ -811,12 +887,18 @@ impl Log {
                 .map(Stdio::from)
                 .map_err(|e| format!("cannot write {}: {e}", self.path.display()))
         };
+        let stdout = match &step.stdout {
+            Some(path) => fs::File::create(path)
+                .map(Stdio::from)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
+            None => output(&file)?,
+        };
         let mut command = tokio::process::Command::new(program);
         command
             .args(args)
             .current_dir(&step.cwd)
             .envs(step.env.iter().map(|(k, v)| (k, v)))
-            .stdout(output(&file)?)
+            .stdout(stdout)
             .stderr(output(&file)?);
         let child =
             Running(spawn_supervised(command).map_err(|e| format!("cannot run `{program}`: {e}"))?);
@@ -850,6 +932,9 @@ fn shown(step: &Command) -> String {
     for arg in &step.args {
         text.push(' ');
         text.push_str(arg);
+    }
+    if let Some(stdout) = &step.stdout {
+        text.push_str(&format!(" > {}", stdout.display()));
     }
     text
 }
@@ -1010,6 +1095,7 @@ mod tests {
                         ]),
                         cwd: PathBuf::from("/t/build/state"),
                         env: Vec::new(),
+                        stdout: None,
                     },
                     Command {
                         args: strings(&[
@@ -1017,6 +1103,7 @@ mod tests {
                             "rustc",
                             "--release",
                             "--locked",
+                            "--message-format=json-render-diagnostics",
                             "--bin",
                             "state",
                             "--",
@@ -1029,12 +1116,17 @@ mod tests {
                             ("RUSTC_WORKSPACE_WRAPPER", "/t/build/state/rustc-coverage"),
                             ("LLVM_PROFILE_FILE", "/t/build/state/profiles/%p.profraw"),
                         ]),
+                        stdout: Some(PathBuf::from("/t/build/state/cargo-messages.json")),
                     },
                 ]
             );
             assert_eq!(
                 plan.binary,
                 Some(PathBuf::from("/t/build/state/target/release/state"))
+            );
+            assert_eq!(
+                plan.messages,
+                Some(PathBuf::from("/t/build/state/cargo-messages.json"))
             );
         }
     }
@@ -1072,6 +1164,7 @@ mod tests {
                     ]),
                     cwd: PathBuf::from("/t/build/state"),
                     env: Vec::new(),
+                    stdout: None,
                 },
                 Command {
                     args: strings(&[
@@ -1081,6 +1174,7 @@ mod tests {
                         "--target",
                         "aarch64-unknown-linux-gnu.2.28",
                         "--locked",
+                        "--message-format=json-render-diagnostics",
                         "--bin",
                         "state",
                         "--",
@@ -1093,6 +1187,7 @@ mod tests {
                         ("RUSTC_WORKSPACE_WRAPPER", "/t/build/state/rustc-coverage"),
                         ("LLVM_PROFILE_FILE", "/t/build/state/profiles/%p.profraw"),
                     ]),
+                    stdout: Some(PathBuf::from("/t/build/state/cargo-messages.json")),
                 },
             ]
         );
@@ -1115,9 +1210,18 @@ mod tests {
         assert_eq!(
             linux.steps,
             [Command {
-                args: strings(&["cargo", "build", "--release", "--locked", "--bin", "notes"]),
+                args: strings(&[
+                    "cargo",
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--message-format=json-render-diagnostics",
+                    "--bin",
+                    "notes"
+                ]),
                 cwd: PathBuf::from("/w/notes"),
                 env: env(&[("CARGO_TARGET_DIR", "/t/build/notes/target")]),
+                stdout: Some(PathBuf::from("/t/build/notes/cargo-messages.json")),
             }]
         );
         assert_eq!(
@@ -1143,6 +1247,7 @@ mod tests {
                 "--target",
                 "aarch64-unknown-linux-gnu.2.28",
                 "--locked",
+                "--message-format=json-render-diagnostics",
                 "--bin",
                 "notes"
             ])
@@ -1182,6 +1287,7 @@ mod tests {
                     ]),
                     cwd: PathBuf::from("/t/build/stock/src"),
                     env: env(&[("CGO_ENABLED", "0"), ("GOOS", "linux"), ("GOARCH", goarch)]),
+                    stdout: None,
                 }]
             );
             assert_eq!(plan.binary, Some(PathBuf::from("/t/build/stock/stock")));
@@ -1201,6 +1307,7 @@ mod tests {
                 args: strings(&["go", "build", "-o", "/t/build/stock/stock", "."]),
                 cwd: PathBuf::from("/w/stock"),
                 env: env(&[("CGO_ENABLED", "0"), ("GOOS", "linux"), ("GOARCH", "arm64")]),
+                stdout: None,
             }]
         );
     }
@@ -1221,6 +1328,28 @@ mod tests {
         let target = request("tool", "rust", Some("binary"), true);
         let error = plan_of(LINUX_X86, &target, &["/w/tool/tool"]).unwrap_err();
         assert!(error.contains("needs its source"), "{error}");
+
+        // A path under the folder, as the planner takes it.
+        let mut sub = dep.clone();
+        sub.bin = Some("bin/tool".to_string());
+        let plan = plan_of(LINUX_X86, &sub, &["/w/tool/bin/tool"]).unwrap();
+        assert_eq!(plan.binary, Some(PathBuf::from("/w/tool/bin/tool")));
+        for bin in ["../tool", "/usr/bin/tool", "bin/../../tool", "", "."] {
+            sub.bin = Some(bin.to_string());
+            let error = plan_of(LINUX_X86, &sub, &["/w/tool/tool"]).unwrap_err();
+            assert!(
+                error.contains("not a path in the folder"),
+                "{bin:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_compiled_binary_has_a_plain_name() {
+        let mut req = request("state", "rust", Some("binary"), false);
+        req.bin = Some("bin/state".to_string());
+        let error = plan_of(LINUX_X86, &req, &["/w/state/Cargo.toml"]).unwrap_err();
+        assert!(error.contains("not a plain file name"), "{error}");
     }
 
     #[test]
@@ -1289,6 +1418,7 @@ mod tests {
             args: strings(&["cargo", "build", "--release", "--locked", "--bin", "w"]),
             cwd: PathBuf::from("/w/x"),
             env: Vec::new(),
+            stdout: None,
         };
         let tail = "error: the lock file /w/x/Cargo.lock needs to be updated but --locked was passed to prevent this";
         let message = lock_message(&step, tail).unwrap();
@@ -1303,6 +1433,30 @@ mod tests {
             ..step
         };
         assert_eq!(lock_message(&go, tail), None);
+    }
+
+    /// Lines of `cargo build --message-format=json-render-diagnostics`: a build
+    /// script, a library, then the binary in the folder of a `build.target`.
+    const CARGO_MESSAGES: &str = r#"{"reason":"build-script-executed","package_id":"path+file:///w/state#0.1.0","out_dir":"/t/target/x86_64-unknown-linux-gnu/release/build/state-1/out"}
+{"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0","target":{"kind":["lib"],"crate_types":["lib"],"name":"serde","src_path":"/r/serde/src/lib.rs"},"filenames":["/t/target/x86_64-unknown-linux-gnu/release/deps/libserde-1.rlib"],"executable":null,"fresh":false}
+not json: a line of a tool
+{"reason":"compiler-artifact","package_id":"path+file:///w/state#0.1.0","target":{"kind":["lib"],"crate_types":["lib"],"name":"state","src_path":"/w/state/src/lib.rs"},"filenames":["/t/target/x86_64-unknown-linux-gnu/release/deps/libstate-2.rlib"],"executable":null,"fresh":false}
+{"reason":"compiler-artifact","package_id":"path+file:///w/state#0.1.0","target":{"kind":["bin"],"crate_types":["bin"],"name":"state","src_path":"/w/state/src/main.rs"},"filenames":["/t/target/x86_64-unknown-linux-gnu/release/state"],"executable":"/t/target/x86_64-unknown-linux-gnu/release/state","fresh":false}
+{"reason":"build-finished","success":true}
+"#;
+
+    #[test]
+    fn the_program_is_where_cargo_says() {
+        assert_eq!(
+            executable_of(CARGO_MESSAGES, "state"),
+            Some(PathBuf::from(
+                "/t/target/x86_64-unknown-linux-gnu/release/state"
+            ))
+        );
+        // The library of the same name is not the program; no other binary is.
+        assert_eq!(executable_of(CARGO_MESSAGES, "serde"), None);
+        assert_eq!(executable_of(CARGO_MESSAGES, "other"), None);
+        assert_eq!(executable_of("", "state"), None);
     }
 
     #[test]
@@ -1499,6 +1653,7 @@ mod tests {
             args: strings(&["/bin/sh", "-c", "echo out; echo \"$X\" >&2; exit 3"]),
             cwd: dir.path().to_path_buf(),
             env: env(&[("X", "err")]),
+            stdout: None,
         };
         let message = log.run(&step).await.unwrap_err();
         assert!(message.starts_with("`/bin/sh -c` failed"), "{message}");
@@ -1513,6 +1668,30 @@ mod tests {
             "{}",
             error.tail
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_step_with_its_own_stdout_keeps_its_errors_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::create(dir.path(), "w").unwrap();
+        let messages = dir.path().join("cargo-messages.json");
+        let step = Command {
+            args: strings(&["/bin/sh", "-c", "echo '{\"a\":1}'; echo warning >&2"]),
+            cwd: dir.path().to_path_buf(),
+            env: Vec::new(),
+            stdout: Some(messages.clone()),
+        };
+        log.run(&step).await.unwrap();
+        assert_eq!(fs::read_to_string(&messages).unwrap(), "{\"a\":1}\n");
+        let text = fs::read_to_string(&log.path).unwrap();
+        assert!(
+            text.ends_with(&format!("> {}\nwarning\n", messages.display())),
+            "{text}"
+        );
+        // No program in the messages: an error that names the file.
+        let error = reported(&messages, "state").unwrap_err();
+        assert!(error.contains("cargo named no program `state`"), "{error}");
     }
 
     /// The future of a step, dropped while it runs, kills the step's group.
@@ -1530,6 +1709,7 @@ mod tests {
             ]),
             cwd: dir.path().to_path_buf(),
             env: Vec::new(),
+            stdout: None,
         };
         let run = log.run(&step);
         let wait_pid = async {

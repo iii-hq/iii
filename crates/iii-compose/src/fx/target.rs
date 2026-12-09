@@ -40,19 +40,6 @@ pub use crate::manifest::MANIFEST_FILE;
 pub const CASES_FILE: &str = "cases.json";
 pub const INTERFACE_FILE: &str = "interface.json";
 
-/// Files and folders of a worker folder that the check keeps for itself: they
-/// do not go to the VM.
-pub const NOT_SOURCE: [&str; 8] = [
-    "cases.json",
-    "effects.json",
-    "interface.json",
-    "node_modules",
-    "target",
-    ".git",
-    ".venv",
-    "__pycache__",
-];
-
 /// The image of a binary: a Linux with glibc, and no more.
 pub const BINARY_IMAGE: &str = "node";
 
@@ -151,24 +138,76 @@ pub struct WorkerManifest {
 /// The manifest in `folder`, or None when there is none.
 pub fn read_manifest(folder: &Path) -> Result<Option<WorkerManifest>, FxError> {
     let path = folder.join(MANIFEST_FILE);
-    let text = match fs::read_to_string(&path) {
+    let Some(value) = manifest_yaml(&path)? else {
+        return Ok(None);
+    };
+    manifest_of(&value, &path).map(Some)
+}
+
+/// The `dependencies` of the manifest in `folder`, and no other key: a worker
+/// out of the run is not checked.
+fn read_dependencies(folder: &Path) -> Result<Vec<String>, FxError> {
+    let path = folder.join(MANIFEST_FILE);
+    let Some(value) = manifest_yaml(&path)? else {
+        return Ok(Vec::new());
+    };
+    let empty = serde_yaml::Mapping::new();
+    dependencies_of(mapping_of(&value, &path, &empty)?, &path)
+}
+
+fn manifest_yaml(path: &Path) -> Result<Option<serde_yaml::Value>, FxError> {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(bad(format!("cannot read {}: {error}", path.display()))),
     };
-    let value: serde_yaml::Value = serde_yaml::from_str(&text)
-        .map_err(|error| bad(format!("{} is not YAML: {error}", path.display())))?;
-    manifest_of(&value, &path).map(Some)
+    serde_yaml::from_str(&text)
+        .map(Some)
+        .map_err(|error| bad(format!("{} is not YAML: {error}", path.display())))
+}
+
+fn mapping_of<'a>(
+    value: &'a serde_yaml::Value,
+    path: &Path,
+    empty: &'a serde_yaml::Mapping,
+) -> Result<&'a serde_yaml::Mapping, FxError> {
+    match value {
+        serde_yaml::Value::Mapping(map) => Ok(map),
+        serde_yaml::Value::Null => Ok(empty),
+        _ => Err(bad(format!("{} must be a mapping.", path.display()))),
+    }
+}
+
+/// The keys of `dependencies` (or its items, when it is a list).
+fn dependencies_of(map: &serde_yaml::Mapping, path: &Path) -> Result<Vec<String>, FxError> {
+    use serde_yaml::Value;
+    let names = |items: &mut dyn Iterator<Item = &Value>| -> Result<Vec<String>, FxError> {
+        items
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    bad(format!(
+                        "each of the `dependencies` in {} must be a name.",
+                        path.display()
+                    ))
+                })
+            })
+            .collect()
+    };
+    match map.get("dependencies") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Mapping(deps)) => names(&mut deps.keys()),
+        Some(Value::Sequence(deps)) => names(&mut deps.iter()),
+        Some(_) => Err(bad(format!(
+            "`dependencies` in {} must be a mapping.",
+            path.display()
+        ))),
+    }
 }
 
 fn manifest_of(value: &serde_yaml::Value, path: &Path) -> Result<WorkerManifest, FxError> {
     use serde_yaml::Value;
     let empty = serde_yaml::Mapping::new();
-    let map = match value {
-        Value::Mapping(map) => map,
-        Value::Null => &empty,
-        _ => return Err(bad(format!("{} must be a mapping.", path.display()))),
-    };
+    let map = mapping_of(value, path, &empty)?;
     let text = |map: &serde_yaml::Mapping, key: &str| -> Result<Option<String>, FxError> {
         match map.get(key) {
             None | Some(Value::Null) => Ok(None),
@@ -189,29 +228,7 @@ fn manifest_of(value: &serde_yaml::Value, path: &Path) -> Result<WorkerManifest,
             )));
         }
     };
-    let names = |items: &mut dyn Iterator<Item = &Value>| -> Result<Vec<String>, FxError> {
-        items
-            .map(|item| {
-                item.as_str().map(str::to_string).ok_or_else(|| {
-                    bad(format!(
-                        "each of the `dependencies` in {} must be a name.",
-                        path.display()
-                    ))
-                })
-            })
-            .collect()
-    };
-    let dependencies = match map.get("dependencies") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Mapping(deps)) => names(&mut deps.keys())?,
-        Some(Value::Sequence(deps)) => names(&mut deps.iter())?,
-        Some(_) => {
-            return Err(bad(format!(
-                "`dependencies` in {} must be a mapping.",
-                path.display()
-            )));
-        }
-    };
+    let dependencies = dependencies_of(map, path)?;
     Ok(WorkerManifest {
         name: text(map, "name")?,
         language: text(map, "language")?,
@@ -260,10 +277,9 @@ pub fn entry_of<'a>(compose: &'a ComposeFile, folder: &Path) -> Result<Option<&'
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Run {
     /// JavaScript, TypeScript or Python source. The VM installs and starts it.
+    /// Its files are the build's ([`super::build::source_files`]).
     Source {
         language: String,
-        /// The files that go to the VM, sorted: the folder without [`NOT_SOURCE`].
-        files: Vec<PathBuf>,
         install: String,
         start: String,
     },
@@ -440,7 +456,8 @@ fn run_of(
                 start,
             });
         }
-        let path = folder.join(&bin);
+        let path =
+            super::build::prebuilt(folder, &bin).map_err(|m| bad(format!("`{name}`: {m}")))?;
         if !path.is_file() {
             return Err(bad(format!(
                 "`{name}` is a binary worker, and {} is not there.",
@@ -474,51 +491,17 @@ fn run_of(
     };
     Ok(Run::Source {
         language,
-        files: worker_files(folder)?,
         install,
         start,
     })
 }
 
-/// The files of a worker folder that go to its VM, sorted as Python sorts paths.
-pub fn worker_files(folder: &Path) -> Result<Vec<PathBuf>, FxError> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), FxError> {
-        let entries = fs::read_dir(dir)
-            .map_err(|error| bad(format!("cannot read {}: {error}", dir.display())))?;
-        for entry in entries {
-            let entry =
-                entry.map_err(|error| bad(format!("cannot read {}: {error}", dir.display())))?;
-            let name = entry.file_name();
-            if NOT_SOURCE.iter().any(|skip| name == *skip) {
-                continue;
-            }
-            let path = entry.path();
-            let kind = entry
-                .file_type()
-                .map_err(|error| bad(format!("cannot read {}: {error}", path.display())))?;
-            // A link to a folder is not followed, as `rglob` does not; a link to a file is a file.
-            if kind.is_dir() {
-                walk(&path, out)?;
-            } else if path.is_file() {
-                out.push(path);
-            }
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    walk(folder, &mut out)?;
-    out.sort();
-    Ok(out)
-}
-
 /// The workers that a container needs: its `start_after`, and the
-/// `dependencies` of its manifest. It builds nothing.
+/// `dependencies` of its manifest. It builds nothing, and reads no other key.
 fn needs_of(container: &Container) -> Result<Vec<String>, FxError> {
     let mut needs = container.start_after.clone();
-    if let WorkerSource::Path { dir, .. } = &container.worker
-        && let Some(manifest) = read_manifest(dir)?
-    {
-        needs.extend(manifest.dependencies);
+    if let WorkerSource::Path { dir, .. } = &container.worker {
+        needs.extend(read_dependencies(dir)?);
     }
     Ok(needs)
 }
@@ -1159,17 +1142,11 @@ mod tests {
     // ---- how a worker runs
 
     #[test]
-    fn a_source_worker_runs_its_files_with_the_install_and_start_it_has() {
+    fn a_source_worker_runs_with_the_install_and_start_it_has() {
         let tree = Tree::new();
         tree.write("w/iii.worker.yaml", "scripts:\n  start: node worker.js\n")
             .write("w/package.json", "{}")
-            .write("w/worker.js", "")
-            .write("w/a/b.js", "")
-            .write("w/a.js", "")
-            .write("w/node_modules/x/index.js", "")
-            .write("w/lib/interface.json", "{}")
-            .write("w/cases.json", "{}")
-            .write("w/.git/HEAD", "");
+            .write("w/worker.js", "");
         let folder = tree.path("w");
         let run = run_of(
             "w",
@@ -1178,19 +1155,11 @@ mod tests {
             None,
         )
         .unwrap();
-        let files = |names: &[&str]| names.iter().map(|n| folder.join(n)).collect::<Vec<_>>();
+        // Its files are the build's (`build::source_files`).
         assert_eq!(
             run,
             Run::Source {
                 language: "javascript".into(),
-                // Sorted by parts, as Python: `a/b.js` before `a.js`.
-                files: files(&[
-                    "a/b.js",
-                    "a.js",
-                    "iii.worker.yaml",
-                    "package.json",
-                    "worker.js"
-                ]),
                 install: "npm install".into(),
                 start: "node worker.js".into(),
             }
@@ -1281,6 +1250,17 @@ mod tests {
                 tree.path("go/bin/tool").display()
             )
         );
+        // The build takes the same path; one out of the folder is refused here too.
+        for bin in ["../tool", "/bin/sh"] {
+            let outside = WorkerManifest {
+                bin: Some(bin.into()),
+                ..binary("rust")
+            };
+            assert_eq!(
+                refused(run_of("b", &tree.path("bin"), &outside, None)),
+                format!("`b`: `bin` `{bin}` is not a path in the folder of the worker.")
+            );
+        }
         let no_bin = WorkerManifest {
             deploy: Some("binary".into()),
             ..WorkerManifest::default()
@@ -1719,6 +1699,48 @@ mod tests {
         assert!(
             refused(read_cases(&tree.path("w"), "w"))
                 .starts_with("the cases.json of `w` is not JSON: "),
+        );
+    }
+
+    #[test]
+    fn a_worker_out_of_the_run_is_read_for_its_dependencies_only() {
+        let tree = Tree::new();
+        tree.write("api/iii.worker.yaml", NODE)
+            // Not in the run of `api`: its bad `scripts` is not read.
+            .write(
+                "metrics/iii.worker.yaml",
+                "scripts: [1]\ndependencies: [other]\n",
+            )
+            .write(
+                "user/iii.worker.yaml",
+                &format!("{NODE}dependencies: [api]\n"),
+            );
+        let compose = tree.compose(
+            "containers:\n  api:\n    worker: path://./api\n  metrics:\n    worker: path://./metrics\n",
+        );
+        let names = |members: Vec<Member>| members.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(load_project(&compose, "api").expect("api")),
+            vec!["api"]
+        );
+        // In the run, it is read whole.
+        let compose = tree.compose(
+            "containers:\n  api:\n    worker: path://./api\n  metrics:\n    worker: path://./metrics\n    start_after: [api]\n",
+        );
+        assert!(refused(load_project(&compose, "api")).contains("`scripts` in "));
+        // A dependency that cannot be read leaves the run unknown.
+        tree.write("metrics/iii.worker.yaml", "dependencies: 3\n");
+        let compose = tree.compose(
+            "containers:\n  api:\n    worker: path://./api\n  metrics:\n    worker: path://./metrics\n",
+        );
+        assert!(refused(load_project(&compose, "api")).contains("`dependencies` in "));
+        // A worker that needs the target by its manifest is in the run.
+        let compose = tree.compose(
+            "containers:\n  api:\n    worker: path://./api\n  user:\n    worker: path://./user\n",
+        );
+        assert_eq!(
+            names(load_project(&compose, "api").expect("api")),
+            vec!["api", "user"]
         );
     }
 

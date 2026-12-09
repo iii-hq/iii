@@ -7,7 +7,7 @@
 //! Live builds of `fx::build` (ignored: they need the host tools).
 //!
 //! ```text
-//! cargo test -p iii-compose --test fx_build -- --ignored --nocapture
+//! cargo test -p iii-compose --test fx_build -- --ignored --nocapture --skip a_real_worker
 //! III_FX_BUILD_WORKER=<workers>/state cargo test -p iii-compose --test fx_build \
 //!     a_real_worker -- --ignored --nocapture
 //! ```
@@ -250,6 +250,49 @@ async fn a_rust_dependency_builds_without_coverage() {
     if let Some(output) = run_here(&binary, &[]) {
         assert_eq!(output, "hello\n");
     }
+}
+
+/// A `build.target` in the worker's cargo config: the program is in
+/// `target/<triple>/release`, where cargo says it is.
+#[tokio::test]
+#[ignore = "needs cargo, cc and the llvm-tools of rustup"]
+async fn a_rust_worker_with_a_build_target_is_found_where_cargo_puts_it() {
+    let Some(triple) = native_triple() else {
+        return;
+    };
+    for coverage in [false, true] {
+        let dir = temp();
+        let folder = rust_fixture(dir.path());
+        write(
+            &folder,
+            &[(
+                ".cargo/config.toml",
+                &format!("[build]\ntarget = \"{triple}\"\n"),
+            )],
+        );
+        let check = dir.path().join("check");
+        let built = build(
+            Host::current().unwrap(),
+            &request("hello", &folder, "rust", coverage),
+            &check,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{}", e.tail));
+        let binary = assert_program(&built);
+        assert_eq!(
+            binary,
+            check.join(format!("build/hello/target/{triple}/release/hello"))
+        );
+        if coverage {
+            assert_eq!(built.coverage.unwrap().binary, Some(binary));
+        }
+    }
+}
+
+/// The Rust target of the VM when the host builds with its own tools (Linux).
+fn native_triple() -> Option<&'static str> {
+    let host = Host::current().ok()?;
+    (host.toolchain == iii_compose::fx::build::Toolchain::Native).then(|| host.guest.triple())
 }
 
 #[tokio::test]
