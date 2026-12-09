@@ -127,22 +127,51 @@ fn top_files(
     Ok(out)
 }
 
-/// `to` from `from`, two canonical folders: `../crates/x`.
+/// `to` from `from`, two canonical folders: `../crates/x`. With no common
+/// root (two Windows volumes), `to` as an absolute path, with no `\\?\`.
 pub(crate) fn relative(from: &Path, to: &Path) -> String {
     let from: Vec<Component> = from.components().collect();
-    let to: Vec<Component> = to.components().collect();
-    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let parts: Vec<Component> = to.components().collect();
+    relative_parts(
+        &from,
+        &parts,
+        |part| matches!(part, Component::Prefix(_) | Component::RootDir),
+        |part| part.as_os_str().to_string_lossy().into_owned(),
+    )
+    .unwrap_or_else(|| absolute_shown(&to.to_string_lossy()))
+}
+
+/// [`relative`] on the parts of two paths. None when `to` has a root and
+/// shares no part with `from`: no relative path goes there.
+fn relative_parts<T: PartialEq>(
+    from: &[T],
+    to: &[T],
+    rooted: impl Fn(&T) -> bool,
+    name: impl Fn(&T) -> String,
+) -> Option<String> {
+    let common = from.iter().zip(to).take_while(|(a, b)| a == b).count();
+    if common == 0 && to.first().is_some_and(&rooted) {
+        return None;
+    }
     let parts: Vec<String> = std::iter::repeat_n("..".to_string(), from.len() - common)
-        .chain(
-            to[common..]
-                .iter()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned()),
-        )
+        .chain(to[common..].iter().map(name))
         .collect();
-    if parts.is_empty() {
+    Some(if parts.is_empty() {
         ".".into()
     } else {
         parts.join("/")
+    })
+}
+
+/// An absolute path as a person or a shell uses it: a canonical Windows path
+/// with no `\\?\` (`\\?\C:\lib` is `C:\lib`, `\\?\UNC\host\share` is `\\host\share`).
+fn absolute_shown(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
     }
 }
 
@@ -703,6 +732,59 @@ mod tests {
             "x"
         );
         assert_eq!(relative(Path::new("/w/state"), Path::new("/w/state")), ".");
+    }
+
+    /// The parts of Windows paths, as `Path::components` gives them on Windows.
+    fn windows(path: &str) -> Vec<String> {
+        let (volume, rest) = path.split_once(r":\").expect("a volume");
+        let mut parts = vec![format!("{volume}:"), r"\".to_string()];
+        parts.extend(rest.split('\\').map(str::to_string));
+        parts
+    }
+
+    #[test]
+    fn two_windows_volumes_give_an_absolute_path() {
+        let rooted = |part: &String| part.starts_with(r"\\") || part == r"\";
+        let name = |part: &String| part.clone();
+        let library = r"\\?\C:\lib\worker-clients\javascript";
+        assert_eq!(
+            relative_parts(
+                &windows(r"\\?\D:\work\web"),
+                &windows(library),
+                rooted,
+                name
+            ),
+            None
+        );
+        assert_eq!(absolute_shown(library), r"C:\lib\worker-clients\javascript");
+        assert_eq!(
+            absolute_shown(r"\\?\UNC\host\share\lib"),
+            r"\\host\share\lib"
+        );
+        assert_eq!(absolute_shown("/w/lib"), "/w/lib");
+        // One volume: a relative path, as on Linux.
+        assert_eq!(
+            relative_parts(
+                &windows(r"\\?\C:\work\web"),
+                &windows(library),
+                rooted,
+                name
+            )
+            .as_deref(),
+            Some("../../lib/worker-clients/javascript")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_windows_volumes_give_an_absolute_path_on_windows() {
+        assert_eq!(
+            relative(
+                Path::new(r"\\?\D:\work\web"),
+                Path::new(r"\\?\C:\lib\worker-clients")
+            ),
+            r"C:\lib\worker-clients"
+        );
     }
 
     #[test]

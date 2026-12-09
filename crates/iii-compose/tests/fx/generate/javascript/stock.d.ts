@@ -13,7 +13,7 @@ export type StockReserveInput = unknown
 export type StockReserveOutput = unknown
 
 /** The calls of `stock`, with the client that `client` gives at each call. */
-export default function calls(client: () => Client): {
+export default function __iii_calls(client: () => Client): {
   stock: {
     /**
      * stock::refill
@@ -41,6 +41,6 @@ export default function calls(client: () => Client): {
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */
-export declare const stock: ReturnType<typeof calls>['stock']
+export declare const stock: ReturnType<typeof __iii_calls>['stock']
 
 export {}

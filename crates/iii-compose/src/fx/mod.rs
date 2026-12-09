@@ -254,10 +254,9 @@ fn write_new_with(
     }
     let failed =
         |error: std::io::Error| FxError::bad(format!("cannot write {}: {error}", file.display()));
-    let name = file
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let temp = file.with_file_name(format!(".{name}.{}", uuid::Uuid::new_v4()));
+    // A short name in the same folder: a long file name plus a UUID can pass
+    // the length limit of a name (255 bytes).
+    let temp = file.with_file_name(format!(".iii-tmp-{}", uuid::Uuid::new_v4()));
     // Any write that fails removes its part of a file.
     let removed = |error| {
         let _ = std::fs::remove_file(&temp);
@@ -537,6 +536,24 @@ mod tests {
         // The same bytes: no write at all.
         assert!(!write_new_with(&file, "old\n", |_, _| unreachable!()).expect("same"));
         assert!(write_new(&file, "new\n").expect("written"));
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "new\n");
+    }
+
+    #[test]
+    fn the_temp_file_has_a_short_name_beside_the_file() {
+        let folder = tempfile::tempdir().expect("a temp folder");
+        // A 251-byte name: the name and a UUID pass the 255-byte limit of a name.
+        let file = folder.path().join(format!("{}.js", "a".repeat(248)));
+        let mut temp = None;
+        write_new_with(&file, "new\n", |path, text| {
+            temp = Some(path.to_path_buf());
+            std::fs::write(path, text)
+        })
+        .expect("written");
+        let temp = temp.expect("a temp file");
+        assert_eq!(temp.parent(), file.parent());
+        let name = temp.file_name().expect("a name").to_string_lossy();
+        assert!(name.starts_with(".iii-tmp-") && name.len() <= 45, "{name}");
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "new\n");
     }
 }

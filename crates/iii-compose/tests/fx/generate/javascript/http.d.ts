@@ -44,7 +44,7 @@ export type HttpWebhookListenerStatusOutput = {
 }
 
 /** The calls of `http`, with the client that `client` gives at each call. */
-export default function calls(client: () => Client): {
+export default function __iii_calls(client: () => Client): {
   http: {
     /**
      * Returns this HTTP instance's configuration entry ID, without its value.
@@ -80,6 +80,6 @@ export default function calls(client: () => Client): {
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */
-export declare const http: ReturnType<typeof calls>['http']
+export declare const http: ReturnType<typeof __iii_calls>['http']
 
 export {}

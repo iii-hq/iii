@@ -16,7 +16,7 @@ export type AuditShipInput = unknown
 export type AuditShipOutput = unknown
 
 /** The calls of `audit`, with the client that `client` gives at each call. */
-export default function calls(client: () => Client): {
+export default function __iii_calls(client: () => Client): {
   audit: {
     /**
      * audit::log
@@ -48,6 +48,6 @@ export default function calls(client: () => Client): {
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */
-export declare const audit: ReturnType<typeof calls>['audit']
+export declare const audit: ReturnType<typeof __iii_calls>['audit']
 
 export {}

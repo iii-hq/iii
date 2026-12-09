@@ -15,7 +15,10 @@
 //! javascript  the JavaScript library and its .d.ts types
 //! ```
 //!
-//! A call writes all of its files or none: each file must parse first.
+//! A call checks each file before its first write: each file must parse, and
+//! each file that it writes over or removes must read and be a file of the
+//! generator. A refusal there changes nothing. An error of a write or a
+//! removal after that can leave a part of the update: call again.
 
 pub mod javascript;
 pub mod select;
@@ -35,7 +38,7 @@ use super::target::{self, read_manifest};
 use super::{Place, place_of, write_new};
 use crate::config::{ComposeFile, WorkerSource};
 use crate::daemon::Daemon;
-use javascript::File;
+use javascript::{Exports, File};
 use select::{Selection, shown};
 
 /// The id of the function.
@@ -141,7 +144,7 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
     let selection = select::select(&compose, &existing, &request.workers)?;
     warnings.extend(selection.warnings.iter().cloned());
 
-    let files = files_of(&selection)?;
+    let files = files_of(&folder, &selection)?;
     let removed = removed_files(&folder, &selection);
     let (written, removed) = write_all(&folder, &files, &removed, &shown_file)?;
     let folder = fs::canonicalize(&folder).unwrap_or(folder);
@@ -175,8 +178,8 @@ fn compose_of(request: &GenerateRequest, place: &Place) -> Result<ComposeFile, F
     target::load_compose(&file)
 }
 
-/// The workers with a file in the library now, by name, and a warning for
-/// each `.js` file of the folder that the generator did not write.
+/// The workers with a file in the library now (`<key>.js` or `<key>.d.ts`), by
+/// name, and a warning for each such file that the generator did not write.
 fn existing_workers(
     folder: &Path,
     shown_file: &dyn Fn(&str) -> String,
@@ -209,13 +212,15 @@ fn existing_workers(
         }
     }
     workers.sort();
+    workers.dedup();
     warnings.sort();
     Ok((workers, warnings))
 }
 
 /// The files that the call writes: each file of a written worker, then the
-/// common files for the workers of the library after the call.
-fn files_of(selection: &Selection) -> Result<Vec<File>, FxError> {
+/// common files for the workers of the library after the call. The export
+/// names of each worker of the index must differ, the kept files included.
+fn files_of(folder: &Path, selection: &Selection) -> Result<Vec<File>, FxError> {
     let mut files = Vec::new();
     let mut exports = Vec::new();
     for interface in &selection.write {
@@ -223,9 +228,34 @@ fn files_of(selection: &Selection) -> Result<Vec<File>, FxError> {
         files.extend(written);
         exports.push((interface.worker.clone(), names));
     }
+    for worker in &selection.keep {
+        exports.push((worker.clone(), kept_exports(folder, worker)?));
+    }
+    exports.sort_by(|(a, _), (b, _)| a.cmp(b));
     javascript::check_exports(&exports)?;
     files.extend(javascript::common_files(&selection.workers()));
     Ok(files)
+}
+
+/// The names that the files of a kept worker export, as they are on the disk:
+/// the call does not make them again.
+fn kept_exports(folder: &Path, worker: &str) -> Result<Exports, FxError> {
+    let read = |name: &str| match fs::read(folder.join(name)) {
+        Ok(bytes) if javascript::is_generated(name, &bytes) => {
+            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(bad(format!(
+            "cannot read {}: {error}",
+            folder.join(name).display()
+        ))),
+    };
+    let [js, ts] = javascript::files_of(worker);
+    Ok(javascript::exports_on_disk(
+        read(&js)?.as_deref(),
+        read(&ts)?.as_deref(),
+    ))
 }
 
 /// Each file must parse before any is written: a `.js` as JavaScript, a
@@ -257,25 +287,46 @@ fn check_parse(files: &[File], shown_file: &dyn Fn(&str) -> String) -> Result<()
     Ok(())
 }
 
-/// Writes `files` into `folder` and removes `removed`, or changes nothing:
-/// each file must parse, and each file that it writes over or removes must be
-/// a file of the generator. Returns the files written and removed, as shown.
+/// Writes `files` into `folder` and removes `removed`. Before the first
+/// write, each file must parse, and each file that it writes over or removes
+/// must read and be a file of the generator: a refusal there changes nothing.
+/// An error of a write or a removal after that can leave a part of the
+/// update. Returns the files written and removed, as shown.
 fn write_all(
     folder: &Path,
     files: &[File],
     removed: &[String],
     shown_file: &dyn Fn(&str) -> String,
 ) -> Result<(Vec<String>, Vec<String>), FxError> {
+    write_all_with(folder, files, removed, shown_file, &same_file)
+}
+
+/// [`write_all`] with the test of two paths that name one file given.
+fn write_all_with(
+    folder: &Path,
+    files: &[File],
+    removed: &[String],
+    shown_file: &dyn Fn(&str) -> String,
+    same: &dyn Fn(&Path, &Path) -> bool,
+) -> Result<(Vec<String>, Vec<String>), FxError> {
     check_parse(files, shown_file)?;
     let names = files.iter().map(|file| file.name.as_str());
     for name in names.chain(removed.iter().map(String::as_str)) {
-        if let Ok(bytes) = fs::read(folder.join(name))
-            && !javascript::is_generated(name, &bytes)
-        {
-            return Err(bad(format!(
-                "{} is not a file of fx::generate: it has no iii:generated header. Move it, then call again.",
-                shown_file(name)
-            )));
+        match fs::read(folder.join(name)) {
+            Ok(bytes) if !javascript::is_generated(name, &bytes) => {
+                return Err(bad(format!(
+                    "{} is not a file of fx::generate: it has no iii:generated header. Move it, then call again.",
+                    shown_file(name)
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(bad(format!(
+                    "cannot read {}: {error}. The call changed nothing.",
+                    shown_file(name)
+                )));
+            }
         }
     }
     fs::create_dir_all(folder).map_err(|error| {
@@ -292,7 +343,15 @@ fn write_all(
     }
     let mut gone = Vec::new();
     for name in removed {
-        match fs::remove_file(folder.join(name)) {
+        let path = folder.join(name);
+        // On a case-insensitive volume, `state.js` and a new `State.js` are one file.
+        if files
+            .iter()
+            .any(|file| same(&path, &folder.join(&file.name)))
+        {
+            continue;
+        }
+        match fs::remove_file(&path) {
             Ok(()) => gone.push(shown_file(name)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -301,6 +360,26 @@ fn write_all(
         }
     }
     Ok((written, gone))
+}
+
+/// Whether two paths name one file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!(
+            (fs::metadata(a), fs::metadata(b)),
+            (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        // The final path of an open file has the case of the volume.
+        matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
 }
 
 /// The files of the workers that leave the library.
@@ -336,13 +415,31 @@ fn installs(compose: &ComposeFile, library: &Path) -> (Vec<Install>, Vec<String>
         if !matches!(language.as_deref(), Some("javascript" | "typescript")) {
             continue;
         }
+        let path = super::source::relative(&dir, library);
         out.push(Install {
             worker: worker.clone(),
             folder: shown(compose, &dir),
-            command: format!("npm install {}", super::source::relative(&dir, library)),
+            command: format!("npm install {}", shell_word(&path, cfg!(windows))),
         });
     }
     (out, warnings)
+}
+
+/// A word of a shell command: as it is with no special character, else in
+/// quotes (single for `sh`, double for the shells of Windows).
+fn shell_word(text: &str, windows: bool) -> String {
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '%' | '+' | '=' | ',')
+            || (windows && c == '\\')
+    };
+    if !text.is_empty() && text.chars().all(plain) {
+        text.to_string()
+    } else if windows {
+        format!("\"{text}\"")
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +549,96 @@ mod tests {
         assert_eq!(
             fs::read_to_string(folder.join("state.js")).expect("read"),
             "export const mine = 1\n"
+        );
+    }
+
+    #[test]
+    fn a_file_that_does_not_read_stops_the_call_before_any_write() {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let folder = root.path();
+        let shown = |name: &str| name.to_string();
+        let old = "// iii:generated\nexport const notes = 1\n";
+        fs::write(folder.join("notes.js"), old).expect("write");
+        // A read that fails, and not as NotFound: a folder at the name of a file.
+        fs::create_dir(folder.join("index.d.ts")).expect("folder");
+        fs::create_dir(folder.join("gone.d.ts")).expect("folder");
+        let files = [
+            file("state.js", "// iii:generated\nexport const state = {}\n"),
+            file("index.d.ts", "// iii:generated\nexport {}\n"),
+        ];
+        let error = write_all(folder, &files, &["notes.js".into()], &shown)
+            .expect_err("index.d.ts does not read");
+        assert!(
+            error.to_string().starts_with("cannot read index.d.ts: "),
+            "{error}"
+        );
+        let error = write_all(folder, &files[..1], &["gone.d.ts".into()], &shown)
+            .expect_err("gone.d.ts does not read");
+        assert!(
+            error.to_string().starts_with("cannot read gone.d.ts: "),
+            "{error}"
+        );
+        assert!(!folder.join("state.js").exists(), "nothing is written");
+        assert_eq!(
+            fs::read_to_string(folder.join("notes.js")).expect("read"),
+            old
+        );
+    }
+
+    #[test]
+    fn a_removal_of_the_file_that_the_call_wrote_does_not_remove_it() {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let folder = root.path();
+        let shown = |name: &str| name.to_string();
+        let old = "// iii:generated\nexport const state = 1\n";
+        let new = "// iii:generated\nexport const State = 2\n";
+        fs::write(folder.join("state.js"), old).expect("write");
+        let files = [file("State.js", new)];
+        let removed = ["state.js".to_string()];
+        // A case-insensitive volume, as macOS and Windows have: one file.
+        let one_file = |a: &Path, b: &Path| {
+            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        };
+        let (written, gone) =
+            write_all_with(folder, &files, &removed, &shown, &one_file).expect("written");
+        assert_eq!(written, ["State.js"]);
+        assert!(gone.is_empty(), "{gone:?}");
+        assert_eq!(
+            fs::read_to_string(folder.join("State.js")).expect("read"),
+            new
+        );
+        // This volume: two files on a case-sensitive one, else one.
+        fs::write(folder.join("state.js"), old).expect("write");
+        let sensitive = !folder.join("STATE.JS").exists();
+        let (_, gone) = write_all(folder, &files, &removed, &shown).expect("written");
+        assert_eq!(
+            fs::read_to_string(folder.join("State.js")).expect("read"),
+            new
+        );
+        if sensitive {
+            assert_eq!(gone, ["state.js"]);
+            assert!(!folder.join("state.js").exists());
+        } else {
+            assert!(gone.is_empty(), "{gone:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_with_a_space_is_one_word_of_the_command() {
+        assert_eq!(
+            shell_word("../../worker-clients/javascript", false),
+            "../../worker-clients/javascript"
+        );
+        assert_eq!(
+            shell_word("../../my project/worker-clients/javascript", false),
+            "'../../my project/worker-clients/javascript'"
+        );
+        assert_eq!(shell_word("../it's/lib", false), r"'../it'\''s/lib'");
+        assert_eq!(shell_word(r"..\lib", false), r"'..\lib'");
+        assert_eq!(shell_word(r"C:\lib\x", true), r"C:\lib\x");
+        assert_eq!(
+            shell_word(r"C:\my project\lib", true),
+            r#""C:\my project\lib""#
         );
     }
 }

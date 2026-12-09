@@ -48,7 +48,7 @@ export type NotesSaveOutput = {
 }
 
 /** The calls of `notes`, with the client that `client` gives at each call. */
-export default function calls(client: () => Client): {
+export default function __iii_calls(client: () => Client): {
   notes: {
     /**
      * Delete one note
@@ -91,6 +91,6 @@ export default function calls(client: () => Client): {
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */
-export declare const notes: ReturnType<typeof calls>['notes']
+export declare const notes: ReturnType<typeof __iii_calls>['notes']
 
 export {}

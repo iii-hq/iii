@@ -79,6 +79,7 @@ package in `.iii/workers/http/`, the others as `path://` folders) and calls
 | `generate/consumer/` | A TypeScript project that uses the library: `typed.ts` compiles, `wrong.ts` must not, `run.mjs` runs the calls in Node with a client on `globalThis`. The test adds `each.ts`, a call of each public function. |
 
 `FX_GENERATE_BLESS=1 cargo test -p iii-compose --test fx_generate` writes
-`generate/javascript/` again. The test that runs `tsc` and `node` is ignored;
-it needs `pnpm install` at the root of the repository:
+`generate/javascript/` again. The two tests that run `tsc` and `node` are
+ignored (the second one: calls named `calls` and `currentClient`, the names of
+module bindings); they need `pnpm install` at the root of the repository:
 `cargo test -p iii-compose --test fx_generate -- --ignored`.

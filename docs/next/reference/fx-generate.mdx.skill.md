@@ -18,11 +18,11 @@ iii call fx::generate target=javascript worker=state
 
 ## Request
 
-| Field     | Type             | Required | Default                   | Description                                                                                                                                                       |
-| --------- | ---------------- | -------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `file`    | string           | no       | The daemon's compose file | The compose file. A relative file is relative to the daemon's working folder.                                                                                     |
-| `target`  | string           | yes      |                           | The language of the library: `javascript` (ES modules with `.d.ts` types).                                                                                        |
-| `workers` | array of strings | no       | `[]`                      | The container keys that get their files. `iii call` collects each `worker=<key>` into this list. Empty: each worker file of the library is made again. See below. |
+| Field     | Type             | Required | Default                   | Description                                                                                                                                                                                             |
+| --------- | ---------------- | -------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `file`    | string           | no       | The daemon's compose file | The compose file. A relative file is relative to the daemon's working folder.                                                                                                                           |
+| `target`  | string           | yes      |                           | The language of the library: `javascript` (ES modules with `.d.ts` types).                                                                                                                              |
+| `workers` | array of strings | no       | `[]`                      | The container keys that get their files. `iii call` collects each `worker=<key>` into this list, as a string: `worker=123` is `"123"`. Empty: each worker file of the library is made again. See below. |
 
 The function metadata sets `default_timeout_ms: 60000` and `idempotent: true`. One call at a time
 writes a library; a second call waits for the first.
@@ -41,11 +41,11 @@ writes a library; a second call waits for the first.
 
 `installs[]`:
 
-| Field     | Type   | Description                                                                                     |
-| --------- | ------ | ----------------------------------------------------------------------------------------------- |
-| `worker`  | string | The container key.                                                                              |
-| `folder`  | string | The worker folder, from the folder of the compose file.                                         |
-| `command` | string | The install of the library in the worker folder: `npm install ../../worker-clients/javascript`. |
+| Field     | Type   | Description                                                                                                                                                                                                                                                      |
+| --------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker`  | string | The container key.                                                                                                                                                                                                                                               |
+| `folder`  | string | The worker folder, from the folder of the compose file.                                                                                                                                                                                                          |
+| `command` | string | The install of the library in the worker folder: `npm install ../../worker-clients/javascript`. The path is from the worker folder, absolute on another Windows volume, and in quotes when it has a space or another shell character (double quotes on Windows). |
 
 ## The add rules
 
@@ -56,15 +56,23 @@ writes a library; a second call waits for the first.
 | No `workers`, no worker file in the library | None.                                                                                                                                                                             | None. The call answers with a warning.     |
 | Each call                                   | The files of a container that left the compose file are removed, with a warning.                                                                                                  |                                            |
 
-- A worker file is a `<key>.js` of the library folder whose text starts with `// iii:generated`
-  (white space before it is allowed). A `.js` file without that line is not a worker file: the call
-  leaves it as it is, the index does not export it, and the result has a warning.
+- A worker file is a `<key>.js` or a `<key>.d.ts` of the library folder whose text starts with
+  `// iii:generated` (white space before it is allowed). A worker with one of its two files is in
+  the library: a call with no `workers` makes both files again. A `.js` or `.d.ts` file without that
+  line is not a worker file: the call leaves it as it is, the index does not export it, and the
+  result has a warning.
 - The call writes over or removes only files that start with `// iii:generated` (`package.json`: a
   `"//"` key whose value starts with `iii:generated`). Another file at one of those names fails with
   `FX_BAD_REQUEST`.
 - A name of `workers` twice is the same as once.
-- The call checks each file before it writes one: a file that does not parse, or a file of a person
-  at a library name, stops the call before the first write.
+- The call checks each file before it writes one: a file that does not parse, a file of a person at
+  a library name, or a file at a library name that does not read stops the call before the first
+  write, and nothing changes. An error of a write or a removal after the first write can leave a
+  part of the update; a new call makes the rest.
+- The export names of the workers of the index must differ. The names of a worker file that the call
+  keeps are the names in that file on the disk.
+- A file that the call writes is not removed: on a case-insensitive volume, a key renamed from
+  `state` to `State` writes `State.js` over `state.js`, and the call removes nothing.
 
 ## The interface of a container
 
@@ -123,8 +131,11 @@ rejects with the error of `currentClient()`.
   each piece with its first letter in upper case, then `Input` or `Output`. A type name that does
   not start with a letter starts with `_`.
 - A name that is not a JavaScript name is a quoted key of its object: `state['1x']`.
-- The first name of each function id must be a JavaScript name and not a reserved word or
-  `withClient`.
+- The first name of each function id must be a JavaScript name, and not a reserved word or a name
+  that the index exports: `withClient`, `Client`.
+- The other names of a worker module start with `__iii_` (`__iii_calls`, `__iii_currentClient`). No
+  call name starts with `__iii_`, so a call can have any other name: `calls.save`,
+  `currentClient.save`.
 
 ### Types
 
@@ -143,6 +154,10 @@ rejects with the error of `currentClient()`.
 
 A schema without `type` and with `properties` is an object; with `items`, an array. The top-level
 `description` of a schema is the comment of its type.
+
+A `$ref` expands again at each use. The schemas of one worker expand to at most 100000 types and 4
+MiB of property names, comments, and literals; more fails with `FX_BAD_REQUEST` before the first
+write.
 
 ### The comment of a call
 
@@ -176,7 +191,8 @@ Each `.js` and `.d.ts` file starts with:
 ```
 
 A worker file has one `from` line: the path of its `interface.json` from the folder of the compose
-file, and the SHA-256 of its bytes. The common files have no `from` line. `package.json` has
+file, and the SHA-256 of its bytes. A control character or a JavaScript line separator (U+2028,
+U+2029) of the path is a space. The common files have no `from` line. `package.json` has
 `"//": "iii:generated by fx::generate. Do not edit."` as its first key. The scan of `fx::check`
 skips a file that starts with `// iii:generated`.
 
@@ -187,7 +203,7 @@ skips a file that starts with `// iii:generated`.
 | `<file> is older than the source of <key>`                                   | The `source` of a `path://` interface is not the files of its folder now.             |
 | `<key> has no interface.json now, in <folder>: its files stay as they were.` | A call with no `workers`, and a container with a worker file and no `interface.json`. |
 | `<key> left the compose file: its files leave the library.`                  | A worker file whose container is not in the compose file.                             |
-| `<file> has no iii:generated header`                                         | A `.js` file of the library folder that is not a worker file.                         |
+| `<file> has no iii:generated header`                                         | A `.js` or `.d.ts` file of the library folder that is not a worker file.              |
 | `cannot compare <file> with the source of <key>`                             | The files of a `path://` worker folder do not read.                                   |
 | `<key>: <error>`                                                             | The `iii.worker.yaml` of a `path://` container does not read: no item in `installs`.  |
 | `<folder> has no worker file.`                                               | A call with no `workers` on a library with no worker file.                            |
@@ -205,18 +221,19 @@ skips a file that starts with `// iii:generated`.
 | `FX_BAD_REQUEST`     | A named container has no `interface.json`; a `package://` container has no folder.                                             |
 | `FX_BAD_REQUEST`     | An `interface.json` is not a JSON object with a `functions` list.                                                              |
 | `FX_BAD_REQUEST`     | The first name of a function id is not a JavaScript name, or it is reserved.                                                   |
-| `FX_BAD_REQUEST`     | Two functions give one call name or one type name; two workers give one export name.                                           |
+| `FX_BAD_REQUEST`     | Two functions give one call name or one type name; two workers give one export name, a kept worker file included.              |
+| `FX_BAD_REQUEST`     | The schemas of a worker expand to more than 100000 types or 4 MiB of text.                                                     |
 | `FX_BAD_REQUEST`     | A file at a library name does not start with `// iii:generated`.                                                               |
 | `FX_BAD_REQUEST`     | A file or a folder cannot be read, written, or removed.                                                                        |
 | `FX_GENERATE_FAILED` | A file that the call made does not parse (tree-sitter for `.js` and `.d.ts`, JSON for `package.json`). The call wrote nothing. |
 
 ## Limits
 
-| Limit                                                                       | Effect                                                                                                   |
-| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| One target: `javascript`                                                    | `rust`, `python`, and `go` fail with `FX_BAD_REQUEST`.                                                   |
-| A `package://` container needs its folder                                   | Run `iii compose build` first. Nothing is downloaded.                                                    |
-| No helpers for triggers or observers                                        | A library has calls only.                                                                                |
-| No check mode                                                               | A call writes the library. A mode that compares and writes nothing comes with the CI of a later release. |
-| Two workers with one first name of their ids                                | `FX_BAD_REQUEST`: the index exports each name once.                                                      |
-| A worker file kept by a named call is not checked against the other workers | A name clash with it shows in `tsc` or in Node, not in the call.                                         |
+| Limit                                        | Effect                                                                                                   |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| One target: `javascript`                     | `rust`, `python`, and `go` fail with `FX_BAD_REQUEST`.                                                   |
+| A `package://` container needs its folder    | Run `iii compose build` first. Nothing is downloaded.                                                    |
+| No helpers for triggers or observers         | A library has calls only.                                                                                |
+| No check mode                                | A call writes the library. A mode that compares and writes nothing comes with the CI of a later release. |
+| Two workers with one first name of their ids | `FX_BAD_REQUEST`: the index exports each name once.                                                      |
+| 100000 types and 4 MiB of text per worker    | A larger expansion of the schemas fails with `FX_BAD_REQUEST`.                                           |

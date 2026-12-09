@@ -185,7 +185,7 @@ export type StateUpdateOutput = {
 }
 
 /** The calls of `state`, with the client that `client` gives at each call. */
-export default function calls(client: () => Client): {
+export default function __iii_calls(client: () => Client): {
   state: {
     /**
      * Fan-in gate for an observer condition: record one arrival and answer `skip` until the expected set has arrived, then `allow` exactly once carrying every arrival's payload.
@@ -301,6 +301,6 @@ export default function calls(client: () => Client): {
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */
-export declare const state: ReturnType<typeof calls>['state']
+export declare const state: ReturnType<typeof __iii_calls>['state']
 
 export {}

@@ -457,6 +457,153 @@ fn a_file_of_a_person_in_the_library_stays() {
     assert!(!root.path().join(LIBRARY).join("notes.js").exists());
 }
 
+/// A project of `path://` TypeScript workers in `root/<base>`: each worker
+/// with an interface of these function ids.
+fn small_project(root: &Path, base: &str, workers: &[(&str, &[&str])]) -> PathBuf {
+    let project = root.join(base);
+    let mut compose = String::from("containers:\n");
+    for (name, ids) in workers {
+        compose.push_str(&format!("  {name}:\n    worker: path://workers/{name}\n"));
+        let folder = project.join("workers").join(name);
+        fs::create_dir_all(&folder).expect("folder");
+        fs::write(
+            folder.join("iii.worker.yaml"),
+            format!("name: {name}\nlanguage: typescript\n"),
+        )
+        .expect("manifest");
+        let functions: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({ "id": id }))
+            .collect();
+        fs::write(
+            folder.join("interface.json"),
+            serde_json::json!({ "functions": functions }).to_string(),
+        )
+        .expect("interface");
+    }
+    fs::write(project.join("worker-compose.yaml"), compose).expect("compose");
+    project
+}
+
+#[test]
+fn a_kept_worker_file_counts_in_the_check_of_the_export_names() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(
+        root.path(),
+        ".",
+        &[("a", &["orders::save"]), ("b", &["orders::list"])],
+    );
+    run(&project, &["a"]);
+    let before = files(&project.join(LIBRARY));
+    // `b` alone: the index keeps `a`, and both give `orders`.
+    let error = run_err(&project, &["b"]);
+    assert_eq!(error.code(), "FX_BAD_REQUEST");
+    assert_eq!(
+        error.to_string(),
+        "`a` and `b` both give `orders`: the index exports one name once."
+    );
+    assert_eq!(files(&project.join(LIBRARY)), before, "nothing changes");
+    // The names are the ones on the disk: `a` with no interface now keeps its file.
+    fs::remove_file(project.join("workers/a/interface.json")).expect("remove");
+    let error = run_err(&project, &["b"]);
+    assert_eq!(
+        error.to_string(),
+        "`a` and `b` both give `orders`: the index exports one name once."
+    );
+}
+
+#[test]
+fn a_worker_with_only_its_types_file_is_in_the_library() {
+    let root = project();
+    run(root.path(), &["state", "notes"]);
+    let library = root.path().join(LIBRARY);
+    let state = text(root.path(), "state.js");
+    // No names: the `.js` of a worker in the compose file is made again.
+    fs::remove_file(library.join("state.js")).expect("remove");
+    let result = run(root.path(), &[]);
+    assert_eq!(result.workers, ["notes", "state"]);
+    assert_eq!(result.written, ["worker-clients/javascript/state.js"]);
+    assert_eq!(text(root.path(), "state.js"), state);
+    // A container that left the compose file: its `.d.ts` leaves too.
+    fs::remove_file(library.join("notes.js")).expect("remove");
+    let without: Vec<&str> = all().into_iter().filter(|w| *w != "notes").collect();
+    fs::write(
+        root.path().join("worker-compose.yaml"),
+        compose_text(&without),
+    )
+    .expect("compose");
+    let result = run(root.path(), &[]);
+    assert_eq!(result.workers, ["state"]);
+    assert_eq!(result.removed, ["worker-clients/javascript/notes.d.ts"]);
+    assert!(!library.join("notes.d.ts").exists());
+    assert!(!text(root.path(), "index.d.ts").contains("notes"));
+}
+
+#[test]
+fn an_install_path_with_a_space_is_one_word() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), "my project", &[("web", &["web::get"])]);
+    // The worker is out of the project folder: the path to the library has the space.
+    fs::rename(project.join("workers/web"), root.path().join("web")).expect("move");
+    fs::write(
+        project.join("worker-compose.yaml"),
+        "containers:\n  web:\n    worker: path://../web\n",
+    )
+    .expect("compose");
+    let result = run(&project, &["web"]);
+    let path = "../my project/worker-clients/javascript";
+    let word = if cfg!(windows) {
+        format!("\"{path}\"")
+    } else {
+        format!("'{path}'")
+    };
+    assert_eq!(
+        result.installs,
+        [Install {
+            worker: "web".into(),
+            folder: "../web".into(),
+            command: format!("npm install {word}"),
+        }]
+    );
+}
+
+#[test]
+fn a_schema_that_expands_too_far_writes_nothing() {
+    // 17 definitions, each with 4 fields of the next: 4^16 strings.
+    let mut definitions = serde_json::Map::new();
+    for level in 0..16 {
+        let next = serde_json::json!({ "$ref": format!("#/definitions/D{}", level + 1) });
+        definitions.insert(
+            format!("D{level}"),
+            serde_json::json!({ "type": "object", "properties": {
+                "a": next, "b": next, "c": next, "d": next
+            } }),
+        );
+    }
+    definitions.insert("D16".into(), serde_json::json!({ "type": "string" }));
+    let schema = serde_json::json!({ "$ref": "#/definitions/D0", "definitions": definitions });
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), ".", &[("big", &["big::get"])]);
+    let interface = serde_json::json!({ "functions": [{ "id": "big::get", "request": schema }] });
+    fs::write(
+        project.join("workers/big/interface.json"),
+        interface.to_string(),
+    )
+    .expect("interface");
+    let error = run_err(&project, &["big"]);
+    assert_eq!(error.code(), "FX_BAD_REQUEST");
+    assert!(
+        error
+            .to_string()
+            .starts_with("`big`: the schemas of its functions expand to more than 100000 types"),
+        "{error}"
+    );
+    assert!(
+        !project.join("worker-clients").exists(),
+        "nothing is written"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The library in tsc and in node
 // ---------------------------------------------------------------------------
@@ -521,6 +668,80 @@ fn consumer(root: &Path) -> PathBuf {
     }
     fs::write(folder.join("each.ts"), each.join("\n") + "\n").expect("each.ts");
     folder
+}
+
+#[test]
+#[ignore = "needs node and tsc: `pnpm install` at the repository root, or III_FX_TSC=<tsc>"]
+fn calls_with_the_names_of_module_bindings_type_check_and_run_in_node() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(
+        root.path(),
+        ".",
+        &[
+            ("calls", &["calls::save"]),
+            ("currentClient", &["currentClient::save"]),
+        ],
+    );
+    run(&project, &["calls", "currentClient"]);
+    let folder = project.join("consumer");
+    fs::create_dir_all(folder.join("node_modules")).expect("folder");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        project.join(LIBRARY),
+        folder.join("node_modules/worker-clients"),
+    )
+    .expect("link");
+    fs::write(folder.join("package.json"), "{ \"type\": \"module\" }\n").expect("package");
+    fs::write(
+        folder.join("names.ts"),
+        "import { calls, currentClient, withClient, type Client } from 'worker-clients'\n\
+         declare const other: Client\n\
+         export const all: Promise<unknown>[] = [calls.save({}), currentClient.save({}), withClient(other).calls.save({})]\n",
+    )
+    .expect("names.ts");
+    fs::write(
+        folder.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "strict": true, "noEmit": true, "module": "nodenext",
+  "moduleResolution": "nodenext", "target": "es2022", "skipLibCheck": false, "types": [] },
+  "files": ["names.ts"] }"#,
+    )
+    .expect("tsconfig");
+    let tsc_run = Command::new(tsc())
+        .args(["-p", "tsconfig.json"])
+        .current_dir(&folder)
+        .output()
+        .expect("tsc runs");
+    assert!(
+        tsc_run.status.success(),
+        "tsc:\n{}{}",
+        String::from_utf8_lossy(&tsc_run.stdout),
+        String::from_utf8_lossy(&tsc_run.stderr)
+    );
+    fs::write(
+        folder.join("names.mjs"),
+        "const seen = []\n\
+         globalThis[Symbol.for('iii-sdk.current-client')] = () => ({ async call(request) { seen.push(request.function_id) } })\n\
+         const lib = await import('worker-clients')\n\
+         await lib.calls.save({})\n\
+         await lib.currentClient.save({})\n\
+         console.log(JSON.stringify(seen))\n",
+    )
+    .expect("names.mjs");
+    let node = Command::new("node")
+        .arg("names.mjs")
+        .current_dir(&folder)
+        .output()
+        .expect("node runs");
+    assert!(
+        node.status.success(),
+        "node:\n{}{}",
+        String::from_utf8_lossy(&node.stdout),
+        String::from_utf8_lossy(&node.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&node.stdout).trim(),
+        r#"["calls::save","currentClient::save"]"#
+    );
 }
 
 #[test]

@@ -33,10 +33,17 @@ pub fn header(interfaces: &[&Interface]) -> Vec<String> {
     out
 }
 
-/// A text of a worker as one line: a control character is a space.
+/// A text of a worker as one line: a control character, or a line separator
+/// of JavaScript (U+2028, U+2029), is a space. A `//` comment ends at each.
 pub fn one_line(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -205,5 +212,16 @@ mod tests {
         let item =
             Json::from(&serde_json::json!({ "kind": "write", "name": "a\nb", "grade": "seen\r" }));
         assert_eq!(effect_text(&item), "write a b (seen )");
+        // JavaScript ends a `//` comment at U+2028 and U+2029 too.
+        let interface = Interface {
+            worker: "notes".into(),
+            shown: "work\u{2028}s/no\u{2029}tes/interface.json".into(),
+            sha256: "ab".into(),
+            value: Obj::default(),
+        };
+        assert_eq!(
+            header(&[&interface]),
+            [GENERATED, "from work s/no tes/interface.json sha256:ab"]
+        );
     }
 }

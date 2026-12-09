@@ -55,7 +55,7 @@ export type OrdersTrackInput = unknown
 export type OrdersTrackOutput = unknown
 
 /** The calls of `orders`, with the client that `client` gives at each call. */
-export default function calls(client: () => Client): {
+export default function __iii_calls(client: () => Client): {
   orders: {
     /**
      * orders::add-note
@@ -231,6 +231,6 @@ export default function calls(client: () => Client): {
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */
-export declare const orders: ReturnType<typeof calls>['orders']
+export declare const orders: ReturnType<typeof __iii_calls>['orders']
 
 export {}
