@@ -64,8 +64,10 @@ pub fn library_of(compose: &ComposeFile) -> Option<Library> {
     }
     let mut workers = Vec::new();
     for (name, container) in &compose.containers {
-        let dir = crate::build_step::worker_dir(&compose.path, name, container);
-        let file = fs::canonicalize(&dir).unwrap_or(dir).join(INTERFACE_FILE);
+        let file =
+            crate::build_step::worker_dir(&compose.path, name, container).join(INTERFACE_FILE);
+        // A link is its target: `stale` compares the target of each `from` path.
+        let file = fs::canonicalize(&file).unwrap_or(file);
         let Ok(bytes) = fs::read(&file) else {
             continue;
         };
@@ -342,6 +344,33 @@ mod tests {
         assert!(stale(&library, "javascript", &called)[0].starts_with(
             "worker-clients/javascript/state.js is older than workers/state/interface.json. "
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interface_that_is_a_link_is_its_target() {
+        let tree = project();
+        tree.write("shared/state.json", STATE);
+        fs::remove_file(tree.path("workers/state/interface.json")).expect("remove");
+        std::os::unix::fs::symlink(
+            "../../shared/state.json",
+            tree.path("workers/state/interface.json"),
+        )
+        .expect("a link");
+        let called = BTreeSet::from(["state"]);
+        let library = library_of(&tree.compose()).expect("a library");
+        assert_eq!(library.workers[0].interface, tree.path("shared/state.json"));
+        assert!(stale(&library, "javascript", &called).is_empty());
+        // The target changed: the file made from the link is older.
+        tree.write("shared/state.json", r#"{"functions": []}"#);
+        let library = library_of(&tree.compose()).expect("a library");
+        assert_eq!(
+            stale(&library, "javascript", &called),
+            [
+                "worker-clients/javascript/state.js is older than shared/state.json. \
+                 `iii call fx::generate target=javascript worker=state` makes it again."
+            ]
+        );
     }
 
     #[test]
