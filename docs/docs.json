@@ -280,7 +280,8 @@
                 "group": "Compose",
                 "pages": [
                   "next/reference/vm-workers",
-                  "next/reference/fx-check"
+                  "next/reference/fx-check",
+                  "next/reference/fx-generate"
                 ]
               },
               {

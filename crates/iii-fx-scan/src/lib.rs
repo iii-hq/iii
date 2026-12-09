@@ -65,7 +65,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub use source::{LANGUAGES, Source, language_of, source_files, sources};
+pub use source::{LANGUAGES, Source, language_of, source_files, sources, syntax_error};
 pub use value::{EFFECT, Effect, Value};
 
 /// The owner of the code that runs when the worker starts, not in a handler.

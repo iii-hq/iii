@@ -979,6 +979,7 @@ async fn serve_daemon(
     // two operations' cursor movement.
     remote::register_mutations(&daemon);
     fx::register(&daemon);
+    fx::generate::register(&daemon);
 
     // Serve until asked to stop, or until the engine refuses this identity.
     //

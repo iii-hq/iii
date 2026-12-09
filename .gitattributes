@@ -27,3 +27,5 @@ tech-specs/2026-10-29-observe-v2/bench-baseline.json linguist-generated
 # The test compares bytes, so the checkout keeps LF on each OS.
 crates/iii-compose/tests/fx/** text eol=lf
 crates/iii-compose/tests/fx/*/*.json linguist-generated
+# The library that fx::generate writes for those runs (tests/fx_generate.rs).
+crates/iii-compose/tests/fx/generate/javascript/** linguist-generated

@@ -26,6 +26,7 @@
 //! vm      one worker in its VM: upload, install, start, the disk, the coverage
 //! live    the live Driver: the build, the stack and a VM for each worker
 //! report  the progress rows and the end report of the demo
+//! generate `fx::generate`: the typed client library, from the interfaces
 //! ```
 //!
 //! The function: the request, the folder of the worker (D5), one check of a
@@ -35,6 +36,7 @@
 
 pub mod build;
 pub mod error;
+pub mod generate;
 pub mod json;
 pub mod judge;
 pub mod list;
@@ -237,7 +239,7 @@ pub async fn check_request<B: Bench>(
 
 /// Writes `text` to `file` when it differs from its bytes, through a temp file
 /// in its folder. True when it wrote.
-fn write_new(file: &Path, text: &str) -> Result<bool, FxError> {
+pub(crate) fn write_new(file: &Path, text: &str) -> Result<bool, FxError> {
     write_new_with(file, text, |temp, text| std::fs::write(temp, text))
 }
 
@@ -252,7 +254,9 @@ fn write_new_with(
     }
     let failed =
         |error: std::io::Error| FxError::bad(format!("cannot write {}: {error}", file.display()));
-    let temp = file.with_file_name(format!(".interface.json.{}", uuid::Uuid::new_v4()));
+    // A short name in the same folder: a long file name plus a UUID can pass
+    // the length limit of a name (255 bytes).
+    let temp = file.with_file_name(format!(".iii-tmp-{}", uuid::Uuid::new_v4()));
     // Any write that fails removes its part of a file.
     let removed = |error| {
         let _ = std::fs::remove_file(&temp);
@@ -362,15 +366,11 @@ pub fn register(daemon: &Arc<Daemon>) {
         .register_function(FUNCTION_ID, registration);
 }
 
-/// The compose file of the daemon (D5), unless the request names one.
-async fn place_of(daemon: &Daemon, request: &CheckRequest) -> Result<Place, FxError> {
+/// The compose file of the daemon (D5), unless the request names one (`file`).
+pub(crate) async fn place_of(daemon: &Daemon, file: Option<&str>) -> Result<Place, FxError> {
     let working = std::env::current_dir()
         .map_err(|error| FxError::bad(format!("the working folder of the daemon: {error}")))?;
-    if request
-        .file
-        .as_deref()
-        .is_some_and(|f| !f.trim().is_empty())
-    {
+    if file.is_some_and(|f| !f.trim().is_empty()) {
         return Ok(Place {
             compose: None,
             working,
@@ -401,7 +401,7 @@ async fn handle(daemon: Arc<Daemon>, mut request: CheckRequest) -> Result<Value,
     };
     let events = stderr.is_some().then(|| operation.subscribe());
     let title = format!("checking the effects of {}", request.path);
-    let place = place_of(&daemon, &request).await;
+    let place = place_of(&daemon, request.file.as_deref()).await;
     let task = tokio::spawn(run_operation(
         Arc::clone(&operation),
         request,
@@ -536,6 +536,24 @@ mod tests {
         // The same bytes: no write at all.
         assert!(!write_new_with(&file, "old\n", |_, _| unreachable!()).expect("same"));
         assert!(write_new(&file, "new\n").expect("written"));
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "new\n");
+    }
+
+    #[test]
+    fn the_temp_file_has_a_short_name_beside_the_file() {
+        let folder = tempfile::tempdir().expect("a temp folder");
+        // A 251-byte name: the name and a UUID pass the 255-byte limit of a name.
+        let file = folder.path().join(format!("{}.js", "a".repeat(248)));
+        let mut temp = None;
+        write_new_with(&file, "new\n", |path, text| {
+            temp = Some(path.to_path_buf());
+            std::fs::write(path, text)
+        })
+        .expect("written");
+        let temp = temp.expect("a temp file");
+        assert_eq!(temp.parent(), file.parent());
+        let name = temp.file_name().expect("a name").to_string_lossy();
+        assert!(name.starts_with(".iii-tmp-") && name.len() <= 45, "{name}");
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "new\n");
     }
 }
