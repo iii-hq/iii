@@ -78,6 +78,7 @@ A `binary` package runs its host build as a child process. It runs in a VM when 
 my-project/
 ├── worker-compose.yaml
 ├── worker-compose.lock
+├── worker-clients/          # optional; every VM mounts it read-only at /worker-clients
 ├── .iii/                    # hidden from VMs by name
 │   ├── project.ini          # the project's id, written by iii project init
 │   ├── compose/             # Compose state and the project token; III_COMPOSE_STATE_DIR moves it
@@ -104,6 +105,10 @@ my-project/
 ~/.iii/sandbox/workers/      # adapter-owned: each VM's persistent data disk
 ```
 
+- `worker-clients/`, when it exists, reaches `iii call sandbox::build` and `iii call sandbox::start`
+  as `mounts`: the adapter mounts it read-only at `/worker-clients` in the build VM and in the VM
+  that runs. It needs an adapter that advertises `worker.mounts` (sandbox contract 1.6). Without the
+  folder, nothing is mounted.
 - `.iii/workers/` and `.iii/build/` are always in the `.iii/` beside the compose file, also when
   `III_COMPOSE_STATE_DIR` moves Compose's state: the sandbox adapter reads only under the compose
   file's directory and the package cache. Nothing of Compose's lands at the project root, and a VM
@@ -191,6 +196,7 @@ relative to the compose file. A host build writes the same keys without `image`.
 | `SANDBOX_ADAPTER_TOO_OLD`           | The adapter is outside `^0.5` and Compose may not update it. |
 | `SANDBOX_BUILD_UNSUPPORTED`         | `sandbox::build` or `sandbox::start` with an adapter that does not advertise `worker.build`, or another feature a VM needs from contract 1.4. |
 | `SANDBOX_BINARY_UNSUPPORTED`        | `sandbox::build` or `sandbox::start` of a binary package, with an adapter that does not advertise `worker.binary`. |
+| `SANDBOX_MOUNTS_UNSUPPORTED`        | `sandbox::build` or `sandbox::start` of a project with `worker-clients/`, with an adapter that does not advertise `worker.mounts`. |
 | `SANDBOX_RUN_NOT_A_VM_WORKER`       | `iii call sandbox::start` on a container that is not a bundle, a binary, or a `path://` with `runtime.base_image`. |
 | `SANDBOX_BINARY_WITHOUT_BASE_IMAGE` | `iii call sandbox::start` on a binary package whose container sets no `runtime.base_image`. |
 | `BASE_IMAGE_WITHOUT_VM`             | `runtime.base_image` on a container whose `scripts.run` or `scripts.build` keeps it on the host. |
@@ -235,4 +241,5 @@ The sandbox adapter adds the S-codes [S507](../creating-workers/sandboxes#S507),
 
 `sandbox-libkrun` 0.5.0 is the first release with sandbox contract 1.4: `worker.build`,
 `worker.binary`, and `worker.prune`. Compose needs that contract for VM workers, and
-`compose::update` moves the adapter container only within `^0.5`.
+`compose::update` moves the adapter container only within `^0.5`. A project with `worker-clients/`
+also needs `worker.mounts`, from sandbox contract 1.6.
