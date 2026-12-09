@@ -280,23 +280,26 @@ file. The check uses it when the worker under test has a compose entry and the f
 - JavaScript: a key in brackets is a string literal, with its escapes. A key that is not a string
   literal is not read.
 - Python reads each name in NFKC: `ｓｔａｔｅ.get(x)` and `state.get(x)` are the same call of
-  `ｓｔａｔｅ::get`.
+  `ｓｔａｔｅ::get`. Two function ids that give one name in NFKC give no call.
 - Python `from worker_clients.state import *` is not read.
 - Python: an import of another module, an assignment, a `for`, a `with` or `except` name, a `def` or
   a `class` at the top level of the file binds the name again. After it, the name is not the
   library, also with `from worker_clients import *`. A later import of the library binds it to the
-  library again.
+  library again; `from worker_clients import *` binds each worker module and `with_client` again. A
+  call at the top level reads a name as it is at that place in the file. A call in a function reads
+  it as it is at the end of the file. An import of the library in a function is a name of that
+  function only.
 - A call through the library is a call with a known id, as `iii.call` with a fixed text. A name that
   is not a call of the library gives no call.
 - A local name hides the library in its scope: the call is not read there. A call outside that scope
   is read. See the table below.
 
-| Language               | A local name                                                                                                                                                                                                                    |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| JavaScript, TypeScript | A parameter, `let`, `const`, `var`, a function or a class, a `catch` parameter, a `for` variable, in a function or a block around the call. A pattern binds each of its names.                                                  |
-| Python                 | A parameter, an assignment, a `for`, `with` or `except` name, a `def`, a `class`, or an import of another module in a function around the call, unless `global` or `nonlocal`. A variable of a comprehension or a lambda.       |
-| Rust                   | Before a bare call (`set(x)`, `with_client(&c)`): `let`, a function parameter, a closure parameter, a `for`, `if let`, `while let` or `match` pattern, a function of a block. A path, as `state::set(x)`, is not a local value. |
-| Go                     | A parameter, a receiver, a named result, `:=`, `var` or `const` before the call, a `for`, `range`, `select` or type switch variable.                                                                                            |
+| Language               | A local name                                                                                                                                                                                                                                                                                                                     |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| JavaScript, TypeScript | A parameter, `let`, `const`, `var`, a function or a class, a `catch` parameter, a `for` variable, in a function or a block around the call. A pattern binds each of its names. The name of a function or class expression, inside it. A default value of a parameter does not see the `var` names of the body.                   |
+| Python                 | A parameter, an assignment, a `for`, `with` or `except` name, a `def`, a `class`, or an import of another module in a function around the call, unless `global` or `nonlocal`. A variable of a comprehension or a lambda. A default value and the first iterable of a comprehension are in the scope around it.                  |
+| Rust                   | Before a bare call (`set(x)`, `with_client(&c)`): `let`, a function parameter, a closure parameter, a `match` pattern, a function of a block. A `for` pattern in the loop body. An `if let` or `while let` pattern in its block and in the conditions after it, not in `else`. A path, as `state::set(x)`, is not a local value. |
+| Go                     | A parameter, a receiver, a named result, `:=`, `var`, `const` or `type` before the call, a `for`, `range`, `select` or type switch variable.                                                                                                                                                                                     |
 
 ### Warnings of the library
 
