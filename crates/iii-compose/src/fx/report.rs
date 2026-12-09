@@ -12,6 +12,7 @@ use std::sync::Arc;
 use iii_fx_scan::START;
 
 use super::json::{Json, Obj, py_str};
+use super::list::{Fault, errors_of};
 use super::places::given_by;
 use crate::operation::Operation;
 
@@ -65,13 +66,15 @@ impl Progress {
     }
 }
 
-/// The report of the demo: the list, the grades, and the check.
-pub fn report(list: &Obj, errors: &[String], warnings: &[String]) -> Vec<String> {
+/// The report of the demo: the list, the grades, and the check. A function
+/// with an ERROR has the grade of its `interface.json`: `unknown`.
+pub fn report(list: &Obj, errors: &[Fault], warnings: &[String]) -> Vec<String> {
     let mut lines = list_lines(list);
     lines.push(String::new());
-    lines.extend(grade_lines(list));
+    lines.extend(grade_lines(list, errors));
     lines.push(String::new());
-    lines.extend(check_lines(errors, warnings));
+    let texts: Vec<String> = errors.iter().map(|fault| fault.text.clone()).collect();
+    lines.extend(check_lines(&texts, warnings));
     lines
 }
 
@@ -239,8 +242,8 @@ pub fn list_lines(list: &Obj) -> Vec<String> {
     out
 }
 
-/// `print_grades` of the demo.
-pub fn grade_lines(list: &Obj) -> Vec<String> {
+/// `print_grades` of the demo, with the ERRORs of each function.
+pub fn grade_lines(list: &Obj, errors: &[Fault]) -> Vec<String> {
     let worker = list.get("worker").map(py_str).unwrap_or_default();
     let mut out = vec![
         format!("== the grade of each function of `{worker}`"),
@@ -252,6 +255,19 @@ pub fn grade_lines(list: &Obj) -> Vec<String> {
             continue;
         }
         let grade = text(data, "grade");
+        let faults = errors_of(errors, function_id).len();
+        if faults > 0 && grade != "unknown" {
+            let count = if faults == 1 {
+                "an ERROR".to_string()
+            } else {
+                format!("{faults} ERRORs")
+            };
+            out.push(format!(
+                "   {:<10} {function_id:<24} {count} in the check below: interface.json says unknown",
+                "unknown"
+            ));
+            continue;
+        }
         if grade == "unknown" {
             out.push(format!(
                 "   {:<10} {function_id:<24} no source: the test reads no type",
@@ -366,7 +382,11 @@ mod tests {
                 "stock::count": {"grade": "declared", "laws": [], "effects": []},
                 "stock::other": {"grade": "unknown", "laws": [], "effects": []}
             }}"#);
-        let lines = report(&list, &["e1".into()], &[]);
+        let errors = [Fault {
+            text: "e1".into(),
+            functions: Some(vec!["stock::count".into()]),
+        }];
+        let lines = report(&list, &errors, &[]);
         let want = [
             "== the list of `stock`: what each function does",
             "stock::reserve",
@@ -377,7 +397,7 @@ mod tests {
             "== the grade of each function of `stock`",
             "   confirmed: the cases ran each line of the function. declared: a line did not run.",
             "   declared   stock::reserve           states idempotent: not tested · no case ran main.go:50,53-54",
-            "   declared   stock::count             no case calls it",
+            "   unknown    stock::count             an ERROR in the check below: interface.json says unknown",
             "   unknown    stock::other             no source: the test reads no type",
             "",
             "== check: what the test saw has a type on a line that ran",

@@ -1,9 +1,13 @@
 {
   "worker": "notes",
   "source": {
+    "Cargo.toml": "sha256:d837c94b60ad525779e9302fb89aed6d5f5714fbb2fd42c9c3c0ce7885567c70",
+    "cases.json": "sha256:811fc71401537d51081edbd2430827aea8907aa0a548db3cb0dc42ca4bfac1d0",
+    "iii.worker.yaml": "sha256:c5cc1c1a93524b825ccbfa46bbdf4d93a08ee64131b4c5e6c2ee7359db0599bb",
     "src/fx.rs": "sha256:44efdcc79f6404708bf22e54aa0015195453e111463022fbacec146c2cbb7aa5",
     "src/main.rs": "sha256:b311fa947166961706f7f58aeb575b8d429a55cc9c7e4cf8f318460b312e0a71"
   },
+  "build": {},
   "functions": [
     {
       "id": "notes::delete",
@@ -59,7 +63,10 @@
           "place": {
             "file": "/work/audit.log"
           },
-          "by": "audit::record"
+          "from": {
+            "function": "audit::record",
+            "grade": "confirmed"
+          }
         }
       ]
     },
@@ -215,7 +222,10 @@
         {
           "kind": "unknown",
           "function": "state::get",
-          "by": "state::get"
+          "from": {
+            "function": "state::get",
+            "grade": "unknown"
+          }
         }
       ]
     }

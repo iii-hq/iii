@@ -1,10 +1,14 @@
 {
   "worker": "audit",
   "source": {
+    "cases.json": "sha256:cd1bb6c4311102c593e4d81fd6b0834859d59aa5214a8f3f29bfc52c5987c83a",
     "client.py": "sha256:fc4f8c7e02b277208cbea7da320462e7ba266408118d890871a13baf635d3c4f",
     "fx.py": "sha256:f68cd50764a0cced7a98b42bd49df614216c18d6c5a71704498cd78413736dc8",
+    "iii.worker.yaml": "sha256:1ea66f6c1456d54cb4e01eceb858e465b10123909e89a79839ef36b0b85ab67b",
+    "requirements.txt": "sha256:6112d20454666d3169dd42ae11fc7e30f973fdbb509d2dbb253d9a2ada6114e3",
     "worker.py": "sha256:2470a588b84932b181515a011f8258681d47a76bd2918681cbb205ad782adf6c"
   },
+  "build": {},
   "functions": [
     {
       "id": "audit::log",
@@ -33,7 +37,10 @@
           "place": {
             "memory": "notes"
           },
-          "by": "notes::get"
+          "from": {
+            "function": "notes::get",
+            "grade": "confirmed"
+          }
         }
       ]
     },

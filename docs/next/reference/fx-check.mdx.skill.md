@@ -6,8 +6,8 @@
 `fx::check` is a function of the Compose daemon, the process that serves `compose::*`. A bare daemon
 (`iii compose` with no compose file) serves it too. It runs one worker and the workers of its
 compose run, each in its own microVM on an engine of the check, calls each case of the worker's
-`cases.json`, and records each connection, disk write, and call. A check with no error writes
-`interface.json` in the worker folder.
+`cases.json`, and records each connection, disk write, and call. It writes `interface.json` in the
+worker folder. An ERROR of the check makes its function `unknown` in the file.
 
 ```text
 iii call fx::check path=./state
@@ -16,7 +16,7 @@ iii call fx::check path=./state
  │ stack    an engine with iii-calls-record, a sandbox adapter, the mock listeners
  │ VMs      one per worker: upload, install (network open), start in order (network observed)
  │ cases    each case: mocks, call, connections, disk changes, calls, coverage
- ▼ write    interface.json, or FX_CHECK_FAILED
+ ▼ write    interface.json; an ERROR makes its function unknown
 ```
 
 ## Request
@@ -41,6 +41,7 @@ check ended.
 | `path`      | string           | The worker folder, absolute.                                                                  |
 | `interface` | string           | The `interface.json` of the worker, absolute.                                                 |
 | `changed`   | boolean          | `true` when the check wrote new bytes; `false` when the file had the same bytes already.      |
+| `errors`    | array of strings | Each ERROR of the check. The functions that it names are `unknown`. Empty with no ERROR.      |
 | `functions` | array            | One item per function of the worker. See below.                                               |
 | `coverage`  | object or `null` | The lines of the worker and the lines that ran. `null` when the run measured no coverage.     |
 | `warnings`  | array of strings | The warnings of the check.                                                                    |
@@ -48,13 +49,13 @@ check ended.
 
 `functions[]`:
 
-| Field         | Type    | Description                                                                                           |
-| ------------- | ------- | ----------------------------------------------------------------------------------------------------- |
-| `id`          | string  | The function id.                                                                                      |
-| `grade`       | string  | `confirmed` when each line of the function ran in the run of the worker, else `declared`.             |
-| `cases`       | integer | The cases of the function.                                                                            |
-| `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.         |
-| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`. |
+| Field         | Type    | Description                                                                                                                           |
+| ------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`          | string  | The function id.                                                                                                                      |
+| `grade`       | string  | `confirmed` when each line of the function ran in the run of the worker, else `declared`. `unknown` when an ERROR names the function. |
+| `cases`       | integer | The cases of the function.                                                                                                            |
+| `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                         |
+| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                 |
 
 `grade` and `not_reached` read the coverage of the whole run of the worker: its start and each case.
 A line of the function that ran only at the start counts as run.
@@ -72,17 +73,148 @@ worker's label: the list of each function, the grade of each function, and the e
 
 ## The worker folder
 
-| File              | Read or written | Use                                                                                      |
-| ----------------- | --------------- | ---------------------------------------------------------------------------------------- |
-| `iii.worker.yaml` | read            | `name`, `language`, `deploy`, `bin`, `scripts.install`, `scripts.start`, `dependencies`. |
-| `cases.json`      | read            | The cases. See [`cases.json`](#casesjson).                                               |
-| the source files  | read            | The scan of the effect types, and the files uploaded to the VM.                          |
-| `interface.json`  | written         | Written only by a check with no error, and only when its bytes change.                   |
+| File              | Read or written | Use                                                                                                                     |
+| ----------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `iii.worker.yaml` | read            | `name`, `language`, `deploy`, `bin`, `scripts.install`, `scripts.start`, `dependencies`, `build`.                       |
+| `cases.json`      | read            | The cases. See [`cases.json`](#casesjson).                                                                              |
+| the source files  | read            | The scan of the effect types, and the files uploaded to the VM.                                                         |
+| `interface.json`  | written         | Written by each check that ends, with or without ERRORs, when its bytes change. See [`interface.json`](#interfacejson). |
 
 The check writes nothing else in the folder. Builds, coverage files, and logs go to
 `$TMPDIR/iii-fx-check-<uuid>/`. These names stay out of the upload and the Go copy, at any depth:
 `cases.json`, `effects.json`, `interface.json`, `node_modules`, `target`, `.git`, `.venv`,
 `__pycache__`.
+
+## `interface.json`
+
+The check writes the file in the worker folder. JSON with a two-space indent and one key per line; a
+list of texts or numbers on one line when it fits in 120 columns. The keys are in the order of the
+tables below.
+
+| Key         | Type   | Description                                                                                        |
+| ----------- | ------ | -------------------------------------------------------------------------------------------------- |
+| `worker`    | string | The name of the worker.                                                                            |
+| `source`    | object | Each file that the interface depends on, with `sha256:<hex>` of its bytes. Absent with no source.  |
+| `build`     | object | The `build` block of `iii.worker.yaml` as written; `{}` when there is none. Absent with no source. |
+| `functions` | array  | One entry per function that the worker registered, in the order of the ids.                        |
+
+### `source`
+
+- The files that the scan reads: the code of the worker, without tests and without the generated
+  bindings module.
+- `iii.worker.yaml`, `cases.json`, and each of these files at the top of the worker folder:
+  `Cargo.toml`, `Cargo.lock`, `go.mod`, `go.sum`, `go.work`, `package.json`, `package-lock.json`,
+  `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`, `pyproject.toml`,
+  `requirements.txt`, `setup.cfg`, `Pipfile`, `Pipfile.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`.
+- Each path dependency of a Rust worker, and each path dependency of those in turn: its code and its
+  `Cargo.toml`, not its lockfile. The check reads `dependencies`, `build-dependencies`, and the
+  `target` tables, not `dev-dependencies`. A `{ workspace = true }` dependency takes its `path` from
+  `[workspace.dependencies]` of the workspace root: the crate itself with `[workspace]`, else the
+  folder of `package.workspace`, else the first folder above with `[workspace]`. The `Cargo.toml` of
+  that root is in `source`, not its lockfile.
+- A key is the path from the worker folder, with `/`: `../crates/worker-paths/src/lib.rs`. The keys
+  are in the order of their path parts.
+- A local path dependency of a Go, JavaScript, or Python worker is a warning; its code is not in
+  `source`. Go: a `replace` to a local folder (`go.mod` or `go.work`), a `use` of `go.work` other
+  than `.`. JavaScript: a `file:` dependency on a folder, `link:`, `portal:`, `workspace:`, in
+  `dependencies`, `devDependencies`, `optionalDependencies`, or `peerDependencies`. Python: `-e` or
+  a local folder in `requirements.txt`; `path` in `tool.uv.sources` or `tool.poetry.dependencies`;
+  `@ file:` in `project.dependencies`.
+
+### `build`
+
+| Key        | Type          | Worker           | Use                                                       |
+| ---------- | ------------- | ---------------- | --------------------------------------------------------- |
+| `features` | list of names | `language: rust` | `--features <a,b>` in each cargo build of the worker.     |
+| `tags`     | list of names | `language: go`   | `-tags <a,b>` in each Go build of the worker.             |
+| `prebuild` | any           |                  | `FX_BAD_REQUEST`: the check does not run a prebuild step. |
+
+A `build` that is not a mapping, another key, `features` on a worker that is not Rust, `tags` on a
+worker that is not Go, or a value that is not a list of names fails with `FX_BAD_REQUEST`. The
+manifest of each `path://` worker of the run is read the same way.
+
+### A function
+
+| Key           | Type             | Description                                                                                           |
+| ------------- | ---------------- | ----------------------------------------------------------------------------------------------------- |
+| `id`          | string           | The function id.                                                                                      |
+| `private`     | `true`           | Present when only its own worker calls the function.                                                  |
+| `description` | string or `null` | The description that the function registered.                                                         |
+| `request`     | object or `null` | The request schema that the function registered.                                                      |
+| `response`    | object or `null` | The response schema that the function registered.                                                     |
+| `grade`       | string           | `confirmed`, `declared`, or `unknown`: `unknown` with no source, or when an ERROR names the function. |
+| `errors`      | array of strings | Present when an ERROR names the function: the text of each.                                           |
+| `laws`        | array or `null`  | The laws that the registration states. `null` with no source.                                         |
+| `effects`     | array or `null`  | The items. `null` with no source.                                                                     |
+
+A function that an ERROR names keeps the items that the check knows. The thing with no type is not
+an item.
+
+| ERROR                                           | The functions that it makes `unknown`                                  |
+| ----------------------------------------------- | ---------------------------------------------------------------------- |
+| A thing with no type on a line that ran         | The function of the case. At the start: each function.                 |
+| A type that the check cannot read               | The functions that reach the type. A type of the start: each function. |
+| A `Call` type that names another function       | The functions that reach the call.                                     |
+| One more client of the worker; a refused client | Each function.                                                         |
+
+### An item
+
+| Key        | Description                                                                                                             |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `kind`     | `read`, `write`, `delete`, `get`, `post`, `connect`, `call`, or `unknown`.                                              |
+| `name`     | The worker and the type, `state:Entry`, for a kind with a resource or a host.                                           |
+| `function` | The function, for `call` and `unknown`.                                                                                 |
+| `place`    | Where the effect is: `table`, `folder`, `file`, `memory`, `env`, `config`, `default`, `host`, `port`.                   |
+| `grade`    | On an own item: `seen` (the test saw it), `ran` (its line ran), `in code` (its line did not run). Not on a `from` item. |
+| `from`     | `{ "function", "grade" }`: the item is of the called function `function`, whose grade in its own file is `grade`.       |
+
+After each `call` item come the items of the called function: its own items (the items with no
+`from`, its `call` items too), each with `from`. After each of these `call` items come the items of
+that function in turn, depth first. A function goes in once per entry: a call to the function
+itself, or to a function above it in the chain, gets no more items.
+
+```json
+[
+  { "kind": "call", "function": "stock::reserve", "grade": "seen" },
+  {
+    "kind": "write",
+    "name": "stock:Stock",
+    "place": { "memory": "stock" },
+    "from": { "function": "stock::reserve", "grade": "declared" }
+  },
+  {
+    "kind": "call",
+    "function": "audit::log",
+    "from": { "function": "stock::reserve", "grade": "declared" }
+  },
+  {
+    "kind": "write",
+    "name": "audit:AuditLog",
+    "place": { "file": "/work/audit.log" },
+    "from": { "function": "audit::log", "grade": "declared" }
+  }
+]
+```
+
+The items of a called function come from the first of these:
+
+| Called function                                                                                    | Items                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| A function of the worker                                                                           | Its items and its grade of this check.                                                                                                       |
+| A function of the engine: no worker of the run registered it, and `engine::functions::info` has it | None.                                                                                                                                        |
+| A function in the `interface.json` of another worker                                               | Its items with no `from`, and its `grade`. The files: each `path://` container of the compose file, and each `package://` worker of the run. |
+| A function that no file has, or an entry with `effects: null`                                      | `{ "kind": "unknown", "function": "<id>", "from": { "function": "<id>", "grade": "unknown" } }`                                              |
+
+A function of the worker is one that it registered in the run. A case that runs a function of
+another worker does not make it one. When more than one file has the function, the check uses the
+file of the worker that registered it in the run. When the run does not show that worker, the check
+gives a warning and uses no file: the function gets the `unknown` item.
+
+The engine is asked only about the functions that the entries reach: their calls, and the calls in
+the file of each called function.
+
+A file with `by` items, the format before `from`, gives one warning. The check reads its other
+items.
 
 ## The compose run
 
@@ -174,6 +306,8 @@ A case:
 
 - Coverage applies to the worker under test only. The other workers build without it: Rust with
   `cargo build --release --locked --bin <bin>`, Go with `go build` in their folder.
+- `build.features` of the manifest goes to each cargo build of the worker as `--features`, and
+  `build.tags` to each Go build as `-tags`. See [`build`](#build).
 - A Rust build takes the place of the program from the JSON messages of cargo
   (`--message-format=json-render-diagnostics`), so a `build.target` of the worker's cargo
   configuration applies. The `bin` of a Rust or Go build is a file name.
@@ -208,24 +342,22 @@ The daemon reads these from its own environment.
 
 `iii call` exits with `1` and prints the code and the message. The error has no other field.
 
-| Code                  | When                                                                                                                                                                                                                                                                                                                                                                                      |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `FX_CHECK_FAILED`     | The check found errors. No file is written. The message gives the count of errors and warnings, each error, and the folder of the logs of the check; the `stderr` report gives the list.                                                                                                                                                                                                  |
-| `FX_BAD_REQUEST`      | No `path`; not a folder; no `iii.worker.yaml`; no `cases.json`, or one that does not read; an unknown mock type or a mock key of the wrong type; a `vm_command` case; a `file` that is not there; a `package://` bundle in the run; a worker under test with no source; a `bin` that is not a path in the worker folder.                                                                  |
-| `FX_BUILD_FAILED`     | A tool is missing on the host, or the build of a worker failed. The message gives the log path and its last lines.                                                                                                                                                                                                                                                                        |
-| `FX_NO_SANDBOX`       | No KVM or Hypervisor.framework; no adapter binary; an adapter without `network.policy`.                                                                                                                                                                                                                                                                                                   |
-| `FX_ENGINE_FAILED`    | The engine of the check did not start; `engine::functions::info` failed for a function of the worker under test; or the check stopped on a panic. The message gives the end of the engine log.                                                                                                                                                                                            |
-| `FX_WORKER_NOT_UP`    | A worker did not register its functions in 40 s. At its turn in the start, the worker under test must register each function of its cases that does not start with the name of a later worker and `::`. Before the first case, the run must have each function of the cases. The message gives the end of the log of the worker, or of the worker under test for a missing case function. |
-| `FX_COVERAGE_LOST`    | A step of the run has no coverage snapshot.                                                                                                                                                                                                                                                                                                                                               |
-| `FX_RECORD_LOST`      | `engine::calls::events` or `sandbox::network::events` lost events.                                                                                                                                                                                                                                                                                                                        |
-| `FX_BUSY`             | A check of the same folder runs now.                                                                                                                                                                                                                                                                                                                                                      |
-| `OPERATION_CANCELLED` | `compose::cancel` with the operation id, or the first `Ctrl+C` of `iii call`.                                                                                                                                                                                                                                                                                                             |
+| Code                  | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FX_BAD_REQUEST`      | No `path`; not a folder; no `iii.worker.yaml`; no `cases.json`, or one that does not read; an unknown mock type or a mock key of the wrong type; a `vm_command` case; a `file` that is not there; a `package://` bundle in the run; a worker under test with no source; a `bin` that is not a path in the worker folder; a `build` block that the check does not apply (see [`build`](#build)); a Rust path dependency that is not there, or a `Cargo.toml` that is not TOML. |
+| `FX_BUILD_FAILED`     | A tool is missing on the host, or the build of a worker failed. The message gives the log path and its last lines.                                                                                                                                                                                                                                                                                                                                                            |
+| `FX_NO_SANDBOX`       | No KVM or Hypervisor.framework; no adapter binary; an adapter without `network.policy`.                                                                                                                                                                                                                                                                                                                                                                                       |
+| `FX_ENGINE_FAILED`    | The engine of the check did not start; `engine::functions::info` failed for a function of the worker under test, or for a function that it calls with another answer than `NOT_FOUND`; or the check stopped on a panic. The message gives the end of the engine log.                                                                                                                                                                                                          |
+| `FX_WORKER_NOT_UP`    | A worker did not register its functions in 40 s. At its turn in the start, the worker under test must register each function of its cases that does not start with the name of a later worker and `::`. Before the first case, the run must have each function of the cases. The message gives the end of the log of the worker, or of the worker under test for a missing case function.                                                                                     |
+| `FX_COVERAGE_LOST`    | A step of the run has no coverage snapshot.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `FX_RECORD_LOST`      | `engine::calls::events` or `sandbox::network::events` lost events.                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `FX_BUSY`             | A check of the same folder runs now.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `OPERATION_CANCELLED` | `compose::cancel` with the operation id, or the first `Ctrl+C` of `iii call`.                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 A check that fails after it wrote a log keeps `$TMPDIR/iii-fx-check-<uuid>/logs/`:
 `build-<worker>.log` of each build, and from the start of the sandbox on, `engine.log`,
-`adapter.log`, and `worker-<worker>.log`. `FX_CHECK_FAILED` keeps them too: the check saves them
-before it stops the VMs. A check with no error, a cancel, a panic, and a failure before the first
-log remove the check's folder.
+`adapter.log`, and `worker-<worker>.log`. A check that ends, with or without ERRORs, a cancel, a
+panic, and a failure before the first log remove the check's folder.
 
 ## Timeouts
 
@@ -247,5 +379,8 @@ log remove the check's folder.
 | A Go `replace` directive with a relative path      | The Go build of the worker under test runs in a copy of its folder, where the path does not resolve. |
 | Each Rust build starts with an empty target folder | Each check builds from scratch.                                                                      |
 | `vm_command` cases                                 | `FX_BAD_REQUEST`.                                                                                    |
+| `build.prebuild` in a manifest                     | `FX_BAD_REQUEST`.                                                                                    |
+| A local path dependency of Go, JavaScript, Python  | A warning. Its code is not in `source`.                                                              |
+| A `package://` worker that is not in the run       | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item.             |
 | One VM of 2048 MiB per worker of the run           | A run of many workers needs that memory on the host.                                                 |
 | Windows and Intel Macs                             | `FX_NO_SANDBOX`.                                                                                     |

@@ -3,6 +3,8 @@
 Recorded runs of the boundary test of the demo (`validate.py check <worker>`).
 `tests/fx_replay.rs` gives each run to the `Replay` driver and checks that
 `fx::check` writes the same `effects.json` and `interface.json`, byte for byte.
+`effects.json` has the bytes of the demo. `interface.json` is in the plan
+format (`from` items, `build`, the wider `source`): see "The plan format" below.
 
 ## Files
 
@@ -10,12 +12,12 @@ One folder per worker:
 
 | File | What it has |
 |------|-------------|
-| `observed.json` | What the driver gives back: the cases, the start of the target, the engine catalog, each run of a case (flows, files, mock requests, calls, coverage snapshot), the refusal, the client problems. Also what compose and `cases.json` give to the target. |
+| `observed.json` | What the driver gives back: the cases, the start of the target, the engine catalog, each run of a case (flows, files, mock requests, calls, coverage snapshot), the refusal, the client problems, the functions that the engine hosts (`hosted`). Also what compose and `cases.json` give to the target, its `source` and its `build`. |
 | `scan.json` | The scan of the target, before the places are resolved. None for `http` (no source). |
-| `project.json` | The other `path://` workers of the run (what compose gives to each, and its scan), and the `interface.json` of each dependency of the target. |
+| `project.json` | The other `path://` workers of the run (what compose gives to each, and its scan), and the `interface.json` of each dependency of the target: the file of the other fixture, and for `state` the file of the registry package. |
 | `check.json` | Each type of the target with its place resolved, and the errors and warnings of the list. |
 | `effects.json` | The list that the demo wrote. |
-| `interface.json` | The interface that the demo wrote. |
+| `interface.json` | The interface that `fx::check` writes, in the plan format. |
 
 No worker source is here.
 
@@ -37,6 +39,24 @@ No worker source is here.
 
 Each run gave the expected `interface.json` and `effects.json` before its
 dump was kept.
+
+## The plan format
+
+A one-off step changed the files of the demo to the plan format, with the
+runs as they were:
+
+- `observed.json`: `source` with the files of the source rule (the code, the
+  manifests, the worker's lockfile, the Rust path crates), from the same
+  commits; `"build": {}` (no worker has a `build` block); for `state`,
+  `hosted`: `configuration::get` and `engine::workers::list`.
+- `interface.json`: written by the replay. Against the demo's file: `by` became
+  `from` (the owner of the item and its grade), the `call` items of a called
+  function are there too, a call to an engine function has no `from` item, and
+  `source` and `build` are new.
+- `project.json`: the interface of each other fixture, as above.
+- `effects.json`, `check.json`, `scan.json`: no change.
+
+The live check of `state` writes the bytes of `state/interface.json`.
 
 ## How to make them again
 

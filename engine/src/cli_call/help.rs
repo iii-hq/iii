@@ -303,12 +303,17 @@ fn effects_md(meta: &Value) -> Option<String> {
     for item in list {
         // A resource or a host has a `name`; a call names its `function`.
         let on = item.get("name").or_else(|| item.get("function"));
-        let from = item.get("from").and_then(|from| from.get("function"));
+        let from = item.get("from");
+        // An item of a called function has the grade of that function.
+        let grade = item
+            .get("grade")
+            .or_else(|| from.and_then(|from| from.get("grade")));
+        let from = from.and_then(|from| from.get("function"));
         md.push_str(&format!(
             "|{}|`{}`|{}|{}|\n",
             text(item.get("kind")),
             text(on),
-            text(item.get("grade")),
+            text(grade),
             from.map(|from| format!("`{}`", text(Some(from))))
                 .unwrap_or_default(),
         ));
@@ -622,7 +627,7 @@ mod tests {
         assert!(help.contains("|write|`notes:Notes`|ran||"), "{help}");
         assert!(help.contains("|call|`state::get`|seen||"), "{help}");
         assert!(
-            help.contains("|read|`state:file_path`||`state::get`|"),
+            help.contains("|read|`state:file_path`|confirmed|`state::get`|"),
             "{help}"
         );
 

@@ -120,8 +120,20 @@ pub fn worker_folder(path: &str, base: &Path) -> Result<PathBuf, FxError> {
     Ok(folder)
 }
 
+/// The `build` of an `iii.worker.yaml`: the block as written, and what the
+/// check applies of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Build {
+    /// The block as written; `{}` when the manifest has none.
+    pub written: Obj,
+    /// `features` of a Rust worker: `cargo build --features`.
+    pub features: Vec<String>,
+    /// `tags` of a Go worker: `go build -tags`.
+    pub tags: Vec<String>,
+}
+
 /// What the check reads of an `iii.worker.yaml`. Other keys are not read.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkerManifest {
     pub name: Option<String>,
     pub language: Option<String>,
@@ -133,6 +145,7 @@ pub struct WorkerManifest {
     pub start: Option<String>,
     /// The keys of `dependencies` (or its items, when it is a list).
     pub dependencies: Vec<String>,
+    pub build: Build,
 }
 
 /// The manifest in `folder`, or None when there is none.
@@ -229,15 +242,83 @@ fn manifest_of(value: &serde_yaml::Value, path: &Path) -> Result<WorkerManifest,
         }
     };
     let dependencies = dependencies_of(map, path)?;
+    let language = text(map, "language")?;
+    let build = build_of(map.get("build"), language.as_deref(), path)?;
     Ok(WorkerManifest {
         name: text(map, "name")?,
-        language: text(map, "language")?,
+        language,
         deploy: text(map, "deploy")?,
         bin: text(map, "bin")?,
         install: text(scripts, "install")?,
         start: text(scripts, "start")?,
         dependencies,
+        build,
     })
+}
+
+/// The `build` block: `features` (Rust) and `tags` (Go), each a list of names.
+/// The check does not run a `prebuild` step yet: a worker with one is refused.
+fn build_of(
+    value: Option<&serde_yaml::Value>,
+    language: Option<&str>,
+    path: &Path,
+) -> Result<Build, FxError> {
+    use serde_yaml::Value;
+    let map = match value {
+        None | Some(Value::Null) => return Ok(Build::default()),
+        Some(Value::Mapping(map)) => map,
+        Some(_) => {
+            return Err(bad(format!(
+                "`build` in {} must be a mapping.",
+                path.display()
+            )));
+        }
+    };
+    let mut out = Build {
+        written: yaml_to_json(&Value::Mapping(map.clone()))
+            .as_obj()
+            .cloned()
+            .unwrap_or_default(),
+        ..Build::default()
+    };
+    for (key, value) in map {
+        let key = key.as_str().unwrap_or_default();
+        let (names, needs) = match key {
+            "prebuild" => {
+                return Err(bad(format!(
+                    "`build.prebuild` in {}: fx::check does not run a prebuild step yet.",
+                    path.display()
+                )));
+            }
+            "features" => (&mut out.features, "rust"),
+            "tags" => (&mut out.tags, "go"),
+            _ => {
+                return Err(bad(format!(
+                    "`build.{key}` in {}: fx::check reads `features` (Rust) and `tags` (Go) of `build`.",
+                    path.display()
+                )));
+            }
+        };
+        let list = match value {
+            Value::Null => continue,
+            Value::Sequence(items) => items.iter().map(Value::as_str).collect::<Option<Vec<_>>>(),
+            _ => None,
+        };
+        let Some(list) = list.filter(|list| list.iter().all(|name| !name.trim().is_empty())) else {
+            return Err(bad(format!(
+                "`build.{key}` in {} must be a list of names.",
+                path.display()
+            )));
+        };
+        if language != Some(needs) {
+            return Err(bad(format!(
+                "`build.{key}` in {} is for a worker with `language: {needs}`.",
+                path.display()
+            )));
+        }
+        *names = list.into_iter().map(str::to_string).collect();
+    }
+    Ok(out)
 }
 
 /// Loads a compose file for the check.
@@ -718,6 +799,9 @@ pub struct Target {
     /// The place of the target in `members`.
     at: usize,
     pub cases: Cases,
+    /// Each other `path://` container of the compose file, and its folder: its
+    /// `interface.json` says what its functions do, in the run or not.
+    pub containers: Vec<(String, PathBuf)>,
 }
 
 /// Reads the target of a request. `path` is relative to `base` (see
@@ -754,6 +838,10 @@ pub fn read_target(
         .position(|member| member.name == name)
         .ok_or_else(|| bad(format!("`{name}` is not in its own run.")))?;
     let cases = read_cases(&folder, &name)?;
+    let containers = match (&compose, entry) {
+        (Some(_), Some((file, _))) => path_containers(file, &folder),
+        _ => Vec::new(),
+    };
     Ok(Target {
         name,
         folder,
@@ -761,7 +849,23 @@ pub fn read_target(
         members,
         at,
         cases,
+        containers,
     })
+}
+
+/// The `path://` containers of the compose file, but the one of `target`.
+fn path_containers(compose: &ComposeFile, target: &Path) -> Vec<(String, PathBuf)> {
+    compose
+        .containers
+        .iter()
+        .filter_map(|(name, container)| match &container.worker {
+            WorkerSource::Path { dir, .. } => {
+                let folder = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                (folder != target).then(|| (name.clone(), folder))
+            }
+            WorkerSource::Package { .. } => None,
+        })
+        .collect()
 }
 
 impl Target {
@@ -828,6 +932,44 @@ impl Target {
             out.insert(member.name.clone(), interface);
         }
         Ok(out)
+    }
+
+    /// The `interface.json` of each other worker of the compose file, by name:
+    /// what the functions of the target call do. A `path://` worker has it in
+    /// its folder; a package of the run beside its binary (`packages`). A file
+    /// that does not read is a warning, and is not used.
+    pub fn files(
+        &self,
+        packages: &HashMap<String, PathBuf>,
+    ) -> (IndexMap<String, Obj>, Vec<String>) {
+        let mut out = IndexMap::new();
+        let mut warnings = Vec::new();
+        let packaged = self.packages().filter_map(|member| {
+            packages
+                .get(&member.name)
+                .map(|folder| (member.name.clone(), folder.clone()))
+        });
+        for (name, folder) in self.containers.iter().cloned().chain(packaged) {
+            let file = folder.join(INTERFACE_FILE);
+            let text = match fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    warnings.push(format!("cannot read {}: {error}", file.display()));
+                    continue;
+                }
+            };
+            match serde_json::from_str::<Json>(&text) {
+                Ok(Json::Object(interface)) => {
+                    out.insert(name, interface);
+                }
+                _ => warnings.push(format!(
+                    "{} is not a JSON object: the check reads nothing of it.",
+                    file.display()
+                )),
+            }
+        }
+        (out, warnings)
     }
 
     /// The language of the bindings of the target, or None.
@@ -902,7 +1044,11 @@ impl Target {
             reads,
             interfaces,
         );
-        plan.source = Some(source_of(&self.folder)?);
+        let (source, warnings) = super::source::source_of(&self.folder)?;
+        plan.source = Some(source);
+        plan.warnings = warnings;
+        let manifest = read_manifest(&self.folder)?.unwrap_or_default();
+        plan.build = Some(manifest.build.written);
         if let Some(language) = self.bindings_language() {
             let module = BINDINGS
                 .iter()
@@ -914,17 +1060,6 @@ impl Target {
         }
         Ok(plan)
     }
-}
-
-/// The files that the scan reads, each with its hash, in the order of their
-/// paths as Python sorts them (`a/b.rs` before `a.rs`), as scan.py gives them.
-pub fn source_of(folder: &Path) -> Result<Obj, FxError> {
-    let files = iii_fx_scan::source_files(folder)
-        .map_err(|error| bad(format!("the source of {}: {error:#}", folder.display())))?;
-    Ok(files
-        .into_iter()
-        .map(|(name, digest)| (name, Json::String(digest)))
-        .collect())
 }
 
 /// The Linux build of a package worker, for its VM: the path of its binary.
@@ -1007,7 +1142,6 @@ fn pascal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::Digest;
 
     struct Tree {
         root: tempfile::TempDir,
@@ -1125,6 +1259,7 @@ mod tests {
                 install: Some("make".into()),
                 start: Some("./state".into()),
                 dependencies: vec!["configuration".into(), "http".into()],
+                build: Build::default(),
             })
         );
         tree.write("l/iii.worker.yaml", "dependencies: [a, b]\n");
@@ -1137,6 +1272,63 @@ mod tests {
         assert_eq!(read_manifest(&tree.path("none")).expect("no file"), None);
         tree.write("bad/iii.worker.yaml", "bin: [1]\n");
         assert!(refused(read_manifest(&tree.path("bad"))).starts_with("`bin` in "));
+    }
+
+    #[test]
+    fn the_build_block_gives_features_and_tags_as_written() {
+        let tree = Tree::new();
+        let build = |language: &str, block: &str| {
+            let folder = format!("{language}-{}", block.len());
+            tree.write(
+                &format!("{folder}/iii.worker.yaml"),
+                &format!("language: {language}\nbuild:\n{block}"),
+            );
+            read_manifest(&tree.path(&folder)).map(|m| m.unwrap_or_default().build)
+        };
+        let rust = build("rust", "  features: [embed-init, b]\n").expect("rust");
+        assert_eq!(rust.features, ["embed-init", "b"]);
+        assert!(rust.tags.is_empty());
+        assert_eq!(
+            Json::Object(rust.written),
+            json(r#"{"features": ["embed-init", "b"]}"#)
+        );
+        let go = build("go", "  tags: [netgo]\n  features: null\n").expect("go");
+        assert_eq!(go.tags, ["netgo"]);
+        // As written: the null too.
+        assert_eq!(
+            Json::Object(go.written),
+            json(r#"{"tags": ["netgo"], "features": null}"#)
+        );
+        // No block: `{}`.
+        tree.write("none/iii.worker.yaml", "language: rust\n");
+        assert_eq!(
+            read_manifest(&tree.path("none"))
+                .expect("read")
+                .expect("a manifest")
+                .build,
+            Build::default()
+        );
+
+        let message = |language: &str, block: &str| refused(build(language, block));
+        assert!(
+            message("rust", "  prebuild: [scripts/build-init.sh]\n")
+                .starts_with("`build.prebuild` in "),
+        );
+        assert!(
+            message("rust", "  prebuild: [scripts/build-init.sh]\n")
+                .ends_with("fx::check does not run a prebuild step yet.")
+        );
+        assert!(
+            message("go", "  features: [a]\n").ends_with("is for a worker with `language: rust`.")
+        );
+        assert!(message("rust", "  tags: [a]\n").ends_with("is for a worker with `language: go`."));
+        assert!(message("rust", "  features: a\n").ends_with("must be a list of names."));
+        assert!(message("rust", "  features: [\"\"]\n").ends_with("must be a list of names."));
+        assert!(
+            message("rust", "  env: {A: b}\n")
+                .ends_with("fx::check reads `features` (Rust) and `tags` (Go) of `build`.")
+        );
+        assert!(message("rust", "  - a\n").ends_with("must be a mapping."));
     }
 
     // ---- how a worker runs
@@ -1577,6 +1769,24 @@ mod tests {
             found.keys().collect::<Vec<_>>(),
             vec!["notes", "audit", "state"]
         );
+
+        // The files of each other container: needed or not; a bad file is a warning.
+        tree.write("stock/interface.json", "[]");
+        let target = read_target("notes", &compose.base_dir, Some(&compose)).expect("notes");
+        tree.write("notes/interface.json", "not read: the target's own");
+        let (files, warnings) = target.files(&packages);
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            vec!["audit", "state"],
+            "orders has no file"
+        );
+        assert_eq!(
+            warnings,
+            [format!(
+                "{} is not a JSON object: the check reads nothing of it.",
+                tree.path("stock/interface.json").display()
+            )]
+        );
     }
 
     // ---- cases.json
@@ -1745,26 +1955,6 @@ mod tests {
     }
 
     // ---- the source and the bindings
-
-    #[test]
-    fn the_source_is_in_the_order_of_python_paths() {
-        let tree = Tree::new();
-        tree.write("w/src/fx.rs", "fn a() {}\n")
-            .write("w/src/fx/mod.rs", "fn b() {}\n")
-            .write("w/src/fx-x.rs", "fn c() {}\n")
-            .write("w/README.md", "");
-        let source = source_of(&tree.path("w")).expect("source");
-        assert_eq!(
-            source.keys().collect::<Vec<_>>(),
-            vec!["src/fx/mod.rs", "src/fx-x.rs", "src/fx.rs"]
-        );
-        // sha256("fn a() {}\n")
-        let digest = hex::encode(sha2::Sha256::digest(b"fn a() {}\n"));
-        assert_eq!(
-            source["src/fx.rs"],
-            Json::String(format!("sha256:{digest}"))
-        );
-    }
 
     #[test]
     fn the_names_of_a_binding_in_each_language() {

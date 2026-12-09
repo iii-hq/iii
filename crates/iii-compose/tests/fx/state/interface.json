@@ -1,7 +1,16 @@
 {
   "worker": "state",
   "source": {
+    "../crates/console-ui/Cargo.toml": "sha256:59a257e73fd613f9d5a25fd918d95d21cf077bede0b97d57301bf88552b6a936",
+    "../crates/console-ui/src/lib.rs": "sha256:071fd5381da2239fe82acf8c581cb9c1ebdd726c6caddf81db891b7a56c8cfc6",
+    "../crates/console-ui/src/ui_build.rs": "sha256:5f9222cc97eb1b429f6f7f8e2f5575f552037edf8f12137569a5cc2733b5919f",
+    "../crates/worker-paths/Cargo.toml": "sha256:15a671ffafeebbeeb9716467aa376da2d8f1b42ad29dc5ab85f6ed4cbec045e2",
+    "../crates/worker-paths/src/lib.rs": "sha256:606255d1ad1b5398a905670e3a98d3a0179b1f9c508710da0533d431c3d1cb69",
+    "Cargo.lock": "sha256:9a022db3eee1c47654d53932e1246ac188e69528d8b183e5e4cd72ac46dc9b72",
+    "Cargo.toml": "sha256:ae414310fddb93865c9243216c5ebafbe53f82c9988722bfcf1f8e455dec9d7c",
     "build.rs": "sha256:b4740f1cb15388419a26f68787049f8ee4e1c529a816372fcae8da250f522778",
+    "cases.json": "sha256:32add267dfe61a6bbed106cfa82055b1f4f9dcae62d33deb2bb20894964b26e1",
+    "iii.worker.yaml": "sha256:cd03eeaceeac09cedfd3577dd78ebb37a8c10358413949c1f2efb05d24d2247f",
     "src/adapters.rs": "sha256:ae2f91d2a781a3efe173000269975ebf9fbc49735300e1a1fae632b5fca319f5",
     "src/barrier.rs": "sha256:0d06180cee1e2c8e5f7c7f48084fd7192339baf75248db2ac1ae612b30e9a2de",
     "src/boot.rs": "sha256:14e62ef7dffbb82a5c23b30cad6923a094039bb5c7b5cdfbf9960121e981e890",
@@ -26,6 +35,7 @@
     "ui/src/page/panel-context.ts": "sha256:66fdc0d5bbc22ceb3562d39610c7dbe68c733d20a9d252e9d5de71fc155c7f47",
     "ui/src/palette.ts": "sha256:04388fdac70de91f38bbbc192615b562219c0a8e54986205badfc7073c817a99"
   },
+  "build": {},
   "functions": [
     {
       "id": "state::barrier",
@@ -250,11 +260,6 @@
           "kind": "call",
           "function": "engine::workers::list",
           "grade": "in code"
-        },
-        {
-          "kind": "unknown",
-          "function": "engine::workers::list",
-          "by": "engine::workers::list"
         }
       ]
     },
@@ -684,11 +689,6 @@
           "kind": "call",
           "function": "configuration::get",
           "grade": "in code"
-        },
-        {
-          "kind": "unknown",
-          "function": "configuration::get",
-          "by": "configuration::get"
         }
       ]
     },

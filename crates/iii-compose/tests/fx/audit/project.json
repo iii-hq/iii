@@ -3,9 +3,13 @@
     "notes": {
       "worker": "notes",
       "source": {
+        "Cargo.toml": "sha256:d837c94b60ad525779e9302fb89aed6d5f5714fbb2fd42c9c3c0ce7885567c70",
+        "cases.json": "sha256:811fc71401537d51081edbd2430827aea8907aa0a548db3cb0dc42ca4bfac1d0",
+        "iii.worker.yaml": "sha256:c5cc1c1a93524b825ccbfa46bbdf4d93a08ee64131b4c5e6c2ee7359db0599bb",
         "src/fx.rs": "sha256:44efdcc79f6404708bf22e54aa0015195453e111463022fbacec146c2cbb7aa5",
         "src/main.rs": "sha256:b311fa947166961706f7f58aeb575b8d429a55cc9c7e4cf8f318460b312e0a71"
       },
+      "build": {},
       "functions": [
         {
           "id": "notes::delete",
@@ -61,7 +65,10 @@
               "place": {
                 "file": "/work/audit.log"
               },
-              "by": "audit::record"
+              "from": {
+                "function": "audit::record",
+                "grade": "confirmed"
+              }
             }
           ]
         },
@@ -217,7 +224,10 @@
             {
               "kind": "unknown",
               "function": "state::get",
-              "by": "state::get"
+              "from": {
+                "function": "state::get",
+                "grade": "unknown"
+              }
             }
           ]
         }
@@ -226,10 +236,15 @@
     "stock": {
       "worker": "stock",
       "source": {
+        "cases.json": "sha256:12c2a13d9f1da960c23b0a8ac9a278ef21bc49d22de535cb1db17fa878bde339",
         "client/client.go": "sha256:f5e058deea45855315502dea0850a2addaf31fe7126424ab6e29b2c63ff65f21",
         "fx/fx.go": "sha256:1bf066803daeda3e66c8dbd835859db96ce35c552134f235b98ba465f3a02416",
+        "go.mod": "sha256:0174fc437374f1f76ea701434286c435d4dfffe858d6234dabe36f8ead742e2d",
+        "go.sum": "sha256:7b0f4c6edf23adc81c9fe7773e7fdbb4f1c7e79447a0f8360012102152856462",
+        "iii.worker.yaml": "sha256:e31fcbe015df50b44755048fd2c94a4ef3fa2a694f51ca28f3850d292b72d585",
         "main.go": "sha256:719b6c312d213a6d01dd6d42a53ad6720668b69ab023af587c81fb1aee6f7c03"
       },
+      "build": {},
       "functions": [
         {
           "id": "stock::on-reserved",
@@ -297,12 +312,18 @@
               "place": {
                 "file": "/work/audit.log"
               },
-              "by": "audit::log"
+              "from": {
+                "function": "audit::log",
+                "grade": "declared"
+              }
             },
             {
               "kind": "call",
               "function": "notes::get",
-              "by": "audit::log"
+              "from": {
+                "function": "audit::log",
+                "grade": "declared"
+              }
             },
             {
               "kind": "read",
@@ -310,7 +331,10 @@
               "place": {
                 "memory": "notes"
               },
-              "by": "audit::log"
+              "from": {
+                "function": "notes::get",
+                "grade": "confirmed"
+              }
             },
             {
               "kind": "call",
@@ -323,7 +347,10 @@
               "place": {
                 "memory": "stock"
               },
-              "by": "stock::on-reserved"
+              "from": {
+                "function": "stock::on-reserved",
+                "grade": "declared"
+              }
             }
           ]
         }

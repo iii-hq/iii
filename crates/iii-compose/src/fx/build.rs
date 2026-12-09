@@ -181,6 +181,28 @@ pub struct Request {
     pub bin: Option<String>,
     /// The worker under test: built with its coverage.
     pub coverage: bool,
+    /// `build.features` of `iii.worker.yaml`: `cargo build --features`.
+    pub features: Vec<String>,
+    /// `build.tags` of `iii.worker.yaml`: `go build -tags`.
+    pub tags: Vec<String>,
+}
+
+impl Request {
+    /// `["--features", "a,b"]`, or nothing.
+    fn feature_options(&self) -> Vec<String> {
+        if self.features.is_empty() {
+            return Vec::new();
+        }
+        vec!["--features".into(), self.features.join(",")]
+    }
+
+    /// `["-tags", "a,b"]`, or nothing.
+    fn tag_options(&self) -> Vec<String> {
+        if self.tags.is_empty() {
+            return Vec::new();
+        }
+        vec!["-tags".into(), self.tags.join(",")]
+    }
 }
 
 /// What kind of build a worker has.
@@ -409,7 +431,9 @@ fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(),
             args.extend(["--target".to_string(), cross.target.clone()]);
             release.push(&cross.triple);
         }
-        args.extend(["--locked", MESSAGE_FORMAT, "--bin", bin].map(str::to_string));
+        args.extend(["--locked", MESSAGE_FORMAT].map(str::to_string));
+        args.extend(request.feature_options());
+        args.extend(["--bin", bin].map(str::to_string));
         plan.steps.push(Command {
             args,
             cwd: request.folder.clone(),
@@ -456,8 +480,10 @@ fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(),
         "LLVM_PROFILE_FILE".to_string(),
         path_text(&profiles.join("%p.profraw")),
     ));
+    let mut options = vec!["--locked".to_string(), MESSAGE_FORMAT.to_string()];
+    options.extend(request.feature_options());
     plan.steps.push(Command {
-        args: additions.command(&["--locked".to_string(), MESSAGE_FORMAT.to_string()]),
+        args: additions.command(&options),
         cwd: request.folder.clone(),
         env,
         stdout: Some(messages),
@@ -488,21 +514,21 @@ fn go(plan: &mut Plan, host: Host, request: &Request, bin: &str) {
         plan.tool = Some(Tool::GoCover);
         plan.copy = Some(source.clone());
         plan.files.push((source.clone(), additions.file.clone()));
+        // `go build <flags> -o <binary> .`: the tags after `build`.
+        let mut args = additions.command(&binary);
+        args.splice(2..2, request.tag_options());
         plan.steps.push(Command {
-            args: additions.command(&binary),
+            args,
             cwd: source,
             env,
             stdout: None,
         });
     } else {
+        let mut args = vec!["go".to_string(), "build".to_string()];
+        args.extend(request.tag_options());
+        args.extend(["-o".to_string(), path_text(&binary), ".".to_string()]);
         plan.steps.push(Command {
-            args: vec![
-                "go".to_string(),
-                "build".to_string(),
-                "-o".to_string(),
-                path_text(&binary),
-                ".".to_string(),
-            ],
+            args,
             cwd: request.folder.clone(),
             env,
             stdout: None,
@@ -1007,6 +1033,7 @@ mod tests {
             deploy: deploy.map(str::to_string),
             bin: deploy.map(|_| name.to_string()),
             coverage,
+            ..Request::default()
         }
     }
 
@@ -1292,6 +1319,72 @@ mod tests {
             );
             assert_eq!(plan.binary, Some(PathBuf::from("/t/build/stock/stock")));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_build_block_gives_cargo_its_features_and_go_its_tags() {
+        let with = |name: &str, language: &str, coverage: bool| Request {
+            features: if language == "rust" {
+                vec!["a".into(), "b".into()]
+            } else {
+                Vec::new()
+            },
+            tags: if language == "go" {
+                vec!["netgo".into()]
+            } else {
+                Vec::new()
+            },
+            ..request(name, language, Some("binary"), coverage)
+        };
+        let after = |args: &[String], option: &str| {
+            let at = args.iter().position(|a| a == option).expect(option);
+            args[at + 1].clone()
+        };
+        // Rust: both builds.
+        for coverage in [false, true] {
+            let plan = plan_of(
+                LINUX_X86,
+                &with("notes", "rust", coverage),
+                &["/w/notes/Cargo.toml"],
+            )
+            .unwrap();
+            let cargo = &plan.steps.last().expect("a step").args;
+            assert_eq!(after(cargo, "--features"), "a,b", "{cargo:?}");
+            // Before the options of rustc, when there are some.
+            if let Some(rustc) = cargo.iter().position(|a| a == "--") {
+                assert!(cargo.iter().position(|a| a == "--features") < Some(rustc));
+            }
+        }
+        // Go: both builds, after `build`.
+        let plain = plan_of(LINUX_X86, &with("stock", "go", false), &["/w/stock/go.mod"]).unwrap();
+        assert_eq!(
+            plain.steps[0].args,
+            strings(&[
+                "go",
+                "build",
+                "-tags",
+                "netgo",
+                "-o",
+                "/t/build/stock/stock",
+                "."
+            ])
+        );
+        let covered = plan_of(LINUX_X86, &with("stock", "go", true), &["/w/stock/go.mod"]).unwrap();
+        assert_eq!(
+            covered.steps[0].args,
+            strings(&[
+                "go",
+                "build",
+                "-tags",
+                "netgo",
+                "-cover",
+                "-covermode=atomic",
+                "-o",
+                "/t/build/stock/stock",
+                "."
+            ])
+        );
     }
 
     #[cfg(unix)]
