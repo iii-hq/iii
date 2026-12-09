@@ -38,7 +38,7 @@ use serde_json::Value;
 pub use deploy::{BuiltFrom, DeployArgs, Team, pick_team};
 pub use rollback::RollbackArgs;
 use session::Source;
-pub use session::{Session, TOKEN_ENV, path_in as session_file};
+pub use session::{Session, TOKEN_ENV, path_in as session_file, saved as saved_session};
 
 #[derive(Args, Debug, Clone)]
 pub struct CloudUrlArgs {

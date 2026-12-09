@@ -401,8 +401,8 @@ impl Registry {
         {
             return Ok(Self::with_key(&registry_url(), key, KEY_ENV));
         }
-        let sessions = home.map(cloud::session_file);
-        let found = cloud::find_credential(at.cloud_url, at.env, var, sessions.as_deref())
+        // `III_TOKEN`, then GitHub Actions' OIDC token, then the saved session, as `iii cloud`.
+        let found = cloud::find_credential(at.cloud_url, at.env, var, None)
             .await
             .map_err(|e| CliError {
                 // GitHub Actions' refusal of several environments names `iii cloud deploy`.
@@ -411,6 +411,19 @@ impl Registry {
                     .replace("iii cloud deploy --env", "iii build --publish --env"),
                 ..e
             })?;
+        let found = match (found, home.map(cloud::session_file)) {
+            (Some(found), _) => Some(found),
+            (None, None) => None,
+            (None, Some(sessions)) => match cloud::saved_session(&sessions, at.cloud_url) {
+                Ok(session) => session.map(Credential::Session),
+                // An unreadable sessions file does not hide the saved key, which worked before.
+                Err(e) if saved_key(home).is_some() => {
+                    eprintln!("warning: {}", e.message);
+                    None
+                }
+                Err(e) => return Err(e),
+            },
+        };
         if let Some(credential) = found {
             return Self::with_cloud(at, credential).await;
         }
@@ -1050,6 +1063,23 @@ mod tests {
             .map(|r| r.url.path().to_string())
             .collect();
         assert!(paths.contains(&"/api/v1/me".to_string()), "{paths:?}");
+
+        // An unreadable sessions file does not hide the saved key; without one, it is the error.
+        let broken = home_with(true, None);
+        std::fs::write(broken.path().join(".iii/cloud.toml"), "not toml [").unwrap();
+        assert_eq!(
+            signed_in(&server, &[], Some(broken.path())).await.unwrap(),
+            "key wk_file from ~/.iii/registry-api-key"
+        );
+        std::fs::remove_file(broken.path().join(".iii/registry-api-key")).unwrap();
+        let error = signed_in(&server, &[], Some(broken.path()))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("is not readable"),
+            "{}",
+            error.message
+        );
 
         // 3. Else the key `registry login` saved.
         let key_only = home_with(true, None);

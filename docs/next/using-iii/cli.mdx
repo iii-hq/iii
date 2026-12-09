@@ -95,7 +95,7 @@ steps:
   - run: iii cloud deploy --wait
 ```
 
-In any other CI, or to deploy the code the job checked out, run `iii cloud deploy --wait` without `--commit`. To deploy published workers, run `iii build --publish` before it, with the same key. The key needs the `publish` permission as well as `deploy`:
+In any other CI, or to deploy the code the job checked out, run `iii cloud deploy --wait` without `--commit`. To deploy published workers, run `iii build --publish` before it, with the same key. The key needs the `publish` permission as well as `deploy`, and `read` to follow the deployment with `--wait`:
 
 ```yaml
 - run: iii build --publish
@@ -106,7 +106,7 @@ In any other CI, or to deploy the code the job checked out, run `iii cloud deplo
     III_TOKEN: ${{ secrets.III_TOKEN }}
 ```
 
-With a GitHub Actions key that has `publish` and `deploy`, the job needs no secret for either step: give it `permissions: id-token: write` and run `iii build --publish`, then `iii cloud deploy --wait`.
+With a GitHub Actions key that has `publish`, `deploy` and `read`, the job needs no secret for either step: give it `permissions: id-token: write` and run `iii build --publish`, then `iii cloud deploy --wait`.
 
 <Note>iii Cloud availability may vary by account and release.</Note>
 
