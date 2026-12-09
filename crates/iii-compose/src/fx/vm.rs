@@ -71,17 +71,28 @@ pub const SCAN: &str = r#"#!/bin/sh
 state=/run/.iii-fx
 tab=$(printf '\t')
 find / /tmp /run /dev/shm -xdev \( -path "$state" -prune \) -o \( -type f -o -type l -o -type d \) \
-  -printf '%p\t%y\t%C@\t%s\n' 2>/dev/null | LC_ALL=C sort -u -t "$tab" -k1,1 > "$state/new"
+  -printf '%p\t%y\t%C@\t%s\n' 2>/dev/null | LC_ALL=C sort -u -t "$tab" -k1,1 > "$state/new" || exit 1
 if [ -f "$state/old" ]; then
   awk -F '\t' '
     NR == FNR { kind[$1] = $2; mark[$1] = $3 FS $4; next }
     !($1 in kind) { print "C\t" $1; next }
     { if ($2 != "d" && mark[$1] != $3 FS $4) print "M\t" $1; delete kind[$1] }
     END { for (path in kind) print "D\t" path }
-  ' "$state/old" "$state/new" | LC_ALL=C sort -t "$tab" -k2
+  ' "$state/old" "$state/new" > "$state/delta" || exit 1
+  LC_ALL=C sort -t "$tab" -k2 "$state/delta" || exit 1
 fi
+# A failed listing keeps the last one: its changes come in the next.
 mv "$state/new" "$state/old"
 "#;
+
+/// The listing of the disk with the script in `state`: its output, only when
+/// it did not fail.
+fn listing(state: &str) -> String {
+    format!(
+        "sh {state}/scan.sh > {changes} && cat {changes}",
+        changes = quote(&format!("{state}/changes"))
+    )
+}
 
 /// The guest tools that the listing, the upload and the coverage scripts use.
 /// GNU `find`: the listing prints with `-printf`.
@@ -348,14 +359,7 @@ impl Vm {
     pub async fn files(&self, stack: &Stack) -> Result<Vec<FileChange>, FxError> {
         let changes = format!("{STATE}/changes");
         let done = self
-            .must(
-                stack,
-                &format!(
-                    "sh {STATE}/scan.sh > {changes} 2>/dev/null; cat {changes}",
-                    changes = quote(&changes)
-                ),
-                "the listing of the disk",
-            )
+            .must(stack, &listing(STATE), "the listing of the disk")
             .await?;
         if !done.truncated {
             return Ok(changes_of(&done.stdout));
@@ -895,6 +899,55 @@ mod tests {
                 ("created".to_string(), path("new")),
             ]
         );
+    }
+
+    /// A listing that cannot write fails, and keeps the last one as its base.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_listing_fails_the_step_and_keeps_its_base() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&state).expect("state");
+        std::fs::create_dir_all(&root).expect("root");
+        let script = SCAN
+            .replace("state=/run/.iii-fx", &format!("state={}", state.display()))
+            .replace(
+                "find / /tmp /run /dev/shm -xdev",
+                &format!("find {}", root.display()),
+            );
+        std::fs::write(state.join("scan.sh"), script).expect("scan.sh");
+        let command = listing(&state.display().to_string());
+        let run = || {
+            std::process::Command::new("sh")
+                .args(["-c", &command])
+                .output()
+                .expect("sh")
+        };
+        assert!(run().status.success());
+        std::fs::write(root.join("new"), "1").expect("write");
+        // No room for the delta: the step fails with no output, and the base stays.
+        std::fs::create_dir(state.join("delta")).expect("a folder in its place");
+        let base = std::fs::read(state.join("old")).expect("old");
+        let out = run();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(std::fs::read(state.join("old")).expect("old"), base);
+        // Nor for the listing.
+        std::fs::remove_dir(state.join("delta")).expect("rm");
+        std::fs::remove_file(state.join("new")).expect("rm");
+        std::fs::create_dir(state.join("new")).expect("a folder in its place");
+        assert!(!run().status.success());
+        assert_eq!(std::fs::read(state.join("old")).expect("old"), base);
+        // The next good listing has the change.
+        std::fs::remove_dir(state.join("new")).expect("rm");
+        let out = run();
+        assert!(out.status.success(), "{out:?}");
+        let changes: Vec<String> = changes_of(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        assert_eq!(changes, vec![root.join("new").display().to_string()]);
     }
 
     #[cfg(target_os = "linux")]

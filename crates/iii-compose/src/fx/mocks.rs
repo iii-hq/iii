@@ -572,25 +572,39 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn record(&self, request: Request) -> Seen {
-        let mut state = self.lock();
-        state.seen.push(request);
-        Seen {
-            run: state.run,
-            at: state.seen.len() - 1,
-        }
+    /// The run of now: a request belongs to the run it started in.
+    fn run(&self) -> u64 {
+        self.lock().run
     }
 
-    /// The mocks of the run for a destination, each with its place in the case.
-    fn candidates(&self, kind: Kind, destination: &Destination) -> Vec<(usize, Obj)> {
-        self.lock()
+    /// Records `request` in `run`, with the mocks of that run for its
+    /// destination; None when another run started since (the request is
+    /// dropped: not answered, not recorded).
+    fn record_in(
+        &self,
+        run: u64,
+        kind: Kind,
+        destination: &Destination,
+        request: Request,
+    ) -> Option<(Seen, Vec<(usize, Obj)>)> {
+        let mut state = self.lock();
+        if state.run != run {
+            return None;
+        }
+        let candidates = state
             .active
             .iter()
             .filter(|(_, mock)| {
                 Kind::of(mock) == Some(kind) && Destination::of(mock).as_ref() == Some(destination)
             })
             .cloned()
-            .collect()
+            .collect();
+        state.seen.push(request);
+        let seen = Seen {
+            run,
+            at: state.seen.len() - 1,
+        };
+        Some((seen, candidates))
     }
 
     fn answered(&self, seen: &Seen, index: usize, status: Option<u16>, sent: Option<u64>) {
@@ -746,13 +760,14 @@ async fn serve_http(stream: TcpStream, destination: Destination, shared: Arc<Sha
     let mut first = [0u8; 1];
     match stream.peek(&mut first).await {
         Ok(1) if first[0] == TLS_HANDSHAKE => {
-            shared.record(Request {
+            let request = Request {
                 kind: Kind::Http.as_str().into(),
-                host: destination.host,
+                host: destination.host.clone(),
                 port: destination.port,
                 tls: true,
                 ..Request::default()
-            });
+            };
+            shared.record_in(shared.run(), Kind::Http, &destination, request);
             return;
         }
         Ok(1) => {}
@@ -775,6 +790,8 @@ async fn answer(
     destination: Destination,
     shared: Arc<Shared>,
 ) -> Result<Response<Full<Bytes>>, NoMock> {
+    // The run of the request is the one it started in, not the one its body ends in.
+    let run = shared.run();
     let method = request.method().as_str().to_string();
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or_default().to_string();
@@ -786,15 +803,22 @@ async fn answer(
         .to_bytes();
     let text = String::from_utf8_lossy(&body);
     let parsed: Option<Json> = serde_json::from_str(&text).ok();
-    let seen = shared.record(Request {
-        kind: Kind::Http.as_str().into(),
-        host: destination.host.clone(),
-        port: destination.port,
-        method: Some(method.clone()),
-        path: Some(path.clone()),
-        query: Some(query.clone()),
-        ..Request::default()
-    });
+    let (seen, candidates) = shared
+        .record_in(
+            run,
+            Kind::Http,
+            &destination,
+            Request {
+                kind: Kind::Http.as_str().into(),
+                host: destination.host.clone(),
+                port: destination.port,
+                method: Some(method.clone()),
+                path: Some(path.clone()),
+                query: Some(query.clone()),
+                ..Request::default()
+            },
+        )
+        .ok_or(NoMock)?;
     let asked = Asked {
         method: &method,
         path: &path,
@@ -802,8 +826,7 @@ async fn answer(
         text: &text,
         parsed: parsed.as_ref(),
     };
-    let Some((index, mock)) = shared
-        .candidates(Kind::Http, &destination)
+    let Some((index, mock)) = candidates
         .into_iter()
         .find(|(_, mock)| answers(mock, &asked))
     else {
@@ -830,16 +853,50 @@ async fn answer(
     Ok(out)
 }
 
+/// What a tcp listener does with the bytes `got` so far.
+#[derive(Debug, PartialEq, Eq)]
+enum Choice {
+    /// The mock at this place answers: `got` starts with its request, and no
+    /// mock before it can still match.
+    Answer(usize),
+    /// A mock before any that matches can still match with more bytes.
+    Wait,
+    /// No mock can match.
+    None,
+}
+
+/// The first mock in order whose request `got` starts with wins, as the demo
+/// after it read the longest request; it answers as soon as no mock before it
+/// can still match.
+fn choose(asked: &[&[u8]], got: &[u8]) -> Choice {
+    for (place, asked) in asked.iter().enumerate() {
+        if got.starts_with(asked) {
+            return Choice::Answer(place);
+        }
+        if asked.starts_with(got) {
+            return Choice::Wait;
+        }
+    }
+    Choice::None
+}
+
 async fn serve_tcp(mut stream: TcpStream, destination: Destination, shared: Arc<Shared>) {
-    let seen = shared.record(Request {
-        kind: Kind::Tcp.as_str().into(),
-        host: destination.host.clone(),
-        port: destination.port,
-        sent: Some(0),
-        ..Request::default()
-    });
-    let candidates: Vec<(usize, Vec<u8>, Vec<u8>)> = shared
-        .candidates(Kind::Tcp, &destination)
+    let run = shared.run();
+    let Some((seen, candidates)) = shared.record_in(
+        run,
+        Kind::Tcp,
+        &destination,
+        Request {
+            kind: Kind::Tcp.as_str().into(),
+            host: destination.host.clone(),
+            port: destination.port,
+            sent: Some(0),
+            ..Request::default()
+        },
+    ) else {
+        return;
+    };
+    let candidates: Vec<(usize, Vec<u8>, Vec<u8>)> = candidates
         .into_iter()
         .map(|(index, mock)| {
             let data = |part: &str| data_of(&part_of(&mock, part).unwrap_or_default());
@@ -851,23 +908,25 @@ async fn serve_tcp(mut stream: TcpStream, destination: Destination, shared: Arc<
         })
         .collect();
     // What the worker sends first, when a mock asks for it.
-    let want = candidates
+    let asked: Vec<&[u8]> = candidates
         .iter()
-        .map(|(_, asked, _)| asked.len())
-        .max()
-        .unwrap_or(0);
+        .map(|(_, asked, _)| asked.as_slice())
+        .collect();
     let mut got = Vec::new();
     let mut buffer = [0u8; 4096];
-    while got.len() < want {
+    let chosen = loop {
+        match choose(&asked, &got) {
+            Choice::Answer(place) => break Some(place),
+            Choice::None => break None,
+            Choice::Wait => {}
+        }
         match tokio::time::timeout(TCP_ASK, stream.read(&mut buffer)).await {
             Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buffer[..n]),
-            _ => break,
+            // No more comes: the first mock that all of it starts with.
+            _ => break asked.iter().position(|asked| got.starts_with(asked)),
         }
-    }
-    let Some((index, _, answer)) = candidates
-        .into_iter()
-        .find(|(_, asked, _)| got.starts_with(asked))
-    else {
+    };
+    let Some((index, _, answer)) = chosen.map(|place| candidates[place].clone()) else {
         return; // no mock for what the worker sent: the connection closes
     };
     let sent = if !answer.is_empty() && stream.write_all(&answer).await.is_ok() {
@@ -1372,6 +1431,66 @@ mod tests {
                 .all(|r| r.mock.is_none() && r.status.is_none())
         );
         assert_eq!(taken.requests[0].path.as_deref(), Some("/v2"));
+        assert!(taken.used.is_empty());
+    }
+
+    #[test]
+    fn a_tcp_mock_answers_when_no_mock_before_it_can_still_match() {
+        let asked: [&[u8]; 3] = [b"PING", b"STATUS", b"PI"];
+        assert_eq!(choose(&asked, b""), Choice::Wait);
+        assert_eq!(choose(&asked, b"PI"), Choice::Wait);
+        assert_eq!(choose(&asked, b"PING"), Choice::Answer(0));
+        assert_eq!(choose(&asked, b"PINGPONG"), Choice::Answer(0));
+        // `PING` cannot match any more; `STATUS` was never a match.
+        assert_eq!(choose(&asked, b"PIX"), Choice::Answer(2));
+        assert_eq!(choose(&asked, b"ST"), Choice::Wait);
+        assert_eq!(choose(&asked, b"STATUS"), Choice::Answer(1));
+        assert_eq!(choose(&asked, b"X"), Choice::None);
+        // A mock with no request answers at once when it comes first.
+        assert_eq!(choose(&[b"", b"PING"], b""), Choice::Answer(0));
+        assert_eq!(choose(&[], b""), Choice::None);
+    }
+
+    #[tokio::test]
+    async fn a_tcp_client_that_waits_for_its_answer_gets_it_at_once() {
+        let mocks = start(&[
+            r#"{"type": "tcp", "host": "db", "port": 6379, "request": {"data": "PING"}, "response": {"data": "PONG"}}"#,
+            r#"{"type": "tcp", "host": "db", "port": 6379, "request": {"data": "STATUS"}, "response": {"data": "UP"}}"#,
+        ])
+        .await;
+        let mut stream = TcpStream::connect(("127.0.0.1", port(&mocks, "db")))
+            .await
+            .expect("connect");
+        stream.write_all(b"PING").await.expect("ping");
+        // Well before the wait of the listener for more bytes (3 s).
+        let mut answer = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut answer))
+            .await
+            .expect("an answer in time")
+            .expect("read");
+        assert_eq!(&answer, b"PONG");
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_body_ends_in_the_next_run_is_dropped() {
+        let mocks = start(&[CARRIER]).await;
+        let mut stream = TcpStream::connect(("127.0.0.1", port(&mocks, "carrier.mock")))
+            .await
+            .expect("connect");
+        let request = http("POST", "/v1/shipments?service=express", r#"{"id": "o-7"}"#);
+        let (head, rest) = request.split_at(request.len() - 3);
+        stream.write_all(head).await.expect("head");
+        // The listener has the head; the next run, with a mock that matches, starts.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        mocks.give(&case(&[CARRIER]).mocks);
+        stream.write_all(rest).await.expect("rest");
+        let _ = stream.shutdown().await;
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out)).await;
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        let taken = mocks.taken();
+        assert!(taken.requests.is_empty(), "{:?}", taken.requests);
         assert!(taken.used.is_empty());
     }
 
