@@ -131,6 +131,10 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
             "{} has no worker file. Name the workers: `iii call fx::generate target={target_name} worker=<name>`.",
             shown(&compose, &folder)
         ));
+        // An index with no worker is still a library to install.
+        let folder = fs::canonicalize(&folder).unwrap_or(folder);
+        let (installs, unread) = installs(&compose, &folder);
+        warnings.extend(unread);
         return Ok(GenerateResult {
             target: target_name.to_string(),
             library: folder,
@@ -138,7 +142,7 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
             written: Vec::new(),
             removed: Vec::new(),
             warnings,
-            installs: Vec::new(),
+            installs,
         });
     }
     let selection = select::select(&compose, &existing, &request.workers)?;

@@ -35,6 +35,10 @@ use super::text::{MARK, function_doc, header, id_of, public_functions};
 /// The language of [`binding_names`] for this library.
 const NAMES: &str = "typescript";
 
+/// The most `::` parts of a function id: each part is one level of objects
+/// in the files. Real ids have two to four.
+const MAX_PARTS: usize = 32;
+
 /// The key of `globalThis` where the SDK puts its `currentClient`.
 const CURRENT_CLIENT: &str = "iii-sdk.current-client";
 
@@ -179,6 +183,14 @@ fn tree<'a>(interface: &'a Interface) -> Result<IndexMap<String, Node<'a>>, FxEr
     for entry in public_functions(&interface.value) {
         let id = id_of(entry);
         let names = binding_names(id, NAMES);
+        if names.len() > MAX_PARTS {
+            let start: String = id.chars().take(64).collect();
+            return Err(bad(format!(
+                "`{}`: the function id `{start}…` has {} parts; a function id has at most {MAX_PARTS}.",
+                interface.worker,
+                names.len()
+            )));
+        }
         if names.iter().any(String::is_empty) {
             return Err(bad(format!(
                 "`{}`: the function id `{id}` has an empty part.",
@@ -298,20 +310,28 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
                     id_of(entry)
                 )));
             }
+            let too_big = || {
+                bad(format!(
+                    "`{worker}`: the schemas of its functions expand to more than {MAX_NODES} types \
+                     or {MAX_TEXT} bytes of names and comments, at `{}`: a `$ref` expands again at \
+                     each use. Make the schemas smaller.",
+                    id_of(entry)
+                ))
+            };
             let schema = entry.get(key).unwrap_or(&Json::Null);
-            if let Some(text) = schema.get("description").and_then(Json::as_str) {
+            let description = schema.get("description").and_then(Json::as_str);
+            // The comment of the type counts before it is made.
+            if !budget.spend(0, description.map_or(0, str::len)) {
+                return Err(too_big());
+            }
+            if let Some(text) = description {
                 ts.extend(doc_block(&lines_of(text), ""));
             }
             let mut types = Types::new(schema, budget);
             let ty = types.of(schema);
             budget = types.budget;
             if budget.over {
-                return Err(bad(format!(
-                    "`{worker}`: the schemas of its functions expand to more than {MAX_NODES} types \
-                     or {MAX_TEXT} bytes of names and comments, at `{}`: a `$ref` expands again at \
-                     each use. Make the schemas smaller.",
-                    id_of(entry)
-                )));
+                return Err(too_big());
             }
             ts.push(format!("export type {name} = {}", ty.render("")));
             exports.types.push(name);
@@ -398,9 +418,10 @@ fn ts_members(node: &IndexMap<String, Node>, pad: &str, out: &mut Vec<String>) {
 static DECLARED_CALL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^export declare const ([A-Za-z_$][A-Za-z0-9_$]*):").expect("a valid regex")
 });
-static DECLARED_TYPE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^export type ([A-Za-z_$][A-Za-z0-9_$]*) =").expect("a valid regex")
-});
+/// A type name is any name of [`type_base`]: letters and digits of each
+/// language (`ShopCaféInput`), and `_`.
+static DECLARED_TYPE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^export type (\w+) =").expect("a valid regex"));
 /// The export of the calls in a `.js`: `export const { state, http } = ...`.
 static EXPORTED_CALLS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^export const \{ ([^}]*) \} =").expect("a valid regex"));
@@ -1223,6 +1244,48 @@ mod tests {
             .expect("the files");
         assert_eq!(types.matches("r0: string").count(), 19_000);
         assert!(!types.contains("r0?:"));
+    }
+
+    #[test]
+    fn a_function_id_of_too_many_parts_is_an_error() {
+        let id = |parts: usize| {
+            let mut names = vec!["deep".to_string()];
+            names.extend((1..parts).map(|n| format!("p{n}")));
+            names.join("::")
+        };
+        let deep = |parts: usize| {
+            worker_files(&interface("deep", serde_json::json!([{ "id": id(parts) }])))
+        };
+        assert!(deep(MAX_PARTS).is_ok());
+        let error = deep(MAX_PARTS + 1).expect_err("33 parts");
+        assert_eq!(error.code(), "FX_BAD_REQUEST");
+        assert!(
+            error
+                .to_string()
+                .ends_with("has 33 parts; a function id has at most 32."),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_comment_of_a_schema_counts_in_the_limit() {
+        for key in ["request", "response"] {
+            let schema = serde_json::json!({
+                "type": "string",
+                "description": "x".repeat(MAX_TEXT + 1)
+            });
+            let wordy = interface(
+                "wordy",
+                serde_json::json!([{ "id": "wordy::get", key: schema }]),
+            );
+            let error = worker_files(&wordy).expect_err("over the limit");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("`wordy`: the schemas of its functions expand to more than"),
+                "{key}: {error}"
+            );
+        }
     }
 
     #[test]

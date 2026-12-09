@@ -513,6 +513,43 @@ fn a_kept_worker_file_counts_in_the_check_of_the_export_names() {
 }
 
 #[test]
+fn a_kept_type_name_out_of_ascii_counts_as_in_one_call() {
+    let workers: [(&str, &[&str]); 2] = [("a", &["Shop::café"]), ("b", &["shop::café"])];
+    let expected = "`a` and `b` both give `ShopCaféInput`: the index exports one name once.";
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), ".", &workers);
+    assert_eq!(run_err(&project, &["a", "b"]).to_string(), expected);
+    // `a` first, then `b` alone: the type names of `a` come from its file.
+    run(&project, &["a"]);
+    let error = run_err(&project, &["b"]);
+    assert_eq!(
+        (error.code(), error.to_string().as_str()),
+        ("FX_BAD_REQUEST", expected)
+    );
+}
+
+#[test]
+fn an_empty_library_gives_the_same_installs_again() {
+    let root = project();
+    run(root.path(), &["state"]);
+    let without: Vec<&str> = all().into_iter().filter(|w| *w != "state").collect();
+    fs::write(
+        root.path().join("worker-compose.yaml"),
+        compose_text(&without),
+    )
+    .expect("compose");
+    // The last worker leaves: the index has no worker, and `orders` can install it.
+    let first = run(root.path(), &[]);
+    assert!(first.workers.is_empty());
+    assert_eq!(first.installs.len(), 1, "{:?}", first.installs);
+    assert_eq!(first.installs[0].worker, "orders");
+    let again = run(root.path(), &[]);
+    assert!(again.written.is_empty());
+    assert_eq!(again.installs, first.installs);
+    assert_eq!(again.library, first.library);
+}
+
+#[test]
 fn a_kept_worker_needs_both_of_its_files() {
     let root = tempfile::tempdir().expect("a temp folder");
     let project = small_project(root.path(), ".", &[("a", &["a::get"]), ("b", &["b::get"])]);
@@ -684,13 +721,16 @@ fn a_schema_that_expands_too_far_writes_nothing() {
 // The library in tsc and in node
 // ---------------------------------------------------------------------------
 
-/// `tsc` of the repository's node tooling, or `III_FX_TSC`.
+/// `tsc` of the repository's node tooling, or `III_FX_TSC`. On Windows,
+/// pnpm puts `tsc.cmd` beside the shell script `tsc`.
 fn tsc() -> PathBuf {
+    let name = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
     std::env::var_os("III_FX_TSC")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../sdk/packages/node/iii/node_modules/.bin/tsc")
+                .join("../../sdk/packages/node/iii/node_modules/.bin")
+                .join(name)
         })
 }
 

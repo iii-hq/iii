@@ -133,8 +133,9 @@ rejects with the error of `currentClient()`.
 | `state::list_keys`               | `state.listKeys`              | `StateListKeysInput`, `StateListKeysOutput`                         |
 | `http::webhook-listener::status` | `http.webhookListener.status` | `HttpWebhookListenerStatusInput`, `HttpWebhookListenerStatusOutput` |
 
-- Each `::` part is one name. In a part, a run of `-` and `_` and the letter or digit after it
-  become that letter or digit in upper case.
+- Each `::` part is one name, and one level of objects; a function id has at most 32 parts. In a
+  part, a run of `-` and `_` and the letter or digit after it become that letter or digit in upper
+  case.
 - A type name is the names, each cut at `_` and at the characters that are not letters or digits,
   each piece with its first letter in upper case, then `Input` or `Output`. A type name that does
   not start with a letter starts with `_`.
@@ -164,8 +165,8 @@ A schema without `type` and with `properties` is an object; with `items`, an arr
 `description` of a schema is the comment of its type.
 
 A `$ref` expands again at each use. The schemas of one worker expand to at most 100000 types and 4
-MiB of property names, comments, and literals; more fails with `FX_BAD_REQUEST` before the first
-write.
+MiB of property names, comments (the comment of a whole schema too), and literals; more fails with
+`FX_BAD_REQUEST` before the first write.
 
 ### The comment of a call
 
@@ -229,6 +230,7 @@ skips a file that starts with `// iii:generated`.
 | `FX_BAD_REQUEST`     | A named container has no `interface.json`; a `package://` container has no folder.                                             |
 | `FX_BAD_REQUEST`     | An `interface.json` is not a JSON object with a `functions` list.                                                              |
 | `FX_BAD_REQUEST`     | The first name of a function id is not a JavaScript name, or it is reserved.                                                   |
+| `FX_BAD_REQUEST`     | A function id has more than 32 `::` parts.                                                                                     |
 | `FX_BAD_REQUEST`     | Two functions give one call name or one type name; two workers give one export name, a kept worker file included.              |
 | `FX_BAD_REQUEST`     | A worker that the call keeps has a missing file, or a file without `// iii:generated`.                                         |
 | `FX_BAD_REQUEST`     | The schemas of a worker expand to more than 100000 types or 4 MiB of text.                                                     |
@@ -245,4 +247,5 @@ skips a file that starts with `// iii:generated`.
 | No helpers for triggers or observers         | A library has calls only.                                                                                |
 | No check mode                                | A call writes the library. A mode that compares and writes nothing comes with the CI of a later release. |
 | Two workers with one first name of their ids | `FX_BAD_REQUEST`: the index exports each name once.                                                      |
+| 32 `::` parts per function id                | More fails with `FX_BAD_REQUEST`.                                                                        |
 | 100000 types and 4 MiB of text per worker    | A larger expansion of the schemas fails with `FX_BAD_REQUEST`.                                           |
