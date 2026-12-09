@@ -40,15 +40,9 @@ dump was kept.
 
 ## How to make them again
 
-`validate-dump.patch` makes `validate_fxdump.py` from `validate.py` of the
-demo. It changes no step of the check. It records what the check saw, and
-writes the files above to `FX_DUMP` in place of the worker folder.
-`FX_COMPOSE` names another compose file (for `state`).
-
-```text
-cd demo-boundary
-patch -o validate_fxdump.py validate.py < validate-dump.patch
-FX_DUMP=/some/folder/orders python3 -I validate_fxdump.py check orders
-```
+A dump variant of the demo's `validate.py` made them. It changes no step of
+the check: it records what the check saw and writes the files above to a
+folder in place of the worker folder. The variant stays with the demo, in the
+design repository.
 
 Run one check at a time: the demo uses fixed ports.
