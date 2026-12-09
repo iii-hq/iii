@@ -41,11 +41,11 @@ writes a library; a second call waits for the first.
 
 `installs[]`:
 
-| Field     | Type   | Description                                                                                                                                                                                                                                                      |
-| --------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `worker`  | string | The container key.                                                                                                                                                                                                                                               |
-| `folder`  | string | The worker folder, from the folder of the compose file.                                                                                                                                                                                                          |
-| `command` | string | The install of the library in the worker folder: `npm install ../../worker-clients/javascript`. The path is from the worker folder, absolute on another Windows volume, and in quotes when it has a space or another shell character (double quotes on Windows). |
+| Field     | Type   | Description                                                                                                                                                                                                                                                                                                                                      |
+| --------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `worker`  | string | The container key.                                                                                                                                                                                                                                                                                                                               |
+| `folder`  | string | The worker folder, from the folder of the compose file.                                                                                                                                                                                                                                                                                          |
+| `command` | string | The install of the library in the worker folder: `npm install ../../worker-clients/javascript`. The path is from the worker folder (`./<path>` for a folder in it, which npm does not read as a GitHub repository), absolute on another Windows volume, and in quotes when it has a space or another shell character (double quotes on Windows). |
 
 ## The add rules
 
@@ -71,6 +71,9 @@ writes a library; a second call waits for the first.
   part of the update; a new call makes the rest.
 - The export names of the workers of the index must differ. The names of a worker file that the call
   keeps are the names in that file on the disk.
+- The index imports both files of each worker. A worker that the call keeps must have its `<key>.js`
+  and its `<key>.d.ts`, each with `// iii:generated`; else the call fails with `FX_BAD_REQUEST`
+  before the first write. A call that names the worker makes both files again.
 - A file that the call writes is not removed: on a case-insensitive volume, a key renamed from
   `state` to `State` writes `State.js` over `state.js`, and the call removes nothing.
 
@@ -93,14 +96,14 @@ file.
 
 `worker-clients/javascript/`:
 
-| File           | What it has                                                                                                                               |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `package.json` | The package `worker-clients`, version `0.0.0`, `private`, `type: module`; `main`, `types`, and `exports["."]` with `types` and `default`. |
-| `client.js`    | `currentClient()`: the function at `globalThis[Symbol.for('iii-sdk.current-client')]`, called. With none, it throws.                      |
-| `index.js`     | `export *` of each worker file, and `withClient(client)`.                                                                                 |
-| `index.d.ts`   | The types of `index.js`, and the `Client` type.                                                                                           |
-| `<key>.js`     | The calls of one worker: one per public function.                                                                                         |
-| `<key>.d.ts`   | The types of `<key>.js`: an `Input` and an `Output` type per public function.                                                             |
+| File           | What it has                                                                                                                                                                  |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `package.json` | The package `worker-clients`, version `0.0.0`, `private`, `type: module`; `main`, `types`, and `exports["."]` with `types` and `default`.                                    |
+| `client.js`    | `currentClient()`: the function at `globalThis[Symbol.for('iii-sdk.current-client')]`, called. `iii-sdk` puts its `currentClient` there when it loads. With none, it throws. |
+| `index.js`     | `export *` of each worker file, and `withClient(client)`.                                                                                                                    |
+| `index.d.ts`   | The types of `index.js`, and the `Client` type.                                                                                                                              |
+| `<key>.js`     | The calls of one worker: one per public function.                                                                                                                            |
+| `<key>.d.ts`   | The types of `<key>.js`: an `Input` and an `Output` type per public function.                                                                                                |
 
 The library imports no package. A private function of an interface gets no call.
 
@@ -222,6 +225,7 @@ skips a file that starts with `// iii:generated`.
 | `FX_BAD_REQUEST`     | An `interface.json` is not a JSON object with a `functions` list.                                                              |
 | `FX_BAD_REQUEST`     | The first name of a function id is not a JavaScript name, or it is reserved.                                                   |
 | `FX_BAD_REQUEST`     | Two functions give one call name or one type name; two workers give one export name, a kept worker file included.              |
+| `FX_BAD_REQUEST`     | A worker that the call keeps has a missing file, or a file without `// iii:generated`.                                         |
 | `FX_BAD_REQUEST`     | The schemas of a worker expand to more than 100000 types or 4 MiB of text.                                                     |
 | `FX_BAD_REQUEST`     | A file at a library name does not start with `// iii:generated`.                                                               |
 | `FX_BAD_REQUEST`     | A file or a folder cannot be read, written, or removed.                                                                        |

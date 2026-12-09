@@ -144,7 +144,7 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
     let selection = select::select(&compose, &existing, &request.workers)?;
     warnings.extend(selection.warnings.iter().cloned());
 
-    let files = files_of(&folder, &selection)?;
+    let files = files_of(&folder, &selection, &shown_file)?;
     let removed = removed_files(&folder, &selection);
     let (written, removed) = write_all(&folder, &files, &removed, &shown_file)?;
     let folder = fs::canonicalize(&folder).unwrap_or(folder);
@@ -220,7 +220,11 @@ fn existing_workers(
 /// The files that the call writes: each file of a written worker, then the
 /// common files for the workers of the library after the call. The export
 /// names of each worker of the index must differ, the kept files included.
-fn files_of(folder: &Path, selection: &Selection) -> Result<Vec<File>, FxError> {
+fn files_of(
+    folder: &Path,
+    selection: &Selection,
+    shown_file: &dyn Fn(&str) -> String,
+) -> Result<Vec<File>, FxError> {
     let mut files = Vec::new();
     let mut exports = Vec::new();
     for interface in &selection.write {
@@ -229,7 +233,7 @@ fn files_of(folder: &Path, selection: &Selection) -> Result<Vec<File>, FxError> 
         exports.push((interface.worker.clone(), names));
     }
     for worker in &selection.keep {
-        exports.push((worker.clone(), kept_exports(folder, worker)?));
+        exports.push((worker.clone(), kept_exports(folder, worker, shown_file)?));
     }
     exports.sort_by(|(a, _), (b, _)| a.cmp(b));
     javascript::check_exports(&exports)?;
@@ -238,24 +242,33 @@ fn files_of(folder: &Path, selection: &Selection) -> Result<Vec<File>, FxError> 
 }
 
 /// The names that the files of a kept worker export, as they are on the disk:
-/// the call does not make them again.
-fn kept_exports(folder: &Path, worker: &str) -> Result<Exports, FxError> {
-    let read = |name: &str| match fs::read(folder.join(name)) {
-        Ok(bytes) if javascript::is_generated(name, &bytes) => {
-            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
-        }
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(bad(format!(
-            "cannot read {}: {error}",
-            folder.join(name).display()
-        ))),
+/// the call does not make them again. The index imports both files of the
+/// worker, so each must be there, with the iii:generated header.
+fn kept_exports(
+    folder: &Path,
+    worker: &str,
+    shown_file: &dyn Fn(&str) -> String,
+) -> Result<Exports, FxError> {
+    let read = |name: &str| {
+        let problem = match fs::read(folder.join(name)) {
+            Ok(bytes) if javascript::is_generated(name, &bytes) => {
+                return Ok(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(_) => "has no iii:generated header",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "is not there",
+            Err(error) => {
+                return Err(bad(format!("cannot read {}: {error}", shown_file(name))));
+            }
+        };
+        Err(bad(format!(
+            "`{worker}` stays in the library, and {} {problem}: the index imports both files \
+             of a worker. Name `{worker}` to make its files again, or remove its other file.",
+            shown_file(name)
+        )))
     };
     let [js, ts] = javascript::files_of(worker);
-    Ok(javascript::exports_on_disk(
-        read(&js)?.as_deref(),
-        read(&ts)?.as_deref(),
-    ))
+    let (js, ts) = (read(&js)?, read(&ts)?);
+    Ok(javascript::exports_on_disk(Some(&js), Some(&ts)))
 }
 
 /// Each file must parse before any is written: a `.js` as JavaScript, a
@@ -415,7 +428,7 @@ fn installs(compose: &ComposeFile, library: &Path) -> (Vec<Install>, Vec<String>
         if !matches!(language.as_deref(), Some("javascript" | "typescript")) {
             continue;
         }
-        let path = super::source::relative(&dir, library);
+        let path = local_path(&super::source::relative(&dir, library));
         out.push(Install {
             worker: worker.clone(),
             folder: shown(compose, &dir),
@@ -423,6 +436,20 @@ fn installs(compose: &ComposeFile, library: &Path) -> (Vec<Install>, Vec<String>
         });
     }
     (out, warnings)
+}
+
+/// A path that npm reads as a folder: `worker-clients/javascript` is a GitHub
+/// repository to npm, `./worker-clients/javascript` is a folder.
+fn local_path(path: &str) -> String {
+    let local = path == "."
+        || path.starts_with("./")
+        || path.starts_with("../")
+        || Path::new(path).is_absolute();
+    if local {
+        path.to_string()
+    } else {
+        format!("./{path}")
+    }
 }
 
 /// A word of a shell command: as it is with no special character, else in
@@ -621,6 +648,23 @@ mod tests {
         } else {
             assert!(gone.is_empty(), "{gone:?}");
         }
+    }
+
+    #[test]
+    fn a_path_in_the_worker_folder_starts_with_a_dot() {
+        assert_eq!(
+            local_path("worker-clients/javascript"),
+            "./worker-clients/javascript"
+        );
+        assert_eq!(
+            local_path("../../worker-clients/javascript"),
+            "../../worker-clients/javascript"
+        );
+        assert_eq!(local_path("."), ".");
+        #[cfg(unix)]
+        assert_eq!(local_path("/w/worker-clients"), "/w/worker-clients");
+        #[cfg(windows)]
+        assert_eq!(local_path(r"C:\w\worker-clients"), r"C:\w\worker-clients");
     }
 
     #[test]

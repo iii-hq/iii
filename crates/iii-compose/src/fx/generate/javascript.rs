@@ -18,8 +18,9 @@
 //! is `state.listKeys` (see [`binding_names`]). The other names of a module
 //! start with `__iii_`, which no call name starts with.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
@@ -695,6 +696,9 @@ struct Types<'a> {
     /// The `$ref`s on the way: a `$ref` to one of them is `unknown`.
     path: Vec<String>,
     budget: Budget,
+    /// The `required` names of each object schema, by its address, read once:
+    /// a `$ref` reads the same schema again at each use.
+    required: HashMap<usize, Rc<HashSet<&'a str>>>,
 }
 
 impl<'a> Types<'a> {
@@ -703,7 +707,26 @@ impl<'a> Types<'a> {
             root,
             path: Vec::new(),
             budget,
+            required: HashMap::new(),
         }
+    }
+
+    fn required_of(&mut self, schema: &'a Json) -> Rc<HashSet<&'a str>> {
+        let names = self
+            .required
+            .entry(std::ptr::from_ref(schema) as usize)
+            .or_insert_with(|| {
+                Rc::new(
+                    schema
+                        .get("required")
+                        .and_then(Json::as_array)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(Json::as_str)
+                        .collect(),
+                )
+            });
+        Rc::clone(names)
     }
 
     /// The type of a schema. A schema that the generator does not read is `unknown`.
@@ -786,13 +809,7 @@ impl<'a> Types<'a> {
             }
             "object" => {
                 let properties = schema.get("properties").and_then(Json::as_obj);
-                let required: BTreeSet<&str> = schema
-                    .get("required")
-                    .and_then(Json::as_array)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(Json::as_str)
-                    .collect();
+                let required = self.required_of(schema);
                 self.path.push(String::new());
                 let ty = match properties.filter(|p| !p.is_empty()) {
                     Some(properties) => {
@@ -1170,6 +1187,42 @@ mod tests {
             serde_json::json!([{ "id": "wordy::get", "request": schema }]),
         );
         assert!(worker_files(&wordy).is_err());
+    }
+
+    #[test]
+    fn the_required_names_of_a_schema_are_read_once() {
+        // 19,000 `$ref`s to one object with 50,000 required names: within the
+        // limit of types, so the names must not be read again at each `$ref`.
+        let names: Vec<String> = (0..50_000).map(|n| format!("r{n}")).collect();
+        let properties: serde_json::Map<String, serde_json::Value> = (0..19_000)
+            .map(|n| {
+                let field = serde_json::json!({ "$ref": "#/definitions/D" });
+                (format!("p{n}"), field)
+            })
+            .collect();
+        let schema = serde_json::json!({
+            "definitions": { "D": {
+                "type": "object",
+                "properties": { "r0": { "type": "string" } },
+                "required": names
+            } },
+            "type": "object",
+            "properties": properties
+        });
+        let wide = interface(
+            "wide",
+            serde_json::json!([{ "id": "wide::get", "request": schema }]),
+        );
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(worker_files(&wide).map(|(mut files, _)| files.remove(1).text));
+        });
+        let types = wait
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the types within 30 s")
+            .expect("the files");
+        assert_eq!(types.matches("r0: string").count(), 19_000);
+        assert!(!types.contains("r0?:"));
     }
 
     #[test]

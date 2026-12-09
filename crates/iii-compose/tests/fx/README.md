@@ -76,10 +76,11 @@ package in `.iii/workers/http/`, the others as `path://` folders) and calls
 | Folder | What it has |
 |--------|-------------|
 | `generate/javascript/` | The library that the call writes for the six workers, byte for byte. |
-| `generate/consumer/` | A TypeScript project that uses the library: `typed.ts` compiles, `wrong.ts` must not, `run.mjs` runs the calls in Node with a client on `globalThis`. The test adds `each.ts`, a call of each public function. |
+| `generate/consumer/` | A TypeScript project that uses the library: `typed.ts` compiles, `wrong.ts` must not, `run.mjs` runs the calls in Node with a real client of the Node SDK of this tree, on a fake engine: no resolver of the test. The test adds `each.ts`, a call of each public function. |
 
 `FX_GENERATE_BLESS=1 cargo test -p iii-compose --test fx_generate` writes
 `generate/javascript/` again. The two tests that run `tsc` and `node` are
 ignored (the second one: calls named `calls` and `currentClient`, the names of
-module bindings); they need `pnpm install` at the root of the repository:
+module bindings); they need `pnpm install` at the root of the repository, and
+the first one builds the Node SDK (`pnpm --filter iii-sdk... run build`):
 `cargo test -p iii-compose --test fx_generate -- --ignored`.

@@ -513,6 +513,82 @@ fn a_kept_worker_file_counts_in_the_check_of_the_export_names() {
 }
 
 #[test]
+fn a_kept_worker_needs_both_of_its_files() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), ".", &[("a", &["a::get"]), ("b", &["b::get"])]);
+    let library = project.join(LIBRARY);
+    let message = |file: &str, problem: &str| {
+        format!(
+            "`a` stays in the library, and worker-clients/javascript/{file} {problem}: the index \
+             imports both files of a worker. Name `a` to make its files again, or remove its other file."
+        )
+    };
+    run(&project, &["a"]);
+    let a_js = text(&project, "a.js");
+    let cases = [
+        ("a.js", None, "is not there"),
+        (
+            "a.js",
+            Some("export const a = 1\n"),
+            "has no iii:generated header",
+        ),
+        ("a.d.ts", None, "is not there"),
+    ];
+    for (file, mine, problem) in cases {
+        run(&project, &["a"]);
+        match mine {
+            Some(text) => fs::write(library.join(file), text).expect("write"),
+            None => fs::remove_file(library.join(file)).expect("remove"),
+        }
+        let before = files(&library);
+        let error = run_err(&project, &["b"]);
+        assert_eq!(
+            (error.code(), error.to_string()),
+            ("FX_BAD_REQUEST", message(file, problem))
+        );
+        assert_eq!(files(&library), before, "nothing changes");
+        if mine.is_some() {
+            fs::remove_file(library.join(file)).expect("remove");
+        }
+    }
+    // Named, `a` gets both files again.
+    run(&project, &["a", "b"]);
+    assert_eq!(text(&project, "a.js"), a_js);
+    assert!(library.join("a.d.ts").is_file());
+}
+
+#[test]
+fn a_worker_in_the_compose_folder_installs_a_local_folder() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = root.path();
+    fs::write(
+        project.join("worker-compose.yaml"),
+        "containers:\n  web:\n    worker: path://.\n",
+    )
+    .expect("compose");
+    fs::write(
+        project.join("iii.worker.yaml"),
+        "name: web\nlanguage: typescript\n",
+    )
+    .expect("manifest");
+    fs::write(
+        project.join("interface.json"),
+        serde_json::json!({ "functions": [{ "id": "web::get" }] }).to_string(),
+    )
+    .expect("interface");
+    let result = run(project, &["web"]);
+    // `worker-clients/javascript` alone is a GitHub repository to npm.
+    assert_eq!(
+        result.installs,
+        [Install {
+            worker: "web".into(),
+            folder: ".".into(),
+            command: "npm install ./worker-clients/javascript".into(),
+        }]
+    );
+}
+
+#[test]
 fn a_worker_with_only_its_types_file_is_in_the_library() {
     let root = project();
     run(root.path(), &["state", "notes"]);
@@ -618,22 +694,83 @@ fn tsc() -> PathBuf {
         })
 }
 
+/// The library as the package `worker-clients` of a consumer, as `npm install
+/// <folder>` puts it: a link on Unix, a copy of its files on Windows (a link
+/// there needs a privilege).
+fn install_library(library: &Path, consumer: &Path) {
+    let to = consumer.join("node_modules/worker-clients");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(library, &to).expect("link");
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&to).expect("folder");
+        for (name, text) in files(library) {
+            fs::write(to.join(name), text).expect("copy");
+        }
+    }
+}
+
+/// The Node SDK of this tree as the package `iii-sdk` of a consumer: built
+/// once with its workspace packages (`pnpm --filter iii-sdk... run build`),
+/// then a link on Unix, a junction on Windows.
+fn install_sdk(consumer: &Path) {
+    static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("the repository");
+    let sdk = repository
+        .join("sdk")
+        .join("packages")
+        .join("node")
+        .join("iii");
+    BUILT.get_or_init(|| {
+        let mut pnpm = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "pnpm"]);
+            command
+        } else {
+            Command::new("pnpm")
+        };
+        let built = pnpm
+            .args(["--filter", "iii-sdk...", "run", "build"])
+            .current_dir(repository)
+            .output()
+            .expect("pnpm runs");
+        assert!(
+            built.status.success(),
+            "the build of the Node SDK:\n{}{}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        );
+    });
+    let to = consumer.join("node_modules").join("iii-sdk");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&sdk, &to).expect("link");
+    #[cfg(not(unix))]
+    {
+        let junction = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&to)
+            .arg(&sdk)
+            .output()
+            .expect("mklink runs");
+        assert!(junction.status.success(), "mklink /J {}", to.display());
+    }
+}
+
 /// A consumer of the library: the files of `tests/fx/generate/consumer`, the
-/// library as its package `worker-clients`, and `each.ts`, which calls each
-/// public function of the six interfaces with its own types.
+/// library as its package `worker-clients`, the Node SDK of this tree as
+/// `iii-sdk`, and `each.ts`, which calls each public function of the six
+/// interfaces with its own types.
 fn consumer(root: &Path) -> PathBuf {
     let folder = root.join("consumer");
     fs::create_dir_all(folder.join("node_modules")).expect("folder");
     for (name, text) in files(&fixtures().join("generate/consumer")) {
         fs::write(folder.join(name), text).expect("copy");
     }
-    // As `npm install <folder>` does: a link to the folder.
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        root.join(LIBRARY),
-        folder.join("node_modules/worker-clients"),
-    )
-    .expect("link");
+    install_library(&root.join(LIBRARY), &folder);
+    install_sdk(&folder);
     let mut each = vec!["import * as lib from 'worker-clients'".to_string()];
     each.push("declare const client: lib.Client".into());
     for (worker, _) in WORKERS {
@@ -685,12 +822,7 @@ fn calls_with_the_names_of_module_bindings_type_check_and_run_in_node() {
     run(&project, &["calls", "currentClient"]);
     let folder = project.join("consumer");
     fs::create_dir_all(folder.join("node_modules")).expect("folder");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        project.join(LIBRARY),
-        folder.join("node_modules/worker-clients"),
-    )
-    .expect("link");
+    install_library(&project.join(LIBRARY), &folder);
     fs::write(folder.join("package.json"), "{ \"type\": \"module\" }\n").expect("package");
     fs::write(
         folder.join("names.ts"),
@@ -720,11 +852,11 @@ fn calls_with_the_names_of_module_bindings_type_check_and_run_in_node() {
     fs::write(
         folder.join("names.mjs"),
         "const seen = []\n\
-         globalThis[Symbol.for('iii-sdk.current-client')] = () => ({ async call(request) { seen.push(request.function_id) } })\n\
          const lib = await import('worker-clients')\n\
-         await lib.calls.save({})\n\
-         await lib.currentClient.save({})\n\
-         console.log(JSON.stringify(seen))\n",
+         const client = { async call(request) { seen.push(request.function_id) } }\n\
+         await lib.withClient(client).calls.save({})\n\
+         await lib.withClient(client).currentClient.save({})\n\
+         console.log(JSON.stringify([seen, typeof lib.calls.save, typeof lib.currentClient.save]))\n",
     )
     .expect("names.mjs");
     let node = Command::new("node")
@@ -740,12 +872,12 @@ fn calls_with_the_names_of_module_bindings_type_check_and_run_in_node() {
     );
     assert_eq!(
         String::from_utf8_lossy(&node.stdout).trim(),
-        r#"["calls::save","currentClient::save"]"#
+        r#"[["calls::save","currentClient::save"],"function","function"]"#
     );
 }
 
 #[test]
-#[ignore = "needs node and tsc: `pnpm install` at the repository root, or III_FX_TSC=<tsc>"]
+#[ignore = "needs node, tsc and pnpm: `pnpm install` at the repository root"]
 fn the_library_type_checks_and_runs_in_node() {
     let root = project();
     run(root.path(), &all());
@@ -792,7 +924,8 @@ fn the_library_type_checks_and_runs_in_node() {
         "{out}"
     );
 
-    // The library finds the client of the SDK through globalThis.
+    // A real client of the SDK, on a fake engine: the library finds it with no
+    // resolver of the test.
     let node = Command::new("node")
         .arg("run.mjs")
         .current_dir(&folder)
@@ -804,20 +937,27 @@ fn the_library_type_checks_and_runs_in_node() {
         "node:\n{stdout}{}",
         String::from_utf8_lossy(&node.stderr)
     );
-    let seen: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON line");
+    // The SDK logs on stdout too: the JSON is the last line.
+    let last = stdout.lines().last().unwrap_or_default();
+    let seen: serde_json::Value =
+        serde_json::from_str(last).unwrap_or_else(|error| panic!("{error}:\n{stdout}"));
     assert_eq!(
         seen,
         serde_json::json!({
             "before": "worker-clients: no iii SDK of this process gives its client. Call registerWorker of iii-sdk first, or use withClient(client).",
-            "sdk": [
-                ["sdk", { "function_id": "state::set", "payload": { "scope": "orders", "key": "o-1", "value": 1 } }],
-                ["sdk", { "function_id": "http::webhook-listener::status", "payload": {} }],
-                ["sdk", { "function_id": "state::list_keys", "payload": { "scope": "orders" } }]
+            "noClient": "this process has no iii client: call registerWorker first",
+            "one": [
+                ["state::set", { "scope": "orders", "key": "o-1", "value": 1 }],
+                ["http::webhook-listener::status", {}],
+                ["state::list_keys", { "scope": "orders" }]
             ],
+            "result": { "engine": "one", "function_id": "state::set" },
             "given": [
-                ["other", { "function_id": "notes::get", "payload": { "id": "n-1", "tenant": "t" } }]
+                { "function_id": "notes::get", "payload": { "id": "n-1", "tenant": "t" } }
             ],
-            "result": { "new_value": 1 }
+            "twoClients": "this process has 2 iii clients and no handler runs here: pass the client to the call",
+            "two": [["state::get", { "scope": "orders", "key": "o-2" }]],
+            "inHandler": { "engine": "two", "function_id": "state::get" }
         })
     );
 }
