@@ -114,7 +114,10 @@ pub mod shims;
 
 use serde::{Deserialize, Serialize};
 
-pub use build::{BuildAdditions, BuildFile, GoBuild, RustBuild, build_additions, llvm_tools};
+pub use build::{
+    BuildAdditions, BuildFile, Cross, GoBuild, RustBuild, build_additions, build_additions_for,
+    llvm_tools,
+};
 pub use host::{GoTotals, HostCoverage, go_lines, llvm_lines};
 pub use snapshot::{
     FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
