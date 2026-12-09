@@ -25,7 +25,6 @@ use iii_fx_coverage::Tool;
 use iii_fx_scan::Bindings;
 use indexmap::IndexMap;
 use regex::Regex;
-use sha2::{Digest, Sha256};
 
 use super::error::FxError;
 use super::json::{Json, Obj, py_str};
@@ -941,14 +940,11 @@ impl Target {
 /// The files that the scan reads, each with its hash, in the order of their
 /// paths as Python sorts them (`a/b.rs` before `a.rs`), as scan.py gives them.
 pub fn source_of(folder: &Path) -> Result<Obj, FxError> {
-    let sources = iii_fx_scan::sources(folder)
+    let files = iii_fx_scan::source_files(folder)
         .map_err(|error| bad(format!("the source of {}: {error:#}", folder.display())))?;
-    Ok(sources
+    Ok(files
         .into_iter()
-        .map(|source| {
-            let digest = hex::encode(Sha256::digest(&source.code));
-            (source.name, Json::String(format!("sha256:{digest}")))
-        })
+        .map(|(name, digest)| (name, Json::String(digest)))
         .collect())
 }
 
@@ -1032,6 +1028,7 @@ fn pascal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
 
     struct Tree {
         root: tempfile::TempDir,
@@ -1736,7 +1733,7 @@ mod tests {
             vec!["src/fx/mod.rs", "src/fx-x.rs", "src/fx.rs"]
         );
         // sha256("fn a() {}\n")
-        let digest = hex::encode(Sha256::digest(b"fn a() {}\n"));
+        let digest = hex::encode(sha2::Sha256::digest(b"fn a() {}\n"));
         assert_eq!(
             source["src/fx.rs"],
             Json::String(format!("sha256:{digest}"))
