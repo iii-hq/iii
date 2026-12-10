@@ -105,8 +105,50 @@ def python_type_to_format(annotation: Any) -> dict[str, Any] | None:
     return schema
 
 
+class _Hint:
+    """One annotation of ``func``, as ``get_type_hints`` reads it: in the
+    globals of ``func`` and with its type parameters (PEP 695), without its
+    other annotations."""
+
+    def __init__(self, func: Any, name: str, annotation: Any) -> None:
+        self.__annotations__ = {name: annotation}
+        self.__wrapped__ = func
+        self.__type_params__ = getattr(func, "__type_params__", ())
+
+
+def _class_names(func: Any) -> dict[str, Any] | None:
+    """For a bound method: the names of the class that defines it (a nested
+    model), as its annotations see them when they are not strings."""
+    try:
+        func = inspect.unwrap(func)  # a wrapper made with functools.wraps
+    except ValueError:
+        return None
+    bound = getattr(func, "__self__", None)
+    name = getattr(func, "__name__", None)
+    if bound is None or name is None:
+        return None
+    for cls in (bound if isinstance(bound, type) else type(bound)).__mro__:
+        if name in vars(cls):
+            return dict(vars(cls))
+    return None
+
+
+def resolve_hint(func: Any, name: str, annotation: Any) -> Any:
+    """``annotation`` of ``func``, resolved on its own: another annotation of
+    ``func`` that does not resolve does not stop it. A method also sees the
+    names of its class.
+
+    Raises:
+        Exception: The annotation does not resolve (a ``NameError``, ...).
+    """
+    return get_type_hints(_Hint(func, name, annotation), localns=_class_names(func))[name]
+
+
 def extract_request_format(func: Any) -> dict[str, Any] | None:
     """Extract request format from the first parameter of a callable's type hints.
+
+    Each hint is resolved on its own: a return type that does not resolve
+    does not stop the request format.
 
     Args:
         func: A callable (function or method).
@@ -118,25 +160,24 @@ def extract_request_format(func: Any) -> dict[str, Any] | None:
         return None
 
     try:
-        hints = get_type_hints(func)
+        params = list(inspect.signature(func).parameters.values())
+    except (TypeError, ValueError):
+        return None
+    if not params or params[0].annotation is inspect.Parameter.empty:
+        return None
+
+    try:
+        annotation = resolve_hint(func, params[0].name, params[0].annotation)
     except Exception:
         return None
-
-    sig = inspect.signature(func)
-    params = list(sig.parameters.values())
-    if not params:
-        return None
-
-    first_param = params[0]
-    annotation = hints.get(first_param.name, inspect.Parameter.empty)
-    if annotation is inspect.Parameter.empty:
-        return None
-
     return python_type_to_format(annotation)
 
 
 def extract_response_format(func: Any) -> dict[str, Any] | None:
     """Extract response format from a callable's return type hint.
+
+    Each hint is resolved on its own: a parameter type that does not resolve
+    does not stop the response format.
 
     Args:
         func: A callable (function or method).
@@ -148,12 +189,14 @@ def extract_response_format(func: Any) -> dict[str, Any] | None:
         return None
 
     try:
-        hints = get_type_hints(func)
+        return_type = inspect.signature(func).return_annotation
+    except (TypeError, ValueError):
+        return None
+    if return_type is inspect.Signature.empty:
+        return None
+
+    try:
+        annotation = resolve_hint(func, "return", return_type)
     except Exception:
         return None
-
-    return_type = hints.get("return", inspect.Parameter.empty)
-    if return_type is inspect.Parameter.empty:
-        return None
-
-    return python_type_to_format(return_type)
+    return python_type_to_format(annotation)

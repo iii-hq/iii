@@ -134,6 +134,12 @@ def remove_client(client: III) -> None:
         _CLIENTS[:] = [known for known in _CLIENTS if known is not client]
 
 
+def clients() -> list[III]:
+    """The clients of the process, oldest first."""
+    with _CLIENTS_LOCK:
+        return list(_CLIENTS)
+
+
 def current_client() -> III:
     """The client of the place where the caller runs.
 

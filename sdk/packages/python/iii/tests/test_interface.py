@@ -105,3 +105,54 @@ def test_a_registration_takes_its_entry(monkeypatch: pytest.MonkeyPatch, tmp_pat
         assert "effects" not in other
     finally:
         client.shutdown()
+
+
+def test_a_registration_takes_the_schemas_of_its_entry_last(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    request = {"type": "object", "title": "request of the file"}
+    response = {"type": "object", "title": "response of the file"}
+    file = tmp_path / "interface.json"
+    file.write_text(
+        json.dumps(
+            {
+                "functions": [
+                    {"id": f"notes::{name}", "request": request, "response": response}
+                    for name in ("plain", "typed", "given")
+                ]
+                + [{"id": "notes::null", "request": None, "response": None}]
+            }
+        )
+    )
+    monkeypatch.setenv(INTERFACE_ENV, str(file))
+    monkeypatch.setattr("iii_helpers.observability.telemetry.init_otel", lambda **kwargs: None)
+
+    async def no_connect(_: str, **kwargs: object) -> Any:
+        raise OSError("offline")
+
+    monkeypatch.setattr(iii_module.websockets, "connect", no_connect)
+
+    def typed(data: int) -> str:
+        return str(data)
+
+    client = III("ws://fake", InitOptions())
+    try:
+        client.register_function("notes::plain", lambda data: data)
+        client.register_function("notes::typed", typed)
+        client.register_function(
+            "notes::given", lambda data: data, request_format={"type": "string"}, response_format={"type": "null"}
+        )
+        client.register_function("notes::null", lambda data: data)
+
+        def sent(function_id: str) -> dict[str, Any]:
+            return client._functions[function_id].message.model_dump(by_alias=True, exclude_none=True)
+
+        # Each schema: the option, else the handler's types, else the file.
+        assert (sent("notes::plain")["request_format"], sent("notes::plain")["response_format"]) == (request, response)
+        assert sent("notes::typed")["request_format"]["type"] == "integer"
+        assert sent("notes::typed")["response_format"]["type"] == "string"
+        assert sent("notes::given")["request_format"] == {"type": "string"}
+        assert sent("notes::given")["response_format"] == {"type": "null"}
+        # A `null` in the file gives no schema.
+        assert "request_format" not in sent("notes::null")
+        assert "response_format" not in sent("notes::null")
+    finally:
+        client.shutdown()
