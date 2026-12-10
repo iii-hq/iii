@@ -396,6 +396,74 @@
       }
     },
     {
+      "name": "the grade self-declared goes as it is, also in the `from` of an item",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::save",
+              "grade": "self-declared",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  }
+                },
+                {
+                  "kind": "read",
+                  "name": "vault:Secrets",
+                  "from": {
+                    "function": "vault::get",
+                    "grade": "self-declared"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes",
+                "place": {
+                  "memory": "notes"
+                }
+              },
+              {
+                "kind": "read",
+                "name": "vault:Secrets",
+                "from": {
+                  "function": "vault::get",
+                  "grade": "self-declared"
+                }
+              }
+            ],
+            "grade": "self-declared",
+            "laws": [
+              "idempotent"
+            ]
+          }
+        },
+        "warned": []
+      }
+    },
+    {
       "name": "a registered function that is not in the file registers without a list and warns once",
       "files": {
         "notes/iii.worker.yaml": "name: notes\n",
