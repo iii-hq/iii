@@ -923,9 +923,11 @@ requests as `mounts`, read-only: in the build VM, so `scripts.install` can insta
 the VM that runs. A worker in `<project>/workers/orders/` names the folder `../../worker-clients` on
 the host, and the same path from `/workspace` reaches `/worker-clients` in the VM. A worker in
 another folder gets the library at the place of its own path, and an npm worker with a linked
-`worker-clients` gets it at the place of the link's target too: see
-[The library in a VM](../reference/vm-workers#the-library-in-a-vm). Without the folder, Compose
-sends no `mounts`, and an adapter without `worker.mounts` runs the container as before.
+`worker-clients` gets it at the place of the link's target too. A worker in the compose folder
+itself (`path://.`) gets no `mounts`: its VM reads the library in the copy of the folder, at
+`/workspace/worker-clients`. See [The library in a VM](../reference/vm-workers#the-library-in-a-vm).
+Without the folder, Compose sends no `mounts`, and an adapter without `worker.mounts` runs the
+container as before.
 
 ### Build the image
 

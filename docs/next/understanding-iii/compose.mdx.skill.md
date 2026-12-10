@@ -621,11 +621,13 @@ container then runs on its current build. A change of `source` is a package upda
   removes through a symlink, never touches a name the copy leaves out (a run keeps the build's
   `vendor/` until the next build), and skips names with a newline or a backslash. A disk that an
   older adapter wrote has no manifest: its first boot skips the cleanup and logs it.
-- **Client libraries.** A project's `worker-clients/` folder, when it exists, is in every VM,
-  read-only, the build VM included, at the place that the worker's relative path to it gives from
-  `/workspace`: a worker reaches it with the same relative path on the host and in the VM. It is the
-  one host folder a guest sees besides its own code, and it needs an adapter that advertises
-  `worker.mounts`.
+- **Client libraries.** A project's `worker-clients/` folder, when it exists, is in every VM, the
+  build VM included, at the place that the worker's relative path to it gives from `/workspace`: a
+  worker reaches it with the same relative path on the host and in the VM. For a worker in a folder
+  of its own, it is a read-only mount, the one host folder a guest sees besides its own code, and it
+  needs an adapter that advertises `worker.mounts`. For a worker in the compose folder itself
+  (`path://.`), it is in the copy of the folder, at `/workspace/worker-clients`, with no mount. See
+  [The library in a VM](../reference/vm-workers#the-library-in-a-vm).
 - **Dependencies.** They come from the build. To add one, edit `package.json`, run
   `iii call compose::build worker=<container>`, and restart the container.
 - **Environment.** The guest gets the container's `environment` and `env_file` variables and the
