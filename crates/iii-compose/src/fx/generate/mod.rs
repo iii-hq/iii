@@ -12,7 +12,14 @@
 //! ```text
 //! select      the compose file, the interfaces, the add rules
 //! text        the header and the comment of a function, in each language
+//! calls       the calls of a worker as a tree of names
+//! schema      a JSON Schema as a type of no language, with the budget
+//! typed       the named types of Rust, Python and Go
+//! sdk         the iii SDK that the Rust and the Go library take
 //! javascript  the JavaScript library and its .d.ts types
+//! rust        the Rust crate
+//! python      the Python package
+//! go          the Go module
 //! ```
 //!
 //! A call checks each file before its first write: each file must parse, and
@@ -20,10 +27,18 @@
 //! generator. A refusal there changes nothing. An error of a write or a
 //! removal after that can leave a part of the update: call again.
 
+pub mod calls;
+pub mod go;
 pub mod javascript;
+pub mod python;
+pub mod rust;
+pub mod schema;
+pub mod sdk;
 pub mod select;
 pub mod text;
+pub mod typed;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -34,12 +49,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::error::FxError;
+use super::json::Json;
 use super::target::{self, read_manifest};
 use super::{Place, place_of, write_new};
 use crate::config::{ComposeFile, WorkerSource};
 use crate::daemon::Daemon;
-use javascript::{Exports, File};
-use select::{Selection, shown};
+use select::{Interface, Selection, shown};
+use text::MARK;
 
 /// The id of the function.
 pub const FUNCTION_ID: &str = "fx::generate";
@@ -47,14 +63,13 @@ pub const FUNCTION_ID: &str = "fx::generate";
 /// The folder of the libraries, beside the compose file.
 pub const LIBRARY: &str = "worker-clients";
 
-/// The targets of this version, and the ones that come later.
-const TARGETS: [&str; 1] = ["javascript"];
-const LATER: [&str; 3] = ["rust", "python", "go"];
+/// The targets: the languages of a library.
+const TARGETS: [&str; 4] = ["javascript", "rust", "python", "go"];
 
 const DESCRIPTION: &str = "Write the typed client library of the workers of a compose file: \
-worker-clients/<target>/ beside the compose file, one file per worker, from the interface.json of \
-each worker. Named workers get their file; with no names, each file of the library is made again. \
-It reads files only.";
+worker-clients/<target>/ beside the compose file (javascript, rust, python or go), from the \
+interface.json of each worker. Named workers get their files; with no names, each file of the \
+library is made again. It reads files only.";
 
 /// The request of `fx::generate`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -63,7 +78,8 @@ pub struct GenerateRequest {
     /// The compose file. Default: the daemon's own file. A relative file is relative to the
     /// daemon's working folder.
     pub file: Option<String>,
-    /// The language of the library: `javascript` (ES modules with `.d.ts` types).
+    /// The language of the library: `javascript` (ES modules with `.d.ts` types), `rust`,
+    /// `python` or `go`.
     pub target: String,
     /// The containers that get their file (`iii call` collects each `worker=`). Empty: each
     /// worker file of the library is made again.
@@ -80,10 +96,11 @@ pub struct GenerateResult {
     pub workers: Vec<String>,
     /// The files with new bytes, from the folder of the compose file.
     pub written: Vec<String>,
-    /// The files that left the library: their container left the compose file.
+    /// The files that left the library: their container left the compose file, or the
+    /// worker has no such name now.
     pub removed: Vec<String>,
     pub warnings: Vec<String>,
-    /// How each JavaScript worker of the compose file installs the library.
+    /// How each `path://` worker of the language of the target installs the library.
     pub installs: Vec<Install>,
 }
 
@@ -95,6 +112,94 @@ pub struct Install {
     pub folder: String,
     /// The command, in the worker folder.
     pub command: String,
+}
+
+/// A file of the library: its path in the folder, with `/`, and its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub name: String,
+    pub text: String,
+}
+
+/// The names that the files of a worker give the library: its calls (the
+/// first name of each function id, or the module of it) and its types.
+#[derive(Clone, Debug, Default)]
+pub struct Exports {
+    pub calls: Vec<String>,
+    pub types: Vec<String>,
+}
+
+/// The files of the library that the generator wrote, by worker, as the
+/// folder has them now.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// Each worker and its files, by name.
+    pub workers: BTreeMap<String, Vec<String>>,
+    /// A warning for each file of the form of a worker file that is not a file
+    /// of the generator.
+    pub warnings: Vec<String>,
+}
+
+/// The writer of the library of one target.
+pub trait Writer {
+    /// The workers with files in the library folder now.
+    fn existing(
+        &self,
+        folder: &Path,
+        shown_file: &dyn Fn(&str) -> String,
+    ) -> Result<Found, FxError>;
+
+    /// The files of a worker that the call writes, and the names that they give.
+    fn worker_files(&self, interface: &Interface) -> Result<(Vec<File>, Exports), FxError>;
+
+    /// The names that the files of a worker that the call keeps give, as the
+    /// files on the disk have them: the call does not make them again.
+    fn kept_exports(
+        &self,
+        folder: &Path,
+        worker: &str,
+        files: &[String],
+        shown_file: &dyn Fn(&str) -> String,
+    ) -> Result<Exports, FxError>;
+
+    /// A name as the language and the file system compare it: two names of
+    /// one form are a clash.
+    fn fold(&self, name: &str) -> String {
+        name.to_string()
+    }
+
+    /// The message when two workers give one name.
+    fn clash(&self, first: &str, worker: &str, name: &str) -> String;
+
+    /// The common files for the workers of the library after the call, and
+    /// warnings.
+    fn common_files(
+        &self,
+        compose: &ComposeFile,
+        folder: &Path,
+        workers: &[(String, Exports)],
+    ) -> Result<(Vec<File>, Vec<String>), FxError>;
+
+    /// The file of a library that a worker can install.
+    fn marker(&self) -> &'static str;
+
+    /// Whether a worker of this `language` (of its `iii.worker.yaml`) installs the library.
+    fn installs_in(&self, language: &str) -> bool;
+
+    /// The install of the library at `path` (from the worker folder, local),
+    /// in the worker folder.
+    fn install(&self, path: &str, windows: bool) -> String;
+}
+
+/// The writer of a target.
+fn writer_of(target: &str) -> Option<Box<dyn Writer>> {
+    Some(match target {
+        "javascript" => Box::new(javascript::JavaScript),
+        "rust" => Box::new(rust::Rust),
+        "python" => Box::new(python::Python),
+        "go" => Box::new(go::Go),
+        _ => return None,
+    })
 }
 
 fn bad(message: impl Into<String>) -> FxError {
@@ -111,21 +216,23 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
             TARGETS.join(", ")
         )));
     }
-    if !TARGETS.contains(&target_name) {
+    let Some(writer) = writer_of(target_name) else {
         let why = match target_name {
             "typescript" => {
                 "TypeScript is `javascript`: the library has `.d.ts` types.".to_string()
             }
-            later if LATER.contains(&later) => format!("`{later}` comes in a later version."),
             other => format!("`{other}` is not a target."),
         };
         return Err(bad(format!("{why} The targets: {}.", TARGETS.join(", "))));
-    }
+    };
+    let writer = writer.as_ref();
     let compose = compose_of(request, place)?;
     let folder = compose.base_dir.join(LIBRARY).join(target_name);
     let shown_file = |name: &str| shown(&compose, &folder.join(name));
 
-    let (existing, mut warnings) = existing_workers(&folder, &shown_file)?;
+    let found = writer.existing(&folder, &shown_file)?;
+    let mut warnings = found.warnings.clone();
+    let existing: Vec<String> = found.workers.keys().cloned().collect();
     if request.workers.is_empty() && existing.is_empty() {
         warnings.push(format!(
             "{} has no worker file. Name the workers: `iii call fx::generate target={target_name} worker=<name>`.",
@@ -133,7 +240,7 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
         ));
         // An index with no worker is still a library to install.
         let folder = fs::canonicalize(&folder).unwrap_or(folder);
-        let (installs, unread) = installs(&compose, &folder);
+        let (installs, unread) = installs(writer, &compose, &folder);
         warnings.extend(unread);
         return Ok(GenerateResult {
             target: target_name.to_string(),
@@ -148,11 +255,12 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
     let selection = select::select(&compose, &existing, &request.workers)?;
     warnings.extend(selection.warnings.iter().cloned());
 
-    let files = files_of(&folder, &selection, &shown_file)?;
-    let removed = removed_files(&folder, &selection);
+    let (files, common) = files_of(writer, &compose, &folder, &selection, &found, &shown_file)?;
+    warnings.extend(common);
+    let removed = removed_files(&found, &selection, &files);
     let (written, removed) = write_all(&folder, &files, &removed, &shown_file)?;
     let folder = fs::canonicalize(&folder).unwrap_or(folder);
-    let (installs, unread) = installs(&compose, &folder);
+    let (installs, unread) = installs(writer, &compose, &folder);
     warnings.extend(unread);
     Ok(GenerateResult {
         target: target_name.to_string(),
@@ -182,112 +290,170 @@ fn compose_of(request: &GenerateRequest, place: &Place) -> Result<ComposeFile, F
     target::load_compose(&file)
 }
 
-/// The workers with a file in the library now (`<key>.js` or `<key>.d.ts`), by
-/// name, and a warning for each such file that the generator did not write.
-fn existing_workers(
-    folder: &Path,
-    shown_file: &dyn Fn(&str) -> String,
-) -> Result<(Vec<String>, Vec<String>), FxError> {
-    let entries = match fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        Err(error) => {
-            return Err(bad(format!("cannot read {}: {error}", folder.display())));
-        }
-    };
-    let mut workers = Vec::new();
-    let mut warnings = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(worker) = javascript::worker_of(&name) else {
-            continue;
-        };
-        let bytes = fs::read(entry.path())
-            .map_err(|error| bad(format!("cannot read {}: {error}", shown_file(&name))))?;
-        if javascript::is_generated(&name, &bytes) {
-            workers.push(worker.to_string());
-        } else {
-            warnings.push(format!(
-                "{} has no iii:generated header: fx::generate leaves it as it is, and the index does not export it.",
-                shown_file(&name)
-            ));
-        }
-    }
-    workers.sort();
-    workers.dedup();
-    warnings.sort();
-    Ok((workers, warnings))
-}
-
 /// The files that the call writes: each file of a written worker, then the
-/// common files for the workers of the library after the call. The export
-/// names of each worker of the index must differ, the kept files included.
+/// common files for the workers of the library after the call, and the
+/// warnings of the common files. The names that the workers give must
+/// differ, the names of the kept files included.
 fn files_of(
+    writer: &dyn Writer,
+    compose: &ComposeFile,
     folder: &Path,
     selection: &Selection,
+    found: &Found,
     shown_file: &dyn Fn(&str) -> String,
-) -> Result<Vec<File>, FxError> {
+) -> Result<(Vec<File>, Vec<String>), FxError> {
     let mut files = Vec::new();
     let mut exports = Vec::new();
     for interface in &selection.write {
-        let (written, names) = javascript::worker_files(interface)?;
+        let (written, names) = writer.worker_files(interface)?;
         files.extend(written);
         exports.push((interface.worker.clone(), names));
     }
     for worker in &selection.keep {
-        exports.push((worker.clone(), kept_exports(folder, worker, shown_file)?));
+        let on_disk = found.workers.get(worker).map_or(&[][..], Vec::as_slice);
+        let names = writer.kept_exports(folder, worker, on_disk, shown_file)?;
+        exports.push((worker.clone(), names));
     }
     exports.sort_by(|(a, _), (b, _)| a.cmp(b));
-    javascript::check_exports(&exports)?;
-    files.extend(javascript::common_files(&selection.workers()));
-    Ok(files)
+    check_exports(writer, &exports)?;
+    let (common, warnings) = writer.common_files(compose, folder, &exports)?;
+    files.extend(common);
+    Ok((files, warnings))
 }
 
-/// The names that the files of a kept worker export, as they are on the disk:
-/// the call does not make them again. The index imports both files of the
-/// worker, so each must be there, with the iii:generated header.
-fn kept_exports(
-    folder: &Path,
-    worker: &str,
-    shown_file: &dyn Fn(&str) -> String,
-) -> Result<Exports, FxError> {
-    let read = |name: &str| {
-        let problem = match fs::read(folder.join(name)) {
-            Ok(bytes) if javascript::is_generated(name, &bytes) => {
-                return Ok(String::from_utf8_lossy(&bytes).into_owned());
+/// Two workers of one library cannot give one name.
+fn check_exports(writer: &dyn Writer, workers: &[(String, Exports)]) -> Result<(), FxError> {
+    let mut owner: indexmap::IndexMap<String, &str> = indexmap::IndexMap::new();
+    for (worker, exports) in workers {
+        for name in exports.calls.iter().chain(&exports.types) {
+            if let Some(first) = owner.insert(writer.fold(name), worker)
+                && first != worker
+            {
+                return Err(bad(writer.clash(first, worker, name)));
             }
-            Ok(_) => "has no iii:generated header",
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "is not there",
-            Err(error) => {
-                return Err(bad(format!("cannot read {}: {error}", shown_file(name))));
-            }
-        };
-        Err(bad(format!(
-            "`{worker}` stays in the library, and {} {problem}: the index imports both files \
-             of a worker. Name `{worker}` to make its files again, or remove its other file.",
-            shown_file(name)
-        )))
+        }
+    }
+    Ok(())
+}
+
+/// Whether the bytes of a file of the library are a file of the generator: a
+/// first line of `// iii:generated` (`#` in Python and TOML), white space
+/// before it allowed, or a `"//"` key of `package.json` that starts with it.
+pub fn is_generated(file_name: &str, bytes: &[u8]) -> bool {
+    let base = file_name.rsplit('/').next().unwrap_or(file_name);
+    if base == "package.json" {
+        return serde_json::from_slice::<Json>(bytes).is_ok_and(|value| {
+            value
+                .get("//")
+                .and_then(Json::as_str)
+                .is_some_and(|text| text.starts_with(MARK))
+        });
+    }
+    let mark = if base.ends_with(".py") || base.ends_with(".toml") || base == "py.typed" {
+        "#"
+    } else {
+        "//"
     };
-    let [js, ts] = javascript::files_of(worker);
-    let (js, ts) = (read(&js)?, read(&ts)?);
-    Ok(javascript::exports_on_disk(Some(&js), Some(&ts)))
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    bytes[start..].starts_with(format!("{mark} {MARK}").as_bytes())
+}
+
+/// The files of the library folder that the generator wrote, by the worker
+/// that each file names in its header (`worker: <key>`), from `paths`: the
+/// files of the form of a worker file. A file with no header is a warning.
+fn found_by_header(
+    folder: &Path,
+    paths: &[String],
+    shown_file: &dyn Fn(&str) -> String,
+) -> Result<Found, FxError> {
+    let mut found = Found::default();
+    for name in paths {
+        let bytes = fs::read(folder.join(name))
+            .map_err(|error| bad(format!("cannot read {}: {error}", shown_file(name))))?;
+        if !is_generated(name, &bytes) {
+            found.warnings.push(format!(
+                "{} has no iii:generated header: fx::generate leaves it as it is, and the library does not use it.",
+                shown_file(name)
+            ));
+            continue;
+        }
+        match text::worker_of_header(&String::from_utf8_lossy(&bytes)) {
+            Some(worker) => found.workers.entry(worker).or_default().push(name.clone()),
+            None => found.warnings.push(format!(
+                "{} names no worker in its header: fx::generate leaves it as it is.",
+                shown_file(name)
+            )),
+        }
+    }
+    for files in found.workers.values_mut() {
+        files.sort();
+    }
+    found.warnings.sort();
+    Ok(found)
+}
+
+/// The names of the files in `folder` (from the folder of the library, with
+/// `/`) that pass `keep`; none when the folder is not there.
+fn files_in(
+    library: &Path,
+    folder: &str,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<Vec<String>, FxError> {
+    let path = if folder.is_empty() {
+        library.to_path_buf()
+    } else {
+        library.join(folder)
+    };
+    let entries = match fs::read_dir(&path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(bad(format!("cannot read {}: {error}", path.display()))),
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if keep(&name) {
+            out.push(if folder.is_empty() {
+                name
+            } else {
+                format!("{folder}/{name}")
+            });
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// Each file must parse before any is written: a `.js` as JavaScript, a
-/// `.d.ts` as TypeScript, `package.json` as JSON.
+/// `.d.ts` as TypeScript, `.rs`, `.py` and `.go` in their grammar, a `.json`
+/// as JSON, a `.toml` as TOML. `go.mod` and `py.typed` have no parse: the
+/// generator checks the parts of `go.mod` before.
 fn check_parse(files: &[File], shown_file: &dyn Fn(&str) -> String) -> Result<(), FxError> {
     for file in files {
         let at = if file.name.ends_with(".json") {
             serde_json::from_str::<Value>(&file.text)
                 .err()
                 .map(|error| (error.line(), error.column()))
+        } else if file.name.ends_with(".toml") {
+            file.text.parse::<toml::Table>().err().map(|error| {
+                let at = error.span().map_or(0, |span| span.start);
+                line_column(&file.text, at)
+            })
+        } else if file.name.ends_with("go.mod") || file.name.ends_with("py.typed") {
+            None
         } else {
-            let suffix = if file.name.ends_with(".d.ts") {
-                ".ts"
-            } else {
-                ".js"
+            let suffix = match file.name.rsplit_once('.').map(|(_, suffix)| suffix) {
+                _ if file.name.ends_with(".d.ts") => ".ts",
+                Some("rs") => ".rs",
+                Some("py") => ".py",
+                Some("go") => ".go",
+                _ => ".js",
             };
             iii_fx_scan::syntax_error(suffix, file.text.as_bytes()).map_err(|error| {
                 FxError::GenerateFailed(format!("cannot parse {}: {error:#}", file.name))
@@ -302,6 +468,18 @@ fn check_parse(files: &[File], shown_file: &dyn Fn(&str) -> String) -> Result<()
         }
     }
     Ok(())
+}
+
+/// The line and the column, from 1, of a byte of `text`.
+fn line_column(text: &str, at: usize) -> (usize, usize) {
+    let before = &text[..at.min(text.len())];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |last| last.chars().count())
+        + 1;
+    (line, column)
 }
 
 /// Writes `files` into `folder` and removes `removed`. Before the first
@@ -330,7 +508,7 @@ fn write_all_with(
     let names = files.iter().map(|file| file.name.as_str());
     for name in names.chain(removed.iter().map(String::as_str)) {
         match fs::read(folder.join(name)) {
-            Ok(bytes) if !javascript::is_generated(name, &bytes) => {
+            Ok(bytes) if !is_generated(name, &bytes) => {
                 return Err(bad(format!(
                     "{} is not a file of fx::generate: it has no iii:generated header. Move it, then call again.",
                     shown_file(name)
@@ -354,7 +532,16 @@ fn write_all_with(
     })?;
     let mut written = Vec::new();
     for file in files {
-        if write_new(&folder.join(&file.name), &file.text)? {
+        let path = folder.join(&file.name);
+        if let Some(parent) = path.parent().filter(|parent| *parent != folder) {
+            fs::create_dir_all(parent).map_err(|error| {
+                bad(format!(
+                    "cannot make the folder {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        if write_new(&path, &file.text)? {
             written.push(shown_file(&file.name));
         }
     }
@@ -374,6 +561,10 @@ fn write_all_with(
             Err(error) => {
                 return Err(bad(format!("cannot remove {}: {error}", shown_file(name))));
             }
+        }
+        // A folder of the library with no file now goes too: a Go package.
+        if let Some(parent) = path.parent().filter(|parent| *parent != folder) {
+            let _ = fs::remove_dir(parent);
         }
     }
     Ok((written, gone))
@@ -399,22 +590,38 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The files of the workers that leave the library.
-fn removed_files(folder: &Path, selection: &Selection) -> Vec<String> {
-    selection
-        .remove
-        .iter()
-        .flat_map(|worker| javascript::files_of(worker))
-        .filter(|name| folder.join(name).exists())
-        .collect()
+/// The files that leave the library: each file of a worker that leaves, and
+/// each file of a written worker that the call does not write now (a name
+/// that the worker does not give any more).
+fn removed_files(found: &Found, selection: &Selection, files: &[File]) -> Vec<String> {
+    let written: std::collections::HashSet<&str> =
+        files.iter().map(|file| file.name.as_str()).collect();
+    let mut out = Vec::new();
+    for worker in &selection.remove {
+        out.extend(found.workers.get(worker).into_iter().flatten().cloned());
+    }
+    for interface in &selection.write {
+        let on_disk = found.workers.get(&interface.worker).into_iter().flatten();
+        out.extend(
+            on_disk
+                .filter(|name| !written.contains(name.as_str()))
+                .cloned(),
+        );
+    }
+    out
 }
 
-/// The install of the library in each JavaScript `path://` worker of the
-/// compose file, and a warning for each manifest that does not read.
-fn installs(compose: &ComposeFile, library: &Path) -> (Vec<Install>, Vec<String>) {
+/// The install of the library in each `path://` worker of the compose file
+/// whose language the writer takes, and a warning for each manifest that
+/// does not read.
+fn installs(
+    writer: &dyn Writer,
+    compose: &ComposeFile,
+    library: &Path,
+) -> (Vec<Install>, Vec<String>) {
     let mut out = Vec::new();
     let mut warnings = Vec::new();
-    if !library.join("index.js").is_file() {
+    if !library.join(writer.marker()).is_file() {
         return (out, warnings);
     }
     for (worker, container) in &compose.containers {
@@ -429,14 +636,17 @@ fn installs(compose: &ComposeFile, library: &Path) -> (Vec<Install>, Vec<String>
                 continue;
             }
         };
-        if !matches!(language.as_deref(), Some("javascript" | "typescript")) {
+        if !language
+            .as_deref()
+            .is_some_and(|language| writer.installs_in(language))
+        {
             continue;
         }
         let path = local_path(&super::source::relative(&dir, library));
         out.push(Install {
             worker: worker.clone(),
             folder: shown(compose, &dir),
-            command: format!("npm install {}", shell_word(&path, cfg!(windows))),
+            command: writer.install(&path, cfg!(windows)),
         });
     }
     (out, warnings)
@@ -549,6 +759,26 @@ mod tests {
         let error = write_all(&folder, &package, &[], &shown).expect_err("not JSON");
         assert_eq!(error.code(), "FX_GENERATE_FAILED");
         assert!(!folder.exists());
+        // Each language of a library, and its manifest.
+        let bad = [
+            ("src/a.rs", "// iii:generated\npub fn a( {}\n"),
+            ("a/a.py", "# iii:generated\ndef a(:\n"),
+            ("a/a.go", "// iii:generated\npackage a\nfunc A( {}\n"),
+            ("Cargo.toml", "# iii:generated\n[package\n"),
+        ];
+        for (name, text) in bad {
+            let files = [
+                file("src/ok.rs", "// iii:generated\npub fn ok() {}\n"),
+                file(name, text),
+            ];
+            let error = write_all(&folder, &files, &[], &shown).expect_err(name);
+            assert_eq!(error.code(), "FX_GENERATE_FAILED", "{name}");
+            assert!(
+                error.to_string().contains(&format!("lib/{name}")),
+                "{error}"
+            );
+            assert!(!folder.exists(), "{name}: nothing is written");
+        }
     }
 
     #[test]

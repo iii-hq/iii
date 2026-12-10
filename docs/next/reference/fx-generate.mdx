@@ -2,8 +2,8 @@
 title: "fx::generate"
 description:
   "Reference for fx::generate: the request and the result, the add rules, where the interface of a
-  container is, the JavaScript library and its types, the file header, warnings, error codes, and
-  limits."
+  container is, the JavaScript, Rust, Python, and Go libraries and their types, the file header,
+  warnings, error codes, and limits."
 owner: "engineering"
 type: "reference"
 ---
@@ -14,11 +14,11 @@ the compose file and the `interface.json` of each worker, and writes a typed cli
 nothing is downloaded.
 
 ```text
-iii call fx::generate target=javascript worker=state
+iii call fx::generate target=rust worker=state
  │ read     the compose file; the interface.json of each named worker
- │ select   the add rules: named workers get their file; a container that left loses its file
- │ make     one file per worker, the index, the client file; each file must parse
- ▼ write    worker-clients/javascript/: only the files with new bytes
+ │ select   the add rules: named workers get their files; a container that left loses its files
+ │ make     the files of each worker, the common files; each file must parse
+ ▼ write    worker-clients/rust/: only the files with new bytes
 ```
 
 ## Request
@@ -26,7 +26,7 @@ iii call fx::generate target=javascript worker=state
 | Field     | Type             | Required | Default                   | Description                                                                                                                                                                                             |
 | --------- | ---------------- | -------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `file`    | string           | no       | The daemon's compose file | The compose file. A relative file is relative to the daemon's working folder.                                                                                                                           |
-| `target`  | string           | yes      |                           | The language of the library: `javascript` (ES modules with `.d.ts` types).                                                                                                                              |
+| `target`  | string           | yes      |                           | The language of the library: `javascript` (ES modules with `.d.ts` types), `rust`, `python`, or `go`.                                                                                                   |
 | `workers` | array of strings | no       | `[]`                      | The container keys that get their files. `iii call` collects each `worker=<key>` into this list, as a string: `worker=123` is `"123"`. Empty: each worker file of the library is made again. See below. |
 
 The function metadata sets `default_timeout_ms: 60000` and `idempotent: true`. One call at a time
@@ -34,23 +34,33 @@ writes a library; a second call waits for the first.
 
 ## Result
 
-| Field      | Type             | Description                                                                                                                                    |
-| ---------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `target`   | string           | The target of the request.                                                                                                                     |
-| `library`  | string           | The folder of the library, absolute: `<compose folder>/worker-clients/<target>`.                                                               |
-| `workers`  | array of strings | The workers that have files in the library after the call, in the order of their names.                                                        |
-| `written`  | array of strings | The files with new bytes, from the folder of the compose file. A file with the same bytes is not written.                                      |
-| `removed`  | array of strings | The files of the containers that left the compose file, from the folder of the compose file.                                                   |
-| `warnings` | array of strings | See [Warnings](#warnings).                                                                                                                     |
-| `installs` | array            | One item per `path://` container whose `iii.worker.yaml` has `language: javascript` or `typescript`. Empty when the library has no `index.js`. |
+| Field      | Type             | Description                                                                                                                                   |
+| ---------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target`   | string           | The target of the request.                                                                                                                    |
+| `library`  | string           | The folder of the library, absolute: `<compose folder>/worker-clients/<target>`.                                                              |
+| `workers`  | array of strings | The workers that have files in the library after the call, in the order of their names.                                                       |
+| `written`  | array of strings | The files with new bytes, from the folder of the compose file. A file with the same bytes is not written.                                     |
+| `removed`  | array of strings | The files of the containers that left the compose file, and the files of a written worker that it does not give now, from the compose folder. |
+| `warnings` | array of strings | See [Warnings](#warnings).                                                                                                                    |
+| `installs` | array            | One item per `path://` container whose `iii.worker.yaml` has the language of the target. Empty when the library has no manifest file.         |
 
 `installs[]`:
 
-| Field     | Type   | Description                                                                                                                                                                                                                                                                                                                                      |
-| --------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `worker`  | string | The container key.                                                                                                                                                                                                                                                                                                                               |
-| `folder`  | string | The worker folder, from the folder of the compose file.                                                                                                                                                                                                                                                                                          |
-| `command` | string | The install of the library in the worker folder: `npm install ../../worker-clients/javascript`. The path is from the worker folder (`./<path>` for a folder in it, which npm does not read as a GitHub repository), absolute on another Windows volume, and in quotes when it has a space or another shell character (double quotes on Windows). |
+| Field     | Type   | Description                                                                                                                                                                                                                                                                                                            |
+| --------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker`  | string | The container key.                                                                                                                                                                                                                                                                                                     |
+| `folder`  | string | The worker folder, from the folder of the compose file.                                                                                                                                                                                                                                                                |
+| `command` | string | The install of the library in the worker folder. See the table below. The path is from the worker folder (`./<path>` for a folder in it, which npm does not read as a GitHub repository), absolute on another Windows volume, and in quotes when it has a space or another shell character (double quotes on Windows). |
+
+| Target       | Worker `language`           | Manifest file    | `command`                                                                                    |
+| ------------ | --------------------------- | ---------------- | -------------------------------------------------------------------------------------------- |
+| `javascript` | `javascript` , `typescript` | `index.js`       | `npm install ../../worker-clients/javascript`                                                |
+| `rust`       | `rust`                      | `Cargo.toml`     | `cargo add --path ../../worker-clients/rust`                                                 |
+| `python`     | `python`                    | `pyproject.toml` | `pip install -e ../../worker-clients/python`                                                 |
+| `go`         | `go`                        | `go.mod`         | `go mod edit -require=worker-clients@v0.0.0 -replace=worker-clients=../../worker-clients/go` |
+
+For `go`, the whole `-replace=` argument is one word, in quotes when the path needs them. Run
+`go mod tidy` after it when `go.sum` has no line for the Go SDK at the version of the library.
 
 ## The add rules
 
@@ -61,12 +71,22 @@ writes a library; a second call waits for the first.
 | No `workers`, no worker file in the library | None.                                                                                                                                                                             | None. The call answers with a warning.     |
 | Each call                                   | The files of a container that left the compose file are removed, with a warning.                                                                                                  |                                            |
 
-- A worker file is a `<key>.js` or a `<key>.d.ts` of the library folder whose text starts with
-  `// iii:generated` (white space before it is allowed). A worker with one of its two files is in
-  the library: a call with no `workers` makes both files again. A `.js` or `.d.ts` file without that
-  line is not a worker file: the call leaves it as it is, the index does not export it, and the
-  result has a warning.
-- The call writes over or removes only files that start with `// iii:generated` (`package.json`: a
+- A worker file is a file of the library folder at a place of the table below whose text starts with
+  the header mark: `// iii:generated`, or `# iii:generated` in a `.py` or `.toml` file (white space
+  before it is allowed). A file at such a place without the mark is not a worker file: the call
+  leaves it as it is, the library does not use it, and the result has a warning.
+
+  | Target       | Worker files                                    | The worker of a file                    |
+  | ------------ | ----------------------------------------------- | --------------------------------------- |
+  | `javascript` | `<key>.js`, `<key>.d.ts`                        | The `<key>` of the file name.           |
+  | `rust`       | `src/*.rs` but `lib.rs` and `client.rs`         | The `worker: <key>` line of its header. |
+  | `python`     | `worker_clients/*.py` but `__init__` and client | The `worker: <key>` line of its header. |
+  | `go`         | `<folder>/*.go`, each folder but `client`       | The `worker: <key>` line of its header. |
+
+  A JavaScript worker with one of its two files is in the library: a call with no `workers` makes
+  both files again.
+
+- The call writes over or removes only files that start with the header mark (`package.json`: a
   `"//"` key whose value starts with `iii:generated`). Another file at one of those names fails with
   `FX_BAD_REQUEST`.
 - A name of `workers` twice is the same as once.
@@ -75,10 +95,13 @@ writes a library; a second call waits for the first.
   write, and nothing changes. An error of a write or a removal after the first write can leave a
   part of the update; a new call makes the rest.
 - The export names of the workers of the index must differ. The names of a worker file that the call
-  keeps are the names in that file on the disk.
-- The index imports both files of each worker. A worker that the call keeps must have its `<key>.js`
-  and its `<key>.d.ts`, each with `// iii:generated`; else the call fails with `FX_BAD_REQUEST`
-  before the first write. A call that names the worker makes both files again.
+  keeps are the names in that file on the disk. In Rust and Python, the modules of the workers must
+  differ as the compiler and a case-insensitive volume compare them (NFC in Rust, NFKC in Python,
+  then lower case); a kept module is the name of its file.
+- The JavaScript index imports both files of each worker. A worker that the call keeps must have its
+  `<key>.js` and its `<key>.d.ts`, each with `// iii:generated`; else the call fails with
+  `FX_BAD_REQUEST` before the first write. A call that names the worker makes both files again.
+- A Go folder with no file after a removal is removed.
 - A file that the call writes is not removed: on a case-insensitive volume, a key renamed from
   `state` to `State` writes `State.js` over `state.js`, and the call removes nothing.
 
@@ -165,12 +188,12 @@ A schema without `type` and with `properties` is an object; with `items`, an arr
 `description` of a schema is the comment of its type.
 
 A `$ref` expands again at each use. The schemas of one worker expand to at most 100000 types and 4
-MiB of property names, comments (the comment of a whole schema too), and literals; more fails with
-`FX_BAD_REQUEST` before the first write.
+MiB of property names, comments (the comment of a whole schema too), literals, and `$ref` texts
+(each `$ref` once); more fails with `FX_BAD_REQUEST` before the first write.
 
 ### The comment of a call
 
-Each call has a comment, in `<key>.js` and in `<key>.d.ts`:
+Each call has a comment, in each language (in `<key>.js` and in `<key>.d.ts` for JavaScript):
 
 ```text
 Store or write a value at a key in a state scope; it persists across sessions
@@ -190,9 +213,165 @@ grade: declared · idempotent (stated)
 
 The comment shows the items as the file has them: the generator does not sum effects.
 
+| Target       | Form of the comment                                                                                                                      |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `javascript` | A `/** */` block.                                                                                                                        |
+| `rust`       | `///` lines; the `effects:` and `grade:` lines are in a `text` code block.                                                               |
+| `python`     | The docstring of the method.                                                                                                             |
+| `go`         | `//` lines: the description as one paragraph, its lines with no indent; the `effects:` and `grade:` lines indented with a tab (a block). |
+
+A control character, a line separator (U+2028, U+2029), a byte order mark (U+FEFF), and a character
+that changes the direction of text (U+202A to U+202E, U+2066 to U+2069) of a comment is a space in
+Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is escaped.
+
+## The Rust library
+
+`worker-clients/rust/`, the crate `worker-clients` (lib `worker_clients`):
+
+| File            | What it has                                                                                                                                                                     |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Cargo.toml`    | The crate, version `0.0.0`, edition 2021, `publish = false`, `doctest = false`. Dependencies: `iii-sdk` (see [SDK version](#sdk-version)), `serde` with `derive`, `serde_json`. |
+| `src/lib.rs`    | A `pub mod` per module, `Result<T>`, `with_client(&client)`, and `Clients`.                                                                                                     |
+| `src/client.rs` | The client of a call: `iii_sdk::current_client()`, or the given client.                                                                                                         |
+| `src/<name>.rs` | The calls of one module, and their types. The header names the worker.                                                                                                          |
+
+| Item                                          | Kind     | Description                                                                                         |
+| --------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------- |
+| `worker_clients::<name>::<call>(input).await` | function | The call with the client of the code that runs now: `worker_clients::state::set(input).await`.      |
+| `worker_clients::with_client(&client)`        | function | `Clients`: the calls of each module with `client`: `with_client(&client).state().set(input).await`. |
+| `<name>::Calls<'a>`                           | struct   | The calls of a module with one client: a method per call, a method per nested module.               |
+| `worker_clients::Result<T>`                   | type     | `Result<T, iii_sdk::Error>`. A serde error of the input or the output is `iii_sdk::Error::Serde`.   |
+| `<name>::<Call>Input`, `<name>::<Call>Output` | type     | The request and the response of a call, in the module of the call: `state::SetInput`.               |
+
+| Function id                      | Call                                             | Types                                              |
+| -------------------------------- | ------------------------------------------------ | -------------------------------------------------- |
+| `state::set`                     | `worker_clients::state::set`                     | `state::SetInput`, `state::SetOutput`              |
+| `http::webhook-listener::status` | `worker_clients::http::webhook_listener::status` | `http::webhook_listener::StatusInput`, `...Output` |
+
+- Each `::` part is a Rust name: a run of characters that are not letters, digits, or `_` is `_`;
+  then lower case; `value` for no name; `_` before a first digit; `_` after a keyword (`type_`).
+- The first part is the module (a file); each other part but the last is a nested `pub mod`; the
+  last part is the call. A function id with one part fails with `FX_BAD_REQUEST`.
+- A name must be a Rust name (XID), and not a reserved word (`abstract`, `become`, `do`, `final`,
+  `gen`, `macro`, `override`, `priv`, `try`, `typeof`, `unsized`, `virtual`). A module cannot be
+  `client` or `with_client`, or a name that Windows does not give a file (`con`, `nul`, ...). A
+  module name out of ASCII has a `#[path]` attribute.
+- Two names of one module that are one name in NFC fail with `FX_BAD_REQUEST`.
+- The text is in the style of `rustfmt` (edition 2021): `rustfmt --check` gives nothing.
+
+## The Python library
+
+`worker-clients/python/`, the package `worker_clients`:
+
+| File                         | What it has                                                                                                                                                       |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pyproject.toml`             | The package `worker-clients`, version `0.0.0`, built by hatchling; `requires-python >=3.10`; `iii-sdk` and `typing-extensions` (see [SDK version](#sdk-version)). |
+| `worker_clients/__init__.py` | `from . import` each module, `with_client(client)`, `Clients`, and `Client`.                                                                                      |
+| `worker_clients/client.py`   | `Client`, and the client of a call: `iii.current_client()`, or the given client.                                                                                  |
+| `worker_clients/py.typed`    | The mark of a package with types (PEP 561).                                                                                                                       |
+| `worker_clients/<name>.py`   | The calls of one module, and their `TypedDict` types. The header names the worker.                                                                                |
+
+| Item                                        | Kind     | Description                                                                                                                     |
+| ------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `<name>.<call>(input)`                      | function | The call with the client of the code that runs now: `from worker_clients import state`, then `state.set(input)`.                |
+| `<name>.<call>_async(input)`                | function | The same call, awaited: `await state.set_async(input)`.                                                                         |
+| `with_client(client)`                       | function | `Clients`: the calls of each module with `client`: `with_client(client).state.set(input)`.                                      |
+| `<name>.Calls`                              | class    | The calls of a module with one client: a method per call, an attribute per nested name.                                         |
+| `Client`                                    | Protocol | `call(request: dict[str, Any]) -> Any` and `async call_async(...)`. The client of `iii-sdk` has it.                             |
+| `<name>.<Call>Input`, `<name>.<Call>Output` | type     | The request and the response of a call: `state.SetInput`. A nested name is in the type name: `http.WebhookListenerStatusInput`. |
+
+- Each `::` part is a Python name, as in Rust, with the keywords of Python. The first part is the
+  module (a file); each other part but the last is a namespace (`http.webhook_listener.status`).
+- The module name is in NFKC, as Python reads an import: `ｓｔａｔｅ::get` is in `state.py`, and the
+  call keeps the function id `ｓｔａｔｅ::get`.
+- A name must be a Python name (XID). A module cannot be `client` or `with_client`, or a name that
+  Windows does not give a file. Two modules of a worker that are one name in NFKC and lower case, or
+  two names of one namespace that are one name in NFKC, fail with `FX_BAD_REQUEST`, `<call>_async`
+  included: `set` and `set-async` are a clash.
+- The class of a namespace is its Pascal case name and `Calls` (`ABCalls` for `shop.a_b`). Two
+  namespaces with one class name (`shop.a_b` and `shop.a.b`) get a number: `ABCalls2`.
+- A module with a call named as a builtin of its types (`list`, `dict`, `str`, `int`, `float`,
+  `bool`) reads that builtin as `_<name>` (`from builtins import list as _list`).
+- A `TypedDict` is a class when each key is an ASCII Python name that is not a keyword, does not
+  start with `__`, and is not a name of its types; else it has the call form
+  `TypedDict("Name", {...})`.
+- `mypy --strict` passes on the package and on a consumer.
+
+## The Go library
+
+`worker-clients/go/`, the module `worker-clients`:
+
+| File                 | What it has                                                                                       |
+| -------------------- | ------------------------------------------------------------------------------------------------- |
+| `go.mod`             | The module, `go 1.21`, and `require` of the Go SDK (see [SDK version](#sdk-version)).             |
+| `client/client.go`   | `client.Call`: the call with the given client, or with `iii.CurrentClient(ctx)` when it is `nil`. |
+| `<key>/<package>.go` | The calls of one container, and their types: the package `<package>` in the folder `<key>`.       |
+
+| Item                                    | Kind     | Description                                                                            |
+| --------------------------------------- | -------- | -------------------------------------------------------------------------------------- |
+| `<package>.<Call>(ctx, input)`          | function | The call with the client of the code that runs now: `state.Set(ctx, input)`.           |
+| `<package>.With(client)`                | function | `Calls`: the calls of the package with `client`: `state.With(client).Set(ctx, input)`. |
+| `<package>.Calls`                       | struct   | A method per call.                                                                     |
+| `<package>.<Call>Input`, `<Call>Output` | type     | The request and the response of a call: `state.SetInput`.                              |
+
+| Container key | Function id                      | Import                    | Call                            |
+| ------------- | -------------------------------- | ------------------------- | ------------------------------- |
+| `state`       | `state::set`                     | `worker-clients/state`    | `state.Set`                     |
+| `iii-http`    | `http::webhook-listener::status` | `worker-clients/iii-http` | `iiihttp.WebhookListenerStatus` |
+
+- A package per container. The package name is the key in lower case, with each character that is
+  not a letter or a digit left out. It must start with a letter, and not be a Go keyword, `main`,
+  `internal`, `vendor`, or `testdata`. A key that ends with `.` or that Windows does not give a
+  folder fails with `FX_BAD_REQUEST`.
+- Two containers with one package name (`foo-bar` and `foobar`) fail with `FX_BAD_REQUEST`, a kept
+  package included.
+- The call name is the parts after the first, each in Pascal case, joined; for an id with one part,
+  that part. It must start with an upper case letter.
+- The names of a package (calls, `Calls`, `With`, and the types) must differ: `a::b-c::d` and
+  `a::b::c-d` are both `BCD`, a clash.
+- The text is in the style of `gofmt`: `gofmt -l` gives nothing. The header has
+  `// Code generated by fx::generate. DO NOT EDIT.` too.
+
+## Types of the Rust, Python, and Go libraries
+
+| JSON Schema                              | Rust                                 | Python                             | Go                                                               |
+| ---------------------------------------- | ------------------------------------ | ---------------------------------- | ---------------------------------------------------------------- |
+| No schema, `true`, `{}`, `false`         | `serde_json::Value`                  | `Any`                              | `any`                                                            |
+| `string`, `integer`, `number`, `boolean` | `String`, `i64`, `f64`, `bool`       | `str`, `int`, `float`, `bool`      | `string`, `int64`, `float64`, `bool`                             |
+| `null`                                   | `()`                                 | `None`                             | `any`                                                            |
+| A type or `null`                         | `Option<T>`                          | `T \| None`                        | `*T`, or `T` when it has `nil`                                   |
+| A union of other types                   | `serde_json::Value`                  | `A \| B`                           | `any`                                                            |
+| `const`, `enum` values of one base       | The base type                        | `Literal[...]` (a float: its base) | The base type                                                    |
+| `allOf` of objects                       | One struct with all the keys         | One `TypedDict`                    | One struct                                                       |
+| An object with `properties`              | A struct (serde, `rename` for a key) | A `TypedDict`                      | A struct (`json` tags)                                           |
+| A key out of `required`                  | `Option<T>`, left out when `None`    | `NotRequired[T]`                   | `omitempty`, a pointer for a value type                          |
+| An `array` or a map out of `required`    | `Option<T>`                          | `NotRequired[T]`                   | `*[]T`, `*map[string]T`: `nil` is left out, an empty one is sent |
+| An object with no `properties`           | `BTreeMap<String, T>`                | `dict[str, T]`                     | `map[string]T`                                                   |
+| `array`                                  | `Vec<T>`                             | `list[T]`                          | `[]T`                                                            |
+
+- An object is a named type, from its place: `SetInput`; the object at key `applied` of
+  `StatusOutput` is `StatusOutputApplied`; an array item adds `Item`, a map value `Value`. A name
+  that is taken has a number after it (`2`); a name longer than 120 characters is `<root>T<n>`.
+- A root that is not an object is an alias: `pub type GetOutput = Option<serde_json::Value>;`,
+  `GetOutput: TypeAlias = ...`, `type GetOutput = any`.
+- A field name is the key in snake case with ASCII letters and digits (Rust, `_` after a keyword),
+  or in Pascal case (Go, `X` before a name that does not start with an upper case letter); two keys
+  of one name get a number (`a_2`, `A2`). Python keeps the key.
+- Go: an object with a key that a `json` tag cannot name (a `,`, a `"`, an empty key) is
+  `map[string]any`.
+- The budget of 100000 types and 4 MiB of text per worker is the same as in JavaScript.
+
+## SDK version
+
+| Target   | The SDK of the library                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rust`   | The `iii-sdk` dependency of the Rust `path://` workers, in `[dependencies]` and in each `[target.<cfg>.dependencies]` (by key or by `package = "iii-sdk"`; a `workspace = true` entry is read from `[workspace.dependencies]` first, so `iii = { workspace = true }` can be the SDK): its `version`, `path`, `git`, `branch`, `tag`, `rev`, `registry`. A `path` is from the library folder. Two requirements, of two workers or of two tables of one worker, fail with `FX_BAD_REQUEST`: Cargo would build two copies of the SDK, and the library would find no client. No Rust worker with `iii-sdk`: the version of this iii. |
+| `go`     | The version of `github.com/iii-hq/iii/sdk/packages/go/iii` in the `require` of the `go.mod` of the Go `path://` workers. Two versions fail with `FX_BAD_REQUEST`. None: `v` and the version of this iii.                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `python` | `iii-sdk>=` the version of this iii, in PEP 440 (`0.28.0rc2`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+
 ## The header
 
-Each `.js` and `.d.ts` file starts with:
+Each file of the library starts with a header (`#` lines in `.py` and `.toml` files):
 
 ```text
 // iii:generated by fx::generate. Do not edit.
@@ -201,9 +380,10 @@ Each `.js` and `.d.ts` file starts with:
 
 A worker file has one `from` line: the path of its `interface.json` from the folder of the compose
 file, and the SHA-256 of its bytes. A control character or a JavaScript line separator (U+2028,
-U+2029) of the path is a space. The common files have no `from` line. `package.json` has
-`"//": "iii:generated by fx::generate. Do not edit."` as its first key. The scan of `fx::check`
-skips a file that starts with `// iii:generated`.
+U+2029) of the path is a space. In Rust, Python, and Go, a worker file has a `worker: <key>` line
+after it, and a Go file has `// Code generated by fx::generate. DO NOT EDIT.` last. The common files
+have no `from` line. `package.json` has `"//": "iii:generated by fx::generate. Do not edit."` as its
+first key. The scan of `fx::check` skips a file that starts with `// iii:generated`.
 
 ## Warnings
 
@@ -212,7 +392,10 @@ skips a file that starts with `// iii:generated`.
 | `<file> is older than the source of <key>`                                   | The `source` of a `path://` interface is not the files of its folder now.             |
 | `<key> has no interface.json now, in <folder>: its files stay as they were.` | A call with no `workers`, and a container with a worker file and no `interface.json`. |
 | `<key> left the compose file: its files leave the library.`                  | A worker file whose container is not in the compose file.                             |
-| `<file> has no iii:generated header`                                         | A `.js` or `.d.ts` file of the library folder that is not a worker file.              |
+| `<file> has no iii:generated header`                                         | A file at a place of a worker file that is not a worker file.                         |
+| `<file> names no worker in its header`                                       | A Rust, Python, or Go worker file with no `worker:` line: the call leaves it.         |
+| `<key>: <error> The Rust library does not read its iii-sdk.`                 | The `Cargo.toml` of a Rust `path://` worker does not read.                            |
+| `<key>: ... The Go library does not read its SDK.`                           | The `go.mod` of a Go `path://` worker does not read, or its version is not a version. |
 | `cannot compare <file> with the source of <key>`                             | The files of a `path://` worker folder do not read.                                   |
 | `<key>: <error>`                                                             | The `iii.worker.yaml` of a `path://` container does not read: no item in `installs`.  |
 | `<folder> has no worker file.`                                               | A call with no `workers` on a library with no worker file.                            |
@@ -223,29 +406,33 @@ skips a file that starts with `// iii:generated`.
 
 | Code                 | When                                                                                                                           |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `FX_BAD_REQUEST`     | `target` is empty, or it is not `javascript`.                                                                                  |
+| `FX_BAD_REQUEST`     | `target` is empty, or it is not `javascript`, `rust`, `python`, or `go`.                                                       |
 | `FX_BAD_REQUEST`     | No `file` and no compose file of the daemon; the `file` is not there or does not load.                                         |
 | `FX_BAD_REQUEST`     | A name of `workers` is empty or is not a container.                                                                            |
 | `FX_BAD_REQUEST`     | A container key cannot name a file: `index`, `client`, or a key out of `[A-Za-z0-9][A-Za-z0-9._-]*`.                           |
 | `FX_BAD_REQUEST`     | A named container has no `interface.json`; a `package://` container has no folder.                                             |
 | `FX_BAD_REQUEST`     | An `interface.json` is not a JSON object with a `functions` list.                                                              |
 | `FX_BAD_REQUEST`     | The first name of a function id is not a JavaScript name, or it is reserved.                                                   |
+| `FX_BAD_REQUEST`     | A name is not a name of the language, or it is reserved; a Rust or Python function id has one part; a Go call is not exported. |
+| `FX_BAD_REQUEST`     | A container has no Go package name, or two containers have one (see [The Go library](#the-go-library)).                        |
+| `FX_BAD_REQUEST`     | Two Rust or Go workers, or two tables of one Rust worker, take two SDK requirements.                                           |
 | `FX_BAD_REQUEST`     | A function id has more than 32 `::` parts.                                                                                     |
-| `FX_BAD_REQUEST`     | Two functions give one call name or one type name; two workers give one export name, a kept worker file included.              |
+| `FX_BAD_REQUEST`     | Two functions give one call name or one type name; two workers give one export name or module, a kept worker file included.    |
 | `FX_BAD_REQUEST`     | A worker that the call keeps has a missing file, or a file without `// iii:generated`.                                         |
 | `FX_BAD_REQUEST`     | The schemas of a worker expand to more than 100000 types or 4 MiB of text.                                                     |
-| `FX_BAD_REQUEST`     | A file at a library name does not start with `// iii:generated`.                                                               |
+| `FX_BAD_REQUEST`     | A file at a library name does not start with the header mark.                                                                  |
 | `FX_BAD_REQUEST`     | A file or a folder cannot be read, written, or removed.                                                                        |
-| `FX_GENERATE_FAILED` | A file that the call made does not parse (tree-sitter for `.js` and `.d.ts`, JSON for `package.json`). The call wrote nothing. |
+| `FX_GENERATE_FAILED` | A file that the call made does not parse (tree-sitter for `.js`, `.d.ts`, `.rs`, `.py`, `.go`; JSON; TOML). It wrote nothing.  |
 
 ## Limits
 
-| Limit                                        | Effect                                                                                                   |
-| -------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| One target: `javascript`                     | `rust`, `python`, and `go` fail with `FX_BAD_REQUEST`.                                                   |
-| A `package://` container needs its folder    | Run `iii compose build` first. Nothing is downloaded.                                                    |
-| No helpers for triggers or observers         | A library has calls only.                                                                                |
-| No check mode                                | A call writes the library. A mode that compares and writes nothing comes with the CI of a later release. |
-| Two workers with one first name of their ids | `FX_BAD_REQUEST`: the index exports each name once.                                                      |
-| 32 `::` parts per function id                | More fails with `FX_BAD_REQUEST`.                                                                        |
-| 100000 types and 4 MiB of text per worker    | A larger expansion of the schemas fails with `FX_BAD_REQUEST`.                                           |
+| Limit                                        | Effect                                                                                                            |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| A `package://` container needs its folder    | Run `iii compose build` first. Nothing is downloaded.                                                             |
+| No helpers for triggers or observers         | A library has calls only.                                                                                         |
+| No check mode                                | A call writes the library. A mode that compares and writes nothing comes with the CI of a later release.          |
+| Two workers with one first name of their ids | `FX_BAD_REQUEST` in JavaScript, Rust, and Python: one export or module of a name. Go has a package per container. |
+| Unions in Rust and Go                        | A union of two types that are not `null` is `serde_json::Value` or `any`.                                         |
+| `go.mod` and `py.typed` have no parse check  | The generator writes their parts from checked values.                                                             |
+| 32 `::` parts per function id                | More fails with `FX_BAD_REQUEST`.                                                                                 |
+| 100000 types and 4 MiB of text per worker    | A larger expansion of the schemas fails with `FX_BAD_REQUEST`.                                                    |
