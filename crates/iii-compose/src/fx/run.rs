@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
-use iii_fx_scan::{Call, Observer, START, Scan};
+use iii_fx_scan::{Call, Inferred, Observer, START, Scan};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -359,6 +359,9 @@ pub struct Plan {
     /// Warnings of the source of the target: a local path dependency, a file
     /// of the library older than the interface of a called worker.
     pub warnings: Vec<String>,
+    /// The `fn` definitions of JavaScript and TypeScript of the target whose
+    /// id is the name of the function: the run must register each id.
+    pub inferred: Vec<Inferred>,
 }
 
 impl Plan {
@@ -411,6 +414,7 @@ impl Plan {
             plan.observing = scan.observers.clone();
             plan.handlers = Some(scan.functions.clone());
             plan.laws = scan.laws.clone();
+            plan.inferred = scan.inferred.clone();
         }
         plan
     }
@@ -785,6 +789,34 @@ pub fn refused_text(name: &str) -> String {
 /// The check after the scan: the run, the list, and the interface. An ERROR
 /// does not stop the interface: it makes its function `unknown`. The refusal
 /// of a client names each function.
+/// A warning for each JavaScript `fn` definition whose inferred id the worker
+/// did not register: a build tool that renames the function (esbuild without
+/// `keepNames`, a minifier) changes the id at run time. A registered id that is
+/// the inferred one with a number after it (`orders::create2`) is named.
+fn renamed(inferred: &[Inferred], mine: &BTreeSet<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for definition in inferred.iter().filter(|d| !mine.contains(&d.id)) {
+        let numbered: Vec<&str> = mine
+            .iter()
+            .filter(|id| {
+                id.strip_prefix(definition.id.as_str())
+                    .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .map(String::as_str)
+            .collect();
+        let registered = if numbered.is_empty() {
+            String::new()
+        } else {
+            format!(" It registered {}.", numbered.join(", "))
+        };
+        out.push(format!(
+            "{}:{}: the worker did not register {}, the id that `fn` infers from the name of the function.{registered} A build tool can rename the function: set `function_id`, or keep the names (`keepNames` in esbuild).",
+            definition.file, definition.line, definition.id
+        ));
+    }
+    out
+}
+
 pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, RunError> {
     let run = run_cases(plan, driver).await?;
     let (list, mut errors, mut warnings) = build_list(plan, &run);
@@ -792,6 +824,7 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
         errors.push(Fault::all(refused_text(&plan.name)));
     }
     warnings.extend(plan.warnings.iter().cloned());
+    warnings.extend(renamed(&plan.inferred, &run.mine));
     let (owners, hosted) = if plan.has_source() {
         let owners = driver.registered().await?;
         let called = called(&list, &run.catalog, &plan.files, &owners);
@@ -820,6 +853,41 @@ mod tests {
             .as_obj()
             .cloned()
             .expect("an object")
+    }
+
+    #[test]
+    fn an_inferred_id_that_the_run_did_not_register_is_a_warning() {
+        let inferred = |line: usize, id: &str| Inferred {
+            file: "worker.ts".into(),
+            line,
+            id: id.into(),
+        };
+        let mine: BTreeSet<String> = [
+            "w::get",
+            "w::create2",
+            "w::create10",
+            "w::created",
+            "w::save",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let warnings = renamed(
+            &[
+                inferred(3, "w::get"),
+                inferred(7, "w::create"),
+                inferred(9, "w::save"),
+                inferred(12, "w::list"),
+            ],
+            &mine,
+        );
+        assert_eq!(
+            warnings,
+            [
+                "worker.ts:7: the worker did not register w::create, the id that `fn` infers from the name of the function. It registered w::create10, w::create2. A build tool can rename the function: set `function_id`, or keep the names (`keepNames` in esbuild).",
+                "worker.ts:12: the worker did not register w::list, the id that `fn` infers from the name of the function. A build tool can rename the function: set `function_id`, or keep the names (`keepNames` in esbuild).",
+            ]
+        );
     }
 
     #[test]

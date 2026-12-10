@@ -178,7 +178,7 @@ pub(crate) fn unquote(node: Option<N>) -> Option<String> {
 
 /// The object, dict or struct literal that a node is, through parentheses,
 /// `as`, `satisfies`, `!` and `&`. Or None.
-fn object_of(node: N) -> Option<N> {
+pub(crate) fn object_of(node: N) -> Option<N> {
     let mut node = node;
     loop {
         match node.kind() {

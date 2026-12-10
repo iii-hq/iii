@@ -13,13 +13,15 @@ use std::sync::LazyLock;
 use anyhow::{Result, anyhow};
 use regex::Regex;
 
-use super::{BindingsCache, Key, Lang, TypeDefinition, bound};
+use super::{BindingsCache, Id, Key, Lang, Site, TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, starts_lower, starts_upper, strip, text, unquote, within};
 use crate::value::{dict_set, effect_field, value_of};
 
 /// The crate of the library of `fx::generate`.
 const LIBRARY: &str = "worker_clients";
+/// The crate of the SDK, and its attribute macro of an `fn` definition.
+const SDK: [&str; 2] = ["iii_sdk", "function"];
 
 static GENERICS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<.*").expect("a valid regex"));
 
@@ -353,6 +355,47 @@ fn parts(node: Option<N>) -> Vec<String> {
     }
 }
 
+/// The full path of the attribute path `path` at `node`: the `use` of the
+/// innermost block or module around it that names its first part, else a
+/// `use iii_sdk::*` there for a bare name. A module sees the names of its
+/// parent only through `use super::*`.
+fn resolved(node: N, path: &[String]) -> Vec<String> {
+    let sdk = [SDK[0].to_string()];
+    let mut part = node.parent();
+    while let Some(scope) = part {
+        part = scope.parent();
+        let module = scope.kind() == "source_file"
+            || (scope.kind() == "declaration_list"
+                && scope.parent().is_some_and(|p| p.kind() == "mod_item"));
+        if !module && scope.kind() != "block" {
+            continue;
+        }
+        let mut names = HashMap::new();
+        let mut globs = Vec::new();
+        for child in scope.named() {
+            if child.kind() == "use_declaration"
+                && let Some(argument) = child.field("argument")
+            {
+                uses(argument, &[], &mut names, &mut globs);
+            }
+        }
+        // `use ::iii_sdk::function` is `use iii_sdk::function`.
+        for imported in names.values_mut().chain(globs.iter_mut()) {
+            imported.retain(|part| !part.is_empty());
+        }
+        if let Some(prefix) = names.get(&path[0]) {
+            return joined(prefix, path[1..].iter().cloned());
+        }
+        if path.len() == 1 && globs.iter().any(|glob| glob[..] == sdk[..]) {
+            return joined(&sdk, path.iter().cloned());
+        }
+        if module && !globs.iter().any(|glob| glob[..] == ["super".to_string()]) {
+            break;
+        }
+    }
+    path.to_vec()
+}
+
 fn joined(prefix: &[String], rest: impl IntoIterator<Item = String>) -> Vec<String> {
     prefix.iter().cloned().chain(rest).collect()
 }
@@ -495,6 +538,68 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         {
             out.push((node, id));
         }
+    }
+    out
+}
+
+/// Each `fn` definition: a function item with the attribute macro `function` of the SDK:
+///
+/// ```text
+/// #[iii_sdk::function(description = "x")]       async fn create(..)
+/// use iii_sdk::function;   #[function(function_id = "orders::create")]
+/// use iii_sdk::{function as define};   #[define]; use iii_sdk::*;   #[function]
+/// ```
+///
+/// The id is `function_id = ..`, else the name of the function.
+pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
+    let sdk = SDK.map(str::to_string);
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "attribute_item" {
+            continue;
+        }
+        let Some(attribute) = node.named().into_iter().find(|n| n.kind() == "attribute") else {
+            continue;
+        };
+        let mut path = parts(attribute.named().first().copied());
+        // `::iii_sdk::function` names the crate: a `use` does not change it.
+        let rooted = path.first().is_some_and(String::is_empty);
+        path.retain(|part| !part.is_empty());
+        let full = if rooted || path.is_empty() {
+            path
+        } else {
+            resolved(node, &path)
+        };
+        if full != sdk {
+            continue;
+        }
+        // The item of the attribute: the function after it and its other attributes.
+        let mut item = node.next_sibling();
+        while let Some(next) =
+            item.filter(|n| n.is(&["attribute_item", "line_comment", "block_comment"]))
+        {
+            item = next.next_sibling();
+        }
+        let Some(handler) = item.filter(|n| n.kind() == "function_item") else {
+            continue;
+        };
+        // `function_id = <value>` in the arguments of the attribute.
+        let tokens = attribute
+            .field("arguments")
+            .map(|args| args.children())
+            .unwrap_or_default();
+        let written = tokens.windows(3).find_map(|three| {
+            (three[0].text() == "function_id" && three[1].text() == "=").then_some(three[2])
+        });
+        let id = match written {
+            Some(value) => Id::Written(value),
+            None => Id::Inferred(text(handler.field("name"))),
+        };
+        out.push(Site {
+            call: node,
+            id,
+            handler,
+        });
     }
     out
 }

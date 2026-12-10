@@ -15,11 +15,11 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 
-use crate::lang::{BindingsCache, Key, Lang};
+use crate::lang::{BindingsCache, Id, Key, Lang, Site};
 use crate::source::{Source, sources};
 use crate::tree::{N, keyed, last_part, squeeze, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
-use crate::{Bindings, Call, Observer, START, Scan, Type};
+use crate::{Bindings, Call, Inferred, Observer, START, Scan, Type};
 
 // A private function is one that only its worker can call. Python's `\s` also has U+001C to U+001F.
 static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
@@ -261,7 +261,25 @@ impl<'a> Scanner<'a> {
     }
 }
 
-pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
+/// The id that `fn` infers: `<worker>::<handler>`, each part `[A-Za-z0-9_-]+`, as
+/// the SDKs take it. None with no worker name, or a part out of that pattern
+/// (`a.b`, `a::b`, `café`): the SDK refuses the definition without `function_id`.
+fn inferred(worker: Option<&str>, handler: &str) -> Option<String> {
+    let part = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    let worker = worker.filter(|worker| part(worker))?;
+    part(handler).then(|| format!("{worker}::{handler}"))
+}
+
+pub(crate) fn scan(
+    folder: &Path,
+    bindings: Option<&Bindings>,
+    worker: Option<&str>,
+) -> Result<Scan> {
     let files = sources(folder)?;
     if files.is_empty() {
         return Ok(Scan::default());
@@ -293,16 +311,34 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
     // function is one that only its worker can call; other workers observe it.
     let mut private = BTreeSet::new();
     let mut registrations: Vec<(usize, N, Option<String>)> = Vec::new();
+    let mut inferred_ids = Vec::new();
     for (file, &root) in s.roots.iter().enumerate() {
-        for (call, expression, handler) in s.langs[file].registrations(root) {
+        for Site {
+            call,
+            id: id_of,
+            handler,
+        } in s.langs[file].registrations(root)
+        {
             // A registration in a Rust `mod tests` is not one of the worker.
             if in_tests(call) {
                 continue;
             }
-            let (mut function_id, _) = s.resolve(file, Some(expression));
+            let mut function_id = match &id_of {
+                Id::Written(expression) => s.resolve(file, Some(*expression)).0,
+                Id::Inferred(name) => inferred(worker, name),
+                Id::Unknown => None,
+            };
             if let Some(id) = function_id.clone().filter(|id| !id.is_empty()) {
+                // A build tool can rename a JavaScript function: the check compares the id with the run.
+                if matches!(id_of, Id::Inferred(_)) && s.langs[file] == Lang::JavaScript {
+                    inferred_ids.push(Inferred {
+                        file: s.name(file).to_string(),
+                        line: call.first_line(),
+                        id: id.clone(),
+                    });
+                }
                 s.handlers.entry(id).or_default().push((file, handler));
-            } else {
+            } else if let Id::Written(expression) = id_of {
                 // A registration helper: the id and the handler come from its callers.
                 let mut ids = BTreeSet::new();
                 let mut all_known = true;
@@ -626,5 +662,6 @@ pub(crate) fn scan(folder: &Path, bindings: Option<&Bindings>) -> Result<Scan> {
         observers,
         private,
         laws,
+        inferred: inferred_ids,
     })
 }

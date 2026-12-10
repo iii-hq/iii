@@ -1,0 +1,4 @@
+name: notes
+language: rust
+deploy: binary
+bin: notes

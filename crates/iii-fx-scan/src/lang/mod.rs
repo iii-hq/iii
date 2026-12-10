@@ -20,7 +20,7 @@ use std::rc::Rc;
 use anyhow::Result;
 
 use crate::Bindings;
-use crate::tree::{N, text};
+use crate::tree::{N, object_of, strip_chars, text};
 use crate::value::{Dict, Value};
 
 /// A parameter of a function, as a caller fills it.
@@ -57,6 +57,27 @@ pub(crate) enum Key {
 
 /// A thing that the types name: (name, kind, fields, values).
 pub(crate) type TypeDefinition = (String, String, Dict, Vec<Option<Value>>);
+
+/// How a function site gives its id.
+#[derive(Clone)]
+pub(crate) enum Id<'a> {
+    /// The id expression of a registration, or the `function_id` of an `fn` definition.
+    Written(N<'a>),
+    /// An `fn` definition without `function_id`: the name of its handler.
+    Inferred(String),
+    /// An `fn` definition whose id the scan cannot know: an anonymous handler,
+    /// or options that are not a literal.
+    Unknown,
+}
+
+/// A function site: a registration call, or an `fn` definition.
+pub(crate) struct Site<'a> {
+    /// The call, or the decorator or the attribute of the definition.
+    pub(crate) call: N<'a>,
+    pub(crate) id: Id<'a>,
+    /// The handler: where the reach of the function starts.
+    pub(crate) handler: N<'a>,
+}
 
 /// The names that a Rust function binds, by (file, start, end) of the function: one cache for each scan.
 pub(crate) type BindingsCache = RefCell<HashMap<(usize, usize, usize), Rc<HashSet<String>>>>;
@@ -209,8 +230,8 @@ impl Lang {
             .collect()
     }
 
-    /// (registration call, id expression, handler node) for each registration.
-    pub(crate) fn registrations<'a>(self, root: N<'a>) -> Vec<(N<'a>, N<'a>, N<'a>)> {
+    /// Each registration call, then each `fn` definition.
+    pub(crate) fn registrations<'a>(self, root: N<'a>) -> Vec<Site<'a>> {
         let mut out = Vec::new();
         for node in root.walk() {
             let found = match self {
@@ -270,9 +291,19 @@ impl Lang {
                 }
             };
             if let Some((id, handler)) = found {
-                out.push((node, id, handler));
+                out.push(Site {
+                    call: node,
+                    id: Id::Written(id),
+                    handler,
+                });
             }
         }
+        out.extend(match self {
+            Lang::JavaScript => javascript::fn_sites(root),
+            Lang::Python => python::fn_sites(root),
+            Lang::Go => go::fn_sites(root),
+            Lang::Rust => rust::fn_sites(root),
+        });
         out
     }
 
@@ -318,6 +349,70 @@ impl Lang {
             Lang::Rust => rust::binding_calls(root, bindings),
         }
     }
+}
+
+/// The id of an `fn` definition from its options, `key` being the key of the id
+/// (`function_id`, `FunctionID`): its value, else the name of the handler. The
+/// fields are read in order, as the object is built: the last one that can
+/// set the key gives the id. The options can hold the key when they are not a
+/// literal, or when a field spreads another value (`{ ...base }`), has a
+/// computed key (`[k]: v`) or an escape in its key, or is a method or an
+/// accessor of the key: then the id is not known, as with no name.
+fn fn_id<'a>(options: Option<N<'a>>, key: &str, name: Option<String>) -> Id<'a> {
+    let inferred = || name.clone().map_or(Id::Unknown, Id::Inferred);
+    let Some(options) = options else {
+        return inferred();
+    };
+    let Some(object) = object_of(options) else {
+        return Id::Unknown;
+    };
+    let fields = match object.field("body") {
+        Some(body) if object.kind() == "composite_literal" => body.named(),
+        _ => object.named(),
+    };
+    // A key names `key`, or another key; None when the scan cannot tell: a
+    // computed key, an escape in the name.
+    let names_key = |name: N| {
+        let written = name.text();
+        let unknown = name.kind() == "computed_property_name" || written.contains('\\');
+        (!unknown).then(|| strip_chars(&written, &['\'', '"']) == key)
+    };
+    let mut id = None;
+    for field in fields {
+        match field.kind() {
+            "spread_element" => id = Some(Id::Unknown),
+            // `{ function_id }`: the value of the name `function_id`.
+            "shorthand_property_identifier" => match names_key(field) {
+                Some(true) => id = Some(Id::Written(field)),
+                Some(false) => {}
+                None => id = Some(Id::Unknown),
+            },
+            // A method or an accessor named `function_id` computes its value.
+            "method_definition" if field.field("name").and_then(names_key) != Some(false) => {
+                id = Some(Id::Unknown);
+            }
+            "pair" | "keyed_element" => {
+                let parts = field.named_without(&["comment"]);
+                let [name, value] = parts[..] else {
+                    continue;
+                };
+                match names_key(name) {
+                    Some(true) => {
+                        // Go `FunctionID: "x"` is a literal element around the value.
+                        let value = match value.named().first() {
+                            Some(&inner) if value.kind() == "literal_element" => inner,
+                            _ => value,
+                        };
+                        id = Some(Id::Written(value));
+                    }
+                    Some(false) => {}
+                    None => id = Some(Id::Unknown),
+                }
+            }
+            _ => {}
+        }
+    }
+    id.unwrap_or_else(inferred)
 }
 
 /// The id of the names `path`, when the path is there.
