@@ -1292,6 +1292,14 @@ pub(crate) fn layer_own_vm_env(
     }
     let compose_file = crate::spawn::canonical_compose_file(&file.path);
     let compose_dir = compose_file.parent().unwrap_or(Path::new("."));
+    // `iii call` reads the mounts of the library again. A VM that cannot have the library fails
+    // here, before its build, with what to do.
+    vm_call::library_mounts(compose_dir, Path::new(&source.1), key).map_err(|message| {
+        ComposeError::SpawnFailed {
+            container: key.to_string(),
+            message,
+        }
+    })?;
     let state_key = state_key(state_dir, key);
     user_env.extend([
         (
@@ -4159,6 +4167,39 @@ pub(crate) mod tests {
         layer_package_env(&file, "plain", &mut env).unwrap();
         assert!(env.is_empty(), "{env:?}");
         assert!(host_only(vm_call::PACKAGE_KIND_ENV));
+    }
+
+    /// A VM that cannot have the library of the project fails as its variables are laid, before
+    /// its build, and the error says what to do.
+    #[cfg(unix)]
+    #[test]
+    fn a_vm_with_no_place_for_the_library_fails_before_its_build() {
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("iii.worker.yaml"), VM_MANIFEST).unwrap();
+        std::fs::create_dir_all(top.path().join("outside/javascript")).unwrap();
+        std::os::unix::fs::symlink("../outside", dir.join("worker-clients")).unwrap();
+        let file = parse(
+            &dir,
+            "containers:\n  sb: {worker: package://sandbox-libkrun, version: 0.5.0}\n  api:\n    worker: path://.\n    start_after: [sb]\n    scripts: {build: iii call sandbox::build worker=api, run: iii call sandbox::start worker=api}\n",
+        );
+        let mut env = file.containers["api"].resolve_user_env("api").unwrap();
+        let error = layer_own_vm_env(&file, "api", "p", Path::new("/state"), "orders", &mut env)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "`worker-clients` links to `../outside`, which the copy of the folder of `api` at \
+                 /workspace does not have"
+            ),
+            "{error}"
+        );
+        // A real folder: the copy has it.
+        std::fs::remove_file(dir.join("worker-clients")).unwrap();
+        std::fs::create_dir_all(dir.join("worker-clients/javascript")).unwrap();
+        let mut env = file.containers["api"].resolve_user_env("api").unwrap();
+        layer_own_vm_env(&file, "api", "p", Path::new("/state"), "orders", &mut env).unwrap();
     }
 
     /// A variable's name is forwarded whole: one holding a comma names no other variable, so a
