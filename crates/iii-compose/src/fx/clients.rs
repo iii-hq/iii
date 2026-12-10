@@ -24,8 +24,9 @@ use super::generate::text::MARK;
 use super::json::{Json, Obj};
 use super::source::relative;
 use super::target::INTERFACE_FILE;
+use super::vm::WORK;
 use crate::config::ComposeFile;
-use crate::vm_call::WORKER_CLIENTS_DIR;
+use crate::vm_call::{WORKER_CLIENTS_DIR, WORKER_CLIENTS_GUEST_PATH};
 
 /// The manifests that a package of the library has, one per language.
 const MANIFESTS: [&str; 4] = ["package.json", "Cargo.toml", "pyproject.toml", "go.mod"];
@@ -198,8 +199,37 @@ pub fn stale(library: &Library, target: &str, called: &BTreeSet<&str>) -> Vec<St
         .collect()
 }
 
-/// The files of the library for a VM: each file, and its name under
-/// `/worker-clients`. The names of [`super::build::source_files`] stay out.
+/// Where the VM of a worker has the library: the place that the worker
+/// folder `worker` has to `<base>/worker-clients` on the host (a folder or a
+/// link), from `/work`. `/work/..` is `/`, so a worker in `workers/<w>` or
+/// deeper has `/worker-clients`, and a worker in the compose folder
+/// `/work/worker-clients`. With no relative path (another drive): `/worker-clients`.
+pub fn guest_place(library: &Library, worker: &Path) -> String {
+    let path = relative(worker, &library.base.join(WORKER_CLIENTS_DIR));
+    if Path::new(&path).is_absolute() || Path::new(&path).has_root() {
+        return WORKER_CLIENTS_GUEST_PATH.to_string();
+    }
+    let mut parts: Vec<&str> = WORK.split('/').filter(|part| !part.is_empty()).collect();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// Whether a file of a worker folder is a file of the library: the VM gets
+/// it with the library, read-only, not with the files of the worker.
+pub fn holds(library: &Library, file: &Path) -> bool {
+    file.starts_with(library.base.join(WORKER_CLIENTS_DIR)) || file.starts_with(&library.folder)
+}
+
+/// The files of the library for a VM: each file, and its name under the
+/// place of the library. The names of [`super::build::source_files`] stay out.
 pub fn files(library: &Library) -> std::io::Result<Vec<(PathBuf, String)>> {
     Ok(super::build::source_files(&library.folder)?
         .into_iter()
@@ -485,6 +515,42 @@ mod tests {
         for mine in ["mine", "mine2", "mine3", "none"] {
             assert!(!generated_package(&tree.path(mine)), "{mine}");
         }
+    }
+
+    /// A VM has the library at its place from the worker folder on the host,
+    /// from `/work`: a link keeps its name, and the files of its target are
+    /// the library's too.
+    #[cfg(unix)]
+    #[test]
+    fn a_vm_has_the_library_at_its_place_from_the_worker() {
+        let tree = project();
+        let library = library_of(&tree.compose()).expect("a library");
+        let place = |library: &Library, worker: &str| guest_place(library, &tree.path(worker));
+        assert_eq!(place(&library, "workers/state"), "/worker-clients");
+        assert_eq!(place(&library, "state"), "/worker-clients");
+        assert_eq!(place(&library, "a/b/c"), "/worker-clients");
+        assert_eq!(place(&library, "."), "/work/worker-clients");
+        assert!(holds(
+            &library,
+            &tree.path("worker-clients/javascript/state.js")
+        ));
+        assert!(!holds(&library, &tree.path("workers/state/main.rs")));
+
+        fs::create_dir_all(tree.path("shared")).expect("mkdir");
+        fs::rename(tree.path("worker-clients"), tree.path("shared/clients")).expect("move");
+        std::os::unix::fs::symlink("shared/clients", tree.path("worker-clients")).expect("a link");
+        let library = library_of(&tree.compose()).expect("a library");
+        assert_eq!(library.folder, tree.path("shared/clients"));
+        assert_eq!(place(&library, "."), "/work/worker-clients");
+        assert_eq!(place(&library, "workers/state"), "/worker-clients");
+        assert!(holds(
+            &library,
+            &tree.path("shared/clients/javascript/state.js")
+        ));
+        assert!(holds(
+            &library,
+            &tree.path("worker-clients/javascript/state.js")
+        ));
     }
 
     #[test]

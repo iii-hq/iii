@@ -10,7 +10,8 @@
 //! ```text
 //! create    sandbox::create {image, network: true, memory_mb}, 3 tries
 //! upload    one tar.gz (sandbox::fs::write, a stream), then tar -xzf in /work;
-//!           the library worker-clients the same way, at /worker-clients, read-only
+//!           the library worker-clients the same way, read-only, at its place from
+//!           the worker folder: /worker-clients, or /work/worker-clients at the compose folder
 //! disk      scan.sh in /run/.iii-fx: a listing of the disk, against the last one
 //! install   policy allow; the install command, run with nohup and polled
 //! start     policy observe (the engine's port open); nohup <start> > worker.log
@@ -41,7 +42,6 @@ use super::error::FxError;
 use super::mocks::FileMock;
 use super::run::FileChange;
 use super::stack::{Flows, NetworkReader, Stack, flows_of};
-use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
 
 /// The folder of the check in the VM. The disk listing skips it.
 pub const STATE: &str = "/run/.iii-fx";
@@ -343,15 +343,21 @@ impl Vm {
         Ok(())
     }
 
-    /// Puts the library `worker-clients` of the project at `/worker-clients`,
-    /// so a path from the worker folder (`../../worker-clients/javascript`)
+    /// Puts the library `worker-clients` of the project at `place` (see
+    /// [`super::clients::guest_place`]), so a path from the worker folder
+    /// (`../../worker-clients/javascript`, `./worker-clients/javascript`)
     /// reads the same files from `/work` as on the host. See [`library_script`].
-    pub async fn upload_library(&self, stack: &Stack, archive: Vec<u8>) -> Result<(), FxError> {
+    pub async fn upload_library(
+        &self,
+        stack: &Stack,
+        archive: Vec<u8>,
+        place: &str,
+    ) -> Result<(), FxError> {
         let staged = format!("{STATE}/worker-clients.tar.gz");
         self.write(stack, &staged, Content::Bytes(archive)).await?;
         self.must(
             stack,
-            &library_script(&staged),
+            &library_script(&staged, place),
             "the upload of worker-clients",
         )
         .await
@@ -749,12 +755,13 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// Unpacks the library archive `staged` at `/worker-clients` and makes it
-/// read-only: no write bit, then a read-only bind mount. `sandbox::fs::write`
-/// has no read-only mode, so the guest does it; a guest with no `mount` keeps
-/// only the mode, which root can still write through.
-pub fn library_script(staged: &str) -> String {
-    let guest = quote(WORKER_CLIENTS_GUEST_PATH);
+/// Unpacks the library archive `staged` at `place` and makes it read-only:
+/// no write bit, then a read-only bind mount. `sandbox::fs::write` has no
+/// read-only mode, so the guest does it. The mount is best effort: when
+/// `mount` is not there or fails, the folder keeps only the mode, which root
+/// can still write through.
+pub fn library_script(staged: &str, place: &str) -> String {
+    let guest = quote(place);
     format!(
         "mkdir -p {guest} && tar -xzf {staged} -C {guest} && rm {staged} && chmod -R a-w {guest} && \
          {{ {{ mount --bind {guest} {guest} && mount -o remount,bind,ro {guest}; }} 2>/dev/null || true; }}",
@@ -928,10 +935,8 @@ mod tests {
             )
             .expect("write");
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-            let script = library_script(&staged.display().to_string()).replace(
-                &quote(WORKER_CLIENTS_GUEST_PATH),
-                &quote(&guest.display().to_string()),
-            );
+            let script =
+                library_script(&staged.display().to_string(), &guest.display().to_string());
             let path = format!(
                 "{}:{}",
                 bin.display(),

@@ -42,6 +42,7 @@ use super::stack::{
 };
 use super::target::{self, BINARY_IMAGE, Member, Run, Target};
 use super::vm::{Measure, STATE, Vm, archive};
+use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
 
 /// The env var with the `HOME` of the adapter: where it keeps its images.
 /// Default: the daemon's own.
@@ -232,7 +233,7 @@ async fn check_in(
                 if is_target {
                     coverage = built.coverage.clone();
                 }
-                Worker::built(member, &built)
+                Worker::built(member, &built, target.library.as_ref())
             }
         };
         workers.push(worker);
@@ -353,6 +354,8 @@ struct Worker {
     image: &'static str,
     /// Each file and its name in `/work`.
     files: Vec<(PathBuf, String)>,
+    /// Where its VM has the library (see [`clients::guest_place`]).
+    library: String,
     install: String,
     start: String,
     environment: IndexMap<String, String>,
@@ -368,6 +371,7 @@ impl Worker {
             name: member.name.clone(),
             image: BINARY_IMAGE,
             files: vec![(binary.to_path_buf(), name.clone())],
+            library: WORKER_CLIENTS_GUEST_PATH.to_string(),
             install: String::new(),
             start: format!("./{name}"),
             environment: member.environment.clone(),
@@ -375,10 +379,13 @@ impl Worker {
         }
     }
 
-    fn built(member: &Member, built: &build::Built) -> Worker {
+    /// A built worker. A file of the library in its folder (a worker in the
+    /// compose folder) is not its own: the VM gets it with the library.
+    fn built(member: &Member, built: &build::Built, library: Option<&Library>) -> Worker {
         let mut files: Vec<(PathBuf, String)> = built
             .files
             .iter()
+            .filter(|file| !library.is_some_and(|library| clients::holds(library, file)))
             .map(|file| {
                 let name = file.strip_prefix(&built.root).unwrap_or(file);
                 (file.clone(), name.to_string_lossy().into_owned())
@@ -393,10 +400,15 @@ impl Worker {
             Run::Build { start, .. } | Run::Binary { start, .. } => (String::new(), start.clone()),
             Run::Package { .. } => (String::new(), String::new()),
         };
+        let library = match (library, &member.folder) {
+            (Some(library), Some(folder)) => clients::guest_place(library, folder),
+            _ => WORKER_CLIENTS_GUEST_PATH.to_string(),
+        };
         Worker {
             name: member.name.clone(),
             image: member.run.image(),
             files,
+            library,
             install,
             start,
             environment: member.environment.clone(),
@@ -502,12 +514,13 @@ impl Live {
             Some(library) => Some(library_archive(library.clone()).await?),
             None => None,
         };
-        futures::future::try_join_all(self.vms.iter_mut().zip(archives).map(|(vm, bytes)| {
+        let uploads = self.vms.iter_mut().zip(archives).zip(&self.workers);
+        futures::future::try_join_all(uploads.map(|((vm, bytes), worker)| {
             let library = library.clone();
             async move {
                 vm.upload(stack, bytes).await?;
                 if let Some(library) = library {
-                    vm.upload_library(stack, library).await?;
+                    vm.upload_library(stack, library, &worker.library).await?;
                 }
                 Ok::<_, FxError>(())
             }
@@ -982,6 +995,90 @@ mod tests {
         }
         let dir = scratch.dir().to_path_buf();
         (scratch, dir)
+    }
+
+    /// A worker in the compose folder, with the library as a folder or as a
+    /// link: its upload has no file of the library, and its VM has the
+    /// library at `/work/worker-clients`, where `./worker-clients/javascript`
+    /// reads it. A worker in `workers/<w>` has it at `/worker-clients`.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_in_the_compose_folder_has_the_library_at_its_place() {
+        for link in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let root = std::fs::canonicalize(dir.path()).expect("canonical");
+            let write = |path: &str, text: &str| {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+                std::fs::write(path, text).expect("write");
+            };
+            write(
+                "worker-compose.yaml",
+                "containers:\n  web:\n    worker: path://.\n  \
+                 other:\n    worker: path://./workers/other\n",
+            );
+            let source = "language: javascript\nscripts:\n  start: node w.js\n";
+            write("iii.worker.yaml", &format!("name: web\n{source}"));
+            write("w.js", "");
+            write(
+                "cases.json",
+                r#"{"cases": [{"function": "web::get", "payload": {}}]}"#,
+            );
+            write(
+                "workers/other/iii.worker.yaml",
+                &format!("name: other\n{source}"),
+            );
+            write("workers/other/w.js", "");
+            write(
+                "workers/other/cases.json",
+                r#"{"cases": [{"function": "other::get", "payload": {}}]}"#,
+            );
+            let folder = if link {
+                "shared/clients"
+            } else {
+                "worker-clients"
+            };
+            write(&format!("{folder}/javascript/package.json"), "{}");
+            if link {
+                std::os::unix::fs::symlink("shared/clients", root.join("worker-clients"))
+                    .expect("a link");
+            }
+            let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
+            let worker = |path: &str| {
+                let checked = target::read_target(path, &root, Some(&compose)).expect("target");
+                let member = checked.target();
+                let folder = member.folder.clone().expect("a folder");
+                let built = build::Built {
+                    kind: build::Kind::Source,
+                    files: build::source_files(&folder).expect("files"),
+                    root: folder,
+                    binary: None,
+                    coverage: None,
+                    log: root.join("build.log"),
+                };
+                assert!(checked.library.is_some(), "the library of the project");
+                Worker::built(member, &built, checked.library.as_ref())
+            };
+            let web = worker(".");
+            let names: Vec<&str> = web.files.iter().map(|(_, name)| name.as_str()).collect();
+            assert_eq!(
+                names,
+                [
+                    "iii.worker.yaml",
+                    "w.js",
+                    "worker-compose.yaml",
+                    "workers/other/iii.worker.yaml",
+                    "workers/other/w.js"
+                ],
+                "link: {link}"
+            );
+            assert_eq!(web.library, "/work/worker-clients", "link: {link}");
+            assert_eq!(
+                worker("workers/other").library,
+                "/worker-clients",
+                "link: {link}"
+            );
+        }
     }
 
     #[test]
