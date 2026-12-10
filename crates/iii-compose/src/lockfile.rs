@@ -890,6 +890,16 @@ fn validate(path: &Path, lock: &ComposeLock) -> Result<()> {
                 "container '{container}' has an unsafe resolved canonical package name"
             )));
         }
+        if entry
+            .resolved
+            .author
+            .as_deref()
+            .is_some_and(|author| !crate::fx::trust::is_author_handle(author))
+        {
+            return Err(invalid(format!(
+                "container '{container}' has an author that is not a registry author handle"
+            )));
+        }
         if !crate::registry::is_path_safe(&entry.resolved.version) {
             return Err(invalid(format!(
                 "container '{container}' has an unsafe resolved version"
@@ -995,6 +1005,7 @@ mod tests {
                         name: "state".to_string(),
                         alias_of: None,
                         registry: crate::registry::DEFAULT_REGISTRY.to_string(),
+                        author: None,
                         version: "0.22.8".to_string(),
                         kind: "binary".to_string(),
                         artifacts: BTreeMap::from([(
@@ -2328,5 +2339,135 @@ mod tests {
         assert_eq!(entry.resolved, package);
         // `up --frozen` and `iii cloud deploy` read it back as the declaration's own lock.
         assert!(frozen_lock(&compose).is_ok());
+    }
+
+    /// iii fx: a lock entry keeps its package's author as a handle, and has no key without one.
+    /// A handle that is not one is refused, as every other untrusted lock field.
+    #[test]
+    fn a_lock_round_trips_with_and_without_an_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.lock");
+        let without = lock();
+        let mut with = lock();
+        with.containers.get_mut("state").unwrap().resolved.author = Some("iii".to_string());
+        for (lock, author_line) in [(without, false), (with, true)] {
+            validate(&path, &lock).unwrap();
+            let text = serde_yaml::to_string(&lock).unwrap();
+            assert_eq!(
+                text.contains("\n      author: iii\n"),
+                author_line,
+                "{text}"
+            );
+            assert_eq!(text.contains("author"), author_line, "{text}");
+            write_atomically(&path, &text).unwrap();
+            assert_eq!(load(&path).unwrap(), Some(lock));
+        }
+        for bad in ["Acme", "", "-iii", "a/b"] {
+            let mut lock = lock();
+            lock.containers.get_mut("state").unwrap().resolved.author = Some(bad.to_string());
+            assert!(
+                matches!(
+                    validate(&path, &lock),
+                    Err(ComposeError::InvalidLock { .. })
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A lock written before iii fx has no author: it still reads, and `--frozen` still starts
+    /// from it. The author is missing, not out of date: only `compose::update` records it.
+    #[tokio::test]
+    async fn a_lock_without_an_author_still_starts_frozen() {
+        let dir = tempfile::tempdir().unwrap();
+        let compose_path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &compose_path,
+            "containers:\n  state:\n    worker: package://api.workers.iii.dev/state\n    version: next\n",
+        )
+        .unwrap();
+        let before = serde_yaml::to_string(&lock()).unwrap();
+        assert!(!before.contains("author"), "{before}");
+        write_atomically(&lock_path(&compose_path), &before).unwrap();
+        let mut compose = ComposeFile::load(&compose_path).unwrap();
+
+        preflight_frozen(&compose).unwrap();
+        attach(&mut compose).unwrap();
+        let attached = compose.containers["state"]
+            .resolved_package
+            .as_ref()
+            .unwrap();
+        assert_eq!(attached.author, None);
+        assert_eq!(
+            crate::fx::trust::ceiling(&compose.containers["state"], &compose.fx.trusted_authors),
+            crate::fx::trust::Ceiling::SelfDeclared
+        );
+        assert!(crate::fx::trust::unrecorded_author(
+            &compose.containers["state"]
+        ));
+        assert_eq!(
+            std::fs::read_to_string(lock_path(&compose_path)).unwrap(),
+            before
+        );
+    }
+
+    /// The author `/resolve` names reaches the lock written for a package of the default
+    /// registry, and only there: another registry's author is never written.
+    #[tokio::test]
+    async fn a_resolved_author_is_locked_for_the_default_registry_only() {
+        let server = MockServer::start().await;
+        for name in ["state", "tool"] {
+            Mock::given(matchers::method("POST"))
+                .and(matchers::path("/resolve"))
+                .and(matchers::body_partial_json(
+                    serde_json::json!({ "worker": name }),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "graph": [{
+                        "name": name, "version": "1.0.0", "type": "binary",
+                        "binaries": { (crate::registry::host_target()): {
+                            "sha256": "a".repeat(64), "url": format!("https://example.test/{name}")
+                        }},
+                        "author": { "handle": "acme", "verified": false },
+                    }]
+                })))
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let compose_path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &compose_path,
+            "containers:\n  state: {worker: package://state, version: 1.0.0}\n  tool: {worker: package://registry.example.test/tool, version: 1.0.0}\n",
+        )
+        .unwrap();
+        let mut compose = ComposeFile::load(&compose_path).unwrap();
+
+        let prepared = crate::registry::TEST_REGISTRY
+            .scope(
+                server.uri(),
+                prepare_metadata(&mut compose, &BTreeSet::new()),
+            )
+            .await
+            .unwrap();
+        prepared.write_if_changed().unwrap();
+
+        let locked = load(&lock_path(&compose_path)).unwrap().unwrap();
+        assert_eq!(
+            locked.containers["state"].resolved.author.as_deref(),
+            Some("acme")
+        );
+        assert_eq!(locked.containers["tool"].resolved.author, None);
+        assert_eq!(
+            compose.containers["state"]
+                .resolved_package
+                .as_ref()
+                .unwrap()
+                .author
+                .as_deref(),
+            Some("acme")
+        );
+        let text = std::fs::read_to_string(lock_path(&compose_path)).unwrap();
+        assert_eq!(text.matches("author: acme").count(), 1, "{text}");
     }
 }

@@ -747,6 +747,11 @@ impl Registry {
             // iii cloud reads `DEFAULT_REGISTRY` as its own registry (another one is never asked
             // about nor named in the token that downloads a team's private workers).
             registry: iii_registry::DEFAULT_REGISTRY.to_string(),
+            // iii fx: the owning organization, which compose's trust rule reads from the lock.
+            author: iii_compose::fx::trust::lock_author(
+                iii_registry::DEFAULT_REGISTRY,
+                node["author"]["handle"].as_str(),
+            ),
             version: version.to_string(),
             kind: "bundle".to_string(),
             artifacts: std::iter::once((
@@ -1877,7 +1882,8 @@ mod tests {
             .and(header("X-API-Key", "wk_1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"graph": [{
                 "name": "@acme/orders", "version": "1.4.1", "type": "bundle",
-                "archive_url": "https://cdn/orders.tar.gz", "sha256": "AB".repeat(32)
+                "archive_url": "https://cdn/orders.tar.gz", "sha256": "AB".repeat(32),
+                "author": {"handle": "acme", "verified": false}
             }]})))
             .mount(&server)
             .await;
@@ -1893,5 +1899,6 @@ mod tests {
         let artifact = resolved.artifacts.values().next().unwrap();
         assert_eq!(artifact.sha256, "ab".repeat(32));
         assert_eq!(artifact.url, "https://cdn/orders.tar.gz");
+        assert_eq!(resolved.author.as_deref(), Some("acme"));
     }
 }

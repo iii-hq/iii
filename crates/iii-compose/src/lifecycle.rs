@@ -1423,6 +1423,7 @@ async fn start_one_until_shutdown(
                 operation.as_deref(),
             )
             .await;
+            crate::fx::trust::warn_unrecorded_author(key, container, operation.as_deref()).await;
             report::starting(
                 key,
                 &format!("starting {} {}", installed.name, installed.version),
@@ -1722,8 +1723,9 @@ pub(crate) async fn fail_vms_of_lost_adapter(
 }
 
 /// Container `key`'s own environment, `env_file` and `environment`, with what Compose lays over
-/// it: the adapter's token and roots, a bundle's package directory, and what `iii call sandbox::start` and
-/// `iii call sandbox::build` read. `diagnose` reports empty values, as a start does.
+/// it: the adapter's token and roots, a bundle's package directory, the ceiling of its grade
+/// (`III_FX`, iii fx), and what `iii call sandbox::start` and `iii call sandbox::build` read.
+/// `diagnose` reports empty values, as a start does.
 pub(crate) fn container_env(
     ctx: &LifecycleCtx<'_>,
     key: &str,
@@ -1743,6 +1745,7 @@ pub(crate) fn container_env(
         &mut user_env,
     )?;
     crate::sandbox::layer_package_env(ctx.file, key, &mut user_env)?;
+    crate::fx::trust::layer_fx_env(ctx.file, key, &mut user_env);
     crate::sandbox::layer_own_vm_env(
         ctx.file,
         key,
@@ -2108,6 +2111,104 @@ containers:
         assert_eq!(env("without"), Some(String::new()));
         assert_eq!(env("gone"), None);
         assert_eq!(env("vm"), None);
+    }
+
+    /// iii fx: every container gets `III_FX` with its ceiling, the process on the host and the
+    /// guest of a VM.
+    #[tokio::test]
+    async fn every_container_gets_its_ceiling_on_the_host_and_in_its_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        for worker in ["api", "vm"] {
+            crate::sandbox::tests::manifest(
+                dir.path(),
+                worker,
+                "runtime: {base_image: python}\nscripts: {start: run}\n",
+            );
+        }
+        let mut file = ComposeFile::parse(
+            r#"
+fx: {trust: {authors: [acme]}}
+containers:
+  sb: {worker: package://sandbox-libkrun, version: 0.5.0}
+  api: {worker: path://./api, scripts: {run: ./api}}
+  vm:
+    worker: path://./vm
+    start_after: [sb]
+    scripts: {build: iii call sandbox::build worker=vm, run: iii call sandbox::start worker=vm}
+  orders: {worker: package://@acme/orders, version: 1.0.0}
+  kit:
+    worker: package://kit
+    version: 1.0.0
+    start_after: [sb]
+    scripts: {build: iii call sandbox::build worker=kit, run: iii call sandbox::start worker=kit}
+"#,
+            dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        for (key, kind, author) in [
+            ("sb", "binary", Some("iii")),
+            ("orders", "binary", Some("acme")),
+            ("kit", "bundle", Some("mozilla")),
+        ] {
+            let mut package: crate::registry::ResolvedPackage = serde_yaml::from_str(&format!(
+                "{{name: {key}, version: 1.0.0, type: {kind}, artifacts: {{}}}}"
+            ))
+            .unwrap();
+            package.author = author.map(str::to_string);
+            file.containers[key].resolved_package = Some(package);
+        }
+        let engine = EngineClient::connect("ws://127.0.0.1:1", "t", "t");
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: "ws://127.0.0.1:1",
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let plan = |key: &str| {
+            let user_env = container_env(&ctx, key, &file.containers[key], false).unwrap();
+            let start =
+                StartSpec::Shell(file.containers[key].scripts.run.clone().unwrap_or_default());
+            spawn_plan(&SpawnCtx {
+                engine_url: ctx.engine_url,
+                namespace: ctx.project_namespace,
+                compose_namespace: ctx.compose_namespace,
+                compose_file: &file.path,
+                container_key: key,
+                start: &start,
+                config_name: None,
+                working_dir: dir.path(),
+                user_env: &user_env,
+            })
+            .env
+        };
+        let guest = |env: &BTreeMap<String, String>| {
+            serde_json::from_str::<serde_json::Value>(&env[crate::vm_call::CALL_DEFAULTS_ENV])
+                .unwrap()[crate::vm_call::CALL_NAMESPACE]["sandbox::build"]["env"]
+                .clone()
+        };
+        let confirmed = r#"{"ceiling":"confirmed"}"#;
+        let self_declared = r#"{"ceiling":"self-declared"}"#;
+
+        assert_eq!(plan("api")[crate::spawn::FX_ENV], confirmed);
+        assert_eq!(plan("sb")[crate::spawn::FX_ENV], confirmed);
+        assert_eq!(plan("orders")[crate::spawn::FX_ENV], confirmed);
+        let vm = plan("vm");
+        assert_eq!(vm[crate::spawn::FX_ENV], confirmed);
+        assert_eq!(guest(&vm)[crate::spawn::FX_ENV], confirmed);
+        let kit = plan("kit");
+        assert_eq!(kit[crate::spawn::FX_ENV], self_declared);
+        assert_eq!(guest(&kit)[crate::spawn::FX_ENV], self_declared);
     }
 
     const PROJECT: &str = r#"

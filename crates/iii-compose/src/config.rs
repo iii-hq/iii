@@ -20,7 +20,7 @@
 //! so that schema tests stay hermetic.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -382,6 +382,14 @@ fn default_sandbox_adapter() -> String {
     iii_sandbox_contract::DEFAULT_ADAPTER.to_string()
 }
 
+/// The top-level `fx:` block (iii fx).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FxSpec {
+    /// `fx.trust.authors`: the registry authors, by handle, whose packages keep the grade of
+    /// their `interface.json` (`crate::fx::trust`). `iii` is trusted without being listed.
+    pub trusted_authors: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ComposeFile {
     /// The namespace this project registers in, when it declares one. Nothing
@@ -402,6 +410,8 @@ pub struct ComposeFile {
     /// Present when this Compose invocation owns the engine process. Absent
     /// projects must connect to an externally managed engine.
     pub engine: Option<EngineSpec>,
+    /// iii fx: which registry authors this project trusts.
+    pub fx: FxSpec,
     pub containers: IndexMap<String, Container>,
 }
 
@@ -494,6 +504,13 @@ impl ComposeFile {
         let stop_timeout = file_duration("stop_timeout", &raw.stop_timeout, DEFAULT_STOP_TIMEOUT)?;
         let required_default = raw.required_default;
         let engine = raw.engine.map(validate_engine).transpose()?;
+        let fx = FxSpec {
+            trusted_authors: raw
+                .fx
+                .and_then(|fx| fx.trust)
+                .map(|trust| trust.authors.into_iter().map(|author| author.0).collect())
+                .unwrap_or_default(),
+        };
 
         let mut containers = IndexMap::with_capacity(raw_containers.len());
         // Each key's directories, as a case-insensitive volume names them.
@@ -526,6 +543,7 @@ impl ComposeFile {
             stop_timeout,
             required_default,
             engine,
+            fx,
             containers,
         };
         dag::validate_dependencies(&file)?;
@@ -1298,6 +1316,9 @@ struct RawComposeFile {
     required_default: bool,
     #[serde(default)]
     engine: Option<RawEngineSpec>,
+    /// iii fx: the registry authors whose packages keep the grade of their `interface.json`.
+    #[serde(default)]
+    fx: Option<RawFx>,
     #[serde(default, deserialize_with = "deserialize_optional_unique_map")]
     #[schemars(with = "Option<BTreeMap<String, RawContainer>>")]
     containers: Option<IndexMap<String, RawContainer>>,
@@ -1327,6 +1348,23 @@ struct RawEngineSpec {
     workers: IndexMap<String, serde_yaml::Value>,
     #[serde(default)]
     sandbox: Option<SandboxSpec>,
+}
+
+/// `fx:`, strict like the rest of the file.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawFx {
+    #[serde(default)]
+    trust: Option<RawFxTrust>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawFxTrust {
+    /// Registry author handles (`^[a-z0-9][a-z0-9-]{0,38}$`), compared exactly. `iii` is
+    /// trusted without being listed.
+    #[serde(default)]
+    authors: Vec<crate::fx::trust::AuthorHandle>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1788,6 +1826,30 @@ engine:
             parsed.containers["vm"].worker_dir(),
             Some(Path::new("/srv/app/api"))
         );
+    }
+
+    /// iii fx: `compose::schema` says what the parser reads under `fx`: a list of handles under
+    /// `trust.authors`, and no other key.
+    #[test]
+    fn worker_compose_schema_has_the_trusted_authors_of_fx() {
+        let validator = jsonschema::validator_for(&worker_compose_schema_json()).unwrap();
+        let document = |fx: serde_json::Value| serde_json::json!({"fx": fx, "containers": {"api": {"worker": "path://./api"}}});
+        for fx in [
+            serde_json::json!({"trust": {"authors": ["acme", "anthony-iii"]}}),
+            serde_json::json!({"trust": {}}),
+            serde_json::json!({}),
+        ] {
+            assert!(validator.is_valid(&document(fx.clone())), "{fx}");
+        }
+        for fx in [
+            serde_json::json!({"trust": {"authors": ["Acme"]}}),
+            serde_json::json!({"trust": {"authors": ["a".repeat(40)]}}),
+            serde_json::json!({"trust": {"authors": "acme"}}),
+            serde_json::json!({"trust": {"keys": []}}),
+            serde_json::json!({"ceiling": "confirmed"}),
+        ] {
+            assert!(!validator.is_valid(&document(fx.clone())), "{fx}");
+        }
     }
 
     #[test]
