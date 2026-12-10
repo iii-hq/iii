@@ -857,3 +857,27 @@ fn rust_rooted_path() {
     let found = scan_worker(&folder, None, Some("w")).expect("the scan");
     assert_eq!(ids(&found), ["w::rooted"]);
 }
+
+const TYPESCRIPT_STATIC: &str = r#"import { fn } from 'iii-sdk'
+var create = async function wrong(p) { return p }
+class Boot {
+  static {
+    var create = async (p) => p
+    fn(create)
+  }
+}
+class Deep {
+  static {
+    if (true) { var deep = async (p) => p }
+    fn(deep)
+  }
+}
+"#;
+
+/// A class static block owns its `var`s, as a function does.
+#[test]
+fn typescript_static_block_owns_its_var() {
+    let folder = worker("typescript-static", &[("worker.ts", TYPESCRIPT_STATIC)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(ids(&found), ["w::create", "w::deep"]);
+}

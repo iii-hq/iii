@@ -430,7 +430,7 @@ fn assigned(scope: N, name: &str) -> bool {
 }
 
 /// The nodes of a function: their parameters and their `var` names are theirs.
-const FUNCTIONS: [&str; 7] = [
+const FUNCTIONS: [&str; 8] = [
     "function_declaration",
     "function_expression",
     "function",
@@ -438,6 +438,8 @@ const FUNCTIONS: [&str; 7] = [
     "generator_function",
     "arrow_function",
     "method_definition",
+    // A class static block has its own `var`s, and no parameters.
+    "class_static_block",
 ];
 
 /// A scope around `node` declares `name` again: a parameter, a `let`,
