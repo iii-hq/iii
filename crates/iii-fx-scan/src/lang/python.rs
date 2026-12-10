@@ -10,13 +10,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
-use super::{Lang, Param, TypeDefinition, bound};
+use super::{Id, Lang, Param, Site, TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, text, unquote, within};
 use crate::value::{dict_set, effect_field, effect_kind, value_of};
 
 /// The package of the library of `fx::generate`.
 const LIBRARY: &str = "worker_clients";
+/// The package of the SDK, which exports `fn`.
+const SDK: &str = "iii";
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -257,6 +259,105 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
             && let Some(id) = bound(&bindings, &path)
         {
             out.push((node, id));
+        }
+    }
+    out
+}
+
+/// Each `fn` definition: a `def` or `async def` with the decorator `fn` of the SDK:
+///
+/// ```text
+/// from iii import fn               @fn, @fn(description="x")
+/// from iii import fn as define     @define(function_id="orders::create")
+/// import iii                       @iii.fn, @iii.fn(...), with `as`
+/// ```
+///
+/// The id is `function_id=`, else the name of the function. A `**options`
+/// argument can hold `function_id`: then the id is not known.
+pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
+    let mut names = Vec::new(); // the names of `fn` in the file
+    let mut modules = Vec::new(); // the names of the SDK module
+    for node in root.walk() {
+        if node.kind() == "import_from_statement" && nfkc(&text(node.field("module_name"))) == SDK {
+            for part in node.fields("name") {
+                let (name, alias) = match part.kind() {
+                    "aliased_import" => (part.field("name"), part.field("alias")),
+                    _ => (Some(part), Some(part)),
+                };
+                if nfkc(&text(name)) == "fn" {
+                    names.push(nfkc(&text(alias)));
+                }
+            }
+        } else if node.kind() == "import_statement" {
+            // `import iii` and `import iii.fx` bind `iii`; `import iii as sdk` binds `sdk`.
+            for part in node.fields("name") {
+                let module = match part.kind() {
+                    "aliased_import" => (nfkc(&text(part.field("name"))) == SDK)
+                        .then(|| nfkc(&text(part.field("alias")))),
+                    _ => {
+                        (nfkc(&part.text()).split('.').next() == Some(SDK)).then(|| SDK.to_string())
+                    }
+                };
+                modules.extend(module);
+            }
+        }
+    }
+    if names.is_empty() && modules.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for node in root.walk() {
+        if node.kind() != "decorated_definition" {
+            continue;
+        }
+        let Some(handler) = node
+            .field("definition")
+            .filter(|d| d.kind() == "function_definition")
+        else {
+            continue;
+        };
+        for decorator in node.named() {
+            if decorator.kind() != "decorator" {
+                continue;
+            }
+            let Some(&expression) = decorator.named().first() else {
+                continue;
+            };
+            let call = (expression.kind() == "call").then_some(expression);
+            let callee = call.map_or(Some(expression), |call| call.field("function"));
+            // The name that the decorator starts at: `fn` or `define`, or the module of `iii.fn`.
+            let head = match callee {
+                Some(f) if f.kind() == "identifier" && names.contains(&nfkc(&f.text())) => f,
+                Some(f) if f.kind() == "attribute" && nfkc(&text(f.field("attribute"))) == "fn" => {
+                    match f.field("object") {
+                        Some(o)
+                            if o.kind() == "identifier" && modules.contains(&nfkc(&o.text())) =>
+                        {
+                            o
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            // A name of a function around the definition hides the import.
+            if local_binding(head, &nfkc(&head.text())).is_some() {
+                continue;
+            }
+            let arguments = call
+                .and_then(|call| call.field("arguments"))
+                .map(|args| args.named())
+                .unwrap_or_default();
+            let id = match call.and_then(|call| keyword_argument(call, "function_id")) {
+                Some(value) => Id::Written(value),
+                None if arguments.iter().any(|a| a.kind() == "dictionary_splat") => Id::Unknown,
+                None => Id::Inferred(nfkc(&text(handler.field("name")))),
+            };
+            out.push(Site {
+                call: decorator,
+                id,
+                handler,
+            });
         }
     }
     out

@@ -50,6 +50,20 @@
 //! Rust        use worker_clients::state;                 state::set(x), with_client(&c).state().set(x)
 //! ```
 //!
+//! The registered functions: a registration call with its id, or an `fn`
+//! definition, whose id is its `function_id`, else `<worker>::<handler name>`.
+//!
+//! ```text
+//! JavaScript  iii.registerFunction('orders::create', handler)
+//!             fn(async function create(p) { ... }), with `fn` of `iii-sdk`
+//! Python      iii.register_function("audit::log", log)
+//!             @fn def log(event): ..., with `fn` of `iii`
+//! Go          client.RegisterFunction("stock::reserve", handler)
+//!             iii.Fn(reserve, iii.RegisterFunctionOptions{FunctionID: "stock::reserve"})
+//! Rust        iii.register_function("notes::get", RegisterFunction::new_async(get))
+//!             #[iii_sdk::function] async fn get(input: GetInput) -> ...
+//! ```
+//!
 //! The laws: a law type (`Idempotent`, `Commutative`, `Deterministic`) on the
 //! statement that registers a function. The author states it, and no test
 //! proves it.
@@ -63,6 +77,7 @@
 //!
 //! This crate is a port of the reference scanner `scan.py` of the effects
 //! study, with the same grammars: for one folder, the two give the same result.
+//! `scan.py` does not read `fn` definitions.
 
 mod lang;
 mod scan;
@@ -163,6 +178,17 @@ pub struct Type {
     pub functions: Vec<String>,
 }
 
+/// An `fn` definition of JavaScript or TypeScript whose id is the name of its
+/// handler. A build tool that renames the function changes the id at run time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inferred {
+    pub file: String,
+    /// The line of the `fn` call.
+    pub line: usize,
+    /// The id that the scan infers: `orders::create`.
+    pub id: String,
+}
+
 /// What the scan of a worker folder finds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scan {
@@ -178,6 +204,9 @@ pub struct Scan {
     pub private: BTreeSet<String>,
     /// {id: the laws that the statement of its registration states}.
     pub laws: BTreeMap<String, Vec<String>>,
+    /// The `fn` definitions of JavaScript and TypeScript with an inferred id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inferred: Vec<Inferred>,
 }
 
 /// The engine calls and the effect types in the source of a worker folder.
@@ -188,5 +217,17 @@ pub struct Scan {
 /// the range of i64 and u64 (`0x10`), or a fixed address without exactly a host
 /// and a port. The values of another definition are not read.
 pub fn scan(folder: &Path, bindings: Option<&Bindings>) -> anyhow::Result<Scan> {
-    scan::scan(folder, bindings)
+    scan::scan(folder, bindings, None)
+}
+
+/// [`scan`] of a worker named `worker`: the `name` of its `iii.worker.yaml`.
+/// An `fn` definition with no `function_id` has the id `<worker>::<handler>`.
+/// With no name, or a name with a `.`, it has no id, as a registration with
+/// an id that the scan cannot know.
+pub fn scan_worker(
+    folder: &Path,
+    bindings: Option<&Bindings>,
+    worker: Option<&str>,
+) -> anyhow::Result<Scan> {
+    scan::scan(folder, bindings, worker)
 }

@@ -12,13 +12,15 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use regex::Regex;
 
-use super::{Lang, TypeDefinition, bound};
+use super::{Lang, Site, TypeDefinition, bound, fn_id};
 use crate::Bindings;
 use crate::tree::{N, strip_chars, text, unquote, within};
 use crate::value::{effect_kind, value_of};
 
 /// The package of the library of `fx::generate`.
 const LIBRARY: &str = "worker-clients";
+/// The package of the SDK, which exports `fn`.
+const SDK: &str = "iii-sdk";
 
 // The demo module of the bindings: `./workers.ts`. Python's `$` also matches before a last newline.
 static WORKERS_MODULE: LazyLock<Regex> =
@@ -184,6 +186,136 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
     out
 }
 
+/// Each `fn` definition: `fn(handler, options?)`, with `fn` of the SDK:
+///
+/// ```text
+/// import { fn } from 'iii-sdk'          fn(async function create(p) {..}, { description: 'x' })
+/// import { fn as define } from 'iii-sdk'  define(create), with `function create` or `const create = ..`
+/// import * as iii from 'iii-sdk'        iii.fn(async (p) => {..}, { function_id: 'orders::create' })
+/// ```
+///
+/// The id is `function_id` of the options, else the name of the handler, as
+/// `Function.name` gives it: the name of a function expression, or of the
+/// function that a name in scope declares. An arrow has none.
+pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
+    let mut names = Vec::new(); // the names of `fn` in the file
+    let mut spaces = Vec::new(); // the names of the SDK module
+    for node in root.walk() {
+        if node.kind() != "import_statement"
+            || unquote(node.field("source")).as_deref() != Some(SDK)
+        {
+            continue;
+        }
+        for part in node.walk() {
+            if part.kind() == "import_specifier" && text(part.field("name")) == "fn" {
+                names.push(text(part.field("alias").or(part.field("name"))));
+            } else if part.kind() == "namespace_import" {
+                spaces.extend(
+                    part.named()
+                        .into_iter()
+                        .filter(|c| c.kind() == "identifier")
+                        .map(N::text),
+                );
+            }
+        }
+    }
+    if names.is_empty() && spaces.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for call in root.walk() {
+        if call.kind() != "call_expression" {
+            continue;
+        }
+        let Some(function) = call.field("function") else {
+            continue;
+        };
+        // The name that the call starts at: `fn` or `define`, or the module of `iii.fn`.
+        let head = match function.kind() {
+            "identifier" if names.contains(&function.text()) => function,
+            "member_expression" if text(function.field("property")) == "fn" => {
+                match function.field("object") {
+                    Some(object)
+                        if object.kind() == "identifier" && spaces.contains(&object.text()) =>
+                    {
+                        object
+                    }
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        // A local name hides the import.
+        if shadowed(head, &head.text()) {
+            continue;
+        }
+        let args = Lang::JavaScript.call_args(call);
+        let Some(&argument) = args.first() else {
+            continue;
+        };
+        // A name passed: the handler is the function that it declares in scope. Else the reach
+        // starts at the name, as in a registration.
+        let (handler, name) = match argument.kind() {
+            "function_expression" | "function" => (argument, argument.field("name").map(N::text)),
+            "identifier" => match function_named(argument, &argument.text()) {
+                Some((handler, name)) => (handler, Some(name)),
+                None => (argument, None),
+            },
+            _ => (argument, None),
+        };
+        out.push(Site {
+            call,
+            id: fn_id(args.get(1).copied(), "function_id", name),
+            handler,
+        });
+    }
+    out
+}
+
+/// The function that `name` is at `node`, and its name as `Function.name`
+/// gives it: a function declaration, or a `const`, `let` or `var` of a
+/// function or an arrow in the innermost scope that declares the name. None
+/// for another value: a parameter, an import, a class, a call.
+fn function_named<'a>(node: N<'a>, name: &str) -> Option<(N<'a>, String)> {
+    let mut part = node.parent();
+    let scope = loop {
+        let scope = part?;
+        if scope.kind() == "program" || declares(scope, node, name) {
+            break scope;
+        }
+        part = scope.parent();
+    };
+    for child in scope.named() {
+        let child = match child.field("declaration") {
+            Some(declaration) if child.kind() == "export_statement" => declaration,
+            _ => child,
+        };
+        match child.kind() {
+            "function_declaration" if text(child.field("name")) == name => {
+                return Some((child, name.to_string()));
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                for declarator in child.named() {
+                    if declarator.kind() != "variable_declarator"
+                        || text(declarator.field("name")) != name
+                    {
+                        continue;
+                    }
+                    let value = declarator
+                        .field("value")
+                        .filter(|v| v.is(&["function_expression", "function", "arrow_function"]))?;
+                    let own = value
+                        .field("name")
+                        .map_or_else(|| name.to_string(), N::text);
+                    return Some((value, own));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The nodes of a function: their parameters and their `var` names are theirs.
 const FUNCTIONS: [&str; 7] = [
     "function_declaration",
@@ -201,65 +333,70 @@ const FUNCTIONS: [&str; 7] = [
 fn shadowed(node: N, name: &str) -> bool {
     let mut part = node.parent();
     while let Some(scope) = part.filter(|p| p.kind() != "program") {
-        let mut local = Vec::new();
-        for child in scope.named() {
-            declared(child, &mut local);
-        }
-        // The cases of a switch are one block: a case falls through to the next.
-        if scope.kind() == "switch_body" {
-            for case in scope.named() {
-                for child in case.named() {
-                    declared(child, &mut local);
-                }
-            }
-        }
-        // The name of a function or class expression is its own, inside it.
-        if scope.is(&[
-            "function_expression",
-            "function",
-            "generator_function",
-            "class",
-        ]) {
-            local.push(text(scope.field("name")));
-        }
-        // A computed key of a method (`[state.set({})](state) {}`) is outside
-        // the scope of its parameters.
-        let in_key = scope.field("name").is_some_and(|key| within(node, key));
-        if scope.is(&FUNCTIONS) && !in_key {
-            pattern_names(scope.field("parameters"), &mut local);
-            pattern_names(scope.field("parameter"), &mut local);
-            // `var` belongs to the function, in any block of its body. A default
-            // value of a parameter does not see it.
-            let body = scope.field("body").filter(|body| within(node, *body));
-            let mut todo: Vec<N> = body.into_iter().collect();
-            while let Some(n) = todo.pop() {
-                if n.kind() == "variable_declaration" {
-                    declared(n, &mut local);
-                }
-                // `for (var state of all)`
-                if n.kind() == "for_in_statement"
-                    && n.field("kind").is_some_and(|kind| kind.text() == "var")
-                {
-                    pattern_names(n.field("left"), &mut local);
-                }
-                if !n.is(&FUNCTIONS) && n.kind() != "class_body" {
-                    todo.extend(n.named());
-                }
-            }
-        }
-        match scope.kind() {
-            "catch_clause" => pattern_names(scope.field("parameter"), &mut local),
-            "for_in_statement" if scope.field("kind").is_some() => {
-                pattern_names(scope.field("left"), &mut local);
-            }
-            _ => {}
-        }
-        if local.iter().any(|declared| declared == name) {
+        if declares(scope, node, name) {
             return true;
         }
         part = scope.parent();
     }
     false
+}
+
+/// The scope `scope` around `node` declares `name` (see [`shadowed`]).
+fn declares(scope: N, node: N, name: &str) -> bool {
+    let mut local = Vec::new();
+    for child in scope.named() {
+        declared(child, &mut local);
+    }
+    // The cases of a switch are one block: a case falls through to the next.
+    if scope.kind() == "switch_body" {
+        for case in scope.named() {
+            for child in case.named() {
+                declared(child, &mut local);
+            }
+        }
+    }
+    // The name of a function or class expression is its own, inside it.
+    if scope.is(&[
+        "function_expression",
+        "function",
+        "generator_function",
+        "class",
+    ]) {
+        local.push(text(scope.field("name")));
+    }
+    // A computed key of a method (`[state.set({})](state) {}`) is outside
+    // the scope of its parameters.
+    let in_key = scope.field("name").is_some_and(|key| within(node, key));
+    if scope.is(&FUNCTIONS) && !in_key {
+        pattern_names(scope.field("parameters"), &mut local);
+        pattern_names(scope.field("parameter"), &mut local);
+        // `var` belongs to the function, in any block of its body. A default
+        // value of a parameter does not see it.
+        let body = scope.field("body").filter(|body| within(node, *body));
+        let mut todo: Vec<N> = body.into_iter().collect();
+        while let Some(n) = todo.pop() {
+            if n.kind() == "variable_declaration" {
+                declared(n, &mut local);
+            }
+            // `for (var state of all)`
+            if n.kind() == "for_in_statement"
+                && n.field("kind").is_some_and(|kind| kind.text() == "var")
+            {
+                pattern_names(n.field("left"), &mut local);
+            }
+            if !n.is(&FUNCTIONS) && n.kind() != "class_body" {
+                todo.extend(n.named());
+            }
+        }
+    }
+    match scope.kind() {
+        "catch_clause" => pattern_names(scope.field("parameter"), &mut local),
+        "for_in_statement" if scope.field("kind").is_some() => {
+            pattern_names(scope.field("left"), &mut local);
+        }
+        _ => {}
+    }
+    local.iter().any(|declared| declared == name)
 }
 
 /// The names that a statement declares in its block.

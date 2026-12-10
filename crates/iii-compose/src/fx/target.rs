@@ -1075,6 +1075,7 @@ impl Target {
 
     /// The scan of each `path://` worker of the run, in the order of the start.
     /// The target is scanned with its bindings and gets the place of its test.
+    /// The `name` of each manifest gives the ids that its `fn` definitions infer.
     pub fn reads(&self, interfaces: &IndexMap<String, Obj>) -> Result<Vec<Read>, FxError> {
         let bindings = self.bindings(interfaces);
         let mut out = Vec::new();
@@ -1083,8 +1084,10 @@ impl Target {
                 continue;
             };
             let is_target = index == self.at;
-            let scan = iii_fx_scan::scan(folder, is_target.then_some(&bindings))
-                .map_err(|error| bad(format!("the scan of `{}`: {error:#}", member.name)))?;
+            let worker = read_manifest(folder)?.and_then(|manifest| manifest.name);
+            let scan =
+                iii_fx_scan::scan_worker(folder, is_target.then_some(&bindings), worker.as_deref())
+                    .map_err(|error| bad(format!("the scan of `{}`: {error:#}", member.name)))?;
             out.push(Read {
                 name: member.name.clone(),
                 scan,

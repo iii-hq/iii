@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
-use super::{TypeDefinition, bound};
+use super::{Lang, Site, TypeDefinition, bound, fn_id};
 use crate::Bindings;
 use crate::tree::{N, last_part, strip_chars, text, unquote};
 use crate::value::{dict_set, effect_field, value_of};
@@ -19,6 +19,8 @@ use crate::value::{dict_set, effect_field, value_of};
 const LIBRARY: &str = "worker-clients";
 /// The function of a package of the library that gives its calls with one client.
 const WITH: &str = "With";
+/// The package of the SDK, which exports `Fn`.
+const SDK: &str = "github.com/iii-hq/iii/sdk/packages/go/iii";
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -160,6 +162,95 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         }
     }
     out
+}
+
+/// Each `fn` definition: a call of `Fn` of the SDK package:
+///
+/// ```text
+/// import "github.com/iii-hq/iii/sdk/packages/go/iii"        iii.Fn(create, iii.RegisterFunctionOptions{..})
+/// import sdk "github.com/iii-hq/iii/sdk/packages/go/iii"    sdk.Fn(create), sdk.Fn[In, Out](create)
+/// ```
+///
+/// The id is `FunctionID` of the options, else the name of the handler, when
+/// it is a name: a function literal or a selector (`s.create`) has none for
+/// the scan.
+pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
+    let mut names = Vec::new(); // the names of the SDK package in the file
+    for node in root.walk() {
+        if node.kind() != "import_spec" || string_value(node.field("path")).as_deref() != Some(SDK)
+        {
+            continue;
+        }
+        match node.field("name") {
+            None => names.push(last_part(SDK, "/").to_string()),
+            Some(name) if name.kind() == "package_identifier" => names.push(name.text()),
+            Some(_) => {}
+        }
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for call in root.walk() {
+        let Some((package, field, args)) = fn_call(call) else {
+            continue;
+        };
+        // A local name hides the package.
+        if field != "Fn" || !names.contains(&package.text()) || shadowed(package, &package.text()) {
+            continue;
+        }
+        let Some(&handler) = args.first() else {
+            continue;
+        };
+        let name = (handler.kind() == "identifier" && !shadowed(handler, &handler.text()))
+            .then(|| handler.text());
+        out.push(Site {
+            call,
+            id: fn_id(args.get(1).copied(), "FunctionID", name),
+            handler,
+        });
+    }
+    out
+}
+
+/// The package, the name, and the arguments of a call `pkg.Name(..)`. A call
+/// with type arguments has three forms in the tree:
+///
+/// ```text
+/// iii.Fn[In, Out](h, o)    call_expression, type_arguments
+/// iii.Fn[In](h, o)         call_expression of an index_expression
+/// iii.Fn[In](h)            type_conversion_expression of a generic_type
+/// ```
+fn fn_call(call: N) -> Option<(N, String, Vec<N>)> {
+    match call.kind() {
+        "call_expression" => {
+            let mut function = call.field("function")?;
+            if function.kind() == "index_expression" {
+                function = function.field("operand")?;
+            }
+            let package = function
+                .field("operand")
+                .filter(|o| function.kind() == "selector_expression" && o.kind() == "identifier")?;
+            Some((
+                package,
+                text(function.field("field")),
+                Lang::Go.call_args(call),
+            ))
+        }
+        "type_conversion_expression" => {
+            let generic = call.field("type").filter(|t| t.kind() == "generic_type")?;
+            let qualified = generic
+                .field("type")
+                .filter(|t| t.kind() == "qualified_type")?;
+            let package = qualified.field("package")?;
+            Some((
+                package,
+                text(qualified.field("name")),
+                call.field("operand").into_iter().collect(),
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// The name that a chain of calls and selectors starts at: `state` in

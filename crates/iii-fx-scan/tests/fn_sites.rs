@@ -1,0 +1,507 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The `fn` definitions: the scan finds each one as it finds a registration.
+//!
+//! `tests/fixtures/workers/fn/<name>` is the demo worker `<name>` with `fn`.
+//! The TypeScript and Go forms keep each handler and each type on its line, so
+//! their scan is the output of the reference scanner for the registration
+//! form, `tests/fixtures/expected/<name>.json`, byte for byte. The Python and
+//! Rust forms move the handlers to module-level functions; their scan is
+//! `tests/fixtures/expected/fn/<name>.json`, which `FX_SCAN_BLESS=1` writes again.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use iii_fx_scan::{Bindings, Scan, scan, scan_worker};
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+/// The bindings of a JSON file `[[["notes", "save"], "notes::save"], ...]`.
+fn read_bindings(file: &Path) -> Bindings {
+    let pairs: Vec<(Vec<String>, String)> =
+        serde_json::from_str(&fs::read_to_string(file).expect("the bindings file"))
+            .expect("the bindings");
+    pairs.into_iter().collect()
+}
+
+/// The scan of `workers/fn/<name>`, with the worker name `name`, as JSON text
+/// equals `expected`. A blessed file is written again with `FX_SCAN_BLESS=1`.
+/// A file of the reference scanner has no `inferred`: the scan is compared
+/// without it. Returns the scan.
+fn assert_golden(name: &str, bindings: Option<&Bindings>, expected: &str, blessed: bool) -> Scan {
+    let root = fixtures();
+    let folder = root.join("workers/fn").join(name);
+    let found = scan_worker(&folder, bindings, Some(name)).expect("the scan");
+    let compared = if blessed {
+        found.clone()
+    } else {
+        Scan {
+            inferred: Vec::new(),
+            ..found.clone()
+        }
+    };
+    let text = serde_json::to_string_pretty(&compared).expect("the scan as JSON") + "\n";
+    let file = root.join("expected").join(expected);
+    if blessed && std::env::var_os("FX_SCAN_BLESS").is_some() {
+        fs::create_dir_all(file.parent().expect("a parent")).expect("make the folder");
+        fs::write(&file, &text).expect("write the golden file");
+    }
+    let wanted = fs::read_to_string(&file).expect("the expected file");
+    assert!(
+        text == wanted,
+        "the scan of {} differs from {}:\n{text}",
+        folder.display(),
+        file.display()
+    );
+    let read: Scan = serde_json::from_str(&wanted).expect("the expected JSON as a scan");
+    assert_eq!(
+        read,
+        compared,
+        "{} does not read back as the scan",
+        file.display()
+    );
+    found
+}
+
+/// (line, id) of each JavaScript `fn` definition with an inferred id.
+fn inferred(found: &Scan) -> Vec<(usize, &str)> {
+    found
+        .inferred
+        .iter()
+        .map(|definition| {
+            assert_eq!(definition.file, "worker.ts");
+            (definition.line, definition.id.as_str())
+        })
+        .collect()
+}
+
+#[test]
+fn orders_typescript_is_the_registration_form() {
+    let found = assert_golden("orders", None, "orders.json", false);
+    // The definitions whose id is the name of the function; the others have `function_id`.
+    assert_eq!(
+        inferred(&found),
+        [
+            (55, "orders::price"),
+            (64, "orders::track"),
+            (70, "orders::notify"),
+            (81, "orders::create"),
+            (128, "orders::summary"),
+            (133, "orders::reserve"),
+            (141, "orders::remember"),
+            (151, "orders::ship"),
+            (190, "orders::fulfil"),
+        ]
+    );
+    let bindings = read_bindings(&fixtures().join("orders-bindings.json"));
+    assert_golden("orders", Some(&bindings), "orders-bindings.json", false);
+}
+
+#[test]
+fn stock_go_is_the_registration_form() {
+    let found = assert_golden("stock", None, "stock.json", false);
+    assert_eq!(found.inferred, []);
+}
+
+#[test]
+fn audit_python() {
+    assert_golden("audit", None, "fn/audit.json", true);
+}
+
+#[test]
+fn notes_rust() {
+    assert_golden("notes", None, "fn/notes.json", true);
+}
+
+// ------------------------------------------------------------------- The forms
+
+/// A new worker folder with these files, under the temp folder of the tests.
+fn worker(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("iii-fx-scan-fn")
+        .join(name);
+    if folder.exists() {
+        fs::remove_dir_all(&folder).expect("remove the old folder");
+    }
+    for (file, text) in files {
+        let path = folder.join(file);
+        fs::create_dir_all(path.parent().expect("a parent")).expect("make the folder");
+        fs::write(path, text).expect("write the file");
+    }
+    folder
+}
+
+type Lines<'a> = &'a [(&'a str, &'a [(&'a str, usize, usize)])];
+
+/// The functions of a scan: `{id: [(file, first, last)]}`.
+type Functions = BTreeMap<String, Vec<(String, usize, usize)>>;
+
+fn wanted(lines: Lines) -> Functions {
+    lines
+        .iter()
+        .map(|(id, lines)| {
+            let lines = lines
+                .iter()
+                .map(|(file, first, last)| (file.to_string(), *first, *last))
+                .collect();
+            (id.to_string(), lines)
+        })
+        .collect()
+}
+
+fn set(ids: &[&str]) -> BTreeSet<String> {
+    ids.iter().map(|id| id.to_string()).collect()
+}
+
+fn ids(found: &Scan) -> Vec<&str> {
+    found.functions.keys().map(String::as_str).collect()
+}
+
+const TYPESCRIPT: &str = r#"import { fn, registerWorker } from 'iii-sdk'
+import { fn as define } from "iii-sdk"
+import * as sdk from 'iii-sdk'
+import { fn as local } from './local'
+
+async function create(p) {
+  return p
+}
+const save = async (p) => p
+const named = function inner(p) { return p }
+const computed = () => 'w::computed'
+
+fn(create)
+define(save, { description: 'x' })
+sdk.fn(named)
+fn(async function price(p) { return p }, { private: true }) satisfies Fx<Idempotent>
+fn(async (p) => p)
+fn(async (p) => p, { function_id: 'w::arrow' })
+fn(async function renamed(p) { return p }, { function_id: 'w::kept' })
+fn(async function spread(p) { return p }, { ...base })
+fn(async function opts(p) { return p }, options)
+fn(async function made(p) { return p }, { function_id: computed() })
+local(async function notSdk(p) { return p })
+function wrap(fn) { fn(async function hidden(p) { return p }) }
+function inside(p) {
+  fn(p)
+  fn(computed)
+}
+fn(async function $dollar(p) { return p })
+const function_id = 'w::short'
+fn(async function shorthand(p) { return p }, { function_id })
+"#;
+
+#[test]
+fn typescript_forms() {
+    let folder = worker("typescript", &[("worker.ts", TYPESCRIPT)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(
+        found.functions,
+        wanted(&[
+            ("w::arrow", &[("worker.ts", 18, 18)]),
+            ("w::computed", &[("worker.ts", 11, 11)]),
+            ("w::create", &[("worker.ts", 6, 8)]),
+            ("w::inner", &[("worker.ts", 10, 10)]),
+            ("w::kept", &[("worker.ts", 19, 19)]),
+            ("w::price", &[("worker.ts", 16, 16)]),
+            ("w::save", &[("worker.ts", 9, 9)]),
+            ("w::short", &[("worker.ts", 31, 31)]),
+        ])
+    );
+    assert_eq!(found.private, set(&["w::price"]));
+    assert_eq!(found.laws["w::price"], ["idempotent"]);
+    // The ids that a build tool can change: the ones of a name, not of `function_id`.
+    assert_eq!(
+        inferred(&found),
+        [
+            (13, "w::create"),
+            (14, "w::save"),
+            (15, "w::inner"),
+            (16, "w::price"),
+            (27, "w::computed"),
+        ]
+    );
+}
+
+/// An inferred id is `<worker>::<handler>`, each part `[A-Za-z0-9_-]+`, as the
+/// SDKs take it. With no worker name, or a part out of the pattern, only the
+/// definitions with `function_id` have an id.
+#[test]
+fn inferred_ids_follow_the_function_id_pattern() {
+    let folder = worker("typescript-names", &[("worker.ts", TYPESCRIPT)]);
+    for name in [
+        None,
+        Some(""),
+        Some("my.worker"),
+        Some("my::worker"),
+        Some("my worker"),
+        Some("café"),
+    ] {
+        let found = scan_worker(&folder, None, name).expect("the scan");
+        assert_eq!(ids(&found), ["w::arrow", "w::kept", "w::short"], "{name:?}");
+        assert_eq!(found.inferred, [], "{name:?}");
+    }
+    let found = scan(&folder, None).expect("the scan");
+    assert_eq!(ids(&found), ["w::arrow", "w::kept", "w::short"]);
+    let found = scan_worker(&folder, None, Some("my-Worker_2")).expect("the scan");
+    assert!(ids(&found).contains(&"my-Worker_2::create"), "{found:?}");
+}
+
+const PYTHON: &str = r#"import iii
+import iii.fx
+import iii as sdk
+from iii import fn
+from iii import fn as define
+from other import fn as local
+
+
+@fn
+def create(p):
+    return p
+
+
+@fn(description="x", private=True)
+async def price(p):
+    return p
+
+
+@define(function_id="w::kept")
+def renamed(p):
+    return p
+
+
+@sdk.fn
+def plain(p):
+    return p
+
+
+@iii.fn(**options)
+def spread(p):
+    return p
+
+
+@local
+def not_sdk(p):
+    return p
+
+
+def wrap(fn):
+    @fn
+    def hidden(p):
+        return p
+
+
+@fn
+def ｃｒｅａｔｅ_wide(p):
+    return p
+
+
+@fn
+def café(p):
+    return p
+"#;
+
+#[test]
+fn python_forms() {
+    let folder = worker("python", &[("worker.py", PYTHON)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(
+        found.functions,
+        wanted(&[
+            ("w::create", &[("worker.py", 10, 11)]),
+            // Python reads the name in NFKC.
+            ("w::create_wide", &[("worker.py", 46, 47)]),
+            ("w::kept", &[("worker.py", 20, 21)]),
+            ("w::plain", &[("worker.py", 25, 26)]),
+            ("w::price", &[("worker.py", 15, 16)]),
+        ])
+    );
+    assert_eq!(found.private, set(&["w::price"]));
+    // A build tool renames no Python function.
+    assert_eq!(found.inferred, []);
+}
+
+/// `import iii.fx` binds `iii` too.
+#[test]
+fn python_module_of_a_submodule_import() {
+    let code = "import iii.fx\n\n\n@iii.fn\ndef create(p):\n    return p\n";
+    let folder = worker("python-submodule", &[("worker.py", code)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(ids(&found), ["w::create"]);
+}
+
+const RUST: &str = r#"use iii_sdk::function;
+use iii_sdk::{function as define};
+use other::function as local;
+
+#[iii_sdk::function]
+async fn create(p: In) -> Out { p }
+
+#[function(description = "x", private = true)]
+#[allow(dead_code)]
+async fn price(p: In) -> Out { p }
+
+#[define(function_id = "w::kept")]
+fn renamed(p: In) -> Out { p }
+
+#[local]
+fn not_sdk(p: In) -> Out { p }
+
+#[function]
+struct NotAFunction;
+
+#[::iii_sdk::function]
+// A comment between the attribute and the function.
+fn rooted(p: In) -> Out { p }
+
+#[cfg(test)]
+mod tests {
+    #[iii_sdk::function]
+    fn in_tests() {}
+}
+"#;
+
+/// `use iii_sdk::*` brings `function`; a file with no `use` of it does not.
+const RUST_GLOB: &str = "use iii_sdk::*;\n\n#[function]\nfn glob(p: In) -> Out { p }\n";
+const RUST_NONE: &str = "#[function]\nfn none(p: In) -> Out { p }\n\n#[sdk::function]\nfn renamed_crate(p: In) -> Out { p }\n";
+const RUST_CRATE: &str =
+    "use iii_sdk as sdk;\n\n#[sdk::function]\nfn aliased(p: In) -> Out { p }\n";
+
+#[test]
+fn rust_forms() {
+    let folder = worker(
+        "rust",
+        &[
+            ("src/main.rs", RUST),
+            ("src/glob.rs", RUST_GLOB),
+            ("src/none.rs", RUST_NONE),
+            ("src/aliased.rs", RUST_CRATE),
+        ],
+    );
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(
+        found.functions,
+        wanted(&[
+            ("w::aliased", &[("src/aliased.rs", 4, 4)]),
+            ("w::create", &[("src/main.rs", 6, 6)]),
+            ("w::glob", &[("src/glob.rs", 4, 4)]),
+            ("w::kept", &[("src/main.rs", 13, 13)]),
+            ("w::price", &[("src/main.rs", 10, 10)]),
+            ("w::rooted", &[("src/main.rs", 23, 23)]),
+        ])
+    );
+    assert_eq!(found.private, set(&["w::price"]));
+    assert_eq!(found.inferred, []);
+}
+
+const GO: &str = r#"package main
+
+import (
+	"context"
+
+	sdk "github.com/iii-hq/iii/sdk/packages/go/iii"
+	other "example.com/other"
+)
+
+func create(ctx context.Context, p In) (Out, error) { return Out{}, nil }
+
+func init() {
+	sdk.Fn(create)
+	sdk.Fn[In, Out](price, sdk.RegisterFunctionOptions{Description: "x", Private: true})
+	sdk.Fn(func(ctx context.Context, p In) (Out, error) { return Out{}, nil })
+	sdk.Fn(func(ctx context.Context, p In) (Out, error) { return Out{}, nil }, sdk.RegisterFunctionOptions{FunctionID: "w::literal"})
+	sdk.Fn(renamed, &sdk.RegisterFunctionOptions{FunctionID: "w::kept"})
+	sdk.Fn(h.method)
+	sdk.Fn(create, options)
+	other.Fn(create)
+	local := create
+	sdk.Fn(local)
+}
+
+func price(ctx context.Context, p In) (Out, error) { return Out{}, nil }
+
+func renamed(ctx context.Context, p In) (Out, error) { return Out{}, nil }
+
+func shadow() {
+	sdk := other.New()
+	sdk.Fn(create)
+}
+
+func typed(ctx context.Context, p In) (Out, error) { return Out{}, nil }
+
+var _ = sdk.Fn[In](typed)
+var _ = sdk.Fn[In](typed, sdk.RegisterFunctionOptions{Description: "y"})
+"#;
+
+/// The default name of the package is `iii`.
+const GO_PLAIN: &str = "package extra\n\nimport \"github.com/iii-hq/iii/sdk/packages/go/iii\"\n\nfunc handle(ctx context.Context, p In) (Out, error) { return Out{}, nil }\n\nvar _ = iii.Fn(handle)\n";
+
+#[test]
+fn go_forms() {
+    let folder = worker("go", &[("main.go", GO), ("extra/extra.go", GO_PLAIN)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(
+        found.functions,
+        wanted(&[
+            ("w::create", &[("main.go", 10, 10), ("main.go", 13, 13)]),
+            (
+                "w::handle",
+                &[("extra/extra.go", 5, 5), ("extra/extra.go", 7, 7)]
+            ),
+            ("w::kept", &[("main.go", 17, 17), ("main.go", 27, 27)]),
+            ("w::literal", &[("main.go", 16, 16)]),
+            ("w::price", &[("main.go", 14, 14), ("main.go", 25, 25)]),
+            (
+                "w::typed",
+                &[
+                    ("main.go", 34, 34),
+                    ("main.go", 36, 36),
+                    ("main.go", 37, 37)
+                ]
+            ),
+        ])
+    );
+    assert_eq!(found.private, set(&["w::price"]));
+    assert_eq!(found.inferred, []);
+}
+
+/// An `fn` definition whose id the scan cannot know is a registration whose id
+/// it cannot know: no function, the types of its handler have no owner, and a
+/// law on it is a type that the check cannot read.
+#[test]
+fn an_unknown_id_is_a_registration_with_a_computed_id() {
+    let body = "(async (p) => {\n  await write(p) satisfies Fx<Write<Data>>\n}) satisfies Fx<Idempotent>\n";
+    let head = "import { fn } from 'iii-sdk'\ntype Data = Folder<'/work/data'>\n";
+    let registered = worker(
+        "unknown-registered",
+        &[(
+            "worker.ts",
+            &format!(
+                "{head}iii.registerFunction(makeId(), async (p) => {{\n  await write(p) satisfies Fx<Write<Data>>\n}}) satisfies Fx<Idempotent>\n"
+            ),
+        )],
+    );
+    let defined = worker(
+        "unknown-defined",
+        &[("worker.ts", &format!("{head}fn{body}"))],
+    );
+    let registered = scan_worker(&registered, None, Some("w")).expect("the scan");
+    let defined = scan_worker(&defined, None, Some("w")).expect("the scan");
+    assert_eq!(defined, registered);
+    assert_eq!(ids(&defined), Vec::<&str>::new());
+    let typed = |text: &str| {
+        let found = defined.types.iter().find(|t| t.text == text);
+        found.cloned().expect("the type")
+    };
+    assert_eq!(typed("Write<Data>").functions, Vec::<String>::new());
+    assert_eq!(
+        typed("Idempotent").why,
+        "a law goes on the statement that registers one function"
+    );
+}
