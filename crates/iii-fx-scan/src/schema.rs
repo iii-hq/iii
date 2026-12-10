@@ -349,8 +349,15 @@ impl<'a> Modules<'a> {
 
     /// The type can be `undefined`: `void`, `undefined`, a union with one of
     /// them, or an alias of one. The converter knows it before it reads the
-    /// type, for the references from inside the type.
-    fn absent(&self, file: usize, node: N<'a>, depth: usize) -> bool {
+    /// type, for the references from inside the type. `known` has each alias
+    /// already walked, by (file, start): each alias is walked once.
+    fn absent(
+        &self,
+        file: usize,
+        node: N<'a>,
+        depth: usize,
+        known: &mut HashMap<(usize, usize), bool>,
+    ) -> bool {
         let node = unwrapped(node);
         match node.kind() {
             "predefined_type" => matches!(node.text().as_str(), "void" | "undefined"),
@@ -363,13 +370,21 @@ impl<'a> Modules<'a> {
                 flatten(node, "union_type", &mut members);
                 members
                     .into_iter()
-                    .any(|member| self.absent(file, member, depth + 1))
+                    .any(|member| self.absent(file, member, depth + 1, known))
             }
             "type_identifier" if depth < DEPTH => {
-                // Only an alias has a `value`.
-                self.find_type(file, node, &node.text(), 0)
-                    .and_then(|(at, declaration)| Some((at, declaration.field("value")?)))
-                    .is_some_and(|(at, value)| self.absent(at, value, depth + 1))
+                let Some((at, declaration)) = self.find_type(file, node, &node.text(), 0) else {
+                    return false;
+                };
+                let place = (at, declaration.start());
+                if let Some(&absent) = known.get(&place) {
+                    return absent;
+                }
+                let absent = declaration
+                    .field("value")
+                    .is_some_and(|value| self.absent(at, value, depth + 1, known));
+                known.insert(place, absent);
+                absent
             }
             _ => false,
         }
@@ -407,6 +422,15 @@ impl<'a> Modules<'a> {
                         return Some((file, statement));
                     }
                 }
+            }
+            // `function setup<T>()`, `class S<T>`: the name is a type parameter there.
+            if let Some(parameter) = s.field("type_parameters").and_then(|parameters| {
+                parameters
+                    .named()
+                    .into_iter()
+                    .find(|p| text(p.field("name")) == name)
+            }) {
+                return Some((file, parameter));
             }
             scope = s.parent();
         }
@@ -904,6 +928,7 @@ impl<'m, 'a> Converter<'m, 'a> {
             "type_alias_declaration" => declaration.field("value"),
             "interface_declaration" => declaration.field("body"),
             "enum_declaration" => return unread(file, node, "an enum"),
+            "type_parameter" => return unread(file, node, "a type parameter"),
             _ => return unread(file, node, "a class"),
         };
         if declaration.field("type_parameters").is_some() {
@@ -947,7 +972,7 @@ impl<'m, 'a> Converter<'m, 'a> {
             None => {}
         }
         self.declared.insert(key.clone(), place);
-        let absent = self.modules.absent(at, body, 0);
+        let absent = self.modules.absent(at, body, 0, &mut HashMap::new());
         self.absent.insert(key.clone(), absent);
         let out = self.read(at, body)?;
         let Some(schema) = out.schema else {

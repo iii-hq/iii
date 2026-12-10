@@ -281,8 +281,9 @@ an item.
   function type or a method, a computed key, a number key other than a safe decimal integer (up to
   2^53 - 1), a key type other than `string`, a `Promise` inside a value, a type from a package or
   not found (also one with the name `Promise`, `Record` or `Array`), a rest element, a generic
-  handler, two types with one name in one schema, and a type nested more than 64 levels. It is never
-  an ERROR, and the grade of the function does not change.
+  handler, a type parameter of a function or a class around the handler, two types with one name in
+  one schema, and a type nested more than 64 levels. It is never an ERROR, and the grade of the
+  function does not change.
 
 ```text
 worker.ts:33: orders::summary has no response schema: `Page<Order>` is a generic type

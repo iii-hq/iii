@@ -1304,3 +1304,116 @@ fn a_function_of_another_language_has_no_schema() {
         assert_eq!(schemas(&files), BTreeMap::new(), "{:?}", files[0].0);
     }
 }
+
+#[test]
+fn aliases_that_share_members_are_read_once() {
+    // A1 = A0 | A0, ..., A25 = A24 | A24: each alias is read once, not 2^25 times.
+    let types: String = std::iter::once("type A0 = string".to_string())
+        .chain((1..=25).map(|n| format!("type A{n} = A{} | A{}", n - 1, n - 1)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let found = request(&types, "{ x: A25 }");
+        let _ = done.send(found);
+    });
+    let found = wait
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the scan ends in time");
+    let found = schema(found);
+    assert_eq!(found["$defs"].as_object().map(|defs| defs.len()), Some(26));
+    assert_eq!(found["required"], json!(["x"]));
+}
+
+#[test]
+fn a_type_parameter_of_a_function_around_the_handler_is_not_read() {
+    for (around, line) in [
+        ("function setup<T>() {", 3),
+        ("const setup = <T,>() => {", 3),
+        ("class Setup<T> { run() {", 3),
+    ] {
+        let close = if around.starts_with("class") {
+            "}}"
+        } else {
+            "}"
+        };
+        let code = format!(
+            "type T = string\n\
+             {around}\n\
+               iii.registerFunction('w::f', async (p: {{ a: T }}) => p)\n\
+             {close}\n"
+        );
+        assert_eq!(
+            warning(
+                schemas(&[("worker.ts", &code)])
+                    .remove("w::f")
+                    .and_then(|s| s.request)
+            ),
+            format!("worker.ts:{line}: w::f has no request schema: `T` is a type parameter"),
+            "{around}"
+        );
+    }
+    // A parameter of another name leaves the type of the module.
+    let code = "type T = string\n\
+                function setup<U>() {\n\
+                  iii.registerFunction('w::f', async (p: T) => p)\n\
+                }\n";
+    assert_eq!(
+        schema(
+            schemas(&[("worker.ts", code)])
+                .remove("w::f")
+                .and_then(|s| s.request)
+        ),
+        json!({ "type": "string" })
+    );
+    // A type in the function body is nearer than the parameter.
+    let code = "function setup<T>() {\n\
+                  type T = number\n\
+                  iii.registerFunction('w::f', async (p: T) => p)\n\
+                }\n";
+    assert_eq!(
+        schema(
+            schemas(&[("worker.ts", code)])
+                .remove("w::f")
+                .and_then(|s| s.request)
+        ),
+        json!({ "type": "number" })
+    );
+}
+
+#[test]
+fn a_long_chain_of_aliases_is_nested_too_deep() {
+    // A1500 = A1499 | undefined, ...: the walk for `undefined` stops at the depth limit too.
+    let types: String = std::iter::once("type A0 = string".to_string())
+        .chain((1..=1500).map(|n| format!("type A{n} = A{} | undefined", n - 1)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let code = format!("{types}\niii.registerFunction('w::f', async (p: {{ x: A1500 }}) => p)\n");
+    assert!(
+        warning(
+            schemas(&[("worker.ts", &code)])
+                .remove("w::f")
+                .and_then(|s| s.request)
+        )
+        .ends_with("is a type nested too deep")
+    );
+}
+
+#[test]
+fn an_alias_read_twice_for_undefined_keeps_its_answer() {
+    let types =
+        "type Inner = string | undefined; type Y = Inner | number; type Z = Inner | boolean";
+    let found = schema(request(types, "{ y: Y; z: Z }"));
+    assert_eq!(found.get("required"), None, "{found}");
+}
+
+#[test]
+fn a_loop_of_aliases_with_two_members_ends() {
+    // Not valid TypeScript, and the scan still ends in time.
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(request("type L = L | L", "{ x: L }"));
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the scan ends in time");
+}
