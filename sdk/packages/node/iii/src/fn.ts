@@ -30,9 +30,10 @@ const ID_PART = /^[A-Za-z0-9_-]+$/
 
 /**
  * A definition of the process. The shape is a contract between copies of the
- * SDK: `register` registers the definition on a client.
+ * SDK: `register` registers the definition on a client, and `forget` drops a
+ * client that shut down.
  */
-type Definition = { readonly id: string; register(client: IIIClient): void }
+type Definition = { readonly id: string; register(client: IIIClient): void; forget(client: IIIClient): void }
 
 const DEFINITIONS: unique symbol = Symbol.for('iii-sdk.fn-definitions')
 
@@ -45,6 +46,11 @@ const definitions = global_[DEFINITIONS]
 /** Registers every definition of the process on a client that is being made. */
 export function registerDefinitions(client: IIIClient): void {
   for (const definition of definitions.values()) definition.register(client)
+}
+
+/** Drops a client that shut down from every definition of the process. */
+export function forgetDefinitions(client: IIIClient): void {
+  for (const definition of definitions.values()) definition.forget(client)
 }
 
 /** The manifest of the program's folder, read once per folder. */
@@ -125,7 +131,7 @@ export function fn<I = any, O = any>(handler: RemoteFunctionHandler<I, O>, optio
   const id = function_id ?? inferId(handler)
   if (definitions.has(id)) throw new Error(`function id already registered: ${id}`)
 
-  // The registration of each client; a client that shut down is skipped.
+  // The registration of each client, until the client shuts down.
   const refs = new Map<IIIClient, FunctionRef<I, O>>()
   // The hooks set on the returned ref, for the clients made later too.
   const hooks = new Map<string, (ref: FunctionRef<I, O>) => void>()
@@ -134,7 +140,6 @@ export function fn<I = any, O = any>(handler: RemoteFunctionHandler<I, O>, optio
     return [...refs].filter(([client]) => clients.has(client)).map(([, ref]) => ref)
   }
   const register = (client: IIIClient): void => {
-    for (const known of refs.keys()) if (!liveClients().has(known)) refs.delete(known)
     const ref = client.registerFunction<I, O>(id, handler, registration)
     refs.set(client, ref)
     for (const apply of hooks.values()) apply(ref)
@@ -144,7 +149,7 @@ export function fn<I = any, O = any>(handler: RemoteFunctionHandler<I, O>, optio
     for (const ref of live()) apply(ref)
     return functionRef
   }
-  const definition: Definition = { id, register }
+  const definition: Definition = { id, register, forget: (client) => refs.delete(client) }
 
   const functionRef: FunctionRef<I, O> = {
     id,

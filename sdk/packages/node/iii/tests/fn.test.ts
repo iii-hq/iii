@@ -273,6 +273,25 @@ describe('a duplicate id', () => {
   })
 })
 
+describe('a client that shuts down', () => {
+  it('leaves every definition of the process', async () => {
+    const forgot: IIIClient[] = []
+    // A definition of another copy of the SDK: the contract of the shared list.
+    definitions().set('other::kept', {
+      id: 'other::kept',
+      register: () => undefined,
+      forget: (c: IIIClient) => forgot.push(c),
+    })
+    fn(create)
+    const own = definitions().get('orders::create') as { forget: (client: IIIClient) => void }
+    const forget = vi.spyOn(own, 'forget')
+    const { client: made } = client('stops')
+    await made.shutdown()
+    expect(forget).toHaveBeenCalledWith(made)
+    expect(forgot).toEqual([made])
+  })
+})
+
 describe('the returned ref', () => {
   it('applies its hooks to the clients made later', async () => {
     const added: Observer[] = []

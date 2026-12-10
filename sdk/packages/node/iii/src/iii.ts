@@ -31,7 +31,7 @@ import {
 import { streamInUseError } from './channels'
 import { InvocationError, isErrorBody, ObserveRejection, RegistrationRejectedError, StreamAbortedError } from './errors'
 import { compileFilter, FilterError } from './filter'
-import { registerDefinitions } from './fn'
+import { forgetDefinitions, registerDefinitions } from './fn'
 import {
   DEFAULT_BRIDGE_RECONNECTION_CONFIG,
   DEFAULT_INVOCATION_TIMEOUT_MS,
@@ -2122,6 +2122,7 @@ class Sdk implements IIIClient {
    */
   shutdown = async (): Promise<void> => {
     removeClient(this)
+    forgetDefinitions(this)
     this.isShuttingDown = true
     this.removeProcessMarker()
 
