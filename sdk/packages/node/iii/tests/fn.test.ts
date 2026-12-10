@@ -273,6 +273,43 @@ describe('a duplicate id', () => {
   })
 })
 
+describe('a definition that fails', () => {
+  it('with options that are not JSON throws when it is defined, and is not made', () => {
+    const metadata: Record<string, unknown> = {}
+    metadata.self = metadata
+    expect(() => fn(create, { metadata })).toThrow(/^fn: the options of orders::create are not JSON: /)
+    expect(definitions().has('orders::create')).toBe(false)
+    const { socket } = client('after')
+    expect(registered(socket)).toEqual([])
+  })
+
+  it('takes a copy of the options when it is defined', () => {
+    const metadata = { tier: 1 }
+    fn(create, { metadata })
+    metadata.tier = 2
+    const { socket } = client('copy')
+    expect(registrations(socket)[0]).toMatchObject({ metadata: { tier: 1 } })
+  })
+
+  it('that a client being made refuses is logged, and the client is made with the others', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const refused = new Error('refused')
+    // A definition of another copy of the SDK that a client refuses.
+    definitions().set('other::broken', {
+      id: 'other::broken',
+      register: () => {
+        throw refused
+      },
+      forget: () => undefined,
+    })
+    fn(create)
+    const { client: made, socket } = client('made')
+    expect(registered(socket)).toEqual(['orders::create'])
+    expect(error).toHaveBeenCalledWith('[iii] fn: other::broken did not register on this client', refused)
+    expect(sdk.currentClient()).toBe(made)
+  })
+})
+
 describe('a client that shuts down', () => {
   it('leaves every definition of the process', async () => {
     const forgot: IIIClient[] = []

@@ -559,15 +559,15 @@ class Sdk implements IIIClient {
     this.interface = iface
     if (warning) this.logWarn(warning)
 
-    // The functions that `fn` defined in the process. Before the connection:
-    // a definition this client refuses leaves no client and no socket.
-    registerDefinitions(this)
-
     // Lets `iii ps` find this worker however it was started.
     this.removeProcessMarker = announceProcess(this.address, this.workerName)
 
     this.reporter.start()
     this.connect()
+
+    // The functions that `fn` defined in the process, sent once the socket
+    // opens. A definition this client refuses is logged: the client is made.
+    registerDefinitions(this, (id, error) => this.logError(`fn: ${id} did not register on this client`, error))
 
     // Last: a constructor that throws (a bad URL) leaves no client in the process.
     addClient(this)

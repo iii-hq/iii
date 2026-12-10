@@ -43,9 +43,19 @@ const global_ = globalThis as Shared
 global_[DEFINITIONS] ??= new Map()
 const definitions = global_[DEFINITIONS]
 
-/** Registers every definition of the process on a client that is being made. */
-export function registerDefinitions(client: IIIClient): void {
-  for (const definition of definitions.values()) definition.register(client)
+/**
+ * Registers every definition of the process on a client that is being made.
+ * A definition that the client refuses goes to `failed`, and the others still
+ * register: the client is made in any case.
+ */
+export function registerDefinitions(client: IIIClient, failed: (id: string, error: unknown) => void): void {
+  for (const definition of definitions.values()) {
+    try {
+      definition.register(client)
+    } catch (error) {
+      failed(definition.id, error)
+    }
+  }
 }
 
 /** Drops a client that shut down from every definition of the process. */
@@ -124,12 +134,20 @@ function inferId(handler: RemoteFunctionHandler): string {
 // biome-ignore lint/suspicious/noExplicitAny: the handler's types default to any so untyped handlers type-check
 export function fn<I = any, O = any>(handler: RemoteFunctionHandler<I, O>, options?: FnOptions): FunctionRef<I, O> {
   if (typeof handler !== 'function') throw new TypeError('fn: the handler must be a function')
-  const { function_id, ...registration } = options ?? {}
+  const { function_id, ...given } = options ?? {}
   if (function_id !== undefined && (typeof function_id !== 'string' || function_id.trim() === '')) {
     throw new Error('fn: function_id must be a non-empty string')
   }
   const id = function_id ?? inferId(handler)
   if (definitions.has(id)) throw new Error(`function id already registered: ${id}`)
+  // A copy, as the registration call takes it: options that are not JSON fail
+  // here, not in a client made later.
+  let registration: RegisterFunctionOptions
+  try {
+    registration = JSON.parse(JSON.stringify(given)) as RegisterFunctionOptions
+  } catch (error) {
+    throw new TypeError(`fn: the options of ${id} are not JSON: ${error instanceof Error ? error.message : error}`)
+  }
 
   // The registration of each client, until the client shuts down.
   const refs = new Map<IIIClient, FunctionRef<I, O>>()
