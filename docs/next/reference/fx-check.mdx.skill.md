@@ -77,13 +77,59 @@ worker's label: the list of each function, the grade of each function, and the e
 | ----------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `iii.worker.yaml` | read            | `name`, `language`, `deploy`, `bin`, `scripts.install`, `scripts.start`, `dependencies`, `build`.                       |
 | `cases.json`      | read            | The cases. See [`cases.json`](#casesjson).                                                                              |
-| the source files  | read            | The scan of the effect types, and the files uploaded to the VM.                                                         |
+| the source files  | read            | The scan of the functions and the effect types, and the files uploaded to the VM.                                       |
 | `interface.json`  | written         | Written by each check that ends, with or without ERRORs, when its bytes change. See [`interface.json`](#interfacejson). |
 
 The check writes nothing else in the folder. Builds, coverage files, and logs go to
 `$TMPDIR/iii-fx-check-<uuid>/`. These names stay out of the upload and the Go copy, at any depth:
 `cases.json`, `effects.json`, `interface.json`, `node_modules`, `target`, `.git`, `.venv`,
 `__pycache__`.
+
+## The functions of the source
+
+The scan finds each function of the worker by its registration call or by its `fn` definition. The
+lines of its handler, and of each local function that the handler names, are the lines of the
+function: its types, its calls, and its grade.
+
+| Language               | Registration call                                    | `fn` definition                                                                                                                                                              |
+| ---------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| JavaScript, TypeScript | `iii.registerFunction('orders::create', handler)`    | `fn(async function create(p) {...})`, `fn(create, options)`; `fn` from `import { fn } from 'iii-sdk'`, with `as`, or `iii.fn` from `import * as iii from 'iii-sdk'`          |
+| Python                 | `iii.register_function("audit::log", handler)`       | `@fn` or `@fn(...)` on a `def` or `async def`; `fn` from `from iii import fn`, with `as`, or `@iii.fn` from `import iii`, with `as`                                          |
+| Rust                   | `iii.register_function("notes::get", registration)`  | `#[iii_sdk::function(...)]` on a `fn`; `#[function(...)]` with `use iii_sdk::function`, with `as`, a list, or `use iii_sdk::*`; `#[sdk::function]` with `use iii_sdk as sdk` |
+| Go                     | `client.RegisterFunction("stock::reserve", handler)` | `iii.Fn(handler, iii.RegisterFunctionOptions{...})`, `iii.Fn[In, Out](...)`; `iii` is the import of `github.com/iii-hq/iii/sdk/packages/go/iii`, or its alias                |
+
+The id of an `fn` definition:
+
+| Source                                                   | Id                                                                                                                                                                                                                                                                            |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `function_id` (`FunctionID` in Go), a text or a constant | That text.                                                                                                                                                                                                                                                                    |
+| No `function_id`                                         | `<worker>::<handler>`: `name` of `iii.worker.yaml`, and the name of the handler. Each part matches `[A-Za-z0-9_-]+`.                                                                                                                                                          |
+| The name of the handler                                  | TypeScript: the name of the function expression, else of the function or arrow that a `function`, `const`, `let`, or `var` in scope declares with the name passed (`Function.name`). Python: the name of the `def`, in NFKC. Rust: the name of the `fn`. Go: the name passed. |
+
+- `create` in `fn(async function create(p) {...})` of the worker `orders` is `orders::create`. So is
+  `fn(create)` after `async function create(p) {...}` or `const create = async (p) => {...}`.
+- The scan does not know the id of an `fn` definition with no `function_id` and one of these: an
+  anonymous handler (a TypeScript arrow passed as it is, a Go function literal), a handler that is
+  not a name (`s.create`, `makeHandler()`), options that are not a literal or that spread another
+  value (`{ ...base }`, `**options`, a variable), no `name` in `iii.worker.yaml`, or a part out of
+  the pattern (`my.worker`, `café`). It does not know the id of a `function_id` that is computed.
+  Such a definition is a registration with an id that the scan cannot know: the function has no
+  lines, its types have no function, and a law on it is an ERROR.
+- A local name hides the import of `fn`, as it hides the library (see the table of
+  [Calls through the library](#calls-through-the-library)). Python: a name of a function around the
+  decorator.
+- A law goes on the statement of the definition: `fn(handler) satisfies Fx<Idempotent>`,
+  `iii.Fn(fx.Do[fx.Commutative](handler), options)`. `private: true` (`Private: true` in Go) in the
+  options makes the function private.
+- A build tool can rename a JavaScript function: esbuild without `keepNames` (Vite, Vitest, tsup)
+  gives `create2` to `function create` when another `create` is in scope, and a minifier changes the
+  names. When the worker does not register the id that the scan infers from the name, the check
+  gives a warning on the line of the definition. The warning names each registered id that is the
+  inferred id with a number after it:
+
+```text
+worker.ts:81: the worker did not register orders::create, the id that `fn` infers from the name of the function. It registered orders::create2. A build tool can rename the function: set `function_id`, or keep the names (`keepNames` in esbuild).
+```
 
 ## `interface.json`
 
