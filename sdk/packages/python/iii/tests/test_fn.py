@@ -338,10 +338,11 @@ def test_a_definition_after_the_client_registers_on_every_live_client(
     program: Callable[..., Path], connect: Callable[..., III], engine_factory: Callable[..., FakeEngine]
 ) -> None:
     program()
-    first, second, gone = engine_factory(), engine_factory(), engine_factory()
+    first, second, gone_engine = engine_factory(), engine_factory(), engine_factory()
     connect(first)
     connect(second)
-    connect(gone).shutdown()
+    gone = connect(gone_engine)
+    gone.shutdown()
 
     @fn
     def create(data: Any) -> Any:
@@ -349,7 +350,8 @@ def test_a_definition_after_the_client_registers_on_every_live_client(
 
     _registered(first, "orders::create")
     _registered(second, "orders::create")
-    assert "orders::create" not in _ids(gone)
+    assert "orders::create" not in _ids(gone_engine)
+    assert "orders::create" not in gone._functions
 
 
 def test_each_client_registers_each_definition_once(
@@ -630,9 +632,11 @@ def test_a_payload_that_is_not_the_model_fails_the_call(
     program: Callable[..., Path], connect: Callable[..., III], engine: FakeEngine
 ) -> None:
     program()
+    ran: list[Any] = []
 
     @fn
     def double(data: Count) -> Count:
+        ran.append(data)
         return Count(value=data.value * 2)
 
     connect(engine)
@@ -640,6 +644,7 @@ def test_a_payload_that_is_not_the_model_fails_the_call(
     answer = _answer(engine, "orders::double", {"value": "many"}, "inv-1")
     assert "result" not in answer
     assert "value" in answer["error"]["message"]
+    assert ran == []  # the handler never runs with the payload
 
 
 class Counter:
