@@ -652,10 +652,12 @@ fn install(project: &Project, installs: &[Value]) {
         said.contains("'valeu' does not exist in type 'StateSetInput'"),
         "tsc gives another error:\n{said}"
     );
-    eprintln!(
-        "step 3: orders-a: tsc -p tsconfig.wrong.json fails: {}",
-        said.trim()
-    );
+    // Indented: the tsc problem matcher of `actions/setup-node` reads a line
+    // that starts with `file(line,col): error TS…` as an error of the run.
+    eprintln!("step 3: orders-a: tsc -p tsconfig.wrong.json fails, as it must:");
+    for line in said.trim().lines() {
+        eprintln!("    {line}");
+    }
 }
 
 /// What `orders-a::run` writes and `orders-b::run` reads for `order`.
