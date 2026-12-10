@@ -245,12 +245,12 @@ start in `start_after` order. Each one gets `III_URL` (the check's engine), `III
 The library of [`fx::generate`](./fx-generate) is the folder `worker-clients/` beside the compose
 file. The check uses it when the worker under test has a compose entry and the folder is there.
 
-| Use      | What the check does                                                                                                                                                                                       |
-| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The scan | Reads each call through the library as a call to its function id. See [Calls through the library](#calls-through-the-library).                                                                            |
-| The VMs  | Puts `worker-clients/` at `/worker-clients` in each VM of the run, read-only, before the install. A path from the worker folder, as `../../worker-clients/javascript`, reads the same files from `/work`. |
-| `source` | Leaves out a path dependency on a package of the library, with no warning. See [`source`](#source).                                                                                                       |
-| Warnings | A file of the library is older than the `interface.json` of a worker that the worker under test calls through it. See [Warnings of the library](#warnings-of-the-library).                                |
+| Use      | What the check does                                                                                                                                                                                                                                                                                                                                                                            |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The scan | Reads each call through the library as a call to its function id. See [Calls through the library](#calls-through-the-library).                                                                                                                                                                                                                                                                 |
+| The VMs  | Puts `worker-clients/` in each VM of the run before the install, at the place that the worker folder has to it on the host: a path from the worker folder, as `../../worker-clients/javascript` or `./worker-clients/javascript`, reads the same files from `/work`. The files have no write bits; a read-only mount is best effort. See [`/worker-clients` in a VM](#worker-clients-in-a-vm). |
+| `source` | Leaves out a path dependency on a package of the library, with no warning. See [`source`](#source).                                                                                                                                                                                                                                                                                            |
+| Warnings | A file of the library is older than the `interface.json` of a worker that the worker under test calls through it. See [Warnings of the library](#warnings-of-the-library).                                                                                                                                                                                                                     |
 
 ### Calls through the library
 
@@ -285,6 +285,8 @@ file. The check uses it when the worker under test has a compose entry and the f
   `for` binds its name after the value it reads and before its body. A call at the top level, or in
   a default value of a `def` there, reads a name as it is at that place in the file. A call in a
   function reads it as it is at the end of the file.
+- Python: the clauses of one `import` bind in their order: after
+  `import worker_clients.state as s, other as s`, `s` is `other`.
 - Python: an import of the library in a function or in a class body is a name of that scope only.
   The code of a function or of a class body runs in order: a call there reads the last binding of
   the name before it. A call in a function inside it reads the last binding of the name in it. In a
@@ -294,12 +296,12 @@ file. The check uses it when the worker under test has a compose entry and the f
 - A local name hides the library in its scope: the call is not read there. A call outside that scope
   is read. See the table below.
 
-| Language               | A local name                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| JavaScript, TypeScript | A parameter, `let`, `const`, `var`, a function or a class, a `catch` parameter, a `for` variable, in a function or a block around the call. A pattern binds each of its names. The name of a function or class expression, inside it. A default value of a parameter does not see the `var` names of the body. The cases of a `switch` are one block. A `var` of `for (var x of y)` or `for (var x in y)` is a name of the function.   |
-| Python                 | A parameter, an assignment, a `for`, `with` or `except` name, a `def`, a `class`, or an import of another module in a function or a class body around the call, unless `global` or `nonlocal`. A variable of a comprehension or a lambda. A default value and the first iterable of a comprehension are in the scope around it. A function or a comprehension does not see the names of a class body.                                  |
-| Rust                   | Before a bare call (`set(x)`, `with_client(&c)`): `let`, a function parameter, a closure parameter, a `match` pattern, a function of a block. A `for` pattern in the loop body. An `if let` or `while let` pattern in its block and in the conditions after it, not in `else`. A path, as `state::set(x)`, is not a local value. A function item sees the functions of the blocks around it, not the values of the function around it. |
-| Go                     | A parameter, a receiver, a named result, `:=`, `var`, `const` or `type` before the call, a `for`, `range`, `select` or type switch variable.                                                                                                                                                                                                                                                                                           |
+| Language               | A local name                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| JavaScript, TypeScript | A parameter, `let`, `const`, `var`, a function or a class, a `catch` parameter, a `for` variable, in a function or a block around the call. A pattern binds each of its names. The name of a function or class expression, inside it. A default value of a parameter does not see the `var` names of the body. The cases of a `switch` are one block. A `var` of `for (var x of y)` or `for (var x in y)` is a name of the function. A computed key of a method (`[state.set(x)](state) {}`) is outside the scope of its parameters. |
+| Python                 | A parameter, an assignment, a `for`, `with` or `except` name, a `def`, a `class`, or an import of another module in a function or a class body around the call, unless `global` or `nonlocal`. A variable of a comprehension or a lambda. A default value and the first iterable of a comprehension are in the scope around it. A function, a comprehension or a class body does not see the names of a class body around it.                                                                                                        |
+| Rust                   | Before a bare call (`set(x)`, `with_client(&c)`): `let`, a function parameter, a closure parameter, a `match` pattern, a function of a block. A `for` pattern in the loop body. An `if let` or `while let` pattern in its block and in the conditions after it, not in `else`. A path, as `state::set(x)`, is not a local value. A function item sees the functions of the blocks around it, not the values of the function around it.                                                                                               |
+| Go                     | A parameter, a receiver, a named result, `:=`, `var`, `const` or `type` before the call (in a group, each spec before the call), a `for`, `range`, `select` or type switch variable.                                                                                                                                                                                                                                                                                                                                                 |
 
 ### Warnings of the library
 
@@ -318,17 +320,27 @@ worker-clients/javascript/state.d.ts, worker-clients/javascript/state.js are old
 
 ### `/worker-clients` in a VM
 
-The check uploads the files of `worker-clients/` as a second archive, after the files of the worker,
-and unpacks it at `/worker-clients`. The names that stay out of the upload of a worker stay out of
-it too. Each VM gets its own copy: a write in `/worker-clients` does not reach the library on the
-host. The files and folders of the copy lose their write bits, and the guest mounts the folder on
-itself read-only (`mount --bind`, then `remount,bind,ro`). The upload call of the sandbox has no
-read-only mode: a guest with no `mount` keeps only the modes, and root in the guest can write in its
-copy.
+The check uploads the files of `worker-clients/` as a second archive, after the files of the worker.
+It unpacks it at the place that the worker folder has to `worker-clients` on the host, from `/work`:
 
-A path from `/work` to the library resolves with any number of `../`: `/work/..` is `/`, so
+| Worker folder                      | The library in its VM               |
+| ---------------------------------- | ----------------------------------- |
+| `workers/<w>`, or deeper           | `/worker-clients`                   |
+| The compose folder                 | `/work/worker-clients`              |
+| A folder out of the compose folder | The same relative path from `/work` |
+
+A path from `/work` resolves with any number of `../`: `/work/..` is `/`, so
 `../worker-clients/javascript` and `../../worker-clients/javascript` are both
-`/worker-clients/javascript`.
+`/worker-clients/javascript`. A link `worker-clients` keeps its name in the VM, with the files of
+the folder that it links to. The upload of a worker in the compose folder has no file of the
+library: the library archive gives them.
+
+The names that stay out of the upload of a worker stay out of the library archive too. Each VM gets
+its own copy: a write in it does not reach the library on the host. The files and folders of the
+copy lose their write bits. Then the guest mounts the folder on itself read-only (`mount --bind`,
+then `remount,bind,ro`). The mount is best effort: when `mount` is not there or fails, the copy
+keeps only the modes, and root in the guest can write in its copy. The upload call of the sandbox
+has no read-only mode.
 
 ### The builds and the library
 
@@ -337,7 +349,7 @@ A path from `/work` to the library resolves with any number of `../`: `/work/..`
 | Go, the worker under test       | A copy at `<build>/root/<the path of the worker folder from the compose folder>`, with a copy of `worker-clients/go` at `<build>/root/worker-clients/go`. A relative `replace` to the library resolves. |
 | Go, a worker that the run needs | The worker folder.                                                                                                                                                                                      |
 | Rust                            | The worker folder.                                                                                                                                                                                      |
-| JavaScript, TypeScript, Python  | No host build: the install runs in the VM, with the library at `/worker-clients`.                                                                                                                       |
+| JavaScript, TypeScript, Python  | No host build: the install runs in the VM, with the library at its place (see [`/worker-clients` in a VM](#worker-clients-in-a-vm)).                                                                    |
 
 `<build>` is `$TMPDIR/iii-fx-check-<uuid>/build/<worker>`. The folders are the real folders:
 `worker-clients` and the worker folder can be links. A Go worker under test whose real folder is not
@@ -480,15 +492,16 @@ panic, and a failure before the first log remove the check's folder.
 
 ## Limits
 
-| Limit                                                                                    | Effect                                                                                   |
-| ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `env_file` of a container is not read                                                    | Only `environment` reaches the worker.                                                   |
-| A `package://` bundle in the run                                                         | `FX_BAD_REQUEST`.                                                                        |
-| A Go `replace` directive with a relative path to a folder other than `worker-clients/go` | The Go build of the worker under test runs in a copy, where the path does not resolve.   |
-| Each Rust build starts with an empty target folder                                       | Each check builds from scratch.                                                          |
-| `vm_command` cases                                                                       | `FX_BAD_REQUEST`.                                                                        |
-| `build.prebuild` in a manifest                                                           | `FX_BAD_REQUEST`.                                                                        |
-| A local path dependency of Go, JavaScript, Python                                        | A warning. Its code is not in `source`.                                                  |
-| A `package://` worker that is not in the run                                             | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item. |
-| One VM of 2048 MiB per worker of the run                                                 | A run of many workers needs that memory on the host.                                     |
-| Windows and Intel Macs                                                                   | `FX_NO_SANDBOX`.                                                                         |
+| Limit                                                                                            | Effect                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env_file` of a container is not read                                                            | Only `environment` reaches the worker.                                                                                                                   |
+| A `package://` bundle in the run                                                                 | `FX_BAD_REQUEST`.                                                                                                                                        |
+| A Go `replace` directive with a relative path to a folder other than `worker-clients/go`         | The Go build of the worker under test runs in a copy, where the path does not resolve.                                                                   |
+| Each Rust build starts with an empty target folder                                               | Each check builds from scratch.                                                                                                                          |
+| `vm_command` cases                                                                               | `FX_BAD_REQUEST`.                                                                                                                                        |
+| `build.prebuild` in a manifest                                                                   | `FX_BAD_REQUEST`.                                                                                                                                        |
+| A local path dependency of Go, JavaScript, Python                                                | A warning. Its code is not in `source`.                                                                                                                  |
+| A `package://` worker that is not in the run                                                     | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item.                                                                 |
+| The scan of calls through the library reads a branch (`if`, `try`, a loop) as a step of the text | A name bound again in a branch is bound again after it on each path: a call through the library after it is not read. The VM run still records the call. |
+| One VM of 2048 MiB per worker of the run                                                         | A run of many workers needs that memory on the host.                                                                                                     |
+| Windows and Intel Macs                                                                           | `FX_NO_SANDBOX`.                                                                                                                                         |
