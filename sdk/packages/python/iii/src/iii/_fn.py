@@ -14,6 +14,7 @@ the program (``__main__.__file__``). ``III_WORKER_NAME`` does not change it.
 
 from __future__ import annotations
 
+import copy
 import functools
 import inspect
 import json
@@ -60,39 +61,62 @@ class _Definition:
         return client.register_function(self.function_id, self.handler, **self.options)
 
 
-def _input_model(handler: Callable[..., Any]) -> type[BaseModel] | None:
-    """The Pydantic model of the handler's first parameter, if it has one."""
+class _Annotation:
+    """One annotation of ``target``, as ``get_type_hints`` reads it: in the
+    globals of ``target``, without the other annotations."""
+
+    def __init__(self, target: Callable[..., Any], name: str, annotation: Any) -> None:
+        self.__annotations__ = {name: annotation}
+        self.__wrapped__ = target
+
+
+def _is_model(hint: Any) -> bool:
     try:
-        hints = get_type_hints(handler)
-        first = next(iter(inspect.signature(handler).parameters.values()), None)
-    except Exception:
-        return None
-    hint = hints.get(first.name) if first is not None else None
-    return hint if isinstance(hint, type) and issubclass(hint, BaseModel) else None
+        return isinstance(hint, type) and issubclass(hint, BaseModel)
+    except TypeError:  # a generic alias on Python 3.10
+        return False
 
 
 def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
     """The handler, given the payload as the model of its first parameter.
 
-    The wrapper keeps the signature and the hints of the handler, so the
-    schemas and the ``metadata`` argument stay as they are.
+    The model is resolved at the first call, so a model defined after the
+    handler counts. The wrapper keeps the signature and the hints of the
+    handler (of its ``__call__`` for a callable object), so the schemas and
+    the ``metadata`` argument stay as they are.
     """
-    model = _input_model(handler)
-    if model is None:
+    # A callable object: the hints of its bound `__call__`; the object is what runs.
+    call: Callable[..., Any] | None = getattr(handler, "__call__", None)
+    target = handler if inspect.isroutine(handler) or call is None else call
+    try:
+        first = next(iter(inspect.signature(target).parameters.values()), None)
+    except (TypeError, ValueError):
         return handler
+    if first is None or first.annotation is inspect.Parameter.empty:
+        return handler
+    hint = _Annotation(target, first.name, first.annotation)
+    #: The model once resolved (``None``: not a model); empty until then.
+    resolved: list[type[BaseModel] | None] = []
 
     def payload(data: Any) -> Any:
-        return data if isinstance(data, model) else model.model_validate(data)
+        if not resolved:
+            try:
+                annotation = get_type_hints(hint)[first.name]
+            except Exception:
+                return data  # not resolved yet: tried again on the next call
+            resolved.append(annotation if _is_model(annotation) else None)
+        model = resolved[0]
+        return data if model is None or isinstance(data, model) else model.model_validate(data)
 
     if is_async_callable(handler):
 
-        @functools.wraps(handler)
+        @functools.wraps(target)
         async def typed_async(data: Any, *args: Any, **kwargs: Any) -> Any:
             return await handler(payload(data), *args, **kwargs)
 
         return typed_async
 
-    @functools.wraps(handler)
+    @functools.wraps(target)
     def typed(data: Any, *args: Any, **kwargs: Any) -> Any:
         return handler(payload(data), *args, **kwargs)
 
@@ -249,21 +273,26 @@ def _resolve_format(value: Any) -> Any:
     return python_type_to_format(value) if isinstance(value, type) else value
 
 
-def _check_options(function_id: str, options: dict[str, Any]) -> None:
-    """The errors ``register_function`` would raise for the options, now."""
+def _kept_options(function_id: str, options: dict[str, Any]) -> dict[str, Any]:
+    """The options as every client registers them: checked now, for the errors
+    ``register_function`` would raise, and copied, so a later change of the
+    caller's objects reaches no client."""
     args_format = options["args_format"]
+    resolved_args = snapshot(_resolve_format(args_format), "args_format") if args_format is not None else None
     message = RegisterFunctionMessage(
         id=function_id,
         description=options["description"],
         metadata=options["metadata"],
         request_format=options["request_format"],
         response_format=options["response_format"],
-        args_format=snapshot(_resolve_format(args_format), "args_format") if args_format is not None else None,
+        args_format=resolved_args,
     )
     try:
         _wire_json.dumps(message.model_dump(by_alias=True, exclude_none=True))
     except (TypeError, ValueError) as error:
         raise TypeError(f"@fn {function_id}: the options are not JSON: {error}") from None
+    kept = copy.deepcopy({key: options[key] for key in ("metadata", "request_format", "response_format")})
+    return {**options, **kept, "args_format": resolved_args}
 
 
 def _define(handler: H, function_id: str | None, options: dict[str, Any]) -> H:
@@ -275,8 +304,7 @@ def _define(handler: H, function_id: str | None, options: dict[str, Any]) -> H:
         raise TypeError(f"function_id must be str, got {type(function_id).__name__}")
     elif not function_id.strip():
         raise ValueError("function_id is empty")
-    _check_options(function_id, options)
-    definition = _Definition(function_id, _typed(handler), options)
+    definition = _Definition(function_id, _typed(handler), _kept_options(function_id, options))
     with _LOCK:
         if any(known.function_id == function_id for known in _DEFINITIONS):
             raise ValueError(f"function id '{function_id}' already registered")

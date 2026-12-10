@@ -625,3 +625,71 @@ def test_a_payload_that_is_not_the_model_fails_the_call(
     answer = _answer(engine, "orders::double", {"value": "many"}, "inv-1")
     assert "result" not in answer
     assert "value" in answer["error"]["message"]
+
+
+class Counter:
+    def __call__(self, data: Count) -> Count:
+        return Count(value=data.value * 2)
+
+
+class AsyncCounter:
+    async def __call__(self, data: Count) -> Count:
+        return Count(value=data.value * 2)
+
+
+@pytest.mark.parametrize("handler", [Counter(), AsyncCounter()], ids=["sync", "async"])
+def test_a_callable_object_typed_with_a_model_gets_the_payload_as_the_model(
+    connect: Callable[..., III], engine: FakeEngine, handler: Any
+) -> None:
+    fn(handler, function_id="orders::count")
+    connect(engine)
+    assert _registered(engine, "orders::count")["request_format"]["title"] == "Count"
+    assert _answer(engine, "orders::count", {"value": 21}, "inv-1")["result"] == {"value": 42}
+
+
+def _returns_later(data: Count) -> Later:  # noqa: F821 (`Later` is never defined)
+    return Count(value=data.value * 2)
+
+
+def _takes_later(data: LaterInput) -> Count:  # noqa: F821 (the test defines `LaterInput`)
+    return Count(value=data.value * 2)
+
+
+def test_a_return_annotation_that_does_not_resolve_keeps_the_input_model(
+    connect: Callable[..., III], engine: FakeEngine
+) -> None:
+    fn(_returns_later, function_id="orders::later")
+    connect(engine)
+    _registered(engine, "orders::later")
+    assert _answer(engine, "orders::later", {"value": 21}, "inv-1")["result"] == {"value": 42}
+
+
+def test_an_input_model_defined_after_the_handler_is_applied(
+    monkeypatch: pytest.MonkeyPatch, connect: Callable[..., III], engine: FakeEngine
+) -> None:
+    fn(_takes_later, function_id="orders::later")
+    monkeypatch.setattr(sys.modules[__name__], "LaterInput", Count, raising=False)
+    connect(engine)
+    assert _registered(engine, "orders::later")["request_format"]["title"] == "Count"
+    assert _answer(engine, "orders::later", {"value": 21}, "inv-1")["result"] == {"value": 42}
+
+
+def test_the_options_are_kept_as_they_were_when_defined(
+    connect: Callable[..., III], engine_factory: Callable[..., FakeEngine]
+) -> None:
+    tags = ["a"]
+    request = {"type": "object", "properties": {"id": {"type": "string"}}}
+    args = {"type": "object", "properties": {"every": {"type": "string"}}}
+    fn(lambda data: data, function_id="orders::kept", metadata={"tags": tags}, request_format=request, args_format=args)
+    first = engine_factory()
+    connect(first)
+    tags.append("b")
+    request["properties"]["extra"] = {"type": "integer"}
+    args["properties"]["extra"] = {"type": "integer"}
+    second = engine_factory()
+    connect(second)
+    for engine in (first, second):
+        frame = _registered(engine, "orders::kept")
+        assert frame["metadata"] == {"tags": ["a"]}
+        assert frame["request_format"] == {"type": "object", "properties": {"id": {"type": "string"}}}
+        assert frame["args_format"] == {"type": "object", "properties": {"every": {"type": "string"}}}
