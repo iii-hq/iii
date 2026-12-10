@@ -704,3 +704,42 @@ fn rust_use_in_its_scope() {
         ["w::create", "w::in_block", "w::through_super"]
     );
 }
+
+const GO_NAMES: &str = r#"package main
+
+import (
+	"context"
+
+	"github.com/iii-hq/iii/sdk/packages/go/iii"
+)
+
+func create(ctx context.Context, p In) (Out, error) { return Out{}, nil }
+
+func generic[T any](ctx context.Context, p T) (Out, error) { return Out{}, nil }
+
+var alias = create
+
+var literal = func(ctx context.Context, p In) (Out, error) { return Out{}, nil }
+
+var _ = iii.Fn(create)
+var _ = iii.Fn(alias)
+var _ = iii.Fn(literal)
+var _ = iii.Fn(generic[In])
+var _ = iii.Fn(elsewhere)
+"#;
+
+/// The other file of the package `main`.
+const GO_OTHER_FILE: &str = "package main\n\nfunc elsewhere(ctx context.Context, p In) (Out, error) { return Out{}, nil }\n";
+
+/// Go names the handler by its function: a variable holds a function of
+/// another name (`alias` is `create` at run time), or a function literal, so
+/// only the name of a function declaration infers the id.
+#[test]
+fn go_names_of_function_declarations() {
+    let folder = worker(
+        "go-names",
+        &[("main.go", GO_NAMES), ("other.go", GO_OTHER_FILE)],
+    );
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(ids(&found), ["w::create", "w::elsewhere"]);
+}
