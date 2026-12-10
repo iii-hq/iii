@@ -163,6 +163,8 @@ _NULLS = frozenset({"", "~", "null", "Null", "NULL"})
 _DOUBLE = re.compile(r'"((?:[^"\\]|\\.)*)"[ \t]*(?:#.*)?')
 _SINGLE = re.compile(r"'((?:[^']|'')*)'[ \t]*(?:#.*)?")
 _COMMENT = re.compile(r"(?:^|[ \t])#")
+#: A top-level `name` key, as the Node, Go and Rust readers take it.
+_NAME_KEY = re.compile(r"name[ \t]*:((?:[ \t].*)?)")
 
 
 def _plain(raw: str) -> str | None:
@@ -190,12 +192,10 @@ def manifest_name(text: str) -> str | None:
     on its own line. ``None`` when there is none, or it is another form."""
     lines = text.splitlines()
     for index, line in enumerate(lines):
-        if not line.startswith("name:"):
-            continue
-        raw = line[len("name:") :]
-        if raw and raw[0] not in " \t":
-            continue  # `name:x` is one scalar, not the key `name`
-        raw = raw.strip(" \t")
+        key = _NAME_KEY.fullmatch(line)
+        if key is None:
+            continue  # another key, an indented line, or `name:x` (one scalar)
+        raw = key.group(1).strip(" \t")
         if raw.startswith('"'):
             double = _DOUBLE.fullmatch(raw)
             if double is None:
@@ -216,10 +216,11 @@ def manifest_name(text: str) -> str | None:
 
 
 def _entry_folder() -> Path | None:
-    """The folder of the program (``__main__.__file__``), with links resolved."""
+    """The folder of the program (``__main__.__file__``), with links resolved.
+    A program with no file (``-c``, the REPL, ``<stdin>``) has no folder."""
     main = sys.modules.get("__main__")
     file = getattr(main, "__file__", None)
-    if not isinstance(file, str) or not file:
+    if not isinstance(file, str) or not file or (file.startswith("<") and file.endswith(">")):
         return None
     return Path(file).resolve().parent
 

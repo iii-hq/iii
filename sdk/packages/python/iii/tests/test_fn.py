@@ -78,6 +78,9 @@ def _defined() -> list[str]:
         ("name: orders # the worker\n", "orders"),
         ('name: "orders" # the worker\n', "orders"),
         ("name:\torders\n", "orders"),
+        ("name : orders\n", "orders"),  # as the Node, Go and Rust readers
+        ("name:x\nname: orders\n", "orders"),  # `name:x` is not the key
+        ("name\t:\torders\n", "orders"),
         ("name: orders\r\nlanguage: python\r\n", "orders"),
         ("# a comment\nlanguage: python\nname: orders\n", "orders"),
         ("build:\n  name: nested\nname: orders\n", "orders"),
@@ -139,6 +142,14 @@ def test_the_program_folder_is_the_folder_of_main_with_links_resolved(
     monkeypatch.setattr(main, "__file__", str(link), raising=False)
     assert fn_module._entry_folder() == real
     monkeypatch.delattr(main, "__file__")
+    assert fn_module._entry_folder() is None
+
+
+def test_a_program_read_from_standard_input_has_no_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # `python < main.py` names its program `<stdin>`: as Node with no script, no folder.
+    (tmp_path / "iii.worker.yaml").write_text("name: orders\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys.modules["__main__"], "__file__", "<stdin>", raising=False)
     assert fn_module._entry_folder() is None
 
 
