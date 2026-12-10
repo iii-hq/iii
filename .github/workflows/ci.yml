@@ -416,6 +416,58 @@ jobs:
       - name: Run the Compose sandbox e2e
         run: cargo test --locked -p iii --test compose_sandbox_e2e -- --ignored --nocapture
 
+  # ──────────────────────────────────────────────────────────────
+  # fx::generate on the host — steps 1 to 4 of engine/tests/fx_generate_e2e.rs:
+  # two JavaScript workers call `state` (iii-hq/workers, feat/effects) through
+  # the generated `worker-clients` library. The VM steps (5, 6) run locally.
+  # III_FX_E2E_REQUIRED=1: a missing input fails the job, not a SKIP.
+  # ──────────────────────────────────────────────────────────────
+
+  fx-generate-e2e-linux:
+    name: fx::generate E2E - linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Before the workers checkout, so its files are not in the cache key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fx-generate-e2e-linux
+
+      - uses: actions/checkout@v4
+        with:
+          repository: iii-hq/workers
+          ref: feat/effects
+          path: fx-e2e-workers
+          fetch-depth: 1
+          persist-credentials: false
+
+      # The test builds `state` with the workers' rust-toolchain.toml.
+      - name: Install the toolchain of the workers checkout
+        working-directory: fx-e2e-workers
+        run: rustup toolchain install
+
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run the fx::generate e2e (host steps)
+        env:
+          III_FX_E2E_WORKERS: ${{ github.workspace }}/fx-e2e-workers
+          III_FX_E2E_REQUIRED: "1"
+        run: cargo test --locked -p iii --test fx_generate_e2e -- --nocapture
+
   engine-build-matrix:
     name: Engine Build - ${{ matrix.target }}
     runs-on: ${{ matrix.os }}

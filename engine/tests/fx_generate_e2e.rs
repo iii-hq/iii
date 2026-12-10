@@ -22,7 +22,8 @@
 //!    `state::set`, and `interface.json` has the `from` items of `state`.
 //!
 //! - `the_library_serves_two_workers_on_the_host`: steps 1 to 4. It says SKIP and
-//!   passes when `III_FX_E2E_WORKERS`, `node`, `pnpm` or `cargo` is not there.
+//!   passes when `III_FX_E2E_WORKERS`, `node`, `pnpm` or `cargo` is not there, but
+//!   fails when `III_FX_E2E_REQUIRED=1` (CI).
 //! - `the_library_serves_two_workers_in_vms`: steps 1 to 6. Ignored: it boots
 //!   microVMs (KVM or HVF).
 //!
@@ -31,6 +32,7 @@
 //! - `III_E2E_SANDBOX_LIBKRUN` (VM test): a `sandbox-libkrun` binary that mounts
 //!   `/worker-clients`, as in `compose_sandbox_e2e`. `fx::check` uses it too.
 //! - `III_FX_SANDBOX_HOME` (VM test): as for `fx::check`.
+//! - `III_FX_E2E_REQUIRED=1`: a missing input fails the host test.
 //! - `III_FX_E2E_KEEP=1`: keep the folder of the run.
 //!
 //! The steps need the network (pnpm), and `pnpm install` at the root of this
@@ -51,6 +53,7 @@ const IIIBIN: &str = env!("CARGO_BIN_EXE_iii");
 const WORKERS_ENV: &str = "III_FX_E2E_WORKERS";
 const ADAPTER_ENV: &str = "III_E2E_SANDBOX_LIBKRUN";
 const KEEP_ENV: &str = "III_FX_E2E_KEEP";
+const REQUIRED_ENV: &str = "III_FX_E2E_REQUIRED";
 /// The files that `fx::generate` writes for `state`, from the compose folder.
 const LIBRARY: [&str; 6] = [
     "worker-clients/javascript/client.js",
@@ -680,6 +683,9 @@ fn on_the_host(project: &Project) -> (Value, Value) {
 fn the_library_serves_two_workers_on_the_host() {
     let workers = match needs() {
         Ok(workers) => workers,
+        Err(why) if std::env::var_os(REQUIRED_ENV).is_some_and(|value| value == "1") => {
+            panic!("{REQUIRED_ENV}=1, but {why}")
+        }
         Err(why) => {
             eprintln!("SKIP the_library_serves_two_workers_on_the_host: {why}");
             return;

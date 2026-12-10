@@ -37,8 +37,10 @@ sets `III_COMPOSE_STATE_DIR`, so Compose keeps the state of each file apart.
 
 `the_library_serves_two_workers_on_the_host` runs steps 1 to 4. It says SKIP
 and passes when `III_FX_E2E_WORKERS` is not set, or `node`, `pnpm` or `cargo`
-is not in PATH. `the_library_serves_two_workers_in_vms` runs steps 1 to 6, and
-is ignored: it boots microVMs.
+is not in PATH. With `III_FX_E2E_REQUIRED=1`, it fails there instead: the job
+`fx-generate-e2e-linux` of `.github/workflows/ci.yml` sets it.
+`the_library_serves_two_workers_in_vms` runs steps 1 to 6, and is ignored: it
+boots microVMs.
 
 ## How to run
 
