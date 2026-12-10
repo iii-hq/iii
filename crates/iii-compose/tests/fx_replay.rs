@@ -184,6 +184,88 @@ fn an_inferred_id_that_the_run_did_not_register_is_a_warning() {
     );
 }
 
+/// The TypeScript types of `tests/fx/typed/source` over the recorded run of
+/// `orders`: each function that registered no schema in the run gets the
+/// schemas of its handler's types, and a type that the check does not read is
+/// a warning. `FX_TYPED_BLESS=1` writes `typed/interface.json` again.
+#[test]
+fn typescript_types_give_the_schemas_that_the_run_did_not_register() {
+    let fixture = Fixture::new("orders");
+    let mut observed: Observed = fixture.json("observed.json");
+    // The run registered a request schema for `orders::price`, and none else.
+    let registered: Json =
+        serde_json::from_str(r#"{"properties": {"qty": {"type": "integer"}}, "type": "object"}"#)
+            .expect("JSON");
+    let Some(Json::Object(price)) = observed.catalog.get_mut("orders::price") else {
+        panic!("orders::price is in the catalog");
+    };
+    price.insert("request_schema".into(), registered.clone());
+    let mut plan = fixture.plan(&observed);
+    let typed = Fixture::new("typed");
+    plan.schemas = iii_fx_scan::scan(&typed.folder.join("source"), None)
+        .expect("the scan")
+        .schemas;
+    let mut driver = Replay::new(observed);
+    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+    assert_eq!(
+        checked.warnings,
+        ["worker.ts:33: orders::summary has no response schema: `Page<Order>` is a generic type"]
+    );
+
+    let text = checked.interface_text();
+    let golden = typed.folder.join("interface.json");
+    if std::env::var_os("FX_TYPED_BLESS").is_some() {
+        std::fs::write(&golden, &text).expect("write the golden file");
+    }
+    assert_eq!(
+        text,
+        typed.text("interface.json").expect("interface.json"),
+        "typed/interface.json"
+    );
+
+    // Against the file of the run with no types: only these schemas differ.
+    let before: Json =
+        serde_json::from_str(&fixture.text("interface.json").expect("interface")).expect("JSON");
+    let after = Json::Object(checked.interface.clone());
+    let entries = |interface: &Json| -> Vec<Json> {
+        interface
+            .get("functions")
+            .and_then(Json::as_array)
+            .expect("functions")
+            .to_vec()
+    };
+    let mut changed = Vec::new();
+    for (new, old) in entries(&after).iter().zip(entries(&before)) {
+        let id = new.get("id").and_then(Json::as_str).expect("id");
+        for key in ["id", "description", "grade", "laws", "effects"] {
+            assert_eq!(new.get(key), old.get(key), "{id}: {key}");
+        }
+        for key in ["request", "response"] {
+            if new.get(key) != old.get(key) {
+                changed.push(format!("{id} {key}"));
+            }
+        }
+    }
+    assert_eq!(
+        changed,
+        [
+            "orders::create request",
+            "orders::create response",
+            "orders::get request",
+            "orders::get response",
+            "orders::price request",
+            "orders::price response",
+            "orders::summary request",
+        ]
+    );
+    let price = entries(&after)
+        .into_iter()
+        .find(|entry| entry.get("id").and_then(Json::as_str) == Some("orders::price"))
+        .expect("orders::price");
+    assert_eq!(price.get("request"), Some(&registered));
+}
+
 /// A step of another run is an error of the replay, not a wrong list.
 #[test]
 fn the_replay_refuses_a_step_of_another_run() {
