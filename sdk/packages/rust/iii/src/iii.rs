@@ -1741,9 +1741,20 @@ fn empty_message() -> RegisterFunctionMessage {
 /// handler returns the event it is called with. What the worker does when
 /// the function is observed is set with hooks: see [`hooks`](crate::hooks).
 pub struct RegisterFunction {
+    /// The options: its schemas are the ones set with the builder.
     message: RegisterFunctionMessage,
+    /// The schemas derived from the handler's types, apart from the options:
+    /// a `null` option leaves them in place.
+    derived: DerivedSchemas,
     handler: Option<RemoteFunctionHandlerWithMetadata>,
     local_dispatch: bool,
+}
+
+/// The request and response schemas of a handler's types.
+#[derive(Default)]
+struct DerivedSchemas {
+    request: Option<Value>,
+    response: Option<Value>,
 }
 
 /// The parts of a [`RegisterFunction`].
@@ -1762,11 +1773,12 @@ impl RegisterFunction {
     where
         F: IntoSyncHandler<M>,
     {
-        let mut message = empty_message();
-        message.request_format = F::request_format();
-        message.response_format = F::response_format();
         Self {
-            message,
+            message: empty_message(),
+            derived: DerivedSchemas {
+                request: F::request_format(),
+                response: F::response_format(),
+            },
             handler: Some(f.into_handler()),
             local_dispatch: true,
         }
@@ -1780,11 +1792,12 @@ impl RegisterFunction {
     where
         F: IntoAsyncHandler<M>,
     {
-        let mut message = empty_message();
-        message.request_format = F::request_format();
-        message.response_format = F::response_format();
         Self {
-            message,
+            message: empty_message(),
+            derived: DerivedSchemas {
+                request: F::request_format(),
+                response: F::response_format(),
+            },
             handler: Some(f.into_handler()),
             local_dispatch: true,
         }
@@ -1800,6 +1813,7 @@ impl RegisterFunction {
         message.invocation = Some(config);
         Self {
             message,
+            derived: DerivedSchemas::default(),
             handler: None,
             local_dispatch: true,
         }
@@ -1817,13 +1831,15 @@ impl RegisterFunction {
         self
     }
 
-    /// Set the request format schema. Overrides any auto-extracted schema.
+    /// Set the request format schema. Overrides any auto-extracted schema;
+    /// `null` sets none.
     pub fn request_format(mut self, schema: Value) -> Self {
         self.message.request_format = Some(schema);
         self
     }
 
-    /// Set the response format schema. Overrides any auto-extracted schema.
+    /// Set the response format schema. Overrides any auto-extracted schema;
+    /// `null` sets none.
     pub fn response_format(mut self, schema: Value) -> Self {
         self.message.response_format = Some(schema);
         self
@@ -1884,11 +1900,26 @@ impl RegisterFunction {
         self
     }
 
+    /// The registration, with its schemas: the options first, then the
+    /// handler's types. A `null` gives none.
     pub(crate) fn into_parts(self) -> RegistrationParts {
+        let Self {
+            mut message,
+            derived,
+            handler,
+            local_dispatch,
+        } = self;
+        let first = |option: Option<Value>, derived: Option<Value>| {
+            option
+                .filter(|s| !s.is_null())
+                .or(derived.filter(|s| !s.is_null()))
+        };
+        message.request_format = first(message.request_format.take(), derived.request);
+        message.response_format = first(message.response_format.take(), derived.response);
         RegistrationParts {
-            message: self.message,
-            handler: self.handler,
-            local_dispatch: self.local_dispatch,
+            message,
+            handler,
+            local_dispatch,
         }
     }
 }
@@ -2524,8 +2555,8 @@ impl IIIClient {
             tracing::warn!("{warning}");
         }
         message.effects = effects;
-        // The schemas: the options, then the handler's types (both set on the
-        // message already), then the entry of `interface.json`. `null` is none.
+        // The schemas: the options, then the handler's types (both merged in
+        // `into_parts`), then the entry of `interface.json`. `null` is none.
         message.request_format = message.request_format.take().filter(|s| !s.is_null());
         message.response_format = message.response_format.take().filter(|s| !s.is_null());
         if message.request_format.is_none() || message.response_format.is_none() {
@@ -5480,7 +5511,7 @@ mod tests {
             })
         }
 
-        let reg = RegisterFunction::new_async(greet);
+        let reg = RegisterFunction::new_async(greet).into_parts();
         assert!(reg.message.request_format.is_some());
         assert!(reg.message.response_format.is_some());
         assert_eq!(reg.message.request_format.as_ref().unwrap()["title"], "In");
@@ -5501,8 +5532,36 @@ mod tests {
         }
 
         let custom = json!({"custom": true});
-        let reg = RegisterFunction::new_async(handler).request_format(custom.clone());
+        let reg = RegisterFunction::new_async(handler)
+            .request_format(custom.clone())
+            .into_parts();
         assert_eq!(reg.message.request_format.as_ref().unwrap(), &custom);
+    }
+
+    /// A `null` option sets no schema: the handler's types still give theirs.
+    #[tokio::test]
+    async fn a_null_schema_option_keeps_the_handler_schema() {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct In {}
+        #[derive(serde::Serialize, schemars::JsonSchema)]
+        struct Out {}
+        async fn typed(_: In) -> Result<Out, Error> {
+            Ok(Out {})
+        }
+
+        let reg = RegisterFunction::new_async(typed)
+            .request_format(Value::Null)
+            .response_format(Value::Null)
+            .into_parts();
+        assert_eq!(reg.message.request_format.unwrap()["title"], "In");
+        assert_eq!(reg.message.response_format.unwrap()["title"], "Out");
+
+        // A schema set, then `null`: the handler's again.
+        let reg = RegisterFunction::new(|_: In| Ok(Out {}))
+            .request_format(json!({ "title": "Options" }))
+            .request_format(Value::Null)
+            .into_parts();
+        assert_eq!(reg.message.request_format.unwrap()["title"], "In");
     }
 
     #[tokio::test]
