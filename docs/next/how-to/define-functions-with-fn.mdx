@@ -392,6 +392,16 @@ function id is the worker's name and the handler's name.
     { "cases": [{ "function": "orders::create", "payload": { "sku": "tea", "qty": 2 } }] }
     ```
 
+    The check starts the worker itself, with the start command of its `iii.worker.yaml` (or the
+    `scripts.run` of its compose entry). Add it:
+
+    ```yaml iii.worker.yaml
+    iii: v1
+    name: orders
+    scripts:
+      start: npx tsx src/main.ts
+    ```
+
     With a compose daemon that runs (`iii compose`), check the worker folder. A relative `path`
     starts at the folder of the compose file:
 
