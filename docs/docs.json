@@ -292,6 +292,7 @@
                   "next/reference/sdk-node",
                   "next/reference/sdk-python",
                   "next/reference/sdk-rust",
+                  "next/reference/sdk-rust-function",
                   "next/reference/sdk-go",
                   "next/reference/sdk-browser"
                 ]

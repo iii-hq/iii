@@ -80,6 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | -------------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | Initialize                 | `register_worker(address, options)`                                          | Create an SDK instance and auto-connect                         |
 | Register function          | `iii.register_function(id, RegisterFunction::new_async(f))`                  | Register a function that can be called by id                    |
+| Define function (`fn`)     | `#[iii_sdk::function(description = "..")] async fn create(..)`               | Define a function at module level; `register_worker` registers it, id `<worker>::create` |
 | Call (await)               | `iii.call(CallRequest::new(id, payload)).await?`                             | Call a function and wait for its result                         |
 | Call (fire-and-forget)     | `iii.call(CallRequest::new(id, payload).action(CallAction::Void)).await?`    | Fire-and-forget call                                            |
 | Call (enqueue)             | `iii.call(CallRequest { action: Some(CallAction::Enqueue { queue }), .. })`  | Route the call through a named queue                            |
@@ -109,6 +110,36 @@ iii.register_function(
     }),
 );
 ```
+
+### Defining Functions at Module Level
+
+`#[iii_sdk::function(...)]` defines a function where it is written. Each client that
+`register_worker` makes registers every definition of the process, before it connects. The
+function stays a plain `fn`, and its types give the request and response schemas.
+
+```rust
+use iii_sdk::Error;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, JsonSchema)]
+pub struct NewOrder { sku: String, qty: u32 }
+
+#[derive(Serialize, JsonSchema)]
+pub struct Order { id: String }
+
+#[iii_sdk::function(description = "Create an order")]
+pub async fn create(order: NewOrder) -> Result<Order, Error> {
+    Ok(Order { id: format!("{}-{}", order.sku, order.qty) })
+}
+```
+
+The id is `<worker>::create`, where `<worker>` is the top-level `name` of the nearest
+`iii.worker.yaml` at or above the crate, read when the crate compiles. `function_id = "orders::create"`
+sets it by hand, and is required where no manifest names the worker. The other options are the
+`RegisterFunction` methods: `description`, `metadata`, `request_format`, `response_format`,
+`args_format`, `args_format_value`, `private`, `observable` and `local_dispatch`. See the
+[reference](https://iii.dev/docs/next/reference/sdk-rust-function).
 
 ### Calling Functions
 
