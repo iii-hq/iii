@@ -1160,3 +1160,137 @@ fn a_syntax_error_is_found_at_its_line() {
     );
     assert!(syntax_error(".json", b"{}").is_err());
 }
+
+/// A `#[path]` module is where rustc reads it: from the folder of the file of
+/// the `mod` item, or from the folder of its inline block. The modules are the
+/// files that `source_files` does not list: in a skipped folder or out of the
+/// worker folder, and the modules of those files in turn.
+#[test]
+fn rust_path_modules() {
+    let root = worker(
+        "path-modules",
+        &[
+            ("w/Cargo.toml", "[package]\nname = \"w\"\n"),
+            (
+                "w/src/main.rs",
+                "#[path = \"vendor/impl/real.rs\"]\nmod x;\n\
+                 mod a;\n\
+                 mod vendor {\n    #[path = \"other.rs\"]\n    mod inner;\n}\n\
+                 /// As `config-client` in the workers of iii-hq/workers.\n\
+                 #[path = \"../../shared/src/config.rs\"]\npub(crate) mod config;\n\
+                 #[path = \"gone.rs\"]\nmod gone;\n\
+                 #[path = \"vendor/gen.rs\"]\nmod generated;\n\
+                 #[cfg(test)]\n#[path = \"vendor/check.rs\"]\nmod check;\n\
+                 #[path = \"vendor/tests.rs\"]\nmod tests;\n\
+                 fn main() {}\n",
+            ),
+            (
+                "w/src/a.rs",
+                "mod vendor {\n    #[path = \"b.rs\"]\n    mod b;\n}\n",
+            ),
+            ("w/src/vendor/impl/real.rs", "pub fn real() {}\n"),
+            ("w/src/vendor/other.rs", "pub fn other() {}\n"),
+            ("w/src/a/vendor/b.rs", "pub fn b() {}\n"),
+            ("w/src/vendor/gen.rs", "// iii:generated\n"),
+            ("w/src/vendor/check.rs", "fn t() {}\n"),
+            ("w/src/vendor/tests.rs", "fn t() {}\n"),
+            (
+                "shared/src/config.rs",
+                "#[path = \"impl/real.rs\"]\nmod x;\nmod helpers;\n",
+            ),
+            ("shared/src/impl/real.rs", "pub fn real() {}\n"),
+            ("shared/src/helpers.rs", "pub fn h() {}\n"),
+        ],
+    );
+    let root = fs::canonicalize(&root).expect("canonical");
+    let found = iii_fx_scan::path_modules(&root.join("w"), &[]).expect("the path modules");
+    let found: Vec<String> = found
+        .iter()
+        .map(|file| {
+            let file = file.strip_prefix(&root).expect("under the root");
+            file.to_string_lossy().replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "shared/src/config.rs",
+            "shared/src/helpers.rs",
+            "shared/src/impl/real.rs",
+            "w/src/a/vendor/b.rs",
+            "w/src/vendor/impl/real.rs",
+            "w/src/vendor/other.rs",
+        ]
+    );
+    // A folder with no Rust code has no path modules.
+    assert!(
+        iii_fx_scan::path_modules(&root.join("none"), &[])
+            .expect("none")
+            .is_empty()
+    );
+}
+
+/// The paths that rustc reads (its dep-info gives the same files): a
+/// `main.rs` that is a module and not a crate root keeps its inline modules in
+/// `main/`; a raw or escaped string; a `mod` in a function body, from the
+/// folder of the module of the body. A test function is not read.
+#[test]
+fn rust_path_modules_as_rustc_reads_them() {
+    let folder = worker(
+        "path-modules-rustc",
+        &[
+            (
+                "src/main.rs",
+                "mod cli;\nmod a;\n\
+                 #[path = r#\"vendor/raw.rs\"#]\nmod raw;\n\
+                 #[path = \"vendor/esc\\x61pe.rs\"]\nmod escape;\n\
+                 fn main() {\n    #[path = \"vendor/body.rs\"]\n    mod body;\n}\n\
+                 #[test]\nfn t() {\n    #[path = \"vendor/t.rs\"]\n    mod t;\n}\n",
+            ),
+            ("src/cli/mod.rs", "mod main;\n"),
+            (
+                "src/cli/main.rs",
+                "mod inner {\n    #[path = \"vendor/leaf.rs\"]\n    mod leaf;\n}\n",
+            ),
+            (
+                "src/a.rs",
+                "fn f() {\n    #[path = \"vendor/fa.rs\"]\n    mod fa;\n    \
+                 mod m {\n        #[path = \"vendor/y.rs\"]\n        mod y;\n    }\n}\n",
+            ),
+            (
+                "src/bin/tool/main.rs",
+                "mod inline {\n    #[path = \"vendor/tool.rs\"]\n    mod tool;\n}\nfn main() {}\n",
+            ),
+            ("src/cli/main/inner/vendor/leaf.rs", "pub fn f() {}\n"),
+            ("src/cli/inner/vendor/leaf.rs", "pub fn not_read() {}\n"),
+            ("src/vendor/raw.rs", "pub fn f() {}\n"),
+            ("src/vendor/escape.rs", "pub fn f() {}\n"),
+            ("src/vendor/body.rs", "pub fn f() {}\n"),
+            ("src/vendor/fa.rs", "pub fn f() {}\n"),
+            ("src/vendor/t.rs", "pub fn f() {}\n"),
+            ("src/m/vendor/y.rs", "pub fn f() {}\n"),
+            ("src/bin/tool/inline/vendor/tool.rs", "pub fn f() {}\n"),
+        ],
+    );
+    let folder = fs::canonicalize(&folder).expect("canonical");
+    let found: Vec<String> = iii_fx_scan::path_modules(&folder, &[])
+        .expect("the path modules")
+        .iter()
+        .map(|file| {
+            let file = file.strip_prefix(&folder).expect("in the folder");
+            file.to_string_lossy().replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "src/bin/tool/inline/vendor/tool.rs",
+            "src/cli/main/inner/vendor/leaf.rs",
+            "src/m/vendor/y.rs",
+            "src/vendor/body.rs",
+            "src/vendor/escape.rs",
+            "src/vendor/fa.rs",
+            "src/vendor/raw.rs",
+        ]
+    );
+}
