@@ -219,6 +219,7 @@
                   },
                   "next/creating-workers/workers",
                   "next/creating-workers/functions",
+                  "next/how-to/call-workers-with-worker-clients",
                   "next/creating-workers/observable-functions",
                   "next/creating-workers/worker-manifest",
                   "next/creating-workers/streaming",
