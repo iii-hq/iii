@@ -206,8 +206,8 @@ manifest of each `path://` worker of the run is read the same way.
 | `id`          | string           | The function id.                                                                                      |
 | `private`     | `true`           | Present when only its own worker calls the function.                                                  |
 | `description` | string or `null` | The description that the function registered.                                                         |
-| `request`     | object or `null` | The request schema that the function registered.                                                      |
-| `response`    | object or `null` | The response schema that the function registered.                                                     |
+| `request`     | object or `null` | The request schema that the function registered. With none: the schema of the TypeScript types.       |
+| `response`    | object or `null` | The response schema that the function registered. With none: the schema of the TypeScript types.      |
 | `grade`       | string           | `confirmed`, `declared`, or `unknown`: `unknown` with no source, or when an ERROR names the function. |
 | `errors`      | array of strings | Present when an ERROR names the function: the text of each.                                           |
 | `laws`        | array or `null`  | The laws that the registration states. `null` with no source.                                         |
@@ -222,6 +222,57 @@ an item.
 | A type that the check cannot read         | The functions that reach the type. A type of the start: each function. |
 | A `Call` type that names another function | The functions that reach the call.                                     |
 | A refused client                          | Each function.                                                         |
+
+#### Schemas from TypeScript types
+
+`request` and `response` come from the first of these:
+
+| Source                               | `request`                                          | `response`                              |
+| ------------------------------------ | -------------------------------------------------- | --------------------------------------- |
+| The registration in the run          | The request schema that the function registered.   | The response schema that it registered. |
+| The handler's types, in a `.ts` file | The JSON Schema of the type of its first parameter | The JSON Schema of its return type      |
+| None                                 | `null`                                             | `null`                                  |
+
+- The handler is the one of a `registerFunction` call whose id is a fixed text or a constant: a
+  function in the call, or the name of a function of the worker (a `function`, or a `const` with a
+  function) in a scope around the call or in a relative import. The first such call of an id with a
+  type counts.
+- A parameter or a result with no type, `void`, or `undefined` gives `null`, with no warning.
+- The worker under test reads no `interface.json` during the check (see
+  [The compose run](#the-compose-run)): the schema is the one of the types in the source now.
+
+| TypeScript                                                   | JSON Schema                                                                |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------- |
+| `string`, `number`, `boolean`                                | `{ "type": "string" }`, `{ "type": "number" }`, `{ "type": "boolean" }`    |
+| `null`                                                       | `{ "type": "null" }`                                                       |
+| `any`, `unknown`                                             | `{}`                                                                       |
+| `'a'`, `7`, `-1.5`, `true` (decimal numbers only)            | `{ "const": "a" }`, `{ "const": 7 }`, ...                                  |
+| `A \| B`                                                     | `{ "anyOf": [A, B] }`. Only literals and `null`: `{ "enum": [...] }`       |
+| `undefined`, `void` in a union                               | Dropped. A property whose type can be `undefined` is not in `required`.    |
+| `{ a: A; b?: B; readonly c: C }`                             | `{ "type": "object", "properties": {...}, "required": ["a", "c"] }`        |
+| `{ [key: string]: A }`, `Record<string, A>`                  | `"additionalProperties": A`                                                |
+| `interface X { ... }` with no `extends`                      | As an object type                                                          |
+| `A[]`, `Array<A>`, `ReadonlyArray<A>`, `readonly A[]`        | `{ "type": "array", "items": A }`                                          |
+| `[A, B?]`, `[a: A, b?: B]`                                   | `{ "type": "array", "prefixItems": [A, B], "minItems": 1, "maxItems": 2 }` |
+| `string & { readonly brand: 'X' }`                           | The primitive: `{ "type": "string" }`. Also `number` and `boolean`.        |
+| `Promise<A>`, as the return type                             | A                                                                          |
+| `X`, a `type` alias or an `interface` with no type parameter | `{ "$ref": "#/$defs/X" }`, with `X` in `$defs` at the top of the schema    |
+
+- A named type at the top of the schema is written in place; the named types inside it are in
+  `$defs`. A type that names itself refers to its `$defs` entry.
+- A name is found in the scopes around it, then through the relative imports of its file
+  (`import type { X } from './x'`, `'./x.js'`, `'./x.ts'`, `'./x/index.ts'`, `'./x.d.ts'`), up to 8
+  files away.
+- Any other type gives no schema for that part and a warning: a generic type with parameters, a
+  conditional, mapped, `typeof`, `keyof` or template literal type, an enum, a class, an interface
+  with `extends`, an intersection that is not a brand, a function type or a method, a computed key,
+  a key type other than `string`, a `Promise` inside a value, a type from a package or not found, a
+  rest element, a generic handler, two types with one name in one schema, and a type nested more
+  than 64 levels. It is never an ERROR, and the grade of the function does not change.
+
+```text
+worker.ts:33: orders::summary has no response schema: `Page<Order>` is a generic type
+```
 
 ### An item
 
@@ -300,7 +351,10 @@ that folder fail with `FX_BAD_REQUEST`.
 The run holds the worker, the workers in its `start_after` and in its manifest `dependencies`, the
 workers they need in turn, and the workers whose `start_after` names the worker under test. They
 start in `start_after` order. Each one gets `III_URL` (the check's engine), `III_WORKER_NAME`, and
-`III_CONFIG_NAME`. A dependency's `interface.json` goes beside its program in its VM.
+`III_CONFIG_NAME`. A dependency's `interface.json` goes beside its program in its VM. The worker
+under test gets no `interface.json`, and `III_INTERFACE` empty, after the `env` of its `cases.json`:
+its SDK reads no file, so the schemas and the effects that it registers in the run are the ones of
+its code.
 
 ## The library `worker-clients`
 
