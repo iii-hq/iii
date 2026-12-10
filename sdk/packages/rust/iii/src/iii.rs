@@ -2516,6 +2516,15 @@ impl IIIClient {
             tracing::warn!("{warning}");
         }
         message.effects = effects;
+        // The schemas: the options, then the handler's types (both set on the
+        // message already), then the entry of `interface.json`. `null` is none.
+        message.request_format = message.request_format.take().filter(|s| !s.is_null());
+        message.response_format = message.response_format.take().filter(|s| !s.is_null());
+        if message.request_format.is_none() || message.response_format.is_none() {
+            let (request, response) = self.inner.interface.schemas(&id);
+            message.request_format = message.request_format.take().or(request);
+            message.response_format = message.response_format.take().or(response);
+        }
         let new_entry = |deliver: Option<Arc<dyn ErasedDeliverHook>>, matching: Option<Match>| {
             Arc::new(FunctionEntry::new(
                 id.clone(),
@@ -5333,6 +5342,77 @@ mod tests {
         assert_eq!(saved["effects"]["list"][0]["name"], "notes:Notes");
         let other = replay.iter().find(|m| m["id"] == "notes::other").unwrap();
         assert!(other.get("effects").is_none());
+    }
+
+    /// iii fx: the schemas of a registration come from its options, then its
+    /// handler's types, then its entry of `interface.json`. `null` is none.
+    #[tokio::test]
+    async fn a_registration_takes_the_schemas_of_interface_json_last() {
+        let dir = std::env::temp_dir().join(format!("iii-fx-schemas-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("interface.json");
+        let entry = |id: &str, request: Value| {
+            json!({ "id": id, "grade": "unknown", "laws": null, "effects": null,
+                    "request": request, "response": { "title": "FileResponse" } })
+        };
+        let request = json!({ "title": "FileRequest" });
+        let functions = json!({ "functions": [
+            entry("s::bare", request.clone()),
+            entry("s::typed", request.clone()),
+            entry("s::options", request.clone()),
+            entry("s::null", Value::Null),
+        ] });
+        std::fs::write(&file, functions.to_string()).unwrap();
+        let (interface, warning) =
+            crate::interface::Interface::load(&crate::interface::Located::Named(file));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(warning.is_none());
+        let iii = IIIClient::with_interface(
+            "ws://127.0.0.1:0",
+            WorkerMetadata::default(),
+            WorkerIdentityMode::Explicit,
+            interface,
+        );
+
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct In {}
+        #[derive(serde::Serialize, schemars::JsonSchema)]
+        struct Out {}
+        async fn typed(_: In) -> Result<Out, Error> {
+            Ok(Out {})
+        }
+        // A registration with no handler derives no schema.
+        let bare = |id: &str| RegisterFunctionMessage::with_id(id.to_string());
+        iii.register_function_inner(bare("s::bare"), None);
+        iii.register_function("s::typed", RegisterFunction::new_async(typed));
+        let mut options = bare("s::options");
+        options.request_format = Some(json!({ "title": "Options" }));
+        options.response_format = Some(Value::Null);
+        iii.register_function_inner(options, None);
+        iii.register_function_inner(bare("s::null"), None);
+        iii.register_function_inner(bare("s::absent"), None);
+
+        let funcs = iii.inner.functions.lock().unwrap();
+        let schemas = |id: &str| {
+            let message = &funcs[id].message;
+            let title = |schema: &Option<Value>| schema.as_ref().map(|s| s["title"].clone());
+            (
+                title(&message.request_format),
+                title(&message.response_format),
+            )
+        };
+        let file_response = Some(json!("FileResponse"));
+        assert_eq!(
+            schemas("s::bare"),
+            (Some(json!("FileRequest")), file_response.clone())
+        );
+        assert_eq!(schemas("s::typed"), (Some(json!("In")), Some(json!("Out"))));
+        assert_eq!(
+            schemas("s::options"),
+            (Some(json!("Options")), file_response.clone())
+        );
+        assert_eq!(schemas("s::null"), (None, file_response));
+        assert_eq!(schemas("s::absent"), (None, None));
     }
 
     #[tokio::test]

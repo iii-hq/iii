@@ -3,7 +3,8 @@
 //! The check writes the file: for each function, its effects, its grade and
 //! the laws that its author states. The SDK reads it once, when the worker
 //! starts, and sends each function's entry with its registration. The worker
-//! writes no code for this.
+//! writes no code for this. The entry's `request` and `response` are the
+//! function's schemas when its registration has none.
 //!
 //! The file is the one that `III_INTERFACE` names (empty: no file). Without
 //! the variable, the SDK goes up from the folder of the program and stops at
@@ -63,11 +64,22 @@ fn program_dir() -> Option<PathBuf> {
     program.parent().map(Path::to_path_buf)
 }
 
+/// The entry of one function that a registration takes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Entry {
+    /// `{list, grade, laws}`, as the engine reads it.
+    effects: Value,
+    /// The request schema: `None` when the entry has none, or `null`.
+    request: Option<Value>,
+    /// The response schema: `None` when the entry has none, or `null`.
+    response: Option<Value>,
+}
+
 /// The entries of the file, by function id, read once.
 #[derive(Debug, Default)]
 pub(crate) struct Interface {
     /// `None`: no file, or an invalid one.
-    functions: Option<HashMap<String, Value>>,
+    functions: Option<HashMap<String, Entry>>,
     /// The ids that already warned that they are not in the file.
     warned: Mutex<HashSet<String>>,
 }
@@ -113,8 +125,8 @@ impl Interface {
         let Some(functions) = &self.functions else {
             return (None, None);
         };
-        if let Some(effects) = functions.get(function_id) {
-            return (Some(effects.clone()), None);
+        if let Some(entry) = functions.get(function_id) {
+            return (Some(entry.effects.clone()), None);
         }
         let first = self
             .warned
@@ -128,11 +140,24 @@ impl Interface {
         });
         (None, warning)
     }
+
+    /// The `request` and `response` schemas of `function_id` in the file.
+    /// A registration takes each one that it has none of: after the options
+    /// and the handler's types. No warning: [`effects`](Self::effects) warns.
+    pub(crate) fn schemas(&self, function_id: &str) -> (Option<Value>, Option<Value>) {
+        self.functions
+            .as_ref()
+            .and_then(|functions| functions.get(function_id))
+            .map_or((None, None), |entry| {
+                (entry.request.clone(), entry.response.clone())
+            })
+    }
 }
 
-/// The entry of each function as the engine reads it: `{list, grade, laws}`.
-/// The SDK checks only the file; the engine checks each entry.
-fn parse(text: &str) -> Result<HashMap<String, Value>, String> {
+/// The entry of each function: its effects as the engine reads them,
+/// `{list, grade, laws}`, and its schemas. The SDK checks only the file; the
+/// engine checks each entry.
+fn parse(text: &str) -> Result<HashMap<String, Entry>, String> {
     let file: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let entries = file
         .get("functions")
@@ -146,9 +171,15 @@ fn parse(text: &str) -> Result<HashMap<String, Value>, String> {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| format!("functions[{index}] has no `id`"))?;
         let key = |name: &str| entry.get(name).cloned().unwrap_or(Value::Null);
+        // A `null` schema is no schema.
+        let schema = |name: &str| entry.get(name).filter(|value| !value.is_null()).cloned();
         functions.insert(
             id.to_string(),
-            json!({ "list": key("effects"), "grade": key("grade"), "laws": key("laws") }),
+            Entry {
+                effects: json!({ "list": key("effects"), "grade": key("grade"), "laws": key("laws") }),
+                request: schema("request"),
+                response: schema("response"),
+            },
         );
     }
     Ok(functions)
