@@ -657,3 +657,50 @@ fn python_imports_in_a_function() {
         ["w::created", "w::in_class", "w::over", "w::started"]
     );
 }
+
+const RUST_SCOPES: &str = r#"use iii_sdk::function;
+
+#[function]
+fn create(p: In) -> Out { p }
+
+mod other {
+    use std::convert::identity as function;
+
+    #[function]
+    fn not_sdk(p: In) -> Out { p }
+}
+
+mod handlers {
+    use super::*;
+
+    #[function]
+    fn through_super(p: In) -> Out { p }
+}
+
+mod plain {
+    #[function]
+    fn unresolved(p: In) -> Out { p }
+}
+
+fn boot() {
+    use iii_sdk::function as define;
+
+    #[define]
+    fn in_block(p: In) -> Out { p }
+}
+
+#[define]
+fn outside(p: In) -> Out { p }
+"#;
+
+/// A `use` names the attribute in its block or module: a module sees the
+/// `use` of its parent only through `use super::*`.
+#[test]
+fn rust_use_in_its_scope() {
+    let folder = worker("rust-scopes", &[("src/main.rs", RUST_SCOPES)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(
+        ids(&found),
+        ["w::create", "w::in_block", "w::through_super"]
+    );
+}

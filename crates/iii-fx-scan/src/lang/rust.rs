@@ -355,6 +355,43 @@ fn parts(node: Option<N>) -> Vec<String> {
     }
 }
 
+/// The full path of the attribute path `path` at `node`: the `use` of the
+/// innermost block or module around it that names its first part, else a
+/// `use iii_sdk::*` there for a bare name. A module sees the names of its
+/// parent only through `use super::*`.
+fn resolved(node: N, path: &[String]) -> Vec<String> {
+    let sdk = [SDK[0].to_string()];
+    let mut part = node.parent();
+    while let Some(scope) = part {
+        part = scope.parent();
+        let module = scope.kind() == "source_file"
+            || (scope.kind() == "declaration_list"
+                && scope.parent().is_some_and(|p| p.kind() == "mod_item"));
+        if !module && scope.kind() != "block" {
+            continue;
+        }
+        let mut names = HashMap::new();
+        let mut globs = Vec::new();
+        for child in scope.named() {
+            if child.kind() == "use_declaration"
+                && let Some(argument) = child.field("argument")
+            {
+                uses(argument, &[], &mut names, &mut globs);
+            }
+        }
+        if let Some(prefix) = names.get(&path[0]) {
+            return joined(prefix, path[1..].iter().cloned());
+        }
+        if path.len() == 1 && globs.iter().any(|glob| glob[..] == sdk[..]) {
+            return joined(&sdk, path.iter().cloned());
+        }
+        if module && !globs.iter().any(|glob| glob[..] == ["super".to_string()]) {
+            break;
+        }
+    }
+    path.to_vec()
+}
+
 fn joined(prefix: &[String], rest: impl IntoIterator<Item = String>) -> Vec<String> {
     prefix.iter().cloned().chain(rest).collect()
 }
@@ -511,15 +548,6 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
 ///
 /// The id is `function_id = ..`, else the name of the function.
 pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
-    let mut names = HashMap::new(); // {a name of the file: its path}
-    let mut globs = Vec::new(); // the paths of each `use path::*`
-    for node in root.walk() {
-        if node.kind() == "use_declaration"
-            && let Some(argument) = node.field("argument")
-        {
-            uses(argument, &[], &mut names, &mut globs);
-        }
-    }
     let sdk = SDK.map(str::to_string);
     let mut out = Vec::new();
     for node in root.walk() {
@@ -534,17 +562,7 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect();
-        let Some(first) = path.first() else {
-            continue;
-        };
-        let full = match names.get(first) {
-            Some(prefix) => joined(prefix, path[1..].iter().cloned()),
-            None if path.len() == 1 && globs.contains(&sdk[..1].to_vec()) => {
-                joined(&sdk[..1], path.iter().cloned())
-            }
-            None => path.clone(),
-        };
-        if full != sdk {
+        if path.is_empty() || resolved(node, &path) != sdk {
             continue;
         }
         // The item of the attribute: the function after it and its other attributes.
