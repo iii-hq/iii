@@ -231,6 +231,12 @@ fn check_name(worker: &str, name: &str, id: &str) -> Result<(), FxError> {
         )));
     }
     let read = folded(name, true);
+    if KEYWORDS.contains(&read.as_str()) {
+        return Err(bad(format!(
+            "`{worker}`: `{id}` gives the Python name `{name}`, which Python reads as the \
+             keyword `{read}`."
+        )));
+    }
     if read != read.to_lowercase() {
         return Err(bad(format!(
             "`{worker}`: `{id}` gives the Python name `{name}`, which Python reads as `{read}`: \
@@ -739,14 +745,16 @@ fn init(modules: &BTreeSet<&str>) -> String {
         "class Clients:".into(),
         "    \"\"\"The calls of each worker with one client. See `with_client`.\"\"\"".into(),
         String::new(),
-        "    def __init__(self, client: Client) -> None:".into(),
+        // `_self`: a module can be `self` (`self::get`), and a module name
+        // never starts with `_`.
+        "    def __init__(_self, client: Client) -> None:".into(),
     ]);
     if modules.is_empty() {
-        lines.push("        self._client = _Given(client)".into());
+        lines.push("        _self._client = _Given(client)".into());
     } else {
         lines.push("        _given = _Given(client)".into());
         for name in modules {
-            lines.push(format!("        self.{name} = {name}.Calls(_given)"));
+            lines.push(format!("        _self.{name} = {name}.Calls(_given)"));
         }
     }
     lines.extend([

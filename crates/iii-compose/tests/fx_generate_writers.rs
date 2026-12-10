@@ -427,6 +427,7 @@ fn a_python_module_has_the_name_that_python_reads() {
         "\u{ff53}\u{ff54}\u{ff41}\u{ff54}\u{ff45}::get",
         "clients::get",
         "clients::calls::get",
+        "self::get",
         "shop::a-b::x",
         "shop::a::b::y",
     ];
@@ -442,13 +443,19 @@ fn a_python_module_has_the_name_that_python_reads() {
             "worker_clients/client.py",
             "worker_clients/clients.py",
             "worker_clients/py.typed",
+            "worker_clients/self.py",
             "worker_clients/shop.py",
             "worker_clients/state.py",
         ]
     );
     let text = |name: &str| fs::read_to_string(library.join(name)).expect("read");
-    assert!(text("worker_clients/__init__.py").contains("from . import clients, shop, state\n"));
+    assert!(
+        text("worker_clients/__init__.py").contains("from . import clients, self, shop, state\n")
+    );
     assert!(text("worker_clients/__init__.py").contains("\"state\""));
+    assert!(
+        text("worker_clients/__init__.py").contains("        _self.self = self.Calls(_given)\n")
+    );
     assert!(
         text("worker_clients/state.py")
             .contains("\"\u{ff53}\u{ff54}\u{ff41}\u{ff54}\u{ff45}::get\"")
@@ -464,7 +471,7 @@ fn a_python_module_has_the_name_that_python_reads() {
     ] {
         assert!(shop.contains(line), "{line}\n{shop}");
     }
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 6] = [
         (
             &["\u{ff43}lient::get"],
             "`w`: `\u{ff43}lient::get` gives the module `client`, a name that the package cannot give a module.",
@@ -478,6 +485,11 @@ fn a_python_module_has_the_name_that_python_reads() {
             // `ℂalls` is `Calls`, the class of the calls of the module.
             &["state::\u{2102}alls::get"],
             "`w`: `state::\u{2102}alls::get` gives the Python name `\u{2102}alls`, which Python reads as `Calls`: a name with an upper-case letter can be a name of the package.",
+        ),
+        (
+            // `ｃｌａｓｓ` is the keyword `class`: `from . import class` is no Python.
+            &["\u{ff43}\u{ff4c}\u{ff41}\u{ff53}\u{ff53}::get"],
+            "`w`: `\u{ff43}\u{ff4c}\u{ff41}\u{ff53}\u{ff53}::get` gives the Python name `\u{ff43}\u{ff4c}\u{ff41}\u{ff53}\u{ff53}`, which Python reads as the keyword `class`.",
         ),
         (
             &["with_client::get"],

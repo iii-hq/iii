@@ -17,14 +17,14 @@ __all__ = ["Client", "Clients", "audit", "http", "notes", "orders", "state", "st
 class Clients:
     """The calls of each worker with one client. See `with_client`."""
 
-    def __init__(self, client: Client) -> None:
+    def __init__(_self, client: Client) -> None:
         _given = _Given(client)
-        self.audit = audit.Calls(_given)
-        self.http = http.Calls(_given)
-        self.notes = notes.Calls(_given)
-        self.orders = orders.Calls(_given)
-        self.state = state.Calls(_given)
-        self.stock = stock.Calls(_given)
+        _self.audit = audit.Calls(_given)
+        _self.http = http.Calls(_given)
+        _self.notes = notes.Calls(_given)
+        _self.orders = orders.Calls(_given)
+        _self.state = state.Calls(_given)
+        _self.stock = stock.Calls(_given)
 
 
 def with_client(client: Client) -> Clients:
