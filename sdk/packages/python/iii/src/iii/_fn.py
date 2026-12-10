@@ -1,0 +1,409 @@
+"""``fn``: typed registration of a handler defined at module level.
+
+A definition runs before any client exists. The process keeps its
+definitions: each client registers every one of them when it is made, and a
+definition made while clients exist registers on each of them. A
+definition sends the same ``registerfunction`` message as
+``register_function``. A handler whose first parameter is a Pydantic model
+gets the payload as that model.
+
+The inferred id is ``<worker name>::<handler name>``. The worker name is the
+top-level ``name`` of the nearest ``iii.worker.yaml`` at or above the folder of
+the program (``__main__.__file__``). ``III_WORKER_NAME`` does not change it.
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import json
+import logging
+import re
+import sys
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeVar, get_type_hints, overload
+
+from pydantic import BaseModel
+
+from . import _wire_json
+from ._interface import WORKER_FILE
+from .format_utils import python_type_to_format
+from .iii_types import RegisterFunctionFormat, RegisterFunctionMessage
+from .invocation_context import add_client, clients
+from .observable import is_async_callable
+from .observe_wire import snapshot
+
+if TYPE_CHECKING:
+    from .function_ref import FunctionRef
+    from .iii import III
+
+log = logging.getLogger("iii.fn")
+
+H = TypeVar("H", bound=Callable[..., Any])
+
+#: The worker part of an inferred id: no `.` (spec), no `:` (it would move the
+#: `::` that ends the part), no white space.
+_WORKER_PART = re.compile(r"[^\s:.]+")
+
+
+@dataclass(frozen=True)
+class _Definition:
+    function_id: str
+    #: What the clients register: the handler, with its input model applied.
+    handler: Callable[..., Any]
+    options: dict[str, Any]
+
+    def register(self, client: III) -> FunctionRef:
+        return client.register_function(self.function_id, self.handler, **self.options)
+
+
+def _input_model(handler: Callable[..., Any]) -> type[BaseModel] | None:
+    """The Pydantic model of the handler's first parameter, if it has one."""
+    try:
+        hints = get_type_hints(handler)
+        first = next(iter(inspect.signature(handler).parameters.values()), None)
+    except Exception:
+        return None
+    hint = hints.get(first.name) if first is not None else None
+    return hint if isinstance(hint, type) and issubclass(hint, BaseModel) else None
+
+
+def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """The handler, given the payload as the model of its first parameter.
+
+    The wrapper keeps the signature and the hints of the handler, so the
+    schemas and the ``metadata`` argument stay as they are.
+    """
+    model = _input_model(handler)
+    if model is None:
+        return handler
+
+    def payload(data: Any) -> Any:
+        return data if isinstance(data, model) else model.model_validate(data)
+
+    if is_async_callable(handler):
+
+        @functools.wraps(handler)
+        async def typed_async(data: Any, *args: Any, **kwargs: Any) -> Any:
+            return await handler(payload(data), *args, **kwargs)
+
+        return typed_async
+
+    @functools.wraps(handler)
+    def typed(data: Any, *args: Any, **kwargs: Any) -> Any:
+        return handler(payload(data), *args, **kwargs)
+
+    return typed
+
+
+#: The definitions of the process, in the order they were made.
+_DEFINITIONS: list[_Definition] = []
+#: Held while a client joins and while a definition is made: each pair of a
+#: client and a definition registers once.
+_LOCK = threading.Lock()
+
+
+def attach(client: III) -> None:
+    """A new client joins the clients of the process and registers every definition."""
+    with _LOCK:
+        add_client(client)
+        for definition in _DEFINITIONS:
+            try:
+                definition.register(client)
+            except Exception:
+                # Checked when it was defined: only an unexpected error comes here.
+                log.exception("fn: %s did not register", definition.function_id)
+
+
+# ---------------------------------------------------------------------------
+# The worker name
+# ---------------------------------------------------------------------------
+
+_NULLS = frozenset({"", "~", "null", "Null", "NULL"})
+_DOUBLE = re.compile(r'"((?:[^"\\]|\\.)*)"[ \t]*(?:#.*)?')
+_SINGLE = re.compile(r"'((?:[^']|'')*)'[ \t]*(?:#.*)?")
+_COMMENT = re.compile(r"(?:^|[ \t])#")
+
+
+def _plain(raw: str) -> str | None:
+    value = _COMMENT.split(raw, maxsplit=1)[0].rstrip(" \t")
+    if value in _NULLS:
+        return None
+    # A flow collection, a block scalar, an alias, a tag or a mapping: not a
+    # plain scalar.
+    if value[0] in "[]{}|>*&!%@`," or value.startswith(("- ", "? ")) or ": " in value or value.endswith(":"):
+        return None
+    return value
+
+
+def _continues(lines: list[str]) -> bool:
+    """The next line with content is indented: the value goes on there."""
+    for line in lines:
+        content = line.strip(" \t")
+        if content and not content.startswith("#"):
+            return line[0] in " \t"
+    return False
+
+
+def manifest_name(text: str) -> str | None:
+    """The top-level ``name`` of an ``iii.worker.yaml``: a plain or quoted scalar
+    on its own line. ``None`` when there is none, or it is another form."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.startswith("name:"):
+            continue
+        raw = line[len("name:") :]
+        if raw and raw[0] not in " \t":
+            continue  # `name:x` is one scalar, not the key `name`
+        raw = raw.strip(" \t")
+        if raw.startswith('"'):
+            double = _DOUBLE.fullmatch(raw)
+            if double is None:
+                return None
+            try:
+                value: str = json.loads(f'"{double.group(1)}"')
+            except ValueError:
+                return None
+            return value
+        if raw.startswith("'"):
+            single = _SINGLE.fullmatch(raw)
+            return single.group(1).replace("''", "'") if single else None
+        plain = _plain(raw)
+        if plain is None or _continues(lines[index + 1 :]):
+            return None
+        return plain
+    return None
+
+
+def _entry_folder() -> Path | None:
+    """The folder of the program (``__main__.__file__``), with links resolved."""
+    main = sys.modules.get("__main__")
+    file = getattr(main, "__file__", None)
+    if not isinstance(file, str) or not file:
+        return None
+    return Path(file).resolve().parent
+
+
+def find_manifest(start: Path) -> Path | None:
+    """The nearest ``iii.worker.yaml`` at or above ``start``."""
+    folder = start
+    while True:
+        manifest = folder / WORKER_FILE
+        if manifest.is_file():
+            return manifest
+        if folder.parent == folder:
+            return None
+        folder = folder.parent
+
+
+class _NoInferredId(ValueError):
+    pass
+
+
+def _worker_name() -> str:
+    start = _entry_folder()
+    if start is None:
+        raise _NoInferredId("the program has no file (`__main__.__file__`) to find iii.worker.yaml from")
+    manifest = find_manifest(start)
+    if manifest is None:
+        raise _NoInferredId(f"no {WORKER_FILE} at or above {start}")
+    try:
+        text = manifest.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as error:
+        raise _NoInferredId(f"{manifest} cannot be read ({error})") from None
+    name = manifest_name(text)
+    if name is None:
+        raise _NoInferredId(f"{manifest} has no top-level `name` written as a plain or quoted text")
+    if "." in name:
+        raise _NoInferredId(f"the worker name {name!r} of {manifest} has a `.`")
+    if not _WORKER_PART.fullmatch(name):
+        raise _NoInferredId(f"the worker name {name!r} of {manifest} is not a part of a function id")
+    return name
+
+
+def _inferred_id(handler: Callable[..., Any]) -> str:
+    name = getattr(handler, "__name__", None)
+    try:
+        if not isinstance(name, str) or not name.isidentifier():
+            shown = repr(name) if isinstance(name, str) else f"a {type(handler).__name__}"
+            raise _NoInferredId(f"the handler {shown} has no name")
+        worker = _worker_name()
+    except _NoInferredId as error:
+        example = f"<worker>::{name}" if isinstance(name, str) and name.isidentifier() else "<worker>::<name>"
+        raise ValueError(f'@fn needs function_id: {error}. Pass @fn(function_id="{example}")') from None
+    return f"{worker}::{name}"
+
+
+# ---------------------------------------------------------------------------
+# fn
+# ---------------------------------------------------------------------------
+
+
+def _resolve_format(value: Any) -> Any:
+    return python_type_to_format(value) if isinstance(value, type) else value
+
+
+def _check_options(function_id: str, options: dict[str, Any]) -> None:
+    """The errors ``register_function`` would raise for the options, now."""
+    args_format = options["args_format"]
+    message = RegisterFunctionMessage(
+        id=function_id,
+        description=options["description"],
+        metadata=options["metadata"],
+        request_format=options["request_format"],
+        response_format=options["response_format"],
+        args_format=snapshot(_resolve_format(args_format), "args_format") if args_format is not None else None,
+    )
+    try:
+        _wire_json.dumps(message.model_dump(by_alias=True, exclude_none=True))
+    except (TypeError, ValueError) as error:
+        raise TypeError(f"@fn {function_id}: the options are not JSON: {error}") from None
+
+
+def _define(handler: H, function_id: str | None, options: dict[str, Any]) -> H:
+    if not callable(handler):
+        raise TypeError(f"@fn takes a function, got {type(handler).__name__}")
+    if function_id is None:
+        function_id = _inferred_id(handler)
+    elif not isinstance(function_id, str):
+        raise TypeError(f"function_id must be str, got {type(function_id).__name__}")
+    elif not function_id.strip():
+        raise ValueError("function_id is empty")
+    _check_options(function_id, options)
+    definition = _Definition(function_id, _typed(handler), options)
+    with _LOCK:
+        if any(known.function_id == function_id for known in _DEFINITIONS):
+            raise ValueError(f"function id '{function_id}' already registered")
+        registered: list[FunctionRef] = []
+        try:
+            for client in clients():
+                registered.append(definition.register(client))
+        except BaseException:
+            for ref in registered:
+                ref.unregister()
+            raise
+        _DEFINITIONS.append(definition)
+    return handler
+
+
+@overload
+def fn(
+    handler: H,
+    /,
+    *,
+    function_id: str | None = None,
+    description: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    request_format: RegisterFunctionFormat | dict[str, Any] | None = None,
+    response_format: RegisterFunctionFormat | dict[str, Any] | None = None,
+    args_format: Any = None,
+    private: bool = False,
+    observable: bool = True,
+    local_dispatch: bool = True,
+) -> H: ...
+@overload
+def fn(
+    handler: None = None,
+    /,
+    *,
+    function_id: str | None = None,
+    description: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    request_format: RegisterFunctionFormat | dict[str, Any] | None = None,
+    response_format: RegisterFunctionFormat | dict[str, Any] | None = None,
+    args_format: Any = None,
+    private: bool = False,
+    observable: bool = True,
+    local_dispatch: bool = True,
+) -> Callable[[H], H]: ...
+def fn(
+    handler: Callable[..., Any] | None = None,
+    /,
+    *,
+    function_id: str | None = None,
+    description: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    request_format: RegisterFunctionFormat | dict[str, Any] | None = None,
+    response_format: RegisterFunctionFormat | dict[str, Any] | None = None,
+    args_format: Any = None,
+    private: bool = False,
+    observable: bool = True,
+    local_dispatch: bool = True,
+) -> Any:
+    """Define a function of the worker: every client of the process registers it.
+
+    Use it bare (``@fn``) or with options (``@fn(...)``). The options are the
+    keyword options of :meth:`III.register_function`, plus ``function_id``.
+    Each client registers the function when it is made, and a definition made
+    while clients exist registers on each of them, with the same
+    ``registerfunction`` message as ``register_function``.
+
+    The id is ``function_id``, else ``<worker name>::<handler name>``: the
+    worker name is the top-level ``name`` of the nearest ``iii.worker.yaml``
+    at or above the folder of the program (``__main__.__file__``), and the
+    handler name is its ``__name__``. ``III_WORKER_NAME`` does not change it.
+
+    The schemas, each on its own: ``request_format`` / ``response_format``,
+    else the handler's type hints, else ``request`` / ``response`` of the
+    function's entry in ``interface.json``.
+
+    When the first parameter of the handler is a Pydantic model, the handler
+    gets the payload as that model (a payload that does not validate fails
+    the call). ``register_function`` passes the payload as it is.
+
+    Args:
+        handler: The handler, sync or async, as ``register_function`` takes it.
+        function_id: The id. Required for a handler with no name (a
+            ``lambda``), with no ``iii.worker.yaml``, or with a worker name that
+            has a ``.`` or is not a part of a function id.
+        description: Human-readable description of what the function does.
+        metadata: Arbitrary metadata attached to the function.
+        request_format: Schema of the input.
+        response_format: Schema of the result.
+        args_format: JSON Schema (or a Pydantic model) of the observers' ``args``.
+        private: Only this worker may call the function.
+        observable: ``False``: nobody may observe the function.
+        local_dispatch: Calls this worker makes to the function run in-process.
+
+    Returns:
+        The handler as it is (``@fn``), or a decorator that returns it
+        (``@fn(...)``).
+
+    Raises:
+        TypeError: The handler is not callable, ``function_id`` is not a
+            string, or an option is not JSON.
+        ValueError: The id is empty, already defined or registered on a
+            client of the process, or cannot be inferred: the message says
+            to pass ``function_id``.
+
+    Examples:
+        >>> from pydantic import BaseModel
+        >>> from iii import fn
+        >>> class Greet(BaseModel):
+        ...     name: str
+        >>> @fn(description="Greet a user")
+        ... async def greet(data: Greet) -> str:
+        ...     return f"Hello, {data.name}!"
+
+        >>> fn(lambda data: data, function_id="echo::echo")
+    """
+    options: dict[str, Any] = {
+        "description": description,
+        "metadata": metadata,
+        "request_format": request_format,
+        "response_format": response_format,
+        "args_format": args_format,
+        "private": private,
+        "observable": observable,
+        "local_dispatch": local_dispatch,
+    }
+    if handler is not None:
+        return _define(handler, function_id, options)
+
+    def decorator(decorated: H) -> H:
+        return _define(decorated, function_id, options)
+
+    return decorator

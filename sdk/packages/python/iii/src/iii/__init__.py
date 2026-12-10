@@ -2,6 +2,7 @@
 
 from iii_helpers.queue import EnqueueResult
 
+from ._fn import fn
 from .errors import (
     InvocationError,
     ObserveRejection,
@@ -67,6 +68,7 @@ __all__ = [
     "CallAction",
     "ConnectionStateCallback",
     "DEFAULT_ENGINE_URL",
+    "fn",
     "IIIConnectionState",
     "InitOptions",
     "register_worker",

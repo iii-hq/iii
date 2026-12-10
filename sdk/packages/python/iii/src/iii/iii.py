@@ -38,6 +38,7 @@ from websockets.asyncio.client import ClientConnection
 from . import _wire_json
 from . import streams as _streams
 from ._channels import resolve_headers
+from ._fn import attach
 from ._interface import Interface
 from .errors import (
     InvocationError,
@@ -91,7 +92,6 @@ from .iii_types import (
 from .invocation_context import (
     ActiveInvocation,
     InvocationContext,
-    add_client,
     current_context,
     guard_exit,
     original_error,
@@ -747,8 +747,8 @@ class III:
         self._initial_connect_task = self._loop.create_task(self.connect_async())
         self._initial_connect_task.add_done_callback(self._background_done)
         self._thread.start()
-        # For `current_client()`.
-        add_client(self)
+        # For `current_client()`, and the definitions of `fn`.
+        attach(self)
 
     def _run_on_loop(self, coro: Coroutine[Any, Any, TResult]) -> TResult:
         if threading.current_thread() is self._thread:
