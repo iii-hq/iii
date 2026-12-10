@@ -27,7 +27,11 @@ def _no_constant(name: str) -> Any:
 
 
 def _json(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    try:
+        return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    except RecursionError:
+        # json.loads took it, but it is too deep to show again.
+        return f"a {type(value).__name__} nested too deep to show"
 
 
 def parse_fx_env(env: str | None) -> dict[str, str] | None:

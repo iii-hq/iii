@@ -80,3 +80,14 @@ def test_a_deeply_nested_iii_fx_is_a_value_error() -> None:
     deep = '{"ceiling":' + "[" * 100_000 + "0" + "]" * 100_000 + "}"
     with pytest.raises(ValueError, match="III_FX is not valid JSON"):
         parse_fx_env(deep)
+
+
+def test_a_value_too_deep_to_show_is_still_a_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A value that json.loads takes but json.dumps cannot show again (on 3.10
+    # and 3.11, an array nested 994 deep): the error must still name III_FX.
+    def too_deep(*_args: Any, **_kwargs: Any) -> str:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("iii._fx_env.json.dumps", too_deep)
+    with pytest.raises(ValueError, match="III_FX must be a JSON object"):
+        parse_fx_env("[[1]]")
