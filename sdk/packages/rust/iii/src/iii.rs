@@ -1831,15 +1831,17 @@ impl RegisterFunction {
         self
     }
 
-    /// Set the request format schema. Overrides any auto-extracted schema;
-    /// `null` sets none.
+    /// Set the request format schema. Overrides any auto-extracted schema.
+    /// `null` clears only this option: the schema then comes from the
+    /// handler's types, else from the function's `interface.json` entry.
     pub fn request_format(mut self, schema: Value) -> Self {
         self.message.request_format = Some(schema);
         self
     }
 
-    /// Set the response format schema. Overrides any auto-extracted schema;
-    /// `null` sets none.
+    /// Set the response format schema. Overrides any auto-extracted schema.
+    /// `null` clears only this option: the schema then comes from the
+    /// handler's types, else from the function's `interface.json` entry.
     pub fn response_format(mut self, schema: Value) -> Self {
         self.message.response_format = Some(schema);
         self
@@ -1901,7 +1903,7 @@ impl RegisterFunction {
     }
 
     /// The registration, with its schemas: the options first, then the
-    /// handler's types. A `null` gives none.
+    /// handler's types. A `null` option counts as no option.
     pub(crate) fn into_parts(self) -> RegistrationParts {
         let Self {
             mut message,
@@ -2556,7 +2558,8 @@ impl IIIClient {
         }
         message.effects = effects;
         // The schemas: the options, then the handler's types (both merged in
-        // `into_parts`), then the entry of `interface.json`. `null` is none.
+        // `into_parts`), then the entry of `interface.json`. A `null` left
+        // here means neither the options nor the types gave a schema.
         message.request_format = message.request_format.take().filter(|s| !s.is_null());
         message.response_format = message.response_format.take().filter(|s| !s.is_null());
         if message.request_format.is_none() || message.response_format.is_none() {
