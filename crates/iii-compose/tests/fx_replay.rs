@@ -9,16 +9,28 @@
 
 mod fx_fixture;
 
+use std::fs;
+use std::path::Path;
+
 use fx_fixture::{CheckFile, Fixture, Resolved};
 use iii_compose::fx::json::{Json, to_json};
 use iii_compose::fx::list::Fault;
 use iii_compose::fx::run::{Observed, Plan, Replay, check};
+use iii_compose::fx::target::read_target;
+use iii_fx_scan::Scan;
 
 fn replay(worker: &str) {
     let fixture = Fixture::new(worker);
     let observed: Observed = fixture.json("observed.json");
-    let wanted: CheckFile = fixture.json("check.json");
     let plan = fixture.plan(&observed);
+    replay_plan(worker, plan);
+}
+
+/// The check of the recorded run of `worker` with `plan` gives the files of the fixture.
+fn replay_plan(worker: &str, plan: Plan) {
+    let fixture = Fixture::new(worker);
+    let observed: Observed = fixture.json("observed.json");
+    let wanted: CheckFile = fixture.json("check.json");
     assert_eq!(
         plan.has_source(),
         observed.has_source,
@@ -89,6 +101,87 @@ fn http_package_with_no_source() {
 #[test]
 fn state_rust_golden() {
     replay("state");
+}
+
+/// The `fn` form of a demo worker (`workers/fn/<worker>` of the fixtures of
+/// iii-fx-scan), read as `fx::check` reads it: `read_target` and `reads`, with
+/// the worker name of its `iii.worker.yaml` and the bindings of the fixture's
+/// interfaces. Returns the scan of the target.
+fn fn_form_scan(worker: &str, fixture: &Fixture) -> Scan {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../iii-fx-scan/tests/fixtures/workers/fn")
+        .join(worker);
+    let root = tempfile::tempdir().expect("a temp folder");
+    let folder = root.path().join(worker);
+    copy(&source, &folder);
+    fs::write(folder.join("cases.json"), r#"{"cases": []}"#).expect("write cases.json");
+    let target = read_target(worker, root.path(), None).expect("the target");
+    let reads = target.reads(&fixture.interfaces()).expect("the scan");
+    reads
+        .into_iter()
+        .find(|read| read.name == worker)
+        .expect("the read of the target")
+        .scan
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("make the folder");
+    for entry in fs::read_dir(from).expect("read the folder") {
+        let entry = entry.expect("an entry");
+        let path = entry.path();
+        if path.is_dir() {
+            copy(&path, &to.join(entry.file_name()));
+        } else {
+            fs::copy(&path, to.join(entry.file_name())).expect("copy the file");
+        }
+    }
+}
+
+/// The `fn` form of `orders` (TypeScript) and of `stock` (Go) scans as the
+/// registration form, and the check of its recorded run writes the same
+/// `effects.json` and `interface.json`, with the same errors and warnings.
+#[test]
+fn the_fn_form_checks_as_the_registration_form() {
+    for worker in ["orders", "stock"] {
+        let fixture = Fixture::new(worker);
+        let observed: Observed = fixture.json("observed.json");
+        let scan = fn_form_scan(worker, &fixture);
+        let recorded: Scan = fixture.json("scan.json");
+        let without_inferred = Scan {
+            inferred: Vec::new(),
+            ..scan.clone()
+        };
+        assert_eq!(without_inferred, recorded, "{worker}: the scan");
+        replay_plan(worker, fixture.plan_with(&observed, Some(scan)));
+    }
+}
+
+/// A build tool renamed the function `create` of the `fn` form of `orders`:
+/// the worker registered `orders::create2`. The check gives a warning on the
+/// line of the definition, and no ERROR for it.
+#[test]
+fn an_inferred_id_that_the_run_did_not_register_is_a_warning() {
+    let fixture = Fixture::new("orders");
+    let mut observed: Observed = fixture.json("observed.json");
+    let plan = fixture.plan_with(&observed, Some(fn_form_scan("orders", &fixture)));
+    assert!(observed.start.mine.remove("orders::create"));
+    observed.start.mine.insert("orders::create2".to_string());
+    let mut driver = Replay::new(observed);
+    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    let warning = "worker.ts:81: the worker did not register orders::create, the id that `fn` \
+        infers from the name of the function. It registered orders::create2. A build tool can \
+        rename the function: set `function_id`, or keep the names (`keepNames` in esbuild).";
+    let renamed: Vec<&String> = checked
+        .warnings
+        .iter()
+        .filter(|w| w.contains("infers from the name"))
+        .collect();
+    assert_eq!(renamed, [warning], "{:?}", checked.warnings);
+    assert!(
+        checked.error_texts().iter().all(|e| !e.contains("infers")),
+        "{:?}",
+        checked.error_texts()
+    );
 }
 
 /// A step of another run is an error of the replay, not a wrong list.

@@ -67,6 +67,18 @@ design repository.
 
 Run one check at a time: the demo uses fixed ports.
 
+## The `fn` form
+
+`crates/iii-fx-scan/tests/fixtures/workers/fn/` has the demo workers with `fn`
+in place of the registration call. The forms of `orders` (TypeScript) and
+`stock` (Go) keep each handler and each type on its line. `tests/fx_replay.rs`
+reads each one as `fx::check` does (`read_target`, then `reads` with the
+`name` of its `iii.worker.yaml` and the bindings of `project.json`), checks
+that the scan is `scan.json`, and replays `observed.json` with it: the same
+`effects.json` and `interface.json`. A second test registers
+`orders::create2` in place of `orders::create`, as a build tool that renames
+the function does, and expects the warning of the check.
+
 ## `fx::generate`
 
 `tests/fx_generate.rs` makes a project of the six interfaces above (`http` as a

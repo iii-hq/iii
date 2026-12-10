@@ -72,6 +72,19 @@ impl Fixture {
     }
 
     pub fn plan(&self, observed: &Observed) -> Plan {
+        let scan = self
+            .text("scan.json")
+            .map(|text| serde_json::from_str(&text).expect("scan.json"));
+        self.plan_with(observed, scan)
+    }
+
+    /// The `interface.json` of each dependency of the target.
+    pub fn interfaces(&self) -> IndexMap<String, Obj> {
+        self.json::<ProjectFile>("project.json").interfaces
+    }
+
+    /// The plan of the run with `scan` as the scan of the target.
+    pub fn plan_with(&self, observed: &Observed, scan: Option<Scan>) -> Plan {
         let project: ProjectFile = self.json("project.json");
         let mut read: Vec<Read> = project
             .workers
@@ -86,10 +99,10 @@ impl Fixture {
                 test: Given::default(),
             })
             .collect();
-        if let Some(text) = self.text("scan.json") {
+        if let Some(scan) = scan {
             read.push(Read {
                 name: observed.worker.clone(),
-                scan: serde_json::from_str(&text).expect("scan.json"),
+                scan,
                 compose: observed.compose.clone(),
                 test: observed.test.clone(),
             });
