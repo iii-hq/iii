@@ -20,7 +20,7 @@ use std::rc::Rc;
 use anyhow::Result;
 
 use crate::Bindings;
-use crate::tree::{N, keyed, object_of, text};
+use crate::tree::{N, object_of, strip_chars, text};
 use crate::value::{Dict, Value};
 
 /// A parameter of a function, as a caller fills it.
@@ -353,16 +353,16 @@ impl Lang {
 
 /// The id of an `fn` definition from its options, `key` being the key of the id
 /// (`function_id`, `FunctionID`): its value, else the name of the handler. The
-/// options can hold the key when they are not a literal, or when they spread
-/// another value (`{ ...base }`): then the id is not known, as with no name.
+/// fields are read in order, as the object is built: the last one that can
+/// set the key gives the id. The options can hold the key when they are not a
+/// literal, or when a field spreads another value (`{ ...base }`), has a
+/// computed key (`[k]: v`), or is a method or an accessor of the key: then
+/// the id is not known, as with no name.
 fn fn_id<'a>(options: Option<N<'a>>, key: &str, name: Option<String>) -> Id<'a> {
     let inferred = || name.clone().map_or(Id::Unknown, Id::Inferred);
     let Some(options) = options else {
         return inferred();
     };
-    if let Some(value) = keyed(options, &[key]) {
-        return Id::Written(value);
-    }
     let Some(object) = object_of(options) else {
         return Id::Unknown;
     };
@@ -370,15 +370,35 @@ fn fn_id<'a>(options: Option<N<'a>>, key: &str, name: Option<String>) -> Id<'a> 
         Some(body) if object.kind() == "composite_literal" => body.named(),
         _ => object.named(),
     };
+    let mut id = None;
     for field in fields {
         match field.kind() {
-            "spread_element" => return Id::Unknown,
+            "spread_element" => id = Some(Id::Unknown),
             // `{ function_id }`: the value of the name `function_id`.
-            "shorthand_property_identifier" if field.text() == key => return Id::Written(field),
+            "shorthand_property_identifier" if field.text() == key => {
+                id = Some(Id::Written(field));
+            }
+            "method_definition" if text(field.field("name")) == key => id = Some(Id::Unknown),
+            "pair" | "keyed_element" => {
+                let parts = field.named_without(&["comment"]);
+                let [name, value] = parts[..] else {
+                    continue;
+                };
+                if name.kind() == "computed_property_name" {
+                    id = Some(Id::Unknown);
+                } else if strip_chars(&name.text(), &['\'', '"']) == key {
+                    // Go `FunctionID: "x"` is a literal element around the value.
+                    let value = match value.named().first() {
+                        Some(&inner) if value.kind() == "literal_element" => inner,
+                        _ => value,
+                    };
+                    id = Some(Id::Written(value));
+                }
+            }
             _ => {}
         }
     }
-    inferred()
+    id.unwrap_or_else(inferred)
 }
 
 /// The id of the names `path`, when the path is there.

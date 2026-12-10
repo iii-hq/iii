@@ -565,3 +565,24 @@ fn typescript_name_bound_once_to_a_function() {
         ["w::hoisted", "w::kept", "w::nested", "w::top"]
     );
 }
+
+const TYPESCRIPT_OPTIONS: &str = r#"import { fn } from 'iii-sdk'
+const function_id = 'w::short'
+fn(async function a(p) { return p }, { function_id: 'w::first', ...{ function_id: 'w::second' } })
+fn(async function b(p) { return p }, { function_id: 'w::one', function_id: 'w::two' })
+fn(async function c(p) { return p }, { function_id, ...rest })
+fn(async function d(p) { return p }, { ...base, function_id: 'w::after' })
+fn(async function e(p) { return p }, { ['function_id']: 'w::computed' })
+fn(async function f(p) { return p }, { get function_id() { return 'w::getter' } })
+fn(async function g(p) { return p }, { 'function_id': 'w::quoted' })
+"#;
+
+/// The options are read in order, as the object is built: the last field that
+/// can set `function_id` gives the id, and a spread, a computed key or an
+/// accessor makes it unknown.
+#[test]
+fn the_last_field_of_the_options_gives_the_id() {
+    let folder = worker("typescript-options", &[("worker.ts", TYPESCRIPT_OPTIONS)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(ids(&found), ["w::after", "w::quoted", "w::two"]);
+}
