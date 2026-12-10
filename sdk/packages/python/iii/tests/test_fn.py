@@ -664,7 +664,10 @@ def test_a_return_annotation_that_does_not_resolve_keeps_the_input_model(
 ) -> None:
     fn(_returns_later, function_id="orders::later")
     connect(engine)
-    _registered(engine, "orders::later")
+    frame = _registered(engine, "orders::later")
+    # Each schema on its own: the request type resolves, the result type does not.
+    assert frame["request_format"]["title"] == "Count"
+    assert "response_format" not in frame
     assert _answer(engine, "orders::later", {"value": 21}, "inv-1")["result"] == {"value": 42}
 
 

@@ -25,13 +25,13 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, get_type_hints, overload
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from pydantic import BaseModel
 
 from . import _wire_json
 from ._interface import WORKER_FILE
-from .format_utils import python_type_to_format
+from .format_utils import python_type_to_format, resolve_hint
 from .iii_types import RegisterFunctionFormat, RegisterFunctionMessage
 from .invocation_context import add_client, clients
 from .observable import is_async_callable
@@ -59,16 +59,6 @@ class _Definition:
 
     def register(self, client: III) -> FunctionRef:
         return client.register_function(self.function_id, self.handler, **self.options)
-
-
-class _Annotation:
-    """One annotation of ``target``, as ``get_type_hints`` reads it: in the
-    globals of ``target``, without the other annotations."""
-
-    def __init__(self, target: Callable[..., Any], name: str, annotation: Any) -> None:
-        self.name = name
-        self.__annotations__ = {name: annotation}
-        self.__wrapped__ = target
 
 
 def _is_model(hint: Any) -> bool:
@@ -102,13 +92,13 @@ def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
     except (TypeError, ValueError):
         return handler
     first = next(iter(signature.parameters.values()), None)
-    hint: _Annotation | None = None
+    hint: inspect.Parameter | None = None
     if (
         first is not None
         and first.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         and first.annotation is not inspect.Parameter.empty
     ):
-        hint = _Annotation(owner, first.name, first.annotation)
+        hint = first
     elif owner is handler:
         return handler  # nothing to convert, and its own hints are readable
     #: The model once resolved (``None``: not a model); empty until then.
@@ -119,7 +109,7 @@ def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
             return data  # no input annotation: the wrapper only carries the hints
         if not resolved:
             try:
-                annotation = get_type_hints(hint)[hint.name]
+                annotation = resolve_hint(owner, hint.name, hint.annotation)
             except Exception:
                 return data  # not resolved yet: tried again on the next call
             resolved.append(annotation if _is_model(annotation) else None)
