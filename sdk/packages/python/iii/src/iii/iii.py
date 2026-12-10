@@ -1054,6 +1054,8 @@ class III:
         # function that needs observe.v2 waits for this connection's
         # `WorkerRegistered` (_on_engine_features).
         for function_id, function_data in list(self._functions.items()):
+            if self._functions.get(function_id) is not function_data:
+                continue  # taken back or replaced during the replay: not sent stale
             replayed = cast(FunctionObservers, function_data.observe)
             if self._needs_v2(function_id, function_data) or replayed.sent_epoch == self._connection_epoch:
                 continue
@@ -1538,16 +1540,25 @@ class III:
         except RuntimeError:
             pass  # shut down
 
-    def _schedule_withdrawal(self, function_id: str) -> None:
+    def _schedule_withdrawal(self, function_id: str, data: RemoteFunctionData) -> None:
         try:
-            self._loop.call_soon_threadsafe(self._withdraw, function_id)
+            self._loop.call_soon_threadsafe(self._withdraw, function_id, data)
         except RuntimeError:
             pass  # shut down
 
-    def _withdraw(self, function_id: str) -> None:
-        """SDK loop: ``unregisterfunction`` on the open connection, in order with
-        the registrations scheduled before and after it. A closed connection
-        sends nothing: the next one replays only the functions still registered."""
+    def _withdraw(self, function_id: str, data: RemoteFunctionData) -> None:
+        """SDK loop: ``unregisterfunction`` for ``data``, a registration taken
+        back. It goes only when ``data`` went out on this connection and no
+        later registration of the id did: one never sent here is not on the
+        engine (it dropped the previous connection's functions), and a later
+        one already replaced it there (a re-claim by the same worker), which a
+        withdrawal would remove. A closed connection sends nothing."""
+        epoch = self._connection_epoch
+        if cast(FunctionObservers, data.observe).sent_epoch != epoch:
+            return
+        later = self._functions.get(function_id)
+        if later is not None and cast(FunctionObservers, later.observe).sent_epoch == epoch:
+            return
         self._send_frame(self._prepare_json(UnregisterFunctionMessage(id=function_id)))
 
     def _sync_registration(self, function_id: str, data_of: RemoteFunctionData | None = None) -> None:
@@ -2669,7 +2680,7 @@ class III:
         def unregister() -> None:
             if self._functions.get(func_id) is data:
                 del self._functions[func_id]
-            self._schedule_withdrawal(func_id)
+            self._schedule_withdrawal(func_id, data)
             observe_state.dispose()
 
         return FunctionRef(self, func_id, unregister)

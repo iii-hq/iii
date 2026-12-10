@@ -851,3 +851,37 @@ def test_a_callable_object_reads_a_model_nested_in_its_class(
     connect(engine)
     assert _registered(engine, "orders::nested")["request_format"]["title"] == "Input"
     assert _answer(engine, "orders::nested", {"value": 21}, "inv-1")["result"] == {"value": 42}
+
+
+def test_a_retry_during_the_replay_of_a_reconnect_stays_registered(
+    monkeypatch: pytest.MonkeyPatch, connect: Callable[..., III], engine_factory: Callable[..., FakeEngine]
+) -> None:
+    a_engine, b_engine = engine_factory(), engine_factory()
+    a, b = connect(a_engine), connect(b_engine)
+    taken = b.register_function("orders::create", lambda data: data)
+
+    def create(data: Any) -> Any:
+        return data
+
+    identify = a._register_worker_metadata
+    made: list[bool] = []
+
+    async def identify_then_retry(ws: Any, metadata: dict[str, Any]) -> None:
+        await identify(ws, metadata)
+        if not made:
+            # On A's loop, after the reconnect sent its identity and before its replay:
+            # a roll-back on A, then a retry.
+            made.append(True)
+            with pytest.raises(ValueError, match="already registered"):
+                fn(create, function_id="orders::create")
+            taken.unregister()
+            fn(create, function_id="orders::create")
+
+    monkeypatch.setattr(a, "_register_worker_metadata", identify_then_retry)
+    a_engine.drop()
+    a_engine.wait_for(
+        lambda: len(a_engine.connections) == 2 and _about(a_engine, "orders::create", 1), what="the replay"
+    )
+    settle(a, a_engine)
+    assert _about(a_engine, "orders::create", 1) == ["registerfunction"]
+    assert "orders::create" in a._functions
