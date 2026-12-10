@@ -108,9 +108,10 @@ The id of an `fn` definition:
 
 - `create` in `fn(async function create(p) {...})` of the worker `orders` is `orders::create`. So is
   `fn(create)` after `async function create(p) {...}` or `const create = async (p) => {...}`.
-- The options are read in order: the last `function_id` gives the id. A later spread
-  (`{ function_id: 'a', ...rest }`), a computed key (`[key]: 'a'`), or a method or an accessor named
-  `function_id` makes the id unknown.
+- The options are read in order: the last `function_id` gives the id, with or without quotes. A
+  later spread (`{ function_id: 'a', ...rest }`), a computed key (`[key]: 'a'`), a key with an
+  escape (`function\u005fid`), or a method or an accessor named `function_id` or with a computed
+  name makes the id unknown.
 - The scan does not know the id of an `fn` definition with no `function_id` and one of these: an
   anonymous handler (a TypeScript arrow passed as it is, a Go function literal), a handler that is
   not a name (`s.create`, `makeHandler()`), options that are not a literal or that spread another
@@ -129,8 +130,9 @@ The id of an `fn` definition:
     function, and the id is unknown.
 - The import of `fn` is in the scope of the definition. TypeScript: the file. Python: the file, or a
   function or a class around the definition. Rust: the `use` of the block or the module around the
-  attribute; a module sees the `use` of its parent through `use super::*` only. A local name hides
-  the import, as it hides the library (see the table of
+  attribute; a module sees the `use` of its parent through `use super::*` only, and
+  `::iii_sdk::function` names the crate whatever a `use` names `iii_sdk`. A local name hides the
+  import, as it hides the library (see the table of
   [Calls through the library](#calls-through-the-library)).
 - A law goes on the statement of the definition: `fn(handler) satisfies Fx<Idempotent>`,
   `iii.Fn(fx.Do[fx.Commutative](handler), options)`. `private: true` (`Private: true` in Go) in the
