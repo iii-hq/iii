@@ -231,7 +231,10 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
             .and_then(|s| s.get("start"))
             .and_then(|s| s.as_str());
         let functions = match start {
-            Some(start) => functions::read(key, dir, start).await,
+            Some(start) => {
+                let work = compose.base_dir.join(".iii");
+                functions::read(key, dir, &bundle.bytes, start, &work).await
+            }
             None => Vec::new(),
         };
         registry
