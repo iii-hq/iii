@@ -2464,7 +2464,10 @@ class III:
         (the default).  To opt out of auto-extraction, pass an explicit
         schema (``RegisterFunctionFormat`` or ``dict``).  This behavior
         is Python-specific; the Node SDK relies on explicit schemas because
-        TypeScript types are erased at runtime.
+        TypeScript types are erased at runtime.  A schema that neither the
+        option nor the type hints give is the ``request`` or ``response``
+        of the function's entry in the worker's ``interface.json`` (iii fx),
+        when the entry has one.
 
         Args:
             function_id: Unique string identifier for the function.
@@ -2477,12 +2480,13 @@ class III:
             metadata: Arbitrary metadata attached to the function.
             request_format: Schema describing expected input.  When
                 ``None`` (default), auto-extracted from the handler's
-                first-parameter type hint.  Pass an explicit schema to
-                override; there is no way to register with no schema
-                when the handler is typed.
+                first-parameter type hint, else ``request`` of the
+                function's entry in ``interface.json``.  Pass an explicit
+                schema to override; there is no way to register with no
+                schema when the handler is typed.
             response_format: Schema describing the handler's return value,
                 what observers observe.  Same auto-extraction semantics as
-                ``request_format``.
+                ``request_format`` (the file's ``response``).
             args_format: JSON Schema (or a Pydantic model) of the observers'
                 ``args``; the engine validates them (``INVALID_ARGS``). A
                 function without it takes no args.
@@ -2556,6 +2560,13 @@ class III:
             request_format = extract_request_format(handler_for_extraction)
         if response_format is None and handler_for_extraction is not None:
             response_format = extract_response_format(handler_for_extraction)
+        # iii fx: the schemas of the function's entry in `interface.json`, when
+        # the options and the handler's types give none.
+        file_request, file_response = self._interface.schemas(function_id)
+        if request_format is None:
+            request_format = file_request
+        if response_format is None:
+            response_format = file_response
         func = RegisterFunctionInput(
             id=function_id,
             description=description,

@@ -8,6 +8,9 @@ code for this.
 The file is the one that ``III_INTERFACE`` names (empty: no file). Without the
 variable, the SDK goes up from the folder of the program and stops at the
 first folder with ``interface.json`` or ``iii.worker.yaml``.
+
+The ``request`` and ``response`` of an entry are the schemas of a registration
+that has none from its options or its handler's types.
 """
 
 from __future__ import annotations
@@ -19,12 +22,13 @@ import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypeAlias
 
 #: The path of the file. Compose sets it for each worker that it starts.
 INTERFACE_ENV = "III_INTERFACE"
 _INTERFACE_FILE = "interface.json"
-_WORKER_FILE = "iii.worker.yaml"
+#: The manifest of a worker.
+WORKER_FILE = "iii.worker.yaml"
 
 
 @dataclass(frozen=True)
@@ -52,7 +56,7 @@ def locate(env: str | None, program_dir: Path | None) -> Located:
         if file.is_file():
             return Located(file)
         # The folder of a worker: the file of another project is never taken.
-        if (folder / _WORKER_FILE).is_file():
+        if (folder / WORKER_FILE).is_file():
             return Located(None)
         folder = folder.parent if folder.parent != folder else None
     return Located(None)
@@ -91,8 +95,18 @@ def _not_json(name: str) -> NoReturn:
     raise ValueError(f"{name} is not JSON")
 
 
-def _parse(text: str) -> dict[str, dict[str, Any]]:
-    """The entry of each function as the engine reads it: ``{list, grade, laws}``.
+#: The ``request`` and ``response`` schemas of an entry (``None``: none).
+Schemas: TypeAlias = tuple[dict[str, Any] | None, dict[str, Any] | None]
+
+
+def _schema(value: Any) -> dict[str, Any] | None:
+    # An object is a schema; `null` and any other value give none.
+    return value if isinstance(value, dict) else None
+
+
+def _parse(text: str) -> tuple[dict[str, dict[str, Any]], dict[str, Schemas]]:
+    """The entry of each function as the engine reads it: ``{list, grade, laws}``,
+    and the ``request`` and ``response`` schemas of each function.
 
     The SDK checks only the file; the engine checks each entry.
     """
@@ -101,6 +115,7 @@ def _parse(text: str) -> dict[str, dict[str, Any]]:
     if not isinstance(entries, list):
         raise ValueError("the file has no `functions` list")
     functions: dict[str, dict[str, Any]] = {}
+    schemas: dict[str, Schemas] = {}
     for index, entry in enumerate(entries):
         fields = entry if isinstance(entry, dict) else {}
         function_id = fields.get("id")
@@ -111,15 +126,21 @@ def _parse(text: str) -> dict[str, dict[str, Any]]:
             "grade": fields.get("grade"),
             "laws": fields.get("laws"),
         }
-    return functions
+        schemas[function_id] = (_schema(fields.get("request")), _schema(fields.get("response")))
+    return functions, schemas
 
 
 class Interface:
     """The entries of the file, by function id, read once."""
 
-    def __init__(self, functions: dict[str, dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self,
+        functions: dict[str, dict[str, Any]] | None = None,
+        schemas: dict[str, Schemas] | None = None,
+    ) -> None:
         # ``None``: no file, or an invalid one.
         self._functions = functions
+        self._schemas = schemas or {}
         # The ids that already warned that they are not in the file.
         self._warned: set[str] = set()
         self._lock = threading.Lock()
@@ -139,7 +160,7 @@ class Interface:
                 text = located.path.read_text(encoding="utf-8")
             except FileNotFoundError:
                 raise ValueError(f"{INTERFACE_ENV} names a file that does not exist") from None
-            return cls(_parse(text)), None
+            return cls(*_parse(text)), None
         # A file nested too deep is too deep for the parser.
         except (OSError, ValueError, RecursionError) as error:
             return cls(), (
@@ -162,3 +183,11 @@ class Interface:
                 return None, None
             self._warned.add(function_id)
         return None, f"fx: {function_id} is not in interface.json; it registers without effects (unknown)"
+
+    def schemas(self, function_id: str) -> Schemas:
+        """The ``request`` and ``response`` of the entry of ``function_id``.
+
+        ``(None, None)`` when the file has no such entry. No warning:
+        :meth:`effects` gives it.
+        """
+        return self._schemas.get(function_id, (None, None))
