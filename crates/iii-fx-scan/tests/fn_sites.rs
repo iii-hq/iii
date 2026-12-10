@@ -505,3 +505,63 @@ fn an_unknown_id_is_a_registration_with_a_computed_id() {
         "a law goes on the statement that registers one function"
     );
 }
+
+const TYPESCRIPT_BINDINGS: &str = r#"import { fn } from 'iii-sdk'
+function boot() {
+  if (true) {
+    var hoisted = async (p) => p
+  }
+  fn(hoisted)
+}
+if (true) { var top = async (p) => p }
+fn(top)
+function inner() {
+  { var nested = async (p) => p }
+  var other = 1
+  fn(nested)
+}
+let kept = async (p) => p
+fn(kept)
+let moved = async (p) => p
+moved = async function renamed(p) { return p }
+fn(moved)
+var twice = async (p) => p
+var twice = async function again(p) { return p }
+fn(twice)
+function dup() {
+  var two = async (p) => p
+  if (true) { var two = async function third(p) { return p } }
+  fn(two)
+}
+function param(given) {
+  fn(given)
+}
+function both(shadow) {
+  var shadow = async (p) => p
+  fn(shadow)
+}
+let pattern = async (p) => p
+;[pattern] = [async function swapped(p) { return p }]
+fn(pattern)
+let looped = async (p) => p
+for (looped of []) {}
+fn(looped)
+let added = async (p) => p
+added += ''
+fn(added)
+const { destructured } = handlers
+fn(destructured)
+"#;
+
+/// `fn(name)` infers the id only when the scope binds the name once, to a
+/// function, and no code writes the name: else the value at the call is not
+/// known, and the id is not known.
+#[test]
+fn typescript_name_bound_once_to_a_function() {
+    let folder = worker("typescript-bindings", &[("worker.ts", TYPESCRIPT_BINDINGS)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(
+        ids(&found),
+        ["w::hoisted", "w::kept", "w::nested", "w::top"]
+    );
+}

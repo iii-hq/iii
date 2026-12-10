@@ -275,7 +275,9 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
 /// The function that `name` is at `node`, and its name as `Function.name`
 /// gives it: a function declaration, or a `const`, `let` or `var` of a
 /// function or an arrow in the innermost scope that declares the name. None
-/// for another value: a parameter, an import, a class, a call.
+/// when that scope binds the name to another value (a parameter, an import, a
+/// class, a call), binds it more than once, or the code writes the name again:
+/// then the value at the call is not known.
 fn function_named<'a>(node: N<'a>, name: &str) -> Option<(N<'a>, String)> {
     let mut part = node.parent();
     let scope = loop {
@@ -285,35 +287,133 @@ fn function_named<'a>(node: N<'a>, name: &str) -> Option<(N<'a>, String)> {
         }
         part = scope.parent();
     };
+    if assigned(scope, name) {
+        return None;
+    }
+    // Each binding of the name in the scope: the function and its name, or None.
+    let mut found = Vec::new();
+    // The function of the scope: the scope, or the function whose body it is.
+    let function = if scope.is(&FUNCTIONS) {
+        Some(scope)
+    } else {
+        scope
+            .parent()
+            .filter(|p| p.is(&FUNCTIONS) && p.field("body").is_some_and(|b| b.node == scope.node))
+    };
+    // The block whose `var`s are the scope's, in any block in it.
+    let hoisting = match function {
+        Some(function) => function.field("body"),
+        None => (scope.kind() == "program").then_some(scope),
+    };
     for child in scope.named() {
         let child = match child.field("declaration") {
             Some(declaration) if child.kind() == "export_statement" => declaration,
             _ => child,
         };
-        match child.kind() {
-            "function_declaration" if text(child.field("name")) == name => {
-                return Some((child, name.to_string()));
-            }
-            "lexical_declaration" | "variable_declaration" => {
-                for declarator in child.named() {
-                    if declarator.kind() != "variable_declarator"
-                        || text(declarator.field("name")) != name
-                    {
-                        continue;
-                    }
-                    let value = declarator
-                        .field("value")
-                        .filter(|v| v.is(&["function_expression", "function", "arrow_function"]))?;
-                    let own = value
-                        .field("name")
-                        .map_or_else(|| name.to_string(), N::text);
-                    return Some((value, own));
-                }
-            }
-            _ => {}
+        if !(hoisting.is_some() && child.kind() == "variable_declaration") {
+            bindings_named(child, name, &mut found);
         }
     }
-    None
+    if let Some(block) = hoisting {
+        let mut todo = vec![block];
+        while let Some(n) = todo.pop() {
+            if n.kind() == "variable_declaration" {
+                bindings_named(n, name, &mut found);
+            }
+            if !n.is(&FUNCTIONS) && n.kind() != "class_body" {
+                todo.extend(n.named());
+            }
+        }
+    }
+    // A parameter, the own name of a function expression, a `catch` or a loop variable.
+    let mut other = Vec::new();
+    let owner = function.unwrap_or(scope);
+    pattern_names(owner.field("parameters"), &mut other);
+    pattern_names(owner.field("parameter"), &mut other);
+    if scope.kind() == "for_in_statement" {
+        pattern_names(scope.field("left"), &mut other);
+    }
+    if owner.is(&[
+        "function_expression",
+        "function",
+        "generator_function",
+        "class",
+    ]) {
+        other.push(text(owner.field("name")));
+    }
+    if other.iter().any(|bound| bound == name) {
+        found.push(None);
+    }
+    match found.as_slice() {
+        [Some(function)] => Some(function.clone()),
+        _ => None,
+    }
+}
+
+/// The bindings of `name` that a statement makes: `Some` for a function
+/// declaration, or a declarator of a function or an arrow, with the name that
+/// `Function.name` gives; None for another value.
+fn bindings_named<'a>(statement: N<'a>, name: &str, found: &mut Vec<Option<(N<'a>, String)>>) {
+    match statement.kind() {
+        "function_declaration" if text(statement.field("name")) == name => {
+            found.push(Some((statement, name.to_string())));
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            for declarator in statement.named() {
+                if declarator.kind() != "variable_declarator" {
+                    continue;
+                }
+                let target = declarator.field("name");
+                if target.is_some_and(|t| t.kind() == "identifier" && t.text() == name) {
+                    let function = declarator
+                        .field("value")
+                        .filter(|v| v.is(&["function_expression", "function", "arrow_function"]))
+                        .map(|value| {
+                            let own = value
+                                .field("name")
+                                .map_or_else(|| name.to_string(), N::text);
+                            (value, own)
+                        });
+                    found.push(function);
+                } else {
+                    let mut names = Vec::new();
+                    pattern_names(target, &mut names);
+                    if names.iter().any(|bound| bound == name) {
+                        found.push(None);
+                    }
+                }
+            }
+        }
+        "generator_function_declaration" | "class_declaration"
+            if text(statement.field("name")) == name =>
+        {
+            found.push(None);
+        }
+        "import_statement"
+            if statement
+                .walk()
+                .any(|n| n.kind() == "identifier" && n.text() == name) =>
+        {
+            found.push(None);
+        }
+        _ => {}
+    }
+}
+
+/// The code in `scope` writes the name `name`: `name = ..`, `[name] = ..`,
+/// `name += ..`, `for (name of ..)`. A binding of the same name in an inner
+/// scope counts too.
+fn assigned(scope: N, name: &str) -> bool {
+    scope.walk().any(|n| {
+        let left = match n.kind() {
+            "assignment_expression" | "augmented_assignment_expression" => n.field("left"),
+            "for_in_statement" if n.field("kind").is_none() => n.field("left"),
+            _ => None,
+        };
+        let mut names = Vec::new();
+        pattern_names(left, &mut names);
+        names.iter().any(|bound| bound == name)
+    })
 }
 
 /// The nodes of a function: their parameters and their `var` names are theirs.
