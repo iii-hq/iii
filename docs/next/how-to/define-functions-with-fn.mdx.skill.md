@@ -22,6 +22,9 @@ makes its client, and each function id is the worker's name and the function's n
   name: orders
   ```
 
+  The SDK reads a top-level `name:` key (not quoted), with a plain, single-quoted or double-quoted
+  value.
+
 ## Steps
 
 <Steps>

@@ -94,6 +94,15 @@ the scan gives the same schemas, and the replay writes the same
 `typed/interface.json`. Its last `fn`, an arrow with no `function_id`, has an
 id that the scan does not know: no schema, and no ERROR.
 
+`fn-e2e/orders/` is a worker for the end to end of the same chain with real
+processes: `engine/tests/fx_fn_e2e/`, in the `fx_generate_e2e` binary. It has
+`fn(create)` (the id comes from `name: "orders"`) and an arrow with
+`function_id`, plain types and no schema. Its `iii-sdk` is `link:../iii-sdk`:
+the test puts a link to the Node SDK of this tree there. The test runs
+`fx::check` on a copy with the worker on the host, then the worker on an
+engine of this build, with and without the `interface.json` that the check
+wrote.
+
 ## `fx::generate`
 
 `tests/fx_generate.rs` makes a project of the six interfaces above (`http` as a

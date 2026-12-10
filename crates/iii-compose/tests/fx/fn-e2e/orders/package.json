@@ -1,0 +1,8 @@
+{
+  "name": "fn-e2e-orders",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "iii-sdk": "link:../iii-sdk"
+  }
+}

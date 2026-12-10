@@ -1,0 +1,9 @@
+iii: v1
+# Quoted, with a comment: the SDK and fx::check read the same name.
+name: "orders" # the first part of each id that fn infers
+language: typescript
+manifest: package.json
+description: Two functions defined with fn, with plain TypeScript types and no schema.
+
+scripts:
+  start: node src/index.ts

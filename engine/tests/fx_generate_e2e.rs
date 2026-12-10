@@ -40,6 +40,10 @@
 //! `III_FX_E2E_WORKERS=<workers> cargo test -p iii --test fx_generate_e2e -- --nocapture`
 #![cfg(unix)]
 
+// The end to end of the `fn` step: in this binary, as CI runs it with Node and
+// the Node SDK.
+mod fx_fn_e2e;
+
 use std::ffi::OsString;
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
@@ -265,17 +269,26 @@ fn build_state(workers: &Path, to: &Path) -> PathBuf {
     state
 }
 
+/// Builds the Node SDK of this tree, once for the tests of this binary: they
+/// read its `dist` at the same time.
+fn build_sdk() {
+    static BUILT: std::sync::Once = std::sync::Once::new();
+    BUILT.call_once(|| {
+        run(
+            Command::new("pnpm")
+                .args(["--filter", "iii-sdk...", "run", "build"])
+                .current_dir(repository()),
+            "the build of the Node SDK (run `pnpm install` at the root of the repository first)",
+        );
+    });
+}
+
 /// The Node SDK of this tree, packed as the demo packs it, in `<to>/sdk`.
 fn pack_sdk(to: &Path) -> PathBuf {
     let out = to.join("sdk");
     std::fs::create_dir_all(&out).expect("sdk folder");
     let repository = repository();
-    run(
-        Command::new("pnpm")
-            .args(["--filter", "iii-sdk...", "run", "build"])
-            .current_dir(&repository),
-        "the build of the Node SDK (run `pnpm install` at the root of the repository first)",
-    );
+    build_sdk();
     run(
         Command::new("pnpm")
             .arg("pack")
