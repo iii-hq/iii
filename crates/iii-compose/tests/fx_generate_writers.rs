@@ -8,9 +8,10 @@
 //! library of the six fixture interfaces, its golden files
 //! (`tests/fx/generate/<target>/`), and the rules of each language.
 //!
-//! `FX_GENERATE_BLESS=1` writes the golden files again. The tests that build
-//! a consumer of a library (cargo, mypy, go) are ignored: they need the
-//! tooling of each language. The tests that call the SDK test engine need
+//! `FX_GENERATE_BLESS=1` writes the golden files again, with `{SDK_PEP440}` for
+//! the iii-sdk version of this tree. The tests that build a consumer of a
+//! library (cargo, mypy, go) are ignored: they need the tooling of each
+//! language. The tests that call the SDK test engine need
 //! `III_FX_ENGINE_URL` too (`ws://127.0.0.1:49199`).
 
 use std::fs;
@@ -19,6 +20,7 @@ use std::process::Command;
 
 use iii_compose::fx::Place;
 use iii_compose::fx::error::FxError;
+use iii_compose::fx::generate::sdk::tree_version;
 use iii_compose::fx::generate::{GenerateRequest, GenerateResult, Install, generate};
 
 /// The fixture workers, and the language of each one (`None`: a package).
@@ -36,6 +38,11 @@ const TARGETS: [&str; 3] = ["rust", "python", "go"];
 /// The iii-sdk of the Rust workers of the project, and the Go SDK of its Go worker.
 const RUST_SDK: &str = "iii-sdk = \"0.28\"\n";
 const GO_SDK: &str = "v0.28.0-rc.4";
+
+/// The golden files have this in place of the iii-sdk of the Python library:
+/// the version of this tree, which each release changes. The Rust and Go SDKs
+/// above come from the fixture workers, not from the tree.
+const SDK_PEP440: &str = "{SDK_PEP440}";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fx")
@@ -177,6 +184,28 @@ fn files(folder: &Path) -> Vec<(String, String)> {
     out
 }
 
+/// The files of a library, with the iii-sdk version of this tree as
+/// [`SDK_PEP440`]. The PEP 440 form is the one of `pep440` in `python.rs`.
+fn versionless(folder: &Path) -> Vec<(String, String)> {
+    let version = tree_version();
+    let pep440 = match version.split_once('-') {
+        Some((base, pre)) => {
+            let pre = pre
+                .replace('.', "")
+                .replace("alpha", "a")
+                .replace("beta", "b");
+            format!("{base}{pre}")
+        }
+        None => version,
+    };
+    let from = format!("\"iii-sdk>={pep440}\"");
+    let to = format!("\"iii-sdk>={SDK_PEP440}\"");
+    files(folder)
+        .into_iter()
+        .map(|(name, text)| (name, text.replace(&from, &to)))
+        .collect()
+}
+
 fn names(folder: &Path) -> Vec<String> {
     files(folder).into_iter().map(|(name, _)| name).collect()
 }
@@ -191,16 +220,16 @@ fn the_library_of_the_six_fixtures_is_the_golden_library_in_each_target() {
     for target in TARGETS {
         let result = run(root.path(), target, &all());
         let library = library(root.path(), target);
+        let made = versionless(&library);
         if std::env::var_os("FX_GENERATE_BLESS").is_some() {
             let _ = fs::remove_dir_all(golden(target));
-            for (name, text) in files(&library) {
-                let path = golden(target).join(&name);
+            for (name, text) in &made {
+                let path = golden(target).join(name);
                 fs::create_dir_all(path.parent().expect("a parent")).expect("golden folder");
                 fs::write(path, text).expect("bless");
             }
         }
-        let made = files(&library);
-        let expected = files(&golden(target));
+        let expected = versionless(&golden(target));
         assert_eq!(
             made.iter().map(|(n, _)| n).collect::<Vec<_>>(),
             expected.iter().map(|(n, _)| n).collect::<Vec<_>>(),
