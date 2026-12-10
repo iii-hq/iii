@@ -393,9 +393,9 @@ function id is the worker's name and the handler's name.
     ```
 
     The check starts the worker itself, with the start command of its `iii.worker.yaml` (or the
-    `scripts.run` of its compose entry). The start has no network, so the project must declare
-    `tsx`: `npm install --save-dev tsx`. The install step of the check installs it. Add the start
-    command:
+    `scripts.run` of its compose entry). The start has no network, so `tsx` must be in the
+    `package.json` of the project (for example, `npm install --save-dev tsx`), and a
+    `scripts.install` of your own must install it. Add the start command:
 
     ```yaml iii.worker.yaml
     iii: v1
