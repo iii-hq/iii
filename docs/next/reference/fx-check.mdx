@@ -305,7 +305,10 @@ that folder fail with `FX_BAD_REQUEST`.
 The run holds the worker, the workers in its `start_after` and in its manifest `dependencies`, the
 workers they need in turn, and the workers whose `start_after` names the worker under test. They
 start in `start_after` order. Each one gets `III_URL` (the check's engine), `III_WORKER_NAME`, and
-`III_CONFIG_NAME`. A dependency's `interface.json` goes beside its program in its VM.
+`III_CONFIG_NAME`. A dependency's `interface.json` goes beside its program in its VM. The worker
+under test gets no `interface.json`, and `III_INTERFACE` empty, after the `env` of its `cases.json`:
+its SDK reads no file, so the schemas and the effects that it registers in the run are the ones of
+its code.
 
 ## The library `worker-clients`
 
