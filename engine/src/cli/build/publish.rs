@@ -165,6 +165,8 @@ impl Tokens {
             .send()
             .await
             .map_err(|e| unreachable_cloud(&self.cloud, e))?;
+        // When the answer arrived: `expires_in` counts from here.
+        let arrived = Instant::now();
         let status = response.status().as_u16();
         let body: Value = response.json().await.unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
@@ -183,16 +185,21 @@ impl Tokens {
         };
         // The token goes only over https, or http to a loopback host.
         cloud::secure_url(url)?;
-        // How long it lives: until `expires_at` by this machine's clock, at most [`LIFETIME`]. A
-        // clock that runs late is caught by the registry's `401 token_expired`.
-        let lasts = field("expires_at")
-            .and_then(|at| at.parse::<jiff::Timestamp>().ok())
-            .map_or(LIFETIME, |at| {
-                let left = at.as_second() - jiff::Timestamp::now().as_second();
-                Duration::from_secs(left.clamp(0, LIFETIME.as_secs() as i64) as u64)
-            });
-        *self.held.lock().expect("the token lock") =
-            Some((token.to_string(), Instant::now() + lasts));
+        // How long it lives, at most [`LIFETIME`]: `expires_in`, the seconds iii cloud counted,
+        // from when the answer arrived, so this machine's clock plays no part. Only an iii cloud
+        // that does not send it is read by `expires_at` against this machine's clock, where a clock
+        // that runs ahead shortens the token and one that runs late is caught by the registry's
+        // `401 token_expired`. With neither, [`LIFETIME`].
+        let lasts = match body["expires_in"].as_u64() {
+            Some(seconds) => Duration::from_secs(seconds).min(LIFETIME),
+            None => field("expires_at")
+                .and_then(|at| at.parse::<jiff::Timestamp>().ok())
+                .map_or(LIFETIME, |at| {
+                    let left = at.as_second() - jiff::Timestamp::now().as_second();
+                    Duration::from_secs(left.clamp(0, LIFETIME.as_secs() as i64) as u64)
+                }),
+        };
+        *self.held.lock().expect("the token lock") = Some((token.to_string(), arrived + lasts));
         Ok(Minted {
             token: token.to_string(),
             url: url.trim_end_matches('/').to_string(),
@@ -204,8 +211,11 @@ impl Tokens {
     fn refusal(&self, status: u16, body: &Value) -> CliError {
         let (team, signer) = (&self.team, self.signer);
         match (status, body["code"].as_str().unwrap_or_default()) {
+            // Only a server without the cloud's publishing (self-hosted, staging) says it, and only
+            // with no saved key to stand in: the one message that names the registry, since a key
+            // of it is the only way out there.
             (503, "NOT_CONFIGURED") => CliError::failed(format!(
-                "iii cloud at {} doesn't publish private workers: publishing isn't set up on this server",
+                "iii cloud at {} doesn't publish private workers (publishing isn't set up on this server): set {KEY_ENV} to a key of your registry organization",
                 self.cloud
             )),
             (503, _) => CliError::failed(
@@ -231,9 +241,15 @@ impl Tokens {
                     " (an API key acts with the role of the person who created it)"
                 }
             )),
-            (404, _) => CliError::usage(format!(
+            (404, _) if signer == Signer::Session => CliError::usage(format!(
                 "iii cloud has no team {team} for {}: check --team and --cloud-url",
                 signer.text()
+            )),
+            // A key names its own team (`team_of`), so `--team` is not the cause: the control
+            // plane lacks the route.
+            (404, _) => CliError::usage(format!(
+                "iii cloud at {} has no route to publish private workers: it is an older or self-hosted control plane. Check --cloud-url",
+                self.cloud
             )),
             _ => CliError::failed(format!(
                 "iii cloud did not give a token to publish private workers (HTTP {status}){}",
@@ -726,6 +742,10 @@ impl Registry {
         Ok(ResolvedPackage {
             name: name.to_string(),
             alias_of: None,
+            // The official registry, whatever `base` is: the compose file names the package
+            // `package://<scope>/<name>`, which a lock validates only against this registry, and
+            // iii cloud reads `DEFAULT_REGISTRY` as its own registry (another one is never asked
+            // about nor named in the token that downloads a team's private workers).
             registry: iii_registry::DEFAULT_REGISTRY.to_string(),
             version: version.to_string(),
             kind: "bundle".to_string(),
@@ -895,27 +915,48 @@ pub(super) mod fake_cloud {
     pub const KEY: &str = "iii_k1_secret";
     pub const SESSION: &str = "iiia_session";
 
-    /// Gives `cloud-token-1`, `cloud-token-2`..., each living `lasts` seconds.
+    /// How the tokens iii cloud gives live.
+    #[derive(Clone, Copy)]
+    pub struct Lasts {
+        /// The seconds each lives, by iii cloud's count.
+        pub seconds: i64,
+        /// Whether the answer says them in `expires_in`, or only `expires_at` (an older iii cloud).
+        pub expires_in: bool,
+        /// How far ahead of iii cloud's clock this machine's runs, in seconds: `expires_at` reads
+        /// that much earlier here.
+        pub ahead: i64,
+    }
+
+    /// Gives `cloud-token-1`, `cloud-token-2`..., each living as `lasts` says.
     struct Minter {
         given: AtomicUsize,
-        lasts: i64,
+        lasts: Lasts,
         url: String,
     }
 
     impl Respond for Minter {
         fn respond(&self, _: &Request) -> ResponseTemplate {
             let n = self.given.fetch_add(1, Ordering::SeqCst) + 1;
+            let Lasts {
+                seconds,
+                expires_in,
+                ahead,
+            } = self.lasts;
             let expires = jiff::Timestamp::now()
-                .checked_add(jiff::SignedDuration::from_secs(self.lasts))
+                .checked_add(jiff::SignedDuration::from_secs(seconds - ahead))
                 .unwrap();
+            let mut answer = json!({
+                "token": format!("cloud-token-{n}"),
+                "expires_at": expires.to_string(),
+                "scope": "@acme",
+                "url": self.url,
+            });
+            if expires_in {
+                answer["expires_in"] = json!(seconds);
+            }
             ResponseTemplate::new(200)
                 .insert_header("cache-control", "no-store")
-                .set_body_json(json!({
-                    "token": format!("cloud-token-{n}"),
-                    "expires_at": expires.to_string(),
-                    "scope": "@acme",
-                    "url": self.url,
-                }))
+                .set_body_json(answer)
         }
     }
 
@@ -941,8 +982,21 @@ pub(super) mod fake_cloud {
             .await;
     }
 
-    /// The team and its tokens, each living `lasts` seconds.
-    pub async fn mount(server: &MockServer, lasts: i64) {
+    /// The team and its tokens, each living `seconds`, as iii cloud says it now.
+    pub async fn mount(server: &MockServer, seconds: i64) {
+        mount_lasting(
+            server,
+            Lasts {
+                seconds,
+                expires_in: true,
+                ahead: 0,
+            },
+        )
+        .await;
+    }
+
+    /// The team and its tokens, each living as `lasts` says.
+    pub async fn mount_lasting(server: &MockServer, lasts: Lasts) {
         mount_team(server).await;
         Mock::given(method("POST"))
             .and(path("/api/v1/teams/team-1/workers/publish-token"))
@@ -1307,6 +1361,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_token_lives_by_expires_in_from_its_answer_and_by_expires_at_only_without_it() {
+        use fake_cloud::Lasts;
+        // This machine's clock runs 9 minutes ahead: `expires_at` leaves it 60 s of 600.
+        for (lasts, minted) in [
+            // `expires_in` counts from the answer: one token for the sign-in and both calls.
+            (
+                Lasts {
+                    seconds: 600,
+                    expires_in: true,
+                    ahead: 540,
+                },
+                1,
+            ),
+            // An older iii cloud: `expires_at` by this clock, under a minute left, so each call
+            // asks for a new one.
+            (
+                Lasts {
+                    seconds: 600,
+                    expires_in: false,
+                    ahead: 540,
+                },
+                3,
+            ),
+            // A short `expires_in` is kept to.
+            (
+                Lasts {
+                    seconds: 30,
+                    expires_in: true,
+                    ahead: 0,
+                },
+                3,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            fake_cloud::mount_lasting(&server, lasts).await;
+            versions(
+                &server,
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"versions": [{"version": "1.4.0"}]})),
+            )
+            .await;
+            let registry = fake_cloud::sign_in(&server, &[(TOKEN_ENV, KEY)], None)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                registry.latest("@acme/orders").await.unwrap();
+            }
+            let case = (lasts.seconds, lasts.expires_in, lasts.ahead);
+            assert_eq!(fake_cloud::minted(&server).await, minted, "{case:?}");
+        }
+
+        // An `expires_in` over 10 minutes is held for 10 minutes at most.
+        let server = MockServer::start().await;
+        fake_cloud::mount(&server, 3600).await;
+        let registry = fake_cloud::sign_in(&server, &[(TOKEN_ENV, KEY)], None)
+            .await
+            .unwrap();
+        let Auth::Cloud { tokens, .. } = &registry.auth else {
+            panic!("signed in with iii cloud");
+        };
+        let until = tokens.held.lock().unwrap().as_ref().unwrap().1;
+        assert!(until <= Instant::now() + LIFETIME);
+    }
+
+    #[tokio::test]
     async fn a_token_the_registry_finds_expired_is_replaced_once() {
         let expired = || {
             ResponseTemplate::new(401).set_body_json(json!({
@@ -1393,7 +1512,14 @@ mod tests {
                 2,
                 "role of the person who created it",
             ),
-            (404, "NOT_FOUND", false, 2, "iii cloud has no team acme"),
+            (
+                404,
+                "NOT_FOUND",
+                false,
+                2,
+                "has no route to publish private workers: it is an older or self-hosted control plane",
+            ),
+            (404, "NOT_FOUND", true, 2, "iii cloud has no team acme"),
             (500, "INTERNAL", false, 1, "(HTTP 500): Something failed."),
         ];
         for (status, code, session, exit, says) in cases {
@@ -1418,7 +1544,19 @@ mod tests {
                 "{status} {code}: {}",
                 error.message
             );
-            says_only_iii_cloud(&error.message);
+            if code == "NOT_CONFIGURED" {
+                // A server without the cloud's publishing: a registry key is the only way out.
+                assert!(
+                    error
+                        .message
+                        .ends_with(": set REGISTRY_API_KEY to a key of your registry organization"),
+                    "{}",
+                    error.message
+                );
+                assert!(!error.message.contains(KEY) && !error.message.contains("cloud-token"));
+            } else {
+                says_only_iii_cloud(&error.message);
+            }
         }
 
         // A key iii cloud does not take at all: its words, and what to do.
@@ -1466,7 +1604,12 @@ mod tests {
                 true,
                 Some("needs the Developer role or above"),
             ),
-            (404, "NOT_FOUND", true, Some("iii cloud has no team acme")),
+            (
+                404,
+                "NOT_FOUND",
+                true,
+                Some("has no route to publish private workers"),
+            ),
         ];
         for (status, code, saved, refused) in cases {
             let server = MockServer::start().await;
@@ -1498,7 +1641,10 @@ mod tests {
                         "{status} {code}: {}",
                         error.message
                     );
-                    says_only_iii_cloud(&error.message);
+                    // With no saved key, a registry key is the way out it names.
+                    if code != "NOT_CONFIGURED" {
+                        says_only_iii_cloud(&error.message);
+                    }
                 }
                 (Ok(_), Some(_)) => panic!("{status} {code} fell back to the saved key"),
                 (Err(error), None) => panic!("{status} {code}: {}", error.message),
