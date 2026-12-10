@@ -343,16 +343,23 @@ place of its target, by the same rule: with `worker-clients -> shared/clients`,
 `package.json` and `package-lock.json` (`file:../../shared/clients/javascript`), whatever path its
 install names. Nothing at that place is written over:
 
-| At the place of the target                                                                                                                                                              | Result                                                             |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| Nothing                                                                                                                                                                                 | The link, and its folders.                                         |
-| A link to the copy                                                                                                                                                                      | Kept.                                                              |
-| A folder of the system or a path in one: `/workspace`, `/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/proc`, `/run`, `/sbin`, `/sys`, `/tmp`, `/usr`, `/var` | `FX_BAD_REQUEST` before the builds and the VMs.                    |
-| Another file, folder, or link in the image, or a link that cannot be made                                                                                                               | `FX_BAD_REQUEST` at the upload of the library, before the install. |
+| The place of the target                                                                                                                                                           | Result                                                             |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| The place of the library                                                                                                                                                          | No link: the copy is there.                                        |
+| Free in the image                                                                                                                                                                 | The link, and its folders.                                         |
+| A link to the copy in the image                                                                                                                                                   | Kept.                                                              |
+| In the place of the library, or a folder that contains it                                                                                                                         | `FX_BAD_REQUEST` before the builds and the VMs.                    |
+| `/work`, the folder of the worker                                                                                                                                                 | `FX_BAD_REQUEST` before the builds and the VMs.                    |
+| A folder of the system, or in one: `/workspace`, `/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/proc`, `/run`, `/sbin`, `/sys`, `/tmp`, `/usr`, `/var` | `FX_BAD_REQUEST` before the builds and the VMs.                    |
+| Another file, folder, or link in the image, or a link that cannot be made                                                                                                         | `FX_BAD_REQUEST` at the upload of the library, before the install. |
 
-The error names the target of the link and its place in the VM. With `worker-clients -> lib`, a
-worker in `workers/<w>` needs `/lib`. Make `worker-clients` a real folder, or link it to a folder
-whose place in the VM is free.
+A place in `/work` is free: the files of the library stay out of the upload of the worker. A VM has
+one worker, so it has one library place and at most one target place.
+
+The error names the target of the link and its place in the VM. For a worker in `workers/<w>`,
+`worker-clients -> lib` needs `/lib`, and `worker-clients -> ../worker-clients/team` needs
+`/worker-clients/team`, in the place of the library. Make `worker-clients` a real folder, or link it
+to a folder whose place in the VM is free.
 
 The names that stay out of the upload of a worker stay out of the library archive too. Each VM gets
 its own copy: a write in it does not reach the library on the host. The files and folders of the

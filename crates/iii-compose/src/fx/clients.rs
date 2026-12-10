@@ -229,12 +229,11 @@ pub fn guest_place(library: &Library, worker: &Path) -> String {
 /// that `worker-clients` links to, by the same rule. npm saves that folder (it
 /// resolves links) in `package.json` and `package-lock.json`, whatever path
 /// its install names. A link there goes to [`guest_place`]: one read-only
-/// copy. None for a folder, or when one place is in the other.
+/// copy. None for a folder, or when it is the place of the library: the copy
+/// is there.
 pub fn guest_alias(library: &Library, worker: &Path) -> Option<String> {
-    let place = guest_place(library, worker);
     let alias = guest_path(&relative(worker, &library.folder))?;
-    let apart = !Path::new(&alias).starts_with(&place) && !Path::new(&place).starts_with(&alias);
-    apart.then_some(alias)
+    (alias != guest_place(library, worker)).then_some(alias)
 }
 
 /// The worker languages whose install is npm, as the JavaScript writer
@@ -263,9 +262,8 @@ impl Alias {
 }
 
 /// The alias of the VM of a worker in `language` ([`guest_alias`]): only for
-/// npm. An error when its place is at or under a folder of the system
-/// ([`RESERVED_GUEST_PATHS`] of the sandbox contract): the check puts no link
-/// there, and finds it before it builds or starts a VM.
+/// npm. An error when the VM has no free place for it ([`not_free`]): the
+/// check finds it before it builds or starts a VM.
 pub fn alias_of(
     library: &Library,
     name: &str,
@@ -282,19 +280,43 @@ pub fn alias_of(
         place,
         target: relative(&library.base, &library.folder),
     };
-    let system = RESERVED_GUEST_PATHS
-        .iter()
-        .find(|system| Path::new(&alias.place).starts_with(system));
-    match system {
-        Some(system) if alias.place == *system => {
-            Err(alias.refused(name, &format!("{system} is a folder of the system")))
-        }
-        Some(system) => Err(alias.refused(
-            name,
-            &format!("{} is in {system}, a folder of the system", alias.place),
-        )),
+    match not_free(&alias.place, &guest_place(library, worker)) {
+        Some(why) => Err(alias.refused(name, &why)),
         None => Ok(Some(alias)),
     }
+}
+
+/// Why a VM has no free place at `alias` for a link to the library at
+/// `place`. A VM has one worker, so these are all its places: the library
+/// (the alias is in it, or contains it), the worker folder `/work`, and the
+/// folders of the system
+/// ([`RESERVED_GUEST_PATHS`] of the sandbox contract, which hold the state of
+/// the check too). A place in `/work` is free: the files of the library stay
+/// out of the upload of the worker. None for a free place.
+fn not_free(alias: &str, place: &str) -> Option<String> {
+    let at = Path::new(alias);
+    if at.starts_with(place) {
+        return Some(format!(
+            "{alias} is in {place}, where the VM has the library"
+        ));
+    }
+    if Path::new(place).starts_with(at) {
+        return Some(format!(
+            "{alias} contains {place}, where the VM has the library"
+        ));
+    }
+    // Only `/` contains `/work`, and it contains `place` too.
+    if alias == WORK {
+        return Some(format!("{WORK} is the folder of the worker"));
+    }
+    let system = RESERVED_GUEST_PATHS
+        .iter()
+        .find(|system| at.starts_with(system))?;
+    Some(if alias == *system {
+        format!("{system} is a folder of the system")
+    } else {
+        format!("{alias} is in {system}, a folder of the system")
+    })
 }
 
 /// A path relative to the worker as a shell in the VM reads it from `/work`:
@@ -705,6 +727,68 @@ mod tests {
             Some(Alias {
                 place: "/work/usr/clients".into(),
                 target: "usr/clients".into(),
+            })
+        );
+    }
+
+    /// Places of an alias against the other places of the VM, as paths only.
+    #[cfg(unix)]
+    #[test]
+    fn an_alias_that_overlaps_a_place_of_the_vm_is_refused() {
+        let library = |target: &str| Library {
+            base: PathBuf::from("/T/project"),
+            folder: PathBuf::from(target),
+            workers: Vec::new(),
+        };
+        let web = Path::new("/T/project/workers/web");
+        let refusal = |target: &str, worker: &Path| {
+            alias_of(&library(target), "web", worker, Some("typescript"))
+                .expect_err("refused")
+                .to_string()
+        };
+        // `worker-clients -> ../worker-clients/team`: in the library.
+        let team = refusal("/T/worker-clients/team", web);
+        assert!(
+            team.starts_with(
+                "`worker-clients` links to `../worker-clients/team`. npm saves that folder in \
+                 the `package.json` of `web`, so its VM needs the library at \
+                 /worker-clients/team too, but /worker-clients/team is in /worker-clients, \
+                 where the VM has the library."
+            ),
+            "{team}"
+        );
+        // `worker-clients -> ..`: above the library.
+        assert!(
+            refusal("/T", web).contains("but / contains /worker-clients, where the VM has"),
+            "above"
+        );
+        // `worker-clients -> workers/web`: the worker folder.
+        assert!(
+            refusal("/T/project/workers/web", web)
+                .contains("but /work is the folder of the worker"),
+            "the worker"
+        );
+        // `worker-clients -> ../worker-clients`: the place of the library,
+        // where the copy is. No alias.
+        let exact = library("/T/worker-clients");
+        assert_eq!(guest_alias(&exact, web), None);
+        assert_eq!(
+            alias_of(&exact, "web", web, Some("typescript")).expect("no error"),
+            None
+        );
+        // From the compose folder, the team folder is a free place.
+        let root = Path::new("/T/project");
+        assert_eq!(
+            alias_of(
+                &library("/T/worker-clients/team"),
+                "web",
+                root,
+                Some("typescript")
+            )
+            .expect("free"),
+            Some(Alias {
+                place: "/worker-clients/team".into(),
+                target: "../worker-clients/team".into(),
             })
         );
     }
