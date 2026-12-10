@@ -48,6 +48,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::clients::library_path;
 use super::error::FxError;
 use super::json::Json;
 use super::target::{self, read_manifest};
@@ -240,7 +241,7 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
         ));
         // An index with no worker is still a library to install.
         let folder = fs::canonicalize(&folder).unwrap_or(folder);
-        let (installs, unread) = installs(writer, &compose, &folder);
+        let (installs, unread) = installs(writer, target_name, &compose, &folder);
         warnings.extend(unread);
         return Ok(GenerateResult {
             target: target_name.to_string(),
@@ -260,7 +261,7 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
     let removed = removed_files(&found, &selection, &files);
     let (written, removed) = write_all(&folder, &files, &removed, &shown_file)?;
     let folder = fs::canonicalize(&folder).unwrap_or(folder);
-    let (installs, unread) = installs(writer, &compose, &folder);
+    let (installs, unread) = installs(writer, target_name, &compose, &folder);
     warnings.extend(unread);
     Ok(GenerateResult {
         target: target_name.to_string(),
@@ -613,9 +614,13 @@ fn removed_files(found: &Found, selection: &Selection, files: &[File]) -> Vec<St
 
 /// The install of the library in each `path://` worker of the compose file
 /// whose language the writer takes, and a warning for each manifest that
-/// does not read.
+/// does not read. `library` is the canonical folder of the target. The
+/// path of an install goes through the name `worker-clients`, a link or a
+/// folder ([`library_path`]): the VMs of `fx::check` and its Go build copy
+/// have the library there.
 fn installs(
     writer: &dyn Writer,
+    target: &str,
     compose: &ComposeFile,
     library: &Path,
 ) -> (Vec<Install>, Vec<String>) {
@@ -624,6 +629,7 @@ fn installs(
     if !library.join(writer.marker()).is_file() {
         return (out, warnings);
     }
+    let base = fs::canonicalize(&compose.base_dir).unwrap_or_else(|_| compose.base_dir.clone());
     for (worker, container) in &compose.containers {
         let WorkerSource::Path { dir, .. } = &container.worker else {
             continue;
@@ -642,7 +648,7 @@ fn installs(
         {
             continue;
         }
-        let path = local_path(&super::source::relative(&dir, library));
+        let path = local_path(&library_path(&dir, &base, target));
         out.push(Install {
             worker: worker.clone(),
             folder: shown(compose, &dir),

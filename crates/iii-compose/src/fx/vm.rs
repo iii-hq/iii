@@ -9,7 +9,9 @@
 //!
 //! ```text
 //! create    sandbox::create {image, network: true, memory_mb}, 3 tries
-//! upload    one tar.gz (sandbox::fs::write, a stream), then tar -xzf in /work
+//! upload    one tar.gz (sandbox::fs::write, a stream), then tar -xzf in /work;
+//!           the library worker-clients the same way, read-only, at its place from
+//!           the worker folder: /worker-clients, or /work/worker-clients at the compose folder
 //! disk      scan.sh in /run/.iii-fx: a listing of the disk, against the last one
 //! install   policy allow; the install command, run with nohup and polled
 //! start     policy observe (the engine's port open); nohup <start> > worker.log
@@ -36,6 +38,7 @@ use iii_sdk::protocol::StreamChannelRef;
 use serde_json::{Value, json};
 
 use super::build;
+use super::clients::Alias;
 use super::error::FxError;
 use super::mocks::FileMock;
 use super::run::FileChange;
@@ -236,12 +239,7 @@ impl Vm {
         if done.ok() {
             return Ok(done);
         }
-        Err(sandbox_error(format!(
-            "{what} in the VM of `{}` failed ({}):\n{}",
-            self.name,
-            exit_text(done.code),
-            last_lines(&done.output(), LOG_LINES)
-        )))
+        Err(failure(what, &self.name, &done))
     }
 
     /// Writes a file; its folders are made.
@@ -339,6 +337,26 @@ impl Vm {
             )));
         }
         Ok(())
+    }
+
+    /// Puts the library `worker-clients` of the project at `place` (see
+    /// [`super::clients::guest_place`]), so a path from the worker folder
+    /// (`../../worker-clients/javascript`, `./worker-clients/javascript`)
+    /// reads the same files from `/work` as on the host. A linked library has
+    /// a link at `alias` too ([`super::clients::alias_of`]). See [`library_script`]
+    /// and [`library_outcome`].
+    pub async fn upload_library(
+        &self,
+        stack: &Stack,
+        archive: Vec<u8>,
+        place: &str,
+        alias: Option<&Alias>,
+    ) -> Result<(), FxError> {
+        let staged = format!("{STATE}/worker-clients.tar.gz");
+        self.write(stack, &staged, Content::Bytes(archive)).await?;
+        let script = library_script(&staged, place, alias.map(|alias| alias.place.as_str()));
+        let done = self.exec(stack, &script, EXEC_TIMEOUT).await?;
+        library_outcome(&done, alias, &self.name)
     }
 
     /// The URL of the engine of the check, as the guest reaches it.
@@ -732,6 +750,74 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// Unpacks the library archive `staged` at `place` and makes it read-only:
+/// no write bit, then a read-only bind mount. `sandbox::fs::write` has no
+/// read-only mode, so the guest does it. The mount is best effort: when
+/// `mount` is not there or fails, the folder keeps only the mode, which root
+/// can still write through.
+///
+/// With `alias`, a link there goes to `place`. A link there to `place` is
+/// kept. Something else there, or a link that cannot be made, stops the
+/// script with exit 3 and an [`ALIAS_REFUSED`] line: nothing is written over.
+pub fn library_script(staged: &str, place: &str, alias: Option<&str>) -> String {
+    let guest = quote(place);
+    let link = alias.map_or_else(String::new, |alias| {
+        let parent = Path::new(alias).parent().unwrap_or(Path::new("/"));
+        format!(
+            " && if [ -L {link} ] && [ \"$(readlink {link})\" = {guest} ]; then :; \
+             elif [ -e {link} ] || [ -L {link} ]; then echo '{ALIAS_REFUSED} taken'; exit 3; \
+             elif ! {{ mkdir -p {parent} && ln -s {guest} {link}; }}; then echo '{ALIAS_REFUSED} failed'; exit 3; fi",
+            link = quote(alias),
+            parent = quote(&parent.to_string_lossy()),
+        )
+    });
+    format!(
+        "mkdir -p {guest} && tar -xzf {staged} -C {guest} && rm {staged} && chmod -R a-w {guest} && \
+         {{ {{ mount --bind {guest} {guest} && mount -o remount,bind,ro {guest}; }} 2>/dev/null || true; }}{link}",
+        staged = quote(staged)
+    )
+}
+
+/// The start of the line of [`library_script`] when the alias cannot be made.
+pub const ALIAS_REFUSED: &str = "iii-fx-alias:";
+
+/// The result of [`library_script`] in the VM of `worker`. An
+/// [`ALIAS_REFUSED`] line is the error of [`Alias::refused`]: the place
+/// holds something, or the link cannot be made. Another failure is a
+/// sandbox error.
+pub fn library_outcome(done: &Exec, alias: Option<&Alias>, worker: &str) -> Result<(), FxError> {
+    if done.ok() {
+        return Ok(());
+    }
+    if let Some(alias) = alias {
+        let refused = done
+            .stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(ALIAS_REFUSED).map(str::trim));
+        match refused {
+            Some("taken") => {
+                let why = format!("{} holds a file or a folder of the image", alias.place);
+                return Err(alias.refused(worker, &why));
+            }
+            Some(_) => {
+                let why = format!("the link at {} cannot be made", alias.place);
+                return Err(alias.refused(worker, &why));
+            }
+            None => {}
+        }
+    }
+    Err(failure("the upload of worker-clients", worker, done))
+}
+
+/// A script that failed in the VM of `worker`: its exit and its last lines.
+fn failure(what: &str, worker: &str, done: &Exec) -> FxError {
+    sandbox_error(format!(
+        "{what} in the VM of `{worker}` failed ({}):\n{}",
+        exit_text(done.code),
+        last_lines(&done.output(), LOG_LINES)
+    ))
+}
+
 /// The start of a worker: in `/work`, with its env, apart from the exec.
 pub fn start_script(env: &[(String, String)], command: &str) -> String {
     let pairs: Vec<String> = env
@@ -858,6 +944,217 @@ mod tests {
                 ("interface.json".to_string(), false, b"{}".to_vec()),
             ]
         );
+    }
+
+    /// The library on this host, in a folder in place of `/worker-clients`: its
+    /// archive unpacks with the names of the library, with no write bit, and
+    /// the script asks for the read-only bind mount (`mount` is a stub here).
+    #[cfg(unix)]
+    #[test]
+    fn the_library_unpacks_read_only_at_its_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let folder = root.join("project/worker-clients");
+        std::fs::create_dir_all(folder.join("javascript/node_modules")).expect("mkdir");
+        std::fs::write(folder.join("javascript/state.js"), "// iii:generated\n").expect("write");
+        std::fs::write(folder.join("javascript/node_modules/x.js"), "").expect("write");
+        std::fs::write(folder.join("go.txt"), "go\n").expect("write");
+        let library = super::super::clients::Library {
+            base: root.join("project"),
+            folder,
+            workers: Vec::new(),
+        };
+        let files = super::super::clients::files(&library).expect("files");
+        let bytes = archive(&files).expect("archive");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let log = root.join("mount.log");
+        let run = |guest: &Path, mounts: bool, alias: Option<&Path>| {
+            let staged = root.join("staged.tar.gz");
+            std::fs::write(&staged, &bytes).expect("write");
+            let stub = bin.join("mount");
+            let exit = if mounts { 0 } else { 1 };
+            std::fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> {}\nexit {exit}\n",
+                    quote(&log.display().to_string())
+                ),
+            )
+            .expect("write");
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            let alias = alias.map(|alias| alias.display().to_string());
+            let script = library_script(
+                &staged.display().to_string(),
+                &guest.display().to_string(),
+                alias.as_deref(),
+            );
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("PATH", path)
+                .output()
+                .expect("sh");
+            assert!(!staged.exists(), "the archive is removed");
+            Exec {
+                code: out.status.code(),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                truncated: false,
+            }
+        };
+        let guest = root.join("guest");
+        // A free place: the link is made, with its folders.
+        let alias = root.join("shared/clients");
+        let done = run(&guest, false, Some(&alias));
+        assert!(done.ok(), "{done:?}");
+        assert_eq!(
+            std::fs::read_to_string(guest.join("javascript/state.js")).expect("read"),
+            "// iii:generated\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(guest.join("go.txt")).expect("read"),
+            "go\n"
+        );
+        assert!(!guest.join("javascript/node_modules").exists());
+        // The alias is a link to the one copy.
+        assert_eq!(std::fs::read_link(&alias).expect("a link"), guest);
+        assert_eq!(
+            std::fs::read_to_string(alias.join("javascript/state.js")).expect("read"),
+            "// iii:generated\n"
+        );
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+        };
+        assert_eq!(mode(&guest.join("javascript/state.js")) & 0o222, 0);
+        assert_eq!(mode(&guest.join("javascript")) & 0o222, 0);
+        let g = guest.display().to_string();
+        assert_eq!(
+            std::fs::read_to_string(&log).expect("log"),
+            format!("--bind {g} {g}\n")
+        );
+        // A guest with `mount`: the bind mount, then read-only. A link to
+        // the copy at the alias place is kept.
+        let other = root.join("other");
+        std::fs::remove_file(&log).expect("rm");
+        let linked = root.join("linked");
+        std::os::unix::fs::symlink(&other, &linked).expect("a link");
+        let done = run(&other, true, Some(&linked));
+        assert!(done.ok(), "{done:?}");
+        assert_eq!(std::fs::read_link(&linked).expect("a link"), other);
+        let o = other.display().to_string();
+        assert_eq!(
+            std::fs::read_to_string(&log).expect("log"),
+            format!("--bind {o} {o}\n-o remount,bind,ro {o}\n")
+        );
+        // A folder, or a link to another place: taken. Nothing is written
+        // there, and the host reads the line.
+        let lib = Alias {
+            place: String::new(),
+            target: "lib".into(),
+        };
+        let wrong = root.join("wrong");
+        std::os::unix::fs::symlink("/nowhere", &wrong).expect("a link");
+        let taken = root.join("taken");
+        std::fs::create_dir(&taken).expect("mkdir");
+        let mut guests = vec![guest, other];
+        for (index, place) in [&taken, &wrong].into_iter().enumerate() {
+            let guest = root.join(format!("taken-{index}"));
+            let done = run(&guest, false, Some(place));
+            guests.push(guest);
+            assert_eq!(done.code, Some(3), "{done:?}");
+            assert_eq!(done.stdout, "iii-fx-alias: taken\n");
+            let alias = Alias {
+                place: place.display().to_string(),
+                ..lib.clone()
+            };
+            let error = library_outcome(&done, Some(&alias), "web").expect_err("refused");
+            assert_eq!(error.code(), "FX_BAD_REQUEST");
+            assert!(
+                error.to_string().contains(&format!(
+                    "needs the library at {0} too, but {0} holds a file or a folder of the image",
+                    alias.place
+                )),
+                "{error}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&taken).expect("read").count(), 0);
+        assert_eq!(
+            std::fs::read_link(&wrong).expect("a link"),
+            Path::new("/nowhere")
+        );
+        // A file on the way: the link cannot be made.
+        std::fs::write(root.join("file"), "").expect("write");
+        let place = root.join("file/clients");
+        let guest = root.join("failed");
+        let done = run(&guest, false, Some(&place));
+        guests.push(guest);
+        assert_eq!(done.code, Some(3), "{done:?}");
+        assert_eq!(done.stdout, "iii-fx-alias: failed\n");
+        let alias = Alias {
+            place: place.display().to_string(),
+            ..lib
+        };
+        let error = library_outcome(&done, Some(&alias), "web").expect_err("refused");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("but the link at {} cannot be made", alias.place)),
+            "{error}"
+        );
+        for folder in &guests {
+            let status = std::process::Command::new("chmod")
+                .args(["-R", "u+w"])
+                .arg(folder)
+                .status()
+                .expect("chmod");
+            assert!(status.success());
+        }
+    }
+
+    #[test]
+    fn the_library_outcome_reads_the_alias_line_only() {
+        let alias = Alias {
+            place: "/lib".into(),
+            target: "lib".into(),
+        };
+        let exec = |code: i32, stdout: &str| Exec {
+            code: Some(code),
+            stdout: stdout.into(),
+            ..Exec::default()
+        };
+        assert!(library_outcome(&exec(0, ""), Some(&alias), "web").is_ok());
+        let error = library_outcome(&exec(3, "iii-fx-alias: taken\n"), Some(&alias), "web")
+            .expect_err("refused");
+        assert_eq!(
+            error.to_string(),
+            "`worker-clients` links to `lib`. npm saves that folder in the `package.json` of \
+             `web`, so its VM needs the library at /lib too, but /lib holds a file or a folder \
+             of the image. Make `worker-clients` a real folder, or link it to a folder whose \
+             place in the VM is free, as a folder in the compose folder."
+        );
+        // Another failure, or the line with no alias: the sandbox error.
+        for (done, alias) in [
+            (exec(2, "tar: bad\n"), Some(&alias)),
+            (exec(3, "iii-fx-alias: taken\n"), None),
+        ] {
+            let error = library_outcome(&done, alias, "web").expect_err("failed");
+            assert_eq!(error.code(), "FX_NO_SANDBOX");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("the upload of worker-clients in the VM of `web` failed (exit"),
+                "{error}"
+            );
+        }
     }
 
     /// The listing script on this host: two runs, a write, a change and a delete.

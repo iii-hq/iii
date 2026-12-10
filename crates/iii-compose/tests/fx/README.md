@@ -12,7 +12,7 @@ One folder per worker:
 
 | File | What it has |
 |------|-------------|
-| `observed.json` | What the driver gives back: the cases, the start of the target, the engine catalog, each run of a case (flows, files, mock requests, calls, coverage snapshot), the refusal, the client problems, the functions that the engine hosts (`hosted`). Also what compose and `cases.json` give to the target, its `source` and its `build`. |
+| `observed.json` | What the driver gives back: the cases, the start of the target, the engine catalog, each run of a case (flows, files, mock requests, calls, coverage snapshot), the refusal, the functions that the engine hosts (`hosted`). Also what compose and `cases.json` give to the target, its `source` and its `build`. |
 | `scan.json` | The scan of the target, before the places are resolved. None for `http` (no source). |
 | `project.json` | The other `path://` workers of the run (what compose gives to each, and its scan), and the `interface.json` of each dependency of the target: the file of the other fixture, and for `state` the file of the registry package. |
 | `check.json` | Each type of the target with its place resolved, and the errors and warnings of the list. |
@@ -105,3 +105,11 @@ also calls `state::set` and `state::get` through its library:
 `cargo test -p iii-compose --test fx_generate_writers -- --ignored`.
 `III_FX_SCRATCH` and `III_FX_CARGO_TARGET` keep the consumers and their build
 between the runs.
+
+`tests/fx_round_trip.rs` checks that the scan of `fx::check` reads each call of
+the library as its function id. For each target it calls `fx::generate` on
+fixture interfaces (multi-part ids, `-` and `_`, keyword parts, names that
+Python reads in NFKC), reads the name and the id of each call from the
+generated files, writes a worker that makes each call with the client of the
+code that runs and with a given client, and scans that worker as `fx::check`
+does. It also checks that the writers refuse the names that they must refuse.

@@ -15,8 +15,11 @@ use regex::Regex;
 
 use super::{BindingsCache, Key, Lang, TypeDefinition, bound};
 use crate::Bindings;
-use crate::tree::{N, last_part, starts_lower, starts_upper, strip, text, unquote};
+use crate::tree::{N, last_part, starts_lower, starts_upper, strip, text, unquote, within};
 use crate::value::{dict_set, effect_field, value_of};
+
+/// The crate of the library of `fx::generate`.
+const LIBRARY: &str = "worker_clients";
 
 static GENERICS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<.*").expect("a valid regex"));
 
@@ -396,13 +399,14 @@ fn uses(
 }
 
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
-    // A call through a binding, with each form of `use`:
-    //   workers::state::get(input)
-    //   use workers::{audit, state};      state::get(input)
-    //   use workers::audit::record;       record(event)
-    //   use workers::state as st;         st::get(input)
-    //   use workers::*;                   state::get(input)
-    // And with one client: workers::with_client(&other).state().get(input)
+    // A call through a binding, with each form of `use`, of the library crate
+    // `worker_clients` or of the demo module `workers`:
+    //   worker_clients::state::get(input)
+    //   use worker_clients::{audit, state};      state::get(input)
+    //   use worker_clients::audit::record;       record(event)
+    //   use worker_clients::state as st;         st::get(input)
+    //   use worker_clients::*;                   state::get(input)
+    // And with one client: worker_clients::with_client(&other).state().get(input)
     let mut names = HashMap::new(); // {a name of the file: its path}
     let mut globs = Vec::new(); // the paths of each `use path::*`
     for node in root.walk() {
@@ -420,12 +424,14 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         .map(|n| text(n.field("name")))
         .collect();
 
+    // The path under the root of the bindings: the crate `worker_clients`, or the demo module `workers`.
     let under_workers = |path: Vec<String>| -> Option<Vec<String>> {
         let path: Vec<String> = path
             .into_iter()
-            .filter(|part| !["crate", "self", "super"].contains(&part.as_str()))
+            .filter(|part| !["", "crate", "self", "super"].contains(&part.as_str()))
             .collect();
-        (path.first().map(String::as_str) == Some("workers")).then(|| path[1..].to_vec())
+        matches!(path.first().map(String::as_str), Some(LIBRARY | "workers"))
+            .then(|| path[1..].to_vec())
     };
     // The paths that the name of a called function can have, with the `use` of the file.
     let paths_of = |function: N| -> Vec<Option<Vec<String>>> {
@@ -464,11 +470,15 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
                     .and_then(|inner| inner.field("function"));
             }
             let with_client = vec!["with_client".to_string()];
-            let starts = value.is_some_and(|v| {
+            let starts = value.filter(|v| {
                 v.is(&["identifier", "scoped_identifier"])
-                    && paths_of(v).contains(&Some(with_client.clone()))
+                    && paths_of(*v).contains(&Some(with_client.clone()))
             });
-            if starts && let Some(id) = bound(bindings, &methods) {
+            // The scopes are read for a call of the library only.
+            if let Some(v) = starts
+                && let Some(id) = bound(bindings, &methods)
+                && !shadowed(v)
+            {
                 out.push((node, id));
             }
             continue;
@@ -476,14 +486,123 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if !function.is(&["identifier", "scoped_identifier"]) {
             continue;
         }
-        for path in paths_of(function).into_iter().flatten() {
-            if let Some(id) = bound(bindings, &path) {
-                out.push((node, id));
-                break;
-            }
+        let id = paths_of(function)
+            .into_iter()
+            .flatten()
+            .find_map(|path| bound(bindings, &path));
+        if let Some(id) = id
+            && !shadowed(function)
+        {
+            out.push((node, id));
         }
     }
     out
+}
+
+/// A local name hides a function of a `use`: `set(x)` is not the library's
+/// in `|set| set(x)`, or after `let set = ..;`. A path (`state::set`) is not a
+/// local value, so a local name does not hide it.
+fn shadowed(function: N) -> bool {
+    if function.kind() != "identifier" {
+        return false;
+    }
+    let name = function.text();
+    let at = function.start();
+    let inside = |node: Option<N>| node.is_some_and(|node| within(function, node));
+    let mut part = function.parent();
+    // Out of a function item, only items are seen: not the values of the
+    // functions around it.
+    let mut items_only = false;
+    while let Some(scope) = part {
+        let mut local = Vec::new();
+        match scope.kind() {
+            _ if items_only && scope.kind() != "block" => {}
+            "function_item" => {
+                for parameter in scope
+                    .field("parameters")
+                    .map(|p| p.named())
+                    .unwrap_or_default()
+                {
+                    pattern_names(parameter.field("pattern"), &mut local);
+                }
+            }
+            "closure_expression" => pattern_names(scope.field("parameters"), &mut local),
+            // The pattern of `for` is in its body only: not in the value it reads.
+            "for_expression" if inside(scope.field("body")) => {
+                pattern_names(scope.field("pattern"), &mut local);
+            }
+            "match_arm" => pattern_names(scope.field("pattern"), &mut local),
+            // The patterns of `if let` are in its block and in the conditions
+            // after them, not in `else`.
+            "if_expression" | "while_expression" => {
+                let in_block = inside(scope.field("consequence").or(scope.field("body")));
+                let mut todo: Vec<N> = scope.field("condition").into_iter().collect();
+                while let Some(n) = todo.pop() {
+                    match n.kind() {
+                        "let_condition"
+                            if in_block || n.end() <= at && inside(scope.field("condition")) =>
+                        {
+                            pattern_names(n.field("pattern"), &mut local);
+                        }
+                        "let_chain" => todo.extend(n.named()),
+                        _ => {}
+                    }
+                }
+            }
+            "block" => {
+                for statement in scope.named() {
+                    match statement.kind() {
+                        "let_declaration" if !items_only && statement.end() <= at => {
+                            pattern_names(statement.field("pattern"), &mut local);
+                        }
+                        // A function of a block is its name in all of the block.
+                        "function_item" => local.push(text(statement.field("name"))),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if local.contains(&name) {
+            return true;
+        }
+        items_only |= scope.kind() == "function_item";
+        part = scope.parent();
+    }
+    false
+}
+
+/// The names that a pattern binds: `a`, `(a, b)`, `Some(a)`, `S { a, b: c }`,
+/// `ref mut a`, `a @ 1..=9`, the parameters of a closure.
+fn pattern_names(node: Option<N>, out: &mut Vec<String>) {
+    let Some(node) = node else {
+        return;
+    };
+    match node.kind() {
+        "identifier" | "shorthand_field_identifier" => out.push(node.text()),
+        "field_pattern" => match node.field("pattern") {
+            Some(pattern) => pattern_names(Some(pattern), out),
+            None => pattern_names(node.field("name"), out),
+        },
+        "parameter" => pattern_names(node.field("pattern"), out),
+        // Not the path of `Some(a)`, or the guard of a match arm.
+        "tuple_struct_pattern" | "match_pattern" => {
+            let skip = node.field("type").or(node.field("condition"));
+            for part in node.named() {
+                if !skip.is_some_and(|skip| skip.same(part)) {
+                    pattern_names(Some(part), out);
+                }
+            }
+        }
+        "closure_parameters" | "tuple_pattern" | "slice_pattern" | "struct_pattern"
+        | "captured_pattern" | "mut_pattern" | "ref_pattern" | "reference_pattern"
+        | "or_pattern" => {
+            for part in node.named() {
+                pattern_names(Some(part), out);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {

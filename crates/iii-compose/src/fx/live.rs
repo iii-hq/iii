@@ -11,7 +11,8 @@
 //! read      the target, its run, its cases; the packages; the scan, the plan
 //! build     each path:// worker, the target with its coverage
 //! stack     the engine with iii-calls-record, the adapter, the mocks
-//! VMs       create each; upload, then install, all at once (network open)
+//! VMs       create each; upload (and worker-clients/ at /worker-clients), then
+//!           install, all at once (network open)
 //! start     one at a time, in the order of the run (network observed);
 //!           the start step of the target at its turn
 //! cases     run::check, over this Driver
@@ -26,7 +27,8 @@ use iii_sandbox_contract::NetworkMode;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
-use super::build::{self, Host};
+use super::build::{self, Host, ProjectLibrary};
+use super::clients::{self, Alias, Library};
 use super::error::FxError;
 use super::json::{Json, py_str};
 use super::list::Checked;
@@ -40,6 +42,7 @@ use super::stack::{
 };
 use super::target::{self, BINARY_IMAGE, Member, Run, Target};
 use super::vm::{Measure, STATE, Vm, archive};
+use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
 
 /// The env var with the `HOME` of the adapter: where it keeps its images.
 /// Default: the daemon's own.
@@ -172,7 +175,7 @@ async fn check_in(
 ) -> Result<Checked, FxError> {
     progress.phase("reading the worker").await;
     let compose = compose.map(target::load_compose).transpose()?;
-    let target = target::read_target(&folder.to_string_lossy(), folder, compose.as_ref())?;
+    let mut target = target::read_target(&folder.to_string_lossy(), folder, compose.as_ref())?;
     host_vm()?;
     let host = Host::current()?;
     let cache = crate::state::StateStore::package_cache()
@@ -192,6 +195,8 @@ async fn check_in(
         .collect();
 
     progress.phase("reading the source").await;
+    target.read_library(compose.as_ref());
+    let mut aliases = aliases(&target, &binaries)?;
     let interfaces = target.interfaces(&folders)?;
     let (files, unread) = target.files(&folders);
     let (target, plan) = tokio::task::spawn_blocking(move || {
@@ -213,7 +218,11 @@ async fn check_in(
             Some(binary) => Worker::package(member, binary),
             None => {
                 progress.working(&member.name, "building").await;
-                let built = build_member(host, member, is_target, scratch.dir()).await;
+                let library = target.library.as_ref().map(|library| ProjectLibrary {
+                    project: library.base.clone(),
+                    folder: library.folder.clone(),
+                });
+                let built = build_member(host, member, is_target, library, scratch.dir()).await;
                 let built = match built {
                     Ok(built) => built,
                     Err(error) => {
@@ -225,7 +234,8 @@ async fn check_in(
                 if is_target {
                     coverage = built.coverage.clone();
                 }
-                Worker::built(member, &built)
+                let alias = aliases.remove(&member.name);
+                Worker::built(member, &built, target.library.as_ref(), alias)
             }
         };
         workers.push(worker);
@@ -301,18 +311,21 @@ async fn save_logs(stack: &Stack, vms: &[Vm], logs: &Path) {
     let _ = std::fs::copy(stack.adapter_log(), logs.join("adapter.log"));
 }
 
-/// What the build of a path:// worker gives.
+/// What the build of a path:// worker gives. `library`: the library of the
+/// project, when it is there.
 async fn build_member(
     host: Host,
     member: &Member,
     is_target: bool,
+    library: Option<ProjectLibrary>,
     temp: &Path,
 ) -> Result<build::Built, FxError> {
     let folder = member
         .folder
         .clone()
         .ok_or_else(|| FxError::bad(format!("`{}` has no folder.", member.name)))?;
-    let request = build_request(&member.name, folder, is_target)?;
+    let mut request = build_request(&member.name, folder, is_target)?;
+    request.library = library;
     Ok(build::build(host, &request, temp).await?)
 }
 
@@ -333,7 +346,35 @@ pub fn build_request(
         coverage,
         features: manifest.build.features,
         tags: manifest.build.tags,
+        library: None,
     })
+}
+
+/// The alias of each npm worker of the run that is built from its folder
+/// ([`clients::alias_of`]). A refused alias stops the check here, before the
+/// builds and the VMs.
+fn aliases(
+    target: &Target,
+    packages: &HashMap<String, PathBuf>,
+) -> Result<HashMap<String, Alias>, FxError> {
+    let mut out = HashMap::new();
+    let Some(library) = &target.library else {
+        return Ok(out);
+    };
+    for member in &target.members {
+        let Some(folder) = member.folder.as_ref() else {
+            continue;
+        };
+        if packages.contains_key(&member.name) {
+            continue;
+        }
+        if let Some(alias) =
+            clients::alias_of(library, &member.name, folder, member.run.language())?
+        {
+            out.insert(member.name.clone(), alias);
+        }
+    }
+    Ok(out)
 }
 
 /// A worker of the run, ready for its VM.
@@ -342,6 +383,10 @@ struct Worker {
     image: &'static str,
     /// Each file and its name in `/work`.
     files: Vec<(PathBuf, String)>,
+    /// Where its VM has the library (see [`clients::guest_place`]).
+    library: String,
+    /// The second place of a linked library (see [`clients::alias_of`]).
+    alias: Option<Alias>,
     install: String,
     start: String,
     environment: IndexMap<String, String>,
@@ -357,6 +402,8 @@ impl Worker {
             name: member.name.clone(),
             image: BINARY_IMAGE,
             files: vec![(binary.to_path_buf(), name.clone())],
+            library: WORKER_CLIENTS_GUEST_PATH.to_string(),
+            alias: None,
             install: String::new(),
             start: format!("./{name}"),
             environment: member.environment.clone(),
@@ -364,10 +411,18 @@ impl Worker {
         }
     }
 
-    fn built(member: &Member, built: &build::Built) -> Worker {
+    /// A built worker. A file of the library in its folder (a worker in the
+    /// compose folder) is not its own: the VM gets it with the library.
+    fn built(
+        member: &Member,
+        built: &build::Built,
+        library: Option<&Library>,
+        alias: Option<Alias>,
+    ) -> Worker {
         let mut files: Vec<(PathBuf, String)> = built
             .files
             .iter()
+            .filter(|file| !library.is_some_and(|library| clients::holds(library, file)))
             .map(|file| {
                 let name = file.strip_prefix(&built.root).unwrap_or(file);
                 (file.clone(), name.to_string_lossy().into_owned())
@@ -382,16 +437,31 @@ impl Worker {
             Run::Build { start, .. } | Run::Binary { start, .. } => (String::new(), start.clone()),
             Run::Package { .. } => (String::new(), String::new()),
         };
+        let library = match (library, &member.folder) {
+            (Some(library), Some(folder)) => clients::guest_place(library, folder),
+            _ => WORKER_CLIENTS_GUEST_PATH.to_string(),
+        };
         Worker {
             name: member.name.clone(),
             image: member.run.image(),
             files,
+            library,
+            alias,
             install,
             start,
             environment: member.environment.clone(),
             config: member.config.clone(),
         }
     }
+}
+
+/// The files of the library as one tar.gz, for each VM.
+async fn library_archive(library: Library) -> Result<Vec<u8>, FxError> {
+    let folder = library.folder.clone();
+    tokio::task::spawn_blocking(move || archive(&clients::files(&library)?))
+        .await
+        .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
+        .map_err(|error| FxError::bad(format!("the files of {}: {error}", folder.display())))
 }
 
 /// The live [`Driver`].
@@ -412,6 +482,8 @@ pub struct Live {
     test: Given,
     progress: Progress,
     runs: usize,
+    /// The library `worker-clients` of the project: each VM gets it.
+    library: Option<Library>,
 }
 
 impl Live {
@@ -448,6 +520,7 @@ impl Live {
             test: target.cases.test.clone(),
             progress,
             runs: 0,
+            library: target.library.clone(),
         }
     }
 
@@ -475,12 +548,22 @@ impl Live {
                 })?;
             archives.push(bytes);
         }
-        futures::future::try_join_all(
-            self.vms
-                .iter_mut()
-                .zip(archives)
-                .map(|(vm, bytes)| vm.upload(stack, bytes)),
-        )
+        let library = match &self.library {
+            Some(library) => Some(library_archive(library.clone()).await?),
+            None => None,
+        };
+        let uploads = self.vms.iter_mut().zip(archives).zip(&self.workers);
+        futures::future::try_join_all(uploads.map(|((vm, bytes), worker)| {
+            let library = library.clone();
+            async move {
+                vm.upload(stack, bytes).await?;
+                if let Some(library) = library {
+                    vm.upload_library(stack, library, &worker.library, worker.alias.as_ref())
+                        .await?;
+                }
+                Ok::<_, FxError>(())
+            }
+        }))
         .await?;
         let target = &self.vms[self.at];
         target.prepare_disk(stack).await?;
@@ -951,6 +1034,140 @@ mod tests {
         }
         let dir = scratch.dir().to_path_buf();
         (scratch, dir)
+    }
+
+    /// A project with a JavaScript worker in the compose folder and one in
+    /// `workers/other`. The library is in `target`, with a link
+    /// `worker-clients` to it, or in `worker-clients`.
+    #[cfg(unix)]
+    fn library_project(root: &Path, target: Option<&str>) {
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        };
+        write(
+            "worker-compose.yaml",
+            "containers:\n  web:\n    worker: path://.\n  \
+             other:\n    worker: path://./workers/other\n",
+        );
+        let source = "language: javascript\nscripts:\n  start: node w.js\n";
+        write("iii.worker.yaml", &format!("name: web\n{source}"));
+        write("w.js", "");
+        write(
+            "cases.json",
+            r#"{"cases": [{"function": "web::get", "payload": {}}]}"#,
+        );
+        write(
+            "workers/other/iii.worker.yaml",
+            &format!("name: other\n{source}"),
+        );
+        write("workers/other/w.js", "");
+        write(
+            "workers/other/cases.json",
+            r#"{"cases": [{"function": "other::get", "payload": {}}]}"#,
+        );
+        write(
+            &format!(
+                "{}/javascript/package.json",
+                target.unwrap_or("worker-clients")
+            ),
+            "{}",
+        );
+        if let Some(target) = target {
+            std::os::unix::fs::symlink(target, root.join("worker-clients")).expect("a link");
+        }
+    }
+
+    /// A worker in the compose folder, with the library as a folder or as a
+    /// link: its upload has no file of the library, and its VM has the
+    /// library at `/work/worker-clients`, where `./worker-clients/javascript`
+    /// reads it. A worker in `workers/<w>` has it at `/worker-clients`.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_in_the_compose_folder_has_the_library_at_its_place() {
+        for link in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let root = std::fs::canonicalize(dir.path()).expect("canonical");
+            library_project(&root, link.then_some("shared/clients"));
+            let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
+            let worker = |path: &str| {
+                let checked = target::read_target(path, &root, Some(&compose)).expect("target");
+                let member = checked.target();
+                let folder = member.folder.clone().expect("a folder");
+                let built = build::Built {
+                    kind: build::Kind::Source,
+                    files: build::source_files(&folder).expect("files"),
+                    root: folder,
+                    binary: None,
+                    coverage: None,
+                    log: root.join("build.log"),
+                };
+                assert!(checked.library.is_some(), "the library of the project");
+                let alias = aliases(&checked, &HashMap::new())
+                    .expect("aliases")
+                    .remove(&member.name);
+                Worker::built(member, &built, checked.library.as_ref(), alias)
+            };
+            let web = worker(".");
+            let names: Vec<&str> = web.files.iter().map(|(_, name)| name.as_str()).collect();
+            assert_eq!(
+                names,
+                [
+                    "iii.worker.yaml",
+                    "w.js",
+                    "worker-compose.yaml",
+                    "workers/other/iii.worker.yaml",
+                    "workers/other/w.js"
+                ],
+                "link: {link}"
+            );
+            assert_eq!(web.library, "/work/worker-clients", "link: {link}");
+            let other = worker("workers/other");
+            assert_eq!(other.library, "/worker-clients", "link: {link}");
+            // npm saves the target of a link: the VM has it there too.
+            let (web_alias, other_alias) = if link {
+                (Some("/work/shared/clients"), Some("/shared/clients"))
+            } else {
+                (None, None)
+            };
+            let place = |worker: &Worker| worker.alias.as_ref().map(|alias| alias.place.clone());
+            assert_eq!(place(&web).as_deref(), web_alias, "link: {link}");
+            assert_eq!(place(&other).as_deref(), other_alias, "link: {link}");
+        }
+    }
+
+    /// `worker-clients -> lib`: the alias of `workers/other` is `/lib`, a
+    /// folder of the system. The check stops before the builds and the VMs.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_on_a_folder_of_the_system_stops_the_check_first() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        library_project(&root, Some("lib"));
+        let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
+        let aliases_of = |path: &str| {
+            let checked = target::read_target(path, &root, Some(&compose)).expect("target");
+            aliases(&checked, &HashMap::new())
+        };
+        let error = aliases_of("workers/other").expect_err("refused");
+        assert_eq!(error.code(), "FX_BAD_REQUEST");
+        assert!(
+            error
+                .to_string()
+                .contains("`other`, so its VM needs the library at /lib too"),
+            "{error}"
+        );
+        // A package is not built from a folder: no alias.
+        let checked = target::read_target("workers/other", &root, Some(&compose)).expect("target");
+        let packages = HashMap::from([("other".to_string(), root.join("other.bin"))]);
+        assert_eq!(
+            aliases(&checked, &packages).expect("no alias"),
+            HashMap::new()
+        );
+        // From the compose folder, `lib` is `/work/lib`: free.
+        let web = aliases_of(".").expect("aliases");
+        assert_eq!(web["web"].place, "/work/lib");
     }
 
     #[test]

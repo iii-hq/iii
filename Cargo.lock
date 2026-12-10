@@ -1841,6 +1841,7 @@ name = "iii-fx-scan"
 version = "0.28.0-rc.2"
 dependencies = [
  "anyhow",
+ "icu_normalizer",
  "regex",
  "serde",
  "serde_json",

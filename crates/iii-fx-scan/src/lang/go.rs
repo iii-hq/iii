@@ -6,7 +6,7 @@
 
 //! Go.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
@@ -14,6 +14,11 @@ use super::{TypeDefinition, bound};
 use crate::Bindings;
 use crate::tree::{N, last_part, strip_chars, text, unquote};
 use crate::value::{dict_set, effect_field, value_of};
+
+/// The module of the library of `fx::generate`: one package per worker, `worker-clients/<worker>`.
+const LIBRARY: &str = "worker-clients";
+/// The function of a package of the library that gives its calls with one client.
+const WITH: &str = "With";
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -86,18 +91,46 @@ pub(super) fn params(node: N) -> Vec<String> {
 }
 
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
-    // A call through a binding, with each form of import of the package `workers`:
+    // A call through the library, one package per worker:
+    //   import "worker-clients/state"        state.Set(ctx, input)
+    //   import st "worker-clients/state"     st.Set(ctx, input)
+    //   import . "worker-clients/state"      Set(ctx, input)
+    // And with one client: state.With(other).Set(ctx, input).
+    // A call through the demo package `workers`:
     //   import "stock/workers"      workers.Audit.Log(ctx, input)
     //   import w "stock/workers"    w.Audit.Log(ctx, input)
     //   import . "stock/workers"    Audit.Log(ctx, input)
+    let empty = BTreeMap::new();
+    let mut library: HashMap<String, &BTreeMap<String, String>> = HashMap::new(); // {a name of the file: the calls of its worker}
+    let mut library_dot = Vec::new();
     let mut packages = HashSet::new();
     let mut dot = false;
     for node in root.walk() {
         if node.kind() != "import_spec" {
             continue;
         }
-        let path = text(node.field("path"));
-        if last_part(strip_chars(&path, &['"', '`']), "/") != "workers" {
+        let Some(path) = string_value(node.field("path")) else {
+            continue;
+        };
+        let path = path.as_str();
+        if let Some(worker) = path
+            .strip_prefix(LIBRARY)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            let calls = bindings.packages.get(worker).unwrap_or(&empty);
+            match node.field("name") {
+                None => {
+                    library.insert(package_name(worker), calls);
+                }
+                Some(name) if name.kind() == "dot" => library_dot.push(calls),
+                Some(name) if name.kind() != "blank_identifier" => {
+                    library.insert(name.text(), calls);
+                }
+                Some(_) => {}
+            }
+            continue;
+        }
+        if last_part(path, "/") != "workers" {
             continue;
         }
         match node.field("name") {
@@ -116,27 +149,237 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if node.kind() != "call_expression" {
             continue;
         }
-        let mut names = Vec::new();
-        let mut part = node.field("function");
-        while let Some(p) = part.filter(|p| p.kind() == "selector_expression") {
-            names.insert(0, text(p.field("field")));
-            part = p.field("operand");
-        }
-        let Some(start) = part.filter(|p| p.kind() == "identifier") else {
+        let Some(id) = demo_call(node, bindings, &packages, dot)
+            .or_else(|| library_call(node, &library, &library_dot))
+        else {
             continue;
         };
-        let path: Vec<String> = if packages.contains(&start.text()) {
-            names
-        } else if dot {
-            std::iter::once(start.text()).chain(names).collect()
-        } else {
-            continue;
-        };
-        if let Some(id) = bound(bindings, &path) {
+        // A local name hides the package: `func f(state *Local) { state.Set(..) }`.
+        if !head(node).is_some_and(|head| shadowed(head, &head.text())) {
             out.push((node, id));
         }
     }
     out
+}
+
+/// The name that a chain of calls and selectors starts at: `state` in
+/// `state.With(c).Set(..)`.
+fn head(call: N) -> Option<N> {
+    let mut part = call.field("function");
+    while let Some(p) = part {
+        part = match p.kind() {
+            "identifier" => return Some(p),
+            "selector_expression" => p.field("operand"),
+            "call_expression" => p.field("function"),
+            _ => return None,
+        };
+    }
+    None
+}
+
+/// A scope around `node` declares `name` before it: a parameter, a
+/// receiver, a named result, `:=`, `var`, `const`, `type`, a variable of
+/// `for`, `range`, `select` or a type switch.
+fn shadowed(node: N, name: &str) -> bool {
+    let at = node.start();
+    let mut part = node.parent();
+    while let Some(scope) = part {
+        let mut local = Vec::new();
+        if scope.is(&["function_declaration", "method_declaration", "func_literal"]) {
+            for list in ["receiver", "parameters", "result"] {
+                let list = scope.field(list).filter(|l| l.kind() == "parameter_list");
+                for parameter in list.map(|l| l.named()).unwrap_or_default() {
+                    local.extend(parameter.fields("name").into_iter().map(N::text));
+                }
+            }
+        }
+        if scope.kind() == "type_switch_statement" {
+            identifiers(scope.field("alias"), &mut local);
+        }
+        for child in scope.named() {
+            if child.end() <= at {
+                declared(child, &mut local);
+            }
+        }
+        if local.iter().any(|declared| declared == name) {
+            return true;
+        }
+        part = scope.parent();
+    }
+    false
+}
+
+/// The names that a statement declares in its block.
+fn declared(node: N, out: &mut Vec<String>) {
+    let defines = || node.children().iter().any(|c| c.kind() == ":=");
+    match node.kind() {
+        "short_var_declaration" => identifiers(node.field("left"), out),
+        "range_clause" | "receive_statement" if defines() => identifiers(node.field("left"), out),
+        "for_clause" => {
+            if let Some(initializer) = node.field("initializer") {
+                declared(initializer, out);
+            }
+        }
+        // `type state = Local`: `state.Set(&l, ctx, x)` is a method expression.
+        "var_spec" | "const_spec" | "type_spec" | "type_alias" => {
+            out.extend(node.fields("name").into_iter().map(N::text));
+        }
+        // A spec of a group binds its names for the specs after it.
+        "var_declaration" | "const_declaration" | "var_spec_list" | "type_declaration" => {
+            for spec in node.named() {
+                declared(spec, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names of an expression list: `a, b` in `a, b := f()`.
+fn identifiers(node: Option<N>, out: &mut Vec<String>) {
+    for part in node.map(|n| n.named()).unwrap_or_default() {
+        if part.kind() == "identifier" {
+            out.push(part.text());
+        }
+    }
+}
+
+/// The value of a Go string literal: a raw string as it is (with no
+/// carriage return), an interpreted one with its escapes decoded.
+fn string_value(node: Option<N>) -> Option<String> {
+    let node = node?;
+    match node.kind() {
+        "raw_string_literal" => Some(strip_chars(&node.text(), &['`']).replace('\r', "")),
+        "interpreted_string_literal" => {
+            let mut bytes = Vec::new();
+            for part in node.named() {
+                match part.kind() {
+                    "interpreted_string_literal_content" => {
+                        bytes.extend(part.text().as_bytes());
+                    }
+                    "escape_sequence" => bytes.extend(escape(&part.text())?),
+                    _ => return None,
+                }
+            }
+            String::from_utf8(bytes).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The bytes of one escape sequence of an interpreted string.
+fn escape(sequence: &str) -> Option<Vec<u8>> {
+    let body = sequence.strip_prefix('\\')?;
+    let code = |digits: &str, radix| u32::from_str_radix(digits, radix).ok();
+    let utf8 = |code: u32| Some(char::from_u32(code)?.to_string().into_bytes());
+    let first = body.chars().next()?;
+    let rest = &body[first.len_utf8()..];
+    // `\x`, `\u`, `\U` and octal have a fixed count of digits; the grammar
+    // can take more, which are plain text.
+    let fixed = |count: usize, radix| {
+        let digits = rest.get(..count)?;
+        Some((code(digits, radix)?, &rest[count..]))
+    };
+    let (mut out, tail) = match first {
+        'x' => {
+            let (byte, tail) = fixed(2, 16)?;
+            (vec![u8::try_from(byte).ok()?], tail)
+        }
+        'u' => {
+            let (code, tail) = fixed(4, 16)?;
+            (utf8(code)?, tail)
+        }
+        'U' => {
+            let (code, tail) = fixed(8, 16)?;
+            (utf8(code)?, tail)
+        }
+        '0'..='7' => {
+            let (byte, tail) = fixed(2, 8)?;
+            let byte = code(&first.to_string(), 8)? * 64 + byte;
+            (vec![u8::try_from(byte).ok()?], tail)
+        }
+        'a' => (vec![0x07], rest),
+        'b' => (vec![0x08], rest),
+        'f' => (vec![0x0c], rest),
+        'n' => (vec![b'\n'], rest),
+        'r' => (vec![b'\r'], rest),
+        't' => (vec![b'\t'], rest),
+        'v' => (vec![0x0b], rest),
+        '\\' | '"' => (vec![first as u8], rest),
+        _ => return None,
+    };
+    out.extend(tail.as_bytes());
+    Some(out)
+}
+
+/// The name of the package of a worker in the library: the worker name in lower
+/// case, with only its letters and digits: `iii-http` is `iiihttp`.
+fn package_name(worker: &str) -> String {
+    worker
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// The id of a call through the demo package `workers`.
+fn demo_call(
+    node: N,
+    bindings: &Bindings,
+    packages: &HashSet<String>,
+    dot: bool,
+) -> Option<String> {
+    let mut names = Vec::new();
+    let mut part = node.field("function");
+    while let Some(p) = part.filter(|p| p.kind() == "selector_expression") {
+        names.insert(0, text(p.field("field")));
+        part = p.field("operand");
+    }
+    let start = part.filter(|p| p.kind() == "identifier")?;
+    let path: Vec<String> = if packages.contains(&start.text()) {
+        names
+    } else if dot {
+        std::iter::once(start.text()).chain(names).collect()
+    } else {
+        return None;
+    };
+    bound(bindings, &path)
+}
+
+/// The id of a call through a package of the library: `state.Set(..)`,
+/// `state.With(c).Set(..)`, and `Set(..)`, `With(c).Set(..)` with a dot import.
+fn library_call(
+    node: N,
+    library: &HashMap<String, &BTreeMap<String, String>>,
+    dot: &[&BTreeMap<String, String>],
+) -> Option<String> {
+    let function = node.field("function")?;
+    let in_dot = |name: &str| dot.iter().find_map(|calls| calls.get(name).cloned());
+    if function.kind() == "identifier" {
+        return in_dot(&function.text());
+    }
+    if function.kind() != "selector_expression" {
+        return None;
+    }
+    let name = text(function.field("field"));
+    let operand = function.field("operand")?;
+    if operand.kind() == "identifier" {
+        return library.get(&operand.text())?.get(&name).cloned();
+    }
+    // `state.With(c)` gives the calls with one client.
+    if operand.kind() != "call_expression" {
+        return None;
+    }
+    let maker = operand.field("function")?;
+    match maker.kind() {
+        "selector_expression" if text(maker.field("field")) == WITH => {
+            let package = maker
+                .field("operand")
+                .filter(|p| p.kind() == "identifier")?;
+            library.get(&package.text())?.get(&name).cloned()
+        }
+        "identifier" if maker.text() == WITH => in_dot(&name),
+        _ => None,
+    }
 }
 
 pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {

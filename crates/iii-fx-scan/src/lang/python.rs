@@ -6,14 +6,17 @@
 
 //! Python.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
 use super::{Lang, Param, TypeDefinition, bound};
 use crate::Bindings;
-use crate::tree::{N, last_part, text, unquote};
+use crate::tree::{N, last_part, text, unquote, within};
 use crate::value::{dict_set, effect_field, effect_kind, value_of};
+
+/// The package of the library of `fx::generate`.
+const LIBRARY: &str = "worker_clients";
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -121,79 +124,570 @@ pub(super) fn keyword_argument<'a>(call: N<'a>, key: &str) -> Option<N<'a>> {
 }
 
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
-    // A call through a binding, with each form of import:
-    //   from workers import notes         notes.get(payload)
-    //   from .workers import notes        notes.get(payload)
-    //   from workers import notes as n    n.get(payload)
-    //   import workers                    workers.notes.get(payload)
-    //   import workers as w               w.notes.get(payload)
-    //   from workers import *             notes.get(payload)
-    let mut names: HashMap<String, Vec<String>> = HashMap::new(); // {a name of the file: its path in the module of the bindings}
-    let mut star = false;
+    // A call through a binding, with each form of import, of the library or of the demo module:
+    //   from worker_clients import state         state.set(payload), state.set_async(payload)
+    //   from worker_clients import state as s    s.set(payload)
+    //   import worker_clients                    worker_clients.state.set(payload)
+    //   import worker_clients as w               w.state.set(payload)
+    //   from worker_clients import *             state.set(payload)
+    //   from worker_clients.state import set     set(payload), with `as`
+    //   import worker_clients.state as s         s.set(payload)
+    //   from workers import notes                notes.get(payload)
+    //   from .workers import notes               notes.get(payload)
+    // And with one client: with_client(other).state.set(payload).
+    // Python reads each name in NFKC: `ｓｔａｔｅ` is `state`.
+    let bindings = nfkc_bindings(bindings);
+    // The names that `from worker_clients import *` binds: the modules and `with_client`.
+    let exported: HashSet<String> = bindings
+        .names
+        .keys()
+        .filter_map(|path| path.first().cloned())
+        .chain(["with_client".to_string()])
+        .collect();
+    // What the top level of the file does to its names, in order. An import
+    // of the library in a function is that function's (see `local_binding`).
+    let mut events: Vec<(usize, Event)> = Vec::new();
+    let mut in_functions: HashSet<String> = HashSet::new(); // the names of those imports
     for node in root.walk() {
-        // `from .workers import notes`: the module of the bindings beside this file.
-        if node.kind() == "import_from_statement"
-            && matches!(
-                text(node.field("module_name")).as_str(),
-                "workers" | ".workers"
-            )
-        {
-            for part in node.named().into_iter().skip(1) {
-                if part.kind() == "wildcard_import" {
-                    star = true;
-                } else if part.kind() == "aliased_import" {
-                    names.insert(text(part.field("alias")), vec![text(part.field("name"))]);
-                } else {
-                    names.insert(part.text(), vec![part.text()]);
-                }
-            }
-        } else if node.kind() == "import_statement" {
-            for part in node.named() {
-                let aliased = part.kind() == "aliased_import";
-                let name = if aliased {
-                    text(part.field("name"))
-                } else {
-                    part.text()
-                };
-                if name == "workers" {
-                    let alias = if aliased {
-                        text(part.field("alias"))
-                    } else {
-                        "workers".to_string()
-                    };
-                    names.insert(alias, vec![]);
-                }
-            }
+        let bound = bindings_of(node);
+        let star = node.kind() == "import_from_statement"
+            && library_path(&nfkc(&text(node.field("module_name"))))
+                .is_some_and(|prefix| prefix.is_empty())
+            && node
+                .named()
+                .iter()
+                .any(|part| part.kind() == "wildcard_import");
+        if bound.is_empty() && !star {
+            continue;
+        }
+        if scope_of(node).is_some() {
+            in_functions.extend(
+                bound
+                    .into_iter()
+                    .filter_map(|(_, name, path)| path.map(|_| name)),
+            );
+            continue;
+        }
+        events.extend(bound.into_iter().map(|(at, name, path)| match path {
+            Some(path) => (at, Event::Library(name, path)),
+            None => (at, Event::Other(name)),
+        }));
+        if star {
+            events.push((bound_at(node), Event::Star));
         }
     }
+    // A node binds at its end, and a node in it can end before: the events go
+    // in the order of their places.
+    events.sort_by_key(|(at, _)| *at);
+    let library_names: HashSet<&str> = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            Event::Library(name, _) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let star = events.iter().any(|(_, event)| matches!(event, Event::Star));
+    if library_names.is_empty() && !star && in_functions.is_empty() {
+        return Vec::new();
+    }
+    let module_at = |at: usize| {
+        let mut module = Module::default();
+        for (_, event) in events.iter().take_while(|(end, _)| *end <= at) {
+            module.apply(event, &exported);
+        }
+        module
+    };
+    let end = module_at(usize::MAX);
+    // The path of a name of the file in the module of the bindings, when
+    // `wanted` takes it. The top level runs in order; a function runs after it.
+    let path_of = |first: N, rest: Vec<String>, wanted: &dyn Fn(&[String]) -> bool| {
+        let name = nfkc(&first.text());
+        // Most calls are no call of the library: the module and the scopes are
+        // read for the others only.
+        if !library_names.contains(name.as_str())
+            && !(star && exported.contains(&name))
+            && !in_functions.contains(&name)
+        {
+            return None;
+        }
+        let now;
+        let module = if runs_at_load(first) {
+            now = module_at(first.start());
+            &now
+        } else {
+            &end
+        };
+        let from_module = module.path(&name, &rest).filter(|path| wanted(path));
+        if from_module.is_none() && !in_functions.contains(&name) {
+            return None;
+        }
+        match local_binding(first, &name) {
+            Some(Local::Hidden) => None,
+            Some(Local::Library(prefix)) => Some(prefix.into_iter().chain(rest).collect())
+                .filter(|path: &Vec<String>| wanted(path)),
+            None => from_module,
+        }
+    };
     let mut out = Vec::new();
     for node in root.walk() {
         if node.kind() != "call" {
             continue;
         }
-        let mut members = Vec::new();
-        let mut part = node.field("function");
-        while let Some(p) = part.filter(|p| p.kind() == "attribute") {
-            members.insert(0, text(p.field("attribute")));
-            part = p.field("object");
+        // `set(payload)` after `from worker_clients.state import set` has no members.
+        let (part, members) = attributes(node.field("function"));
+        if let Some(p) = part.filter(|p| p.kind() == "call") {
+            // The chain starts at a call. `with_client(other)` gives the bindings with one client.
+            let Some(id) = bound(&bindings, &members) else {
+                continue;
+            };
+            let (maker, made) = attributes(p.field("function"));
+            let made = maker
+                .filter(|m| m.kind() == "identifier")
+                .and_then(|m| path_of(m, made, &|path| path == ["with_client"]));
+            if made.is_some() {
+                out.push((node, id));
+            }
+            continue;
         }
         let Some(start) = part.filter(|p| p.kind() == "identifier") else {
             continue;
         };
-        if members.is_empty() {
-            continue;
-        }
-        let first = start.text();
-        let path: Vec<String> = match names.get(&first) {
-            Some(prefix) => prefix.iter().chain(&members).cloned().collect(),
-            None if star => std::iter::once(first).chain(members).collect(),
-            None => continue,
-        };
-        if let Some(id) = bound(bindings, &path) {
+        let wanted = |path: &[String]| bound(&bindings, path).is_some();
+        if let Some(path) = path_of(start, members, &wanted)
+            && let Some(id) = bound(&bindings, &path)
+        {
             out.push((node, id));
         }
     }
     out
+}
+
+/// What a statement at the top level of the file does to one of its names.
+enum Event {
+    /// The name is the library at this path.
+    Library(String, Vec<String>),
+    /// The name is another value: an import of another module, an assignment, a `def`.
+    Other(String),
+    /// `from worker_clients import *`.
+    Star,
+}
+
+/// The names of the top level of the file at one place.
+#[derive(Default)]
+struct Module {
+    /// {a name: its path in the module of the bindings}
+    names: HashMap<String, Vec<String>>,
+    star: bool,
+    /// The names bound again after the `*`.
+    rebound: HashSet<String>,
+}
+
+impl Module {
+    fn apply(&mut self, event: &Event, exported: &HashSet<String>) {
+        match event {
+            Event::Library(name, path) => {
+                self.names.insert(name.clone(), path.clone());
+            }
+            Event::Other(name) => {
+                self.names.remove(name);
+                self.rebound.insert(name.clone());
+            }
+            Event::Star => {
+                // The `*` binds again each name that it exports.
+                self.star = true;
+                self.rebound.clear();
+                self.names.retain(|name, _| !exported.contains(name));
+            }
+        }
+    }
+
+    fn path(&self, name: &str, rest: &[String]) -> Option<Vec<String>> {
+        let prefix = match self.names.get(name) {
+            Some(prefix) => prefix.clone(),
+            None if self.star && !self.rebound.contains(name) => vec![name.to_string()],
+            None => return None,
+        };
+        Some(prefix.into_iter().chain(rest.iter().cloned()).collect())
+    }
+}
+
+/// How a function around a node binds a name.
+enum Local {
+    /// To another value: a parameter, an assignment, an import of another module.
+    Hidden,
+    /// To the library, with an import in the function.
+    Library(Vec<String>),
+}
+
+/// The code of a node runs when the module loads: it is in the body of no
+/// function. A default value runs when its `def` runs.
+fn runs_at_load(node: N) -> bool {
+    let mut part = node.parent();
+    while let Some(p) = part {
+        if p.is(&["function_definition", "lambda"])
+            && p.field("body").is_some_and(|body| within(node, body))
+        {
+            return false;
+        }
+        part = p.parent();
+    }
+    true
+}
+
+/// The names that a node binds, in their order, each with its place and its
+/// path in the library (None: another value). The clauses of `import a as s,
+/// b as s` are in their order: the last one binds `s`.
+fn bindings_of(node: N) -> Vec<(usize, String, Option<Vec<String>>)> {
+    let at = bound_at(node);
+    if node.kind() == "import_statement" {
+        return node
+            .named()
+            .into_iter()
+            .map(|part| {
+                let (name, path) = import_clause(part);
+                (at, name, path)
+            })
+            .collect();
+    }
+    let mut other = Vec::new();
+    binds(node, &mut other);
+    let mut library = HashMap::new();
+    library_imports(node, &mut library);
+    other
+        .into_iter()
+        .map(|name| (at, name, None))
+        .chain(
+            library
+                .into_iter()
+                .map(|(name, path)| (at, name, Some(path))),
+        )
+        .collect()
+}
+
+/// The name that one clause of `import` binds, and its path in the library
+/// (None: another module).
+fn import_clause(part: N) -> (String, Option<Vec<String>>) {
+    let aliased = part.kind() == "aliased_import";
+    let name = nfkc(&if aliased {
+        text(part.field("name"))
+    } else {
+        part.text()
+    });
+    let path = import_of(&name, aliased);
+    let bound = if aliased {
+        nfkc(&text(part.field("alias")))
+    } else {
+        name.split('.').next().unwrap_or_default().to_string()
+    };
+    (bound, path)
+}
+
+/// The place where a node binds its names: its end. A `for` binds its target
+/// before its body, after the value it reads.
+fn bound_at(node: N) -> usize {
+    match node
+        .field("right")
+        .filter(|_| node.kind() == "for_statement")
+    {
+        Some(right) => right.end(),
+        None => node.end(),
+    }
+}
+
+/// A name in NFKC, as Python reads it.
+pub(crate) fn nfkc(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_string();
+    }
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfkc()
+        .normalize(name)
+        .into_owned()
+}
+
+/// The bindings with each name in NFKC. Two ids of one NFKC path give no name.
+fn nfkc_bindings(bindings: &Bindings) -> Bindings {
+    let mut names: BTreeMap<Vec<String>, Option<String>> = BTreeMap::new();
+    for (path, id) in &bindings.names {
+        let path = path.iter().map(|part| nfkc(part)).collect();
+        names
+            .entry(path)
+            .and_modify(|known| {
+                if known.as_ref() != Some(id) {
+                    *known = None;
+                }
+            })
+            .or_insert_with(|| Some(id.clone()));
+    }
+    names
+        .into_iter()
+        .filter_map(|(path, id)| Some((path, id?)))
+        .collect()
+}
+
+/// The function, lambda, class or comprehension around a node, or None in
+/// the module.
+fn scope_of(node: N) -> Option<N> {
+    let mut part = node.parent();
+    while let Some(p) = part {
+        if p.is(&SCOPES) {
+            return Some(p);
+        }
+        part = p.parent();
+    }
+    None
+}
+
+const SCOPES: [&str; 7] = [
+    "function_definition",
+    "lambda",
+    "class_definition",
+    "list_comprehension",
+    "set_comprehension",
+    "dictionary_comprehension",
+    "generator_expression",
+];
+
+/// The names that one node binds in its scope: an assignment, a `for`, an
+/// `as` (of `with`, `except` and `case`), `:=`, a `def` or `class`, an
+/// import of another module.
+fn binds(node: N, out: &mut Vec<String>) {
+    match node.kind() {
+        "assignment" | "augmented_assignment" | "for_statement" => targets(node.field("left"), out),
+        "named_expression" => out.push(nfkc(&text(node.field("name")))),
+        "as_pattern" => targets(
+            node.field("alias")
+                .and_then(|alias| alias.named().first().copied()),
+            out,
+        ),
+        "function_definition" | "class_definition" => out.push(nfkc(&text(node.field("name")))),
+        "import_statement" => {
+            for part in node.named() {
+                if let (name, None) = import_clause(part) {
+                    out.push(name);
+                }
+            }
+        }
+        "import_from_statement"
+            if library_path(&nfkc(&text(node.field("module_name")))).is_none() =>
+        {
+            for part in node.named().into_iter().skip(1) {
+                match part.kind() {
+                    "aliased_import" => out.push(nfkc(&text(part.field("alias")))),
+                    "wildcard_import" => {}
+                    _ => out.push(nfkc(&part.text())),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names of an assignment target: `a`, `a, b`, `[a, *b]`. Not `a.b` or `a[0]`.
+fn targets(node: Option<N>, out: &mut Vec<String>) {
+    let Some(node) = node else {
+        return;
+    };
+    match node.kind() {
+        "identifier" => out.push(nfkc(&node.text())),
+        "pattern_list"
+        | "tuple_pattern"
+        | "list_pattern"
+        | "list_splat_pattern"
+        | "parenthesized_expression"
+        | "tuple"
+        | "list" => {
+            for part in node.named() {
+                targets(Some(part), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names of the parameters of a function or a lambda.
+fn parameter_names(parameters: Option<N>, out: &mut Vec<String>) {
+    for part in parameters.map(|p| p.named()).unwrap_or_default() {
+        let name = match part.kind() {
+            "identifier" => Some(part),
+            "default_parameter" | "typed_default_parameter" => part.field("name"),
+            "typed_parameter" | "list_splat_pattern" | "dictionary_splat_pattern" => part
+                .named()
+                .into_iter()
+                .find(|n| n.kind() != "type")
+                .and_then(|n| {
+                    if n.kind() == "identifier" {
+                        Some(n)
+                    } else {
+                        n.named().into_iter().find(|i| i.kind() == "identifier")
+                    }
+                }),
+            _ => None,
+        };
+        if let Some(name) = name.filter(|n| n.kind() == "identifier") {
+            out.push(nfkc(&name.text()));
+        }
+    }
+}
+
+/// How a scope around `node` binds `name`, or None when the name is the
+/// module's. A function or a class body binds it with a parameter, an
+/// assignment, a `for`, an `as`, a `def` or an import, unless `global` or
+/// `nonlocal`. Its code runs in order: a node in it reads the last binding
+/// before the node, and a node in a function in it, which runs later, the
+/// last one. A comprehension binds its variables. A default value, an
+/// annotation and the first iterable of a comprehension run in the scope
+/// around it. A function or a comprehension does not see a class body.
+fn local_binding(node: N, name: &str) -> Option<Local> {
+    let at = node.start();
+    let mut later = false; // the node is in a function in the scope
+    let mut nested = false; // the node is in a function or a comprehension in the scope
+    let mut part = node.parent();
+    while let Some(scope) = part {
+        part = scope.parent();
+        match scope.kind() {
+            "function_definition" | "lambda" | "class_definition" => {
+                let Some(body) = scope.field("body").filter(|body| within(node, *body)) else {
+                    continue;
+                };
+                let class = scope.kind() == "class_definition";
+                if class && nested {
+                    continue;
+                }
+                // The bindings of the name in the scope: None is another value.
+                let mut found: Vec<(usize, Option<Vec<String>>)> = Vec::new();
+                let mut parameters = Vec::new();
+                parameter_names(scope.field("parameters"), &mut parameters);
+                if parameters.iter().any(|bound| bound == name) {
+                    found.push((scope.start(), None));
+                }
+                let mut todo = vec![body];
+                while let Some(n) = todo.pop() {
+                    let names = || n.named().into_iter().map(|i| nfkc(&i.text()));
+                    if n.kind() == "global_statement" && names().any(|i| i == name) {
+                        return None;
+                    }
+                    if n.kind() == "nonlocal_statement" && names().any(|i| i == name) {
+                        found.clear();
+                        break;
+                    }
+                    found.extend(
+                        bindings_of(n)
+                            .into_iter()
+                            .filter(|(_, bound, _)| bound == name)
+                            .map(|(at, _, path)| (at, path)),
+                    );
+                    // A nested function, class or comprehension has its own scope;
+                    // its name is bound here, and `:=` in a comprehension is too.
+                    if !n.is(&["function_definition", "lambda", "class_definition"]) {
+                        todo.extend(n.named());
+                    }
+                }
+                found.sort_by_key(|(bound, _)| *bound);
+                if !found.is_empty() {
+                    let last = if later {
+                        found.last()
+                    } else {
+                        found.iter().rev().find(|(bound, _)| *bound <= at)
+                    };
+                    match last {
+                        Some((_, Some(path))) => return Some(Local::Library(path.clone())),
+                        Some((_, None)) => return Some(Local::Hidden),
+                        // A class body reads the module for a name that it has not bound yet.
+                        None if class => {}
+                        // A function has no value yet for its own name.
+                        None => return Some(Local::Hidden),
+                    }
+                }
+                // Out of a scope, an outer class body is not seen: not from a
+                // function, and not from a class body in it.
+                nested = true;
+                later |= !class;
+            }
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                let clauses: Vec<N> = scope
+                    .named()
+                    .into_iter()
+                    .filter(|clause| clause.kind() == "for_in_clause")
+                    .collect();
+                let outside = clauses
+                    .first()
+                    .and_then(|clause| clause.field("right"))
+                    .is_some_and(|first| within(node, first));
+                let mut local = Vec::new();
+                for clause in clauses {
+                    targets(clause.field("left"), &mut local);
+                }
+                if !outside && local.iter().any(|bound| bound == name) {
+                    return Some(Local::Hidden);
+                }
+                nested |= !outside;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The names that an import of the library binds, and their paths.
+fn library_imports(node: N, out: &mut HashMap<String, Vec<String>>) {
+    if node.kind() == "import_from_statement" {
+        let Some(prefix) = library_path(&nfkc(&text(node.field("module_name")))) else {
+            return;
+        };
+        for part in node.named().into_iter().skip(1) {
+            let (name, alias) = match part.kind() {
+                "aliased_import" => (part.field("name"), part.field("alias")),
+                "wildcard_import" => continue,
+                _ => (Some(part), Some(part)),
+            };
+            let path = prefix.iter().cloned().chain([nfkc(&text(name))]).collect();
+            out.insert(nfkc(&text(alias)), path);
+        }
+    } else if node.kind() == "import_statement" {
+        for part in node.named() {
+            if let (name, Some(path)) = import_clause(part) {
+                out.insert(name, path);
+            }
+        }
+    }
+}
+
+/// The path in the bindings of the name that `import <name>` binds (`as`:
+/// `aliased`). `import worker_clients.state` binds `worker_clients`, and
+/// `import worker_clients.state as s` binds `s` to `state`. None for another module.
+fn import_of(name: &str, aliased: bool) -> Option<Vec<String>> {
+    if aliased {
+        return library_path(name);
+    }
+    let dotted = name.starts_with(&format!("{LIBRARY}."));
+    (name == "workers" || name == LIBRARY || dotted).then(Vec::new)
+}
+
+/// The path in the bindings of a module: `worker_clients` and the demo module
+/// are `[]`, `worker_clients.state` is `[state]`. None for another module.
+fn library_path(module: &str) -> Option<Vec<String>> {
+    match module {
+        LIBRARY | "workers" | ".workers" => Some(Vec::new()),
+        _ => module
+            .strip_prefix(LIBRARY)?
+            .strip_prefix('.')
+            .map(|rest| rest.split('.').map(str::to_string).collect()),
+    }
+}
+
+/// The names of a chain of attributes, in NFKC, and the node it starts at:
+/// `a.b.c` is (`a`, [b, c]).
+fn attributes(node: Option<N>) -> (Option<N>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut part = node;
+    while let Some(p) = part.filter(|p| p.kind() == "attribute") {
+        names.insert(0, nfkc(&text(p.field("attribute"))));
+        part = p.field("object");
+    }
+    (part, names)
 }
 
 pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {

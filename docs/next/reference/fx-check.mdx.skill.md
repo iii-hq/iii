@@ -14,7 +14,7 @@ iii call fx::check path=./state
  │ read     iii.worker.yaml, the compose entry, cases.json; the source scan
  │ build    each path:// worker for the Linux of the VM; the worker under test with coverage
  │ stack    an engine with iii-calls-record, a sandbox adapter, the mock listeners
- │ VMs      one per worker: upload, install (network open), start in order (network observed)
+ │ VMs      one per worker: upload (and worker-clients/), install (network open), start in order
  │ cases    each case: mocks, call, connections, disk changes, calls, coverage
  ▼ write    interface.json; an ERROR makes its function unknown
 ```
@@ -100,8 +100,8 @@ tables below.
 
 ### `source`
 
-- The files that the scan reads: the code of the worker, without tests and without the generated
-  bindings module.
+- The files that the scan reads: the code of the worker, without tests and without a generated file:
+  a file that starts with `// iii:generated` or `# iii:generated`.
 - `iii.worker.yaml`, `cases.json`, and each of these files at the top of the worker folder:
   `Cargo.toml`, `Cargo.lock`, `go.mod`, `go.sum`, `go.work`, `package.json`, `package-lock.json`,
   `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`, `pyproject.toml`,
@@ -120,6 +120,10 @@ tables below.
   `dependencies`, `devDependencies`, `optionalDependencies`, or `peerDependencies`. Python: `-e` or
   a local folder in `requirements.txt`; `path` in `tool.uv.sources` or `tool.poetry.dependencies`;
   `@ file:` in `project.dependencies`.
+- A path dependency on a package of the library [`worker-clients`](#the-library-worker-clients) is
+  not in `source` and gives no warning, in each language. A package of the library is a folder whose
+  `package.json` has a `//` key that starts with `iii:generated`, or whose `Cargo.toml`,
+  `pyproject.toml`, or `go.mod` starts with a `#` or `//` comment that starts with `iii:generated`.
 
 ### `build`
 
@@ -150,12 +154,12 @@ manifest of each `path://` worker of the run is read the same way.
 A function that an ERROR names keeps the items that the check knows. The thing with no type is not
 an item.
 
-| ERROR                                           | The functions that it makes `unknown`                                  |
-| ----------------------------------------------- | ---------------------------------------------------------------------- |
-| A thing with no type on a line that ran         | The function of the case. At the start: each function.                 |
-| A type that the check cannot read               | The functions that reach the type. A type of the start: each function. |
-| A `Call` type that names another function       | The functions that reach the call.                                     |
-| One more client of the worker; a refused client | Each function.                                                         |
+| ERROR                                     | The functions that it makes `unknown`                                  |
+| ----------------------------------------- | ---------------------------------------------------------------------- |
+| A thing with no type on a line that ran   | The function of the case. At the start: each function.                 |
+| A type that the check cannot read         | The functions that reach the type. A type of the start: each function. |
+| A `Call` type that names another function | The functions that reach the call.                                     |
+| A refused client                          | Each function.                                                         |
 
 ### An item
 
@@ -235,6 +239,148 @@ The run holds the worker, the workers in its `start_after` and in its manifest `
 workers they need in turn, and the workers whose `start_after` names the worker under test. They
 start in `start_after` order. Each one gets `III_URL` (the check's engine), `III_WORKER_NAME`, and
 `III_CONFIG_NAME`. A dependency's `interface.json` goes beside its program in its VM.
+
+## The library `worker-clients`
+
+The library of [`fx::generate`](./fx-generate) is the folder `worker-clients/` beside the compose
+file. The check uses it when the worker under test has a compose entry and the folder is there.
+
+| Use      | What the check does                                                                                                                                                                                                                                                                                                                                                                            |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The scan | Reads each call through the library as a call to its function id. See [Calls through the library](#calls-through-the-library).                                                                                                                                                                                                                                                                 |
+| The VMs  | Puts `worker-clients/` in each VM of the run before the install, at the place that the worker folder has to it on the host: a path from the worker folder, as `../../worker-clients/javascript` or `./worker-clients/javascript`, reads the same files from `/work`. The files have no write bits; a read-only mount is best effort. See [`/worker-clients` in a VM](#worker-clients-in-a-vm). |
+| `source` | Leaves out a path dependency on a package of the library, with no warning. See [`source`](#source).                                                                                                                                                                                                                                                                                            |
+| Warnings | A file of the library is older than the `interface.json` of a worker that the worker under test calls through it. See [Warnings of the library](#warnings-of-the-library).                                                                                                                                                                                                                     |
+
+### Calls through the library
+
+| Language               | Import                                                                                                                                                                                                                                                    | Calls                                                                                                                                    |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| JavaScript, TypeScript | `import { state } from 'worker-clients'`, with `as`; `import * as w from 'worker-clients'`                                                                                                                                                                | `state.set(x)`, `w.state.set(x)`, `withClient(c).state.set(x)`, `state['1x'](x)`, `state['s\u0065t'](x)`                                 |
+| Python                 | `from worker_clients import state`, with `as`, or `*`; `import worker_clients`, with `as`; `import worker_clients.state`; `import worker_clients.state as s`; `from worker_clients.state import set`, with `as`; `from worker_clients import with_client` | `state.set(x)`, `state.set_async(x)`, `worker_clients.state.set(x)`, `s.set(x)`, `set(x)`, `set_async(x)`, `with_client(c).state.set(x)` |
+| Rust                   | `use worker_clients::state;`, with `as`, a list, `*`; a function: `use worker_clients::state::set;`, with `as`, a list: `use worker_clients::state::{get, set};`                                                                                          | `state::set(x)`, `worker_clients::state::set(x)`, `set(x)`, `with_client(&c).state().set(x)`                                             |
+| Go                     | `import "worker-clients/state"`, with an alias or `.`                                                                                                                                                                                                     | `state.Set(ctx, x)`, `state.With(c).Set(ctx, x)`                                                                                         |
+
+- The function ids are the public functions of the `interface.json` of each container of the compose
+  file (in its `path://` folder, or in `.iii/workers/<container>/` for a package), and of each
+  dependency of the worker. An `interface.json` that does not read gives no call names.
+- JavaScript, Python, and Rust: each `::` part of the id is one name, as `fx::generate` names it:
+  `http::webhook-listener::status` is `http.webhookListener.status` in JavaScript and
+  `http.webhook_listener.status` in Python and Rust. Python also has `<name>_async`.
+- Go: one package per worker, `worker-clients/<container>`. Its name is the container key in lower
+  case with only its letters and digits: `iii-http` is `iiihttp`. An import alias takes its place.
+  The call is the parts of the id after the first, each in PascalCase, joined:
+  `WebhookListenerStatus`. An id with one part is that part. The import path is the value of its
+  string, with its escapes: `"worker-clients/\x73tate"` is `worker-clients/state`.
+- A name that two function ids give is not read: the scan cannot tell which function the call is.
+- JavaScript: a key in brackets is a string literal, with its escapes. A key that is not a string
+  literal is not read.
+- Python reads each name in NFKC: `ｓｔａｔｅ.get(x)` and `state.get(x)` are the same call of
+  `ｓｔａｔｅ::get`. Two function ids that give one name in NFKC give no call.
+- Python `from worker_clients.state import *` is not read.
+- Python: an import of another module, an assignment, a `for`, a `with` or `except` name, a `def` or
+  a `class` at the top level of the file binds the name again. After it, the name is not the
+  library, also with `from worker_clients import *`. A later import of the library binds it to the
+  library again; `from worker_clients import *` binds each worker module and `with_client` again. A
+  `for` binds its name after the value it reads and before its body. A call at the top level, or in
+  a default value of a `def` there, reads a name as it is at that place in the file. A call in a
+  function reads it as it is at the end of the file.
+- Python: the clauses of one `import` bind in their order: after
+  `import worker_clients.state as s, other as s`, `s` is `other`.
+- Python: an import of the library in a function or in a class body is a name of that scope only.
+  The code of a function or of a class body runs in order: a call there reads the last binding of
+  the name before it. A call in a function inside it reads the last binding of the name in it. In a
+  function, a call before the first binding of the name is not read.
+- A call through the library is a call with a known id, as `iii.call` with a fixed text. A name that
+  is not a call of the library gives no call.
+- A local name hides the library in its scope: the call is not read there. A call outside that scope
+  is read. See the table below.
+
+| Language               | A local name                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| JavaScript, TypeScript | A parameter, `let`, `const`, `var`, a function or a class, a `catch` parameter, a `for` variable, in a function or a block around the call. A pattern binds each of its names. The name of a function or class expression, inside it. A default value of a parameter does not see the `var` names of the body. The cases of a `switch` are one block. A `var` of `for (var x of y)` or `for (var x in y)` is a name of the function. A computed key of a method (`[state.set(x)](state) {}`) is outside the scope of its parameters. |
+| Python                 | A parameter, an assignment, a `for`, `with` or `except` name, a `def`, a `class`, or an import of another module in a function or a class body around the call, unless `global` or `nonlocal`. A variable of a comprehension or a lambda. A default value and the first iterable of a comprehension are in the scope around it. A function, a comprehension or a class body does not see the names of a class body around it.                                                                                                        |
+| Rust                   | Before a bare call (`set(x)`, `with_client(&c)`): `let`, a function parameter, a closure parameter, a `match` pattern, a function of a block. A `for` pattern in the loop body. An `if let` or `while let` pattern in its block and in the conditions after it, not in `else`. A path, as `state::set(x)`, is not a local value. A function item sees the functions of the blocks around it, not the values of the function around it.                                                                                               |
+| Go                     | A parameter, a receiver, a named result, `:=`, `var`, `const` or `type` before the call (in a group, each spec before the call), a `for`, `range`, `select` or type switch variable.                                                                                                                                                                                                                                                                                                                                                 |
+
+### Warnings of the library
+
+Each file of `worker-clients/<language>/` that starts with the `iii:generated` mark has a `from`
+line for each `interface.json` that it was made from, with the SHA-256 of its bytes. The language is
+the one of the worker under test (`javascript` for TypeScript). When the worker under test calls a
+function of a worker through the library, and the SHA-256 of a `from` line of that worker is not the
+SHA-256 of its `interface.json` now, the check gives one warning for the worker. A call of a
+function that is not in the `interface.json` now is not a call through the library: the scan does
+not read it, and when it is the only call to that worker, the check gives no warning. An
+`interface.json` that is a link is its target, and the warning names the target:
+
+```text
+worker-clients/javascript/state.d.ts, worker-clients/javascript/state.js are older than workers/state/interface.json. `iii call fx::generate target=javascript worker=state` makes them again.
+```
+
+### `/worker-clients` in a VM
+
+The check uploads the files of `worker-clients/` as a second archive, after the files of the worker.
+It unpacks it at the place that the worker folder has to `worker-clients` on the host, from `/work`:
+
+| Worker folder                      | The library in its VM               |
+| ---------------------------------- | ----------------------------------- |
+| `workers/<w>`, or deeper           | `/worker-clients`                   |
+| The compose folder                 | `/work/worker-clients`              |
+| A folder out of the compose folder | The same relative path from `/work` |
+
+A path from `/work` resolves with any number of `../`: `/work/..` is `/`, so
+`../worker-clients/javascript` and `../../worker-clients/javascript` are both
+`/worker-clients/javascript`. A link `worker-clients` keeps its name in the VM, with the files of
+the folder that it links to. The upload of a worker in the compose folder has no file of the
+library: the library archive gives them. The install paths of `fx::generate` go through the same
+name, so they read the library in the VM.
+
+When `worker-clients` is a link, the VM of a JavaScript or TypeScript worker also has a link at the
+place of its target, by the same rule: with `worker-clients -> shared/clients`,
+`/work/shared/clients` for a worker in the compose folder and `/shared/clients` for a worker in
+`workers/<w>`. It goes to the one copy of the library. npm saves the target of a link in
+`package.json` and `package-lock.json` (`file:../../shared/clients/javascript`), whatever path its
+install names. Nothing at that place is written over:
+
+| The place of the target                                                                                                                                                           | Result                                                             |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| The place of the library                                                                                                                                                          | No link: the copy is there.                                        |
+| Free in the image                                                                                                                                                                 | The link, and its folders.                                         |
+| A link to the copy in the image                                                                                                                                                   | Kept.                                                              |
+| In the place of the library, or a folder that contains it                                                                                                                         | `FX_BAD_REQUEST` before the builds and the VMs.                    |
+| `/work`, the folder of the worker                                                                                                                                                 | `FX_BAD_REQUEST` before the builds and the VMs.                    |
+| A folder of the system, or in one: `/workspace`, `/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/proc`, `/run`, `/sbin`, `/sys`, `/tmp`, `/usr`, `/var` | `FX_BAD_REQUEST` before the builds and the VMs.                    |
+| Another file, folder, or link in the image, or a link that cannot be made                                                                                                         | `FX_BAD_REQUEST` at the upload of the library, before the install. |
+
+A place in `/work` is free: the files of the library stay out of the upload of the worker. A VM has
+one worker, so it has one library place and at most one target place.
+
+The error names the target of the link and its place in the VM. For a worker in `workers/<w>`,
+`worker-clients -> lib` needs `/lib`, and `worker-clients -> ../worker-clients/team` needs
+`/worker-clients/team`, in the place of the library. Make `worker-clients` a real folder, or link it
+to a folder whose place in the VM is free.
+
+The names that stay out of the upload of a worker stay out of the library archive too. Each VM gets
+its own copy: a write in it does not reach the library on the host. The files and folders of the
+copy lose their write bits. Then the guest mounts the folder on itself read-only (`mount --bind`,
+then `remount,bind,ro`). The mount is best effort: when `mount` is not there or fails, the copy
+keeps only the modes, and root in the guest can write in its copy. The upload call of the sandbox
+has no read-only mode.
+
+### The builds and the library
+
+| Worker                          | Where it builds                                                                                                                                                                                         |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Go, the worker under test       | A copy at `<build>/root/<the path of the worker folder from the compose folder>`, with a copy of `worker-clients/go` at `<build>/root/worker-clients/go`. A relative `replace` to the library resolves. |
+| Go, a worker that the run needs | The worker folder.                                                                                                                                                                                      |
+| Rust                            | The worker folder.                                                                                                                                                                                      |
+| JavaScript, TypeScript, Python  | No host build: the install runs in the VM, with the library at its place (see [`/worker-clients` in a VM](#worker-clients-in-a-vm)).                                                                    |
+
+`<build>` is `$TMPDIR/iii-fx-check-<uuid>/build/<worker>`. The folders are the real folders:
+`worker-clients` and the worker folder can be links. A Go worker under test whose real folder is not
+under the compose folder builds in `<build>/src`, with no copy of the library. When that build
+fails, the error says that the copy cannot keep the place of the worker in the project.
 
 ## `cases.json`
 
@@ -342,17 +488,17 @@ The daemon reads these from its own environment.
 
 `iii call` exits with `1` and prints the code and the message. The error has no other field.
 
-| Code                  | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `FX_BAD_REQUEST`      | No `path`; not a folder; no `iii.worker.yaml`; no `cases.json`, or one that does not read; an unknown mock type or a mock key of the wrong type; a `vm_command` case; a `file` that is not there; a `package://` bundle in the run; a worker under test with no source; a `bin` that is not a path in the worker folder; a `build` block that the check does not apply (see [`build`](#build)); a Rust path dependency that is not there, or a `Cargo.toml` that is not TOML. |
-| `FX_BUILD_FAILED`     | A tool is missing on the host, or the build of a worker failed. The message gives the log path and its last lines.                                                                                                                                                                                                                                                                                                                                                            |
-| `FX_NO_SANDBOX`       | No KVM or Hypervisor.framework; no adapter binary; an adapter without `network.policy`.                                                                                                                                                                                                                                                                                                                                                                                       |
-| `FX_ENGINE_FAILED`    | The engine of the check did not start; `engine::functions::info` failed for a function of the worker under test, or for a function that it calls with another answer than `NOT_FOUND`; or the check stopped on a panic. The message gives the end of the engine log.                                                                                                                                                                                                          |
-| `FX_WORKER_NOT_UP`    | A worker did not register its functions in 40 s. At its turn in the start, the worker under test must register each function of its cases that does not start with the name of a later worker and `::`. Before the first case, the run must have each function of the cases. The message gives the end of the log of the worker, or of the worker under test for a missing case function.                                                                                     |
-| `FX_COVERAGE_LOST`    | A step of the run has no coverage snapshot.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `FX_RECORD_LOST`      | `engine::calls::events` or `sandbox::network::events` lost events.                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `FX_BUSY`             | A check of the same folder runs now.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `OPERATION_CANCELLED` | `compose::cancel` with the operation id, or the first `Ctrl+C` of `iii call`.                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Code                  | When                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FX_BAD_REQUEST`      | No `path`; not a folder; no `iii.worker.yaml`; no `cases.json`, or one that does not read; an unknown mock type or a mock key of the wrong type; a `vm_command` case; a `file` that is not there; a `package://` bundle in the run; a worker under test with no source; a `bin` that is not a path in the worker folder; a `build` block that the check does not apply (see [`build`](#build)); a Rust path dependency that is not there, or a `Cargo.toml` that is not TOML; a linked `worker-clients` whose target has no free place in the VM of an npm worker (see [`/worker-clients` in a VM](#worker-clients-in-a-vm)). |
+| `FX_BUILD_FAILED`     | A tool is missing on the host, or the build of a worker failed. The message gives the log path and its last lines.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `FX_NO_SANDBOX`       | No KVM or Hypervisor.framework; no adapter binary; an adapter without `network.policy`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `FX_ENGINE_FAILED`    | The engine of the check did not start; `engine::functions::info` failed for a function of the worker under test, or for a function that it calls with another answer than `NOT_FOUND`; or the check stopped on a panic. The message gives the end of the engine log.                                                                                                                                                                                                                                                                                                                                                          |
+| `FX_WORKER_NOT_UP`    | A worker did not register its functions in 40 s. At its turn in the start, the worker under test must register each function of its cases that does not start with the name of a later worker and `::`. Before the first case, the run must have each function of the cases. The message gives the end of the log of the worker, or of the worker under test for a missing case function.                                                                                                                                                                                                                                     |
+| `FX_COVERAGE_LOST`    | A step of the run has no coverage snapshot.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `FX_RECORD_LOST`      | `engine::calls::events` or `sandbox::network::events` lost events.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `FX_BUSY`             | A check of the same folder runs now.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `OPERATION_CANCELLED` | `compose::cancel` with the operation id, or the first `Ctrl+C` of `iii call`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 A check that fails after it wrote a log keeps `$TMPDIR/iii-fx-check-<uuid>/logs/`:
 `build-<worker>.log` of each build, and from the start of the sandbox on, `engine.log`,
@@ -372,15 +518,16 @@ panic, and a failure before the first log remove the check's folder.
 
 ## Limits
 
-| Limit                                              | Effect                                                                                               |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `env_file` of a container is not read              | Only `environment` reaches the worker.                                                               |
-| A `package://` bundle in the run                   | `FX_BAD_REQUEST`.                                                                                    |
-| A Go `replace` directive with a relative path      | The Go build of the worker under test runs in a copy of its folder, where the path does not resolve. |
-| Each Rust build starts with an empty target folder | Each check builds from scratch.                                                                      |
-| `vm_command` cases                                 | `FX_BAD_REQUEST`.                                                                                    |
-| `build.prebuild` in a manifest                     | `FX_BAD_REQUEST`.                                                                                    |
-| A local path dependency of Go, JavaScript, Python  | A warning. Its code is not in `source`.                                                              |
-| A `package://` worker that is not in the run       | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item.             |
-| One VM of 2048 MiB per worker of the run           | A run of many workers needs that memory on the host.                                                 |
-| Windows and Intel Macs                             | `FX_NO_SANDBOX`.                                                                                     |
+| Limit                                                                                            | Effect                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env_file` of a container is not read                                                            | Only `environment` reaches the worker.                                                                                                                   |
+| A `package://` bundle in the run                                                                 | `FX_BAD_REQUEST`.                                                                                                                                        |
+| A Go `replace` directive with a relative path to a folder other than `worker-clients/go`         | The Go build of the worker under test runs in a copy, where the path does not resolve.                                                                   |
+| Each Rust build starts with an empty target folder                                               | Each check builds from scratch.                                                                                                                          |
+| `vm_command` cases                                                                               | `FX_BAD_REQUEST`.                                                                                                                                        |
+| `build.prebuild` in a manifest                                                                   | `FX_BAD_REQUEST`.                                                                                                                                        |
+| A local path dependency of Go, JavaScript, Python                                                | A warning. Its code is not in `source`.                                                                                                                  |
+| A `package://` worker that is not in the run                                                     | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item.                                                                 |
+| The scan of calls through the library reads a branch (`if`, `try`, a loop) as a step of the text | A name bound again in a branch is bound again after it on each path: a call through the library after it is not read. The VM run still records the call. |
+| One VM of 2048 MiB per worker of the run                                                         | A run of many workers needs that memory on the host.                                                                                                     |
+| Windows and Intel Macs                                                                           | `FX_NO_SANDBOX`.                                                                                                                                         |

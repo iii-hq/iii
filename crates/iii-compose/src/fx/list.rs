@@ -8,12 +8,9 @@
 //! and its `interface.json` (what a caller needs).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
-use std::sync::LazyLock;
 
 use iii_fx_scan::START;
 use indexmap::IndexMap;
-use regex::Regex;
 
 use super::json::{Json, Obj, dumps_sorted};
 use super::judge::{Found, Thing, calls_of, does, kind_of, named, reads_of, visible};
@@ -910,72 +907,6 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
     (list, errors, warnings)
 }
 
-/// The modules of a worker that make its client, the one connection of the bindings.
-const CLIENTS: [(&str, &str); 2] = [("python", "client.py"), ("go", "client/client.go")];
-
-static REGISTERS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(registerWorker|register_worker|register_worker_from_env|RegisterWorker)\s*\(")
-        .expect("a valid regex")
-});
-
-/// Why the bindings of a worker cannot use its client: it has no `client`
-/// module, or another file makes one more client. The SDKs of Rust and Node keep
-/// the client, so their workers have no such module.
-pub fn client_problems(folder: &Path, language: &str) -> Vec<String> {
-    let Some((_, module)) = CLIENTS.iter().find(|(l, _)| *l == language) else {
-        return vec![];
-    };
-    let path = folder.join(module);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return vec![format!(
-            "{module} is not there. The bindings use the client that this module makes."
-        )];
-    };
-    let mut out = Vec::new();
-    if !REGISTERS.is_match(&text) {
-        out.push(format!("{module} makes no client."));
-    }
-    let Ok(sources) = iii_fx_scan::sources(folder) else {
-        return out;
-    };
-    for src in sources.iter().filter(|src| src.path != path) {
-        let text = String::from_utf8_lossy(&src.code);
-        // The parse tree has the bytes of the file: its places are exact only for UTF-8.
-        let exact = matches!(text, std::borrow::Cow::Borrowed(_));
-        let mut start = 0;
-        for (number, raw) in text.split_inclusive('\n').enumerate() {
-            let at = start;
-            start += raw.len();
-            let line = raw.strip_suffix('\n').unwrap_or(raw);
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let comment = ["//", "#", "*"]
-                .iter()
-                .any(|mark| line.trim_start().starts_with(mark));
-            // A name in a text or a comment (a docstring) is not a call.
-            let in_code = |name: regex::Match| {
-                let (first, last) = (at + name.start(), at + name.end());
-                !exact
-                    || src
-                        .root()
-                        .descendant_for_byte_range(first, last)
-                        .is_some_and(|node| node.kind().ends_with("identifier"))
-            };
-            let called = REGISTERS
-                .captures_iter(line)
-                .filter_map(|found| found.get(1))
-                .any(in_code);
-            if called && !comment {
-                out.push(format!(
-                    "{}:{} makes one more client. The client of the worker is in {module}.",
-                    src.name,
-                    number + 1
-                ));
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1069,75 +1000,6 @@ mod tests {
             vec![("w.ts".to_string(), "3-4,9".to_string())]
         );
         assert!(not_reached(&handler, None).is_empty());
-    }
-
-    #[test]
-    fn client_problems_of_a_python_worker() {
-        let folder = tempfile::tempdir().expect("a temp folder");
-        assert_eq!(
-            client_problems(folder.path(), "python"),
-            vec!["client.py is not there. The bindings use the client that this module makes."]
-        );
-        std::fs::write(
-            folder.path().join("client.py"),
-            "iii = register_worker('ws://x')\n",
-        )
-        .expect("write");
-        std::fs::write(
-            folder.path().join("worker.py"),
-            "from client import iii\n# register_worker(x) in a comment\nother = register_worker('ws://y')\n",
-        )
-        .expect("write");
-        assert_eq!(
-            client_problems(folder.path(), "python"),
-            vec!["worker.py:3 makes one more client. The client of the worker is in client.py."]
-        );
-        assert!(client_problems(folder.path(), "rust").is_empty());
-    }
-
-    #[test]
-    fn a_registration_in_a_text_is_not_a_client() {
-        let folder = tempfile::tempdir().expect("a temp folder");
-        std::fs::write(
-            folder.path().join("client.py"),
-            "iii = register_worker('ws://x')\n",
-        )
-        .expect("write");
-        std::fs::write(
-            folder.path().join("worker.py"),
-            "\"\"\"How to start:\nregister_worker('ws://y')\n\"\"\"\nNOTE = 'register_worker(x)'\nfrom client import iii\n",
-        )
-        .expect("write");
-        assert!(client_problems(folder.path(), "python").is_empty());
-        // A real call on a line after a docstring still counts.
-        std::fs::write(
-            folder.path().join("worker.py"),
-            "\"\"\"register_worker(x)\"\"\"\nimport iii\nother = iii.register_worker('ws://y')\n",
-        )
-        .expect("write");
-        assert_eq!(
-            client_problems(folder.path(), "python"),
-            vec!["worker.py:3 makes one more client. The client of the worker is in client.py."]
-        );
-        // Go: a text, then a call.
-        let folder = tempfile::tempdir().expect("a temp folder");
-        std::fs::create_dir_all(folder.path().join("client")).expect("dir");
-        std::fs::write(
-            folder.path().join("client/client.go"),
-            "package client\n\nvar III = iii.RegisterWorker(\"ws://x\")\n",
-        )
-        .expect("write");
-        std::fs::write(
-            folder.path().join("main.go"),
-            "package main\n\nconst help = \"RegisterWorker(url)\"\n\nfunc main() {\n\tiii.RegisterWorker(\"ws://y\")\n}\n",
-        )
-        .expect("write");
-        assert_eq!(
-            client_problems(folder.path(), "go"),
-            vec![
-                "main.go:6 makes one more client. The client of the worker is in client/client.go."
-            ]
-        );
     }
 
     // ---- interface.json in the plan format

@@ -40,10 +40,7 @@ fn replay(worker: &str) {
     let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
     assert_eq!(driver.left(), 0, "{worker}: steps that no call asked for");
 
-    // `build_list` adds the client problems and the refusal after the dump.
-    let mut errors = wanted.errors.clone();
-    errors.extend(observed.client_problems.iter().cloned());
-    assert_eq!(checked.error_texts(), errors, "{worker}: errors");
+    assert_eq!(checked.error_texts(), wanted.errors, "{worker}: errors");
     assert_eq!(checked.warnings, wanted.warnings, "{worker}: warnings");
 
     let list = fixture.text("effects.json").expect("effects.json");

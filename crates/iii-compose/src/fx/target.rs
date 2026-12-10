@@ -16,7 +16,7 @@
 //!      ─► read_cases ─► Target ─► interfaces ─► reads (scan) ─► plan
 //! ```
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -26,9 +26,10 @@ use iii_fx_scan::Bindings;
 use indexmap::IndexMap;
 use regex::Regex;
 
+use super::clients::{self, Library};
 use super::error::FxError;
+use super::generate::text::{id_of, public_functions};
 use super::json::{Json, Obj, py_str};
-use super::list::client_problems;
 use super::mocks::{Destination, Kind, check_mock, destinations};
 use super::places::{Given, yaml_to_json};
 use super::run::{Case, Plan, Read};
@@ -56,13 +57,19 @@ const INSTALLS: [(&str, &str); 2] = [
     ("requirements.txt", "pip install -r requirements.txt"),
 ];
 
-/// The languages that have bindings, and the module of the bindings.
-const BINDINGS: [(&str, &str); 4] = [
-    ("typescript", "workers.ts"),
-    ("rust", "src/workers.rs"),
-    ("python", "workers.py"),
-    ("go", "workers/workers.go"),
+/// The language of the names of the bindings of each worker language: the
+/// names of the library `worker-clients` and of the demo module `workers`.
+const BINDINGS: [(&str, &str); 5] = [
+    ("javascript", "typescript"),
+    ("typescript", "typescript"),
+    ("rust", "rust"),
+    ("python", "python"),
+    ("go", "go"),
 ];
+
+/// The end of the name of the async call of a function in the Python library:
+/// `state.set_async`.
+const PYTHON_ASYNC: &str = "_async";
 
 const RUST_KEYWORDS: [&str; 39] = [
     "as", "async", "await", "box", "break", "const", "continue", "crate", "dyn", "else", "enum",
@@ -802,6 +809,9 @@ pub struct Target {
     /// Each other `path://` container of the compose file, and its folder: its
     /// `interface.json` says what its functions do, in the run or not.
     pub containers: Vec<(String, PathBuf)>,
+    /// The library `worker-clients` beside the compose file, when the target
+    /// has a compose entry and the folder is there.
+    pub library: Option<Library>,
 }
 
 /// Reads the target of a request. `path` is relative to `base` (see
@@ -838,9 +848,9 @@ pub fn read_target(
         .position(|member| member.name == name)
         .ok_or_else(|| bad(format!("`{name}` is not in its own run.")))?;
     let cases = read_cases(&folder, &name)?;
-    let containers = match (&compose, entry) {
-        (Some(_), Some((file, _))) => path_containers(file, &folder),
-        _ => Vec::new(),
+    let (containers, library) = match (&compose, entry) {
+        (Some(_), Some((file, _))) => (path_containers(file, &folder), clients::library_of(file)),
+        _ => (Vec::new(), None),
     };
     Ok(Target {
         name,
@@ -850,6 +860,7 @@ pub fn read_target(
         at,
         cases,
         containers,
+        library,
     })
 }
 
@@ -900,6 +911,18 @@ impl Target {
             .filter(|need| seen.insert(need.as_str()))
             .filter_map(|need| self.members.iter().find(|member| &member.name == need))
             .collect()
+    }
+
+    /// Reads the library again just before the interfaces of the run: the
+    /// fetch of the packages takes time, and the bindings and the stale
+    /// warnings must read the same files as the plan. A target with no
+    /// compose entry has no library.
+    pub fn read_library(&mut self, compose: Option<&ComposeFile>) {
+        if self.compose.is_some()
+            && let Some(compose) = compose
+        {
+            self.library = clients::library_of(compose);
+        }
     }
 
     /// The `interface.json` of each worker that the target needs, by name. A
@@ -972,36 +995,82 @@ impl Target {
         (out, warnings)
     }
 
-    /// The language of the bindings of the target, or None.
+    /// The language of the names of the bindings of the target, or None.
     fn bindings_language(&self) -> Option<&'static str> {
         let language = self.target().run.language()?;
         BINDINGS
             .iter()
             .find(|(name, _)| *name == language)
-            .map(|(name, _)| *name)
+            .map(|(_, names)| *names)
     }
 
     /// The bindings of the target: a call such as `notes.save(...)` is a call
-    /// to `notes::save`. Empty for a language with no bindings.
+    /// to `notes::save`. The function ids are the public functions of
+    /// `interfaces` and of each worker of the library. A name of two ids is
+    /// left out: the scan cannot tell which one it calls. Empty for a
+    /// language with no bindings.
+    ///
+    /// ```text
+    /// all          names: binding_names(id)                 state.set, state::set
+    /// Python       names: the last name + `_async`          state.set_async   (library)
+    /// Go           packages: {worker: {the names after the first, joined: id}}
+    ///              state::set of `state` is state.Set; http::webhook-listener::status
+    ///              of `iii-http` is iiihttp.WebhookListenerStatus             (library)
+    /// ```
     pub fn bindings(&self, interfaces: &IndexMap<String, Obj>) -> Bindings {
         let Some(language) = self.bindings_language() else {
-            return Bindings::new();
+            return Bindings::default();
         };
-        let mut out = Bindings::new();
-        let entries = interfaces
-            .values()
-            .filter_map(|interface| interface.get("functions").and_then(Json::as_array))
-            .flatten()
-            .filter_map(Json::as_obj);
-        for entry in entries {
-            if entry.get("private").is_some_and(Json::truthy) {
-                continue;
-            }
-            if let Some(id) = entry.get("id").and_then(Json::as_str) {
-                out.insert(binding_names(id, language), id.to_string());
+        let library = self
+            .library
+            .iter()
+            .flat_map(|library| &library.workers)
+            .map(|worker| (worker.name.as_str(), &worker.value, true));
+        let all = interfaces
+            .iter()
+            .map(|(name, interface)| (name.as_str(), interface, false))
+            .chain(library);
+        let mut names = Unique::default();
+        let mut packages: HashMap<&str, Unique<String>> = HashMap::new();
+        for (worker, interface, in_library) in all {
+            for entry in public_functions(interface) {
+                let id = id_of(entry);
+                let mut parts = binding_names(id, language);
+                // Python reads a name in NFKC: `ﬁnd_key` and `find_key` are one name.
+                if language == "python" {
+                    parts = parts
+                        .iter()
+                        .map(|part| iii_fx_scan::python_name(part))
+                        .collect();
+                }
+                names.add(parts.clone(), id);
+                if !in_library {
+                    continue;
+                }
+                if language == "python"
+                    && let Some((last, first)) = parts.split_last()
+                {
+                    let mut call = first.to_vec();
+                    call.push(format!("{last}{PYTHON_ASYNC}"));
+                    names.add(call, id);
+                }
+                if language == "go" {
+                    let name = match parts.split_first() {
+                        Some((only, [])) => only.clone(),
+                        Some((_, rest)) => rest.concat(),
+                        None => continue,
+                    };
+                    packages.entry(worker).or_default().add(name, id);
+                }
             }
         }
-        out
+        Bindings {
+            names: names.known(),
+            packages: packages
+                .into_iter()
+                .map(|(worker, calls)| (worker.to_string(), calls.known()))
+                .collect(),
+        }
     }
 
     /// The scan of each `path://` worker of the run, in the order of the start.
@@ -1030,8 +1099,9 @@ impl Target {
         Ok(out)
     }
 
-    /// The plan of the check, with the source of the target and the problems
-    /// of the client module of its bindings.
+    /// The plan of the check, with the source of the target, and a warning
+    /// for each file of the library that is older than the interface of a
+    /// worker that the target calls through it.
     pub fn plan(
         &self,
         reads: &[Read],
@@ -1047,18 +1117,42 @@ impl Target {
         let (source, warnings) = super::source::source_of(&self.folder)?;
         plan.source = Some(source);
         plan.warnings = warnings;
+        plan.warnings.extend(self.stale_library(reads));
         let manifest = read_manifest(&self.folder)?.unwrap_or_default();
         plan.build = Some(manifest.build.written);
-        if let Some(language) = self.bindings_language() {
-            let module = BINDINGS
-                .iter()
-                .find(|(name, _)| *name == language)
-                .map_or("", |(_, module)| *module);
-            if self.folder.join(module).exists() {
-                plan.problems = client_problems(&self.folder, language);
-            }
-        }
         Ok(plan)
+    }
+
+    /// The warnings of [`clients::stale`]: the workers whose functions the
+    /// scan of the target found called through a binding.
+    fn stale_library(&self, reads: &[Read]) -> Vec<String> {
+        let Some(library) = &self.library else {
+            return Vec::new();
+        };
+        let Some(target) = self.target().run.language().and_then(clients::target_of) else {
+            return Vec::new();
+        };
+        let Some(read) = reads.iter().find(|read| read.name == self.name) else {
+            return Vec::new();
+        };
+        let ids: HashSet<&str> = read
+            .scan
+            .calls
+            .iter()
+            .filter(|call| call.how == "binding")
+            .filter_map(|call| call.target.as_deref())
+            .collect();
+        let called = library
+            .workers
+            .iter()
+            .filter(|worker| {
+                public_functions(&worker.value)
+                    .iter()
+                    .any(|entry| ids.contains(id_of(entry)))
+            })
+            .map(|worker| worker.name.as_str())
+            .collect();
+        clients::stale(library, target, &called)
     }
 }
 
@@ -1088,6 +1182,31 @@ pub async fn fetch_package(member: &Member, cache: &Path) -> Result<PathBuf, FxE
 // ---------------------------------------------------------------------------
 // The names of the bindings
 // ---------------------------------------------------------------------------
+
+/// Names with one id each: a name of two ids has none.
+struct Unique<K>(BTreeMap<K, Option<String>>);
+
+impl<K> Default for Unique<K> {
+    fn default() -> Self {
+        Unique(BTreeMap::new())
+    }
+}
+
+impl<K: Ord> Unique<K> {
+    fn add(&mut self, name: K, id: &str) {
+        let known = self.0.entry(name).or_insert_with(|| Some(id.to_string()));
+        if known.as_deref() != Some(id) {
+            *known = None;
+        }
+    }
+
+    fn known(self) -> BTreeMap<K, String> {
+        self.0
+            .into_iter()
+            .filter_map(|(name, id)| Some((name, id?)))
+            .collect()
+    }
+}
 
 static NOT_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\W+").expect("a valid regex"));
 static CAMEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[-_]+(\w)").expect("a valid regex"));
@@ -2008,5 +2127,251 @@ mod tests {
         assert_eq!(plan.tool, Some(Tool::V8));
         assert_eq!(plan.cases.len(), 1);
         assert!(plan.has_source());
+    }
+
+    // ---- the library worker-clients
+
+    const STATE_INTERFACE: &str = r#"{"worker": "state", "functions": [
+        {"id": "state::set"}, {"id": "state::list-keys"}, {"id": "state::list_keys"},
+        {"id": "state::on-changed", "private": true}]}"#;
+
+    /// A project with a library: `state` (path://, its interface), `iii-http`
+    /// (a package with its interface in `.iii/workers/`), and a caller of each
+    /// language that names no other worker in its run.
+    fn library_project() -> Tree {
+        let tree = Tree::new();
+        tree.write(
+            "worker-compose.yaml",
+            "containers:\n  state:\n    worker: path://./workers/state\n  \
+             iii-http:\n    worker: package://http\n    version: \"1\"\n  \
+             web:\n    worker: path://./workers/web\n  \
+             py:\n    worker: path://./workers/py\n  \
+             gow:\n    worker: path://./workers/gow\n",
+        )
+        .write(
+            "workers/state/iii.worker.yaml",
+            "name: state\nlanguage: rust\ndeploy: binary\nbin: state\n",
+        )
+        .write("workers/state/Cargo.toml", "")
+        .write("workers/state/interface.json", STATE_INTERFACE)
+        .write(
+            ".iii/workers/iii-http/interface.json",
+            r#"{"functions": [{"id": "http::webhook-listener::status"}]}"#,
+        )
+        .write(
+            "workers/web/iii.worker.yaml",
+            "name: web\nlanguage: javascript\nscripts:\n  start: node worker.js\n",
+        )
+        .write(
+            "workers/py/iii.worker.yaml",
+            "name: py\nlanguage: python\nscripts:\n  start: python w.py\n",
+        )
+        .write(
+            "workers/gow/iii.worker.yaml",
+            "name: gow\nlanguage: go\ndeploy: binary\nbin: gow\n",
+        )
+        .write("workers/gow/go.mod", "module gow\n")
+        .write("worker-clients/javascript/index.js", "// iii:generated\n");
+        for worker in ["state", "web", "py", "gow"] {
+            tree.write(&format!("workers/{worker}/cases.json"), CASES);
+        }
+        tree
+    }
+
+    fn library_target(tree: &Tree, worker: &str) -> Target {
+        let compose =
+            tree.compose(&fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"));
+        read_target(
+            &format!("workers/{worker}"),
+            &compose.base_dir,
+            Some(&compose),
+        )
+        .expect(worker)
+    }
+
+    fn path(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn the_bindings_have_each_worker_of_the_library() {
+        let tree = library_project();
+        let web = library_target(&tree, "web");
+        assert_eq!(web.members.len(), 1, "web names no other worker");
+        let bindings = web.bindings(&IndexMap::new());
+        // `state::list-keys` and `state::list_keys` are both `state.listKeys`: neither is known.
+        assert_eq!(
+            bindings,
+            Bindings::from([
+                (
+                    path(&["http", "webhookListener", "status"]),
+                    "http::webhook-listener::status".to_string()
+                ),
+                (path(&["state", "set"]), "state::set".to_string()),
+            ])
+        );
+        let py = library_target(&tree, "py").bindings(&IndexMap::new());
+        assert_eq!(
+            py.names
+                .get(&path(&["state", "set_async"]))
+                .map(String::as_str),
+            Some("state::set")
+        );
+        assert_eq!(
+            py.names.get(&path(&["state", "set"])).map(String::as_str),
+            Some("state::set")
+        );
+        assert_eq!(
+            py.names
+                .get(&path(&["http", "webhook_listener", "status_async"]))
+                .map(String::as_str),
+            Some("http::webhook-listener::status")
+        );
+        assert!(py.packages.is_empty());
+        let go = library_target(&tree, "gow").bindings(&IndexMap::new());
+        assert_eq!(
+            go.packages,
+            BTreeMap::from([
+                (
+                    "iii-http".to_string(),
+                    BTreeMap::from([(
+                        "WebhookListenerStatus".to_string(),
+                        "http::webhook-listener::status".to_string()
+                    )])
+                ),
+                // `ListKeys` is of two ids.
+                (
+                    "state".to_string(),
+                    BTreeMap::from([("Set".to_string(), "state::set".to_string())])
+                ),
+            ])
+        );
+        // The demo names of Go are the names of each part.
+        assert_eq!(
+            go.names.get(&path(&["State", "Set"])).map(String::as_str),
+            Some("state::set")
+        );
+        // No folder `worker-clients`: no library, and `web` needs no worker.
+        fs::remove_dir_all(tree.path("worker-clients")).expect("remove");
+        let web = library_target(&tree, "web");
+        assert_eq!(web.library, None);
+        assert_eq!(web.bindings(&IndexMap::new()), Bindings::default());
+    }
+
+    /// The library is read again with the interfaces of the run: an
+    /// interface that changed during the fetch gives its new hash.
+    #[test]
+    fn the_library_is_read_again_with_the_interfaces() {
+        let tree = library_project();
+        let compose =
+            tree.compose(&fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"));
+        let mut web = library_target(&tree, "web");
+        let sha = |target: &Target| {
+            let library = target.library.as_ref().expect("a library");
+            library
+                .workers
+                .iter()
+                .find(|w| w.name == "state")
+                .map(|w| w.sha256.clone())
+        };
+        let before = sha(&web);
+        tree.write("workers/state/interface.json", r#"{"functions": []}"#);
+        web.read_library(Some(&compose));
+        assert_ne!(sha(&web), before);
+        // A target with no compose entry has none.
+        let mut alone = library_target(&tree, "web");
+        alone.compose = None;
+        alone.library = None;
+        alone.read_library(Some(&compose));
+        assert_eq!(alone.library, None);
+    }
+
+    /// Python reads a name in NFKC: the names are compared in NFKC before a
+    /// name of two ids is left out. The id stays the one of the interface.
+    #[test]
+    fn python_names_are_unique_in_nfkc() {
+        let tree = library_project();
+        let interface = |ids: &[&str]| {
+            let functions: Vec<String> = ids
+                .iter()
+                .map(|id| format!(r#"{{"id": "{id}"}}"#))
+                .collect();
+            serde_json::from_str::<Json>(&format!(r#"{{"functions": [{}]}}"#, functions.join(", ")))
+                .ok()
+                .and_then(|value| value.as_obj().cloned())
+                .expect("an interface")
+        };
+        let interfaces = IndexMap::from([(
+            "other".to_string(),
+            interface(&[
+                "state::ﬁnd-key",
+                "state::ﬁnd_key",
+                "state::find_key",
+                "ｓｔａｔｅ::get",
+            ]),
+        )]);
+        let py = library_target(&tree, "py").bindings(&interfaces);
+        for name in ["find_key", "ﬁnd_key"] {
+            assert_eq!(py.names.get(&path(&["state", name])), None, "{name}");
+        }
+        assert_eq!(
+            py.names.get(&path(&["state", "get"])).map(String::as_str),
+            Some("ｓｔａｔｅ::get")
+        );
+        // Another language reads the names as they are.
+        let web = library_target(&tree, "web").bindings(&interfaces);
+        assert_eq!(
+            web.names
+                .get(&path(&["state", "findKey"]))
+                .map(String::as_str),
+            Some("state::find_key")
+        );
+    }
+
+    #[test]
+    fn a_library_file_older_than_the_interface_of_a_called_worker_is_a_warning() {
+        let tree = library_project();
+        let header = |interface: &str, sha: &str| {
+            format!(
+                "// iii:generated by fx::generate. Do not edit.\n// from {interface} sha256:{sha}\n"
+            )
+        };
+        let old = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            b"an older interface",
+        ));
+        tree.write(
+            "workers/web/worker.js",
+            "import { state } from 'worker-clients'\nawait state.set({})\n",
+        )
+        .write(
+            "worker-clients/javascript/state.js",
+            &header("workers/state/interface.json", &old),
+        )
+        .write(
+            "worker-clients/javascript/iii-http.js",
+            &header(".iii/workers/iii-http/interface.json", &old),
+        );
+        let web = library_target(&tree, "web");
+        let reads = web.reads(&IndexMap::new()).expect("reads");
+        assert_eq!(reads[0].scan.calls.len(), 1);
+        let plan = web.plan(&reads, &IndexMap::new()).expect("plan");
+        // `iii-http` is older too, and `web` does not call it.
+        assert_eq!(
+            plan.warnings,
+            [
+                "worker-clients/javascript/state.js is older than workers/state/interface.json. \
+                 `iii call fx::generate target=javascript worker=state` makes it again."
+            ]
+        );
+        let now = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            STATE_INTERFACE.as_bytes(),
+        ));
+        tree.write(
+            "worker-clients/javascript/state.js",
+            &header("workers/state/interface.json", &now),
+        );
+        let web = library_target(&tree, "web");
+        let plan = web.plan(&reads, &IndexMap::new()).expect("plan");
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     }
 }

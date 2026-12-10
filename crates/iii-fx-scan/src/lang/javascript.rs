@@ -14,10 +14,13 @@ use regex::Regex;
 
 use super::{Lang, TypeDefinition, bound};
 use crate::Bindings;
-use crate::tree::{N, strip_chars, text, unquote};
+use crate::tree::{N, strip_chars, text, unquote, within};
 use crate::value::{effect_kind, value_of};
 
-// The module of the bindings: `./workers.ts`. Python's `$` also matches before a last newline.
+/// The package of the library of `fx::generate`.
+const LIBRARY: &str = "worker-clients";
+
+// The demo module of the bindings: `./workers.ts`. Python's `$` also matches before a last newline.
 static WORKERS_MODULE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|/)workers(\.\w+)?\n?\z").expect("a valid regex"));
 
@@ -106,11 +109,13 @@ pub(super) fn omissible(node: N) -> Vec<bool> {
 }
 
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
-    // A call through a binding, with each form of import:
-    //   import { notes } from './workers.ts'         notes.save(input)
-    //   import { notes as n } from './workers.ts'    n.save(input)
-    //   import * as w from './workers.ts'            w.notes.save(input)
-    // And with one client: withClient(other).notes.save(input)
+    // A call through a binding, with each form of import, of the library or of the demo module:
+    //   import { state } from 'worker-clients'          state.set(input)
+    //   import { state as s } from 'worker-clients'     s.set(input)
+    //   import * as w from 'worker-clients'             w.state.set(input)
+    //   import { notes } from './workers.ts'            notes.save(input)
+    // And with one client: withClient(other).state.set(input). A name that is not a
+    // JavaScript name is a quoted key: state['1x'](input).
     let mut names: HashMap<String, Vec<String>> = HashMap::new(); // {a name of the file: its path in the module of the bindings}
     for node in root.walk() {
         let source = if node.kind() == "import_statement" {
@@ -118,7 +123,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         } else {
             None
         };
-        if !source.is_some_and(|s| WORKERS_MODULE.is_match(&s)) {
+        if !source.is_some_and(|s| s == LIBRARY || WORKERS_MODULE.is_match(&s)) {
             continue;
         }
         for part in node.walk() {
@@ -139,29 +144,20 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if node.kind() != "call_expression" {
             continue;
         }
-        let mut members = Vec::new();
-        let mut part = node.field("function");
-        while let Some(p) = part.filter(|p| p.kind() == "member_expression") {
-            members.insert(0, text(p.field("property")));
-            part = p.field("object");
-        }
+        let (part, members) = chain(node.field("function"));
         if let Some(p) = part.filter(|p| p.kind() == "call_expression")
             && !members.is_empty()
         {
             // The chain starts at a call. `withClient(other)` gives the bindings with one client.
-            let mut made = Vec::new();
-            let mut maker = p.field("function");
-            while let Some(m) = maker.filter(|m| m.kind() == "member_expression") {
-                made.insert(0, text(m.field("property")));
-                maker = m.field("object");
-            }
-            let known = maker
-                .filter(|m| m.kind() == "identifier")
-                .and_then(|m| names.get(&m.text()));
-            if let Some(known) = known {
+            let (maker, made) = chain(p.field("function"));
+            let maker = maker.filter(|m| m.kind() == "identifier");
+            if let Some(m) = maker
+                && let Some(known) = names.get(&m.text())
+            {
                 let path: Vec<String> = known.iter().chain(&made).cloned().collect();
                 if path == ["withClient"]
                     && let Some(id) = bound(bindings, &members)
+                    && !shadowed(m, &m.text())
                 {
                     out.push((node, id));
                 }
@@ -178,11 +174,200 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
             continue;
         };
         let path: Vec<String> = prefix.iter().chain(&members).cloned().collect();
-        if let Some(id) = bound(bindings, &path) {
+        // The scopes are read for a call of the library only.
+        if let Some(id) = bound(bindings, &path)
+            && !shadowed(start, &start.text())
+        {
             out.push((node, id));
         }
     }
     out
+}
+
+/// The nodes of a function: their parameters and their `var` names are theirs.
+const FUNCTIONS: [&str; 7] = [
+    "function_declaration",
+    "function_expression",
+    "function",
+    "generator_function_declaration",
+    "generator_function",
+    "arrow_function",
+    "method_definition",
+];
+
+/// A scope around `node` declares `name` again: a parameter, a `let`,
+/// `const`, `var`, function or class, a `catch` parameter, a variable of
+/// `for`. The top level is the import's own scope.
+fn shadowed(node: N, name: &str) -> bool {
+    let mut part = node.parent();
+    while let Some(scope) = part.filter(|p| p.kind() != "program") {
+        let mut local = Vec::new();
+        for child in scope.named() {
+            declared(child, &mut local);
+        }
+        // The cases of a switch are one block: a case falls through to the next.
+        if scope.kind() == "switch_body" {
+            for case in scope.named() {
+                for child in case.named() {
+                    declared(child, &mut local);
+                }
+            }
+        }
+        // The name of a function or class expression is its own, inside it.
+        if scope.is(&[
+            "function_expression",
+            "function",
+            "generator_function",
+            "class",
+        ]) {
+            local.push(text(scope.field("name")));
+        }
+        // A computed key of a method (`[state.set({})](state) {}`) is outside
+        // the scope of its parameters.
+        let in_key = scope.field("name").is_some_and(|key| within(node, key));
+        if scope.is(&FUNCTIONS) && !in_key {
+            pattern_names(scope.field("parameters"), &mut local);
+            pattern_names(scope.field("parameter"), &mut local);
+            // `var` belongs to the function, in any block of its body. A default
+            // value of a parameter does not see it.
+            let body = scope.field("body").filter(|body| within(node, *body));
+            let mut todo: Vec<N> = body.into_iter().collect();
+            while let Some(n) = todo.pop() {
+                if n.kind() == "variable_declaration" {
+                    declared(n, &mut local);
+                }
+                // `for (var state of all)`
+                if n.kind() == "for_in_statement"
+                    && n.field("kind").is_some_and(|kind| kind.text() == "var")
+                {
+                    pattern_names(n.field("left"), &mut local);
+                }
+                if !n.is(&FUNCTIONS) && n.kind() != "class_body" {
+                    todo.extend(n.named());
+                }
+            }
+        }
+        match scope.kind() {
+            "catch_clause" => pattern_names(scope.field("parameter"), &mut local),
+            "for_in_statement" if scope.field("kind").is_some() => {
+                pattern_names(scope.field("left"), &mut local);
+            }
+            _ => {}
+        }
+        if local.iter().any(|declared| declared == name) {
+            return true;
+        }
+        part = scope.parent();
+    }
+    false
+}
+
+/// The names that a statement declares in its block.
+fn declared(node: N, out: &mut Vec<String>) {
+    match node.kind() {
+        "lexical_declaration" | "variable_declaration" => {
+            for declarator in node.named() {
+                if declarator.kind() == "variable_declarator" {
+                    pattern_names(declarator.field("name"), out);
+                }
+            }
+        }
+        "function_declaration" | "generator_function_declaration" | "class_declaration" => {
+            out.push(text(node.field("name")));
+        }
+        _ => {}
+    }
+}
+
+/// The names that a parameter list or a pattern binds: `a`, `{ a, b: c }`,
+/// `[a, ...b]`, `a = 1`. Not a key, a default value or a type.
+fn pattern_names(node: Option<N>, out: &mut Vec<String>) {
+    let Some(node) = node else {
+        return;
+    };
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => out.push(node.text()),
+        "assignment_pattern" | "object_assignment_pattern" => {
+            pattern_names(node.field("left"), out);
+        }
+        "required_parameter" | "optional_parameter" => {
+            pattern_names(node.field("pattern").or(node.field("name")), out);
+        }
+        "pair_pattern" => pattern_names(node.field("value"), out),
+        "formal_parameters" | "object_pattern" | "array_pattern" | "rest_pattern" => {
+            for part in node.named() {
+                pattern_names(Some(part), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names of a chain of members, and the node it starts at: `a.b['c']` is
+/// (`a`, [b, c]). A key in brackets is a name only when it is a string literal.
+fn chain(node: Option<N>) -> (Option<N>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut part = node;
+    while let Some(p) = part {
+        let name = match p.kind() {
+            "member_expression" => text(p.field("property")),
+            "subscript_expression" => match string_value(p.field("index")) {
+                Some(name) => name,
+                None => break,
+            },
+            _ => break,
+        };
+        names.insert(0, name);
+        part = p.field("object");
+    }
+    (part, names)
+}
+
+/// The value of a string literal, with its escapes: `'s\u0065t'` is `set`.
+/// None for another node, or a string that is not text (a lone surrogate).
+fn string_value(node: Option<N>) -> Option<String> {
+    let node = node.filter(|n| n.kind() == "string")?;
+    let mut units: Vec<u16> = Vec::new(); // UTF-16, as JavaScript reads a string
+    for part in node.named() {
+        match part.kind() {
+            "string_fragment" => units.extend(part.text().encode_utf16()),
+            "escape_sequence" => units.extend(escape(&part.text())?),
+            _ => return None,
+        }
+    }
+    String::from_utf16(&units).ok()
+}
+
+/// The UTF-16 units of one escape sequence of a string literal.
+fn escape(sequence: &str) -> Option<Vec<u16>> {
+    let body = sequence.strip_prefix('\\')?;
+    let hex = |digits: &str| u32::from_str_radix(digits, 16).ok();
+    let unit = |code: u32| u16::try_from(code).ok().map(|unit| vec![unit]);
+    let mut chars = body.chars();
+    let first = chars.next()?;
+    let rest = chars.as_str();
+    match first {
+        // `\u{D835}\u{DCB3}` is two units, as `\uD835\uDCB3`.
+        'u' if rest.starts_with('{') => {
+            let code = hex(rest.strip_prefix('{')?.strip_suffix('}')?)?;
+            match unit(code) {
+                Some(unit) => Some(unit),
+                None => Some(char::from_u32(code)?.encode_utf16(&mut [0; 2]).to_vec()),
+            }
+        }
+        'u' | 'x' => unit(hex(rest)?),
+        'n' => unit(0x0a),
+        'r' => unit(0x0d),
+        't' => unit(0x09),
+        'b' => unit(0x08),
+        'f' => unit(0x0c),
+        'v' => unit(0x0b),
+        // A legacy octal escape; `\0` is NUL.
+        '0'..='7' => unit(u32::from_str_radix(body, 8).ok()?),
+        // A line continuation is no text.
+        '\n' | '\r' | '\u{2028}' | '\u{2029}' => Some(Vec::new()),
+        other => Some(other.encode_utf16(&mut [0; 2]).to_vec()),
+    }
 }
 
 pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {

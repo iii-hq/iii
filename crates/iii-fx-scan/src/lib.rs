@@ -40,6 +40,16 @@
 //! call gets the registered function that reaches it: the handler, and the
 //! local functions that the handler calls.
 //!
+//! The calls through generated code (see [`Bindings`]): the library
+//! `worker-clients` of `fx::generate`, and the demo module `workers`.
+//!
+//! ```text
+//! JavaScript  import { state } from 'worker-clients'     state.set(x), withClient(c).state.set(x)
+//! Python      from worker_clients import state           state.set(x), state.set_async(x)
+//! Go          import "worker-clients/state"              state.Set(ctx, x), state.With(c).Set(ctx, x)
+//! Rust        use worker_clients::state;                 state::set(x), with_client(&c).state().set(x)
+//! ```
+//!
 //! The laws: a law type (`Idempotent`, `Commutative`, `Deterministic`) on the
 //! statement that registers a function. The author states it, and no test
 //! proves it.
@@ -71,9 +81,42 @@ pub use value::{EFFECT, Effect, Value};
 /// The owner of the code that runs when the worker starts, not in a handler.
 pub const START: &str = "start";
 
-/// The generated bindings of a worker: `{(name, ...): function id}`. A call
-/// such as `notes.save(...)` is then a call to `notes::save`.
-pub type Bindings = BTreeMap<Vec<String>, String>;
+/// A name as Python reads it: in NFKC. `ｓｔａｔｅ` is `state`.
+pub fn python_name(name: &str) -> String {
+    lang::python_name(name)
+}
+
+/// The generated code that a worker calls other functions through, with the
+/// function id of each name. A call such as `notes.save(...)` is then a call
+/// to `notes::save`.
+///
+/// ```text
+/// names     the demo module `workers`, and the library `worker-clients` of
+///           JavaScript, Rust and Python: {(name, ...): id}
+///           ["state", "set"] is state.set(x), state::set(x), with_client(c).state().set(x)
+/// packages  the library `worker-clients` of Go, one package per worker:
+///           {worker: {name: id}}; {"state": {"Set": "state::set"}} is state.Set(ctx, x)
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bindings {
+    pub names: BTreeMap<Vec<String>, String>,
+    pub packages: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl FromIterator<(Vec<String>, String)> for Bindings {
+    fn from_iter<I: IntoIterator<Item = (Vec<String>, String)>>(names: I) -> Self {
+        Bindings {
+            names: names.into_iter().collect(),
+            packages: BTreeMap::new(),
+        }
+    }
+}
+
+impl<const N: usize> From<[(Vec<String>, String); N]> for Bindings {
+    fn from(names: [(Vec<String>, String); N]) -> Self {
+        names.into_iter().collect()
+    }
+}
 
 /// An engine call, or a call through a binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
