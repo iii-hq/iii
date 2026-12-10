@@ -1,0 +1,123 @@
+---
+title: "Define a Go function with iii.Fn"
+description:
+  "Define a typed function of a Go worker at package level with iii.Fn: the id comes from the
+  worker's name and the handler's name, and the schemas come from the Go types."
+owner: "devrel"
+type: "how-to"
+---
+
+Use `iii.Fn` when a Go worker defines its functions at package level, before it makes its client,
+and each function id is the worker's name and the handler's name.
+
+## Before you start
+
+- A Go worker with an `iii.worker.yaml`. Its top-level `name` has only letters, digits, `_`, and
+  `-`.
+- The Go SDK `github.com/iii-hq/iii/sdk/packages/go/iii`.
+
+<Callout type="info">
+  For each option, the inferred id, the order of the schemas, and the cases where `iii.Fn` panics,
+  see [`Fn`](../reference/sdk-go#fn).
+</Callout>
+
+## Steps
+
+<Steps>
+  <Step title="Name the worker">
+    ```yaml iii.worker.yaml
+    name: orders
+    ```
+
+    Each function that `iii.Fn` defines in this worker has the id `orders::<handler name>`.
+
+  </Step>
+  <Step title="Define the function">
+    Write the handler as a named function with a typed request and result. Define it at package
+    level:
+
+    ```go main.go
+    package main
+
+    import (
+    	"context"
+    	"os"
+    	"os/signal"
+
+    	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
+    )
+
+    type CreateOrder struct {
+    	SKU string `json:"sku" jsonschema:"required"`
+    	Qty int    `json:"qty" jsonschema:"minimum=1"`
+    }
+
+    type Order struct {
+    	SKU   string `json:"sku"`
+    	Total int    `json:"total"`
+    }
+
+    func create(ctx context.Context, p CreateOrder) (Order, error) {
+    	return Order{SKU: p.SKU, Total: p.Qty * 10}, nil
+    }
+
+    var _ = iii.Fn(create, iii.RegisterFunctionOptions{Description: "Create an order"})
+    ```
+
+    The id is `orders::create`. The request schema comes from `CreateOrder`, and the response
+    schema from `Order`. Shape them with `json` and `jsonschema` struct tags.
+
+  </Step>
+  <Step title="Make the client">
+    ```go main.go
+    func main() {
+    	worker := iii.RegisterWorker(os.Getenv("III_URL"))
+    	defer worker.Close()
+
+    	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+    	defer stop()
+    	<-ctx.Done()
+    }
+    ```
+
+    The client registers each function that `iii.Fn` defined. A function defined after the
+    client exists registers on it too.
+
+  </Step>
+  <Step title="Start the worker in its folder">
+    `iii.Fn` reads `iii.worker.yaml` at or above the folder of the executable, else at or above
+    the working folder. `go run` builds the executable in a temporary folder, so run it in the
+    worker's folder:
+
+    ```bash
+    cd workers/orders
+    go run .
+    ```
+
+  </Step>
+  <Step title="Set the id where iii.Fn cannot infer it">
+    Give `FunctionID` for a function literal, a method value, a generic function, a worker with no
+    `iii.worker.yaml`, or a worker name with a `.`:
+
+    ```go main.go
+    var _ = iii.Fn(func(ctx context.Context, p CreateOrder) (Order, error) {
+    	return Order{SKU: p.SKU}, nil
+    }, iii.RegisterFunctionOptions{FunctionID: "orders::quote"})
+    ```
+
+    `FunctionID` also keeps an id when the handler gets a new name.
+
+  </Step>
+  <Step title="Check the function">
+    ```bash
+    iii call engine::functions::info function_id=orders::create
+    ```
+
+  </Step>
+</Steps>
+
+## Result
+
+The engine has `orders::create` with its description, a `request_schema` from `CreateOrder`, and a
+`response_schema` from `Order`. A worker that calls `orders::create` gets the `Order` that `create`
+returns.

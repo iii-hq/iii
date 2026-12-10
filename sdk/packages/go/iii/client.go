@@ -236,14 +236,19 @@ type Client struct {
 // signature (so adding it is non-breaking): read it with [MetadataFromContext].
 type Handler func(ctx context.Context, data json.RawMessage) (any, error)
 
-// RegisterFunctionOptions configures a function registration. The zero value preserves
-// the default registration shape. [FunctionOptions] is the same type.
+// RegisterFunctionOptions configures a function registration, and a function defined
+// with [Fn]. The zero value preserves the default registration shape. [FunctionOptions]
+// is the same type.
 //
 // ArgsFormat, Private and Observable false need an engine with observe.v2, as a match or
 // deliver hook does: against an older one the function stays unregistered, and the SDK
 // logs UNSUPPORTED once. What the worker does when the function is observed is set with
 // hooks ([FunctionRef.OnObserverAdded] and its siblings).
 type RegisterFunctionOptions struct {
+	// FunctionID sets the id of a function defined with [Fn], in place of the id that Fn
+	// infers. A registration call takes its id as an argument: there FunctionID must be
+	// empty or that id.
+	FunctionID string
 	// Metadata is arbitrary JSON attached to the function registration. It is stored
 	// with the function and is distinct from the per-invocation metadata passed to
 	// handlers.
@@ -258,13 +263,15 @@ type RegisterFunctionOptions struct {
 	// engine::functions::info. Empty omits it.
 	Description string
 	// RequestFormat is the JSON Schema of the function's request, sent as
-	// "request_format". It must be valid JSON; nil omits it. With
-	// [RegisterFunctionTyped] it replaces the schema inferred from Req.
+	// "request_format". It must be valid JSON. With [RegisterFunctionTyped] and [Fn] it
+	// replaces the schema inferred from Req. nil takes the schema inferred from Req, else
+	// the "request" of the function's entry in interface.json, else omits it.
 	RequestFormat json.RawMessage
 	// ResponseFormat is the JSON Schema of the function's response, sent as
 	// "response_format": the handler's return value, which is what observers observe.
-	// It must be valid JSON; nil omits it. With [RegisterFunctionTyped] it replaces the
-	// schema inferred from Resp.
+	// It must be valid JSON. With [RegisterFunctionTyped] and [Fn] it replaces the
+	// schema inferred from Resp. nil takes the schema inferred from Resp, else the
+	// "response" of the function's entry in interface.json, else omits it.
 	ResponseFormat json.RawMessage
 	// ArgsFormat is the JSON Schema of the observers' args, sent as "args_format": the
 	// engine validates every observer's args against it (INVALID_ARGS), and refuses a
@@ -287,6 +294,9 @@ func resolveRegisterFunctionOptions(name, id string, opts []RegisterFunctionOpti
 	}
 	if len(opts) > 1 {
 		return RegisterFunctionOptions{}, fmt.Errorf("iii: %s(%q): expected at most one RegisterFunctionOptions, got %d", name, id, len(opts))
+	}
+	if opts[0].FunctionID != "" && opts[0].FunctionID != id {
+		return RegisterFunctionOptions{}, fmt.Errorf("iii: %s(%q): FunctionID %q is not the id", name, id, opts[0].FunctionID)
 	}
 	return opts[0], nil
 }
@@ -422,8 +432,6 @@ func New(url string, opts ...Option) *Client {
 	c.setupCtx, c.stopSetup = context.WithCancel(context.Background())
 	c.lifeCtx, c.lifeCancel = context.WithCancel(context.Background())
 	c.reporter = newReporter(c, defaultReporterLimits)
-	// A stream received outside any call binds to the only client alive (streams.go).
-	addLiveClient(c)
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -458,6 +466,10 @@ func New(url string, opts ...Option) *Client {
 			c.namespace = managed
 		}
 	}
+	// A stream received outside any call binds to the only client alive (streams.go).
+	// The client joins the process and takes the functions defined with Fn in one
+	// step, so a definition made meanwhile registers on it once (fn.go).
+	joinProcess(c)
 	return c
 }
 
@@ -603,12 +615,20 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 		return nil, fmt.Errorf("iii: %s: id is required", name)
 	}
 	// iii fx: the function's entry of interface.json, the only source of
-	// Effects. A reconnect sends this same message again.
+	// Effects, and the last source of the schemas. A reconnect sends this same
+	// message again.
 	effects, warning := c.iface.effects(id)
 	if warning != "" {
 		log.Print("iii: " + warning)
 	}
 	msg.Effects = effects
+	request, response := c.iface.schemas(id)
+	if len(msg.RequestFormat) == 0 {
+		msg.RequestFormat = request
+	}
+	if len(msg.ResponseFormat) == 0 {
+		msg.ResponseFormat = response
+	}
 	if _, err := prepareJSON(msg); err != nil {
 		return nil, err
 	}
