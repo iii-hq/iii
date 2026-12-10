@@ -2524,6 +2524,44 @@ mod adapter_restart_tests {
         .unwrap()
     }
 
+    /// The library check runs before each build and each start of a VM: once npm reads the
+    /// library of `vm` in its `target/`, which its copy leaves out, its build and its start fail
+    /// with what to do, and nothing boots.
+    #[tokio::test]
+    async fn a_vm_whose_library_went_bad_fails_its_build_and_its_start() {
+        let fixture = fixture("").await;
+        let dir = fixture.dir.path();
+        std::fs::write(
+            dir.join("vm/iii.worker.yaml"),
+            "language: javascript\nruntime: {base_image: python}\nscripts: {start: run}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("vm/target/clients/javascript")).unwrap();
+        std::os::unix::fs::symlink("vm/target/clients", dir.join("worker-clients")).unwrap();
+        let why = "the library of the project reads through `target` of the folder of `vm`";
+
+        let signal = crate::shutdown::ShutdownController::default();
+        let run = fixture
+            .project
+            .build(Some("vm"), "build", &signal.signal())
+            .await
+            .unwrap();
+        let vm = run.results.iter().find(|result| result.worker == "vm");
+        let error = vm.and_then(|result| result.error.as_ref());
+        assert!(
+            error.is_some_and(|error| error.message.contains(why)),
+            "{:?}",
+            run.results
+        );
+
+        let result = fixture.project.restart_one("vm", "restart".into()).await;
+        let reply = serde_json::to_string(&result).unwrap();
+        assert_eq!(result.containers[0].state, ChildStatus::Failed, "{reply}");
+        assert!(reply.contains(why), "{reply}");
+        assert_eq!(fixture.started(), Vec::<String>::new());
+        fixture.project.shutdown().await;
+    }
+
     #[tokio::test]
     async fn restarting_the_adapter_brings_its_vms_back_and_spends_no_budget() {
         let fixture = fixture("").await;

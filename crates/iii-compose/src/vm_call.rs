@@ -16,10 +16,17 @@
 //! arguments. The token and the worker's variables never reach the process's arguments, nor a
 //! function of the same id in another namespace.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::{OsStr, OsString},
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
 
 use iii_sandbox_contract::{SandboxBuildRequest, SandboxStartRequest, WorkerMount, WorkerSource};
 use serde_json::{Map, Value};
+
+use crate::fx::clients;
 
 /// The scoped `worker::*` token of the container's own VM.
 pub const TOKEN_ENV: &str = "III_SANDBOX_TOKEN";
@@ -63,8 +70,60 @@ pub const CALL_NAMESPACE: &str = "default";
 pub const BUILD_INPUT_CHANGED: &str = "BUILD_INPUT_CHANGED";
 /// The project's generated client libraries, beside the compose file.
 pub const WORKER_CLIENTS_DIR: &str = "worker-clients";
-/// Where every VM of the project sees [`WORKER_CLIENTS_DIR`], read-only.
+/// Where the VM of a worker in `workers/<w>`, or deeper, sees [`WORKER_CLIENTS_DIR`], read-only.
 pub const WORKER_CLIENTS_GUEST_PATH: &str = "/worker-clients";
+/// The folder of the worker in its VM at run time: a copy of its folder on the host.
+pub const WORKSPACE: &str = "/workspace";
+
+/// The names that a run's copy of a `path://` worker folder at [`WORKSPACE`], and its sync,
+/// leave out at any depth, as `sandbox-libkrun` copies: `IGNORED_DIR_NAMES` of its source
+/// watcher. `.iii`, in any ASCII case, too. Read by [`copy_leaves_out`] only.
+const COPY_LEAVES_OUT: [&str; 31] = [
+    "node_modules",
+    ".pnpm-store",
+    ".parcel-cache",
+    ".turbo",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    "dist",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    "vendor",
+    ".bundle",
+    ".gradle",
+    ".m2",
+    ".nuget",
+    "_build",
+    ".cache",
+    ".git",
+    ".svn",
+    ".hg",
+    ".idea",
+    ".vscode",
+    ".DS_Store",
+    ".build",
+    ".workers",
+];
+/// The names that the copy leaves out as a folder (not a link) at the root of the worker
+/// folder only: `ROOT_IGNORED_DIR_NAMES` of the adapter.
+const COPY_LEAVES_OUT_AT_ROOT: [&str; 5] = ["build", "out", "obj", "coverage", "deps"];
+
+/// Whether the copy at [`WORKSPACE`] leaves out the entry `name`. `root_folder`: the entry is a
+/// folder, not a link, at the root of the worker folder.
+fn copy_leaves_out(name: &OsStr, root_folder: bool) -> bool {
+    name.as_encoded_bytes().eq_ignore_ascii_case(b".iii")
+        || name.to_str().is_some_and(|name| {
+            COPY_LEAVES_OUT.contains(&name)
+                || (root_folder && COPY_LEAVES_OUT_AT_ROOT.contains(&name))
+        })
+}
 
 const URL_ENV: &str = "III_URL";
 const WORKER_NAME_ENV: &str = "III_WORKER_NAME";
@@ -184,25 +243,178 @@ fn worker_source(vars: &BTreeMap<String, String>) -> Result<WorkerSource, String
     })
 }
 
-/// What the VM mounts: `<project>/worker-clients` at `/worker-clients`, read-only, when the folder
-/// exists, so `../../worker-clients` from the worker reads the same files on the host and from
-/// `/workspace`. No folder: no mount, and no field, which an adapter older than contract 1.6
-/// accepts.
-fn mounts(vars: &BTreeMap<String, String>) -> Vec<WorkerMount> {
-    let Some(project) =
-        present(vars, BUILD_COMPOSE_FILE_ENV).and_then(|file| Path::new(file).parent())
-    else {
-        return Vec::new();
-    };
-    let clients = project.join(WORKER_CLIENTS_DIR);
-    if !clients.is_dir() {
-        return Vec::new();
+/// What the VM of worker `name` mounts, from the variables `vars` that
+/// `sandbox::layer_own_vm_env` lays: [`library_mounts`] of its worker folder, or of its
+/// package's. Compose reads it before a build and a start, and `iii call` again.
+pub(crate) fn mounts(
+    vars: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<Vec<WorkerMount>, String> {
+    let project = present(vars, BUILD_COMPOSE_FILE_ENV).and_then(|file| Path::new(file).parent());
+    let worker = present(vars, WORKER_DIR_ENV).or_else(|| present(vars, PACKAGE_DIR_ENV));
+    match (project, worker) {
+        (Some(project), Some(worker)) => library_mounts(project, Path::new(worker), name),
+        _ => Ok(Vec::new()),
     }
-    vec![WorkerMount {
-        host_path: clients.to_string_lossy().into_owned(),
-        guest_path: WORKER_CLIENTS_GUEST_PATH.to_string(),
+}
+
+/// The mounts of the project's library `<project>/worker-clients` for the VM of worker `name`,
+/// whose folder `worker` the VM has at `/workspace`. The places are the ones of a VM of
+/// `fx::check` (`fx::clients`), from `/workspace`, so the path that `fx::generate` prints, and
+/// the path that npm saves, read the library on the host and in the VM:
+///
+/// - The library at [`clients::place_in`]: `/worker-clients` for a worker in `workers/<w>` or
+///   deeper, the same relative path for a worker out of the compose folder. In `/workspace` (a
+///   worker in the compose folder), no mount: the copy of the worker folder has
+///   `worker-clients`, which must then read in it ([`in_copy`]). A mount may not be there.
+/// - For an npm worker with a linked `worker-clients`, the library at the place of the link's
+///   target too ([`clients::alias_in`]), with the same refusals as in a check; in `/workspace`,
+///   no mount: the target must read in the copy too.
+///
+/// Each mount is read-only, of the canonical folder, and passes the contract's own checks. No
+/// folder: no mount, and no field, which an adapter older than contract 1.6 accepts. An error
+/// says why the VM cannot have the library, and what to do.
+pub(crate) fn library_mounts(
+    project: &Path,
+    worker: &Path,
+    name: &str,
+) -> Result<Vec<WorkerMount>, String> {
+    let Some(library) = clients::library_at(project) else {
+        return Ok(Vec::new());
+    };
+    let worker = std::fs::canonicalize(worker).unwrap_or_else(|_| worker.to_path_buf());
+    let mount = |guest_path: String| WorkerMount {
+        host_path: library.folder.to_string_lossy().into_owned(),
+        guest_path,
         read_only: true,
-    }]
+    };
+    let clients_path = library.base.join(WORKER_CLIENTS_DIR);
+    // A place in `/workspace` must read in the copy of the worker folder.
+    let read_in_copy = |path: &Path| match in_copy(&worker, path) {
+        Ok(()) => Ok(()),
+        Err(Gap::LeftOut(entry)) => Err(format!(
+            "the library of the project reads through `{}` of the folder of `{name}`, which its \
+             copy at {WORKSPACE} leaves out, as it leaves out each dependency, cache and \
+             build-output folder (such as `node_modules`, `target` and `dist`). Put the library \
+             in a folder that the copy keeps, such as `shared/`.",
+            entry.display()
+        )),
+        Err(Gap::Link) => {
+            let link = std::fs::read_link(&clients_path).map_or_else(
+                |_| "a folder".to_string(),
+                |to| format!("`{}`", to.display()),
+            );
+            Err(format!(
+                "`worker-clients` links to {link}, which the copy of the folder of `{name}` at \
+                 {WORKSPACE} does not have: each link on the way must be relative and stay in \
+                 that folder. Make `worker-clients` a real folder, or a relative link to a folder \
+                 in the compose folder."
+            ))
+        }
+    };
+    let mut mounts = Vec::new();
+    let place = clients::place_in(WORKSPACE, &library, &worker);
+    if Path::new(&place).starts_with(WORKSPACE) {
+        read_in_copy(&clients_path)?;
+    } else {
+        mounts.push(mount(place));
+    }
+    let language = worker_language(&worker);
+    let alias = clients::alias_in(WORKSPACE, &library, name, &worker, language.as_deref())
+        .map_err(|error| error.to_string())?;
+    if let Some(alias) = alias {
+        if Path::new(&alias.place).starts_with(WORKSPACE) {
+            read_in_copy(&library.folder)?;
+        } else {
+            mounts.push(mount(alias.place));
+        }
+    }
+    iii_sandbox_contract::validate_mounts(&mounts).map_err(|why| {
+        format!(
+            "the VM of `{name}` cannot have the library of the project: {why}. Put the worker \
+             folder in the compose folder, where its VM has the library at \
+             {WORKER_CLIENTS_GUEST_PATH}."
+        )
+    })?;
+    Ok(mounts)
+}
+
+/// The language of the worker in `folder`: `language` of its `iii.worker.yaml`, else
+/// `runtime.kind`.
+fn worker_language(folder: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(folder.join("iii.worker.yaml")).ok()?;
+    let manifest: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+    let language = manifest
+        .get("language")
+        .or_else(|| manifest.get("runtime")?.get("kind"))?;
+    language.as_str().map(str::to_string)
+}
+
+/// Why a path does not read as a folder in the copy at [`WORKSPACE`].
+#[derive(Debug)]
+enum Gap {
+    /// A link on the way is absolute or leaves the folder, or the path is no folder.
+    Link,
+    /// The copy leaves out this entry on the way, a path in the folder ([`copy_leaves_out`]).
+    LeftOut(PathBuf),
+}
+
+/// Whether `path` reads as a folder in the copy of the folder `root` at [`WORKSPACE`]: the copy
+/// keeps the links as they are, so each link on the way is relative and stays in `root`, and it
+/// leaves out the entries of [`copy_leaves_out`]. `root` is canonical.
+fn in_copy(root: &Path, path: &Path) -> Result<(), Gap> {
+    enum Part {
+        Up,
+        Name(OsString),
+    }
+    let parts = |path: &Path| -> VecDeque<Part> {
+        path.components()
+            .filter_map(|part| match part {
+                Component::ParentDir => Some(Part::Up),
+                Component::Normal(name) => Some(Part::Name(name.to_os_string())),
+                _ => None,
+            })
+            .collect()
+    };
+    let Ok(rest) = path.strip_prefix(root) else {
+        return Err(Gap::Link);
+    };
+    let mut todo = parts(rest);
+    let mut at: PathBuf = root.to_path_buf();
+    let mut links = 0;
+    while let Some(part) = todo.pop_front() {
+        match part {
+            Part::Up if at == root => return Err(Gap::Link),
+            Part::Up => {
+                at.pop();
+            }
+            Part::Name(name) => {
+                let next = at.join(&name);
+                let Ok(meta) = std::fs::symlink_metadata(&next) else {
+                    return Err(Gap::Link);
+                };
+                if copy_leaves_out(&name, at == root && meta.is_dir()) {
+                    let entry = next.strip_prefix(root).unwrap_or(&next);
+                    return Err(Gap::LeftOut(entry.to_path_buf()));
+                }
+                if !meta.file_type().is_symlink() {
+                    at = next;
+                    continue;
+                }
+                links += 1;
+                let Ok(target) = std::fs::read_link(&next) else {
+                    return Err(Gap::Link);
+                };
+                if links > 40 || target.has_root() {
+                    return Err(Gap::Link);
+                }
+                for part in parts(&target).into_iter().rev() {
+                    todo.push_front(part);
+                }
+            }
+        }
+    }
+    if at.is_dir() { Ok(()) } else { Err(Gap::Link) }
 }
 
 /// The image the container's last build wrote, as its `build.json` records it; `None` without
@@ -226,7 +438,7 @@ pub(crate) fn call_defaults(vars: &BTreeMap<String, String>) -> Result<Value, St
     let build_dir = required(vars, BUILD_DIR_ENV)?;
     let source = worker_source(vars)?;
     let env = worker_env(vars);
-    let mounts = mounts(vars);
+    let mounts = mounts(vars, present(vars, WORKER_NAME_ENV).unwrap_or_default())?;
     let stop_grace =
         millis(vars, STOP_TIMEOUT_ENV)?.map_or(DEFAULT_STOP_GRACE, Duration::from_millis) * 9 / 10;
 
@@ -409,14 +621,21 @@ mod tests {
         assert_eq!(start["stop_grace_ms"], 9000);
     }
 
-    /// The variables of container `api` of the project in `project`, built once.
+    /// The variables of container `api` of the project in `project`, built once, with its worker
+    /// folder in `workers/api`.
     fn project_vars(project: &Path) -> BTreeMap<String, String> {
         let build_dir = project.join(".iii/build/api");
         record_build(&build_dir);
+        let worker = project.join("workers/api");
+        std::fs::create_dir_all(&worker).unwrap();
         let mut vars = compose_vars();
         vars.insert(
             BUILD_DIR_ENV.to_string(),
             build_dir.to_string_lossy().into_owned(),
+        );
+        vars.insert(
+            WORKER_DIR_ENV.to_string(),
+            worker.to_string_lossy().into_owned(),
         );
         vars.insert(
             BUILD_COMPOSE_FILE_ENV.to_string(),
@@ -433,7 +652,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(project.path().join("worker-clients/javascript")).unwrap();
         let defaults = call_defaults(&project_vars(project.path())).unwrap();
-        let clients = project.path().join("worker-clients");
+        let clients = std::fs::canonicalize(project.path().join("worker-clients")).unwrap();
         let expected = serde_json::json!([{
             "host_path": clients.to_string_lossy(),
             "guest_path": "/worker-clients",
@@ -444,6 +663,27 @@ mod tests {
         let mounts: Vec<WorkerMount> =
             serde_json::from_value(defaults["sandbox::start"]["mounts"].clone()).unwrap();
         assert_eq!(iii_sandbox_contract::validate_mounts(&mounts), Ok(()));
+    }
+
+    /// A package's VM has the library by its folder, `.iii/workers/<container>`.
+    #[test]
+    fn a_package_has_the_library_at_worker_clients() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("worker-clients/javascript")).unwrap();
+        let package = project.path().join(".iii/workers/api");
+        std::fs::create_dir_all(&package).unwrap();
+        let mut vars = project_vars(project.path());
+        vars.remove(WORKER_DIR_ENV);
+        vars.insert(
+            PACKAGE_DIR_ENV.to_string(),
+            package.to_string_lossy().into_owned(),
+        );
+        vars.insert(PACKAGE_NAME_ENV.to_string(), "api".to_string());
+        let defaults = call_defaults(&vars).unwrap();
+        assert_eq!(
+            defaults["sandbox::build"]["mounts"][0]["guest_path"],
+            "/worker-clients"
+        );
     }
 
     /// No folder, no field: an adapter older than contract 1.6 gets the request it always got.
@@ -469,6 +709,259 @@ mod tests {
         // Nor without the compose file's path.
         let defaults = call_defaults(&compose_vars()).unwrap();
         assert!(defaults["sandbox::build"].get("mounts").is_none());
+    }
+
+    /// A project in a new folder of `top`: `worker-clients`, a link to `target` or a folder,
+    /// with `javascript/`, and the worker folders `workers/web` (npm) and `workers/py`.
+    #[cfg(unix)]
+    fn library_project(top: &Path, target: Option<&str>) -> PathBuf {
+        let project = top.join("p");
+        for (worker, language) in [("workers/web", "typescript"), ("workers/py", "python")] {
+            std::fs::create_dir_all(project.join(worker)).unwrap();
+            std::fs::write(
+                project.join(worker).join("iii.worker.yaml"),
+                format!("language: {language}\n"),
+            )
+            .unwrap();
+        }
+        let clients = project.join("worker-clients");
+        match target {
+            Some(target) => {
+                let folder = clients.parent().unwrap().join(target).join("javascript");
+                std::fs::create_dir_all(folder).unwrap();
+                std::os::unix::fs::symlink(target, &clients).unwrap();
+            }
+            None => std::fs::create_dir_all(clients.join("javascript")).unwrap(),
+        }
+        std::fs::canonicalize(project).unwrap()
+    }
+
+    /// The guest paths of the library mounts of worker `name` in `worker`.
+    fn places(project: &Path, worker: &Path, name: &str) -> Result<Vec<String>, String> {
+        let mounts = library_mounts(project, worker, name)?;
+        Ok(mounts.into_iter().map(|mount| mount.guest_path).collect())
+    }
+
+    /// Gap (a): npm saves the target of a link. An npm worker's VM has the library there too, a
+    /// second read-only mount of the same folder; a worker of another language does not.
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_worker_has_a_linked_library_at_its_target_too() {
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), Some("shared/clients"));
+        let web = project.join("workers/web");
+        let mounts = library_mounts(&project, &web, "web").unwrap();
+        let folder = project
+            .join("shared/clients")
+            .to_string_lossy()
+            .into_owned();
+        let mount = |guest: &str| WorkerMount {
+            host_path: folder.clone(),
+            guest_path: guest.to_string(),
+            read_only: true,
+        };
+        assert_eq!(mounts, [mount("/worker-clients"), mount("/shared/clients")]);
+        assert_eq!(iii_sandbox_contract::validate_mounts(&mounts), Ok(()));
+        assert_eq!(
+            places(&project, &project.join("workers/py"), "py").unwrap(),
+            ["/worker-clients"]
+        );
+        // `runtime.kind` names the language when `language` does not.
+        std::fs::write(web.join("iii.worker.yaml"), "runtime: {kind: javascript}\n").unwrap();
+        assert_eq!(
+            places(&project, &web, "web").unwrap(),
+            ["/worker-clients", "/shared/clients"]
+        );
+    }
+
+    /// Gap (a), the refusals of a check: a target in the place of the library, or in a folder of
+    /// the system.
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_worker_with_no_free_place_for_the_target_is_refused() {
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), Some("../worker-clients/team"));
+        let error = places(&project, &project.join("workers/web"), "web").unwrap_err();
+        assert!(
+            error.contains(
+                "needs the library at /worker-clients/team too, but /worker-clients/team is in \
+                 /worker-clients, where the VM has the library"
+            ),
+            "{error}"
+        );
+        // Python saves the path through the link: no second place.
+        assert_eq!(
+            places(&project, &project.join("workers/py"), "py").unwrap(),
+            ["/worker-clients"]
+        );
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), Some("lib"));
+        let error = places(&project, &project.join("workers/web"), "web").unwrap_err();
+        assert!(
+            error.contains("but /lib is a folder of the system"),
+            "{error}"
+        );
+    }
+
+    /// Gap (b): a worker out of the compose folder has the library at the place that its path to
+    /// `worker-clients` gives, not at `/worker-clients`.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_out_of_the_compose_folder_has_the_library_at_its_path() {
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), None);
+        let outside = project.parent().unwrap().join("w");
+        std::fs::create_dir_all(&outside).unwrap();
+        // `../p/worker-clients` from `/workspace`.
+        assert_eq!(
+            places(&project, &outside, "w").unwrap(),
+            ["/p/worker-clients"]
+        );
+        let deeper = project.parent().unwrap().join("a/b/w");
+        std::fs::create_dir_all(&deeper).unwrap();
+        assert_eq!(
+            places(&project, &deeper, "w").unwrap(),
+            ["/p/worker-clients"]
+        );
+    }
+
+    /// Gap (b): a place in a folder of the system is no mount. The contract's check refuses it
+    /// before the adapter does, and the error says what to do.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_place_in_a_folder_of_the_system_is_refused_before_the_adapter() {
+        let top = tempfile::tempdir_in("/tmp").unwrap();
+        let project = library_project(top.path(), None);
+        // From a folder out of `/tmp`, the path to the library goes through `/tmp`.
+        let error = places(&project, Path::new("/nowhere/w"), "w").unwrap_err();
+        assert!(
+            error.starts_with("the VM of `w` cannot have the library of the project: mounts[0]"),
+            "{error}"
+        );
+        assert!(
+            error.ends_with(
+                "Put the worker folder in the compose folder, where its VM has the library at \
+                 /worker-clients."
+            ),
+            "{error}"
+        );
+    }
+
+    /// Gap (c): the VM of a worker in the compose folder has `worker-clients` in its copy of the
+    /// folder, at `/workspace/worker-clients`, where no mount may go. It reads there when it is
+    /// a folder, or relative links that stay in the folder; else the start fails and says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_in_the_compose_folder_reads_the_library_in_its_copy() {
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), None);
+        std::fs::write(project.join("iii.worker.yaml"), "language: javascript\n").unwrap();
+        assert_eq!(
+            places(&project, &project, "root").unwrap(),
+            Vec::<String>::new()
+        );
+
+        // A relative link in the folder: the copy has it, and the target too.
+        std::fs::rename(project.join("worker-clients"), project.join("clients")).unwrap();
+        std::os::unix::fs::symlink("clients", project.join("worker-clients")).unwrap();
+        assert_eq!(
+            places(&project, &project, "root").unwrap(),
+            Vec::<String>::new()
+        );
+        // Through a second link, also relative.
+        std::fs::rename(project.join("clients"), project.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", project.join("clients")).unwrap();
+        assert_eq!(
+            places(&project, &project, "root").unwrap(),
+            Vec::<String>::new()
+        );
+
+        // An absolute link on the way: broken in the copy, though its target is in the folder,
+        // and though its path, read from the folder, is a folder there too.
+        std::fs::remove_file(project.join("clients")).unwrap();
+        std::os::unix::fs::symlink(project.join("real"), project.join("clients")).unwrap();
+        let mirror = project.join(project.join("real").strip_prefix("/").unwrap());
+        std::fs::create_dir_all(mirror).unwrap();
+        let error = places(&project, &project, "root").unwrap_err();
+        assert_eq!(
+            error,
+            "`worker-clients` links to `clients`, which the copy of the folder of `root` at \
+             /workspace does not have: each link on the way must be relative and stay in that \
+             folder. Make `worker-clients` a real folder, or a relative link to a folder in the \
+             compose folder."
+        );
+        // A relative link out of the folder.
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), Some("../outside"));
+        let error = places(&project, &project, "root").unwrap_err();
+        assert!(error.starts_with("`worker-clients` links to `../outside`, which the copy"));
+    }
+
+    /// A place in `/workspace` must read in the copy, which leaves out what the adapter's copy
+    /// leaves out ([`copy_leaves_out`]). A library in such a folder is refused before the build,
+    /// for a worker in the compose folder and for the target of an npm worker's link. A folder
+    /// that the copy keeps passes.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_in_a_folder_that_the_copy_leaves_out_is_refused() {
+        let root = |target: &str| {
+            let top = tempfile::tempdir().unwrap();
+            let project = library_project(top.path(), Some(target));
+            std::fs::write(project.join("iii.worker.yaml"), "language: javascript\n").unwrap();
+            places(&project, &project, "root")
+        };
+        for (target, entry) in [
+            ("target/clients", "target"),
+            ("shared/node_modules/clients", "shared/node_modules"),
+            ("build/clients", "build"),
+            (".III/clients", ".III"),
+        ] {
+            let error = root(target).unwrap_err();
+            assert!(
+                error.starts_with(&format!(
+                    "the library of the project reads through `{entry}` of the folder of `root`, \
+                     which its copy at /workspace leaves out"
+                )),
+                "{target}: {error}"
+            );
+        }
+        // `build` below the root is source: the copy keeps it.
+        for target in ["shared/clients", "shared/build/clients"] {
+            assert_eq!(root(target).unwrap(), Vec::<String>::new(), "{target}");
+        }
+        // A link named `build` at the root is no folder: the copy keeps it, and it reads.
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), Some("build"));
+        std::fs::rename(project.join("build"), project.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", project.join("build")).unwrap();
+        std::fs::write(project.join("iii.worker.yaml"), "language: javascript\n").unwrap();
+        assert_eq!(
+            places(&project, &project, "root").unwrap(),
+            Vec::<String>::new()
+        );
+
+        // npm saves `target/clients` of `workers/web`, which its copy leaves out. The library
+        // at `/worker-clients` is a mount, which reads.
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), Some("workers/web/target/clients"));
+        let error = places(&project, &project.join("workers/web"), "web").unwrap_err();
+        assert!(
+            error.starts_with(
+                "the library of the project reads through `target` of the folder of `web`"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            places(&project, &project.join("workers/py"), "py").unwrap(),
+            ["/worker-clients"]
+        );
+        // In `shared/` of `workers/web`, the copy has the target: no second mount.
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), Some("workers/web/shared/clients"));
+        assert_eq!(
+            places(&project, &project.join("workers/web"), "web").unwrap(),
+            ["/worker-clients"]
+        );
     }
 
     #[test]

@@ -61,10 +61,7 @@ pub struct Worker {
 /// in the `path://` folder of a container, or in `.iii/workers/<container>/`
 /// for a package. A file that does not read is left out.
 pub fn library_of(compose: &ComposeFile) -> Option<Library> {
-    let folder = compose.base_dir.join(WORKER_CLIENTS_DIR);
-    if !folder.is_dir() {
-        return None;
-    }
+    let mut library = library_at(&compose.base_dir)?;
     let mut workers = Vec::new();
     for (name, container) in &compose.containers {
         let file =
@@ -87,10 +84,21 @@ pub fn library_of(compose: &ComposeFile) -> Option<Library> {
             value,
         });
     }
+    library.workers = workers;
+    Some(library)
+}
+
+/// The library beside the compose folder `base`, with no interfaces: the
+/// folders only. None when there is no folder `worker-clients`.
+pub fn library_at(base: &Path) -> Option<Library> {
+    let folder = base.join(WORKER_CLIENTS_DIR);
+    if !folder.is_dir() {
+        return None;
+    }
     Some(Library {
-        base: fs::canonicalize(&compose.base_dir).unwrap_or_else(|_| compose.base_dir.clone()),
+        base: fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf()),
         folder: fs::canonicalize(&folder).unwrap_or(folder),
-        workers,
+        workers: Vec::new(),
     })
 }
 
@@ -205,8 +213,8 @@ pub fn stale(library: &Library, target: &str, called: &BTreeSet<&str>) -> Vec<St
 /// worker refers to the library: by the name `worker-clients`, a folder or a
 /// link, not by the folder that a link goes to. `worker` and `base` are
 /// canonical. The install line of `fx::generate` and the place of the library
-/// in a VM of the check ([`guest_place`]) both come from it: the host, the Go
-/// build copy and the VM read the same path.
+/// in a VM ([`place_in`]) both come from it: the host, the Go build copy, a VM
+/// of the check and a VM at run time read the same path.
 pub fn library_path(worker: &Path, base: &Path, sub: &str) -> String {
     let mut place = base.join(WORKER_CLIENTS_DIR);
     if !sub.is_empty() {
@@ -215,25 +223,35 @@ pub fn library_path(worker: &Path, base: &Path, sub: &str) -> String {
     relative(worker, &place)
 }
 
-/// Where the VM of a worker has the library: the [`library_path`] of the
-/// worker folder, from `/work` ([`guest_path`]). So a worker in
-/// `workers/<w>` or deeper has `/worker-clients`, and a worker in the compose
-/// folder `/work/worker-clients`. With no relative path (another drive):
-/// `/worker-clients`.
-pub fn guest_place(library: &Library, worker: &Path) -> String {
-    guest_path(&library_path(worker, &library.base, ""))
+/// Where a VM has the library: the [`library_path`] of the worker folder,
+/// from `home`, the folder of the worker in the VM ([`guest_path_in`]). So a
+/// worker in `workers/<w>` or deeper has `/worker-clients`, and a worker in
+/// the compose folder `<home>/worker-clients`. With no relative path (another
+/// drive): `/worker-clients`.
+pub fn place_in(home: &str, library: &Library, worker: &Path) -> String {
+    guest_path_in(home, &library_path(worker, &library.base, ""))
         .unwrap_or_else(|| WORKER_CLIENTS_GUEST_PATH.to_string())
 }
 
-/// The second place of a linked library in the VM of a worker: the folder
-/// that `worker-clients` links to, by the same rule. npm saves that folder (it
+/// [`place_in`] for a VM of the check: from `/work`.
+pub fn guest_place(library: &Library, worker: &Path) -> String {
+    place_in(WORK, library, worker)
+}
+
+/// The second place of a linked library in a VM: the folder that
+/// `worker-clients` links to, by the same rule. npm saves that folder (it
 /// resolves links) in `package.json` and `package-lock.json`, whatever path
-/// its install names. A link there goes to [`guest_place`]: one read-only
-/// copy. None for a folder, or when it is the place of the library: the copy
-/// is there.
+/// its install names. None for a folder, or when it is the place of the
+/// library: the copy is there.
+pub fn alias_place_in(home: &str, library: &Library, worker: &Path) -> Option<String> {
+    let alias = guest_path_in(home, &relative(worker, &library.folder))?;
+    (alias != place_in(home, library, worker)).then_some(alias)
+}
+
+/// [`alias_place_in`] for a VM of the check: a link there goes to
+/// [`guest_place`], the one read-only copy.
 pub fn guest_alias(library: &Library, worker: &Path) -> Option<String> {
-    let alias = guest_path(&relative(worker, &library.folder))?;
-    (alias != guest_place(library, worker)).then_some(alias)
+    alias_place_in(WORK, library, worker)
 }
 
 /// The worker languages whose install is npm, as the JavaScript writer
@@ -261,10 +279,11 @@ impl Alias {
     }
 }
 
-/// The alias of the VM of a worker in `language` ([`guest_alias`]): only for
-/// npm. An error when the VM has no free place for it ([`not_free`]): the
-/// check finds it before it builds or starts a VM.
-pub fn alias_of(
+/// The alias of a VM of a worker in `language`, with the worker folder at
+/// `home` in the VM ([`alias_place_in`]): only for npm. An error when the VM
+/// has no free place for it ([`not_free`]), found before any build or VM.
+pub fn alias_in(
+    home: &str,
     library: &Library,
     name: &str,
     worker: &Path,
@@ -273,27 +292,38 @@ pub fn alias_of(
     if !language.is_some_and(|language| NPM_LANGUAGES.contains(&language)) {
         return Ok(None);
     }
-    let Some(place) = guest_alias(library, worker) else {
+    let Some(place) = alias_place_in(home, library, worker) else {
         return Ok(None);
     };
     let alias = Alias {
         place,
         target: relative(&library.base, &library.folder),
     };
-    match not_free(&alias.place, &guest_place(library, worker)) {
+    match not_free(home, &alias.place, &place_in(home, library, worker)) {
         Some(why) => Err(alias.refused(name, &why)),
         None => Ok(Some(alias)),
     }
 }
 
+/// [`alias_in`] for a VM of the check: from `/work`.
+pub fn alias_of(
+    library: &Library,
+    name: &str,
+    worker: &Path,
+    language: Option<&str>,
+) -> Result<Option<Alias>, FxError> {
+    alias_in(WORK, library, name, worker, language)
+}
+
 /// Why a VM has no free place at `alias` for a link to the library at
 /// `place`. A VM has one worker, so these are all its places: the library
-/// (the alias is in it, or contains it), the worker folder `/work`, and the
-/// folders of the system
-/// ([`RESERVED_GUEST_PATHS`] of the sandbox contract, which hold the state of
-/// the check too). A place in `/work` is free: the files of the library stay
-/// out of the upload of the worker. None for a free place.
-fn not_free(alias: &str, place: &str) -> Option<String> {
+/// (the alias is in it, or contains it), the worker folder `home`, and the
+/// folders of the system ([`RESERVED_GUEST_PATHS`] of the sandbox contract,
+/// which hold the state of the check too). A place in `home` is free: it is
+/// the folder of the target in the files of the worker, which a VM of the
+/// check leaves out (the library gives them) and a VM at run time copies.
+/// None for a free place.
+fn not_free(home: &str, alias: &str, place: &str) -> Option<String> {
     let at = Path::new(alias);
     if at.starts_with(place) {
         return Some(format!(
@@ -305,9 +335,12 @@ fn not_free(alias: &str, place: &str) -> Option<String> {
             "{alias} contains {place}, where the VM has the library"
         ));
     }
-    // Only `/` contains `/work`, and it contains `place` too.
-    if alias == WORK {
-        return Some(format!("{WORK} is the folder of the worker"));
+    // Only `/` contains `home`, and it contains `place` too.
+    if alias == home {
+        return Some(format!("{home} is the folder of the worker"));
+    }
+    if at.starts_with(home) {
+        return None;
     }
     let system = RESERVED_GUEST_PATHS
         .iter()
@@ -319,13 +352,20 @@ fn not_free(alias: &str, place: &str) -> Option<String> {
     })
 }
 
-/// A path relative to the worker as a shell in the VM reads it from `/work`:
-/// `..` at `/` stays at `/`. None for a path with a root (another drive).
+/// A path relative to the worker as a shell in a VM of the check reads it
+/// from `/work` ([`guest_path_in`]).
 pub fn guest_path(path: &str) -> Option<String> {
+    guest_path_in(WORK, path)
+}
+
+/// A path relative to the worker as a shell in the VM reads it from `home`,
+/// the folder of the worker there: `..` at `/` stays at `/`. None for a path
+/// with a root (another drive).
+pub fn guest_path_in(home: &str, path: &str) -> Option<String> {
     if Path::new(path).is_absolute() || Path::new(path).has_root() {
         return None;
     }
-    let mut parts: Vec<&str> = WORK.split('/').filter(|part| !part.is_empty()).collect();
+    let mut parts: Vec<&str> = home.split('/').filter(|part| !part.is_empty()).collect();
     for part in path.split('/') {
         match part {
             "" | "." => {}
