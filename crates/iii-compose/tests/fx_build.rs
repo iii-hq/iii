@@ -294,6 +294,38 @@ async fn a_rust_worker_with_a_build_target_is_found_where_cargo_puts_it() {
     }
 }
 
+/// The Mac build (`cargo-zigbuild`, `zig cc`) for the arch of this host: on
+/// Linux too, with `cargo-zigbuild` and `zig` in PATH. rustc gives the linker
+/// `-u __llvm_profile_runtime`, and zig cc reads the symbol as a file.
+#[tokio::test]
+#[ignore = "needs cargo-zigbuild, zig and the llvm-tools of rustup"]
+async fn a_rust_worker_builds_with_coverage_through_zig() {
+    let dir = temp();
+    let folder = rust_fixture(dir.path());
+    let check = dir.path().join("check");
+    let host = Host {
+        guest: guest(),
+        toolchain: iii_compose::fx::build::Toolchain::Zig,
+    };
+    let built = build(host, &request("hello", &folder, "rust", true), &check)
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{}", e.tail));
+    let binary = assert_program(&built);
+    assert!(has_coverage_map(&binary));
+    let run = dir.path().join("run");
+    let output = run_here(
+        &binary,
+        &[
+            ("III_FX_COVERAGE_PIDS", &run.join("pids")),
+            ("LLVM_PROFILE_FILE", &run.join("worker.profraw")),
+        ],
+    );
+    if let Some(output) = output {
+        assert_eq!(output, "hello\n");
+        assert!(run.join("worker.profraw").is_file());
+    }
+}
+
 /// The Rust target of the VM when the host builds with its own tools (Linux).
 fn native_triple() -> Option<&'static str> {
     let host = Host::current().ok()?;

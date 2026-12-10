@@ -24,6 +24,7 @@
 //!
 //! ```text
 //!  <temp>/build/<name>/            coverage.c, coverage.o, rustc-coverage, the Go binary
+//!                                  Mac: rustc-cross, cross-linker (the link through zig cc)
 //!                      target/     CARGO_TARGET_DIR
 //!                      profiles/   LLVM_PROFILE_FILE of the instrumented build scripts
 //!                      src/        the copy of the Go source, with no library
@@ -1274,11 +1275,22 @@ mod tests {
                     cwd: PathBuf::from("/w/state"),
                     env: env(&[
                         ("CARGO_TARGET_DIR", "/t/build/state/target"),
-                        ("RUSTC_WORKSPACE_WRAPPER", "/t/build/state/rustc-coverage"),
+                        ("RUSTC_WORKSPACE_WRAPPER", "/t/build/state/rustc-cross"),
                         ("LLVM_PROFILE_FILE", "/t/build/state/profiles/%p.profraw"),
                     ]),
                     stdout: Some(PathBuf::from("/t/build/state/cargo-messages.json")),
                 },
+            ]
+        );
+        // The link goes through `cross-linker`: zig cc reads rustc's
+        // `-u __llvm_profile_runtime` as a file.
+        assert_eq!(
+            file_names(&plan),
+            [
+                (PathBuf::from("/t/build/state"), "coverage.c"),
+                (PathBuf::from("/t/build/state"), "rustc-coverage"),
+                (PathBuf::from("/t/build/state"), "rustc-cross"),
+                (PathBuf::from("/t/build/state"), "cross-linker")
             ]
         );
         assert_eq!(

@@ -74,6 +74,7 @@ impl GoBuild {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustBuild {
     /// Go into the build folder: `coverage.c`, and the wrapper `rustc-coverage`.
+    /// A [`Cross`] build adds `rustc-cross` (its wrapper) and `cross-linker`.
     pub files: Vec<BuildFile>,
     /// Compiles `coverage.o`, before the build.
     pub compile: Vec<String>,
@@ -176,26 +177,43 @@ pub fn build_additions_for(
                 ]
                 .map(str::to_string),
             );
-            Some(BuildAdditions::Rust(RustBuild {
-                files: vec![
+            let mut files = vec![
+                BuildFile {
+                    name: "coverage.c",
+                    content: shims::RUST_COVERAGE_C,
+                    executable: false,
+                },
+                BuildFile {
+                    name: "rustc-coverage",
+                    content: shims::RUSTC_COVERAGE_WRAPPER,
+                    executable: true,
+                },
+            ];
+            let mut wrapper = "rustc-coverage";
+            if cross.is_some() {
+                // rustc gives the linker `-u __llvm_profile_runtime` as two args,
+                // and zig cc reads the symbol as a file. rustc reads a linker
+                // flavor from some names (`ld`, `link`, `*-ld`): not from these.
+                files.extend([
                     BuildFile {
-                        name: "coverage.c",
-                        content: shims::RUST_COVERAGE_C,
-                        executable: false,
-                    },
-                    BuildFile {
-                        name: "rustc-coverage",
-                        content: shims::RUSTC_COVERAGE_WRAPPER,
+                        name: "rustc-cross",
+                        content: shims::RUSTC_CROSS_WRAPPER,
                         executable: true,
                     },
-                ],
+                    BuildFile {
+                        name: "cross-linker",
+                        content: shims::CROSS_LINKER,
+                        executable: true,
+                    },
+                ]);
+                wrapper = "rustc-cross";
+            }
+            Some(BuildAdditions::Rust(RustBuild {
+                files,
                 compile,
                 env: vec![
                     ("CARGO_TARGET_DIR".to_string(), target.display().to_string()),
-                    (
-                        "RUSTC_WORKSPACE_WRAPPER".to_string(),
-                        path("rustc-coverage"),
-                    ),
+                    ("RUSTC_WORKSPACE_WRAPPER".to_string(), path(wrapper)),
                 ],
                 bin: bin.to_string(),
                 rustc_args: vec!["-C".to_string(), format!("link-arg={}", path("coverage.o"))],
@@ -385,12 +403,177 @@ mod tests {
             rust.binary,
             Path::new("/run/build/orders/target/aarch64-unknown-linux-gnu/release/orders")
         );
-        // The same files and env as a host build.
+        // The files of a host build, and the two of the link: rustc runs
+        // through `rustc-cross`.
         let Some(BuildAdditions::Rust(host)) = build_additions(Tool::Llvm, build, "orders") else {
             panic!("no Rust additions");
         };
-        assert_eq!((rust.files, rust.env), (host.files, host.env));
+        let names: Vec<_> = rust.files.iter().map(|f| (f.name, f.executable)).collect();
+        assert_eq!(
+            names,
+            [
+                ("coverage.c", false),
+                ("rustc-coverage", true),
+                ("rustc-cross", true),
+                ("cross-linker", true)
+            ]
+        );
+        assert_eq!(rust.files[..2], host.files[..]);
+        assert_eq!(
+            rust.env,
+            [
+                (
+                    "CARGO_TARGET_DIR".to_string(),
+                    "/run/build/orders/target".to_string()
+                ),
+                (
+                    "RUSTC_WORKSPACE_WRAPPER".to_string(),
+                    "/run/build/orders/rustc-cross".to_string()
+                ),
+            ]
+        );
         assert_eq!((host.cargo.as_str(), host.target), ("cargo", None));
+    }
+
+    /// Writes the files of a cross build and a program that prints its args
+    /// (and `III_FX_LINKER`), one per line.
+    #[cfg(unix)]
+    fn cross_files(dir: &Path) -> PathBuf {
+        let Some(BuildAdditions::Rust(rust)) =
+            build_additions_for(Tool::Llvm, dir, "w", Some(&zig()))
+        else {
+            panic!("no Rust additions");
+        };
+        for file in &rust.files {
+            file.write(dir).unwrap();
+        }
+        let print = BuildFile {
+            name: "print",
+            content: "#!/bin/sh\nprintf 'III_FX_LINKER=%s\\n' \"$III_FX_LINKER\"\nfor a do printf '%s\\n' \"$a\"; done\n",
+            executable: true,
+        };
+        print.write(dir).unwrap()
+    }
+
+    /// Runs a script of `dir` with `sh`.
+    #[cfg(unix)]
+    fn run(dir: &Path, script: &str, args: &[&str], linker: Option<&Path>) -> Vec<String> {
+        let mut command = Command::new("sh");
+        command.arg(dir.join(script)).args(args);
+        command.env_remove("III_FX_LINKER");
+        if let Some(linker) = linker {
+            command.env("III_FX_LINKER", linker);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{script} {args:?}: {out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cross_linker_gives_each_undefined_symbol_in_one_arg() {
+        let dir = tempfile::tempdir().unwrap();
+        let print = cross_files(dir.path());
+        let link = |args: &[&str]| run(dir.path(), "cross-linker", args, Some(&print));
+        let linker = format!("III_FX_LINKER={}", print.display());
+        // rustc's form with coverage: `-u` and the symbol, two args.
+        assert_eq!(
+            link(&["-o", "w", "-u", "__llvm_profile_runtime", "a b.o"]),
+            [
+                linker.as_str(),
+                "-o",
+                "w",
+                "-Wl,-u,__llvm_profile_runtime",
+                "a b.o"
+            ]
+        );
+        assert_eq!(
+            link(&["-u", "a", "x.o", "-u", "b"]),
+            [linker.as_str(), "-Wl,-u,a", "x.o", "-Wl,-u,b"]
+        );
+        // The other forms stay as they are.
+        let same = [
+            "-Wl,-u,a",
+            "-Wl,--undefined=b",
+            "-ua",
+            "-Wl,-z,now",
+            "-L",
+            "/l",
+        ];
+        let mut expected = vec![linker.as_str()];
+        expected.extend(same);
+        assert_eq!(link(&same), expected);
+        // `-u` with no symbol after it: the linker says what is wrong.
+        assert_eq!(link(&["a.o", "-u"]), [linker.as_str(), "a.o", "-u"]);
+        assert_eq!(link(&[]), [linker.as_str()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cross_rustc_wrapper_links_through_the_cross_linker() {
+        let dir = tempfile::tempdir().unwrap();
+        let print = cross_files(dir.path());
+        let print = print.to_str().unwrap();
+        let cross_linker = dir.path().join("cross-linker");
+        let cross_linker = cross_linker.to_str().unwrap();
+        let rustc = |args: &[&str]| {
+            let mut all = vec![print];
+            all.extend(args);
+            run(dir.path(), "rustc-cross", &all, None)
+        };
+        // The linker that cargo gives, in its two forms: rustc runs the cross
+        // linker, and the cross linker runs that one.
+        assert_eq!(
+            rustc(&[
+                "--crate-name",
+                "w",
+                "-C",
+                "linker=/z/zigcc.sh",
+                "-C",
+                "opt-level=3"
+            ]),
+            [
+                "III_FX_LINKER=/z/zigcc.sh",
+                "--crate-name",
+                "w",
+                "-C",
+                &format!("linker={cross_linker}"),
+                "-C",
+                "opt-level=3",
+                "-C",
+                "instrument-coverage"
+            ]
+        );
+        assert_eq!(
+            rustc(&["--crate-name", "w", "-Clinker=/z/zigcc.sh"]),
+            [
+                "III_FX_LINKER=/z/zigcc.sh",
+                "--crate-name",
+                "w",
+                &format!("-Clinker={cross_linker}"),
+                "-C",
+                "instrument-coverage"
+            ]
+        );
+        // No linker: the args stay as they are.
+        assert_eq!(
+            rustc(&["--crate-name", "w", "--cfg", "linker=\"x\""]),
+            [
+                "III_FX_LINKER=",
+                "--crate-name",
+                "w",
+                "--cfg",
+                "linker=\"x\"",
+                "-C",
+                "instrument-coverage"
+            ]
+        );
+        // Not a crate (`rustc -vV`): no coverage.
+        assert_eq!(rustc(&["-vV"]), ["III_FX_LINKER=", "-vV"]);
     }
 
     #[test]

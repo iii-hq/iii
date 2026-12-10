@@ -44,3 +44,11 @@ pub const RUST_COVERAGE_C: &str = include_str!("../shims/coverage.c");
 /// The `RUSTC_WORKSPACE_WRAPPER` of a Rust build: it adds
 /// `-C instrument-coverage` to the crates of the worker's workspace only.
 pub const RUSTC_COVERAGE_WRAPPER: &str = include_str!("../shims/rustc-coverage.sh");
+
+/// The `RUSTC_WORKSPACE_WRAPPER` of a cross build: [`RUSTC_COVERAGE_WRAPPER`],
+/// and the link goes through [`CROSS_LINKER`].
+pub const RUSTC_CROSS_WRAPPER: &str = include_str!("../shims/rustc-cross.sh");
+
+/// The linker of a cross build: it gives zig cc each `-u <symbol>` of rustc as
+/// `-Wl,-u,<symbol>`, and runs the linker that cargo gave.
+pub const CROSS_LINKER: &str = include_str!("../shims/cross-linker.sh");
