@@ -244,6 +244,7 @@ fn package(name: &str, version: &str) -> ResolvedPackage {
         name: name.to_string(),
         alias_of: None,
         registry: DEFAULT_REGISTRY.to_string(),
+        author: None,
         version: version.to_string(),
         kind: "binary".to_string(),
         artifacts: BTreeMap::from([(

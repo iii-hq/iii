@@ -296,6 +296,23 @@ pub(crate) struct ResolvedWorker {
     /// The worker's own default configuration, if it ships one.
     #[serde(default)]
     config: Option<serde_json::Value>,
+    /// iii fx: the handle of the organization that owns the worker, from `author: {handle,
+    /// verified}`. `null`, no key, or any other shape is no author.
+    #[serde(default, deserialize_with = "author_handle")]
+    author: Option<String>,
+}
+
+/// The `handle` of a graph node's `author`. A shape this reader does not know is no author, which
+/// trusts nothing, rather than a failed resolve.
+fn author_handle<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let author = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(author
+        .as_ref()
+        .and_then(|author| author.get("handle"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +334,11 @@ pub struct ResolvedPackage {
         skip_serializing_if = "is_default_registry"
     )]
     pub registry: String,
+    /// iii fx: the handle of the organization that owns the package, as `/resolve` named it.
+    /// Written for [`DEFAULT_REGISTRY`] only, and absent when it named none; a lock written
+    /// before iii fx has none either ([`crate::fx::trust`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     pub version: String,
     #[serde(rename = "type")]
     pub kind: String,
@@ -799,6 +821,7 @@ fn into_resolved_package(
         name: worker.name,
         alias_of: worker.alias_of,
         registry: registry.to_string(),
+        author: crate::fx::trust::lock_author(registry, worker.author.as_deref()),
         version: worker.version,
         kind: worker.kind,
         artifacts,
@@ -3180,6 +3203,7 @@ mod tests {
             name: "kanban".to_string(),
             alias_of: None,
             registry: DEFAULT_REGISTRY.to_string(),
+            author: None,
             version: "1.0.0".to_string(),
             kind: "binary".to_string(),
             artifacts: BTreeMap::from([(
@@ -4600,6 +4624,7 @@ mod tests {
                 name: container.to_string(),
                 alias_of: None,
                 registry: DEFAULT_REGISTRY.to_string(),
+                author: None,
                 version: version.to_string(),
                 kind: "binary".to_string(),
                 artifacts: BTreeMap::from([(
@@ -4823,6 +4848,7 @@ mod tests {
             name: "tool".to_string(),
             alias_of: None,
             registry: DEFAULT_REGISTRY.to_string(),
+            author: None,
             version: "1.0.0".to_string(),
             kind: "binary".to_string(),
             artifacts: [(host, 'a'), (linux, linux_digest)]
@@ -4859,6 +4885,7 @@ mod tests {
             name: "tool".to_string(),
             alias_of: None,
             registry: DEFAULT_REGISTRY.to_string(),
+            author: None,
             version: "1.0.0".to_string(),
             kind: kind.to_string(),
             artifacts: [host_target(), vm_targets()[0]]
@@ -4921,6 +4948,7 @@ mod tests {
                 name: "tool".to_string(),
                 alias_of: None,
                 registry: DEFAULT_REGISTRY.to_string(),
+                author: None,
                 version: "1.0.0".to_string(),
                 kind: "binary".to_string(),
                 artifacts: artifacts.clone(),
@@ -5784,6 +5812,52 @@ mod tests {
         );
         assert!(!project.path().join(".iii/workers").exists());
         assert!(!project.path().join("x").exists());
+    }
+
+    /// iii fx: a graph node's `author` (`{handle, verified}` or `null`) becomes the lock's
+    /// `author`, for the default registry only. Any other shape, or no key, records no author and
+    /// does not fail the resolve: an author trusts, its absence never blocks an install.
+    #[test]
+    fn the_author_of_a_graph_node_reaches_the_lock_of_the_default_registry_only() {
+        let node = |author: Option<serde_json::Value>| -> ResolvedWorker {
+            let mut node = serde_json::json!({
+                "name": "orders", "version": "1.0.0", "type": "bundle",
+                "archive_url": "https://example.test/orders.tar.gz", "sha256": "a".repeat(64),
+            });
+            if let Some(author) = author {
+                node["author"] = author;
+            }
+            serde_json::from_value(node).unwrap()
+        };
+        let author = |registry: &str, author: Option<serde_json::Value>| {
+            selected_package("orders", registry, node(author))
+                .unwrap()
+                .package
+                .author
+        };
+        let acme = serde_json::json!({"handle": "acme", "verified": false});
+        assert_eq!(
+            author(DEFAULT_REGISTRY, Some(acme.clone())),
+            Some("acme".to_string())
+        );
+        assert_eq!(
+            author(
+                DEFAULT_REGISTRY,
+                Some(serde_json::json!({"handle": "iii", "verified": true}))
+            ),
+            Some("iii".to_string())
+        );
+        assert_eq!(author("https://registry.example.test", Some(acme)), None);
+        for odd in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("iii")),
+            Some(serde_json::json!({"verified": true})),
+            Some(serde_json::json!({"handle": 7})),
+            Some(serde_json::json!({"handle": "Acme"})),
+        ] {
+            assert_eq!(author(DEFAULT_REGISTRY, odd.clone()), None, "{odd:?}");
+        }
     }
 }
 

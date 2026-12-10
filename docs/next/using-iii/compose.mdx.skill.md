@@ -417,6 +417,16 @@ Commit the lock so development, CI, and deployments use the same package content
 only by extension share one lock; use different stems when you need independent locks. See
 [The package lock](../understanding-iii/compose#the-package-lock).
 
+For a package of the default registry, the lock also records `author`: the handle of the
+organization that owns the worker. A lock entry without an author gives the worker the ceiling
+`self-declared` (see [`fx` fields](#fx-fields)), and each start prints a warning. `--frozen` still
+starts from it. To record the author, update the worker, then restart it:
+
+```bash
+iii call compose::update worker=state
+iii call compose::restart worker=state
+```
+
 ### Removing a worker
 
 `compose::remove` removes a worker from the compose file and stops it. The other workers keep
@@ -1026,6 +1036,7 @@ containers:
 | `stop_timeout`     | string  | `10s`   | Grace between the polite stop and the forced kill.                                            |
 | `required_default` | boolean | `false` | Fallback for workers that omit `required`. An explicit worker value wins.                     |
 | `engine`           | map     | absent  | Present when this Compose invocation owns and configures the engine.                          |
+| `fx`               | map     | absent  | The registry authors Compose trusts (iii fx). See [`fx` fields](#fx-fields).                  |
 | `containers`       | map     | empty   | Project workers. May be empty only when `engine:` is present.                                 |
 
 ### Engine fields
@@ -1070,6 +1081,37 @@ An address from `--engine` or `III_URL` names an engine that already runs, so Co
 and starts no engine of its own, even with `--up`. Only the compose file can give Compose an engine
 to own, and only `--up` takes it: an `engine:` section carries the engine's whole configuration, not
 only an address.
+
+### `fx` fields
+
+```yaml
+fx:
+  trust:
+    authors: [acme, mozilla]
+```
+
+| Field           | Type            | Default | Description                                                                                       |
+| --------------- | --------------- | ------- | ------------------------------------------------------------------------------------------------- |
+| `trust.authors` | list of strings | empty   | Registry author handles, each matching `^[a-z0-9][a-z0-9-]{0,38}$`. `iii` is trusted without it. |
+
+Compose gives each worker it starts a ceiling: the highest grade (iii fx) that its functions can
+have. The engine uses the lower of a function's grade in `interface.json` and this ceiling. See
+[`interface.json`](../reference/fx-check#interfacejson) for the grades.
+
+| Worker                                                                    | Ceiling         |
+| ------------------------------------------------------------------------- | --------------- |
+| `path://`                                                                 | `confirmed`     |
+| `package://` of the default registry, lock author `iii`                   | `confirmed`     |
+| `package://` of the default registry, lock author in `fx.trust.authors`   | `confirmed`     |
+| `package://` of the default registry, another lock author or no author    | `self-declared` |
+| `package://` of another registry, any author                              | `self-declared` |
+
+The compare is exact: `anthony-iii` is not `iii`. The author is the one that the lock records. See
+[Package lock](#package-lock). A key under `fx` other than `trust.authors`, or a value that is not a
+handle, fails with `INVALID_COMPOSE_FILE`.
+
+Compose sets the ceiling when the worker starts. After you change `fx.trust.authors`, restart the
+worker: `iii call compose::restart worker=<name>`.
 
 ### Worker fields
 
@@ -1285,10 +1327,14 @@ environment, credentials included. See
 | `III_WORKER_NAME`       | The key under `containers`.                                                     |
 | `III_CONFIG_NAME`       | The explicit configuration id or `<namespace>-<container-key>`, always present. |
 | `III_INTERFACE`         | The worker directory's `interface.json` (iii fx), empty when it has none.       |
+| `III_FX`                | The ceiling of the worker's grade (iii fx), such as `{"ceiling":"confirmed"}`.  |
 
 Compose sets `III_INTERFACE` for the worker's process only, after its build and `pre_run`, so a file
 they write counts. It does not set it for a VM container, or for a worker without a directory on
 this machine. Its SDK then looks for `interface.json` from the folder of its program.
+
+Compose sets `III_FX` for every worker, on the host and in the guest of a VM. Its `ceiling` is
+`confirmed` or `self-declared`, as [`fx` fields](#fx-fields) gives it.
 
 Declaring a reserved variable in `environment` or an `env_file` fails with `RESERVED_ENV_OVERRIDE`.
 

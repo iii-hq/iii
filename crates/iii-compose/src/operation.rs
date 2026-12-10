@@ -1074,6 +1074,44 @@ mod tests {
         assert_eq!(next.snapshot().await.last_sequence, 1);
     }
 
+    /// iii fx: a package of the default registry whose lock entry records no author is warned
+    /// about once, with what records it; one with an author is not.
+    #[tokio::test]
+    async fn a_package_without_an_author_is_warned_about_once() {
+        let emitter = ProgressEmitter::register(&IIIClient::new("ws://127.0.0.1:1/ws"));
+        let operation = Operation::new("compose:author-warning".into(), 1, emitter);
+        let mut file = crate::ComposeFile::parse(
+            "containers:\n  state: {worker: package://state, version: 1.0.0}\n  queue: {worker: package://queue, version: 1.0.0}\n",
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        for (key, author) in [("state", None), ("queue", Some("iii"))] {
+            let mut package: crate::registry::ResolvedPackage = serde_yaml::from_str(&format!(
+                "{{name: {key}, version: 1.0.0, type: binary, artifacts: {{}}}}"
+            ))
+            .unwrap();
+            package.author = author.map(str::to_string);
+            file.containers[key].resolved_package = Some(package);
+        }
+        for key in ["state", "state", "queue"] {
+            crate::fx::trust::warn_unrecorded_author(key, &file.containers[key], Some(&operation))
+                .await;
+        }
+        let snapshot = operation.snapshot().await;
+        assert_eq!(snapshot.last_sequence, 1);
+        let event = snapshot.last_event.unwrap();
+        assert_eq!(event.phase, "warning");
+        assert_eq!(event.container.as_deref(), Some("state"));
+        assert!(
+            event.detail.contains("self-declared")
+                && event
+                    .detail
+                    .contains("iii call compose::update worker=state"),
+            "{}",
+            event.detail
+        );
+    }
+
     #[test]
     fn lifecycle_suffixes_resolve_to_the_root_operation() {
         let client = IIIClient::new("ws://127.0.0.1:1/ws");
