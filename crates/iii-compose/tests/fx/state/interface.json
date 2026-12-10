@@ -1,6 +1,7 @@
 {
   "worker": "state",
   "source": {
+    "../crates/config-client/src/initialization.rs": "sha256:3cfafb98530e0d04ca7c5c7d3e138bbd82618421fef314ce90fe5580d1dcfcd4",
     "../crates/console-ui/Cargo.toml": "sha256:59a257e73fd613f9d5a25fd918d95d21cf077bede0b97d57301bf88552b6a936",
     "../crates/console-ui/src/lib.rs": "sha256:071fd5381da2239fe82acf8c581cb9c1ebdd726c6caddf81db891b7a56c8cfc6",
     "../crates/console-ui/src/ui_build.rs": "sha256:5f9222cc97eb1b429f6f7f8e2f5575f552037edf8f12137569a5cc2733b5919f",
