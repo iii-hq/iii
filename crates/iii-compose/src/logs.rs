@@ -165,6 +165,36 @@ pub struct LogStore {
     changed: tokio::sync::watch::Sender<u64>,
     io_lock: Arc<Mutex<()>>,
     archives: usize,
+    /// The project namespace stdout lines tagged [`STDOUT_TAG`] are surfaced
+    /// under on the CLI, as `[namespace/worker] message`. `None`: not surfaced.
+    cli_namespace: Option<Arc<str>>,
+}
+
+/// A worker stdout line starting with exactly this tag is also printed on the
+/// CLI's stdout, without the tag, as `[namespace/worker] message`.
+pub const STDOUT_TAG: &[u8] = b"[stdout]";
+
+/// The message of a line tagged [`STDOUT_TAG`]: the tag and one following
+/// space removed. `None` when the line does not start with the tag.
+pub(crate) fn tagged_stdout(line: &[u8]) -> Option<&[u8]> {
+    let rest = line.strip_prefix(STDOUT_TAG)?;
+    Some(rest.strip_prefix(b" ").unwrap_or(rest))
+}
+
+/// Print a tagged line on the CLI. The console lock keeps it from interleaving
+/// with the startup renderer's own writes.
+fn surface_stdout(namespace: &str, container: &str, line: &[u8]) {
+    let mut message = line;
+    while let [rest @ .., b'\n' | b'\r'] = message {
+        message = rest;
+    }
+    let Some(message) = tagged_stdout(message) else {
+        return;
+    };
+    crate::report::stdout_line(&format!(
+        "[{namespace}/{container}] {}",
+        String::from_utf8_lossy(message)
+    ));
 }
 
 impl LogStore {
@@ -241,7 +271,15 @@ impl LogStore {
             changed,
             io_lock,
             archives,
+            cli_namespace: None,
         })
+    }
+
+    /// Surface worker stdout lines tagged [`STDOUT_TAG`] on the CLI under
+    /// `namespace`.
+    pub fn with_cli_namespace(mut self, namespace: impl Into<Arc<str>>) -> Self {
+        self.cli_namespace = Some(namespace.into());
+        self
     }
 
     pub fn path(&self, container: &str) -> PathBuf {
@@ -329,8 +367,12 @@ impl LogStore {
         {
             let sender = self.sender.clone();
             let container = container.to_string();
+            let surface = match stream {
+                LogStream::Stdout => self.cli_namespace.clone(),
+                LogStream::Stderr => None,
+            };
             tokio::spawn(async move {
-                pump_stream(reader, container, stream, sender).await;
+                pump_stream(reader, container, stream, sender, surface).await;
             });
         }
     }
@@ -396,6 +438,7 @@ async fn pump_stream(
     container: String,
     stream: LogStream,
     sender: tokio::sync::mpsc::Sender<LogMessage>,
+    surface: Option<Arc<str>>,
 ) {
     let mut sanitizer = TerminalSanitizer::default();
     let mut read_buffer = vec![0_u8; 8 * 1024];
@@ -424,6 +467,9 @@ async fn pump_stream(
 
             if newline.is_some() {
                 let complete = std::mem::take(&mut line);
+                if let Some(namespace) = &surface {
+                    surface_stdout(namespace, &container, &complete);
+                }
                 if send_line(&sender, &container, stream, complete)
                     .await
                     .is_err()
@@ -435,6 +481,9 @@ async fn pump_stream(
     }
 
     if !line.is_empty() {
+        if let Some(namespace) = &surface {
+            surface_stdout(namespace, &container, &line);
+        }
         let _ = send_line(&sender, &container, stream, line).await;
     }
 }
@@ -948,6 +997,7 @@ pub(crate) mod tests {
                 "queue".to_string(),
                 LogStream::Stdout,
                 sender,
+                None,
             )
             .await;
         });
@@ -1096,5 +1146,19 @@ pub(crate) mod tests {
             [messages(&first), messages(&second)],
             [["line-0", "line-1"], ["line-2", "line-3"]]
         );
+    }
+}
+
+#[cfg(test)]
+mod stdout_tag_tests {
+    use super::tagged_stdout;
+
+    #[test]
+    fn only_lines_starting_with_the_exact_tag_are_surfaced() {
+        assert_eq!(tagged_stdout(b"[stdout] hello"), Some(&b"hello"[..]));
+        assert_eq!(tagged_stdout(b"[stdout]hello"), Some(&b"hello"[..]));
+        assert_eq!(tagged_stdout(b" [stdout] hello"), None);
+        assert_eq!(tagged_stdout(b"[STDOUT] hello"), None);
+        assert_eq!(tagged_stdout(b"hello [stdout]"), None);
     }
 }

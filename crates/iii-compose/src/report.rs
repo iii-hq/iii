@@ -1626,6 +1626,18 @@ pub fn line(text: &str) {
     let _ = stderr.flush();
 }
 
+/// One line on stdout, serialized with the console's own writes so it does
+/// not interleave with the startup renderer.
+pub fn stdout_line(text: &str) {
+    let console = console();
+    let _state = console
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{text}");
+    let _ = stdout.flush();
+}
+
 /// Turns the frame for the whole block. One task, not one per container: the
 /// rows share a frame so they turn together instead of beating against each
 /// other.

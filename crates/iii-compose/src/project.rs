@@ -270,10 +270,12 @@ impl Project {
             .get_or_insert_with(|| uuid::Uuid::new_v4().simple().to_string())
             .clone();
         let log_dir = store.dir().join("logs");
-        let logs = LogStore::open(log_dir.clone()).map_err(|source| ComposeError::Io {
-            path: log_dir,
-            source,
-        })?;
+        let logs = LogStore::open(log_dir.clone())
+            .map_err(|source| ComposeError::Io {
+                path: log_dir,
+                source,
+            })?
+            .with_cli_namespace(project_namespace.as_str());
 
         let project = Arc::new(Self {
             file: RwLock::new(file),
