@@ -270,7 +270,8 @@ file. The check uses it when the worker under test has a compose entry and the f
 - Go: one package per worker, `worker-clients/<container>`. Its name is the container key in lower
   case with only its letters and digits: `iii-http` is `iiihttp`. An import alias takes its place.
   The call is the parts of the id after the first, each in PascalCase, joined:
-  `WebhookListenerStatus`. An id with one part is that part.
+  `WebhookListenerStatus`. An id with one part is that part. The import path is the value of its
+  string, with its escapes: `"worker-clients/\x73tate"` is `worker-clients/state`.
 - A name that two function ids give is not read: the scan cannot tell which function the call is.
 - JavaScript: a key in brackets is a string literal, with its escapes. A key that is not a string
   literal is not read.
@@ -281,20 +282,24 @@ file. The check uses it when the worker under test has a compose entry and the f
   a `class` at the top level of the file binds the name again. After it, the name is not the
   library, also with `from worker_clients import *`. A later import of the library binds it to the
   library again; `from worker_clients import *` binds each worker module and `with_client` again. A
-  call at the top level reads a name as it is at that place in the file. A call in a function reads
-  it as it is at the end of the file. An import of the library in a function is a name of that
-  function only.
+  `for` binds its name after the value it reads and before its body. A call at the top level, or in
+  a default value of a `def` there, reads a name as it is at that place in the file. A call in a
+  function reads it as it is at the end of the file.
+- Python: an import of the library in a function or in a class body is a name of that scope only.
+  The code of a function or of a class body runs in order: a call there reads the last binding of
+  the name before it. A call in a function inside it reads the last binding of the name in it. In a
+  function, a call before the first binding of the name is not read.
 - A call through the library is a call with a known id, as `iii.call` with a fixed text. A name that
   is not a call of the library gives no call.
 - A local name hides the library in its scope: the call is not read there. A call outside that scope
   is read. See the table below.
 
-| Language               | A local name                                                                                                                                                                                                                                                                                                                     |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| JavaScript, TypeScript | A parameter, `let`, `const`, `var`, a function or a class, a `catch` parameter, a `for` variable, in a function or a block around the call. A pattern binds each of its names. The name of a function or class expression, inside it. A default value of a parameter does not see the `var` names of the body.                   |
-| Python                 | A parameter, an assignment, a `for`, `with` or `except` name, a `def`, a `class`, or an import of another module in a function around the call, unless `global` or `nonlocal`. A variable of a comprehension or a lambda. A default value and the first iterable of a comprehension are in the scope around it.                  |
-| Rust                   | Before a bare call (`set(x)`, `with_client(&c)`): `let`, a function parameter, a closure parameter, a `match` pattern, a function of a block. A `for` pattern in the loop body. An `if let` or `while let` pattern in its block and in the conditions after it, not in `else`. A path, as `state::set(x)`, is not a local value. |
-| Go                     | A parameter, a receiver, a named result, `:=`, `var`, `const` or `type` before the call, a `for`, `range`, `select` or type switch variable.                                                                                                                                                                                     |
+| Language               | A local name                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| JavaScript, TypeScript | A parameter, `let`, `const`, `var`, a function or a class, a `catch` parameter, a `for` variable, in a function or a block around the call. A pattern binds each of its names. The name of a function or class expression, inside it. A default value of a parameter does not see the `var` names of the body. The cases of a `switch` are one block. A `var` of `for (var x of y)` or `for (var x in y)` is a name of the function.   |
+| Python                 | A parameter, an assignment, a `for`, `with` or `except` name, a `def`, a `class`, or an import of another module in a function or a class body around the call, unless `global` or `nonlocal`. A variable of a comprehension or a lambda. A default value and the first iterable of a comprehension are in the scope around it. A function or a comprehension does not see the names of a class body.                                  |
+| Rust                   | Before a bare call (`set(x)`, `with_client(&c)`): `let`, a function parameter, a closure parameter, a `match` pattern, a function of a block. A `for` pattern in the loop body. An `if let` or `while let` pattern in its block and in the conditions after it, not in `else`. A path, as `state::set(x)`, is not a local value. A function item sees the functions of the blocks around it, not the values of the function around it. |
+| Go                     | A parameter, a receiver, a named result, `:=`, `var`, `const` or `type` before the call, a `for`, `range`, `select` or type switch variable.                                                                                                                                                                                                                                                                                           |
 
 ### Warnings of the library
 
@@ -302,8 +307,10 @@ Each file of `worker-clients/<language>/` that starts with the `iii:generated` m
 line for each `interface.json` that it was made from, with the SHA-256 of its bytes. The language is
 the one of the worker under test (`javascript` for TypeScript). When the worker under test calls a
 function of a worker through the library, and the SHA-256 of a `from` line of that worker is not the
-SHA-256 of its `interface.json` now, the check gives one warning for the worker. An `interface.json`
-that is a link is its target, and the warning names the target:
+SHA-256 of its `interface.json` now, the check gives one warning for the worker. A call of a
+function that is not in the `interface.json` now is not a call through the library: the scan does
+not read it, and when it is the only call to that worker, the check gives no warning. An
+`interface.json` that is a link is its target, and the warning names the target:
 
 ```text
 worker-clients/javascript/state.d.ts, worker-clients/javascript/state.js are older than workers/state/interface.json. `iii call fx::generate target=javascript worker=state` makes them again.
