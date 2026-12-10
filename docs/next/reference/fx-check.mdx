@@ -128,7 +128,7 @@ The id of an `fn` definition:
   - TypeScript: the scope binds the name once, to a function or an arrow, and no code assigns the
     name (`create = ..`, `[create] = ..`, `for (create of ..)`). A parameter, an import, a class, a
     second `var`, or a destructured name makes the id unknown. A `var` in a block counts in its
-    function, or in the file.
+    function or class `static {}` block, or in the file.
   - Go: the name of a function declaration. A variable that holds a function makes the id unknown:
     Go names the handler by the function that it holds.
   - Python: `@fn` is the last decorator, next to the `def`. A decorator under `@fn` gives it another
