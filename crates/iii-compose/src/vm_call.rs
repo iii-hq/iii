@@ -18,7 +18,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -74,6 +74,56 @@ pub const WORKER_CLIENTS_DIR: &str = "worker-clients";
 pub const WORKER_CLIENTS_GUEST_PATH: &str = "/worker-clients";
 /// The folder of the worker in its VM at run time: a copy of its folder on the host.
 pub const WORKSPACE: &str = "/workspace";
+
+/// The names that a run's copy of a `path://` worker folder at [`WORKSPACE`], and its sync,
+/// leave out at any depth, as `sandbox-libkrun` copies: `IGNORED_DIR_NAMES` of its source
+/// watcher. `.iii`, in any ASCII case, too. Read by [`copy_leaves_out`] only.
+const COPY_LEAVES_OUT: [&str; 31] = [
+    "node_modules",
+    ".pnpm-store",
+    ".parcel-cache",
+    ".turbo",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    "dist",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    "vendor",
+    ".bundle",
+    ".gradle",
+    ".m2",
+    ".nuget",
+    "_build",
+    ".cache",
+    ".git",
+    ".svn",
+    ".hg",
+    ".idea",
+    ".vscode",
+    ".DS_Store",
+    ".build",
+    ".workers",
+];
+/// The names that the copy leaves out as a folder (not a link) at the root of the worker
+/// folder only: `ROOT_IGNORED_DIR_NAMES` of the adapter.
+const COPY_LEAVES_OUT_AT_ROOT: [&str; 5] = ["build", "out", "obj", "coverage", "deps"];
+
+/// Whether the copy at [`WORKSPACE`] leaves out the entry `name`. `root_folder`: the entry is a
+/// folder, not a link, at the root of the worker folder.
+fn copy_leaves_out(name: &OsStr, root_folder: bool) -> bool {
+    name.as_encoded_bytes().eq_ignore_ascii_case(b".iii")
+        || name.to_str().is_some_and(|name| {
+            COPY_LEAVES_OUT.contains(&name)
+                || (root_folder && COPY_LEAVES_OUT_AT_ROOT.contains(&name))
+        })
+}
 
 const URL_ENV: &str = "III_URL";
 const WORKER_NAME_ENV: &str = "III_WORKER_NAME";
@@ -218,7 +268,7 @@ fn mounts(vars: &BTreeMap<String, String>) -> Result<Vec<WorkerMount>, String> {
 ///   `worker-clients`, which must then read in it ([`in_copy`]). A mount may not be there.
 /// - For an npm worker with a linked `worker-clients`, the library at the place of the link's
 ///   target too ([`clients::alias_in`]), with the same refusals as in a check; in `/workspace`,
-///   no mount: the copy has the target.
+///   no mount: the target must read in the copy too.
 ///
 /// Each mount is read-only, of the canonical folder, and passes the contract's own checks. No
 /// folder: no mount, and no field, which an adapter older than contract 1.6 accepts. An error
@@ -237,27 +287,46 @@ pub(crate) fn library_mounts(
         guest_path,
         read_only: true,
     };
+    let clients_path = library.base.join(WORKER_CLIENTS_DIR);
+    // A place in `/workspace` must read in the copy of the worker folder.
+    let read_in_copy = |path: &Path| match in_copy(&worker, path) {
+        Ok(()) => Ok(()),
+        Err(Gap::LeftOut(entry)) => Err(format!(
+            "the library of the project reads through `{}` of the folder of `{name}`, which its \
+             copy at {WORKSPACE} leaves out, as it leaves out each dependency, cache and \
+             build-output folder (such as `node_modules`, `target` and `dist`). Put the library \
+             in a folder that the copy keeps, such as `shared/`.",
+            entry.display()
+        )),
+        Err(Gap::Link) => {
+            let link = std::fs::read_link(&clients_path).map_or_else(
+                |_| "a folder".to_string(),
+                |to| format!("`{}`", to.display()),
+            );
+            Err(format!(
+                "`worker-clients` links to {link}, which the copy of the folder of `{name}` at \
+                 {WORKSPACE} does not have: each link on the way must be relative and stay in \
+                 that folder. Make `worker-clients` a real folder, or a relative link to a folder \
+                 in the compose folder."
+            ))
+        }
+    };
     let mut mounts = Vec::new();
     let place = clients::place_in(WORKSPACE, &library, &worker);
-    if !Path::new(&place).starts_with(WORKSPACE) {
+    if Path::new(&place).starts_with(WORKSPACE) {
+        read_in_copy(&clients_path)?;
+    } else {
         mounts.push(mount(place));
-    } else if !in_copy(&worker, &library.base.join(WORKER_CLIENTS_DIR)) {
-        let link = std::fs::read_link(library.base.join(WORKER_CLIENTS_DIR)).map_or_else(
-            |_| "a folder".to_string(),
-            |to| format!("`{}`", to.display()),
-        );
-        return Err(format!(
-            "`worker-clients` links to {link}, which the copy of the folder of `{name}` at \
-             {WORKSPACE} does not have: each link on the way must be relative and stay in that \
-             folder. Make `worker-clients` a real folder, or a relative link to a folder in the \
-             compose folder."
-        ));
     }
     let language = worker_language(&worker);
     let alias = clients::alias_in(WORKSPACE, &library, name, &worker, language.as_deref())
         .map_err(|error| error.to_string())?;
-    if let Some(alias) = alias.filter(|alias| !Path::new(&alias.place).starts_with(WORKSPACE)) {
-        mounts.push(mount(alias.place));
+    if let Some(alias) = alias {
+        if Path::new(&alias.place).starts_with(WORKSPACE) {
+            read_in_copy(&library.folder)?;
+        } else {
+            mounts.push(mount(alias.place));
+        }
     }
     iii_sandbox_contract::validate_mounts(&mounts).map_err(|why| {
         format!(
@@ -280,10 +349,19 @@ fn worker_language(folder: &Path) -> Option<String> {
     language.as_str().map(str::to_string)
 }
 
-/// Whether `path` reads as a folder in a copy of the folder `root` that keeps its links as they
-/// are, as the VM's `/workspace` does: each link on the way is relative and stays in `root`.
-/// `root` is canonical.
-fn in_copy(root: &Path, path: &Path) -> bool {
+/// Why a path does not read as a folder in the copy at [`WORKSPACE`].
+#[derive(Debug)]
+enum Gap {
+    /// A link on the way is absolute or leaves the folder, or the path is no folder.
+    Link,
+    /// The copy leaves out this entry on the way, a path in the folder ([`copy_leaves_out`]).
+    LeftOut(PathBuf),
+}
+
+/// Whether `path` reads as a folder in the copy of the folder `root` at [`WORKSPACE`]: the copy
+/// keeps the links as they are, so each link on the way is relative and stays in `root`, and it
+/// leaves out the entries of [`copy_leaves_out`]. `root` is canonical.
+fn in_copy(root: &Path, path: &Path) -> Result<(), Gap> {
     enum Part {
         Up,
         Name(OsString),
@@ -298,32 +376,36 @@ fn in_copy(root: &Path, path: &Path) -> bool {
             .collect()
     };
     let Ok(rest) = path.strip_prefix(root) else {
-        return false;
+        return Err(Gap::Link);
     };
     let mut todo = parts(rest);
     let mut at: PathBuf = root.to_path_buf();
     let mut links = 0;
     while let Some(part) = todo.pop_front() {
         match part {
-            Part::Up if at == root => return false,
+            Part::Up if at == root => return Err(Gap::Link),
             Part::Up => {
                 at.pop();
             }
             Part::Name(name) => {
                 let next = at.join(&name);
                 let Ok(meta) = std::fs::symlink_metadata(&next) else {
-                    return false;
+                    return Err(Gap::Link);
                 };
+                if copy_leaves_out(&name, at == root && meta.is_dir()) {
+                    let entry = next.strip_prefix(root).unwrap_or(&next);
+                    return Err(Gap::LeftOut(entry.to_path_buf()));
+                }
                 if !meta.file_type().is_symlink() {
                     at = next;
                     continue;
                 }
                 links += 1;
                 let Ok(target) = std::fs::read_link(&next) else {
-                    return false;
+                    return Err(Gap::Link);
                 };
                 if links > 40 || target.has_root() {
-                    return false;
+                    return Err(Gap::Link);
                 }
                 for part in parts(&target).into_iter().rev() {
                     todo.push_front(part);
@@ -331,7 +413,7 @@ fn in_copy(root: &Path, path: &Path) -> bool {
             }
         }
     }
-    at.is_dir()
+    if at.is_dir() { Ok(()) } else { Err(Gap::Link) }
 }
 
 /// The image the container's last build wrote, as its `build.json` records it; `None` without
@@ -812,6 +894,73 @@ mod tests {
         let project = library_project(top.path(), Some("../outside"));
         let error = places(&project, &project, "root").unwrap_err();
         assert!(error.starts_with("`worker-clients` links to `../outside`, which the copy"));
+    }
+
+    /// A place in `/workspace` must read in the copy, which leaves out what the adapter's copy
+    /// leaves out ([`copy_leaves_out`]). A library in such a folder is refused before the build,
+    /// for a worker in the compose folder and for the target of an npm worker's link. A folder
+    /// that the copy keeps passes.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_in_a_folder_that_the_copy_leaves_out_is_refused() {
+        let root = |target: &str| {
+            let top = tempfile::tempdir().unwrap();
+            let project = library_project(top.path(), Some(target));
+            std::fs::write(project.join("iii.worker.yaml"), "language: javascript\n").unwrap();
+            places(&project, &project, "root")
+        };
+        for (target, entry) in [
+            ("target/clients", "target"),
+            ("shared/node_modules/clients", "shared/node_modules"),
+            ("build/clients", "build"),
+            (".III/clients", ".III"),
+        ] {
+            let error = root(target).unwrap_err();
+            assert!(
+                error.starts_with(&format!(
+                    "the library of the project reads through `{entry}` of the folder of `root`, \
+                     which its copy at /workspace leaves out"
+                )),
+                "{target}: {error}"
+            );
+        }
+        // `build` below the root is source: the copy keeps it.
+        for target in ["shared/clients", "shared/build/clients"] {
+            assert_eq!(root(target).unwrap(), Vec::<String>::new(), "{target}");
+        }
+        // A link named `build` at the root is no folder: the copy keeps it, and it reads.
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), Some("build"));
+        std::fs::rename(project.join("build"), project.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", project.join("build")).unwrap();
+        std::fs::write(project.join("iii.worker.yaml"), "language: javascript\n").unwrap();
+        assert_eq!(
+            places(&project, &project, "root").unwrap(),
+            Vec::<String>::new()
+        );
+
+        // npm saves `target/clients` of `workers/web`, which its copy leaves out. The library
+        // at `/worker-clients` is a mount, which reads.
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), Some("workers/web/target/clients"));
+        let error = places(&project, &project.join("workers/web"), "web").unwrap_err();
+        assert!(
+            error.starts_with(
+                "the library of the project reads through `target` of the folder of `web`"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            places(&project, &project.join("workers/py"), "py").unwrap(),
+            ["/worker-clients"]
+        );
+        // In `shared/` of `workers/web`, the copy has the target: no second mount.
+        let top = tempfile::tempdir().unwrap();
+        let project = library_project(top.path(), Some("workers/web/shared/clients"));
+        assert_eq!(
+            places(&project, &project.join("workers/web"), "web").unwrap(),
+            ["/worker-clients"]
+        );
     }
 
     #[test]
