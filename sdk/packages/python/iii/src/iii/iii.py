@@ -39,6 +39,7 @@ from . import _wire_json
 from . import streams as _streams
 from ._channels import resolve_headers
 from ._fn import attach
+from ._fx_env import FX_ENV, parse_fx_env
 from ._interface import Interface
 from .errors import (
     InvocationError,
@@ -575,6 +576,9 @@ class III:
         >>> worker = register_worker('ws://localhost:49134', InitOptions(worker_name='my-worker'))
     """
 
+    # iii fx: the ceiling from ``III_FX``, read once in ``__init__``. ``None``: no ``fx``.
+    _fx: dict[str, str] | None = None
+
     def _call_namespace(self, explicit: str | None, source: str) -> str | None:
         """The namespace one call or one binding resolves in.
 
@@ -642,6 +646,8 @@ class III:
         return managed if managed and managed.strip() else None
 
     def __init__(self, address: str, options: InitOptions | None = None) -> None:
+        # iii fx: a bad III_FX raises here, before anything starts.
+        self._fx = parse_fx_env(os.environ.get(FX_ENV))
         self._address = address
         self._options = options or InitOptions()
         self._ws: ClientConnection | None = None
@@ -4065,6 +4071,9 @@ class III:
         isolation = os.environ.get("III_ISOLATION")
         if isolation:
             metadata["isolation"] = isolation
+        # iii fx: the ceiling that compose gave the worker. Absent with no III_FX.
+        if self._fx is not None:
+            metadata["fx"] = dict(self._fx)
         if self._options.worker_description:
             metadata["description"] = self._options.worker_description
         return metadata
@@ -4176,6 +4185,12 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
     flushes registrations once connected. Use
     ``add_connection_state_listener`` to observe the actual transition.
 
+    iii compose sets ``III_FX`` for each worker that it starts. This call reads
+    it once and the worker sends it to the engine as its ``fx``. It raises
+    ``ValueError`` when ``III_FX`` is set and is not a JSON object with only a
+    ``ceiling`` that is one of ``unknown``, ``self-declared``, ``declared``,
+    ``confirmed``.
+
     Args:
         address: WebSocket URL of the III engine (e.g. ``ws://localhost:49134``). When omitted,
             resolves from ``III_URL`` and then ``DEFAULT_ENGINE_URL``.
@@ -4187,6 +4202,7 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
 
     Raises:
         ConnectionError: If the connection fails or exceeds max retries.
+        ValueError: If ``III_FX`` is bad (see above).
 
     Examples:
         >>> from iii import register_worker, InitOptions

@@ -22,6 +22,12 @@ client is returned anyway; it keeps retrying in the background and
 flushes registrations once connected. Use
 ``add_connection_state_listener`` to observe the actual transition.
 
+iii compose sets ``III_FX`` for each worker that it starts. This call reads
+it once and the worker sends it to the engine as its ``fx``. It raises
+``ValueError`` when ``III_FX`` is set and is not a JSON object with only a
+``ceiling`` that is one of ``unknown``, ``self-declared``, ``declared``,
+``confirmed``.
+
 **Signature**
 
 ```python

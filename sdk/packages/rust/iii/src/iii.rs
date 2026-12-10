@@ -1975,6 +1975,9 @@ pub(crate) struct IIIInner {
     worker_metadata: Mutex<Option<WorkerMetadata>>,
     /// iii fx: the `interface.json` of the worker, read once at the start.
     interface: crate::interface::Interface,
+    /// iii fx: the `fx` of `engine::workers::register`, from `III_FX`, read
+    /// once at the start. `None`: no `fx` key.
+    fx: Option<Value>,
     connection_state: Mutex<IIIConnectionState>,
     /// Set when the engine rejects registration (fatal, no reconnect).
     fatal_error: Mutex<Option<Error>>,
@@ -2041,6 +2044,10 @@ static LIVE_CLIENTS: Mutex<Vec<std::sync::Weak<IIIInner>>> = Mutex::new(Vec::new
 
 impl IIIClient {
     /// Create a new III with default worker metadata (auto-detected runtime, os, hostname)
+    ///
+    /// # Panics
+    ///
+    /// When `III_FX` is bad, as [`register_worker`](crate::register_worker).
     pub fn new(address: &str) -> Self {
         Self::with_metadata(address, WorkerMetadata::default())
     }
@@ -2049,6 +2056,10 @@ impl IIIClient {
     ///
     /// Non-empty managed identity environment variables override matching
     /// metadata fields so an orchestrator can assign the worker identity.
+    ///
+    /// # Panics
+    ///
+    /// When `III_FX` is bad, as [`register_worker`](crate::register_worker).
     pub fn with_metadata(address: &str, metadata: WorkerMetadata) -> Self {
         Self::with_identity(address, metadata, WorkerIdentityMode::Managed)
     }
@@ -2059,11 +2070,13 @@ impl IIIClient {
         metadata: WorkerMetadata,
         identity_mode: WorkerIdentityMode,
     ) -> Self {
+        // iii fx: a bad `III_FX` panics here, before anything starts.
+        let fx = crate::fx_env::from_env();
         let (interface, warning) = crate::interface::Interface::from_env();
         if let Some(warning) = warning {
             tracing::warn!("{warning}");
         }
-        Self::with_interface(address, metadata, identity_mode, interface)
+        Self::with_interface(address, metadata, identity_mode, interface, fx)
     }
 
     fn with_interface(
@@ -2071,6 +2084,7 @@ impl IIIClient {
         mut metadata: WorkerMetadata,
         identity_mode: WorkerIdentityMode,
         interface: crate::interface::Interface,
+        fx: Option<Value>,
     ) -> Self {
         if identity_mode == WorkerIdentityMode::Managed {
             apply_managed_identity_from_env(&mut metadata);
@@ -2115,6 +2129,7 @@ impl IIIClient {
             held_frames: Mutex::new(Vec::new()),
             marker: Mutex::new(None),
             interface,
+            fx,
         };
         let inner = Arc::new(inner);
         {
@@ -3194,7 +3209,11 @@ impl IIIClient {
     }
 
     /// Built from the same snapshot as the upgrade header, never queued across sockets.
-    fn worker_announcement(mut metadata: WorkerMetadata) -> Result<PreparedEnvelope, Error> {
+    /// `fx` is the ceiling from `III_FX`, beside `isolation`.
+    fn worker_announcement(
+        mut metadata: WorkerMetadata,
+        fx: Option<&Value>,
+    ) -> Result<PreparedEnvelope, Error> {
         let fw = metadata
             .telemetry
             .as_ref()
@@ -3209,6 +3228,9 @@ impl IIIClient {
         // observe messages only to a connection that declared them.
         if let Value::Object(map) = &mut value {
             map.insert("features".to_string(), serde_json::json!(SDK_FEATURES));
+            if let Some(fx) = fx {
+                map.insert("fx".to_string(), fx.clone());
+            }
         }
         Self::prepare_envelope(&Message::InvokeFunction {
             invocation_id: None,
@@ -3444,7 +3466,8 @@ impl IIIClient {
 
                     // Reattach retires the previous socket first. Announce the new
                     // socket's identity before sending any application frames.
-                    let announce = match Self::worker_announcement(metadata) {
+                    let announce = match Self::worker_announcement(metadata, self.inner.fx.as_ref())
+                    {
                         Ok(frame) => self.send_ws(&mut ws_tx, &frame).await,
                         Err(error) => Err(error),
                     };
@@ -5358,6 +5381,7 @@ mod tests {
             WorkerMetadata::default(),
             WorkerIdentityMode::Explicit,
             interface,
+            None,
         );
         let handler = || RegisterFunction::new_async(|input: Value| async move { Ok(input) });
         iii.register_function("notes::save", handler());
@@ -5414,6 +5438,7 @@ mod tests {
             WorkerMetadata::default(),
             WorkerIdentityMode::Explicit,
             interface,
+            None,
         );
 
         #[derive(serde::Deserialize, schemars::JsonSchema)]

@@ -1691,6 +1691,8 @@ client.RegisterFunction("orders::create",
 
 New creates a `Client` for the engine at url (e.g. `DefaultEngineURL`). An empty url means `EngineURLFromEnv`: III_URL when set, else DefaultEngineURL. It does not connect; call `Client.Connect` to start the connection lifecycle, or use `RegisterWorker` to create and connect in one step.
 
+iii compose sets III_FX for each worker that it starts. New reads it once and the client sends it to the engine as the worker's fx. When III_FX is set and is not a JSON object with only a "ceiling" that is one of unknown, self-declared, declared, confirmed, the client fails at once and never dials: `Client.Connect` returns the reason and `Client.FatalError` reports it.
+
 **Signature**
 
 ```go

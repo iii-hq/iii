@@ -1,0 +1,160 @@
+{
+  "description": "iii fx: how an SDK reads III_FX, the JSON object that iii compose gives each worker it starts. Each SDK runs every case: `env` is the value of III_FX (absent: not set). `expect.fx` is the `fx` that the SDK sends in the payload of engine::workers::register (null: no `fx` key). `expect.error` is text that the message of the error must contain: the SDK stops at the start with it, and sends nothing.",
+  "cases": [
+    { "name": "not set: no fx", "expect": { "fx": null } },
+    { "name": "empty: no fx, as for the other III_ variables", "env": "", "expect": { "fx": null } },
+    {
+      "name": "ceiling confirmed",
+      "env": "{\"ceiling\":\"confirmed\"}",
+      "expect": { "fx": { "ceiling": "confirmed" } }
+    },
+    {
+      "name": "ceiling declared",
+      "env": "{\"ceiling\":\"declared\"}",
+      "expect": { "fx": { "ceiling": "declared" } }
+    },
+    {
+      "name": "ceiling self-declared",
+      "env": "{\"ceiling\":\"self-declared\"}",
+      "expect": { "fx": { "ceiling": "self-declared" } }
+    },
+    {
+      "name": "ceiling unknown",
+      "env": "{\"ceiling\":\"unknown\"}",
+      "expect": { "fx": { "ceiling": "unknown" } }
+    },
+    {
+      "name": "spaces and new lines around the JSON",
+      "env": " \n{ \"ceiling\" : \"self-declared\" }\t",
+      "expect": { "fx": { "ceiling": "self-declared" } }
+    },
+    { "name": "a word, not JSON", "env": "confirmed", "expect": { "error": "III_FX is not valid JSON" } },
+    {
+      "name": "JSON that is cut",
+      "env": "{\"ceiling\":\"confirmed\"",
+      "expect": { "error": "III_FX is not valid JSON" }
+    },
+    {
+      "name": "text after the JSON",
+      "env": "{\"ceiling\":\"confirmed\"} x",
+      "expect": { "error": "III_FX is not valid JSON" }
+    },
+    { "name": "only spaces", "env": "  ", "expect": { "error": "III_FX is not valid JSON" } },
+    { "name": "NaN is not JSON", "env": "{\"ceiling\":NaN}", "expect": { "error": "III_FX is not valid JSON" } },
+    {
+      "name": "a string, not an object",
+      "env": "\"confirmed\"",
+      "expect": { "error": "III_FX must be a JSON object such as {\"ceiling\":\"confirmed\"}, not \"confirmed\"" }
+    },
+    {
+      "name": "null, not an object",
+      "env": "null",
+      "expect": { "error": "III_FX must be a JSON object such as {\"ceiling\":\"confirmed\"}, not null" }
+    },
+    {
+      "name": "an array, not an object",
+      "env": "[\"confirmed\"]",
+      "expect": { "error": "III_FX must be a JSON object such as {\"ceiling\":\"confirmed\"}, not [\"confirmed\"]" }
+    },
+    {
+      "name": "a number, not an object",
+      "env": "3",
+      "expect": { "error": "III_FX must be a JSON object such as {\"ceiling\":\"confirmed\"}, not 3" }
+    },
+    {
+      "name": "no ceiling",
+      "env": "{}",
+      "expect": { "error": "III_FX has no \"ceiling\": give one of unknown, self-declared, declared, confirmed" }
+    },
+    {
+      "name": "another key (tiers come later)",
+      "env": "{\"ceiling\":\"confirmed\",\"tiers\":{}}",
+      "expect": { "error": "III_FX has an unknown key \"tiers\": the only key is \"ceiling\"" }
+    },
+    {
+      "name": "only another key: the unknown key is named first",
+      "env": "{\"sealed\":true}",
+      "expect": { "error": "III_FX has an unknown key \"sealed\": the only key is \"ceiling\"" }
+    },
+    {
+      "name": "two other keys: the first in sorted order is named",
+      "env": "{\"tiers\":1,\"sealed\":true,\"ceiling\":\"confirmed\"}",
+      "expect": { "error": "III_FX has an unknown key \"sealed\": the only key is \"ceiling\"" }
+    },
+    {
+      "name": "a key in capitals is another key",
+      "env": "{\"Ceiling\":\"confirmed\"}",
+      "expect": { "error": "III_FX has an unknown key \"Ceiling\": the only key is \"ceiling\"" }
+    },
+    {
+      "name": "a grade in capitals",
+      "env": "{\"ceiling\":\"Confirmed\"}",
+      "expect": {
+        "error": "III_FX \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not \"Confirmed\""
+      }
+    },
+    {
+      "name": "self_declared with an underscore",
+      "env": "{\"ceiling\":\"self_declared\"}",
+      "expect": {
+        "error": "III_FX \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not \"self_declared\""
+      }
+    },
+    {
+      "name": "the grade of an item, not of a function",
+      "env": "{\"ceiling\":\"ran\"}",
+      "expect": {
+        "error": "III_FX \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not \"ran\""
+      }
+    },
+    {
+      "name": "a grade with a space",
+      "env": "{\"ceiling\":\" confirmed\"}",
+      "expect": {
+        "error": "III_FX \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not \" confirmed\""
+      }
+    },
+    {
+      "name": "an empty grade",
+      "env": "{\"ceiling\":\"\"}",
+      "expect": {
+        "error": "III_FX \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not \"\""
+      }
+    },
+    {
+      "name": "ceiling null",
+      "env": "{\"ceiling\":null}",
+      "expect": {
+        "error": "III_FX \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not null"
+      }
+    },
+    {
+      "name": "ceiling true",
+      "env": "{\"ceiling\":true}",
+      "expect": {
+        "error": "III_FX \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not true"
+      }
+    },
+    {
+      "name": "ceiling a number",
+      "env": "{\"ceiling\":1}",
+      "expect": {
+        "error": "III_FX \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not 1"
+      }
+    },
+    {
+      "name": "ceiling a list",
+      "env": "{\"ceiling\":[\"confirmed\"]}",
+      "expect": {
+        "error": "III_FX \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not [\"confirmed\"]"
+      }
+    },
+    {
+      "name": "ceiling an object",
+      "env": "{\"ceiling\":{\"grade\":\"confirmed\"}}",
+      "expect": {
+        "error": "III_FX \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not {\"grade\":\"confirmed\"}"
+      }
+    }
+  ]
+}
