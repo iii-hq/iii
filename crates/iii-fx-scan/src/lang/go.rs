@@ -109,8 +109,10 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if node.kind() != "import_spec" {
             continue;
         }
-        let path = text(node.field("path"));
-        let path = strip_chars(&path, &['"', '`']);
+        let Some(path) = string_value(node.field("path")) else {
+            continue;
+        };
+        let path = path.as_str();
         if let Some(worker) = path
             .strip_prefix(LIBRARY)
             .and_then(|rest| rest.strip_prefix('/'))
@@ -239,6 +241,74 @@ fn identifiers(node: Option<N>, out: &mut Vec<String>) {
             out.push(part.text());
         }
     }
+}
+
+/// The value of a Go string literal: a raw string as it is (with no
+/// carriage return), an interpreted one with its escapes decoded.
+fn string_value(node: Option<N>) -> Option<String> {
+    let node = node?;
+    match node.kind() {
+        "raw_string_literal" => Some(strip_chars(&node.text(), &['`']).replace('\r', "")),
+        "interpreted_string_literal" => {
+            let mut bytes = Vec::new();
+            for part in node.named() {
+                match part.kind() {
+                    "interpreted_string_literal_content" => {
+                        bytes.extend(part.text().as_bytes());
+                    }
+                    "escape_sequence" => bytes.extend(escape(&part.text())?),
+                    _ => return None,
+                }
+            }
+            String::from_utf8(bytes).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The bytes of one escape sequence of an interpreted string.
+fn escape(sequence: &str) -> Option<Vec<u8>> {
+    let body = sequence.strip_prefix('\\')?;
+    let code = |digits: &str, radix| u32::from_str_radix(digits, radix).ok();
+    let utf8 = |code: u32| Some(char::from_u32(code)?.to_string().into_bytes());
+    let first = body.chars().next()?;
+    let rest = &body[first.len_utf8()..];
+    // `\x`, `\u`, `\U` and octal have a fixed count of digits; the grammar
+    // can take more, which are plain text.
+    let fixed = |count: usize, radix| {
+        let digits = rest.get(..count)?;
+        Some((code(digits, radix)?, &rest[count..]))
+    };
+    let (mut out, tail) = match first {
+        'x' => {
+            let (byte, tail) = fixed(2, 16)?;
+            (vec![u8::try_from(byte).ok()?], tail)
+        }
+        'u' => {
+            let (code, tail) = fixed(4, 16)?;
+            (utf8(code)?, tail)
+        }
+        'U' => {
+            let (code, tail) = fixed(8, 16)?;
+            (utf8(code)?, tail)
+        }
+        '0'..='7' => {
+            let (byte, tail) = fixed(2, 8)?;
+            let byte = code(&first.to_string(), 8)? * 64 + byte;
+            (vec![u8::try_from(byte).ok()?], tail)
+        }
+        'a' => (vec![0x07], rest),
+        'b' => (vec![0x08], rest),
+        'f' => (vec![0x0c], rest),
+        'n' => (vec![b'\n'], rest),
+        'r' => (vec![b'\r'], rest),
+        't' => (vec![b'\t'], rest),
+        'v' => (vec![0x0b], rest),
+        '\\' | '"' => (vec![first as u8], rest),
+        _ => return None,
+    };
+    out.extend(tail.as_bytes());
+    Some(out)
 }
 
 /// The name of the package of a worker in the library: the worker name in lower

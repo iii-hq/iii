@@ -205,6 +205,14 @@ fn shadowed(node: N, name: &str) -> bool {
         for child in scope.named() {
             declared(child, &mut local);
         }
+        // The cases of a switch are one block: a case falls through to the next.
+        if scope.kind() == "switch_body" {
+            for case in scope.named() {
+                for child in case.named() {
+                    declared(child, &mut local);
+                }
+            }
+        }
         // The name of a function or class expression is its own, inside it.
         if scope.is(&[
             "function_expression",
@@ -224,6 +232,12 @@ fn shadowed(node: N, name: &str) -> bool {
             while let Some(n) = todo.pop() {
                 if n.kind() == "variable_declaration" {
                     declared(n, &mut local);
+                }
+                // `for (var state of all)`
+                if n.kind() == "for_in_statement"
+                    && n.field("kind").is_some_and(|kind| kind.text() == "var")
+                {
+                    pattern_names(n.field("left"), &mut local);
                 }
                 if !n.is(&FUNCTIONS) && n.kind() != "class_body" {
                     todo.extend(n.named());

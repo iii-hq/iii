@@ -510,9 +510,13 @@ fn shadowed(function: N) -> bool {
     let at = function.start();
     let inside = |node: Option<N>| node.is_some_and(|node| within(function, node));
     let mut part = function.parent();
+    // Out of a function item, only items are seen: not the values of the
+    // functions around it.
+    let mut items_only = false;
     while let Some(scope) = part {
         let mut local = Vec::new();
         match scope.kind() {
+            _ if items_only && scope.kind() != "block" => {}
             "function_item" => {
                 for parameter in scope
                     .field("parameters")
@@ -548,7 +552,7 @@ fn shadowed(function: N) -> bool {
             "block" => {
                 for statement in scope.named() {
                     match statement.kind() {
-                        "let_declaration" if statement.end() <= at => {
+                        "let_declaration" if !items_only && statement.end() <= at => {
                             pattern_names(statement.field("pattern"), &mut local);
                         }
                         // A function of a block is its name in all of the block.
@@ -562,6 +566,7 @@ fn shadowed(function: N) -> bool {
         if local.contains(&name) {
             return true;
         }
+        items_only |= scope.kind() == "function_item";
         part = scope.parent();
     }
     false

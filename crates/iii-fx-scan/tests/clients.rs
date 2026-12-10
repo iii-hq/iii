@@ -300,6 +300,35 @@ fn javascript_a_function_expression_name_and_parameter_defaults() {
     );
 }
 
+#[test]
+fn javascript_the_cases_of_a_switch_are_one_block_and_a_for_var_is_the_function_s() {
+    let folder = worker(
+        "js-switch-for",
+        &[(
+            "worker.ts",
+            "import { state } from 'worker-clients'\n\
+             function a(n, local) { switch (n) { case 0: let state = local; case 1: state.set({}) } }\n\
+             function b(n) { switch (n) { case 0: { let state = 1 } case 1: state.set({}) } }\n\
+             function c() { switch (state.set({})) { case 0: let state = 1 } }\n\
+             function d(n) { switch (n) { default: state.set({}); case 1: const state = 1 } }\n\
+             function e(local) { for (var state of [local]) {} return state.set({}) }\n\
+             function f(local) { for (var state in local) {} return state.set({}) }\n\
+             function g(local) { for (let state of [local]) {} return state.set({}) }\n\
+             function h(x = state.set({})) { for (var state of []) {} }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&javascript())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(3, "state::set", "state.set"),
+            row(4, "state::set", "state.set"),
+            row(8, "state::set", "state.set"),
+            row(9, "state::set", "state.set"),
+        ]
+    );
+}
+
 /// A local object with the name of an import is not the library: its
 /// `set` is the local function, and the handler reaches it.
 #[test]
@@ -958,6 +987,36 @@ fn rust_a_local_name_hides_a_function_of_a_use() {
     );
 }
 
+/// A function item does not see the values of the function around it, only
+/// its items. A closure sees them.
+#[test]
+fn rust_a_nested_function_does_not_see_the_outer_values() {
+    let folder = worker(
+        "rs-nested",
+        &[(
+            "src/main.rs",
+            "use worker_clients::state::set;\n\
+             async fn a(set: Setter) {\n\
+             \x20   async fn inner() { set(input).await; }\n\
+             \x20   let f = || set(input);\n\
+             }\n\
+             async fn b() {\n\
+             \x20   let set = 1;\n\
+             \x20   fn inner() { set(input); }\n\
+             }\n\
+             async fn c() {\n\
+             \x20   fn set() {}\n\
+             \x20   fn inner() { set(input); }\n\
+             }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&rust())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [row(3, "state::set", "set"), row(8, "state::set", "set")]
+    );
+}
+
 // ---------------------------------------------------------------- Go
 
 fn go() -> Bindings {
@@ -1149,6 +1208,44 @@ fn go_a_local_name_hides_the_package_in_its_scope() {
             row(21, "state::set", "state.Set"),
             row(22, "state::set", "state.Set"),
             row(26, "state::set", "state.Set"),
+        ]
+    );
+}
+
+/// An import path is the value of its string: its escapes are decoded.
+#[test]
+fn go_an_import_path_with_escapes_is_its_value() {
+    let folder = worker(
+        "go-escapes",
+        &[(
+            "main.go",
+            "package main\n\
+             import (\n\
+             \t\"worker-clients/\\x73tate\"\n\
+             \th \"worker-clients/iii\\u002dhttp\"\n\
+             \to \"worker-clients/\\163tate\"\n\
+             \tr `worker-clients/state`\n\
+             )\n\
+             func run() {\n\
+             \tstate.Set(ctx, input)\n\
+             \th.WebhookListenerStatus(ctx, input)\n\
+             \to.Set(ctx, input)\n\
+             \tr.Set(ctx, input)\n\
+             }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&go())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(9, "state::set", "state.Set"),
+            row(
+                10,
+                "http::webhook-listener::status",
+                "h.WebhookListenerStatus"
+            ),
+            row(11, "state::set", "o.Set"),
+            row(12, "state::set", "r.Set"),
         ]
     );
 }
