@@ -174,7 +174,7 @@ async fn check_in(
 ) -> Result<Checked, FxError> {
     progress.phase("reading the worker").await;
     let compose = compose.map(target::load_compose).transpose()?;
-    let target = target::read_target(&folder.to_string_lossy(), folder, compose.as_ref())?;
+    let mut target = target::read_target(&folder.to_string_lossy(), folder, compose.as_ref())?;
     host_vm()?;
     let host = Host::current()?;
     let cache = crate::state::StateStore::package_cache()
@@ -194,6 +194,7 @@ async fn check_in(
         .collect();
 
     progress.phase("reading the source").await;
+    target.read_library(compose.as_ref());
     let interfaces = target.interfaces(&folders)?;
     let (files, unread) = target.files(&folders);
     let (target, plan) = tokio::task::spawn_blocking(move || {

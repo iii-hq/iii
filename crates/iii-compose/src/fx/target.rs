@@ -913,6 +913,18 @@ impl Target {
             .collect()
     }
 
+    /// Reads the library again just before the interfaces of the run: the
+    /// fetch of the packages takes time, and the bindings and the stale
+    /// warnings must read the same files as the plan. A target with no
+    /// compose entry has no library.
+    pub fn read_library(&mut self, compose: Option<&ComposeFile>) {
+        if self.compose.is_some()
+            && let Some(compose) = compose
+        {
+            self.library = clients::library_of(compose);
+        }
+    }
+
     /// The `interface.json` of each worker that the target needs, by name. A
     /// `path://` worker has it in its folder; a package beside its binary,
     /// whose folder `packages` gives by name. A worker with none is skipped.
@@ -2244,6 +2256,34 @@ mod tests {
         let web = library_target(&tree, "web");
         assert_eq!(web.library, None);
         assert_eq!(web.bindings(&IndexMap::new()), Bindings::default());
+    }
+
+    /// The library is read again with the interfaces of the run: an
+    /// interface that changed during the fetch gives its new hash.
+    #[test]
+    fn the_library_is_read_again_with_the_interfaces() {
+        let tree = library_project();
+        let compose =
+            tree.compose(&fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"));
+        let mut web = library_target(&tree, "web");
+        let sha = |target: &Target| {
+            let library = target.library.as_ref().expect("a library");
+            library
+                .workers
+                .iter()
+                .find(|w| w.name == "state")
+                .map(|w| w.sha256.clone())
+        };
+        let before = sha(&web);
+        tree.write("workers/state/interface.json", r#"{"functions": []}"#);
+        web.read_library(Some(&compose));
+        assert_ne!(sha(&web), before);
+        // A target with no compose entry has none.
+        let mut alone = library_target(&tree, "web");
+        alone.compose = None;
+        alone.library = None;
+        alone.read_library(Some(&compose));
+        assert_eq!(alone.library, None);
     }
 
     /// Python reads a name in NFKC: the names are compared in NFKC before a
