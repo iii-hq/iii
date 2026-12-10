@@ -586,3 +586,74 @@ fn the_last_field_of_the_options_gives_the_id() {
     let found = scan_worker(&folder, None, Some("w")).expect("the scan");
     assert_eq!(ids(&found), ["w::after", "w::quoted", "w::two"]);
 }
+
+const PYTHON_SCOPES: &str = r#"from iii import fn
+
+
+def boot():
+    from iii import fn as define
+
+    @define
+    def created(p):
+        return p
+
+
+def setup():
+    import iii as sdk
+
+    @sdk.fn
+    def started(p):
+        return p
+
+
+def hidden(fn):
+    @fn
+    def not_sdk(p):
+        return p
+
+
+def other():
+    from other import fn
+
+    @fn
+    def other_fn(p):
+        return p
+
+
+class Handlers:
+    from iii import fn as method_fn
+
+    @method_fn
+    def in_class(p):
+        return p
+
+
+@define
+def leaked(p):
+    return p
+
+
+@fn
+@cache
+def under(p):
+    return p
+
+
+@cache
+@fn
+def over(p):
+    return p
+"#;
+
+/// A function or a class can import the SDK for a definition in it, and a
+/// name of a function hides the import of the file. A decorator under `@fn`
+/// gives it another function: its id is not known.
+#[test]
+fn python_imports_in_a_function() {
+    let folder = worker("python-scopes", &[("worker.py", PYTHON_SCOPES)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(
+        ids(&found),
+        ["w::created", "w::in_class", "w::over", "w::started"]
+    );
+}

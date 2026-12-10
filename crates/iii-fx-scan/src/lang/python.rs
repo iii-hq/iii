@@ -223,7 +223,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if from_module.is_none() && !in_functions.contains(&name) {
             return None;
         }
-        match local_binding(first, &name) {
+        match local_binding(first, &name, bindings_of) {
             Some(Local::Hidden) => None,
             Some(Local::Library(prefix)) => Some(prefix.into_iter().chain(rest).collect())
                 .filter(|path: &Vec<String>| wanted(path)),
@@ -272,39 +272,32 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
 /// import iii                       @iii.fn, @iii.fn(...), with `as`
 /// ```
 ///
-/// The id is `function_id=`, else the name of the function. A `**options`
-/// argument can hold `function_id`: then the id is not known.
+/// The import is at the top of the file, or in a function or a class around
+/// the definition. The id is `function_id=`, else the name of the function.
+/// A `**options` argument can hold `function_id`, and a decorator under `@fn`
+/// gives it another function, with another `__name__`: then the id is not known.
 pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
-    let mut names = Vec::new(); // the names of `fn` in the file
-    let mut modules = Vec::new(); // the names of the SDK module
+    let mut names = Vec::new(); // the names of `fn` at the top of the file
+    let mut modules = Vec::new(); // the names of the SDK module at the top of the file
+    let mut imported = false; // the file imports the SDK
     for node in root.walk() {
-        if node.kind() == "import_from_statement" && nfkc(&text(node.field("module_name"))) == SDK {
-            for part in node.fields("name") {
-                let (name, alias) = match part.kind() {
-                    "aliased_import" => (part.field("name"), part.field("alias")),
-                    _ => (Some(part), Some(part)),
-                };
-                if nfkc(&text(name)) == "fn" {
-                    names.push(nfkc(&text(alias)));
-                }
-            }
-        } else if node.kind() == "import_statement" {
-            // `import iii` and `import iii.fx` bind `iii`; `import iii as sdk` binds `sdk`.
-            for part in node.fields("name") {
-                let module = match part.kind() {
-                    "aliased_import" => (nfkc(&text(part.field("name"))) == SDK)
-                        .then(|| nfkc(&text(part.field("alias")))),
-                    _ => {
-                        (nfkc(&part.text()).split('.').next() == Some(SDK)).then(|| SDK.to_string())
-                    }
-                };
-                modules.extend(module);
+        let imports = sdk_imports(node);
+        imported |= imports.iter().any(|(_, path)| path.is_some());
+        if in_scope(node) {
+            continue;
+        }
+        for (bound, path) in imports {
+            match path.as_deref() {
+                Some([_]) => modules.push(bound),
+                Some(_) => names.push(bound),
+                None => {}
             }
         }
     }
-    if names.is_empty() && modules.is_empty() {
+    if !imported {
         return Vec::new();
     }
+    let fn_path = [SDK.to_string(), "fn".to_string()];
     let mut out = Vec::new();
     for node in root.walk() {
         if node.kind() != "decorated_definition" {
@@ -316,41 +309,49 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
         else {
             continue;
         };
-        for decorator in node.named() {
-            if decorator.kind() != "decorator" {
-                continue;
-            }
+        let decorators: Vec<N> = node
+            .named()
+            .into_iter()
+            .filter(|d| d.kind() == "decorator")
+            .collect();
+        for (index, &decorator) in decorators.iter().enumerate() {
             let Some(&expression) = decorator.named().first() else {
                 continue;
             };
             let call = (expression.kind() == "call").then_some(expression);
             let callee = call.map_or(Some(expression), |call| call.field("function"));
-            // The name that the decorator starts at: `fn` or `define`, or the module of `iii.fn`.
-            let head = match callee {
-                Some(f) if f.kind() == "identifier" && names.contains(&nfkc(&f.text())) => f,
+            // The name that the decorator starts at: `fn` or `define`, or the module of
+            // `iii.fn`; its path in the SDK, and whether the top of the file imports it.
+            let (head, wanted, at_top) = match callee {
+                Some(f) if f.kind() == "identifier" => {
+                    (f, &fn_path[..], names.contains(&nfkc(&f.text())))
+                }
                 Some(f) if f.kind() == "attribute" && nfkc(&text(f.field("attribute"))) == "fn" => {
                     match f.field("object") {
-                        Some(o)
-                            if o.kind() == "identifier" && modules.contains(&nfkc(&o.text())) =>
-                        {
-                            o
+                        Some(o) if o.kind() == "identifier" => {
+                            (o, &fn_path[..1], modules.contains(&nfkc(&o.text())))
                         }
                         _ => continue,
                     }
                 }
                 _ => continue,
             };
-            // A name of a function around the definition hides the import.
-            if local_binding(head, &nfkc(&head.text())).is_some() {
-                continue;
+            // A function or a class around the definition can import the SDK, or
+            // bind the name to another value.
+            match local_binding(head, &nfkc(&head.text()), sdk_bindings_of) {
+                Some(Local::Library(path)) if path == wanted => {}
+                None if at_top => {}
+                _ => continue,
             }
             let arguments = call
                 .and_then(|call| call.field("arguments"))
                 .map(|args| args.named())
                 .unwrap_or_default();
+            let innermost = index + 1 == decorators.len();
             let id = match call.and_then(|call| keyword_argument(call, "function_id")) {
                 Some(value) => Id::Written(value),
                 None if arguments.iter().any(|a| a.kind() == "dictionary_splat") => Id::Unknown,
+                None if !innermost => Id::Unknown,
                 None => Id::Inferred(nfkc(&text(handler.field("name")))),
             };
             out.push(Site {
@@ -361,6 +362,69 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
         }
     }
     out
+}
+
+/// The names that an import binds, with the path in the SDK of each one:
+/// `["iii"]` for the module, `["iii", "fn"]` for `fn`, None for another value.
+fn sdk_imports(node: N) -> Vec<(String, Option<Vec<String>>)> {
+    let mut out = Vec::new();
+    if node.kind() == "import_from_statement" {
+        let from_sdk = nfkc(&text(node.field("module_name"))) == SDK;
+        for part in node.fields("name") {
+            let (name, alias) = match part.kind() {
+                "aliased_import" => (part.field("name"), part.field("alias")),
+                _ => (Some(part), Some(part)),
+            };
+            let name = nfkc(&text(name));
+            let path = (from_sdk && name == "fn").then(|| vec![SDK.to_string(), name]);
+            out.push((nfkc(&text(alias)), path));
+        }
+    } else if node.kind() == "import_statement" {
+        // `import iii` and `import iii.fx` bind `iii`; `import iii as sdk` binds `sdk`.
+        for part in node.fields("name") {
+            let (bound, sdk) = match part.kind() {
+                "aliased_import" => (
+                    nfkc(&text(part.field("alias"))),
+                    nfkc(&text(part.field("name"))) == SDK,
+                ),
+                _ => {
+                    let module = nfkc(&part.text());
+                    let first = module.split('.').next().unwrap_or_default().to_string();
+                    let sdk = first == SDK;
+                    (first, sdk)
+                }
+            };
+            out.push((bound, sdk.then(|| vec![SDK.to_string()])));
+        }
+    }
+    out
+}
+
+/// The names that a statement binds, as [`bindings_of`] gives them, with the
+/// path in the SDK of each import of it.
+fn sdk_bindings_of(node: N) -> Vec<Binding> {
+    let at = bound_at(node);
+    if node.is(&["import_statement", "import_from_statement"]) {
+        return sdk_imports(node)
+            .into_iter()
+            .map(|(name, path)| (at, name, path))
+            .collect();
+    }
+    let mut other = Vec::new();
+    binds(node, &mut other);
+    other.into_iter().map(|name| (at, name, None)).collect()
+}
+
+/// The node is in a function or a class: a name that it binds is not one of the file.
+fn in_scope(node: N) -> bool {
+    let mut part = node.parent();
+    while let Some(p) = part {
+        if p.is(&["function_definition", "lambda", "class_definition"]) {
+            return true;
+        }
+        part = p.parent();
+    }
+    false
 }
 
 /// What a statement at the top level of the file does to one of its names.
@@ -412,6 +476,10 @@ impl Module {
     }
 }
 
+/// A name that a statement binds: (where, the name, its path in the library
+/// or the SDK, None for another value).
+type Binding = (usize, String, Option<Vec<String>>);
+
 /// How a function around a node binds a name.
 enum Local {
     /// To another value: a parameter, an assignment, an import of another module.
@@ -438,7 +506,7 @@ fn runs_at_load(node: N) -> bool {
 /// The names that a node binds, in their order, each with its place and its
 /// path in the library (None: another value). The clauses of `import a as s,
 /// b as s` are in their order: the last one binds `s`.
-fn bindings_of(node: N) -> Vec<(usize, String, Option<Vec<String>>)> {
+fn bindings_of(node: N) -> Vec<Binding> {
     let at = bound_at(node);
     if node.kind() == "import_statement" {
         return node
@@ -638,7 +706,7 @@ fn parameter_names(parameters: Option<N>, out: &mut Vec<String>) {
 /// last one. A comprehension binds its variables. A default value, an
 /// annotation and the first iterable of a comprehension run in the scope
 /// around it. A function or a comprehension does not see a class body.
-fn local_binding(node: N, name: &str) -> Option<Local> {
+fn local_binding(node: N, name: &str, bindings: fn(N) -> Vec<Binding>) -> Option<Local> {
     let at = node.start();
     let mut later = false; // the node is in a function in the scope
     let mut nested = false; // the node is in a function or a comprehension in the scope
@@ -672,7 +740,7 @@ fn local_binding(node: N, name: &str) -> Option<Local> {
                         break;
                     }
                     found.extend(
-                        bindings_of(n)
+                        bindings(n)
                             .into_iter()
                             .filter(|(_, bound, _)| bound == name)
                             .map(|(at, _, path)| (at, path)),
