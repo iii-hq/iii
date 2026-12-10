@@ -881,3 +881,24 @@ fn typescript_static_block_owns_its_var() {
     let found = scan_worker(&folder, None, Some("w")).expect("the scan");
     assert_eq!(ids(&found), ["w::create", "w::deep"]);
 }
+
+const RUST_ROOTED_USE: &str = r#"use ::iii_sdk::function;
+
+#[function]
+fn create(p: In) -> Out { p }
+
+mod globbed {
+    use ::iii_sdk::*;
+
+    #[function]
+    fn from_glob(p: In) -> Out { p }
+}
+"#;
+
+/// `use ::iii_sdk::function` and `use ::iii_sdk::*` import the crate.
+#[test]
+fn rust_rooted_use() {
+    let folder = worker("rust-rooted-use", &[("src/main.rs", RUST_ROOTED_USE)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(ids(&found), ["w::create", "w::from_glob"]);
+}

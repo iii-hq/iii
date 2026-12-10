@@ -379,6 +379,10 @@ fn resolved(node: N, path: &[String]) -> Vec<String> {
                 uses(argument, &[], &mut names, &mut globs);
             }
         }
+        // `use ::iii_sdk::function` is `use iii_sdk::function`.
+        for imported in names.values_mut().chain(globs.iter_mut()) {
+            imported.retain(|part| !part.is_empty());
+        }
         if let Some(prefix) = names.get(&path[0]) {
             return joined(prefix, path[1..].iter().cloned());
         }
