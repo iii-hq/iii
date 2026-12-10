@@ -10,6 +10,7 @@ mod go;
 mod javascript;
 mod python;
 
+pub(crate) use javascript::string_value;
 pub(crate) use python::nfkc as python_name;
 mod rust;
 
