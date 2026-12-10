@@ -638,7 +638,8 @@ fn place_in_repository(dir: &Path, git: &str, ceiling: Option<&Path>) -> Result<
     let said = String::from_utf8_lossy(&out.stdout);
     let mut lines = said.lines();
     Ok(match lines.next() {
-        Some("true") => Place::At(lines.next().unwrap_or("").trim().to_owned()),
+        // As git writes it: a folder's name may start with a space.
+        Some("true") => Place::At(lines.next().unwrap_or("").to_owned()),
         _ => Place::Outside,
     })
 }
@@ -1874,6 +1875,11 @@ mod tests {
         assert_eq!(
             place_in_repository(&root.join("services/a"), "git", ceiling).unwrap(),
             Place::At("services/a/".into())
+        );
+        std::fs::create_dir(root.join(" lead")).unwrap();
+        assert_eq!(
+            place_in_repository(&root.join(" lead"), "git", ceiling).unwrap(),
+            Place::At(" lead/".into())
         );
     }
 
