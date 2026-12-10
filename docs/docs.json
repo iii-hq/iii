@@ -220,8 +220,6 @@
                   "next/creating-workers/workers",
                   "next/creating-workers/functions",
                   "next/how-to/define-functions-with-fn",
-                  "next/how-to/define-a-go-function-with-fn",
-                  "next/how-to/define-python-functions-with-fn",
                   "next/how-to/call-workers-with-worker-clients",
                   "next/creating-workers/observable-functions",
                   "next/creating-workers/worker-manifest",
