@@ -84,3 +84,24 @@ ignored (the second one: calls named `calls` and `currentClient`, the names of
 module bindings); they need `pnpm install` at the root of the repository, and
 the first one builds the Node SDK (`pnpm --filter iii-sdk... run build`):
 `cargo test -p iii-compose --test fx_generate -- --ignored`.
+
+`tests/fx_generate_writers.rs` calls `fx::generate` with `target=rust`,
+`python` and `go` on the same six interfaces; its Rust workers take
+`iii-sdk = "0.28"` and its Go worker the Go SDK `v0.28.0-rc.4`, so the golden
+files do not change with the version of this tree.
+
+| Folder | What it has |
+|--------|-------------|
+| `generate/rust/` | The crate `worker-clients`, byte for byte. |
+| `generate/python/` | The package `worker_clients`, byte for byte. |
+| `generate/go/` | The module `worker-clients`, byte for byte. |
+
+`FX_GENERATE_BLESS=1 cargo test -p iii-compose --test fx_generate_writers`
+writes them again. Three tests are ignored: each builds a consumer of a library
+with the SDK of this tree (`rustfmt --check`, `cargo build`, `cargo clippy`;
+`uv`, `mypy --strict`; `gofmt -l`, `go vet`, `go build`). With
+`III_FX_ENGINE_URL=ws://127.0.0.1:49199` (the SDK test engine) each consumer
+also calls `state::set` and `state::get` through its library:
+`cargo test -p iii-compose --test fx_generate_writers -- --ignored`.
+`III_FX_SCRATCH` and `III_FX_CARGO_TARGET` keep the consumers and their build
+between the runs.

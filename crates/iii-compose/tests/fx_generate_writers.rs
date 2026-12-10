@@ -1,0 +1,1096 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! `fx::generate` for the Rust, Python and Go targets, with no daemon: the
+//! library of the six fixture interfaces, its golden files
+//! (`tests/fx/generate/<target>/`), and the rules of each language.
+//!
+//! `FX_GENERATE_BLESS=1` writes the golden files again. The tests that build
+//! a consumer of a library (cargo, mypy, go) are ignored: they need the
+//! tooling of each language. The tests that call the SDK test engine need
+//! `III_FX_ENGINE_URL` too (`ws://127.0.0.1:49199`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use iii_compose::fx::Place;
+use iii_compose::fx::error::FxError;
+use iii_compose::fx::generate::{GenerateRequest, GenerateResult, Install, generate};
+
+/// The fixture workers, and the language of each one (`None`: a package).
+const WORKERS: [(&str, Option<&str>); 6] = [
+    ("audit", Some("python")),
+    ("http", None),
+    ("notes", Some("rust")),
+    ("orders", Some("typescript")),
+    ("state", Some("rust")),
+    ("stock", Some("go")),
+];
+
+const TARGETS: [&str; 3] = ["rust", "python", "go"];
+
+/// The iii-sdk of the Rust workers of the project, and the Go SDK of its Go worker.
+const RUST_SDK: &str = "iii-sdk = \"0.28\"\n";
+const GO_SDK: &str = "v0.28.0-rc.4";
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fx")
+}
+
+fn tree() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn golden(target: &str) -> PathBuf {
+    fixtures().join("generate").join(target)
+}
+
+fn library(root: &Path, target: &str) -> PathBuf {
+    root.join("worker-clients").join(target)
+}
+
+fn cargo_toml(dependency: &str) -> String {
+    format!(
+        "[package]\nname = \"w\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependency}"
+    )
+}
+
+fn go_mod(version: &str) -> String {
+    format!(
+        "module stock\n\ngo 1.26.0\n\nrequire github.com/iii-hq/iii/sdk/packages/go/iii {version}\n"
+    )
+}
+
+/// A project of the six fixtures: the compose file, and a folder for each
+/// worker with `iii.worker.yaml`, `interface.json`, and the SDK of its language.
+fn project() -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let mut compose = String::from("containers:\n");
+    for (name, language) in WORKERS {
+        let folder = match language {
+            Some(language) => {
+                compose.push_str(&format!("  {name}:\n    worker: path://workers/{name}\n"));
+                let folder = root.path().join("workers").join(name);
+                fs::create_dir_all(&folder).expect("folder");
+                fs::write(
+                    folder.join("iii.worker.yaml"),
+                    format!("name: {name}\nlanguage: {language}\n"),
+                )
+                .expect("manifest");
+                match language {
+                    "rust" => fs::write(folder.join("Cargo.toml"), cargo_toml(RUST_SDK)),
+                    "go" => fs::write(folder.join("go.mod"), go_mod(GO_SDK)),
+                    _ => Ok(()),
+                }
+                .expect("the SDK");
+                folder
+            }
+            None => {
+                compose.push_str(&format!(
+                    "  {name}:\n    worker: package://{name}\n    version: 0.23.6\n"
+                ));
+                let folder = root.path().join(".iii/workers").join(name);
+                fs::create_dir_all(&folder).expect("folder");
+                folder
+            }
+        };
+        fs::copy(
+            fixtures().join(name).join("interface.json"),
+            folder.join("interface.json"),
+        )
+        .expect("interface");
+    }
+    fs::write(root.path().join("worker-compose.yaml"), compose).expect("compose");
+    root
+}
+
+/// A project in `root`: each worker, of `language`, with an interface of
+/// these function ids.
+fn small_project(root: &Path, language: &str, workers: &[(&str, &[&str])]) -> PathBuf {
+    let mut compose = String::from("containers:\n");
+    for (name, ids) in workers {
+        compose.push_str(&format!("  {name}:\n    worker: path://workers/{name}\n"));
+        let folder = root.join("workers").join(name);
+        fs::create_dir_all(&folder).expect("folder");
+        fs::write(
+            folder.join("iii.worker.yaml"),
+            format!("name: {name}\nlanguage: {language}\n"),
+        )
+        .expect("manifest");
+        let functions: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({ "id": id }))
+            .collect();
+        fs::write(
+            folder.join("interface.json"),
+            serde_json::json!({ "functions": functions }).to_string(),
+        )
+        .expect("interface");
+    }
+    fs::write(root.join("worker-compose.yaml"), compose).expect("compose");
+    root.to_path_buf()
+}
+
+fn place(root: &Path) -> Place {
+    Place {
+        compose: Some(root.join("worker-compose.yaml")),
+        working: root.to_path_buf(),
+    }
+}
+
+fn request(target: &str, workers: &[&str]) -> GenerateRequest {
+    GenerateRequest {
+        file: None,
+        target: target.into(),
+        workers: workers.iter().map(|w| w.to_string()).collect(),
+    }
+}
+
+fn run(root: &Path, target: &str, workers: &[&str]) -> GenerateResult {
+    generate(&request(target, workers), &place(root)).expect("generated")
+}
+
+fn run_err(root: &Path, target: &str, workers: &[&str]) -> FxError {
+    generate(&request(target, workers), &place(root)).expect_err("an error")
+}
+
+/// The files under a folder, by path with `/`, with their text.
+fn files(folder: &Path) -> Vec<(String, String)> {
+    fn walk(folder: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
+        for entry in fs::read_dir(folder).expect("read the folder") {
+            let entry = entry.expect("entry");
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if entry.file_type().expect("type").is_dir() {
+                walk(&entry.path(), &format!("{name}/"), out);
+            } else {
+                out.push((name, fs::read_to_string(entry.path()).expect("read")));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(folder, "", &mut out);
+    out.sort();
+    out
+}
+
+fn names(folder: &Path) -> Vec<String> {
+    files(folder).into_iter().map(|(name, _)| name).collect()
+}
+
+fn all() -> Vec<&'static str> {
+    WORKERS.iter().map(|(name, _)| *name).collect()
+}
+
+#[test]
+fn the_library_of_the_six_fixtures_is_the_golden_library_in_each_target() {
+    let root = project();
+    for target in TARGETS {
+        let result = run(root.path(), target, &all());
+        let library = library(root.path(), target);
+        if std::env::var_os("FX_GENERATE_BLESS").is_some() {
+            let _ = fs::remove_dir_all(golden(target));
+            for (name, text) in files(&library) {
+                let path = golden(target).join(&name);
+                fs::create_dir_all(path.parent().expect("a parent")).expect("golden folder");
+                fs::write(path, text).expect("bless");
+            }
+        }
+        let made = files(&library);
+        let expected = files(&golden(target));
+        assert_eq!(
+            made.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            expected.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            "{target}"
+        );
+        for ((name, made), (_, expected)) in made.iter().zip(&expected) {
+            assert_eq!(made, expected, "{target}: {name} is not the golden file");
+        }
+        assert_eq!(result.target, target);
+        assert_eq!(result.workers, all());
+        assert_eq!(result.written.len(), made.len(), "{target}");
+        assert!(result.removed.is_empty(), "{target}");
+        let stale = result
+            .warnings
+            .iter()
+            .filter(|w| w.contains("is older than the source"))
+            .count();
+        assert_eq!(
+            (stale, result.warnings.len()),
+            (5, 5),
+            "{:?}",
+            result.warnings
+        );
+    }
+}
+
+#[test]
+fn each_target_names_the_install_of_its_workers() {
+    let root = project();
+    let install = |worker: &str, command: &str| Install {
+        worker: worker.into(),
+        folder: format!("workers/{worker}"),
+        command: command.into(),
+    };
+    assert_eq!(
+        run(root.path(), "rust", &all()).installs,
+        [
+            install("notes", "cargo add --path ../../worker-clients/rust"),
+            install("state", "cargo add --path ../../worker-clients/rust"),
+        ]
+    );
+    assert_eq!(
+        run(root.path(), "python", &all()).installs,
+        [install(
+            "audit",
+            "pip install -e ../../worker-clients/python"
+        )]
+    );
+    assert_eq!(
+        run(root.path(), "go", &all()).installs,
+        [install(
+            "stock",
+            "go mod edit -require=worker-clients@v0.0.0 -replace=worker-clients=../../worker-clients/go"
+        )]
+    );
+}
+
+#[test]
+fn a_second_call_gives_the_same_bytes_in_each_target() {
+    let root = project();
+    for target in TARGETS {
+        run(root.path(), target, &all());
+        let first = files(&library(root.path(), target));
+        let again = run(root.path(), target, &all());
+        assert!(again.written.is_empty(), "{target}: {:?}", again.written);
+        let again = run(root.path(), target, &[]);
+        assert!(again.written.is_empty(), "{target}: {:?}", again.written);
+        assert_eq!(again.workers, all());
+        assert_eq!(files(&library(root.path(), target)), first, "{target}");
+    }
+}
+
+#[test]
+fn a_named_call_keeps_the_other_workers_and_a_worker_that_left_goes() {
+    let root = project();
+    for target in TARGETS {
+        run(root.path(), target, &["state"]);
+        let result = run(root.path(), target, &["stock"]);
+        assert_eq!(result.workers, ["state", "stock"], "{target}");
+        let made = names(&library(root.path(), target));
+        let (state, stock) = match target {
+            "rust" => ("src/state.rs", "src/stock.rs"),
+            "python" => ("worker_clients/state.py", "worker_clients/stock.py"),
+            _ => ("state/state.go", "stock/stock.go"),
+        };
+        assert!(made.contains(&state.to_string()), "{target}: {made:?}");
+        assert!(made.contains(&stock.to_string()), "{target}: {made:?}");
+    }
+    // `stock` leaves the compose file: its files leave the library, its Go folder too.
+    let compose = root.path().join("worker-compose.yaml");
+    let text = fs::read_to_string(&compose).expect("read");
+    let without = text.replace("  stock:\n    worker: path://workers/stock\n", "");
+    fs::write(&compose, without).expect("write");
+    for target in TARGETS {
+        let result = run(root.path(), target, &[]);
+        assert_eq!(result.workers, ["state"], "{target}");
+        assert_eq!(result.removed.len(), 1, "{target}: {:?}", result.removed);
+    }
+    assert!(!library(root.path(), "go").join("stock").exists());
+    assert!(
+        !fs::read_to_string(library(root.path(), "rust").join("src/lib.rs"))
+            .expect("read")
+            .contains("stock")
+    );
+}
+
+#[test]
+fn a_file_of_a_person_in_the_library_stays_and_is_not_written_over() {
+    let root = project();
+    let cases = [
+        ("rust", "src/helpers.rs", "src/notes.rs"),
+        (
+            "python",
+            "worker_clients/helpers.py",
+            "worker_clients/notes.py",
+        ),
+        ("go", "helpers/helpers.go", "notes/notes.go"),
+    ];
+    for (target, helpers, notes) in cases {
+        run(root.path(), target, &["state"]);
+        let library = library(root.path(), target);
+        let mine = library.join(helpers);
+        fs::create_dir_all(mine.parent().expect("a parent")).expect("folder");
+        fs::write(&mine, "mine\n").expect("write");
+        let result = run(root.path(), target, &[]);
+        assert_eq!(result.workers, ["state"], "{target}");
+        assert_eq!(
+            result.warnings.first().map(String::as_str),
+            Some(
+                format!(
+                    "worker-clients/{target}/{helpers} has no iii:generated header: fx::generate leaves it as it is, and the library does not use it."
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(fs::read_to_string(&mine).expect("read"), "mine\n");
+        let theirs = library.join(notes);
+        fs::create_dir_all(theirs.parent().expect("a parent")).expect("folder");
+        fs::write(&theirs, "theirs\n").expect("write");
+        let error = run_err(root.path(), target, &["notes"]);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "worker-clients/{target}/{notes} is not a file of fx::generate: it has no iii:generated header. Move it, then call again."
+            )
+        );
+        assert_eq!(fs::read_to_string(&theirs).expect("read"), "theirs\n");
+    }
+}
+
+#[test]
+fn two_workers_with_one_module_are_an_error_with_a_kept_file_too() {
+    let workers: [(&str, &[&str]); 2] = [("a", &["orders::save"]), ("b", &["Orders::list"])];
+    for (target, expected) in [
+        (
+            "rust",
+            "`a` and `b` both give the module `orders` (as Rust or the file system reads it): the crate has one module of a name.",
+        ),
+        (
+            "python",
+            "`a` and `b` both give the module `orders` (as Python or the file system reads it): the package has one module of a name.",
+        ),
+    ] {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let project = small_project(root.path(), target, &workers);
+        assert_eq!(run_err(&project, target, &["a", "b"]).to_string(), expected);
+        run(&project, target, &["a"]);
+        let before = files(&library(&project, target));
+        let error = run_err(&project, target, &["b"]);
+        assert_eq!(
+            (error.code(), error.to_string().as_str()),
+            ("FX_BAD_REQUEST", expected)
+        );
+        assert_eq!(files(&library(&project, target)), before, "nothing changes");
+    }
+    // Two names that are one name in NFC are one module, a kept file too.
+    // Python names the module in NFKC (composed).
+    let nfc: [(&str, &[&str]); 2] = [("a", &["caf\u{e9}::x"]), ("b", &["cafe\u{301}::y"])];
+    for (target, module) in [("rust", "cafe\u{301}"), ("python", "caf\u{e9}")] {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let project = small_project(root.path(), target, &nfc);
+        run(&project, target, &["a"]);
+        let error = run_err(&project, target, &["b"]);
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("`a` and `b` both give the module `{module}`")),
+            "{target}: {error}"
+        );
+    }
+    // Go: a package per container, so two containers with one first name are two packages.
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), "go", &workers);
+    run(&project, "go", &["a", "b"]);
+    assert_eq!(
+        names(&library(&project, "go")),
+        ["a/a.go", "b/b.go", "client/client.go", "go.mod"]
+    );
+    // Two containers with one package name are an error, a kept package too.
+    let expected = "`foo-bar` and `foobar` both give the Go package `foobar`: the library has one package of a name. Give one of the containers another key.";
+    let root = tempfile::tempdir().expect("a temp folder");
+    let one: [(&str, &[&str]); 2] = [("foo-bar", &["shop::get"]), ("foobar", &["shop::list"])];
+    let project = small_project(root.path(), "go", &one);
+    assert_eq!(
+        run_err(&project, "go", &["foo-bar", "foobar"]).to_string(),
+        expected
+    );
+    run(&project, "go", &["foo-bar"]);
+    let before = files(&library(&project, "go"));
+    let error = run_err(&project, "go", &["foobar"]);
+    assert_eq!(
+        (error.code(), error.to_string().as_str()),
+        ("FX_BAD_REQUEST", expected)
+    );
+    assert_eq!(files(&library(&project, "go")), before, "nothing changes");
+}
+
+#[test]
+fn a_python_module_has_the_name_that_python_reads() {
+    // `ｓｔａｔｅ` is `state` in Python (NFKC); the call keeps the function id.
+    // `a_b` and `a.b` both give the class `ABCalls`: the second is `ABCalls2`.
+    // `clients` is no name of the package (its class is `Clients`).
+    let ids: &[&str] = &[
+        "\u{ff53}\u{ff54}\u{ff41}\u{ff54}\u{ff45}::get",
+        "clients::get",
+        "clients::calls::get",
+        "self::get",
+        "shop::a-b::x",
+        "shop::a::b::y",
+    ];
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), "python", &[("w", ids)]);
+    run(&project, "python", &["w"]);
+    let library = library(&project, "python");
+    assert_eq!(
+        names(&library),
+        [
+            "pyproject.toml",
+            "worker_clients/__init__.py",
+            "worker_clients/client.py",
+            "worker_clients/clients.py",
+            "worker_clients/py.typed",
+            "worker_clients/self.py",
+            "worker_clients/shop.py",
+            "worker_clients/state.py",
+        ]
+    );
+    let text = |name: &str| fs::read_to_string(library.join(name)).expect("read");
+    assert!(
+        text("worker_clients/__init__.py").contains("from . import clients, self, shop, state\n")
+    );
+    assert!(text("worker_clients/__init__.py").contains("\"state\""));
+    assert!(
+        text("worker_clients/__init__.py").contains("        _self.self = self.Calls(_given)\n")
+    );
+    assert!(
+        text("worker_clients/state.py")
+            .contains("\"\u{ff53}\u{ff54}\u{ff41}\u{ff54}\u{ff45}::get\"")
+    );
+    let shop = text("worker_clients/shop.py");
+    for line in [
+        "class ABCalls:",
+        "class ABCalls2:",
+        "        self.a_b = ABCalls(client)",
+        "        self.b = ABCalls2(client)",
+        "    \"\"\"The calls of `shop.a_b` with one client. See `worker_clients.with_client`.\"\"\"",
+        "    \"\"\"The calls of `shop.a.b` with one client. See `worker_clients.with_client`.\"\"\"",
+    ] {
+        assert!(shop.contains(line), "{line}\n{shop}");
+    }
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &["\u{ff43}lient::get"],
+            "`w`: `\u{ff43}lient::get` gives the module `client`, a name that the package cannot give a module.",
+        ),
+        (
+            // `ℂlients` is `Clients`, the class of `with_client`.
+            &["\u{2102}lients::get"],
+            "`w`: `\u{2102}lients::get` gives the Python name `\u{2102}lients`, which Python reads as `Clients`: a name with an upper-case letter can be a name of the package.",
+        ),
+        (
+            // `ℂalls` is `Calls`, the class of the calls of the module.
+            &["state::\u{2102}alls::get"],
+            "`w`: `state::\u{2102}alls::get` gives the Python name `\u{2102}alls`, which Python reads as `Calls`: a name with an upper-case letter can be a name of the package.",
+        ),
+        (
+            // `ｃｌａｓｓ` is the keyword `class`: `from . import class` is no Python.
+            &["\u{ff43}\u{ff4c}\u{ff41}\u{ff53}\u{ff53}::get"],
+            "`w`: `\u{ff43}\u{ff4c}\u{ff41}\u{ff53}\u{ff53}::get` gives the Python name `\u{ff43}\u{ff4c}\u{ff41}\u{ff53}\u{ff53}`, which Python reads as the keyword `class`.",
+        ),
+        (
+            &["with_client::get"],
+            "`w`: `with_client::get` gives the module `with_client`, a name that the package cannot give a module.",
+        ),
+        (
+            &["state::a", "\u{ff53}tate::b"],
+            "`w`: `\u{ff53}tate::b` gives the module `state` (as Python or the file system reads it), the module of another function of the worker.",
+        ),
+    ];
+    for (ids, expected) in cases {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let project = small_project(root.path(), "python", &[("w", ids)]);
+        let error = run_err(&project, "python", &["w"]);
+        assert_eq!(
+            (error.code(), error.to_string().as_str()),
+            ("FX_BAD_REQUEST", expected)
+        );
+    }
+}
+
+#[test]
+fn two_names_that_the_language_reads_as_one_are_an_error() {
+    let cases: [(&str, &[&str], &str); 6] = [
+        (
+            "rust",
+            &["shop::caf\u{e9}", "shop::cafe\u{301}"],
+            "`a`: `shop::cafe\u{301}` gives the Rust name `shop::cafe\u{301}`, the name of another call of the module (as Rust reads it).",
+        ),
+        (
+            "python",
+            &["shop::file", "shop::\u{fb01}le"],
+            "`a`: `shop::\u{fb01}le` gives the Python name `shop.\u{fb01}le`, the name of another call of the module.",
+        ),
+        (
+            "python",
+            &["shop::x-foo", "shop::\u{ff46}\u{ff4f}\u{ff4f}"],
+            "`a`: `shop::\u{ff46}\u{ff4f}\u{ff4f}` gives the Python type `X\u{ff26}\u{ff4f}\u{ff4f}Input`, the name of another type of the module `shop`.",
+        ),
+        (
+            "python",
+            &["shop::set", "shop::set-async"],
+            "`a`: `shop::set-async` gives the Python name `shop.set_async`, the name of another call of the module.",
+        ),
+        (
+            "go",
+            &["shop::b-c::d", "shop::b::c-d"],
+            "`a`: `shop::b::c-d` gives the Go name `BCD`, the name of another call or type of the package `a`.",
+        ),
+        (
+            "go",
+            &["shop::set", "shop::set-input"],
+            "`a`: `shop::set-input` gives the Go name `SetInput`, the name of another call or type of the package `a`.",
+        ),
+    ];
+    for (target, ids, expected) in cases {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let project = small_project(root.path(), target, &[("a", ids)]);
+        let error = run_err(&project, target, &["a"]);
+        assert_eq!(
+            (error.code(), error.to_string().as_str()),
+            ("FX_BAD_REQUEST", expected)
+        );
+        assert!(
+            !project.join("worker-clients").exists(),
+            "nothing is written"
+        );
+    }
+}
+
+#[test]
+fn a_name_that_the_language_does_not_take_is_an_error() {
+    let cases: [(&str, &str, &str); 5] = [
+        (
+            "rust",
+            "shop::gen",
+            "`a`: `shop::gen` gives the Rust name `gen`, a word that Rust reserves.",
+        ),
+        (
+            "rust",
+            "client::get",
+            "`a`: `client::get` gives the module `client`, a name that the crate cannot give a module.",
+        ),
+        (
+            "python",
+            "with-client::get",
+            "`a`: `with-client::get` gives the module `with_client`, a name that the package cannot give a module.",
+        ),
+        (
+            "go",
+            "shop::名前",
+            "`a`: `shop::名前` gives the Go name `名前`, which Go does not export: the name of a call starts with an upper case letter.",
+        ),
+        (
+            "rust",
+            "get",
+            "`a`: the function id `get` has one part: a Rust call is `worker_clients::<module>::<call>`.",
+        ),
+    ];
+    for (target, id, expected) in cases {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let project = small_project(root.path(), target, &[("a", &[id])]);
+        let error = run_err(&project, target, &["a"]);
+        assert_eq!(
+            (error.code(), error.to_string().as_str()),
+            ("FX_BAD_REQUEST", expected)
+        );
+    }
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), "go", &[("type", &["a::b"])]);
+    assert_eq!(
+        run_err(&project, "go", &["type"]).to_string(),
+        "the container `type` cannot have a Go package: its package name `type` is a keyword of Go. Give it another key."
+    );
+}
+
+#[test]
+fn a_function_id_of_too_many_parts_and_a_schema_too_big_write_nothing() {
+    let long = vec!["a"; 33].join("::");
+    let mut definitions = serde_json::Map::new();
+    for level in 0..16 {
+        let next = serde_json::json!({ "$ref": format!("#/definitions/D{}", level + 1) });
+        definitions.insert(
+            format!("D{level}"),
+            serde_json::json!({ "type": "object", "properties": {
+                "a": next, "b": next, "c": next, "d": next
+            } }),
+        );
+    }
+    definitions.insert("D16".into(), serde_json::json!({ "type": "string" }));
+    let big = serde_json::json!({ "$ref": "#/definitions/D0", "definitions": definitions });
+    for target in TARGETS {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let project = small_project(root.path(), target, &[("big", &[long.as_str()])]);
+        let error = run_err(&project, target, &["big"]);
+        assert!(
+            error
+                .to_string()
+                .starts_with("`big`: the function id `a::a::a"),
+            "{target}: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .ends_with("has 33 parts; a function id has at most 32.")
+        );
+        let interface = serde_json::json!({ "functions": [{ "id": "big::get", "request": big }] });
+        fs::write(
+            project.join("workers/big/interface.json"),
+            interface.to_string(),
+        )
+        .expect("interface");
+        let error = run_err(&project, target, &["big"]);
+        assert!(
+            error.to_string().starts_with(
+                "`big`: the schemas of its functions expand to more than 100000 types"
+            ),
+            "{target}: {error}"
+        );
+        assert!(
+            !project.join("worker-clients").exists(),
+            "nothing is written"
+        );
+    }
+}
+
+#[test]
+fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(
+        root.path(),
+        "rust",
+        &[("a", &["a::get"]), ("b", &["b::get"])],
+    );
+    let manifest = |worker: &str| project.join("workers").join(worker).join("Cargo.toml");
+    let sdk = || {
+        let text = fs::read_to_string(library(&project, "rust").join("Cargo.toml")).expect("read");
+        text.lines()
+            .find(|line| line.starts_with("iii-sdk = "))
+            .map(str::to_string)
+            .expect("an iii-sdk line")
+    };
+    // No Rust worker takes iii-sdk: the version of this iii.
+    run(&project, "rust", &["a", "b"]);
+    let version = fs::read_to_string(tree().join("sdk/packages/rust/iii/Cargo.toml"))
+        .expect("read")
+        .parse::<toml::Table>()
+        .expect("toml")["package"]["version"]
+        .as_str()
+        .expect("a version")
+        .to_string();
+    assert_eq!(sdk(), format!("iii-sdk = \"{version}\""));
+    // One requirement: the library takes it, a path from its folder.
+    fs::create_dir_all(project.join("sdk")).expect("folder");
+    let path = "iii = { package = \"iii-sdk\", path = \"../../sdk\", features = [\"x\"] }\n";
+    fs::write(manifest("a"), cargo_toml(path)).expect("write");
+    fs::write(manifest("b"), cargo_toml(path)).expect("write");
+    run(&project, "rust", &[]);
+    assert_eq!(sdk(), "iii-sdk = { path = \"../../sdk\" }");
+    // Two: an error, and nothing changes.
+    fs::write(manifest("b"), cargo_toml("iii-sdk = \"=0.27.1-alpha.1\"\n")).expect("write");
+    let error = run_err(&project, "rust", &[]);
+    // The path as TOML writes it: a literal string when it has a `\`.
+    let canonical = fs::canonicalize(project.join("sdk")).expect("canonical");
+    let quoted = toml::Value::String(canonical.to_string_lossy().into_owned()).to_string();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "`a` takes iii-sdk {{ path = {quoted} }} and `b` takes {{ version = \"=0.27.1-alpha.1\" }}: the Rust library takes the SDK of the Rust workers, and they must take one. Give them the same requirement."
+        )
+    );
+    assert_eq!(sdk(), "iii-sdk = { path = \"../../sdk\" }");
+
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), "go", &[("a", &["a::get"]), ("b", &["b::get"])]);
+    let go = |worker: &str, version: &str| {
+        fs::write(
+            project.join("workers").join(worker).join("go.mod"),
+            go_mod(version),
+        )
+        .expect("write")
+    };
+    let required = || {
+        let text = fs::read_to_string(library(&project, "go").join("go.mod")).expect("read");
+        text.lines()
+            .find_map(|line| line.strip_prefix("require "))
+            .map(str::to_string)
+            .expect("a require line")
+    };
+    run(&project, "go", &["a", "b"]);
+    assert_eq!(
+        required(),
+        format!("github.com/iii-hq/iii/sdk/packages/go/iii v{version}")
+    );
+    go("a", "v0.28.0-rc.4");
+    run(&project, "go", &[]);
+    assert_eq!(
+        required(),
+        "github.com/iii-hq/iii/sdk/packages/go/iii v0.28.0-rc.4"
+    );
+    go("b", "v0.28.0-rc.3");
+    assert_eq!(
+        run_err(&project, "go", &[]).to_string(),
+        "`a` takes github.com/iii-hq/iii/sdk/packages/go/iii v0.28.0-rc.4 and `b` takes v0.28.0-rc.3: the Go library takes the SDK of the Go workers, and they must take one. Give them the same requirement."
+    );
+}
+
+#[test]
+fn a_workspace_alias_and_a_target_table_give_the_sdk_too() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(
+        root.path(),
+        "rust",
+        &[("a", &["a::get"]), ("b", &["b::get"])],
+    );
+    let manifest = |worker: &str| project.join("workers").join(worker).join("Cargo.toml");
+    fs::create_dir_all(project.join("sdk")).expect("folder");
+    fs::write(
+        project.join("workers/Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\n\n[workspace.dependencies]\n\
+         iii = { package = \"iii-sdk\", path = \"../sdk\" }\n",
+    )
+    .expect("write");
+    fs::write(manifest("a"), cargo_toml("iii = { workspace = true }\n")).expect("write");
+    run(&project, "rust", &["a", "b"]);
+    let text = fs::read_to_string(library(&project, "rust").join("Cargo.toml")).expect("read");
+    assert!(
+        text.contains("\niii-sdk = { path = \"../../sdk\" }\n"),
+        "{text}"
+    );
+    let target = "[package]\nname = \"b\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+                  [target.'cfg(unix)'.dependencies]\niii-sdk = \"=0.27.1-alpha.1\"\n";
+    fs::write(manifest("b"), target).expect("write");
+    let canonical = fs::canonicalize(project.join("sdk")).expect("canonical");
+    let quoted = toml::Value::String(canonical.to_string_lossy().into_owned()).to_string();
+    assert_eq!(
+        run_err(&project, "rust", &[]).to_string(),
+        format!(
+            "`a` takes iii-sdk {{ path = {quoted} }} and `b` (in `[target.'cfg(unix)'.dependencies]`) takes {{ version = \"=0.27.1-alpha.1\" }}: the Rust library takes the SDK of the Rust workers, and they must take one. Give them the same requirement."
+        )
+    );
+}
+
+#[test]
+fn the_text_of_a_worker_stays_a_comment_or_a_string() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let id = "shop::get";
+    let text = "line\r\nnext \u{202e}rtl\u{2028}sep \u{feff}bom \"\"\" */ \\";
+    for target in TARGETS {
+        let project = small_project(root.path(), target, &[("a", &[id])]);
+        let interface = serde_json::json!({ "functions": [{
+            "id": id,
+            "description": text,
+            "request": { "type": "object", "description": text,
+                "properties": { "k\"ey": { "type": "string", "description": text, "enum": [text] } } }
+        }] });
+        fs::write(
+            project.join("workers/a/interface.json"),
+            interface.to_string(),
+        )
+        .expect("write");
+        // The parse check of each file passes: the text cannot end a comment or a string.
+        run(&project, target, &["a"]);
+        for (name, text) in files(&library(&project, target)) {
+            assert!(!text.contains('\r'), "{target}: {name}");
+            assert!(!text.contains('\u{202e}'), "{target}: {name}");
+            assert!(!text.contains('\u{feff}'), "{target}: {name}");
+            assert!(!text.contains('\u{2028}'), "{target}: {name}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The library in its language: a consumer that builds, and a call on the engine
+// ---------------------------------------------------------------------------
+
+/// A scratch folder for the tools of a test: kept between the runs, for the
+/// caches of cargo and go.
+fn scratch(name: &str) -> PathBuf {
+    let folder = std::env::var_os("III_FX_SCRATCH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("iii-fx-generate"))
+        .join(name);
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).expect("scratch folder");
+    folder
+}
+
+fn ok(command: &mut Command) -> String {
+    let output = command
+        .output()
+        .unwrap_or_else(|e| panic!("{command:?}: {e}"));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{command:?}:\n{text}");
+    text
+}
+
+/// The URL of the SDK test engine, for a test that calls it.
+fn engine() -> Option<String> {
+    std::env::var("III_FX_ENGINE_URL").ok()
+}
+
+/// The library of the six fixtures for `target`, with the SDK of this tree:
+/// a project whose Rust workers take it by path and whose Go worker replaces it.
+fn library_of_the_tree(target: &str) -> (tempfile::TempDir, PathBuf) {
+    let root = project();
+    let sdk = fs::canonicalize(tree().join("sdk/packages/rust/iii")).expect("the Rust SDK");
+    for worker in ["notes", "state"] {
+        fs::write(
+            root.path().join("workers").join(worker).join("Cargo.toml"),
+            cargo_toml(&format!(
+                "iii-sdk = {{ path = {:?} }}\n",
+                sdk.to_string_lossy()
+            )),
+        )
+        .expect("write");
+    }
+    let go = fs::read_to_string(tree().join("sdk/packages/go/iii/go.mod")).expect("go.mod");
+    assert!(go.contains("module github.com/iii-hq/iii/sdk/packages/go/iii"));
+    run(root.path(), target, &all());
+    let library = library(root.path(), target);
+    (root, library)
+}
+
+const RUST_CONSUMER: &str = r#"use worker_clients::state::{GetInput, SetInput};
+
+#[tokio::main]
+async fn main() {
+    let url = std::env::var("III_URL").unwrap_or_default();
+    if url.is_empty() {
+        return;
+    }
+    let client = iii_sdk::register_worker(&url, iii_sdk::InitOptions::default());
+    let scope = "fx-generate-rust".to_string();
+    // The client of the process: the only one.
+    let set = worker_clients::state::set(SetInput {
+        key: "k".into(),
+        scope: scope.clone(),
+        value: serde_json::json!({ "n": 1 }),
+    })
+    .await
+    .expect("state::set");
+    println!("set {}", serde_json::to_string(&set).unwrap());
+    let got = worker_clients::with_client(&client)
+        .state()
+        .get(GetInput {
+            key: "k".into(),
+            scope,
+        })
+        .await
+        .expect("state::get");
+    println!("get {}", serde_json::to_string(&got).unwrap());
+    // The calls of a nested name have a path of modules and of methods.
+    let _ = worker_clients::with_client(&client).http().webhook_listener();
+    client.shutdown_async().await;
+}
+"#;
+
+#[test]
+#[ignore = "needs cargo and rustfmt; III_FX_ENGINE_URL for the call"]
+fn the_rust_library_builds_in_a_consumer_and_calls_the_engine() {
+    let (_root, library) = library_of_the_tree("rust");
+    let rust_files: Vec<PathBuf> = files(&library)
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(".rs"))
+        .map(|(name, _)| library.join(name))
+        .collect();
+    ok(Command::new("rustfmt")
+        .args(["--check", "--edition", "2021"])
+        .args(&rust_files));
+    let consumer = scratch("rust-consumer");
+    let sdk = fs::canonicalize(tree().join("sdk/packages/rust/iii")).expect("the Rust SDK");
+    fs::create_dir_all(consumer.join("src")).expect("folder");
+    fs::write(
+        consumer.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\niii-sdk = {{ path = {:?} }}\nworker-clients = {{ path = {:?} }}\n\
+             serde_json = \"1\"\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n\n\
+             [workspace]\n",
+            sdk.to_string_lossy(),
+            library.to_string_lossy()
+        ),
+    )
+    .expect("write");
+    fs::write(consumer.join("src/main.rs"), RUST_CONSUMER).expect("write");
+    let target = std::env::var_os("III_FX_CARGO_TARGET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| consumer.join("target"));
+    ok(Command::new("cargo")
+        .args(["build", "--quiet"])
+        .env("CARGO_TARGET_DIR", &target)
+        .current_dir(&consumer));
+    ok(Command::new("cargo")
+        .args(["clippy", "--quiet", "--", "-D", "warnings"])
+        .env("CARGO_TARGET_DIR", &target)
+        .current_dir(&library));
+    if let Some(url) = engine() {
+        let out = ok(Command::new(target.join("debug/consumer")).env("III_URL", url));
+        println!("{out}");
+        assert!(out.contains("set {\"new_value\":{\"n\":1}"), "{out}");
+        assert!(out.contains("get {\"n\":1}"), "{out}");
+    }
+}
+
+const PYTHON_CONSUMER: &str = r#"import asyncio
+import os
+
+from iii import register_worker
+
+from worker_clients import state, with_client
+from worker_clients.state import GetInput, SetInput
+
+
+async def main() -> None:
+    url = os.environ.get("III_URL", "")
+    if not url:
+        return
+    client = register_worker(url)
+    scope = "fx-generate-python"
+    given: SetInput = {"key": "k", "scope": scope, "value": {"n": 1}}
+    print("set", state.set(given))
+    asked: GetInput = {"key": "k", "scope": scope}
+    print("get", await with_client(client).state.get_async(asked))
+    print("get", await state.get_async(asked))
+    with_client(client).http.webhook_listener
+    client.shutdown()
+
+
+asyncio.run(main())
+"#;
+
+#[test]
+#[ignore = "needs uv; III_FX_ENGINE_URL for the call"]
+fn the_python_library_type_checks_in_a_consumer_and_calls_the_engine() {
+    let (_root, library) = library_of_the_tree("python");
+    let consumer = scratch("python-consumer");
+    let venv = consumer.join("venv");
+    ok(Command::new("uv")
+        .args(["venv", "--quiet", "--python", "3.10"])
+        .arg(&venv));
+    let python = venv.join("bin/python");
+    let sdk = fs::canonicalize(tree().join("sdk/packages/python/iii")).expect("the Python SDK");
+    ok(Command::new("uv")
+        .args(["pip", "install", "--quiet", "--python"])
+        .arg(&python)
+        .arg("-e")
+        .arg(&sdk)
+        .arg("-e")
+        .arg(&library)
+        .arg("mypy"));
+    fs::write(consumer.join("main.py"), PYTHON_CONSUMER).expect("write");
+    ok(Command::new(&python)
+        .args(["-m", "mypy", "--strict", "main.py"])
+        .current_dir(&consumer));
+    ok(Command::new(&python)
+        .args(["-m", "mypy", "--strict", "-p", "worker_clients"])
+        .current_dir(&consumer));
+    if let Some(url) = engine() {
+        let out = ok(Command::new(&python)
+            .args(["-I", "main.py"])
+            .env("III_URL", url)
+            .current_dir(&consumer));
+        println!("{out}");
+        assert!(out.contains("set {'new_value': {'n': 1}"), "{out}");
+        assert!(out.contains("get {'n': 1}"), "{out}");
+    }
+}
+
+const GO_CONSUMER: &str = r#"package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+
+	"github.com/iii-hq/iii/sdk/packages/go/iii"
+
+	h "worker-clients/http"
+	"worker-clients/state"
+)
+
+func main() {
+	url := os.Getenv("III_URL")
+	if url == "" {
+		return
+	}
+	ctx := context.Background()
+	client := iii.RegisterWorker(url)
+	defer client.Shutdown(ctx)
+	scope := "fx-generate-go"
+	var value any = map[string]any{"n": 1}
+	set, err := state.Set(ctx, state.SetInput{Key: "k", Scope: scope, Value: value})
+	if err != nil {
+		panic(err)
+	}
+	text, _ := json.Marshal(set)
+	fmt.Println("set", string(text))
+	got, err := state.With(client).Get(ctx, state.GetInput{Key: "k", Scope: scope})
+	if err != nil {
+		panic(err)
+	}
+	text, _ = json.Marshal(got)
+	fmt.Println("get", string(text))
+	_ = h.With(client).WebhookListenerStatus
+}
+"#;
+
+#[test]
+#[ignore = "needs go; III_FX_ENGINE_URL for the call"]
+fn the_go_library_builds_in_a_consumer_and_calls_the_engine() {
+    let (_root, library) = library_of_the_tree("go");
+    let go_files: Vec<PathBuf> = files(&library)
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(".go"))
+        .map(|(name, _)| library.join(name))
+        .collect();
+    let unformatted = ok(Command::new("gofmt").arg("-l").args(&go_files));
+    assert_eq!(unformatted, "", "gofmt -l");
+    let consumer = scratch("go-consumer");
+    let sdk = fs::canonicalize(tree().join("sdk/packages/go/iii")).expect("the Go SDK");
+    let version = fs::read_to_string(library.join("go.mod"))
+        .expect("read")
+        .lines()
+        .find_map(|line| line.strip_prefix("require github.com/iii-hq/iii/sdk/packages/go/iii "))
+        .expect("a require line")
+        .to_string();
+    fs::write(
+        consumer.join("go.mod"),
+        format!(
+            "module consumer\n\ngo 1.26.0\n\nrequire github.com/iii-hq/iii/sdk/packages/go/iii {version}\n\n\
+             replace github.com/iii-hq/iii/sdk/packages/go/iii => {}\n",
+            sdk.to_string_lossy()
+        ),
+    )
+    .expect("write");
+    fs::write(consumer.join("main.go"), GO_CONSUMER).expect("write");
+    // The install line of the library, then the sums of the SDK.
+    let path = library.to_string_lossy().into_owned();
+    ok(Command::new("go")
+        .args(["mod", "edit", "-require=worker-clients@v0.0.0"])
+        .arg(format!("-replace=worker-clients={path}"))
+        .current_dir(&consumer));
+    ok(Command::new("go")
+        .args(["mod", "tidy"])
+        .current_dir(&consumer));
+    ok(Command::new("go")
+        .args(["vet", "./...", "worker-clients/..."])
+        .current_dir(&consumer));
+    ok(Command::new("go")
+        .args(["build", "-o", "consumer", "."])
+        .current_dir(&consumer));
+    if let Some(url) = engine() {
+        let out = ok(Command::new(consumer.join("consumer")).env("III_URL", url));
+        println!("{out}");
+        assert!(out.contains("set {\"new_value\":{\"n\":1}"), "{out}");
+        assert!(out.contains("get {\"n\":1}"), "{out}");
+    }
+}
