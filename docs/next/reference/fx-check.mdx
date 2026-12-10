@@ -113,6 +113,9 @@ The id of an `fn` definition:
 
 - `create` in `fn(async function create(p) {...})` of the worker `orders` is `orders::create`. So is
   `fn(create)` after `async function create(p) {...}` or `const create = async (p) => {...}`.
+- The options are read in order: the last `function_id` gives the id. A later spread
+  (`{ function_id: 'a', ...rest }`), a computed key (`[key]: 'a'`), or a method or an accessor named
+  `function_id` makes the id unknown.
 - The scan does not know the id of an `fn` definition with no `function_id` and one of these: an
   anonymous handler (a TypeScript arrow passed as it is, a Go function literal), a handler that is
   not a name (`s.create`, `makeHandler()`), options that are not a literal or that spread another
@@ -120,9 +123,20 @@ The id of an `fn` definition:
   the pattern (`my.worker`, `café`). It does not know the id of a `function_id` that is computed.
   Such a definition is a registration with an id that the scan cannot know: the function has no
   lines, its types have no function, and a law on it is an ERROR.
-- A local name hides the import of `fn`, as it hides the library (see the table of
-  [Calls through the library](#calls-through-the-library)). Python: a name of a function around the
-  decorator.
+- The name passed to `fn` infers the id only when it can hold one function at the call:
+  - TypeScript: the scope binds the name once, to a function or an arrow, and no code assigns the
+    name (`create = ..`, `[create] = ..`, `for (create of ..)`). A parameter, an import, a class, a
+    second `var`, or a destructured name makes the id unknown. A `var` in a block counts in its
+    function, or in the file.
+  - Go: the name of a function declaration. A variable that holds a function makes the id unknown:
+    Go names the handler by the function that it holds.
+  - Python: `@fn` is the last decorator, next to the `def`. A decorator under `@fn` gives it another
+    function, and the id is unknown.
+- The import of `fn` is in the scope of the definition. TypeScript: the file. Python: the file, or a
+  function or a class around the definition. Rust: the `use` of the block or the module around the
+  attribute; a module sees the `use` of its parent through `use super::*` only. A local name hides
+  the import, as it hides the library (see the table of
+  [Calls through the library](#calls-through-the-library)).
 - A law goes on the statement of the definition: `fn(handler) satisfies Fx<Idempotent>`,
   `iii.Fn(fx.Do[fx.Commutative](handler), options)`. `private: true` (`Private: true` in Go) in the
   options makes the function private.
