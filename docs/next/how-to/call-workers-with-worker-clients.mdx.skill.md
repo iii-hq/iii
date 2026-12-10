@@ -77,9 +77,9 @@ results.
     import { registerWorker } from 'iii-sdk'
     import { state } from 'worker-clients'
 
-    const iii = registerWorker()
+    const worker = registerWorker()
 
-    iii.registerFunction('orders::save', async (input: { order: string; total: number }) => {
+    worker.registerFunction('orders::save', async (input: { order: string; total: number }) => {
       const written = await state.set({ scope: 'orders', key: input.order, value: { total: input.total } })
       return written.new_value
     })
@@ -90,7 +90,7 @@ results.
     ```javascript worker.js
     import { withClient } from 'worker-clients'
 
-    const total = await withClient(iii).state.get({ scope: 'orders', key: 'o-1' })
+    const total = await withClient(worker).state.get({ scope: 'orders', key: 'o-1' })
     ```
 
   </Step>
