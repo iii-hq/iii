@@ -583,7 +583,12 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
             Err(cli_call::CallCliError::Other(e)) => Err(e),
         },
         Some(Commands::Observe(args)) => std::process::exit(cli_observe::run(args).await),
-        Some(Commands::Build(args)) => std::process::exit(cli::build::run(args).await),
+        Some(Commands::Build(args)) => {
+            // The lock asks the registry for the builds this iii runs, as `iii compose` does:
+            // without the version, `latest` resolves to builds made for iii older than 0.26.
+            iii_registry::set_host_version(iii::version::current());
+            std::process::exit(cli::build::run(args).await)
+        }
         Some(Commands::Cloud(args)) => std::process::exit(cli::cloud::run_cloud(args).await),
         Some(Commands::Project(args)) => {
             let exit_code = cli::project::run(args.clone()).await;
