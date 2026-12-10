@@ -105,3 +105,11 @@ also calls `state::set` and `state::get` through its library:
 `cargo test -p iii-compose --test fx_generate_writers -- --ignored`.
 `III_FX_SCRATCH` and `III_FX_CARGO_TARGET` keep the consumers and their build
 between the runs.
+
+`tests/fx_round_trip.rs` checks that the scan of `fx::check` reads each call of
+the library as its function id. For each target it calls `fx::generate` on
+fixture interfaces (multi-part ids, `-` and `_`, keyword parts, names that
+Python reads in NFKC), reads the name and the id of each call from the
+generated files, writes a worker that makes each call with the client of the
+code that runs and with a given client, and scans that worker as `fx::check`
+does. It also checks that the writers refuse the names that they must refuse.
