@@ -243,16 +243,17 @@ fn worker_source(vars: &BTreeMap<String, String>) -> Result<WorkerSource, String
     })
 }
 
-/// What the VM of `vars` mounts: [`library_mounts`] of its worker folder, or of its package's.
-fn mounts(vars: &BTreeMap<String, String>) -> Result<Vec<WorkerMount>, String> {
+/// What the VM of worker `name` mounts, from the variables `vars` that
+/// `sandbox::layer_own_vm_env` lays: [`library_mounts`] of its worker folder, or of its
+/// package's. Compose reads it before a build and a start, and `iii call` again.
+pub(crate) fn mounts(
+    vars: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<Vec<WorkerMount>, String> {
     let project = present(vars, BUILD_COMPOSE_FILE_ENV).and_then(|file| Path::new(file).parent());
     let worker = present(vars, WORKER_DIR_ENV).or_else(|| present(vars, PACKAGE_DIR_ENV));
     match (project, worker) {
-        (Some(project), Some(worker)) => library_mounts(
-            project,
-            Path::new(worker),
-            present(vars, WORKER_NAME_ENV).unwrap_or_default(),
-        ),
+        (Some(project), Some(worker)) => library_mounts(project, Path::new(worker), name),
         _ => Ok(Vec::new()),
     }
 }
@@ -437,7 +438,7 @@ pub(crate) fn call_defaults(vars: &BTreeMap<String, String>) -> Result<Value, St
     let build_dir = required(vars, BUILD_DIR_ENV)?;
     let source = worker_source(vars)?;
     let env = worker_env(vars);
-    let mounts = mounts(vars)?;
+    let mounts = mounts(vars, present(vars, WORKER_NAME_ENV).unwrap_or_default())?;
     let stop_grace =
         millis(vars, STOP_TIMEOUT_ENV)?.map_or(DEFAULT_STOP_GRACE, Duration::from_millis) * 9 / 10;
 

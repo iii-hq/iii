@@ -1292,14 +1292,6 @@ pub(crate) fn layer_own_vm_env(
     }
     let compose_file = crate::spawn::canonical_compose_file(&file.path);
     let compose_dir = compose_file.parent().unwrap_or(Path::new("."));
-    // `iii call` reads the mounts of the library again. A VM that cannot have the library fails
-    // here, before its build, with what to do.
-    vm_call::library_mounts(compose_dir, Path::new(&source.1), key).map_err(|message| {
-        ComposeError::SpawnFailed {
-            container: key.to_string(),
-            message,
-        }
-    })?;
     let state_key = state_key(state_dir, key);
     user_env.extend([
         (
@@ -1350,6 +1342,26 @@ pub(crate) fn layer_own_vm_env(
         ),
     ]);
     Ok(())
+}
+
+/// The VM of container `key` can have the project's library, as `iii call` will read it from
+/// `user_env`, which [`layer_own_vm_env`] laid. Its build and its start check it first, so a VM
+/// that cannot fails before them, with what to do. A stop does not: a library changed since the
+/// start never keeps its `post_run` from running.
+pub(crate) fn check_vm_library(
+    file: &ComposeFile,
+    key: &str,
+    user_env: &BTreeMap<String, String>,
+) -> Result<()> {
+    if !file.containers.get(key).is_some_and(runs_in_vm) {
+        return Ok(());
+    }
+    vm_call::mounts(user_env, key)
+        .map(drop)
+        .map_err(|message| ComposeError::SpawnFailed {
+            container: key.to_string(),
+            message,
+        })
 }
 
 /// What `build.json` records of the project's adapter after a VM build: what `adapter::info` says,
@@ -4169,8 +4181,8 @@ pub(crate) mod tests {
         assert!(host_only(vm_call::PACKAGE_KIND_ENV));
     }
 
-    /// A VM that cannot have the library of the project fails as its variables are laid, before
-    /// its build, and the error says what to do.
+    /// A VM that cannot have the library of the project fails its check, before its build and
+    /// its start, and the error says what to do. The check reads what `iii call` reads.
     #[cfg(unix)]
     #[test]
     fn a_vm_with_no_place_for_the_library_fails_before_its_build() {
@@ -4185,7 +4197,8 @@ pub(crate) mod tests {
             "containers:\n  sb: {worker: package://sandbox-libkrun, version: 0.5.0}\n  api:\n    worker: path://.\n    start_after: [sb]\n    scripts: {build: iii call sandbox::build worker=api, run: iii call sandbox::start worker=api}\n",
         );
         let mut env = file.containers["api"].resolve_user_env("api").unwrap();
-        let error = layer_own_vm_env(&file, "api", "p", Path::new("/state"), "orders", &mut env)
+        layer_own_vm_env(&file, "api", "p", Path::new("/state"), "orders", &mut env).unwrap();
+        let error = check_vm_library(&file, "api", &env)
             .unwrap_err()
             .to_string();
         assert!(
@@ -4198,8 +4211,80 @@ pub(crate) mod tests {
         // A real folder: the copy has it.
         std::fs::remove_file(dir.join("worker-clients")).unwrap();
         std::fs::create_dir_all(dir.join("worker-clients/javascript")).unwrap();
-        let mut env = file.containers["api"].resolve_user_env("api").unwrap();
-        layer_own_vm_env(&file, "api", "p", Path::new("/state"), "orders", &mut env).unwrap();
+        check_vm_library(&file, "api", &env).unwrap();
+    }
+
+    /// A stop does not check the library: a link that went bad after the start keeps no
+    /// `post_run` from running, though a build or a start of the VM now fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_runs_post_run_after_the_library_went_bad() {
+        let (url, _called) = fake_engine_url(|function, _| match function {
+            "sandbox-libkrun::worker::destroy" => {
+                answered(serde_json::json!({ "destroyed": true }))
+            }
+            _ => not_found(),
+        })
+        .await;
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("p");
+        std::fs::create_dir_all(dir.join("worker-clients/javascript")).unwrap();
+        std::fs::write(dir.join("iii.worker.yaml"), VM_MANIFEST).unwrap();
+        let out = top.path().join("post_run.out");
+        let file = parse(
+            &dir,
+            &format!(
+                "containers:\n  api:\n    worker: path://.\n    scripts: {{run: iii call sandbox::start worker=api, post_run: 'echo done > {}'}}\n",
+                out.display()
+            ),
+        );
+        let engine = EngineClient::connect(&url, "t", "t");
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(top.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: &url,
+            package_cache: top.path(),
+            logs: &logs,
+            state_dir: top.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let container = &file.containers["api"];
+        let env = crate::lifecycle::container_env(&ctx, "api", container, false).unwrap();
+        check_vm_library(&file, "api", &env).unwrap();
+        let mut sleep = tokio::process::Command::new("sleep");
+        sleep.arg("60");
+        let mut children = crate::lifecycle::Children::from([(
+            "api".to_string(),
+            crate::process::spawn_supervised(sleep).unwrap(),
+        )]);
+
+        // After the start, `worker-clients` becomes a link out of the folder.
+        std::fs::remove_dir_all(dir.join("worker-clients")).unwrap();
+        std::fs::create_dir_all(top.path().join("outside/javascript")).unwrap();
+        std::os::unix::fs::symlink("../outside", dir.join("worker-clients")).unwrap();
+        let env = crate::lifecycle::container_env(&ctx, "api", container, false).unwrap();
+        assert!(check_vm_library(&file, "api", &env).is_err());
+
+        let removed = crate::lifecycle::remove_one(
+            &ctx,
+            &mut children,
+            &mut BTreeMap::new(),
+            "api",
+            "rm".into(),
+            false,
+        )
+        .await;
+        assert_eq!(removed.status, crate::lifecycle::OpStatus::Ok);
+        post_runs.shutdown().await;
+        assert_eq!(std::fs::read_to_string(&out).unwrap_or_default(), "done\n");
     }
 
     /// A variable's name is forwarded whole: one holding a comma names no other variable, so a

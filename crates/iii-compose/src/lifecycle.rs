@@ -1423,6 +1423,7 @@ async fn start_one_until_shutdown(
     }
 
     let user_env = container_env(ctx, key, container, true)?;
+    crate::sandbox::check_vm_library(ctx.file, key, &user_env)?;
     let config = wait_or_interrupt!(resolve_config(ctx, container, key, shipped_config))?;
     let working_dir = container_working_dir(ctx, key, container);
 
@@ -1771,6 +1772,7 @@ pub(crate) async fn build_one(
     container.scripts.build_command()?;
     let built = async {
         let user_env = container_env(ctx, key, container, false)?;
+        crate::sandbox::check_vm_library(ctx.file, key, &user_env)?;
         let config_name = container.resolved_config_name(ctx.project_namespace, key)?;
         let working_dir = container_working_dir(ctx, key, container);
         let start = StartSpec::Shell(String::new());
