@@ -769,6 +769,7 @@ impl Registry {
         version: &Version,
         bundle: &Bundle,
         readme: &str,
+        functions: &[Value],
     ) -> Result<bool, CliError> {
         let worker = format!("/w/{}", segment(name));
         let version = version.to_string();
@@ -835,11 +836,8 @@ impl Registry {
             "readme": readme,
             "experimental": false,
             "dependencies": [],
-            // ponytail: the worker's functions are not read, so its registry page lists none. Upgrade:
-            // start a temporary engine and the container's `scripts.run`, and send what
-            // `engine::workers::info` + `engine::functions::info` answer. Triggers stay empty: iii 0.26
-            // removed trigger types.
-            "functions": [],
+            // Triggers stay empty: iii 0.26 removed trigger types.
+            "functions": functions,
             "triggers": [],
             "access": "private",
             "release_id": release,
@@ -1735,6 +1733,7 @@ mod tests {
                 &Version::new(1, 4, 1),
                 &bundle(),
                 "# Orders",
+                &[],
             )
             .await
             .unwrap();
@@ -1841,6 +1840,7 @@ mod tests {
                 &Version::new(1, 4, 1),
                 &bundle(),
                 "# Orders",
+                &[json!({"name": "orders::create", "request_schema": {}, "response_schema": {}})],
             )
             .await
             .unwrap();
@@ -1854,7 +1854,7 @@ mod tests {
         assert_eq!(body["access"], "private");
         assert_eq!(body["release_id"], "rel-1");
         assert_eq!(body["version"], "1.4.1");
-        assert_eq!(body["functions"], json!([]));
+        assert_eq!(body["functions"][0]["name"], "orders::create");
         assert_eq!(body["license"], "MIT");
         // The key never goes to the upload host, and no request carries a token beside it.
         let put = requests

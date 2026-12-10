@@ -10,6 +10,7 @@
 //! `.iii/cloud/`.
 
 mod bundle;
+mod functions;
 mod publish;
 
 use std::collections::BTreeMap;
@@ -224,8 +225,17 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
             }
         };
         let readme = std::fs::read_to_string(dir.join("README.md")).unwrap_or_default();
+        let start = bundle
+            .manifest
+            .get("scripts")
+            .and_then(|s| s.get("start"))
+            .and_then(|s| s.as_str());
+        let functions = match start {
+            Some(start) => functions::read(key, dir, start).await,
+            None => Vec::new(),
+        };
         registry
-            .publish(&name, &version, &bundle, &readme)
+            .publish(&name, &version, &bundle, &readme, &functions)
             .await
             .map_err(fail)?;
         println!("published {name}@{version} (private)");
