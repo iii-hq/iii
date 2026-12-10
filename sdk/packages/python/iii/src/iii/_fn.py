@@ -31,6 +31,7 @@ from pydantic import BaseModel
 
 from . import _wire_json
 from ._interface import WORKER_FILE
+from .errors import InvocationError
 from .format_utils import python_type_to_format, resolve_hint
 from .iii_types import RegisterFunctionFormat, RegisterFunctionMessage
 from .invocation_context import add_client, clients
@@ -300,9 +301,18 @@ def _kept_options(function_id: str, options: dict[str, Any]) -> dict[str, Any]:
         args_format=resolved_args,
     )
     try:
-        _wire_json.dumps(message.model_dump(by_alias=True, exclude_none=True))
+        payload = _wire_json.dumps(message.model_dump(by_alias=True, exclude_none=True))
     except (TypeError, ValueError) as error:
         raise TypeError(f"@fn {function_id}: the options are not JSON: {error}") from None
+    from . import iii as _client  # imports this module: read when a function is defined
+
+    size, limit = len(payload.encode("utf-8")), _client._MAX_JSON_OUTBOUND_BYTES
+    if size > limit:
+        # A client checks again with the schemas and effects it adds.
+        raise InvocationError(
+            code="payload_too_large",
+            message=f"@fn {function_id}: the registration is {size} bytes; the limit is {limit} bytes",
+        )
     kept = copy.deepcopy({key: options[key] for key in ("metadata", "request_format", "response_format")})
     return {**options, **kept, "args_format": resolved_args}
 
@@ -422,6 +432,8 @@ def fn(
         ValueError: The id is empty, already defined or registered on a
             client of the process, or cannot be inferred: the message says
             to pass ``function_id``.
+        InvocationError: ``payload_too_large``: the registration is over
+            the message limit.
 
     Examples:
         >>> from pydantic import BaseModel

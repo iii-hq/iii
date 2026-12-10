@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 import iii._fn as fn_module
 import iii.invocation_context as invocation_context
-from iii import fn
+from iii import InvocationError, fn
 from iii._fn import find_manifest, manifest_name
 from iii._interface import INTERFACE_ENV
 from iii.iii import III
@@ -805,3 +805,11 @@ def test_a_partial_of_an_async_callable_object_runs_as_async(connect: Callable[.
     connect(engine)
     _registered(engine, "orders::scaled")
     assert _answer(engine, "orders::scaled", {"value": 21}, "inv-1")["result"] == {"value": 42}
+
+
+def test_options_over_the_message_limit_fail_when_defined(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("iii.iii._MAX_JSON_OUTBOUND_BYTES", 1024)
+    with pytest.raises(InvocationError) as error:
+        fn(lambda data: data, function_id="orders::big", metadata={"text": "x" * 2048})
+    assert error.value.code == "payload_too_large"
+    assert _defined() == []
