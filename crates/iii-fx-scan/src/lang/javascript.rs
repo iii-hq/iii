@@ -280,32 +280,46 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
 /// the value at the call is not known.
 fn function_named<'a>(node: N<'a>, name: &str) -> Option<(N<'a>, String)> {
     let mut part = node.parent();
-    let scope = loop {
+    let mut scope = loop {
         let scope = part?;
         if scope.kind() == "program" || declares(scope, node, name) {
             break scope;
         }
         part = scope.parent();
     };
+    // A `var` in a block belongs to the function or the program around it,
+    // with each other `var` of the name there.
+    if scope.kind() != "program"
+        && function_of(scope).is_none()
+        && statements(scope).into_iter().any(|s| {
+            let mut names = Vec::new();
+            if s.kind() == "variable_declaration" {
+                declared(s, &mut names);
+            }
+            names.iter().any(|bound| bound == name)
+        })
+    {
+        let mut part = scope.parent();
+        scope = loop {
+            let owner = part?;
+            if owner.kind() == "program" || owner.is(&FUNCTIONS) {
+                break owner;
+            }
+            part = owner.parent();
+        };
+    }
     if assigned(scope, name) {
         return None;
     }
     // Each binding of the name in the scope: the function and its name, or None.
     let mut found = Vec::new();
-    // The function of the scope: the scope, or the function whose body it is.
-    let function = if scope.is(&FUNCTIONS) {
-        Some(scope)
-    } else {
-        scope
-            .parent()
-            .filter(|p| p.is(&FUNCTIONS) && p.field("body").is_some_and(|b| b.node == scope.node))
-    };
+    let function = function_of(scope);
     // The block whose `var`s are the scope's, in any block in it.
     let hoisting = match function {
         Some(function) => function.field("body"),
         None => (scope.kind() == "program").then_some(scope),
     };
-    for child in scope.named() {
+    for child in statements(scope) {
         let child = match child.field("declaration") {
             Some(declaration) if child.kind() == "export_statement" => declaration,
             _ => child,
@@ -337,6 +351,28 @@ fn function_named<'a>(node: N<'a>, name: &str) -> Option<(N<'a>, String)> {
         [Some(function)] => Some(function.clone()),
         _ => None,
     }
+}
+
+/// The function of a scope: the scope, or the function whose body it is.
+fn function_of(scope: N) -> Option<N> {
+    if scope.is(&FUNCTIONS) {
+        return Some(scope);
+    }
+    scope
+        .parent()
+        .filter(|p| p.is(&FUNCTIONS) && p.field("body").is_some_and(|b| b.node == scope.node))
+}
+
+/// The statements of a scope: of each case, in a switch, as one block.
+fn statements(scope: N) -> Vec<N> {
+    if scope.kind() == "switch_body" {
+        return scope
+            .named()
+            .into_iter()
+            .flat_map(|case| case.named())
+            .collect();
+    }
+    scope.named()
 }
 
 /// The bindings of `name` that a statement makes: `Some` for a function

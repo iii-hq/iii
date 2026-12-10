@@ -776,3 +776,43 @@ fn go_names_of_function_declarations() {
     let found = scan_worker(&folder, None, Some("w")).expect("the scan");
     assert_eq!(ids(&found), ["w::create", "w::elsewhere"]);
 }
+
+const TYPESCRIPT_BLOCKS: &str = r#"import { fn } from 'iii-sdk'
+switch (0) {
+  case 0:
+    const cased = async (p) => p
+  case 1:
+    fn(cased)
+}
+function early() {
+  var late = async function first(p) { return p }
+  if (true) {
+    fn(late)
+    var late = async (p) => p
+  }
+}
+function single() {
+  if (true) {
+    var inBlock = async (p) => p
+    fn(inBlock)
+  }
+}
+function switched() {
+  var sw = async function outer(p) { return p }
+  switch (0) {
+    case 0:
+      fn(sw)
+      var sw = async (p) => p
+  }
+}
+"#;
+
+/// A `const` in a case of a switch is seen by the next cases. A `var` in a
+/// block belongs to the function: another `var` of the name there can hold
+/// the value at the call.
+#[test]
+fn typescript_switch_cases_and_var_in_blocks() {
+    let folder = worker("typescript-blocks", &[("worker.ts", TYPESCRIPT_BLOCKS)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(ids(&found), ["w::cased", "w::inBlock"]);
+}
