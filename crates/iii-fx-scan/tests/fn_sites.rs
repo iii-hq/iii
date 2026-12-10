@@ -522,6 +522,15 @@ function inner() {
 }
 let kept = async (p) => p
 fn(kept)
+var direct = async (p) => p
+fn(direct)
+function pulled(p) { return p }
+var { pulled } = handlers
+fn(pulled)
+const arrow = (given) => {
+  var given = async (p) => p
+  fn(given)
+}
 let moved = async (p) => p
 moved = async function renamed(p) { return p }
 fn(moved)
@@ -562,7 +571,7 @@ fn typescript_name_bound_once_to_a_function() {
     let found = scan_worker(&folder, None, Some("w")).expect("the scan");
     assert_eq!(
         ids(&found),
-        ["w::hoisted", "w::kept", "w::nested", "w::top"]
+        ["w::direct", "w::hoisted", "w::kept", "w::nested", "w::top"]
     );
 }
 
@@ -630,6 +639,30 @@ class Handlers:
 
 @define
 def leaked(p):
+    return p
+
+
+def module_as_fn():
+    import iii as fn
+
+    @fn
+    def module_called(p):
+        return p
+
+
+def setup_other():
+    import other as sdk
+
+    @sdk.fn
+    def other_module(p):
+        return p
+
+
+import other
+
+
+@other.fn
+def other_attr(p):
     return p
 
 

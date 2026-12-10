@@ -275,9 +275,9 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
 /// The function that `name` is at `node`, and its name as `Function.name`
 /// gives it: a function declaration, or a `const`, `let` or `var` of a
 /// function or an arrow in the innermost scope that declares the name. None
-/// when that scope binds the name to another value (a parameter, an import, a
-/// class, a call), binds it more than once, or the code writes the name again:
-/// then the value at the call is not known.
+/// when that scope binds the name to another value (a parameter, a pattern, a
+/// call), binds it more than once, or the code writes the name again: then
+/// the value at the call is not known.
 fn function_named<'a>(node: N<'a>, name: &str) -> Option<(N<'a>, String)> {
     let mut part = node.parent();
     let scope = loop {
@@ -325,22 +325,11 @@ fn function_named<'a>(node: N<'a>, name: &str) -> Option<(N<'a>, String)> {
             }
         }
     }
-    // A parameter, the own name of a function expression, a `catch` or a loop variable.
+    // A parameter of the function: its value comes from the caller.
     let mut other = Vec::new();
     let owner = function.unwrap_or(scope);
     pattern_names(owner.field("parameters"), &mut other);
     pattern_names(owner.field("parameter"), &mut other);
-    if scope.kind() == "for_in_statement" {
-        pattern_names(scope.field("left"), &mut other);
-    }
-    if owner.is(&[
-        "function_expression",
-        "function",
-        "generator_function",
-        "class",
-    ]) {
-        other.push(text(owner.field("name")));
-    }
     if other.iter().any(|bound| bound == name) {
         found.push(None);
     }
@@ -383,18 +372,6 @@ fn bindings_named<'a>(statement: N<'a>, name: &str, found: &mut Vec<Option<(N<'a
                     }
                 }
             }
-        }
-        "generator_function_declaration" | "class_declaration"
-            if text(statement.field("name")) == name =>
-        {
-            found.push(None);
-        }
-        "import_statement"
-            if statement
-                .walk()
-                .any(|n| n.kind() == "identifier" && n.text() == name) =>
-        {
-            found.push(None);
         }
         _ => {}
     }
