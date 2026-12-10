@@ -94,6 +94,15 @@ func newFnDef[Req any, Resp any](handler TypedHandler[Req, Resp], opts []Registe
 	if err != nil {
 		return nil, err
 	}
+	// A client made later builds its message from cfg: keep no buffer of the caller.
+	cfg.Metadata = bytes.Clone(cfg.Metadata)
+	cfg.RequestFormat = bytes.Clone(cfg.RequestFormat)
+	cfg.ResponseFormat = bytes.Clone(cfg.ResponseFormat)
+	cfg.ArgsFormat = bytes.Clone(cfg.ArgsFormat)
+	if cfg.LocalDispatch != nil {
+		local := *cfg.LocalDispatch
+		cfg.LocalDispatch = &local
+	}
 	// Each client builds the message again; this one finds a bad format or size now.
 	msg, err := registerFunctionMessage("Fn", id, cfg)
 	if err != nil {

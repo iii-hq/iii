@@ -137,6 +137,26 @@ func TestFnFunctionIDReplacesTheInferredID(t *testing.T) {
 	}
 }
 
+func TestFnKeepsNoBufferOfTheCaller(t *testing.T) {
+	isolateFns(t, workerDir(t, "name: orders\n"))
+	request := []byte(`{"type":"object"}`)
+	metadata := []byte(`{"team":"a"}`)
+	local := false
+	def := Fn(fnTestCreate, RegisterFunctionOptions{RequestFormat: request, Metadata: metadata, LocalDispatch: &local})
+	copy(request, []byte(`{"type":"string"}`))
+	copy(metadata, []byte(`{"team":"b"}`))
+	local = true
+	if got := string(def.cfg.RequestFormat); got != `{"type":"object"}` {
+		t.Fatalf("request format %s", got)
+	}
+	if got := string(def.cfg.Metadata); got != `{"team":"a"}` {
+		t.Fatalf("metadata %s", got)
+	}
+	if *def.cfg.LocalDispatch {
+		t.Fatal("local dispatch changed with the caller's variable")
+	}
+}
+
 func TestFnRequiresFunctionID(t *testing.T) {
 	literal := func(context.Context, fnTestRequest) (fnTestResponse, error) { return fnTestResponse{}, nil }
 	for _, tc := range []struct {
