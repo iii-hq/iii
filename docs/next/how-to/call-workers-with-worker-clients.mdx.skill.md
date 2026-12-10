@@ -62,8 +62,11 @@ results.
       </Tab>
     </Tabs>
 
-    Keep the path relative. A VM worker installs from the same path: its `scripts.install` reads
-    the library at `/worker-clients`. See [Sandboxes](../creating-workers/sandboxes#vm-workers).
+    Keep the path relative. A VM worker installs from the same path. For a worker in
+    `workers/<w>` or deeper, its VM has the library at `/worker-clients`, so
+    `../../worker-clients/javascript` reads it there. See
+    [Sandboxes](../creating-workers/sandboxes#vm-workers) and
+    [`/worker-clients` in a VM](../reference/fx-check#worker-clients-in-a-vm).
 
   </Step>
   <Step title="Call the other worker">
