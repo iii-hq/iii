@@ -60,6 +60,11 @@ export function removeClient(client: IIIClient): void {
   shared.clients.delete(client)
 }
 
+/** The clients of the process: made and not shut down, in every copy of the SDK. */
+export function liveClients(): ReadonlySet<IIIClient> {
+  return shared.clients
+}
+
 /**
  * The client of the place where the caller runs:
  *

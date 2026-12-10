@@ -1,10 +1,11 @@
 /**
  * iii fx: the `interface.json` of the worker.
  *
- * The check writes the file: for each function, its effects, its grade and
- * the laws that its author states. The SDK reads it once, when the worker
- * starts, and sends each function's entry with its registration. The worker
- * writes no code for this.
+ * The check writes the file: for each function, its effects, its grade, the
+ * laws that its author states, and its request and response schemas. The SDK
+ * reads it once, when the worker starts, and sends each function's entry with
+ * its registration: the effects always, and a schema when the registration
+ * gives none. The worker writes no code for this.
  *
  * The file is the one that `III_INTERFACE` names (empty: no file). Without
  * the variable, the SDK goes up from the folder of the program and stops at
@@ -12,12 +13,12 @@
  */
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import type { RegisterFunctionEffects } from './iii-types'
+import type { RegisterFunctionEffects, RegisterFunctionFormat } from './iii-types'
+import { WORKER_FILE } from './manifest'
 
 /** The path of the file. Compose sets it for each worker that it starts. */
 export const INTERFACE_ENV = 'III_INTERFACE'
 const INTERFACE_FILE = 'interface.json'
-const WORKER_FILE = 'iii.worker.yaml'
 
 /** Where the file of the worker is. */
 export type Located =
@@ -53,7 +54,7 @@ export function locate(env: string | undefined, programDir: string | undefined):
 }
 
 /** The folder of the running program (the main script), with links resolved. */
-function programDir(): string | undefined {
+export function programDir(): string | undefined {
   const main = process.argv[1]
   if (!main) return undefined
   try {
@@ -71,23 +72,41 @@ function finite(_key: string, value: unknown): unknown {
   return value
 }
 
+/** What the SDK takes from a function's entry. */
+type Entry = {
+  effects: RegisterFunctionEffects
+  request?: RegisterFunctionFormat
+  response?: RegisterFunctionFormat
+}
+
+/** A schema of an entry: an object. `null` or any other value gives none. */
+function schema(value: unknown): RegisterFunctionFormat | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as RegisterFunctionFormat)
+    : undefined
+}
+
 /** The entry of each function as the engine reads it. The SDK checks only the file; the engine checks each entry. */
-function parse(text: string): Map<string, RegisterFunctionEffects> {
+function parse(text: string): Map<string, Entry> {
   const file = JSON.parse(text, finite) as { functions?: unknown } | null
   if (typeof file !== 'object' || file === null || !Array.isArray(file.functions)) {
     throw new Error('the file has no `functions` list')
   }
-  const functions = new Map<string, RegisterFunctionEffects>()
+  const functions = new Map<string, Entry>()
   file.functions.forEach((entry: unknown, index: number) => {
     const fields = (typeof entry === 'object' && entry !== null ? entry : {}) as Record<string, unknown>
     if (typeof fields.id !== 'string' || fields.id === '') {
       throw new Error(`functions[${index}] has no \`id\``)
     }
     functions.set(fields.id, {
-      list: fields.effects ?? null,
-      grade: fields.grade ?? null,
-      laws: fields.laws ?? null,
-    } as unknown as RegisterFunctionEffects)
+      effects: {
+        list: fields.effects ?? null,
+        grade: fields.grade ?? null,
+        laws: fields.laws ?? null,
+      } as unknown as RegisterFunctionEffects,
+      request: schema(fields.request),
+      response: schema(fields.response),
+    })
   })
   return functions
 }
@@ -98,7 +117,7 @@ export class Interface {
   private readonly warned = new Set<string>()
 
   /** `undefined`: no file, or an invalid one. */
-  private constructor(private readonly functions: Map<string, RegisterFunctionEffects> | undefined) {}
+  private constructor(private readonly functions: Map<string, Entry> | undefined) {}
 
   /** Reads the file of this process. `warning` is a text to log. */
   static fromEnv(): { iface: Interface; warning?: string } {
@@ -134,10 +153,19 @@ export class Interface {
    */
   effects(functionId: string): { effects?: RegisterFunctionEffects; warning?: string } {
     if (this.functions === undefined) return {}
-    const effects = this.functions.get(functionId)
-    if (effects !== undefined) return { effects }
+    const entry = this.functions.get(functionId)
+    if (entry !== undefined) return { effects: entry.effects }
     if (this.warned.has(functionId)) return {}
     this.warned.add(functionId)
     return { warning: `fx: ${functionId} is not in interface.json; it registers without effects (unknown)` }
+  }
+
+  /**
+   * The `request` and `response` schemas of the entry of `functionId`. A
+   * registration takes each one only when it gives no schema of its own.
+   */
+  schemas(functionId: string): { request?: RegisterFunctionFormat; response?: RegisterFunctionFormat } {
+    const entry = this.functions?.get(functionId)
+    return entry === undefined ? {} : { request: entry.request, response: entry.response }
   }
 }

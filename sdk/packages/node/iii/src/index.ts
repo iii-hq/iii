@@ -14,6 +14,7 @@ export {
   RegistrationRejectedError,
   StreamAbortedError,
 } from './errors'
+export { type FnOptions, fn } from './fn'
 export {
   CallAction,
   DEFAULT_ENGINE_URL,

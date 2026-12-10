@@ -32,6 +32,7 @@ const result = await iii.call({ function_id: 'hello::greet', payload: { name: 'w
 | ------------------------ | ----------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | Initialize               | `registerWorker(url, options?)`                                               | Create and connect to the engine. Returns an `IIIClient`        |
 | Register function        | `iii.registerFunction(id, handler, options?)`                                 | Register a function that can be called by id and observed       |
+| Define function          | `fn(handler, options?)`                                                       | Define a function at module level: each client registers it; the id is `<worker name>::<handler name>` or `function_id` |
 | Call (await)             | `await iii.call({ function_id, payload })`                                    | Call a function and wait for the result                         |
 | Call (fire-and-forget)   | `iii.call({ function_id, payload, action: CallAction.Void() })`               | Call without waiting                                            |
 | Call (enqueue)           | `iii.call({ function_id, payload, action: CallAction.Enqueue({ queue }) })`   | Route the call through a named queue                            |

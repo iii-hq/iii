@@ -31,6 +31,7 @@ import {
 import { streamInUseError } from './channels'
 import { InvocationError, isErrorBody, ObserveRejection, RegistrationRejectedError, StreamAbortedError } from './errors'
 import { compileFilter, FilterError } from './filter'
+import { forgetDefinitions, registerDefinitions } from './fn'
 import {
   DEFAULT_BRIDGE_RECONNECTION_CONFIG,
   DEFAULT_INVOCATION_TIMEOUT_MS,
@@ -564,6 +565,10 @@ class Sdk implements IIIClient {
     this.reporter.start()
     this.connect()
 
+    // The functions that `fn` defined in the process, sent once the socket
+    // opens. A definition this client refuses is logged: the client is made.
+    registerDefinitions(this, (id, error) => this.logError(`fn: ${id} did not register on this client`, error))
+
     // Last: a constructor that throws (a bad URL) leaves no client in the process.
     addClient(this)
   }
@@ -617,8 +622,12 @@ class Sdk implements IIIClient {
     // `localDispatch` is this SDK's alone; `private: false` and
     // `observable: true` are the defaults and are not sent.
     const { localDispatch, private: isPrivate, observable, ...wireOptions } = options ?? {}
+    // iii fx: a schema of the options wins; else the one of `interface.json`.
+    const schemas = this.interface.schemas(functionId)
     const registration = {
       ...wireOptions,
+      ...(wireOptions.request_format == null && schemas.request ? { request_format: schemas.request } : {}),
+      ...(wireOptions.response_format == null && schemas.response ? { response_format: schemas.response } : {}),
       ...(isPrivate === true ? { private: true } : {}),
       ...(observable === false ? { observable: false } : {}),
     }
@@ -2113,6 +2122,7 @@ class Sdk implements IIIClient {
    */
   shutdown = async (): Promise<void> => {
     removeClient(this)
+    forgetDefinitions(this)
     this.isShuttingDown = true
     this.removeProcessMarker()
 

@@ -138,6 +138,10 @@ export interface IIIClient {
    * advertised it, and against an older engine it stays unregistered (logged
    * once, `UNSUPPORTED`).
    *
+   * A function's request and response schemas are `request_format` and
+   * `response_format` of the options. Without one, the SDK sends the
+   * `request` or `response` of the function's entry in `interface.json`.
+   *
    * @param functionId - Unique identifier for the function.
    * @param handler - Handler for local execution, or an HTTP invocation config for external functions (Lambda, Cloudflare Workers, etc.).
    * @param options - Optional {@link RegisterFunctionOptions}: description, request/response formats, metadata, `args_format`, `private`, `observable`, `localDispatch`.
