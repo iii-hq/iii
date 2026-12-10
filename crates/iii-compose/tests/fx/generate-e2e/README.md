@@ -20,6 +20,10 @@ Node SDK of this tree, packed by the test. The packed SDK names
 `@iii-dev/helpers` at the version of this tree, and pnpm gets it from the
 registry.
 
+The two compose files share the project folder. By default, Compose keeps the
+state of both in `.iii/compose/default`, and refuses the second file. The test
+sets `III_COMPOSE_STATE_DIR`, so Compose keeps the state of each file apart.
+
 ## The steps
 
 | Step | What the test does | What must be true |

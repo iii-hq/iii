@@ -1,6 +1,7 @@
 # The same project with the two callers in VMs; `state` stays on the host.
 # STATE_DIR: as in worker-compose.yaml. `./adapter`: a local build of
 # sandbox-libkrun with the `/worker-clients` mount; the test writes its manifest.
+# Run it with III_COMPOSE_STATE_DIR set: it shares the folder with worker-compose.yaml.
 stop_timeout: 10s
 startup_timeout: 300s
 containers:

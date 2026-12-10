@@ -378,6 +378,12 @@ impl Project {
                 std::env::var_os("RUSTUP_HOME").unwrap_or_else(|| real_home.join(".rustup").into()),
             ),
             ("STATE_DIR", state.into_os_string()),
+            // The two compose files share the project folder. Their state in
+            // `.iii/compose/<namespace>` would clash; this root keeps one per file.
+            (
+                "III_COMPOSE_STATE_DIR",
+                root.join("compose-state").into_os_string(),
+            ),
             ("SKIP_UI_BUILD", "1".into()),
             ("III_TELEMETRY_ENABLED", "false".into()),
             ("NO_COLOR", "1".into()),
