@@ -181,6 +181,29 @@ pub(crate) fn tagged_stdout(line: &[u8]) -> Option<&[u8]> {
     Some(rest.strip_prefix(b" ").unwrap_or(rest))
 }
 
+/// Comma-separated container names whose [`STDOUT_TAG`] lines are not shown
+/// on the CLI (still logged). `iii project init --learn-iii` sets it for the
+/// ADE, whose URL line the tour already prints itself.
+pub const MUTE_STDOUT_ENV: &str = "III_COMPOSE_MUTE_STDOUT";
+
+fn is_muted(container: &str) -> bool {
+    static MUTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    MUTED
+        .get_or_init(|| muted_from(std::env::var(MUTE_STDOUT_ENV).ok().as_deref()))
+        .iter()
+        .any(|name| name == container)
+}
+
+fn muted_from(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Print a tagged line on the CLI. The console lock keeps it from interleaving
 /// with the startup renderer's own writes.
 fn surface_stdout(namespace: &str, container: &str, line: &[u8]) {
@@ -191,6 +214,9 @@ fn surface_stdout(namespace: &str, container: &str, line: &[u8]) {
     let Some(message) = tagged_stdout(message) else {
         return;
     };
+    if is_muted(container) {
+        return;
+    }
     crate::report::stdout_line(&format!(
         "[{namespace}/{container}] {}",
         String::from_utf8_lossy(message)
@@ -1151,7 +1177,13 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod stdout_tag_tests {
-    use super::tagged_stdout;
+    use super::{muted_from, tagged_stdout};
+
+    #[test]
+    fn the_mute_list_is_comma_separated_container_names() {
+        assert_eq!(muted_from(Some(" ade, web ,,")), vec!["ade", "web"]);
+        assert!(muted_from(None).is_empty());
+    }
 
     #[test]
     fn only_lines_starting_with_the_exact_tag_are_surfaced() {
