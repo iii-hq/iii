@@ -43,7 +43,7 @@ def parse_fx_env(env: str | None) -> dict[str, str] | None:
         return None
     try:
         value = json.loads(env, parse_constant=_no_constant)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise ValueError(f"{FX_ENV} is not valid JSON: {error}") from None
     if not isinstance(value, dict):
         raise ValueError(f'{FX_ENV} must be a JSON object such as {{"ceiling":"confirmed"}}, not {_json(value)}')

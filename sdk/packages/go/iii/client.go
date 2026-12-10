@@ -1152,6 +1152,11 @@ func (c *Client) enqueueOutbound(frame []byte) {
 // times Connect (or RegisterWorker) is called, so there is never more than one goroutine
 // driving the socket.
 func (c *Client) startSupervisor() {
+	// A client that failed in New (a bad III_FX, a blank namespace) starts nothing:
+	// no socket, no telemetry, no reporter.
+	if c.FatalError() != nil {
+		return
+	}
 	c.superviseOnce.Do(func() {
 		c.started.Store(true)
 		c.startTelemetry() // otel_client.go: OpenTelemetry starts with the lifecycle

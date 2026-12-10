@@ -74,3 +74,9 @@ def test_a_bad_iii_fx_stops_the_worker_at_the_start(
     # Nothing started: no thread, no socket.
     assert threading.active_count() == threads
     assert engine.sockets == []
+
+
+def test_a_deeply_nested_iii_fx_is_a_value_error() -> None:
+    deep = '{"ceiling":' + "[" * 100_000 + "0" + "]" * 100_000 + "}"
+    with pytest.raises(ValueError, match="III_FX is not valid JSON"):
+        parse_fx_env(deep)

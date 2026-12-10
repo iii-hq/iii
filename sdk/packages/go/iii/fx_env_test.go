@@ -100,6 +100,7 @@ func TestWorkerMetadataFxFromEnv(t *testing.T) {
 	t.Setenv(fxEnv, `{"ceiling":"confirmed"}`)
 	m.clear()
 	m.closeActiveConnection()
+	data = nil // a reconnect frame without fx must not keep the first one
 	if err := json.Unmarshal(workerRegisterFrame(t, m)["data"], &data); err != nil {
 		t.Fatal(err)
 	}
@@ -150,5 +151,9 @@ func TestBadFxEnvStopsTheWorker(t *testing.T) {
 	}
 	if got := r.ConnectionState(); got != StateFailed {
 		t.Fatalf("state = %v, want failed", got)
+	}
+	// Nothing of the lifecycle starts either: no telemetry socket, no reporter.
+	if r.started.Load() {
+		t.Fatal("RegisterWorker started the lifecycle of a failed client")
 	}
 }
