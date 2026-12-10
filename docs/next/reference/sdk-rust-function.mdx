@@ -91,6 +91,10 @@ In a worker whose `iii.worker.yaml` has `name: orders`, the id of `create` is `o
 - The function name is the name of the `fn` as written. A raw identifier `r#type` gives `type`.
 - `III_WORKER_NAME` does not change ids.
 - Cargo compiles the crate again when the manifest that gave the name changes.
+- Cargo does not compile the crate again when a nearer `iii.worker.yaml` is added later. Stable Rust
+  cannot track a file that does not exist. Until a source file of the crate changes, an incremental
+  build keeps the ids of the manifest above it. After you add a nearer manifest, set `function_id`,
+  or change a source file of the crate, or run `cargo clean`.
 - The inferred id matches the function-id pattern `^[A-Za-z0-9_-]+(::[A-Za-z0-9_-]+)+$`: the worker
   name and the function name each take ASCII letters, digits, `_` and `-`.
 - A `function_id` is any string that is not empty.

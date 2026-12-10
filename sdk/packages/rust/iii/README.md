@@ -135,8 +135,10 @@ pub async fn create(order: NewOrder) -> Result<Order, Error> {
 ```
 
 The id is `<worker>::create`, where `<worker>` is the top-level `name` of the nearest
-`iii.worker.yaml` at or above the crate, read when the crate compiles. `function_id = "orders::create"`
-sets it by hand, and is required where no manifest names the worker. The other options are the
+`iii.worker.yaml` at or above the crate, read when the crate compiles. Cargo compiles the crate again
+when that manifest changes, but not when a nearer `iii.worker.yaml` is added later: after you add one,
+change a source file of the crate or run `cargo clean`. `function_id = "orders::create"` sets the id
+by hand, and is required where no manifest names the worker. The other options are the
 `RegisterFunction` methods: `description`, `metadata`, `request_format`, `response_format`,
 `args_format`, `args_format_value`, `private`, `observable` and `local_dispatch`. See the
 [reference](https://iii.dev/docs/next/reference/sdk-rust-function).

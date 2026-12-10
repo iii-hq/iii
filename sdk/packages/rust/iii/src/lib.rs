@@ -99,6 +99,12 @@ pub mod errors {
 /// (`CARGO_MANIFEST_DIR`), read when the crate compiles. Cargo compiles the
 /// crate again when that file changes. `III_WORKER_NAME` does not change ids.
 ///
+/// Cargo does not compile the crate again when a nearer `iii.worker.yaml` is
+/// added later: stable Rust cannot track a file that does not exist, so an
+/// incremental build keeps the ids of the manifest above it. After you add a
+/// nearer manifest, set `function_id`, change a source file of the crate, or
+/// run `cargo clean`.
+///
 /// The inferred id must match the pattern of a function id: two parts or
 /// more of ASCII letters, digits, `_` and `-`, joined by `::`. `function_id`
 /// is required, and its absence is a compile error, when no manifest is

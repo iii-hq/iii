@@ -274,7 +274,8 @@ fn definition(
     }
 
     // Cargo builds the crate again when the manifest changes: rustc tracks
-    // each file that `include_bytes!` reads.
+    // each file that `include_bytes!` reads. A nearer manifest added later is
+    // not tracked: stable Rust cannot track a missing file (the docs say so).
     let tracked = manifest.as_deref().and_then(Path::to_str).map(|path| {
         let path = LitStr::new(path, Span::call_site());
         quote!(
