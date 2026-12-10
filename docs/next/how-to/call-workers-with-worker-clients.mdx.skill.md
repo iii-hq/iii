@@ -59,6 +59,14 @@ results.
         `package.json` gets `"worker-clients": "link:../../worker-clients/javascript"`, a pnpm
         form: a VM worker must install with pnpm too. When the worker folder is below a pnpm
         workspace that does not list it, add `--ignore-workspace`.
+
+        With no `scripts.install`, a VM runs `npm install`, which cannot read `link:`. Set
+        the install of the VM in `iii.worker.yaml` (the `node` image has corepack, not pnpm):
+
+        ```yaml iii.worker.yaml
+        scripts:
+          install: COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm install --prod
+        ```
       </Tab>
     </Tabs>
 

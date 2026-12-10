@@ -237,8 +237,16 @@ fn build_state(workers: &Path, to: &Path) -> PathBuf {
             std::fs::write(dist.join(asset), "").expect("a UI file");
         }
     }
-    // One cache for each run: the copy is new each time.
-    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fx-generate-e2e-cargo");
+    // One cache for each workers checkout, kept between runs. Cargo reads the
+    // sources that a build recorded; runs of one checkout copy the same
+    // sources, and runs of two checkouts must not share a build.
+    let checkout = workers.canonicalize().expect("the workers checkout");
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&checkout, &mut hasher);
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "fx-generate-e2e-cargo-{:016x}",
+        std::hash::Hasher::finish(&hasher)
+    ));
     let began = Instant::now();
     run(
         Command::new("cargo")
