@@ -4,9 +4,10 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! `iii build [--publish]`: every `path://` container of a compose file as a registry bundle.
-//! Without `--publish` the bundles are written to `.iii/build/`. With it they are published as
-//! private workers and the compose file iii cloud deploys is written to `.iii/cloud/`.
+//! `iii build [--publish]`: every `path://` container of a compose file as a bundle. Without
+//! `--publish` the bundles are written to `.iii/build/`. With it they are published as the team's
+//! private workers, signed in with iii cloud, and the compose file iii cloud deploys is written to
+//! `.iii/cloud/`.
 
 mod bundle;
 mod publish;
@@ -20,9 +21,9 @@ use iii_compose::{ComposeFile, WorkerSource};
 use semver::Version;
 use serde_yaml::Value;
 
-use super::cloud::BuiltFrom;
 pub use super::cloud::CliError;
-use publish::Registry;
+use super::cloud::{BuiltFrom, CloudUrlArgs};
+use publish::{Registry, SignIn};
 
 #[derive(Args, Debug, Clone)]
 pub struct BuildArgs {
@@ -30,15 +31,39 @@ pub struct BuildArgs {
     #[arg(short = 'f', long = "file", value_name = "COMPOSE")]
     pub file: Option<PathBuf>,
 
-    /// Publish each bundle as a private registry worker, and write the compose file and lock
-    /// iii cloud deploys to `.iii/cloud/`
+    /// Publish each bundle as one of the team's private workers, signed in with iii cloud, and
+    /// write the compose file and lock iii cloud deploys to `.iii/cloud/`
     ///
-    /// Signs in to the registry with `REGISTRY_API_KEY`, else the key `registry login` saved in
-    /// `~/.iii/registry-api-key`. A container whose bundle is the one last published keeps that
-    /// version; otherwise the next patch is published (`0.1.0`, or the `package.json` /
-    /// `pyproject.toml` version, for a first publish).
+    /// Signs in with the iii cloud credential `iii cloud` uses: `III_TOKEN` (an API key, `iii_…`,
+    /// of any environment of the team, with the `publish` permission); else, in a GitHub Actions
+    /// job with `permissions: id-token: write`, the environment's GitHub Actions key (with
+    /// `publish`); else the session `iii cloud login` saved (Developer role or above). iii cloud
+    /// gives a token for the team's private workers, valid for 10 minutes and asked for again as
+    /// needed: no other key or sign-in is needed. A registry publish key still works:
+    /// `REGISTRY_API_KEY`, when set, comes before the iii cloud credential, and the key
+    /// `registry login` saved in `~/.iii/registry-api-key` after it. That saved key is also used
+    /// when iii cloud answers that it can't publish workers on its server yet; any other refusal
+    /// of iii cloud (a missing permission, a role, another team, a server that is down) stays an
+    /// error.
+    ///
+    /// A container whose bundle is the one last published keeps that version; otherwise the
+    /// next patch is published (`0.1.0`, or the `package.json` / `pyproject.toml` version, for
+    /// a first publish).
     #[arg(long)]
     pub publish: bool,
+
+    #[command(flatten)]
+    pub cloud: CloudUrlArgs,
+
+    /// With --publish and the `iii cloud login` session: the team whose private workers to
+    /// publish, by slug or id. Default: your only team.
+    #[arg(long, value_name = "SLUG|ID", requires = "publish")]
+    pub team: Option<String>,
+
+    /// With --publish in GitHub Actions: the environment whose GitHub Actions key signs in, when
+    /// several environments trust the branch.
+    #[arg(long, value_name = "NAME", requires = "publish")]
+    pub env: Option<String>,
 }
 
 pub async fn run(args: &BuildArgs) -> i32 {
@@ -96,8 +121,17 @@ async fn build(args: &BuildArgs, registry: Option<Registry>) -> Result<(), CliEr
     let registry = if args.publish {
         let registry = match registry {
             Some(registry) => registry,
-            None => Registry::from_env()?,
+            None => {
+                let at = SignIn {
+                    cloud_url: &args.cloud.cloud_url,
+                    team: args.team.as_deref(),
+                    env: args.env.as_deref(),
+                };
+                let var = |name: &str| std::env::var(name).ok();
+                Registry::sign_in(&at, &var, dirs::home_dir().as_deref()).await?
+            }
         };
+        println!("{}", registry.signed_in_with());
         // Nothing of an earlier publish stays: both files are written together, at the end.
         let cloud_dir = compose.base_dir.join(".iii/cloud");
         match std::fs::remove_dir_all(&cloud_dir) {
@@ -392,6 +426,11 @@ containers:
         BuildArgs {
             file: Some(dir.path().join("worker-compose.yaml")),
             publish,
+            cloud: CloudUrlArgs {
+                cloud_url: "https://cloud.iii.dev".into(),
+            },
+            team: None,
+            env: None,
         }
     }
 
@@ -508,6 +547,38 @@ containers:
                 .iter()
                 .all(|r| r.url.path() != "/publish" && !r.url.path().ends_with("/releases"))
         );
+    }
+
+    #[tokio::test]
+    async fn publishing_with_iii_cloud_writes_the_same_cloud_files_with_no_key() {
+        use publish::fake_cloud;
+        let dir = project();
+        let server = registry(Json::Null, "").await;
+        fake_cloud::mount(&server, 600).await;
+        let signed = fake_cloud::sign_in(&server, &[("III_TOKEN", fake_cloud::KEY)], None)
+            .await
+            .unwrap();
+        build(&args(&dir, true), Some(signed)).await.unwrap();
+
+        let compose =
+            std::fs::read_to_string(dir.path().join(".iii/cloud/worker-compose.yaml")).unwrap();
+        assert!(compose.contains("package://@acme/orders"), "{compose}");
+        assert!(
+            compose.contains("3.0.0") && !compose.contains("build:"),
+            "{compose}"
+        );
+        let lock =
+            std::fs::read_to_string(dir.path().join(".iii/cloud/worker-compose.lock")).unwrap();
+        assert!(lock.contains("https://cdn.example/orders.tar.gz"), "{lock}");
+        // The scope came with the token: no `/whoami`, and no key on any request.
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.url.path() != "/whoami"));
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.headers.contains_key("x-api-key"))
+        );
+        assert_eq!(fake_cloud::minted(&server).await, 1);
     }
 
     #[tokio::test]
