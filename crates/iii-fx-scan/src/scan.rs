@@ -286,11 +286,18 @@ pub(crate) fn scan(
         return Ok(Scan::default());
     }
     let mut s = Scanner::new(&files);
+    // The constants with two values or more: the scan keeps one of them.
+    let mut ambiguous = HashSet::new();
 
     for (file, &root) in s.roots.clone().iter().enumerate() {
         let lang = s.langs[file];
         for (name, value) in lang.constants(root) {
-            s.constants.insert(name, value);
+            if s.constants
+                .insert(name.clone(), value.clone())
+                .is_some_and(|old| old != value)
+            {
+                ambiguous.insert(name);
+            }
         }
         for node in root.walk() {
             if node.is(lang.function_types()) && !in_tests(node) {
@@ -344,8 +351,13 @@ pub(crate) fn scan(
                     .entry(id.clone())
                     .or_default()
                     .push((file, handler));
-                if matches!(id_of, Id::Written(_)) {
-                    sites.push((id, file, handler));
+                // The id of a constant with two values can be the other one: no schemas.
+                // A fixed text has its quotes: it is not the name of a constant.
+                if let Id::Written(expression) = id_of {
+                    let written = text(s.langs[file].unwrap(Some(expression)));
+                    if !ambiguous.contains(last_part(last_part(&written, "::"), ".")) {
+                        sites.push((id, file, handler));
+                    }
                 }
             } else if let Id::Written(expression) = id_of {
                 // A registration helper: the id and the handler come from its callers.

@@ -158,11 +158,11 @@ fn literal_types_are_constants() {
         ("1_000", json!(1000)),
         ("-1.5", json!(-1.5)),
         ("-3", json!(-3)),
-        ("2.5e1", json!(25.0)),
-        (
-            "18446744073709551615",
-            json!(18_446_744_073_709_551_615_u64),
-        ),
+        // The value that JavaScript gives: the nearest double, an integer when it is one.
+        ("2.5e1", json!(25)),
+        ("2.0", json!(2)),
+        ("9007199254740993", json!(9_007_199_254_740_992_i64)),
+        ("18446744073709551615", json!(2f64.powi(64))),
         ("true", json!(true)),
         ("false", json!(false)),
     ] {
@@ -925,4 +925,282 @@ fn an_import_cycle_ends() {
             .ends_with("`In` is a type that fx::check does not find in the worker")
     );
     assert_eq!(found, BTreeMap::new());
+}
+
+#[test]
+fn a_constant_id_with_two_values_gives_no_schema() {
+    // The scan keeps one value of `ID`: each registration can be the other one.
+    let a = "const ID = 'w::a'\niii.registerFunction(ID, async (p: string) => p)\n";
+    let b = "const ID = 'w::b'\niii.registerFunction(ID, async (p: number) => p)\n";
+    assert_eq!(schemas(&[("a.ts", a), ("b.ts", b)]), BTreeMap::new());
+    // One value in two files: the constant gives the id.
+    let c = "const ID = 'w::a'\n";
+    assert_eq!(
+        schema(
+            schemas(&[("a.ts", a), ("c.ts", c)])
+                .remove("w::a")
+                .and_then(|s| s.request)
+        ),
+        json!({ "type": "string" })
+    );
+}
+
+#[test]
+fn deep_parentheses_are_read() {
+    let ty = format!("{}string{}", "(".repeat(20_000), ")".repeat(20_000));
+    assert_eq!(schema(request("", &ty)), json!({ "type": "string" }));
+}
+
+#[test]
+fn a_long_union_is_read() {
+    let ty = vec!["'a'"; 20_000].join(" | ");
+    let Value::Object(found) = schema(request("", &ty)) else {
+        panic!("an object");
+    };
+    assert_eq!(found["enum"].as_array().map(Vec::len), Some(20_000));
+}
+
+#[test]
+fn the_this_parameter_is_not_the_request() {
+    assert_eq!(
+        schema(handler("", "function (this: void, p: { id: string }) {}").request),
+        json!({ "properties": { "id": { "type": "string" } }, "required": ["id"], "type": "object" })
+    );
+    assert_eq!(handler("", "function (this: void): void {}").request, None);
+}
+
+#[test]
+fn a_type_imported_from_a_package_is_not_the_built_in_one() {
+    for (code, part, ty) in [
+        (
+            "import type { Record } from 'pkg'",
+            "request",
+            "Record<string, number>",
+        ),
+        (
+            "import { Record } from './missing'",
+            "request",
+            "Record<string, number>",
+        ),
+        (
+            "import type { Array as Record } from 'pkg'",
+            "request",
+            "Record<string, number>",
+        ),
+        (
+            "import type { Promise } from 'pkg'",
+            "response",
+            "Promise<string>",
+        ),
+        ("import Promise from 'pkg'", "response", "Promise<string>"),
+        ("import * as Array from 'pkg'", "request", "Array<string>"),
+    ] {
+        let found = handler(code, &format!("async (p: {ty}): {ty} => p"));
+        let derived = if part == "request" {
+            found.request
+        } else {
+            found.response
+        };
+        assert_eq!(
+            warning(derived),
+            format!(
+                "worker.ts:2: w::f has no {part} schema: `{ty}` is a type that fx::check does not find in the worker"
+            ),
+            "{code}"
+        );
+    }
+    // An import of another name leaves the built-in one.
+    assert_eq!(
+        schema(request(
+            "import type { Other as X } from 'pkg'",
+            "Record<string, number>"
+        )),
+        json!({ "additionalProperties": { "type": "number" }, "type": "object" })
+    );
+}
+
+#[test]
+fn an_interface_declared_twice_is_not_read() {
+    assert_eq!(
+        warning(request(
+            "interface In { a: string } interface In { b: number }",
+            "In"
+        )),
+        "worker.ts:2: w::f has no request schema: `In` is a type declared more than once"
+    );
+    let code = "function setup() {\n\
+                  interface In { a: string }\n\
+                  interface In { b: number }\n\
+                  iii.registerFunction('w::f', async (p: In) => p)\n\
+                }\n";
+    assert_eq!(
+        warning(
+            schemas(&[("worker.ts", code)])
+                .remove("w::f")
+                .and_then(|s| s.request)
+        ),
+        "worker.ts:4: w::f has no request schema: `In` is a type declared more than once"
+    );
+    // One declaration in each of two scopes: the nearest one.
+    let code = "interface In { a: string }\n\
+                function setup() {\n\
+                  interface In { b: number }\n\
+                  iii.registerFunction('w::f', async (p: In) => p)\n\
+                }\n";
+    assert_eq!(
+        schema(
+            schemas(&[("worker.ts", code)])
+                .remove("w::f")
+                .and_then(|s| s.request)
+        ),
+        json!({ "properties": { "b": { "type": "number" } }, "required": ["b"], "type": "object" })
+    );
+}
+
+#[test]
+fn a_destructured_parameter_is_not_a_function_of_the_worker() {
+    for pattern in [
+        "{ handle }: { handle: (p: number) => number }",
+        "{ h: handle }: { h: (p: number) => number }",
+        "[handle]: [(p: number) => number]",
+    ] {
+        let code = format!(
+            "function setup({pattern}) {{\n\
+               iii.registerFunction('w::f', handle)\n\
+             }}\n\
+             function handle(p: string): string {{ return p }}\n"
+        );
+        assert_eq!(
+            schemas(&[("worker.ts", &code)]),
+            BTreeMap::new(),
+            "{pattern}"
+        );
+    }
+    // One parameter with no parentheses.
+    let code = "const setup = handle => iii.registerFunction('w::f', handle)\n\
+                function handle(p: string): string { return p }\n";
+    assert_eq!(schemas(&[("worker.ts", code)]), BTreeMap::new());
+    // A parameter of another name leaves the function of the worker.
+    let code = "function setup(other: string, { h }: { h: number }) {\n\
+                  iii.registerFunction('w::f', handle)\n\
+                }\n\
+                function handle(p: string): string { return p }\n";
+    assert_eq!(
+        schema(
+            schemas(&[("worker.ts", code)])
+                .remove("w::f")
+                .and_then(|s| s.request)
+        ),
+        json!({ "type": "string" })
+    );
+}
+
+#[test]
+fn a_number_key_is_its_javascript_name() {
+    assert_eq!(
+        schema(request("", "{ 1_000: string; 1e3?: string; 2: number }")),
+        json!({
+            "properties": { "1000": { "type": "string" }, "2": { "type": "number" } },
+            "required": ["1000", "2"],
+            "type": "object"
+        })
+    );
+    // A text key keeps its text.
+    assert_eq!(
+        schema(request("", "{ '1_000': string }")),
+        json!({
+            "properties": { "1_000": { "type": "string" } },
+            "required": ["1_000"],
+            "type": "object"
+        })
+    );
+    for key in ["0x10", "1.5"] {
+        assert_eq!(
+            warning(request("", &format!("{{ {key}: string }}"))),
+            format!(
+                "worker.ts:2: w::f has no request schema: `{key}: string` is a number key other than a decimal integer"
+            )
+        );
+    }
+}
+
+#[test]
+fn an_alias_of_a_named_type_at_the_top_is_in_place() {
+    let types = "type In = Mid; type Mid = Details; interface Details { id: string }";
+    assert_eq!(
+        schema(request(types, "In")),
+        json!({ "properties": { "id": { "type": "string" } }, "required": ["id"], "type": "object" })
+    );
+    // Inside, it is a reference.
+    assert_eq!(
+        schema(request(types, "{ d: In }")),
+        json!({
+            "$defs": {
+                "Details": { "properties": { "id": { "type": "string" } }, "required": ["id"], "type": "object" },
+                "In": { "$ref": "#/$defs/Mid" },
+                "Mid": { "$ref": "#/$defs/Details" }
+            },
+            "properties": { "d": { "$ref": "#/$defs/In" } },
+            "required": ["d"],
+            "type": "object"
+        })
+    );
+    // A loop of aliases ends: at the top, and inside.
+    assert_eq!(
+        schema(request("type A = B; type B = A", "{ a: A }"))["$defs"],
+        json!({ "A": { "$ref": "#/$defs/B" }, "B": { "$ref": "#/$defs/A" } })
+    );
+    assert!(warning(request("type A = B; type B = A", "A")).ends_with("is a type nested too deep"));
+}
+
+#[test]
+fn a_recursive_type_through_an_alias_that_can_be_absent() {
+    for (maybe, wanted) in [
+        ("Link | undefined", json!({ "$ref": "#/$defs/Link" })),
+        ("Link | void", json!({ "$ref": "#/$defs/Link" })),
+        ("(Link | Nothing)", json!({ "$ref": "#/$defs/Link" })),
+        (
+            "Link | null",
+            json!({ "anyOf": [{ "$ref": "#/$defs/Link" }, { "type": "null" }] }),
+        ),
+    ] {
+        let types = format!(
+            "type Maybe = {maybe}; type Nothing = undefined; interface Link {{ next: Maybe }}"
+        );
+        let link = if maybe.contains("null") {
+            json!({ "properties": { "next": { "$ref": "#/$defs/Maybe" } }, "required": ["next"], "type": "object" })
+        } else {
+            json!({ "properties": { "next": { "$ref": "#/$defs/Maybe" } }, "type": "object" })
+        };
+        let mut wanted_value = json!({
+            "$defs": { "Link": link, "Maybe": wanted },
+            "properties": { "value": { "$ref": "#/$defs/Maybe" } },
+            "type": "object"
+        });
+        if maybe.contains("null") {
+            wanted_value["required"] = json!(["value"]);
+        }
+        // From the alias, and from the interface: the same `Link`.
+        assert_eq!(
+            schema(request(&types, "{ value: Maybe }")),
+            wanted_value,
+            "{maybe}"
+        );
+        let from_link = schema(request(&types, "Link"));
+        assert_eq!(from_link["required"], link["required"], "{maybe}");
+    }
+}
+
+#[test]
+fn an_alias_with_no_value_is_absent_each_time() {
+    assert_eq!(
+        schema(request(
+            "type N = undefined",
+            "{ a: string | N; b: string | N }"
+        )),
+        json!({
+            "properties": { "a": { "type": "string" }, "b": { "type": "string" } },
+            "type": "object"
+        })
+    );
 }

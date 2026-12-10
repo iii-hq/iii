@@ -41,7 +41,7 @@
 //! the worker (`import type { X } from './x'`). Any other type gives no
 //! schema and a warning with the type and its line, never an ERROR.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value as Json};
@@ -114,13 +114,18 @@ fn kind(name: &str) -> Json {
 
 /// The node in parentheses, or the node.
 fn unwrapped(node: N) -> N {
-    match node.kind() {
-        "parenthesized_type" | "type_annotation" => node
-            .named_without(&["comment"])
-            .first()
-            .map_or(node, |inner| unwrapped(*inner)),
-        _ => node,
+    inner(node, &["parenthesized_type", "type_annotation"])
+}
+
+/// The node inside the wrappers of these kinds. A loop: the count of
+/// wrappers does not grow the stack.
+fn inner<'a>(mut node: N<'a>, wrappers: &[&str]) -> N<'a> {
+    while node.is(wrappers)
+        && let Some(&inner) = node.named_without(&["comment"]).first()
+    {
+        node = inner;
     }
+    node
 }
 
 /// The type of a `type_annotation` field.
@@ -142,16 +147,15 @@ fn statements(scope: N) -> Vec<N> {
 
 /// An expression without its parentheses, `as`, `satisfies` and `!`.
 fn bare(node: N) -> N {
-    match node.kind() {
-        "parenthesized_expression"
-        | "as_expression"
-        | "satisfies_expression"
-        | "non_null_expression" => node
-            .named_without(&["comment"])
-            .first()
-            .map_or(node, |inner| bare(*inner)),
-        _ => node,
-    }
+    inner(
+        node,
+        &[
+            "parenthesized_expression",
+            "as_expression",
+            "satisfies_expression",
+            "non_null_expression",
+        ],
+    )
 }
 
 /// The function of a handler expression: `async (p: In) => ..`, `function f() {}`.
@@ -162,15 +166,14 @@ fn function_of(node: N) -> Option<N> {
 }
 
 /// A decimal number literal, with a fraction and an exponent: not `0x10`, `0o7`, `0b1`, `10n`.
+/// Its value is the one of JavaScript: the nearest double, an integer when it is one.
 fn number(text: &str) -> Option<Number> {
-    let text = text.replace('_', "");
-    if let Ok(integer) = text.parse::<i64>() {
-        return Some(integer.into());
+    let value = text.replace('_', "").parse::<f64>().ok()?;
+    // Below 2^63, an integer double is an exact `i64`.
+    if value.fract() == 0.0 && value.abs() < 9_223_372_036_854_775_808.0 {
+        return Some((value as i64).into());
     }
-    if let Ok(integer) = text.parse::<u64>() {
-        return Some(integer.into());
-    }
-    text.parse::<f64>().ok().and_then(Number::from_f64)
+    Number::from_f64(value)
 }
 
 /// The TypeScript files of a worker, by their path in the worker folder.
@@ -225,9 +228,13 @@ impl<'a> Modules<'a> {
             return Schemas::default();
         };
         let generic = function.field("type_parameters").is_some();
-        let first = function
-            .field("parameters")
-            .and_then(|params| params.named_without(&["comment"]).first().copied());
+        // `this: T` is not a parameter that a caller gives.
+        let first = function.field("parameters").and_then(|params| {
+            params
+                .named_without(&["comment"])
+                .into_iter()
+                .find(|param| text(param.field("pattern")) != "this")
+        });
         let request = first.and_then(|param| {
             let ty = annotation(param, "type")?;
             let read = match param.field("pattern") {
@@ -331,6 +338,55 @@ impl<'a> Modules<'a> {
         None
     }
 
+    /// The type can be `undefined`: `void`, `undefined`, a union with one of
+    /// them, or an alias of one. The converter knows it before it reads the
+    /// type, for the references from inside the type.
+    fn absent(&self, file: usize, node: N<'a>, depth: usize) -> bool {
+        let node = unwrapped(node);
+        match node.kind() {
+            "predefined_type" => matches!(node.text().as_str(), "void" | "undefined"),
+            "literal_type" => node
+                .named_without(&["comment"])
+                .first()
+                .is_some_and(|value| value.kind() == "undefined"),
+            "union_type" => {
+                let mut members = Vec::new();
+                flatten(node, "union_type", &mut members);
+                members
+                    .into_iter()
+                    .any(|member| self.absent(file, member, depth + 1))
+            }
+            "type_identifier" if depth < DEPTH => {
+                // Only an alias has a `value`.
+                self.find_type(file, node, &node.text(), 0)
+                    .and_then(|(at, declaration)| Some((at, declaration.field("value")?)))
+                    .is_some_and(|(at, value)| self.absent(at, value, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// An import of `file` gives the name `name`, from a file of the worker
+    /// or not: `import { A as name }`, `import name`, `import * as name`.
+    fn imports(&self, file: usize, name: &str) -> bool {
+        self.roots[file]
+            .named()
+            .into_iter()
+            .filter(|statement| statement.kind() == "import_statement")
+            .flat_map(N::walk)
+            .any(|part| {
+                let local = match part.kind() {
+                    "import_specifier" => part.field("alias").or(part.field("name")),
+                    "import_clause" | "namespace_import" => part
+                        .named()
+                        .into_iter()
+                        .find(|child| child.kind() == "identifier"),
+                    _ => None,
+                };
+                text(local) == name
+            })
+    }
+
     /// The declaration of the type `name`, seen from `at`: in a scope around
     /// it, then through the imports of its file.
     fn find_type(&self, file: usize, at: N<'a>, name: &str, hops: usize) -> Option<(usize, N<'a>)> {
@@ -364,9 +420,7 @@ impl<'a> Modules<'a> {
     ) -> Option<(usize, N<'a>)> {
         let mut scope = Some(at);
         while let Some(s) = scope {
-            if s.is(Lang::JavaScript.function_types())
-                && Lang::JavaScript.params(s).iter().any(|p| p.name == name)
-            {
+            if s.is(Lang::JavaScript.function_types()) && binds(s, name) {
                 return None;
             }
             if s.is(&["program", "statement_block"]) {
@@ -401,6 +455,42 @@ impl<'a> Modules<'a> {
     }
 }
 
+/// A parameter of `function` binds `name`: `name`, `{ name }`, `{ k: name }`,
+/// `[name]`. A name in a default value counts too: no schema is the safe side.
+fn binds(function: N, name: &str) -> bool {
+    let params = match function.field("parameter") {
+        Some(single) => vec![single],
+        None => function
+            .field("parameters")
+            .map(|params| params.named())
+            .unwrap_or_default(),
+    };
+    params.into_iter().any(|param| {
+        param.field("pattern").unwrap_or(param).walk().any(|n| {
+            n.is(&["identifier", "shorthand_property_identifier_pattern"]) && n.text() == name
+        })
+    })
+}
+
+/// Two declarations or more of the name of `declaration` in its scope:
+/// TypeScript merges the interfaces.
+fn merged(declaration: N) -> bool {
+    let name = text(declaration.field("name"));
+    let mut scope = declaration.parent();
+    while let Some(s) = scope
+        && !s.is(&["program", "statement_block"])
+    {
+        scope = s.parent();
+    }
+    scope.is_some_and(|scope| {
+        statements(scope)
+            .into_iter()
+            .filter(|s| s.is(&TYPE_DECLARATIONS) && text(s.field("name")) == name)
+            .count()
+            > 1
+    })
+}
+
 /// The declarations that give a type a name.
 const TYPE_DECLARATIONS: [&str; 5] = [
     "type_alias_declaration",
@@ -416,8 +506,12 @@ struct Converter<'m, 'a> {
     defs: Map<String, Json>,
     /// The declaration of each name of `$defs`, from the start of its read.
     declared: HashMap<String, (usize, usize)>,
-    /// The names of `$defs` whose value can be absent.
+    /// The names of `$defs` whose value can be absent, known before the
+    /// read of the type: a reference from inside it needs it.
     absent: HashMap<String, bool>,
+    /// The names of aliases with no JSON value (`type N = undefined`): no
+    /// entry of `$defs`.
+    nothing: HashSet<String>,
     depth: usize,
 }
 
@@ -428,6 +522,7 @@ impl<'m, 'a> Converter<'m, 'a> {
             defs: Map::new(),
             declared: HashMap::new(),
             absent: HashMap::new(),
+            nothing: HashSet::new(),
             depth: 0,
         }
     }
@@ -454,12 +549,14 @@ impl<'m, 'a> Converter<'m, 'a> {
         Ok(Some(schema))
     }
 
-    /// `T` of `Promise<T>`, when `Promise` is not a type of the worker.
+    /// `T` of `Promise<T>`, when `Promise` is the built-in one.
     fn promised(&self, file: usize, node: N<'a>) -> Option<N<'a>> {
         if node.kind() != "generic_type" || text(node.field("name")) != "Promise" {
             return None;
         }
-        if self.modules.find_type(file, node, "Promise", 0).is_some() {
+        if self.modules.find_type(file, node, "Promise", 0).is_some()
+            || self.modules.imports(file, "Promise")
+        {
             return None;
         }
         match arguments(node).as_slice() {
@@ -469,11 +566,23 @@ impl<'m, 'a> Converter<'m, 'a> {
     }
 
     fn read(&mut self, file: usize, node: N<'a>) -> Read<'a, Out> {
+        self.deeper(file, node, |converter| {
+            converter.read_kind(file, unwrapped(node))
+        })
+    }
+
+    /// One level deeper: a type nested too deep is not read.
+    fn deeper(
+        &mut self,
+        file: usize,
+        node: N<'a>,
+        read: impl FnOnce(&mut Self) -> Read<'a, Out>,
+    ) -> Read<'a, Out> {
         if self.depth >= DEPTH {
             return unread(file, node, "a type nested too deep");
         }
         self.depth += 1;
-        let out = self.read_kind(file, unwrapped(node));
+        let out = read(self);
         self.depth -= 1;
         out
     }
@@ -652,11 +761,18 @@ impl<'m, 'a> Converter<'m, 'a> {
     }
 
     /// `Array<T>`, `ReadonlyArray<T>`, `Record<string, T>`. A generic type of
-    /// the worker is not read.
+    /// the worker is not read, and an imported name is not the built-in one.
     fn generic(&mut self, file: usize, node: N<'a>) -> Read<'a, Out> {
         let name = text(node.field("name"));
         if self.modules.find_type(file, node, &name, 0).is_some() {
             return unread(file, node, "a generic type");
+        }
+        if self.modules.imports(file, &name) {
+            return unread(
+                file,
+                node,
+                "a type that fx::check does not find in the worker",
+            );
         }
         match (name.as_str(), arguments(node).as_slice()) {
             ("Array" | "ReadonlyArray", [item]) => {
@@ -692,7 +808,18 @@ impl<'m, 'a> Converter<'m, 'a> {
                 "property_signature" => {
                     let key = member.field("name");
                     let name = match key.map(N::kind) {
-                        Some("property_identifier" | "number") => text(key),
+                        Some("property_identifier") => text(key),
+                        // `1_000` and `1e3` are the key "1000" in JavaScript.
+                        Some("number") => match number(&text(key)) {
+                            Some(n) if n.is_i64() => n.to_string(),
+                            _ => {
+                                return unread(
+                                    file,
+                                    member,
+                                    "a number key other than a decimal integer",
+                                );
+                            }
+                        },
                         Some("string") => match string_value(key) {
                             Some(name) => name,
                             None => return unread(file, member, "a computed key"),
@@ -773,11 +900,18 @@ impl<'m, 'a> Converter<'m, 'a> {
         {
             return unread(file, node, "an interface that extends another");
         }
-        let Some(body) = body else {
+        if merged(declaration) {
+            return unread(file, node, "a type declared more than once");
+        }
+        let Some(body) = body.map(unwrapped) else {
             return unread(file, node, "a type that fx::check does not read");
         };
         if inline {
-            return self.read(at, body);
+            // `type In = Details`: the type that the alias names is in place too.
+            return match body.kind() {
+                "type_identifier" => self.deeper(at, body, |c| c.named(at, body, true)),
+                _ => self.read(at, body),
+            };
         }
         let key = text(declaration.field("name"));
         let place = (at, declaration.start());
@@ -787,16 +921,24 @@ impl<'m, 'a> Converter<'m, 'a> {
         };
         match self.declared.get(&key) {
             Some(seen) if *seen != place => return unread(file, node, "a name of two types"),
+            Some(_) if self.nothing.contains(&key) => {
+                return Ok(Out {
+                    schema: None,
+                    absent: true,
+                });
+            }
             Some(_) => return Ok(reference(self.absent.get(&key).copied().unwrap_or(false))),
             None => {}
         }
         self.declared.insert(key.clone(), place);
+        let absent = self.modules.absent(at, body, 0);
+        self.absent.insert(key.clone(), absent);
         let out = self.read(at, body)?;
         let Some(schema) = out.schema else {
-            return Ok(out); // `type Nothing = void`: no entry
+            self.nothing.insert(key); // `type Nothing = void`: no entry
+            return Ok(out);
         };
         self.defs.insert(key.clone(), schema);
-        self.absent.insert(key.clone(), out.absent);
         Ok(reference(out.absent))
     }
 }
@@ -808,11 +950,13 @@ fn arguments(node: N) -> Vec<N> {
         .unwrap_or_default()
 }
 
-/// The members of `A | B | C`, through the nested nodes of one operator.
+/// The members of `A | B | C`, through the nested nodes of one operator. A
+/// loop: the count of members does not grow the stack.
 fn flatten<'a>(node: N<'a>, operator: &str, out: &mut Vec<N<'a>>) {
-    for part in node.named_without(&["comment"]) {
+    let mut todo: Vec<N> = node.named_without(&["comment"]).into_iter().rev().collect();
+    while let Some(part) = todo.pop() {
         if part.kind() == operator {
-            flatten(part, operator, out);
+            todo.extend(part.named_without(&["comment"]).into_iter().rev());
         } else {
             out.push(part);
         }

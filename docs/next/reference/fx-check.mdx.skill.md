@@ -236,7 +236,9 @@ an item.
 - The handler is the one of a `registerFunction` call whose id is a fixed text or a constant: a
   function in the call, or the name of a function of the worker (a `function`, or a `const` with a
   function) in a scope around the call or in a relative import. The first such call of an id with a
-  type counts.
+  type counts. A constant that the worker declares with two values gives no schema: the scan keeps
+  one of its values.
+- The first parameter is the first one after a `this` parameter.
 - A parameter or a result with no type, `void`, or `undefined` gives `null`, with no warning.
 - The worker under test reads no `interface.json` during the check (see
   [The compose run](#the-compose-run)): the schema is the one of the types in the source now.
@@ -246,7 +248,7 @@ an item.
 | `string`, `number`, `boolean`                                | `{ "type": "string" }`, `{ "type": "number" }`, `{ "type": "boolean" }`    |
 | `null`                                                       | `{ "type": "null" }`                                                       |
 | `any`, `unknown`                                             | `{}`                                                                       |
-| `'a'`, `7`, `-1.5`, `true` (decimal numbers only)            | `{ "const": "a" }`, `{ "const": 7 }`, ...                                  |
+| `'a'`, `7`, `-1.5`, `true` (decimal numbers only)            | `{ "const": "a" }`, `{ "const": 7 }`, ... with the value of JavaScript     |
 | `A \| B`                                                     | `{ "anyOf": [A, B] }`. Only literals and `null`: `{ "enum": [...] }`       |
 | `undefined`, `void` in a union                               | Dropped. A property whose type can be `undefined` is not in `required`.    |
 | `{ a: A; b?: B; readonly c: C }`                             | `{ "type": "object", "properties": {...}, "required": ["a", "c"] }`        |
@@ -258,17 +260,21 @@ an item.
 | `Promise<A>`, as the return type                             | A                                                                          |
 | `X`, a `type` alias or an `interface` with no type parameter | `{ "$ref": "#/$defs/X" }`, with `X` in `$defs` at the top of the schema    |
 
-- A named type at the top of the schema is written in place; the named types inside it are in
-  `$defs`. A type that names itself refers to its `$defs` entry.
+- A named type at the top of the schema is written in place, also through aliases
+  (`type In = Details`); the named types inside it are in `$defs`. A type that names itself refers
+  to its `$defs` entry.
+- A number key is its JavaScript name: `1_000` and `1e3` are the key `"1000"`.
 - A name is found in the scopes around it, then through the relative imports of its file
   (`import type { X } from './x'`, `'./x.js'`, `'./x.ts'`, `'./x/index.ts'`, `'./x.d.ts'`), up to 8
   files away.
 - Any other type gives no schema for that part and a warning: a generic type with parameters, a
   conditional, mapped, `typeof`, `keyof` or template literal type, an enum, a class, an interface
-  with `extends`, an intersection that is not a brand, a function type or a method, a computed key,
-  a key type other than `string`, a `Promise` inside a value, a type from a package or not found, a
-  rest element, a generic handler, two types with one name in one schema, and a type nested more
-  than 64 levels. It is never an ERROR, and the grade of the function does not change.
+  with `extends`, an interface declared twice in one scope, an intersection that is not a brand, a
+  function type or a method, a computed key, a number key other than a decimal integer, a key type
+  other than `string`, a `Promise` inside a value, a type from a package or not found (also one with
+  the name `Promise`, `Record` or `Array`), a rest element, a generic handler, two types with one
+  name in one schema, and a type nested more than 64 levels. It is never an ERROR, and the grade of
+  the function does not change.
 
 ```text
 worker.ts:33: orders::summary has no response schema: `Page<Order>` is a generic type
