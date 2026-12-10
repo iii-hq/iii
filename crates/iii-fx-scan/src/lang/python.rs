@@ -167,7 +167,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
             in_functions.extend(library.into_keys());
             continue;
         }
-        let at = node.end();
+        let at = bound_at(node);
         events.extend(other.into_iter().map(|name| (at, Event::Other(name))));
         events.extend(
             library
@@ -177,6 +177,20 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         if star {
             events.push((at, Event::Star));
         }
+    }
+    // A node binds at its end, and a node in it can end before: the events go
+    // in the order of their places.
+    events.sort_by_key(|(at, _)| *at);
+    let library_names: HashSet<&str> = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            Event::Library(name, _) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let star = events.iter().any(|(_, event)| matches!(event, Event::Star));
+    if library_names.is_empty() && !star && in_functions.is_empty() {
+        return Vec::new();
     }
     let module_at = |at: usize| {
         let mut module = Module::default();
@@ -190,6 +204,14 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
     // `wanted` takes it. The top level runs in order; a function runs after it.
     let path_of = |first: N, rest: Vec<String>, wanted: &dyn Fn(&[String]) -> bool| {
         let name = nfkc(&first.text());
+        // Most calls are no call of the library: the module and the scopes are
+        // read for the others only.
+        if !library_names.contains(name.as_str())
+            && !(star && exported.contains(&name))
+            && !in_functions.contains(&name)
+        {
+            return None;
+        }
         let now;
         let module = if runs_at_load(first) {
             now = module_at(first.start());
@@ -198,7 +220,6 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
             &end
         };
         let from_module = module.path(&name, &rest).filter(|path| wanted(path));
-        // Most calls are no call of the library: the scopes are read for the others only.
         if from_module.is_none() && !in_functions.contains(&name) {
             return None;
         }
@@ -300,16 +321,31 @@ enum Local {
     Library(Vec<String>),
 }
 
-/// The code of a node runs when the module loads: it is in no function.
+/// The code of a node runs when the module loads: it is in the body of no
+/// function. A default value runs when its `def` runs.
 fn runs_at_load(node: N) -> bool {
     let mut part = node.parent();
     while let Some(p) = part {
-        if p.is(&["function_definition", "lambda"]) {
+        if p.is(&["function_definition", "lambda"])
+            && p.field("body").is_some_and(|body| within(node, body))
+        {
             return false;
         }
         part = p.parent();
     }
     true
+}
+
+/// The place where a node binds its names: its end. A `for` binds its target
+/// before its body, after the value it reads.
+fn bound_at(node: N) -> usize {
+    match node
+        .field("right")
+        .filter(|_| node.kind() == "for_statement")
+    {
+        Some(right) => right.end(),
+        None => node.end(),
+    }
 }
 
 /// A name in NFKC, as Python reads it.
@@ -458,34 +494,55 @@ fn parameter_names(parameters: Option<N>, out: &mut Vec<String>) {
 }
 
 /// How a scope around `node` binds `name`, or None when the name is the
-/// module's. A function: a parameter, or an assignment, a `for`, an `as`, a
-/// `def` or an import anywhere in it, unless `global` or `nonlocal`. A
-/// comprehension: its variables. A default value, an annotation and the
-/// first iterable of a comprehension run in the scope around it.
+/// module's. A function or a class body binds it with a parameter, an
+/// assignment, a `for`, an `as`, a `def` or an import, unless `global` or
+/// `nonlocal`. Its code runs in order: a node in it reads the last binding
+/// before the node, and a node in a function in it, which runs later, the
+/// last one. A comprehension binds its variables. A default value, an
+/// annotation and the first iterable of a comprehension run in the scope
+/// around it. A function or a comprehension does not see a class body.
 fn local_binding(node: N, name: &str) -> Option<Local> {
+    let at = node.start();
+    let mut later = false; // the node is in a function in the scope
+    let mut nested = false; // the node is in a function or a comprehension in the scope
     let mut part = node.parent();
     while let Some(scope) = part {
         part = scope.parent();
         match scope.kind() {
-            "function_definition" | "lambda" => {
-                if !scope.field("body").is_some_and(|body| within(node, body)) {
+            "function_definition" | "lambda" | "class_definition" => {
+                let Some(body) = scope.field("body").filter(|body| within(node, *body)) else {
+                    continue;
+                };
+                let class = scope.kind() == "class_definition";
+                if class && nested {
                     continue;
                 }
-                let mut local = Vec::new();
-                let mut library = HashMap::new();
-                parameter_names(scope.field("parameters"), &mut local);
-                let mut todo: Vec<N> = scope.field("body").into_iter().collect();
+                // The bindings of the name in the scope: None is another value.
+                let mut found: Vec<(usize, Option<Vec<String>>)> = Vec::new();
+                let mut parameters = Vec::new();
+                parameter_names(scope.field("parameters"), &mut parameters);
+                if parameters.iter().any(|bound| bound == name) {
+                    found.push((scope.start(), None));
+                }
+                let mut todo = vec![body];
                 while let Some(n) = todo.pop() {
-                    binds(n, &mut local);
-                    library_imports(n, &mut library);
                     let names = || n.named().into_iter().map(|i| nfkc(&i.text()));
                     if n.kind() == "global_statement" && names().any(|i| i == name) {
                         return None;
                     }
                     if n.kind() == "nonlocal_statement" && names().any(|i| i == name) {
-                        local.clear();
-                        library.clear();
+                        found.clear();
                         break;
+                    }
+                    let mut other = Vec::new();
+                    binds(n, &mut other);
+                    if other.iter().any(|bound| bound == name) {
+                        found.push((bound_at(n), None));
+                    }
+                    let mut library = HashMap::new();
+                    library_imports(n, &mut library);
+                    if let Some(path) = library.remove(name) {
+                        found.push((bound_at(n), Some(path)));
                     }
                     // A nested function, class or comprehension has its own scope;
                     // its name is bound here, and `:=` in a comprehension is too.
@@ -493,11 +550,25 @@ fn local_binding(node: N, name: &str) -> Option<Local> {
                         todo.extend(n.named());
                     }
                 }
-                if local.iter().any(|bound| bound == name) {
-                    return Some(Local::Hidden);
+                found.sort_by_key(|(bound, _)| *bound);
+                if !found.is_empty() {
+                    let last = if later {
+                        found.last()
+                    } else {
+                        found.iter().rev().find(|(bound, _)| *bound <= at)
+                    };
+                    match last {
+                        Some((_, Some(path))) => return Some(Local::Library(path.clone())),
+                        Some((_, None)) => return Some(Local::Hidden),
+                        // A class body reads the module for a name that it has not bound yet.
+                        None if class => {}
+                        // A function has no value yet for its own name.
+                        None => return Some(Local::Hidden),
+                    }
                 }
-                if let Some(path) = library.remove(name) {
-                    return Some(Local::Library(path));
+                if !class {
+                    later = true;
+                    nested = true;
                 }
             }
             "list_comprehension"
@@ -520,6 +591,7 @@ fn local_binding(node: N, name: &str) -> Option<Local> {
                 if !outside && local.iter().any(|bound| bound == name) {
                     return Some(Local::Hidden);
                 }
+                nested |= !outside;
             }
             _ => {}
         }

@@ -784,6 +784,94 @@ fn python_the_top_level_runs_in_order_and_a_function_has_its_imports() {
     );
 }
 
+/// A `for` binds before its body, a default value runs with its `def`, the
+/// code of a function or a class body runs in order, and a function or a
+/// comprehension does not see the class body around it.
+#[test]
+fn python_a_scope_runs_in_order_and_a_class_body_is_a_scope() {
+    let folder = worker(
+        "py-flow",
+        &[
+            (
+                "loop.py",
+                "from worker_clients import state\n\
+                 for state in [state.set({})]:\n\
+                 \x20   state.set({})\n\
+                 from worker_clients import state\n\
+                 x = [(state := local), state.set({})]\n",
+            ),
+            (
+                "defaults.py",
+                "from worker_clients import state\n\
+                 def f(x=state.set({})): pass\n\
+                 state = local\n\
+                 def g(x=state.set({})): pass\n\
+                 def h(): state.set({})\n",
+            ),
+            (
+                "function.py",
+                "import worker_clients.state as s\n\
+                 def h():\n\
+                 \x20   import worker_clients.state as s\n\
+                 \x20   s.set({})\n\
+                 \x20   s = s.set({})\n\
+                 \x20   s.set({})\n\
+                 def i():\n\
+                 \x20   s.set({})\n\
+                 \x20   import worker_clients.state as s\n\
+                 def j():\n\
+                 \x20   import worker_clients.state as s\n\
+                 \x20   def k(): s.set({})\n\
+                 \x20   s = local\n\
+                 def m():\n\
+                 \x20   s = local\n\
+                 \x20   import worker_clients.state as s\n\
+                 \x20   def n(): s.set({})\n",
+            ),
+            (
+                "class.py",
+                "from worker_clients import state\n\
+                 class A:\n\
+                 \x20   import worker_clients.state as s\n\
+                 \x20   s.set({})\n\
+                 \x20   def o(self): s.set({})\n\
+                 \x20   t = [s.set({}) for _ in r]\n\
+                 \x20   u = [x for x in s.set({})]\n\
+                 class B:\n\
+                 \x20   state.set({})\n\
+                 \x20   state = local\n\
+                 \x20   state.set({})\n\
+                 \x20   def p(self): state.set({})\n",
+            ),
+        ],
+    );
+    let found = scan(&folder, Some(&python())).expect("the scan");
+    let mut rows: Vec<(&str, usize)> = found
+        .calls
+        .iter()
+        .filter(|call| call.how == "binding")
+        .map(|call| {
+            assert_eq!(call.target.as_deref(), Some("state::set"));
+            (call.file.as_str(), call.line)
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            ("class.py", 4),
+            ("class.py", 7),
+            ("class.py", 9),
+            ("class.py", 12),
+            ("defaults.py", 2),
+            ("function.py", 4),
+            ("function.py", 5),
+            ("function.py", 17),
+            ("loop.py", 2),
+        ]
+    );
+}
+
 // ---------------------------------------------------------------- Rust
 
 fn rust() -> Bindings {
