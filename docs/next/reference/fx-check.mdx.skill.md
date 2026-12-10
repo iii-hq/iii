@@ -176,10 +176,13 @@ tables below.
   that root is in `source`, not its lockfile.
 - Each Rust module file that a `#[path]` attribute names in that code, when the scan does not read
   it: out of the worker folder or in a folder that the scan skips. The path is relative to the
-  folder of the file with the `mod` item; in an inline `mod` block, to the folder of the block, as
-  rustc reads it. The `#[path]` attributes and the `mod` items of such a file are read in turn. A
-  file that is not there, a module named `tests` or `test` or under `#[cfg(test)]`, and a generated
-  file are not in `source`.
+  folder of the file with the `mod` item, as rustc reads it. In an inline `mod` block, it is
+  relative to the folder of the block: `x/<block>/` in a module file `x.rs`, `<block>/` in a
+  `mod.rs` or a crate root. In a function body, it is relative to the folder of the module of the
+  body. The crate roots are the ones that Cargo finds by itself and the ones that `Cargo.toml`
+  names: `package.build`, `lib.path`, and the `path` of each `[[bin]]`. The `#[path]` attributes and
+  the `mod` items of such a file are read in turn. A file that is not there, a module named `tests`
+  or `test` or under `#[cfg(test)]`, a test function, and a generated file are not in `source`.
 - A key is the path from the worker folder, with `/`: `../crates/worker-paths/src/lib.rs`. The keys
   are in the order of their path parts.
 - A local path dependency of a Go, JavaScript, or Python worker is a warning; its code is not in

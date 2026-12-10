@@ -116,12 +116,43 @@ fn code(folder: &Path, dir: &Path) -> Result<Vec<(String, String)>, FxError> {
         .into_iter()
         .map(|(name, hash)| (format!("{prefix}{name}"), hash))
         .collect();
-    for file in iii_fx_scan::path_modules(dir).map_err(|error| failed(&error))? {
+    let roots = crate_roots(dir)?;
+    for file in iii_fx_scan::path_modules(dir, &roots).map_err(|error| failed(&error))? {
         let bytes =
             fs::read(&file).map_err(|e| bad(format!("cannot read {}: {e}", file.display())))?;
         files.push((relative(folder, &file), digest(&bytes)));
     }
     Ok(files)
+}
+
+/// The crate roots that the `Cargo.toml` of `dir` names: `package.build`,
+/// `lib.path`, and the `path` of each `[[bin]]`. Cargo finds the others.
+fn crate_roots(dir: &Path) -> Result<Vec<String>, FxError> {
+    let manifest = dir.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Ok(Vec::new());
+    }
+    let table = read_toml(&manifest)?;
+    fn path(target: &toml::Value) -> Option<&str> {
+        target.get("path").and_then(toml::Value::as_str)
+    }
+    let build = table
+        .get("package")
+        .and_then(|p| p.get("build"))
+        .and_then(toml::Value::as_str);
+    let lib = table.get("lib").and_then(path);
+    let bins = table
+        .get("bin")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(path);
+    Ok(build
+        .into_iter()
+        .chain(lib)
+        .chain(bins)
+        .map(str::to_string)
+        .collect())
 }
 
 /// Each of `names` that is a file at the top of `folder`, with its hash.
@@ -720,6 +751,44 @@ mod tests {
         assert_eq!(
             source["../crates/config-client/src/initialization.rs"],
             Json::String(digest(b"pub fn ensure() {}\n"))
+        );
+    }
+
+    #[test]
+    fn a_crate_root_of_cargo_toml_keeps_its_inline_modules_beside_it() {
+        let tree = Tree::new();
+        tree.write(
+            "w/Cargo.toml",
+            "[package]\nname = \"w\"\nbuild = \"tools/make.rs\"\n\
+             [lib]\npath = \"src/entry.rs\"\n[[bin]]\nname = \"w\"\npath = \"./cmd/run.rs\"\n",
+        )
+        .write(
+            "w/src/entry.rs",
+            "mod vendor {\n    #[path = \"x.rs\"]\n    mod x;\n}\n",
+        )
+        .write(
+            "w/cmd/run.rs",
+            "mod vendor {\n    #[path = \"y.rs\"]\n    mod y;\n}\nfn main() {}\n",
+        )
+        .write(
+            "w/tools/make.rs",
+            "mod vendor {\n    #[path = \"z.rs\"]\n    mod z;\n}\nfn main() {}\n",
+        )
+        .write("w/src/vendor/x.rs", "pub fn x() {}\n")
+        .write("w/cmd/vendor/y.rs", "pub fn y() {}\n")
+        .write("w/tools/vendor/z.rs", "pub fn z() {}\n");
+        let (source, _) = source_of(&tree.path("w")).expect("source");
+        assert_eq!(
+            keys(&source),
+            [
+                "Cargo.toml",
+                "cmd/run.rs",
+                "cmd/vendor/y.rs",
+                "src/entry.rs",
+                "src/vendor/x.rs",
+                "tools/make.rs",
+                "tools/vendor/z.rs",
+            ]
         );
     }
 

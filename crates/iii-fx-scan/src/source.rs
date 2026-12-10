@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::lang::Lang;
-use crate::tree::{N, text, unquote};
+use crate::tree::{N, text};
 
 /// The suffixes that the scan reads, and the language of each one. TypeScript
 /// is `javascript`: the two share the shapes of the scan, each with its grammar.
@@ -247,13 +247,17 @@ pub fn source_files(folder: &Path) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-/// A Rust file whose inline modules are folders beside it (`mod-rs` in the
-/// Rust reference): a crate root or a `mod.rs`. The ones of `x.rs` are in `x/`.
-fn owns_its_folder(name: &str) -> bool {
+/// A crate root that Cargo finds by itself: `src/lib.rs`, `src/main.rs`,
+/// `build.rs`, `src/bin/<name>.rs`, `src/bin/<name>/main.rs`.
+fn default_root(name: &str) -> bool {
     let parts: Vec<&str> = name.split('/').collect();
-    matches!(parts.last(), Some(&("mod.rs" | "lib.rs" | "main.rs")))
-        || parts == ["build.rs"]
-        || matches!(parts.as_slice(), ["src", "bin", _])
+    matches!(
+        parts.as_slice(),
+        ["src", "lib.rs" | "main.rs"]
+            | ["build.rs"]
+            | ["src", "bin", _]
+            | ["src", "bin", _, "main.rs"]
+    )
 }
 
 /// The attributes of an item: the `#[...]` items before it.
@@ -274,12 +278,82 @@ fn attributes(item: N) -> Vec<N> {
     out
 }
 
+/// Test code: `#[cfg(test)]`, or a test function (`#[test]`, `#[tokio::test]`).
+fn test_item(attributes: &[N]) -> bool {
+    attributes.iter().any(|a| {
+        let path = a.named().first().map(|p| p.text()).unwrap_or_default();
+        path == "test"
+            || path.ends_with("::test")
+            || a.text().split_whitespace().collect::<String>() == "cfg(test)"
+    })
+}
+
 /// A module of tests: `mod tests`, `mod test`, or `#[cfg(test)]`.
 fn test_module(item: N, attributes: &[N]) -> bool {
-    ["tests", "test"].contains(&text(item.field("name")).as_str())
-        || attributes
-            .iter()
-            .any(|a| a.text().split_whitespace().collect::<String>() == "cfg(test)")
+    ["tests", "test"].contains(&text(item.field("name")).as_str()) || test_item(attributes)
+}
+
+/// The text of a Rust string literal, as rustc reads it: `"a\x62"` is `ab`,
+/// `r#"a"#` is `a`. None for another kind or a bad escape.
+fn rust_string(node: N) -> Option<String> {
+    let literal = node.text();
+    match node.kind() {
+        "raw_string_literal" => {
+            let rest = literal.strip_prefix('r')?;
+            let hashes = rest.len() - rest.trim_start_matches('#').len();
+            let inner = rest[hashes..].strip_prefix('"')?;
+            let inner = inner.strip_suffix(&rest[..hashes])?.strip_suffix('"')?;
+            Some(inner.to_string())
+        }
+        "string_literal" => unescape(literal.strip_prefix('"')?.strip_suffix('"')?),
+        _ => None,
+    }
+}
+
+/// The escapes of a Rust string: `\n`, `\x41`, `\u{1F600}`, a `\` at the end of a line.
+fn unescape(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            c @ ('\\' | '\'' | '"') => out.push(c),
+            'x' => {
+                let hex: String = [chars.next()?, chars.next()?].iter().collect();
+                let byte = u8::from_str_radix(&hex, 16).ok().filter(u8::is_ascii)?;
+                out.push(char::from(byte));
+            }
+            'u' => {
+                if chars.next()? != '{' {
+                    return None;
+                }
+                let mut hex = String::new();
+                loop {
+                    match chars.next()? {
+                        '}' => break,
+                        '_' => {}
+                        c => hex.push(c),
+                    }
+                }
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            '\n' | '\r' => {
+                while chars
+                    .next_if(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+                    .is_some()
+                {}
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// The value of the first `#[path = "..."]`, as rustc reads it.
@@ -289,7 +363,7 @@ fn path_attribute(attributes: &[N]) -> Option<String> {
             .first()
             .is_some_and(|p| p.kind() == "identifier" && p.text() == "path")
     })?;
-    unquote(attribute.field("value"))
+    rust_string(attribute.field("value")?)
 }
 
 /// A file to read for modules: its path, and the folder of its inline modules
@@ -302,10 +376,13 @@ type Next = (PathBuf, Option<String>);
 fn modules(list: N, dir: &Path, relative: Option<&str>, plain: bool, out: &mut Vec<Next>) {
     let base = || relative.map_or_else(|| dir.to_path_buf(), |r| dir.join(r));
     for item in list.named() {
+        let attributes = attributes(item);
         if item.kind() != "mod_item" {
+            if !test_item(&attributes) {
+                in_bodies(item, dir, out);
+            }
             continue;
         }
-        let attributes = attributes(item);
         if test_module(item, &attributes) {
             continue;
         }
@@ -320,6 +397,32 @@ fn modules(list: N, dir: &Path, relative: Option<&str>, plain: bool, out: &mut V
             (None, None) => {}
             (Some(body), Some(path)) => modules(body, &dir.join(path), None, plain, out),
             (Some(body), None) => modules(body, &base().join(name), None, plain, out),
+        }
+    }
+}
+
+/// The `mod` items in the bodies of an item that is not a module, as in
+/// `fn main() { #[path = "x.rs"] mod x; }`. In a body, rustc reads a path from
+/// the folder of the module of the body (`dir`), and an inline module from
+/// `dir/<name>`; a `mod x;` with no `#[path]` is an error there.
+fn in_bodies(item: N, dir: &Path, out: &mut Vec<Next>) {
+    for child in item.named() {
+        if child.kind() == "mod_item" {
+            let attributes = attributes(child);
+            if !test_module(child, &attributes) {
+                let name = text(child.field("name"));
+                let name = name.strip_prefix("r#").unwrap_or(&name);
+                match (child.field("body"), path_attribute(&attributes)) {
+                    (None, Some(path)) => out.push((dir.join(path), None)),
+                    (Some(body), path) => {
+                        let dir = dir.join(path.as_deref().unwrap_or(name));
+                        in_bodies(body, &dir, out);
+                    }
+                    (None, None) => {}
+                }
+            }
+        } else if !test_item(&attributes(child)) {
+            in_bodies(child, dir, out);
         }
     }
 }
@@ -339,27 +442,35 @@ fn parse_rust(path: &Path, code: &[u8]) -> Result<Tree> {
 /// their order: from the Rust files of [`sources`], and from each of these
 /// files in turn. rustc's rule (the Rust reference, "The `path` attribute"):
 /// the path is relative to the folder of the file of the `mod` item, or, in an
-/// inline `mod` block, to the folder of the block. A `#[path]` file has its
-/// modules beside it, as a `mod.rs`. In a file that [`sources`] does not list,
-/// a `mod x;` is `x.rs` or `x/mod.rs` too. A file that is not there, a module
-/// of tests, and a generated file are not in the list.
-pub fn path_modules(folder: &Path) -> Result<Vec<PathBuf>> {
+/// inline `mod` block, to the folder of the block. A crate root, a `mod.rs`
+/// and a `#[path]` file have their inline modules beside them; another file
+/// `x.rs` has them in `x/`. The crate roots are the ones that Cargo finds by
+/// itself and `roots`, the paths in `folder` that `Cargo.toml` names. In a
+/// file that [`sources`] does not list, a `mod x;` is `x.rs` or `x/mod.rs`
+/// too. A file that is not there, a module of tests, and a generated file are
+/// not in the list.
+pub fn path_modules(folder: &Path, roots: &[String]) -> Result<Vec<PathBuf>> {
+    let roots: BTreeSet<PathBuf> = roots
+        .iter()
+        .filter_map(|root| fs::canonicalize(folder.join(root)).ok())
+        .collect();
     let mut listed = BTreeSet::new();
     let mut next: Vec<Next> = Vec::new();
     for src in sources(folder)? {
         if src.language != "rust" {
             continue;
         }
+        let canonical =
+            fs::canonicalize(&src.path).with_context(|| format!("read {}", src.path.display()))?;
         let dir = src.path.parent().unwrap_or(folder);
-        let relative = (!owns_its_folder(&src.name)).then(|| {
-            let file = src.name.rsplit('/').next().unwrap_or(&src.name);
-            file.strip_suffix(".rs").unwrap_or(file).to_string()
-        });
+        let file = src.name.rsplit('/').next().unwrap_or(&src.name);
+        let owns_its_folder =
+            file == "mod.rs" || default_root(&src.name) || roots.contains(&canonical);
+        let relative =
+            (!owns_its_folder).then(|| file.strip_suffix(".rs").unwrap_or(file).to_string());
         let root = N::new(src.root(), &src.code);
         modules(root, dir, relative.as_deref(), false, &mut next);
-        listed.insert(
-            fs::canonicalize(&src.path).with_context(|| format!("read {}", src.path.display()))?,
-        );
+        listed.insert(canonical);
     }
     let mut seen = BTreeSet::new();
     let mut out = BTreeSet::new();
