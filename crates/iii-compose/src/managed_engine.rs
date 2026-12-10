@@ -1723,6 +1723,7 @@ port: 60123
             file,
             frozen: false,
             shape: Default::default(),
+            resume: None,
         };
 
         let (_never, receiver) = tokio::sync::watch::channel(false);

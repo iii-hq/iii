@@ -124,26 +124,30 @@ iii call compose::add     --namespace dev file=./worker-compose.yaml worker=data
 iii call compose::remove  --namespace dev file=./worker-compose.yaml worker=state
 iii call compose::restart --namespace dev file=./worker-compose.yaml
 iii call compose::build   --namespace dev file=./worker-compose.yaml worker=onboarding
+iii call compose::engine-check  --namespace dev
+iii call compose::engine-update --namespace dev version=0.28.1
 iii call compose::schema  --namespace dev function_id=compose::up
 iii call compose::stop    --namespace dev
 ```
 
-| Function            | Takes                                                                                     | Returns                                                                                   |
-| ------------------- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `compose::up`       | `file`, `container`, `frozen`, `stderr`                                                   | An operation result; with `stderr`, its progress first.                                   |
-| `compose::down`     | `file`, `container`, `stderr`                                                             | An operation result; with `stderr`, its progress first.                                   |
-| `compose::status`   | `file`                                                                                    | Namespace, file, state directory, daemon pid, host targets, worker states.                |
-| `compose::ps`       | `file`                                                                                    | The daemon pid and the operating-system processes of its projects.                        |
-| `compose::logs`     | `file`, `container`, `cursors`, `tail`, `stream`, `wait_ms`, `follow`, `stdout`, `stderr` | Bounded stdout/stderr entries and one cursor per worker; with streams, the lines as text. |
-| `compose::list`     | nothing                                                                                   | The daemon name, namespace, pid, host targets, and every project it holds.                |
-| `compose::validate` | `file`                                                                                    | A validation report.                                                                      |
-| `compose::add`      | `file`, `workers`, `stderr`                                                               | An accepted operation; with `stderr`, its progress, then its outcome.                     |
-| `compose::remove`   | `file`, `workers`, `prune`, `stderr`                                                      | An accepted operation; with `stderr`, its progress, then its outcome.                     |
-| `compose::restart`  | `file`, `container`, `stderr`                                                             | The `down` and the `up`, or one worker's restart; with `stderr`, its progress first.      |
-| `compose::update`   | `file`, `workers`, `stderr`                                                               | An accepted operation; with `stderr`, its progress, then its outcome.                     |
-| `compose::build`    | `file`, `worker`, `operation_id`, `stderr`                                                | An accepted operation; with `stderr`, its progress and build lines, then its results.     |
-| `compose::stop`     | nothing                                                                                   | The daemon name, its pid, and the projects it is about to stop.                           |
-| `compose::schema`   | `function_id`                                                                             | Request/response JSON Schemas, descriptions, timeouts, and retry safety.                  |
+| Function                 | Takes                                                                                     | Returns                                                                                         |
+| ------------------------ | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `compose::up`            | `file`, `container`, `frozen`, `stderr`                                                   | An operation result; with `stderr`, its progress first.                                         |
+| `compose::down`          | `file`, `container`, `stderr`                                                             | An operation result; with `stderr`, its progress first.                                         |
+| `compose::status`        | `file`                                                                                    | Namespace, file, state directory, daemon pid, host targets, worker states.                      |
+| `compose::ps`            | `file`                                                                                    | The daemon pid and the operating-system processes of its projects.                              |
+| `compose::logs`          | `file`, `container`, `cursors`, `tail`, `stream`, `wait_ms`, `follow`, `stdout`, `stderr` | Bounded stdout/stderr entries and one cursor per worker; with streams, the lines as text.       |
+| `compose::list`          | nothing                                                                                   | The daemon name, namespace, pid, host targets, and every project it holds.                      |
+| `compose::validate`      | `file`                                                                                    | A validation report.                                                                            |
+| `compose::add`           | `file`, `workers`, `stderr`                                                               | An accepted operation; with `stderr`, its progress, then its outcome.                           |
+| `compose::remove`        | `file`, `workers`, `prune`, `stderr`                                                      | An accepted operation; with `stderr`, its progress, then its outcome.                           |
+| `compose::restart`       | `file`, `container`, `stderr`                                                             | The `down` and the `up`, or one worker's restart; with `stderr`, its progress first.            |
+| `compose::update`        | `file`, `workers`, `stderr`                                                               | An accepted operation; with `stderr`, its progress, then its outcome.                           |
+| `compose::build`         | `file`, `worker`, `operation_id`, `stderr`                                                | An accepted operation; with `stderr`, its progress and build lines, then its results.           |
+| `compose::engine-check`  | `file`, `version`, `fresh`                                                                | The release an update would install, whether this daemon can install it, and each worker on it. |
+| `compose::engine-update` | `file`, `version`, `workers`, `operation_id`                                              | An accepted operation that updates the engine and restarts the daemon on it.                    |
+| `compose::stop`          | nothing                                                                                   | The daemon name, its pid, and the projects it is about to stop.                                 |
+| `compose::schema`        | `function_id`                                                                             | Request/response JSON Schemas, descriptions, timeouts, and retry safety.                        |
 
 `file` is optional when the daemon holds one project. A relative `file` is relative to the daemon's
 directory, not yours; an absolute path also works. See
@@ -179,6 +183,46 @@ $ iii call compose::add worker=state worker=queue
   answers as it always did. `add`, `update`, `remove`, and `build` answer
   `{ operation_id, status: "accepted", requested }` at once and finish in the background: follow
   them with `compose::operation` or by observing `compose::on-operation-progress`.
+
+### Following an operation
+
+Each step of an `add`, `update`, `remove`, `build`, or `engine-update` is a call of
+`compose::on-operation-progress`. Observe it with a filter on `input.operation_id` to follow one
+operation, and on `input.terminal` for its end alone. Pass your own `operation_id` in the request to
+observe before you call. After a reconnect, `compose::operation operation_id=<id>` answers the
+operation's `status` and its `last_event`. With `events=true` it also answers `events`, the events
+the operation sent so far, oldest first: at most the latest 128, with each worker's downloads as
+their latest count. A client that was away reads there what it missed, warnings included; a first
+`sequence` above 1 says older ones are gone.
+
+| Field              | Description                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `operation_id`     | The operation.                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `sequence`         | The event's place in the operation, from `1`.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `container`        | The worker the event is about. Absent for the operation as a whole.                                                                                                                                                                                                                                                                                                                                                               |
+| `phase`            | What the worker or the operation is doing: see the next table.                                                                                                                                                                                                                                                                                                                                                                    |
+| `detail`           | One line that says it.                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `current`, `total` | For `downloading`, the bytes received and the artifact's length. While it downloads, `total` is absent when the server sends no length; the last event carries `total` equal to `current`, the bytes received. For an engine update's `verifying` event, and each `ready` or `stopped` event that follows it, the workers verified so far and the workers it waits for. In the terminal event, the workers completed and planned. |
+| `awaiting`         | For an engine update's `verifying` event, and each `ready` or `stopped` event that follows it, the keys of the workers it still waits for: all of them first, then fewer, `[]` once none is left.                                                                                                                                                                                                                                 |
+| `elapsed_ms`       | Milliseconds since the operation was accepted.                                                                                                                                                                                                                                                                                                                                                                                    |
+| `terminal`         | `true` in the last event, whose phase is `complete`.                                                                                                                                                                                                                                                                                                                                                                              |
+| `results`          | In the terminal event: `compose::build`'s results, or an engine update's `engine`, `workers`, `verified`, and `excluded`.                                                                                                                                                                                                                                                                                                         |
+
+| Phase                                                                          | Meaning                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accepted`, `resolving`                                                        | The operation started, and resolves its dependency trees.                                                                                                                                                                                                                                                                 |
+| `waiting`                                                                      | A worker the operation will start, before anything moves.                                                                                                                                                                                                                                                                 |
+| `downloading`                                                                  | A registry artifact is arriving: `current` of `total` bytes. Sent when the download starts, then at most every 250 ms, and once more with `current` equal to `total` once its digest matched and it is unpacked. `current` never goes back, even when a download is retried. An artifact in the package cache sends none. |
+| `updating`, `installing`, `configuring`, `building`, `registering`, `starting` | A worker on its way: moving to its new version, installing, reading its configuration, building, waiting for its registration, starting.                                                                                                                                                                                  |
+| `stopping`, `removing`                                                         | A worker on its way out.                                                                                                                                                                                                                                                                                                  |
+| `ready`, `updated`, `unchanged`, `built`, `skipped`, `stopped`, `removed`      | Where a worker ended.                                                                                                                                                                                                                                                                                                     |
+| `failed`, `rolled_back`                                                        | A worker failed, or was put back as it was.                                                                                                                                                                                                                                                                               |
+| `warning`                                                                      | Something to look at that does not fail the operation, such as an alias.                                                                                                                                                                                                                                                  |
+| `saving`, `verifying-download`, `restarting`, `verifying`, `rolling-back`      | The steps of an engine update, whose `downloading` events name the container `iii`. See [Updating the engine](#updating-the-engine).                                                                                                                                                                                      |
+| `complete`                                                                     | The terminal event: `compose::operation` then reports `succeeded`, `failed`, or `cancelled`.                                                                                                                                                                                                                              |
+
+Each event is a call of its own, so events can arrive out of order: sort them by `sequence`. The
+terminal event is final: a non-terminal event that arrives after it does not reopen the operation.
 
 ### Starting a project
 
@@ -456,6 +500,259 @@ iii call compose::update worker=state@latest
 
 For what an update resolves, downloads, and rebuilds, see
 [Updating packages](../understanding-iii/compose#updating-packages).
+
+### Updating the engine
+
+A daemon that manages its engine can update the `iii` binary it runs, and with it the engine, to
+another release, then restart on it. It moves the workers that need a new version along with it, and
+puts everything back if the new engine does not run them.
+
+```bash
+# What the latest stable release would change.
+iii call compose::engine-check
+
+# The same for a given release. A pre-release is checked only when you name it.
+iii call compose::engine-check version=0.28.1
+
+# Look the latest release up again now, as a "Check for updates" button does.
+iii call compose::engine-check fresh=true
+
+# Update. It answers at once; follow the operation as any other.
+iii call compose::engine-update version=0.28.1 operation_id=engine-1
+iii call compose::operation operation_id=engine-1
+```
+
+`version` is a version, such as `0.28.1` or `v0.28.1`; anything else is `ENGINE_VERSION_NOT_FOUND`.
+Without it, `compose::engine-check` offers the latest stable release, and only when it is newer than
+the running one. An older release is installed only when you name it, and only from 0.28.0 on.
+
+The daemon looks the latest stable release up at most once every 10 minutes, and answers every
+caller with that release meanwhile: apps on several devices that check one engine cost GitHub one
+lookup, and GitHub allows an address 60 unauthenticated lookups an hour. `fresh=true` looks it up
+again now, for an explicit check, and the callers after it get that answer. A failed lookup is never
+kept. A named `version` is always looked up, and so is the release `compose::engine-update`
+installs. The registry questions about each worker are asked on every check.
+
+`compose::engine-check` answers:
+
+| Field              | Description                                                                                                                                           |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `current`          | The version this daemon runs.                                                                                                                         |
+| `target`           | The latest stable release, or the one `version` names.                                                                                                |
+| `up_to_date`       | Nothing newer to install.                                                                                                                             |
+| `can_update`       | Whether `compose::engine-update` would accept `target` here.                                                                                          |
+| `reason`           | Why not, in one sentence; `null` when it can.                                                                                                         |
+| `release_url`      | The release's page.                                                                                                                                   |
+| `managed`          | Whether this daemon can replace and restart its engine.                                                                                               |
+| `unmanaged_reason` | Why not, in one sentence; `null` when it can.                                                                                                         |
+| `manual_command`   | How to update by hand: `iii update` for `~/.local/bin/iii`, `brew upgrade iii` for Homebrew, `null` for any other path.                               |
+| `exe_path`         | Where the running `iii` binary is.                                                                                                                    |
+| `supervision_note` | Present only when a service manager's environment is there but this daemon is not the process it starts again; says so, and that the guard then does. |
+| `workers`          | Every declared worker, with its `key`, `name`, `version`, `requested` selector, and `status` on `target`. Empty when the compose file does not exist. |
+
+| Worker `status` | Meaning                                                                                                                                                                                                                                 |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compatible`    | Its locked version runs on `target`.                                                                                                                                                                                                    |
+| `update`        | Its locked version does not, but a newer version within the selector the file declares, `target_version`, does. An engine update moves it.                                                                                              |
+| `incompatible`  | The registry answers that no version within its selector runs on `target`, or only an older one does: a worker never moves backwards. An engine update leaves it as it is and warns about it: it may stop working.                      |
+| `unknown`       | A `path://` worker, a worker without a locked version, or one the registry could not answer for (unreachable, or any other error). `message` says which. An engine update leaves it as it is, and still waits for it if it was `ready`. |
+
+`compose::engine-update` takes:
+
+| Field          | Description                                                                                                                                                                                                                                  |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`      | The release to install, as `compose::engine-check` named it in `target`.                                                                                                                                                                     |
+| `operation_id` | Optional, as for any operation.                                                                                                                                                                                                              |
+| `workers`      | Optional list of specs to move with the engine. By default, every `update` worker of a fresh check, by name, so each keeps the selector it declares. An empty list, `[]`, moves none: the engine alone. There is no singular `worker` field. |
+| `file`         | Optional. Only the file whose engine this daemon manages, by any path that leads to it, a symlink included.                                                                                                                                  |
+
+A worker named in `workers` still moves only forward. One that is not declared, whose status is
+`incompatible` or `unknown`, or that is named at a version below its locked one is refused with
+`INVALID_WORKER_SPEC`, and the message names each one; nothing starts. A range or tag that resolves
+below the locked version fails the update the same way, before anything restarts. To move a worker
+back, use `compose::update`.
+
+It answers `{ operation_id, status: "accepted", requested }` at once, and goes on through these
+phases:
+
+1. `saving`: copies the binary, `worker-compose.yaml`, and its lock. A `warning` names each
+   `incompatible` worker, and each other project the daemon holds: only the `--up` project comes
+   back after the restart.
+2. `downloading`, with `container` set to `iii`: the release archive's bytes.
+3. `verifying-download`: the archive's SHA-256 against the release's `.sha256`. Then the new binary
+   runs twice, before anything stops: `iii --version` must name the release, and a self-test with
+   the daemon's own command line must read the project as a start does, without binding a port or
+   starting anything. A binary that fails either ends the update `failed`, with nothing changed.
+4. `updating`: the workers that need a new version are downloaded and installed for the new engine,
+   each ending in `updated` with `Prepared for iii <target>`. Nothing restarts yet.
+5. `restarting`: a guard process starts from the saved binary, apart from the daemon; nothing is
+   replaced unless it runs. Then the new file and lock are written, the project and its engine stop,
+   the binary is replaced in place, and the daemon starts again on it under the same process id.
+6. `verifying`: the new daemon brings the project up, then waits up to 120 seconds for every worker
+   that was `ready` before the update and is not `incompatible`, with a `ready` event as each one
+   connects. These events count in `current` and `total`: the workers verified so far, of those it
+   waits for, and name in `awaiting` the ones it still waits for, so a client that comes back after
+   the restart reads them in `last_event`. The 120 seconds start once the project is up; bringing it
+   up may take up to 15 minutes. A worker that exits with code 0 after it connected to the new
+   engine passes, with a `stopped` event; one that exits before it connected fails the update,
+   whatever it did before it. One that fails, or is not ready in time, fails the update. A worker
+   that was already failed or stopped is not waited for.
+7. `complete`: `succeeded`, with `results`
+   `{ engine: { from, to }, workers: [{ key, from, to }], verified: [key], excluded: [{ key, reason, detail }] }`.
+   `verified` names the workers the new engine verified, in that order. `excluded` names the
+   project's other workers, left out of the verification: `reason` is `incompatible` (no version
+   runs on the new engine; it stays as it is) or `not-ready` (it was not `ready` before the update),
+   and `detail` says it in a sentence. A failed update carries the same fields.
+
+#### Following the update across the restart
+
+The operation outlives the restart, and a rollback restarts the daemon once more. Each restart drops
+the engine's connections, and the events sent while a client was away are not sent again. To follow
+the update, after each restart a client:
+
+1. Connects again, until the engine answers.
+2. Observes `compose::on-operation-progress` again, in the daemon's namespace, filtered on
+   `input.operation_id`.
+3. Reads `compose::operation` once. `status`, `last_sequence`, and `last_event` say where the
+   operation is; the events that follow have a higher `sequence` and come through the observer, not
+   always in that order: sort them by `sequence`. Once `status` is no longer `running`, `last_event`
+   is the terminal event. With `events=true`, the answer also holds the events it missed: an engine
+   update's trail goes across its restarts, the old binary's events first.
+
+A finished update still answers for 24 hours, across later restarts too.
+
+#### Rollback
+
+If the new binary does not start, stops before its workers are verified, or a worker it waits for
+fails or does not connect in time, the daemon puts the old binary, file, and lock back and starts on
+them. The operation then sends `rolling-back` and ends `failed`, with the detail
+`rolled back to <from>: <reason>` and an empty `results.workers`; `results.verified` names the
+workers verified before it failed, and `results.excluded` is as it would have been on success.
+
+The guard rolls back a new binary that dies before it can, and stops one that hangs: one that does
+not start within 90 seconds, does not verify its workers in time, takes more than 15 minutes to
+bring its project up, or stops reporting progress for 60 seconds while it does. It stops a process
+only while it is still the daemon it watches, by its process id and start time, and takes a daemon
+for gone only once two looks in a row saw it gone; a look that cannot tell counts as neither. After
+a rollback it starts the old daemon itself only when no supervisor runs it and nobody stopped it.
+Under systemd or launchd it starts nothing: it puts the old binary, file, and lock back and leaves
+the start to the supervisor. If no start comes within a minute, the guard ends the update in its
+record itself.
+
+The daemon counts as supervised only when the manager starts this process itself again: under systemd,
+when it is the service's main process (`MainPID`); under launchd, when launchd started it. A shell,
+`tmux`, or `nohup` started from a service inherits the service's environment, but nothing restarts
+it, so the guard does. `compose::engine-check` then says why in `supervision_note`.
+
+An update needs a supervisor that starts the engine again after a crash, or none at all: the new
+binary may crash on trial, and only a start brings the old one back. Under systemd that is
+`Restart=on-failure` or `Restart=always`; under launchd, `KeepAlive` set to true, or to a dictionary
+with `SuccessfulExit` set to false. With any other policy, or one iii cannot read, the update is
+refused, and `compose::engine-check` answers `can_update: false` with what to set and the commands
+to run. It is refused too when systemd's `INVOCATION_ID` is set but iii cannot tell which service it
+runs in: systemd might start a daemon beside the one the guard starts. iii reads `KeepAlive` from
+the job's plist on disk, not from the job launchd loaded: load the job again after you change it. It
+does not read systemd's `RestartPreventExitStatus=`; a unit that lists a crash's exit code there
+does not restart the engine after that crash.
+
+An unproven binary never stays, and nothing serves after its operator stopped it. A stop, by a
+signal or `compose::stop`, before the new engine verified its workers puts the old binary, file, and
+lock back, ends the update `failed` with
+`rolled back to <from>: the engine was stopped while the update was being checked`, and the daemon
+exits. Neither it nor the guard starts it again. A stop before the restart ends the update the same
+way, with `the engine was stopped before the update restarted it`.
+
+Each stop is marked at once in `engine-update.stop`, beside the update's record, with no lock to
+wait for. A second Ctrl+C, which ends the daemon at once, still counts as a stop; one within 200 ms
+of the first is the same stop, since a single key press can reach the daemon twice. Under systemd
+with `Restart=on-failure`, the exit code 130 of that second Ctrl+C is a failure, so systemd starts
+the daemon again. Any start that finds a stop marked for an unfinished update puts the old binary,
+file, and lock back, ends the update, prints that nothing started, and exits 0 without serving. Exit
+0 keeps `Restart=on-failure` from starting it again. Start it once more to serve the old engine.
+Under systemd with `Restart=always`, or launchd with `KeepAlive=true`, the manager starts the engine
+again after any exit, so the next start serves the old engine; to keep it stopped, use
+`systemctl stop`, or unload the job.
+
+A stop in the moment after the update wrote its record and before it asked for the restart ends the
+daemon with the new compose file and lock still in place. The next start puts them back, as above.
+
+`kill -9` writes nothing, so it cannot be told from a crash, and counts as one: with no supervisor,
+the guard starts the old daemon again. During an update, stop the daemon with Ctrl+C, `kill`,
+`systemctl stop`, or `compose::stop`.
+
+If the old binary cannot be put back in place (a full disk), the old engine runs from its saved
+copy, `engine-update/iii.old` in the project's state directory. The update ends `failed`, with that
+said after the reason. The saved copy and the record stay while another binary is at the daemon's
+path: the new one, or one installed there before the old one was back. Every start of the new binary
+first tries again to put the old one back, and otherwise runs the saved copy. While the engine runs
+from the saved copy, `compose::engine-check` answers `managed: false` and asks for `iii` to be
+reinstalled.
+
+The new binary keeps its deadlines in the record as wall-clock times: a clock set forward during the
+update ends it early, in a rollback, and one set back does not extend them. The guard keeps its own
+on a monotonic clock. If the guard itself dies and no supervisor runs the daemon, the update still
+ends at the next start: the new binary counts its attempt and goes on verifying, or rolls back past
+its attempts or its deadlines, and the old binary ends it as rolled back.
+
+The guard runs as `iii.old`, from the project's state directory: `iii ps` does not list it, and
+`iii kill --compose` does not stop it. It leaves once the update ends, or after 30 minutes.
+
+The update's record, `engine-update.json` in the project's state directory, can be read and written
+only by the user the daemon runs as (mode `600`), and so can the `engine-update` directory that
+holds the saved binary, file, and lock (mode `700`). A start that finds a record another user owns,
+or that its group or others can write, does not read it: it fails and names the file to remove or
+fix, since the record says which binary to run and which process to stop.
+
+What the update cannot guard:
+
+- A stop that arrives in the instant the old daemon `exec`s the new binary can be lost. The new
+  engine then runs its trial, and the next stop rolls it back.
+- Between writing the record and starting the guard, the old daemon is unguarded. If it is killed
+  there, or hangs there, the new compose file and lock stay beside the old binary until the next
+  start, which puts them back.
+- A daemon that hangs after it is back on the old binary is not stopped: there is nothing left to
+  roll back. The update answers `rolling-back` until that daemon ends.
+
+While the update runs, other project changes (`compose::add`, `update`, `remove`, `up`, `down`,
+`restart`, and `build`) are refused with `ENGINE_UPDATE_RUNNING`, and so is a second daemon started
+for the same project. The refusal names the update's operation, as
+`an engine update is running (operation <id>); try again once it finished`, so a client can follow
+it with `compose::operation` and the progress events instead of trying again. Only while the update
+is still being accepted, before it has an operation, is there none to name. After each restart, the
+daemon registers its change functions only once it has brought the project up again: until then a
+change answers `function_not_found` instead. The other way round, an update that finds a change
+already running on one of the daemon's projects is refused with `MUTATION_IN_PROGRESS`, naming that
+change: `compose::update is running on <file> (operation <id>); try again once it finished`. An
+`up`, `down`, or `restart` called without a progress stream is no operation a client can follow, and
+is named by its function only. If the update's record (`engine-update.json`, in the project's state
+directory) cannot be read, the next start does not take it for no update: it puts the saved binary,
+file, and lock back, and ends the update `failed` with
+`rolled back to <from>: the update's record was damaged`.
+
+| Error                        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ENGINE_NOT_MANAGED`         | This daemon cannot replace its engine: it did not start it; Homebrew, Nix, or a system package (`/usr/bin`) installed `iii`; its directory is not writable; `iii` was replaced on disk since the daemon started (restart it first); its service manager would stop the guard, would not start it again after a crash, or cannot be read; it runs from an update's saved copy (reinstall `iii`); or the host runs Windows. Nothing changed. |
+| `ENGINE_UP_TO_DATE`          | The daemon already runs that release.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `ENGINE_VERSION_NOT_FOUND`   | No release has that version, or it is not a version.                                                                                                                                                                                                                                                                                                                                                                                       |
+| `ENGINE_VERSION_UNSUPPORTED` | The release is older than the first that can update itself (0.28.0), so it could not finish the update after the restart.                                                                                                                                                                                                                                                                                                                  |
+| `ENGINE_RELEASE_UNAVAILABLE` | The releases could not be reached, the release has no build with a checksum for this machine, or more releases were published than are read to find the latest: name the version.                                                                                                                                                                                                                                                          |
+| `ENGINE_UPDATE_FAILED`       | The update ended before it restarted anything: the new binary failed its checks, the guard did not start, or a file could not be written. The daemon runs on as it was.                                                                                                                                                                                                                                                                    |
+| `MUTATION_IN_PROGRESS`       | Another change to a project is running: the message names its function and, when a client can follow it, its operation, as `(operation <id>)`.                                                                                                                                                                                                                                                                                             |
+| `ENGINE_UPDATE_RUNNING`      | An engine update is already running, or another daemon is updating this project's engine: the message names its operation, as `(operation <id>)`.                                                                                                                                                                                                                                                                                          |
+| `INVALID_WORKER_SPEC`        | A worker named in `workers` that the update does not move: not declared, `incompatible`, `unknown`, or a move backwards.                                                                                                                                                                                                                                                                                                                   |
+
+<Note>
+  Under systemd, the guard must outlive the daemon's service. With `KillMode=process` it does. With
+  another `KillMode`, the daemon starts the guard in a scope of its own with `systemd-run --scope`,
+  which a user unit can always do and a system unit only as root. When it cannot, or `systemctl`
+  cannot answer for the unit (no bus), `compose::engine-check` answers `can_update: false`, with a
+  reason that names the unit, before anything is downloaded. For a `KillMode`: add
+  `KillMode=process` to its `[Service]` section, run `systemctl daemon-reload` (with `--user` for a
+  user unit), and restart it. Under a supervisor, a new binary that keeps crashing rolls back by
+  itself on its fourth start. That takes three restarts, within systemd's default start limit
+  (`StartLimitBurst=5` in `StartLimitIntervalSec=10s`). A unit with a lower limit can give up first:
+  the guard then puts the old binary back, ends the update after a minute, and starts nothing.
+</Note>
 
 ### Building workers
 
@@ -1279,7 +1576,12 @@ engine port has no engine listening.
 
 ## Error codes
 
-Compose can output the following error codes:
+Compose can output the following error codes. A `compose::*` call that fails answers them in the
+error's own `code` field, beside its `message`: match on `code`, never on the message, whose words
+may change. `iii call` prints that error as `Error: {"code": …, "message": …}`; the SDKs hand it
+over with its code (`Error::Remote { code, message }` in Rust, an `InvocationError` with `code` in
+Node, Python, and Go). A request the handler cannot read at all, such as a call without a required
+argument, answers `invocation_failed` with a message that starts `handler error:` instead.
 
 | Area                | Codes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

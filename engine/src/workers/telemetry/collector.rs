@@ -136,7 +136,8 @@ pub fn mark_user_function_invoked() {
 
 /// Prefix a CLI invocation puts on the worker name it registers with, so the
 /// engine can tell a CLI command apart from a real worker and count which
-/// command connected. `iii call` is the only command that connects today.
+/// command connected. `iii call` and `iii observe` connect with it, as
+/// `iii-cli:call` and `iii-cli:observe`.
 pub const CLI_WORKER_NAME_PREFIX: &str = "iii-cli:";
 
 /// Most distinct command paths one heartbeat reports. The name arrives from a
@@ -159,10 +160,10 @@ fn sanitize_cli_command(path: &str) -> Option<String> {
 
 /// Count one CLI invocation. Recording is in-process, so it only reaches a
 /// heartbeat when the caller shares the engine's process (`serve`) or when the
-/// engine records it on behalf of a connecting CLI (`call`). A short-lived
-/// CLI process that never reaches an engine counts nothing, by design: the
-/// commands that matter without an engine already send their own lifecycle
-/// events (`project_init_*`, `cli_update_*`, `install_*`).
+/// engine records it on behalf of a connecting CLI (`call`, `observe`). A
+/// short-lived CLI process that never reaches an engine counts nothing, by
+/// design: the commands that matter without an engine already send their own
+/// lifecycle events (`project_init_*`, `cli_update_*`, `install_*`).
 pub fn track_cli_command(path: &str) {
     let Some(command) = sanitize_cli_command(path) else {
         return;

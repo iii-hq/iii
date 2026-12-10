@@ -406,7 +406,12 @@ required package dependencies.
 Workers whose declarations did not change remain running. Existing workers whose source, version,
 dependencies, or settings changed restart in place. Newly declared workers start through the normal
 dependency plan. If the resolved declaration already matches the file, the call makes no file
-changes and causes no restart.
+changes and causes no restart. It still starts the named workers that are not running, because
+their start failed or they were stopped, and the dependencies they need, as
+`compose::up container=<key>` would. Other declared workers stay as they are, stopped ones
+included. The named workers start in one plan: a required worker that fails, or a cancel, rolls
+back what that start began. When every named worker already runs, the operation ends with
+`every requested worker was already declared; nothing changed`.
 
 For a VM worker, `compose::add` writes the explicit VM mode into the file: the adapter's container
 key in `start_after`, `scripts.build: iii call sandbox::build worker=<container>`, and

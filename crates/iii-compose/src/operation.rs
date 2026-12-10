@@ -16,7 +16,7 @@ use std::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use iii_sdk::{
@@ -31,6 +31,89 @@ use tokio::sync::{RwLock, mpsc, watch};
 /// its final success or failure.
 pub const PROGRESS_FUNCTION_ID: &str = "compose::on-operation-progress";
 
+/// The phase of a registry artifact's download: `current` bytes of `total` (absent when the
+/// server sent no length), per container.
+pub const DOWNLOADING_PHASE: &str = "downloading";
+
+/// The least time between two `downloading` events of one container. The last one, where
+/// `current` equals `total`, is sent whatever the time.
+pub const DOWNLOAD_EVENT_INTERVAL: Duration = Duration::from_millis(250);
+
+tokio::task_local! {
+    /// The operation the registry downloads of this task report their bytes to.
+    static DOWNLOADS: Option<Arc<Operation>>;
+}
+
+/// Runs `future` with the registry downloads it makes reporting their bytes to `operation` as
+/// [`DOWNLOADING_PHASE`] events. Without an operation, they report nothing.
+///
+/// No `async fn`: its state would hold `future` twice, and a mutation's future is already large.
+pub(crate) fn reporting_downloads<F: std::future::Future>(
+    operation: Option<Arc<Operation>>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    DOWNLOADS.scope(operation, future)
+}
+
+/// The operation the downloads of this task report to: see [`reporting_downloads`].
+pub(crate) fn downloads() -> Option<Arc<Operation>> {
+    DOWNLOADS.try_with(Clone::clone).ok().flatten()
+}
+
+/// Lets one `downloading` event through per [`DOWNLOAD_EVENT_INTERVAL`].
+#[derive(Debug, Default)]
+struct DownloadThrottle {
+    last: Option<Instant>,
+}
+
+impl DownloadThrottle {
+    /// Whether an event at `now` goes out; one that does starts the next interval.
+    fn admit(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < DOWNLOAD_EVENT_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+/// What one artifact's download sent its operation, across every attempt at it.
+///
+/// A retry counts its bytes from 0 again, but a caller drawing a bar must never see it go back:
+/// nothing at or below the highest `current` sent goes out again, the start of a retry
+/// included.
+#[derive(Debug, Default)]
+pub(crate) struct DownloadReport {
+    throttle: DownloadThrottle,
+    sent: Option<(u64, Option<u64>)>,
+}
+
+impl DownloadReport {
+    /// Whether `(current, total)`, seen at `now`, goes out: above what was sent, and once per
+    /// [`DOWNLOAD_EVENT_INTERVAL`].
+    pub(crate) fn admit(&mut self, current: u64, total: Option<u64>, now: Instant) -> bool {
+        if self.sent.is_some_and(|(sent, _)| current <= sent) || !self.throttle.admit(now) {
+            return false;
+        }
+        self.sent = Some((current, total));
+        true
+    }
+
+    /// Whether the last event, `downloaded` of `downloaded`, still has to go out: not when the
+    /// last chunk already said exactly that.
+    pub(crate) fn finish(&mut self, downloaded: u64) -> bool {
+        let last = (downloaded, Some(downloaded));
+        if self.sent == Some(last) {
+            return false;
+        }
+        self.sent = Some(last);
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ProgressEvent {
     pub sequence: u64,
@@ -43,6 +126,10 @@ pub struct ProgressEvent {
     pub current: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    /// The workers an engine update still waits for, on its `verifying` event and each `ready`
+    /// or `stopped` event that follows it: all of them first, then fewer, `[]` once none is left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting: Option<Vec<String>>,
     pub elapsed_ms: u64,
     pub terminal: bool,
     /// What a finished operation reports per container, such as `compose::build`'s results.
@@ -186,7 +273,35 @@ pub struct OperationSnapshot {
     /// What the finished operation reports per container, such as `compose::build`'s results.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<serde_json::Value>,
+    /// With `events: true`: the operation's events so far, oldest first, at most
+    /// [`TRAIL_LIMIT`] of them, each worker's `downloading` events as its latest one. An engine
+    /// update's reach across its restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<ProgressEvent>>,
 }
+
+/// The most events an operation keeps for `compose::operation` with `events: true`: the
+/// latest ones. A client tells that older ones are gone by the first `sequence` above 1.
+pub const TRAIL_LIMIT: usize = 128;
+
+/// Adds `event` to `trail`: a `downloading` event replaces the one before it for the same
+/// worker, since only its latest count says anything, and the oldest event goes past
+/// [`TRAIL_LIMIT`].
+fn keep(trail: &mut std::collections::VecDeque<ProgressEvent>, event: &ProgressEvent) {
+    if event.phase == DOWNLOADING_PHASE
+        && let Some(last) = trail.back_mut()
+        && last.phase == DOWNLOADING_PHASE
+        && last.container == event.container
+    {
+        *last = event.clone();
+        return;
+    }
+    trail.push_back(event.clone());
+    while trail.len() > TRAIL_LIMIT {
+        trail.pop_front();
+    }
+}
+
 fn active_operations() -> &'static Mutex<BTreeMap<String, Weak<Operation>>> {
     static ACTIVE: OnceLock<Mutex<BTreeMap<String, Weak<Operation>>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -217,6 +332,8 @@ struct State {
     completed: usize,
     sequence: u64,
     last_event: Option<ProgressEvent>,
+    /// The events so far, for `compose::operation` with `events: true` ([`keep`]).
+    trail: std::collections::VecDeque<ProgressEvent>,
     warnings: BTreeSet<String>,
     results: Option<serde_json::Value>,
 }
@@ -233,20 +350,66 @@ pub struct Operation {
     subscribers: Mutex<Subscribers>,
 }
 
+/// Where an operation a previous process of this daemon ran picks up after the restart: an
+/// engine update outlives the binary that started it.
+#[derive(Debug, Clone)]
+pub struct Resumed {
+    pub phase: String,
+    pub requested: usize,
+    pub total: usize,
+    pub completed: usize,
+    /// The last event sent before the restart: the next one follows it.
+    pub last_sequence: u64,
+    /// How long ago the operation was accepted.
+    pub elapsed: Duration,
+    /// The last event sent before the restart, which `compose::operation` shows until the next.
+    pub last_event: Option<ProgressEvent>,
+    /// The events sent before the restart, oldest first: the ones up to `last_sequence` are kept.
+    pub events: Vec<ProgressEvent>,
+}
+
 impl Operation {
     fn new(id: String, requested: usize, emitter: ProgressEmitter) -> Arc<Self> {
-        let (cancel, _) = watch::channel(false);
-        Arc::new(Self {
+        Self::resumed(
             id,
-            began: Instant::now(),
-            state: RwLock::new(State {
-                status: OperationStatus::Running,
+            Resumed {
                 phase: "accepted".into(),
                 requested,
                 total: 0,
                 completed: 0,
-                sequence: 0,
+                last_sequence: 0,
+                elapsed: Duration::ZERO,
                 last_event: None,
+                events: Vec::new(),
+            },
+            emitter,
+        )
+    }
+
+    fn resumed(id: String, from: Resumed, emitter: ProgressEmitter) -> Arc<Self> {
+        let (cancel, _) = watch::channel(false);
+        let now = Instant::now();
+        // An event past `last_sequence` is sent again, under its own sequence.
+        let mut trail = std::collections::VecDeque::new();
+        for event in from
+            .events
+            .iter()
+            .filter(|event| event.sequence <= from.last_sequence)
+        {
+            keep(&mut trail, event);
+        }
+        Arc::new(Self {
+            id,
+            began: now.checked_sub(from.elapsed).unwrap_or(now),
+            state: RwLock::new(State {
+                status: OperationStatus::Running,
+                phase: from.phase,
+                requested: from.requested,
+                total: from.total,
+                completed: from.completed,
+                sequence: from.last_sequence,
+                last_event: from.last_event,
+                trail,
                 warnings: BTreeSet::new(),
                 results: None,
             }),
@@ -254,6 +417,11 @@ impl Operation {
             emitter,
             subscribers: Mutex::new(Subscribers::default()),
         })
+    }
+
+    /// How long ago the operation was accepted.
+    pub fn elapsed(&self) -> Duration {
+        self.began.elapsed()
     }
     pub fn id(&self) -> &str {
         &self.id
@@ -351,7 +519,7 @@ impl Operation {
             detail,
             None,
             Some(depth as u64),
-            false,
+            None,
         )
         .await;
     }
@@ -363,10 +531,15 @@ impl Operation {
         detail: impl Into<String>,
         current: Option<u64>,
         total: Option<u64>,
-        terminal: bool,
+        awaiting: Option<Vec<String>>,
     ) {
         let event = {
             let mut state = self.state.write().await;
+            // Nothing follows the terminal event: a late download or warning would land after
+            // the stream its subscribers read has ended, under a sequence they never see.
+            if state.status != OperationStatus::Running {
+                return;
+            }
             state.phase = phase.into();
             state.sequence += 1;
             let event = ProgressEvent {
@@ -377,10 +550,13 @@ impl Operation {
                 detail: detail.into(),
                 current,
                 total,
+                awaiting,
                 elapsed_ms: self.began.elapsed().as_millis() as u64,
-                terminal,
+                // The terminal event is sent apart, as the operation ends.
+                terminal: false,
                 results: None,
             };
+            keep(&mut state.trail, &event);
             state.last_event = Some(event.clone());
             self.deliver(&event);
             event
@@ -388,8 +564,50 @@ impl Operation {
         self.emitter.publish(&event).await;
     }
     pub async fn emit(&self, container: Option<&str>, phase: &str, detail: impl Into<String>) {
-        self.emit_progress(container, phase, detail, None, None, false)
+        self.emit_progress(container, phase, detail, None, None, None)
             .await;
+    }
+
+    /// An engine update's verification event: `current` of `total` workers verified, and the
+    /// ones it still waits for.
+    pub(crate) async fn emit_count(
+        &self,
+        container: Option<&str>,
+        phase: &str,
+        detail: impl Into<String>,
+        (current, total): (u64, u64),
+        awaiting: Vec<String>,
+    ) {
+        self.emit_progress(
+            container,
+            phase,
+            detail,
+            Some(current),
+            Some(total),
+            Some(awaiting),
+        )
+        .await;
+    }
+
+    /// `container`'s registry artifact: `current` bytes of `total` received so far.
+    ///
+    /// A boxed `dyn` future: a download emits from deep inside a mutation's future, and the type
+    /// of the engine call behind the event would otherwise nest in it, past the depth the trait
+    /// solver follows when it proves that mutation `Send` (E0275 on rustc 1.100).
+    pub fn emit_download<'a>(
+        &'a self,
+        container: &'a str,
+        current: u64,
+        total: Option<u64>,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(self.emit_progress(
+            Some(container),
+            DOWNLOADING_PHASE,
+            format!("Downloading {container}"),
+            Some(current),
+            total,
+            None,
+        ))
     }
 
     pub(crate) async fn warn_once(&self, key: String, container: &str, detail: String) {
@@ -416,29 +634,49 @@ impl Operation {
         detail: impl Into<String>,
         results: Option<serde_json::Value>,
     ) {
-        let event = {
-            let mut state = self.state.write().await;
-            state.status = status;
-            state.results.clone_from(&results);
-            state.phase = "complete".into();
-            state.sequence += 1;
-            let event = ProgressEvent {
-                sequence: state.sequence,
-                operation_id: self.id.clone(),
-                container: None,
-                phase: "complete".into(),
-                detail: detail.into(),
-                current: Some(state.completed as u64),
-                total: Some(state.total as u64),
-                elapsed_ms: self.began.elapsed().as_millis() as u64,
-                terminal: true,
-                results,
-            };
-            state.last_event = Some(event.clone());
-            self.deliver(&event);
-            event
-        };
+        let event = self.end(status, detail.into(), results).await;
         self.emitter.publish(&event).await;
+    }
+
+    /// Ends the operation as a previous process of this daemon already did, without sending
+    /// the terminal event again: `compose::operation` answers for it, and nobody hears it twice.
+    pub(crate) async fn settle(
+        &self,
+        status: OperationStatus,
+        detail: impl Into<String>,
+        results: Option<serde_json::Value>,
+    ) {
+        let _ = self.end(status, detail.into(), results).await;
+    }
+
+    async fn end(
+        &self,
+        status: OperationStatus,
+        detail: String,
+        results: Option<serde_json::Value>,
+    ) -> ProgressEvent {
+        let mut state = self.state.write().await;
+        state.status = status;
+        state.results.clone_from(&results);
+        state.phase = "complete".into();
+        state.sequence += 1;
+        let event = ProgressEvent {
+            sequence: state.sequence,
+            operation_id: self.id.clone(),
+            container: None,
+            phase: "complete".into(),
+            detail,
+            current: Some(state.completed as u64),
+            total: Some(state.total as u64),
+            awaiting: None,
+            elapsed_ms: self.began.elapsed().as_millis() as u64,
+            terminal: true,
+            results,
+        };
+        keep(&mut state.trail, &event);
+        state.last_event = Some(event.clone());
+        self.deliver(&event);
+        event
     }
     pub async fn snapshot(&self) -> OperationSnapshot {
         let s = self.state.read().await;
@@ -452,7 +690,20 @@ impl Operation {
             last_sequence: s.sequence,
             last_event: s.last_event.clone(),
             results: s.results.clone(),
+            events: None,
         }
+    }
+
+    /// [`Self::snapshot`] with the operation's events so far.
+    pub async fn snapshot_with_events(&self) -> OperationSnapshot {
+        let mut snapshot = self.snapshot().await;
+        snapshot.events = Some(self.events().await);
+        snapshot
+    }
+
+    /// The events so far, oldest first ([`TRAIL_LIMIT`]).
+    pub async fn events(&self) -> Vec<ProgressEvent> {
+        self.state.read().await.trail.iter().cloned().collect()
     }
 }
 
@@ -509,6 +760,20 @@ impl OperationManager {
             .insert(id, Arc::downgrade(&op));
         Ok(op)
     }
+    /// Takes up operation `id` where a previous process of this daemon left it, under the same
+    /// id: `compose::operation` answers for it, and its events continue its sequence.
+    pub async fn resume(&self, id: String, from: Resumed) -> Arc<Operation> {
+        let op = Operation::resumed(id.clone(), from, self.emitter.clone());
+        self.operations
+            .write()
+            .await
+            .insert(id.clone(), Arc::clone(&op));
+        active_operations()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, Arc::downgrade(&op));
+        op
+    }
     pub async fn get(&self, id: &str) -> Option<Arc<Operation>> {
         self.operations.read().await.get(id).cloned()
     }
@@ -554,6 +819,187 @@ mod tests {
         assert_eq!(lines, OUTPUT_BACKLOG, "the backlog bounds what is held");
         assert_eq!(omitted, 5, "and says what it did not hold");
         assert!(terminal, "the terminal event still arrives, last");
+        client.shutdown_async().await;
+    }
+
+    #[test]
+    fn the_download_throttle_lets_one_event_through_per_interval() {
+        let start = Instant::now();
+        let mut throttle = DownloadThrottle::default();
+        assert!(throttle.admit(start), "the first event goes out");
+        assert!(!throttle.admit(start + Duration::from_millis(100)));
+        assert!(!throttle.admit(start + Duration::from_millis(249)));
+        assert!(throttle.admit(start + DOWNLOAD_EVENT_INTERVAL));
+        assert!(!throttle.admit(start + Duration::from_millis(400)));
+        assert!(throttle.admit(start + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn a_retried_download_never_reports_fewer_bytes_than_it_already_did() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut report = DownloadReport::default();
+        assert!(
+            report.admit(0, Some(100), at(0)),
+            "the first start goes out"
+        );
+        assert!(report.admit(80, Some(100), at(300)));
+        // The retry starts again from 0, and counts up through what was already sent.
+        assert!(
+            !report.admit(0, Some(100), at(900)),
+            "a retry's start does not"
+        );
+        assert!(!report.admit(40, Some(100), at(1200)));
+        assert!(
+            !report.admit(80, Some(100), at(1500)),
+            "nor the same count again"
+        );
+        assert!(report.admit(90, Some(100), at(1800)));
+        assert!(report.finish(100), "the last event goes out once");
+        assert!(!report.finish(100));
+    }
+
+    #[test]
+    fn the_last_event_is_not_sent_twice() {
+        let start = Instant::now();
+        let mut report = DownloadReport::default();
+        assert!(report.admit(0, Some(100), start));
+        assert!(report.admit(100, Some(100), start + DOWNLOAD_EVENT_INTERVAL));
+        assert!(
+            !report.finish(100),
+            "the last chunk already said 100 of 100"
+        );
+
+        // An empty body: its start is already its end.
+        let mut empty = DownloadReport::default();
+        assert!(empty.admit(0, Some(0), start));
+        assert!(!empty.finish(0));
+
+        // Without a length, the last chunk did not say the total: the last event does.
+        let mut unsized_body = DownloadReport::default();
+        assert!(unsized_body.admit(0, None, start));
+        assert!(unsized_body.admit(100, None, start + DOWNLOAD_EVENT_INTERVAL));
+        assert!(unsized_body.finish(100));
+    }
+
+    #[tokio::test]
+    async fn an_operation_keeps_its_latest_events_for_a_client_that_was_away() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let manager = OperationManager::new(&client);
+        let operation = manager.create(1).await;
+        operation.emit(None, "resolving", "resolving").await;
+        // A worker's downloads count as their latest event; another worker's stay apart.
+        operation.emit_download("api", 10, Some(30)).await;
+        operation.emit_download("api", 30, Some(30)).await;
+        operation.emit_download("db", 5, None).await;
+        operation
+            .emit(None, "warning", "demo must be brought up again")
+            .await;
+        operation.finish(OperationStatus::Succeeded, "done").await;
+
+        assert_eq!(operation.snapshot().await.events, None, "only when asked");
+        let snapshot = operation.snapshot_with_events().await;
+        let events = snapshot.events.unwrap();
+        let seen = events
+            .iter()
+            .map(|event| {
+                (
+                    event.sequence,
+                    event.phase.as_str(),
+                    event.container.as_deref(),
+                    event.current,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                (1, "resolving", None, None),
+                (3, "downloading", Some("api"), Some(30)),
+                (4, "downloading", Some("db"), Some(5)),
+                (5, "warning", None, None),
+                (6, "complete", None, Some(0)),
+            ]
+        );
+        assert_eq!(events.last(), snapshot.last_event.as_ref());
+
+        // Past the limit, the oldest go: a client tells by the first sequence above 1.
+        let busy = manager.create(1).await;
+        for index in 0..TRAIL_LIMIT + 10 {
+            busy.emit(Some("api"), "waiting", index.to_string()).await;
+        }
+        let kept = busy.events().await;
+        assert_eq!(kept.len(), TRAIL_LIMIT);
+        assert_eq!(kept[0].sequence, 11);
+        assert_eq!(kept.last().unwrap().sequence, (TRAIL_LIMIT + 10) as u64);
+
+        // Resumed after a restart, it keeps the events up to where it picks up; one past that
+        // is sent again under its own sequence.
+        let resumed = manager
+            .resume(
+                "compose:resumed".to_string(),
+                Resumed {
+                    phase: "restarting".to_string(),
+                    requested: 1,
+                    total: 0,
+                    completed: 0,
+                    last_sequence: 5,
+                    elapsed: Duration::from_secs(3),
+                    last_event: events.get(3).cloned(),
+                    events: events.clone(),
+                },
+            )
+            .await;
+        resumed
+            .emit(None, "verifying", "waiting for 1 worker")
+            .await;
+        let sequences = resumed
+            .events()
+            .await
+            .iter()
+            .map(|event| (event.sequence, event.phase.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sequences,
+            [
+                (1, "resolving".to_string()),
+                (3, "downloading".to_string()),
+                (4, "downloading".to_string()),
+                (5, "warning".to_string()),
+                (6, "verifying".to_string()),
+            ]
+        );
+        client.shutdown_async().await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_emitted_after_the_terminal_event() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = OperationManager::new(&client).create(1).await;
+        operation
+            .finish(OperationStatus::Succeeded, "done".to_string())
+            .await;
+        let finished = operation.snapshot().await.last_sequence;
+        operation.emit_download("api", 10, Some(10)).await;
+        operation.emit(None, "warning", "late").await;
+        let snapshot = operation.snapshot().await;
+        assert_eq!(snapshot.last_sequence, finished);
+        assert_eq!(snapshot.phase, "complete");
+        client.shutdown_async().await;
+    }
+
+    #[tokio::test]
+    async fn downloads_report_to_the_operation_of_their_scope_only() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = OperationManager::new(&client).create(1).await;
+        assert!(downloads().is_none());
+        let inside = reporting_downloads(Some(Arc::clone(&operation)), async { downloads() }).await;
+        assert!(inside.is_some_and(|inside| Arc::ptr_eq(&inside, &operation)));
+        assert!(
+            reporting_downloads(None, async { downloads() })
+                .await
+                .is_none()
+        );
         client.shutdown_async().await;
     }
 
@@ -686,6 +1132,7 @@ mod tests {
             detail: "resolving".into(),
             current: None,
             total: None,
+            awaiting: None,
             elapsed_ms: 0,
             terminal: false,
             results: None,

@@ -78,7 +78,7 @@ icu_normalizer = "2"
 # Teardown signals whole process groups, which std cannot express.
 [target.'cfg(unix)'.dependencies]
 # `user`: the uid a refused credentials file or directory is compared with.
-nix = { version = "0.31", features = ["signal", "process"] }
+nix = { version = "0.31", features = ["fs", "signal", "process"] }
 
 # Job Objects are the windows equivalent; console control events deliver the
 # graceful stop that unix gets from SIGTERM.

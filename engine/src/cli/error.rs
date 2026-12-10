@@ -22,9 +22,6 @@ pub enum IiiCliError {
     Storage(#[from] StorageError),
 
     #[error(transparent)]
-    Exec(#[from] ExecError),
-
-    #[error(transparent)]
     Registry(#[from] RegistryError),
 
     #[error(transparent)]
@@ -95,22 +92,7 @@ pub enum StorageError {
 }
 
 #[derive(Error, Debug)]
-pub enum ExecError {
-    #[error("Failed to execute binary {binary}: {source}")]
-    SpawnFailed {
-        binary: String,
-        source: std::io::Error,
-    },
-
-    #[error("Binary not found at {path}. Try running the command again to re-download.")]
-    BinaryNotFound { path: String },
-}
-
-#[derive(Error, Debug)]
 pub enum RegistryError {
-    #[error("Unknown command: '{command}'. Run 'iii --help' to see available commands.")]
-    UnknownCommand { command: String },
-
     #[error("{binary} is not available for {platform}. Supported platforms: {supported}")]
     UnsupportedPlatform {
         binary: String,
@@ -120,6 +102,12 @@ pub enum RegistryError {
 
     #[error("No releases found for {binary}. This binary may not yet be available for download.")]
     NoReleasesAvailable { binary: String },
+
+    #[error(
+        "{binary} has more releases than the {read} newest that were read, so its latest one \
+         cannot be told. Name the version to install."
+    )]
+    ReleaseListTooLong { binary: String, read: usize },
 }
 
 #[derive(Error, Debug)]

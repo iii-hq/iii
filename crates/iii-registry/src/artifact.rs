@@ -114,7 +114,7 @@ pub async fn resolve(
         "version": request.version,
         "target": request.target,
     });
-    if let Some(version) = crate::host_version() {
+    if let Some(version) = crate::engine_version() {
         body["iii_version"] = version.into();
     }
     let send = || http::send(client, reqwest::Method::POST, &url, Some(&body), auth);

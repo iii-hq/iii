@@ -136,9 +136,11 @@ fn carried_streams(bindings: Bindings, follow: bool) -> (Bindings, bool) {
 /// Returns `None` when this CLI has opted out of telemetry. The engine counts
 /// whatever name it receives, so marking it regardless would let an engine with
 /// telemetry enabled record commands from a CLI that opted out.
-fn cli_worker_metadata() -> Option<iii_sdk::iii::WorkerMetadata> {
+///
+/// `command` is the name the engine counts: `call`, or `observe`.
+pub(crate) fn cli_worker_metadata(command: &str) -> Option<iii_sdk::iii::WorkerMetadata> {
     (!crate::cli::telemetry::is_telemetry_disabled()).then(|| iii_sdk::iii::WorkerMetadata {
-        name: format!("{CLI_WORKER_NAME_PREFIX}call"),
+        name: format!("{CLI_WORKER_NAME_PREFIX}{command}"),
         ..Default::default()
     })
 }
@@ -154,7 +156,7 @@ pub async fn invoke(
     let iii = register_worker(
         &url,
         InitOptions {
-            metadata: cli_worker_metadata(),
+            metadata: cli_worker_metadata("call"),
             identity: CALL_IDENTITY,
             ..Default::default()
         },
@@ -639,7 +641,7 @@ mod tests {
     #[serial]
     fn cli_worker_metadata_marks_the_name_when_telemetry_is_enabled() {
         as_developer_machine("true", || {
-            let metadata = cli_worker_metadata().expect("metadata when enabled");
+            let metadata = cli_worker_metadata("call").expect("metadata when enabled");
             assert_eq!(metadata.name, "iii-cli:call");
         });
     }
@@ -650,7 +652,7 @@ mod tests {
         // The engine counts whatever name it receives, so an opted-out CLI must
         // not mark itself even when the target engine has telemetry enabled.
         as_developer_machine("false", || {
-            assert!(cli_worker_metadata().is_none());
+            assert!(cli_worker_metadata("call").is_none());
         });
     }
 }
