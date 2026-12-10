@@ -64,25 +64,29 @@ pub fn check_target(target: &str) -> Result<(), CliError> {
 pub fn detect(dir: &Path) -> Result<Option<Lang>, CliError> {
     let has = |file: &str| dir.join(file).is_file();
     let own = dir.join("iii.worker.yaml");
-    let mut bin = None;
-    let has_manifest = own.is_file();
-    if has_manifest {
+    let (mut deploy, mut bin) = (None, None);
+    if own.is_file() {
         let text = std::fs::read_to_string(&own)
             .map_err(|e| CliError::failed(format!("cannot read {}: {e}", own.display())))?;
         // A manifest that is not YAML is reported by the bundle path.
         let doc: Value = serde_yaml::from_str(&text).unwrap_or(Value::Null);
-        if doc.get("deploy").and_then(Value::as_str) != Some("binary") {
+        deploy = doc.get("deploy").and_then(Value::as_str).map(String::from);
+        bin = doc.get("bin").and_then(Value::as_str).map(String::from);
+    }
+    // A manifest without `deploy:` leaves it to the files beside it.
+    match deploy.as_deref() {
+        Some("binary") => {}
+        Some(_) => return Ok(None),
+        None if has("package.json") || has("pyproject.toml") || has("requirements.txt") => {
             return Ok(None);
         }
-        bin = doc.get("bin").and_then(Value::as_str).map(String::from);
-    } else if has("package.json") || has("pyproject.toml") || has("requirements.txt") {
-        return Ok(None);
+        None => {}
     }
     if has("Cargo.toml") {
         Ok(Some(Lang::Rust { bin }))
     } else if has("go.mod") {
         Ok(Some(Lang::Go))
-    } else if has_manifest {
+    } else if deploy.is_some() {
         Err(CliError::usage(
             "iii.worker.yaml says `deploy: binary`, but there is no Cargo.toml or go.mod beside it",
         ))
@@ -416,6 +420,19 @@ mod tests {
         let d = |files: &[(&str, &str)]| detect(project(files).path()).unwrap();
         assert_eq!(d(&[("Cargo.toml", "")]), rust(None));
         assert_eq!(d(&[("go.mod", "")]), Some(Lang::Go));
+        // A manifest without `deploy:` leaves it to the files beside it.
+        assert_eq!(
+            d(&[("iii.worker.yaml", "name: w\n"), ("Cargo.toml", "")]),
+            rust(None)
+        );
+        assert_eq!(
+            d(&[
+                ("iii.worker.yaml", "name: w\n"),
+                ("package.json", "{}"),
+                ("Cargo.toml", "")
+            ]),
+            None
+        );
         // package.json and python files keep their bundle, even beside a Cargo.toml.
         assert_eq!(d(&[("package.json", "{}"), ("Cargo.toml", "")]), None);
         assert_eq!(d(&[("requirements.txt", ""), ("go.mod", "")]), None);
