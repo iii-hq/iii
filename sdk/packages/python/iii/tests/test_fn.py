@@ -5,12 +5,15 @@ from __future__ import annotations
 import functools
 import json
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from observe_fake_engine import FakeEngine, answers, invoke, wait_until
+from observe_fake_engine import FakeEngine, answers, invoke, loop_barrier, settle, wait_until
 from pydantic import BaseModel
 
 import iii._fn as fn_module
@@ -727,3 +730,63 @@ def test_a_partial_keeps_its_signature_its_metadata_and_its_hints(
     assert frame["response_format"]["title"] == "Count"
     answer = _answer(engine, "orders::scaled", {"value": 20}, "inv-1", metadata={"tenant": "a"})
     assert answer["result"] == {"value": 41}
+
+
+@contextmanager
+def _loop_held(client: III) -> Iterator[None]:
+    """The client's SDK loop runs nothing until the block ends."""
+    gate = threading.Event()
+    client._loop.call_soon_threadsafe(gate.wait)
+    try:
+        yield
+    finally:
+        gate.set()
+
+
+def _about(engine: FakeEngine, function_id: str, connection: int | None = None) -> list[str]:
+    return [
+        f["type"]
+        for f in engine.frames(connection)
+        if f.get("type") in ("registerfunction", "unregisterfunction") and f.get("id") == function_id
+    ]
+
+
+def test_a_retry_after_a_roll_back_stays_registered(
+    connect: Callable[..., III], engine_factory: Callable[..., FakeEngine]
+) -> None:
+    a_engine, b_engine = engine_factory(), engine_factory()
+    a, b = connect(a_engine), connect(b_engine)
+    taken = b.register_function("orders::create", lambda data: data)
+
+    def create(data: Any) -> Any:
+        return data
+
+    # A sends nothing until the roll-back and the retry are both made.
+    with _loop_held(a):
+        with pytest.raises(ValueError, match="already registered"):
+            fn(create, function_id="orders::create")
+        taken.unregister()
+        fn(create, function_id="orders::create")
+    settle(a, a_engine)
+    assert _about(a_engine, "orders::create")[-1] == "registerfunction"
+    assert "orders::create" in a._functions
+
+
+def test_a_withdrawal_on_a_closed_connection_does_not_remove_a_later_registration(
+    connect: Callable[..., III], engine: FakeEngine
+) -> None:
+    client = connect(engine)
+    old = client.register_function("orders::create", lambda data: data)
+    _registered(engine, "orders::create")
+    socket = client._ws
+    with _loop_held(client):
+        old.unregister()
+        # The connection closes after the withdrawal was asked for, before it goes out.
+        client._ws = SimpleNamespace(state=SimpleNamespace(name="CLOSED"))  # type: ignore[assignment]
+        client.register_function("orders::create", lambda data: data)
+    loop_barrier(client)
+    client._ws = socket
+    engine.drop()
+    engine.wait_for(lambda: len(engine.connections) == 2 and _about(engine, "orders::create", 1), what="the replay")
+    settle(client, engine)
+    assert _about(engine, "orders::create", 1) == ["registerfunction"]

@@ -1253,12 +1253,6 @@ class III:
             self._queue.pop(0)
         self._queue.append(data)
 
-    def _send_if_connected(self, msg: Any) -> None:
-        self._prepare_json(msg)
-        if not (self._ws and self._ws.state.name == "OPEN"):
-            return
-        self._schedule_on_loop(self._send(msg))
-
     @staticmethod
     def _log_task_exception(task: asyncio.Task[Any]) -> None:
         if task.cancelled():
@@ -1538,19 +1532,32 @@ class III:
         an engine with ``observe.v2`` (decision 18)."""
         return data.needs_v2 or function_id in self._match_hooks or function_id in self._deliver_hooks
 
-    def _schedule_registration(self, function_id: str) -> None:
+    def _schedule_registration(self, function_id: str, data: RemoteFunctionData | None = None) -> None:
         try:
-            self._loop.call_soon_threadsafe(self._sync_registration, function_id)
+            self._loop.call_soon_threadsafe(self._sync_registration, function_id, data)
         except RuntimeError:
             pass  # shut down
 
-    def _sync_registration(self, function_id: str) -> None:
+    def _schedule_withdrawal(self, function_id: str) -> None:
+        try:
+            self._loop.call_soon_threadsafe(self._withdraw, function_id)
+        except RuntimeError:
+            pass  # shut down
+
+    def _withdraw(self, function_id: str) -> None:
+        """SDK loop: ``unregisterfunction`` on the open connection, in order with
+        the registrations scheduled before and after it. A closed connection
+        sends nothing: the next one replays only the functions still registered."""
+        self._send_frame(self._prepare_json(UnregisterFunctionMessage(id=function_id)))
+
+    def _sync_registration(self, function_id: str, data_of: RemoteFunctionData | None = None) -> None:
         """SDK loop: sends a function's ``registerfunction`` on the current
         connection when it may go, and keeps a function that needs
         ``observe.v2`` off an engine without it, released there (no local
-        dispatch, no observers)."""
+        dispatch, no observers). ``data_of``: the registration that scheduled
+        it; a later one of the same id has its own."""
         data = self._functions.get(function_id)
-        if data is None or not self._is_open():
+        if data is None or (data_of is not None and data is not data_of) or not self._is_open():
             return  # replayed on the next connection
         state = cast(FunctionObservers, data.observe)
         epoch = self._connection_epoch
@@ -2648,7 +2655,7 @@ class III:
             )
         # Stored before it is sent: the engine's `functionregistered` must find it.
         self._functions[func.id] = data
-        self._schedule_registration(func.id)
+        self._schedule_registration(func.id, data)
 
         if (
             self._has_observer_hooks(function_id)
@@ -2662,7 +2669,7 @@ class III:
         def unregister() -> None:
             if self._functions.get(func_id) is data:
                 del self._functions[func_id]
-            self._send_if_connected(UnregisterFunctionMessage(id=func_id))
+            self._schedule_withdrawal(func_id)
             observe_state.dispose()
 
         return FunctionRef(self, func_id, unregister)
