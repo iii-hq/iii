@@ -356,8 +356,8 @@ impl Lang {
 /// fields are read in order, as the object is built: the last one that can
 /// set the key gives the id. The options can hold the key when they are not a
 /// literal, or when a field spreads another value (`{ ...base }`), has a
-/// computed key (`[k]: v`), or is a method or an accessor of the key: then
-/// the id is not known, as with no name.
+/// computed key (`[k]: v`) or an escape in its key, or is a method or an
+/// accessor of the key: then the id is not known, as with no name.
 fn fn_id<'a>(options: Option<N<'a>>, key: &str, name: Option<String>) -> Id<'a> {
     let inferred = || name.clone().map_or(Id::Unknown, Id::Inferred);
     let Some(options) = options else {
@@ -370,29 +370,43 @@ fn fn_id<'a>(options: Option<N<'a>>, key: &str, name: Option<String>) -> Id<'a> 
         Some(body) if object.kind() == "composite_literal" => body.named(),
         _ => object.named(),
     };
+    // A key names `key`, or another key; None when the scan cannot tell: a
+    // computed key, an escape in the name.
+    let names_key = |name: N| {
+        let written = name.text();
+        let unknown = name.kind() == "computed_property_name" || written.contains('\\');
+        (!unknown).then(|| strip_chars(&written, &['\'', '"']) == key)
+    };
     let mut id = None;
     for field in fields {
         match field.kind() {
             "spread_element" => id = Some(Id::Unknown),
             // `{ function_id }`: the value of the name `function_id`.
-            "shorthand_property_identifier" if field.text() == key => {
-                id = Some(Id::Written(field));
+            "shorthand_property_identifier" => match names_key(field) {
+                Some(true) => id = Some(Id::Written(field)),
+                Some(false) => {}
+                None => id = Some(Id::Unknown),
+            },
+            // A method or an accessor named `function_id` computes its value.
+            "method_definition" if field.field("name").and_then(names_key) != Some(false) => {
+                id = Some(Id::Unknown);
             }
-            "method_definition" if text(field.field("name")) == key => id = Some(Id::Unknown),
             "pair" | "keyed_element" => {
                 let parts = field.named_without(&["comment"]);
                 let [name, value] = parts[..] else {
                     continue;
                 };
-                if name.kind() == "computed_property_name" {
-                    id = Some(Id::Unknown);
-                } else if strip_chars(&name.text(), &['\'', '"']) == key {
-                    // Go `FunctionID: "x"` is a literal element around the value.
-                    let value = match value.named().first() {
-                        Some(&inner) if value.kind() == "literal_element" => inner,
-                        _ => value,
-                    };
-                    id = Some(Id::Written(value));
+                match names_key(name) {
+                    Some(true) => {
+                        // Go `FunctionID: "x"` is a literal element around the value.
+                        let value = match value.named().first() {
+                            Some(&inner) if value.kind() == "literal_element" => inner,
+                            _ => value,
+                        };
+                        id = Some(Id::Written(value));
+                    }
+                    Some(false) => {}
+                    None => id = Some(Id::Unknown),
                 }
             }
             _ => {}

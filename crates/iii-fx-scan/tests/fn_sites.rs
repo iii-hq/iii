@@ -816,3 +816,21 @@ fn typescript_switch_cases_and_var_in_blocks() {
     let found = scan_worker(&folder, None, Some("w")).expect("the scan");
     assert_eq!(ids(&found), ["w::cased", "w::inBlock"]);
 }
+
+const TYPESCRIPT_METHODS: &str = r#"import { fn } from 'iii-sdk'
+fn(async function a(p) { return p }, { function_id: 'w::first', get 'function_id'() { return 'w::second' } })
+fn(async function b(p) { return p }, { function_id: 'w::one', [key]() { return 'w::two' } })
+fn(async function c(p) { return p }, { function_id: 'w::three', 'function_id': 'w::four' })
+fn(async function d(p) { return p }, { function_id: 'w::kept', get other() { return 1 } })
+fn(async function e(p) { return p }, { function_id: 'w::five', 'function\u005fid': 'w::six' })
+fn(async function f(p) { return p }, { function_id: 'w::seven', function\u005fid: 'w::eight' })
+"#;
+
+/// A method or an accessor with a quoted or computed name, or a key with an
+/// escape, can set `function_id`: the id is not known. A quoted key is the key.
+#[test]
+fn quoted_and_computed_names_in_the_options() {
+    let folder = worker("typescript-methods", &[("worker.ts", TYPESCRIPT_METHODS)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(ids(&found), ["w::four", "w::kept"]);
+}
