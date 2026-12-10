@@ -48,7 +48,10 @@ runs as they were:
 - `observed.json`: `source` with the files of the source rule (the code, the
   manifests, the worker's lockfile, the Rust path crates), from the same
   commits; `"build": {}` (no worker has a `build` block); for `state`,
-  `hosted`: `configuration::get` and `engine::workers::list`.
+  `hosted`: `configuration::get` and `engine::workers::list`. Later, the
+  `source` of `state` got `../crates/config-client/src/initialization.rs`,
+  its `#[path]` module, with the hash of that file in the golden file of
+  `workers`.
 - `interface.json`: written by the replay. Against the demo's file: `by` became
   `from` (the owner of the item and its grade), the `call` items of a called
   function are there too, a call to an engine function has no `from` item, and
