@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import sys
 from collections.abc import Callable
@@ -710,3 +711,19 @@ def test_a_callable_object_with_an_untyped_input_keeps_its_response_schema(
     assert "request_format" not in frame
     # The payload reaches the object as it is.
     assert _answer(engine, "orders::untyped", {"value": 21}, "inv-1")["result"] == {"value": 42}
+
+
+def _scaled(data: Count, metadata: Any = None, *, scale: int = 1) -> Count:
+    return Count(value=data.value * scale + len(metadata or {}))
+
+
+def test_a_partial_keeps_its_signature_its_metadata_and_its_hints(
+    connect: Callable[..., III], engine: FakeEngine
+) -> None:
+    fn(functools.partial(_scaled, scale=2), function_id="orders::scaled")
+    connect(engine)
+    frame = _registered(engine, "orders::scaled")
+    assert frame["request_format"]["title"] == "Count"
+    assert frame["response_format"]["title"] == "Count"
+    answer = _answer(engine, "orders::scaled", {"value": 20}, "inv-1", metadata={"tenant": "a"})
+    assert answer["result"] == {"value": 41}

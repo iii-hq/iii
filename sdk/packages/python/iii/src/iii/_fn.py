@@ -78,26 +78,38 @@ def _is_model(hint: Any) -> bool:
         return False
 
 
+def _hints_owner(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """The function whose annotations and globals describe ``handler``: the
+    function of a ``functools.partial``, the bound ``__call__`` of a callable
+    object."""
+    while isinstance(handler, functools.partial):
+        handler = handler.func
+    call: Callable[..., Any] | None = getattr(handler, "__call__", None)
+    return handler if inspect.isroutine(handler) or call is None else call
+
+
 def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
     """The handler, given the payload as the model of its first parameter.
 
     The model is resolved at the first call, so a model defined after the
-    handler counts. The wrapper keeps the signature and the hints of the
-    handler (of its ``__call__`` for a callable object, also when its input
-    has no annotation), so the schemas and the ``metadata`` argument stay as
-    they are.
+    handler counts. The wrapper has the signature of the handler (so the
+    ``metadata`` argument stays as it is) and the hints of its function (for
+    the schemas), also when its input has no annotation.
     """
-    # A callable object: the hints of its bound `__call__`; the object is what runs.
-    call: Callable[..., Any] | None = getattr(handler, "__call__", None)
-    target = handler if inspect.isroutine(handler) or call is None else call
+    owner = _hints_owner(handler)
     try:
-        first = next(iter(inspect.signature(target).parameters.values()), None)
+        signature = inspect.signature(handler)
     except (TypeError, ValueError):
         return handler
+    first = next(iter(signature.parameters.values()), None)
     hint: _Annotation | None = None
-    if first is not None and first.annotation is not inspect.Parameter.empty:
-        hint = _Annotation(target, first.name, first.annotation)
-    elif target is handler:
+    if (
+        first is not None
+        and first.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        and first.annotation is not inspect.Parameter.empty
+    ):
+        hint = _Annotation(owner, first.name, first.annotation)
+    elif owner is handler:
         return handler  # nothing to convert, and its own hints are readable
     #: The model once resolved (``None``: not a model); empty until then.
     resolved: list[type[BaseModel] | None] = []
@@ -114,19 +126,23 @@ def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
         model = resolved[0]
         return data if model is None or isinstance(data, model) else model.model_validate(data)
 
+    wrapper: Callable[..., Any]
     if is_async_callable(handler):
 
-        @functools.wraps(target)
         async def typed_async(data: Any, *args: Any, **kwargs: Any) -> Any:
             return await handler(payload(data), *args, **kwargs)
 
-        return typed_async
+        wrapper = typed_async
+    else:
 
-    @functools.wraps(target)
-    def typed(data: Any, *args: Any, **kwargs: Any) -> Any:
-        return handler(payload(data), *args, **kwargs)
+        def typed(data: Any, *args: Any, **kwargs: Any) -> Any:
+            return handler(payload(data), *args, **kwargs)
 
-    return typed
+        wrapper = typed
+    functools.update_wrapper(wrapper, owner)
+    # `inspect.signature` reads this before `__wrapped__`: the handler's own.
+    setattr(wrapper, "__signature__", signature)
+    return wrapper
 
 
 #: The definitions of the process, in the order they were made.
