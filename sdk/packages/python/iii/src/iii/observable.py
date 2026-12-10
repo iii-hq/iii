@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import inspect
 import json
 import logging
@@ -112,6 +113,9 @@ class ObserveHost(Protocol):
 
 
 def is_async_callable(fn: Callable[..., Any]) -> bool:
+    # A partial runs its callable: an async callable object in a partial is async too.
+    while isinstance(fn, functools.partial):
+        fn = fn.func
     return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))
 
 

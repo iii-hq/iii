@@ -793,3 +793,15 @@ def test_a_withdrawal_on_a_closed_connection_does_not_remove_a_later_registratio
     engine.wait_for(lambda: len(engine.connections) == 2 and _about(engine, "orders::create", 1), what="the replay")
     settle(client, engine)
     assert _about(engine, "orders::create", 1) == ["registerfunction"]
+
+
+class AsyncScaled:
+    async def __call__(self, data: Count, *, scale: int = 1) -> Count:
+        return Count(value=data.value * scale)
+
+
+def test_a_partial_of_an_async_callable_object_runs_as_async(connect: Callable[..., III], engine: FakeEngine) -> None:
+    fn(functools.partial(AsyncScaled(), scale=2), function_id="orders::scaled")
+    connect(engine)
+    _registered(engine, "orders::scaled")
+    assert _answer(engine, "orders::scaled", {"value": 21}, "inv-1")["result"] == {"value": 42}
