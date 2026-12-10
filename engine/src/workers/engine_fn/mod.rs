@@ -433,11 +433,21 @@ pub struct RegisterWorkerInput {
     #[serde(default, deserialize_with = "crate::protocol::deserialize_features")]
     pub features: Vec<String>,
     /// iii fx: `{ "ceiling": <grade> }`, which compose gives a worker that it
-    /// starts (env `III_FX`). Absent: no ceiling. A value that the engine
-    /// cannot read refuses the registration (`INVALID_FX`).
-    #[serde(default)]
+    /// starts (env `III_FX`). Absent: no ceiling. Any other value, `null`
+    /// too, that the engine cannot read refuses the registration
+    /// (`INVALID_FX`).
+    #[serde(default, deserialize_with = "present_value")]
     #[schemars(with = "Option<crate::fx::WorkerFx>")]
     pub fx: Option<Value>,
+}
+
+/// A key that is there, `null` too, is `Some`; an absent key is `None`
+/// (`#[serde(default)]`).
+fn present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 // ── Worker ──────────────────────────────────────────────────────────────
@@ -1538,29 +1548,12 @@ impl EngineFunctionsWorker {
         let mut input = input;
         let worker_id = input.worker_id.clone();
 
-        // Refused rather than read as absent. This is the namespace the whole
-        // connection inherits -- its lease, its functions, and everything it
-        // calls or binds afterwards -- so getting it wrong here is not a local
-        // mistake.
-        if crate::protocol::is_blank_namespace(&input.namespace) {
-            return FunctionResult::Failure(ErrorBody {
-                code: crate::protocol::INVALID_NAMESPACE.into(),
-                message: format!(
-                    "namespace is empty: worker '{}' declared {:?}. Give it a name, or omit \
-                     the field to register in '{}'.",
-                    input.name.as_deref().unwrap_or("<unnamed>"),
-                    input.namespace.as_deref().unwrap_or_default(),
-                    crate::protocol::DEFAULT_NAMESPACE
-                ),
-                stacktrace: None,
-            });
-        }
-
-        // Refused before anything is stored, and the connection is closed: a
-        // worker that compose meant to cap must not serve without its ceiling.
-        // The SDK sends this call as void, so it never sees the failure; left
-        // open, its held registrations would drain into `default` at the end
-        // of the grace period, with no ceiling.
+        // Checked first (a blank namespace must not hide a bad `fx`), before
+        // anything is stored, and the connection is closed: a worker that
+        // compose meant to cap must not serve without its ceiling. The SDK
+        // sends this call as void, so it never sees the failure; left open,
+        // its held registrations would drain into `default` at the end of the
+        // grace period, with no ceiling.
         if let Some(Err(reason)) = input.fx.as_ref().map(crate::fx::WorkerFx::parse) {
             let name = input.name.as_deref().unwrap_or("<unnamed>");
             tracing::warn!(%worker_id, worker = %name, %reason, "fx: bad `fx`; registration refused, connection closed");
@@ -1578,6 +1571,24 @@ impl EngineFunctionsWorker {
                      {{\"ceiling\": <grade>}} with a grade of unknown, self-declared, declared \
                      or confirmed, or omit the field.",
                     input.fx.as_ref().map(Value::to_string).unwrap_or_default(),
+                ),
+                stacktrace: None,
+            });
+        }
+
+        // Refused rather than read as absent. This is the namespace the whole
+        // connection inherits -- its lease, its functions, and everything it
+        // calls or binds afterwards -- so getting it wrong here is not a local
+        // mistake.
+        if crate::protocol::is_blank_namespace(&input.namespace) {
+            return FunctionResult::Failure(ErrorBody {
+                code: crate::protocol::INVALID_NAMESPACE.into(),
+                message: format!(
+                    "namespace is empty: worker '{}' declared {:?}. Give it a name, or omit \
+                     the field to register in '{}'.",
+                    input.name.as_deref().unwrap_or("<unnamed>"),
+                    input.namespace.as_deref().unwrap_or_default(),
+                    crate::protocol::DEFAULT_NAMESPACE
                 ),
                 stacktrace: None,
             });
@@ -1869,6 +1880,20 @@ mod tests {
         assert!(input.os.is_none());
         assert!(input.telemetry.is_none());
         assert!(input.fx.is_none(), "no `fx`: the worker has no ceiling");
+    }
+
+    /// An omitted `fx` is no ceiling; `"fx": null` is kept, so that the
+    /// engine refuses it as a bad value.
+    #[test]
+    fn register_worker_input_keeps_a_null_fx_apart_from_no_fx() {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let omitted: RegisterWorkerInput =
+            serde_json::from_value(serde_json::json!({ "_caller_worker_id": id })).unwrap();
+        assert_eq!(omitted.fx, None);
+        let null: RegisterWorkerInput =
+            serde_json::from_value(serde_json::json!({ "_caller_worker_id": id, "fx": null }))
+                .unwrap();
+        assert_eq!(null.fx, Some(Value::Null));
     }
 
     #[test]
@@ -3360,14 +3385,18 @@ mod tests {
 
     /// An `fx` that the engine cannot read refuses the registration: the
     /// worker gets no name and no ceiling, and its connection closes, so the
-    /// functions that it sent ahead never register without the ceiling.
-    #[tokio::test]
+    /// functions that it sent ahead never register without the ceiling, even
+    /// after the grace period. `"fx": null` is a bad value, not an absent
+    /// one, and a blank namespace does not hide a bad `fx`.
+    #[tokio::test(start_paused = true)]
     async fn register_worker_refuses_a_bad_fx() {
-        for fx in [
-            serde_json::json!("confirmed"),
-            serde_json::json!({}),
-            serde_json::json!({ "ceiling": "enforced" }),
-            serde_json::json!({ "ceiling": "confirmed", "tiers": [] }),
+        for frame in [
+            serde_json::json!({ "fx": "confirmed" }),
+            serde_json::json!({ "fx": {} }),
+            serde_json::json!({ "fx": { "ceiling": "enforced" } }),
+            serde_json::json!({ "fx": { "ceiling": "confirmed", "tiers": [] } }),
+            serde_json::json!({ "fx": null }),
+            serde_json::json!({ "namespace": "", "fx": {} }),
         ] {
             let (engine, module) = setup_engine_and_module();
             let (tx, _rx) = tokio::sync::mpsc::channel(8);
@@ -3381,29 +3410,38 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let mut input = register_worker_input_with_namespace(&worker.id.to_string(), None);
-            input.name = Some("notes".to_string());
-            input.fx = Some(fx.clone());
+            let mut payload = frame.clone();
+            payload["_caller_worker_id"] = worker.id.to_string().into();
+            payload["name"] = "notes".into();
+            let input: RegisterWorkerInput = serde_json::from_value(payload).unwrap();
 
             match module.register_worker(input).await {
                 FunctionResult::Failure(error) => {
-                    assert_eq!(error.code, "INVALID_FX", "{fx}");
-                    assert!(error.message.contains("notes"), "{fx}: {}", error.message);
+                    assert_eq!(error.code, "INVALID_FX", "{frame}");
+                    assert!(
+                        error.message.contains("notes"),
+                        "{frame}: {}",
+                        error.message
+                    );
                 }
-                _ => panic!("{fx}: expected a failure"),
+                _ => panic!("{frame}: expected a failure"),
             }
             tokio::time::timeout(std::time::Duration::from_secs(1), worker.evict.notified())
                 .await
                 .expect("connection closed");
+            tokio::time::sleep(
+                crate::engine::REGISTRATION_NAMESPACE_GRACE + std::time::Duration::from_secs(1),
+            )
+            .await;
             let stored = engine.worker_registry.get_worker(&worker.id).unwrap();
-            assert!(stored.name.is_none(), "{fx}");
-            assert!(stored.fx.is_none(), "{fx}");
+            assert!(stored.name.is_none(), "{frame}");
+            assert!(stored.fx.is_none(), "{frame}");
             assert!(
                 engine
                     .functions
                     .get(crate::protocol::DEFAULT_NAMESPACE, "notes::save")
                     .is_none(),
-                "{fx}: the held function is not registered"
+                "{frame}: the held function is not registered"
             );
         }
     }
