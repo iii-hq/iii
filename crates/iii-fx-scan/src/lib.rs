@@ -80,6 +80,7 @@
 //!
 //! ```text
 //! TypeScript  iii.registerFunction('orders::get', async (p: GetOrder): Promise<Order | null> => ..)
+//! TypeScript  fn(async function get(p: GetOrder): Promise<Order | null> {..})
 //! ```
 //!
 //! This crate is a port of the reference scanner `scan.py` of the effects

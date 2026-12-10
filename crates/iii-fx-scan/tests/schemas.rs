@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use iii_fx_scan::{Derived, Schemas, scan};
+use iii_fx_scan::{Derived, Schemas, scan_worker};
 use serde_json::{Value, json};
 
 /// The schemas of a new worker folder with these files. The folder is gone
@@ -22,7 +22,10 @@ fn schemas(files: &[(&str, &str)]) -> BTreeMap<String, Schemas> {
         fs::create_dir_all(path.parent().expect("a parent")).expect("make the folder");
         fs::write(path, text).expect("write the file");
     }
-    scan(folder.path(), None).expect("the scan").schemas
+    // The worker name gives the id of an `fn` definition with no `function_id`.
+    scan_worker(folder.path(), None, Some("w"))
+        .expect("the scan")
+        .schemas
 }
 
 /// The schemas of `w::f`, a handler after `types` (one line of types: the handler is on line 2).
@@ -1212,4 +1215,92 @@ fn an_alias_with_no_value_is_absent_each_time() {
             "type": "object"
         })
     );
+}
+
+#[test]
+fn an_fn_definition_is_a_site() {
+    let code = "import { fn } from 'iii-sdk'\n\
+                import * as sdk from 'iii-sdk'\n\
+                fn(async function a(p: string): Promise<number> { return 1 })\n\
+                fn(b)\n\
+                function b(p: number): string { return '' }\n\
+                const c = async (p: boolean): Promise<null> => null\n\
+                fn(c, { description: 'c' })\n\
+                sdk.fn(async (p: 'd') => p, { function_id: 'w::d' })\n\
+                // No `function_id`, no name: the scan does not know the id.\n\
+                fn(async (p: string): Promise<string> => p)\n";
+    let found = schemas(&[("worker.ts", code)]);
+    let pair = |id: &str| {
+        let schemas = found.get(id).cloned().unwrap_or_default();
+        (
+            schema(schemas.request),
+            schemas.response.map(|r| schema(Some(r))),
+        )
+    };
+    assert_eq!(
+        found.keys().collect::<Vec<_>>(),
+        ["w::a", "w::b", "w::c", "w::d"]
+    );
+    assert_eq!(
+        pair("w::a"),
+        (
+            json!({ "type": "string" }),
+            Some(json!({ "type": "number" }))
+        )
+    );
+    assert_eq!(
+        pair("w::b"),
+        (
+            json!({ "type": "number" }),
+            Some(json!({ "type": "string" }))
+        )
+    );
+    assert_eq!(
+        pair("w::c"),
+        (
+            json!({ "type": "boolean" }),
+            Some(json!({ "type": "null" }))
+        )
+    );
+    assert_eq!(pair("w::d"), (json!({ "const": "d" }), None));
+}
+
+#[test]
+fn a_function_of_another_language_has_no_schema() {
+    let go = "package main\n\
+              \n\
+              import (\n\
+              \t\"context\"\n\
+              \n\
+              \tiii \"github.com/iii-hq/iii/sdk/packages/go/iii\"\n\
+              )\n\
+              \n\
+              type Order struct{ ID string }\n\
+              \n\
+              func create(ctx context.Context, p Order) (Order, error) { return p, nil }\n\
+              \n\
+              func main() {\n\
+              \tiii.Fn(create)\n\
+              \tiii.Fn(func(ctx context.Context, p Order) (Order, error) { return p, nil }, iii.RegisterFunctionOptions{FunctionID: \"w::other\"})\n\
+              }\n";
+    let python = "from iii import fn\n\
+                  \n\
+                  class Order:\n\
+                  \x20   id: str\n\
+                  \n\
+                  @fn\n\
+                  def save(p: Order) -> Order:\n\
+                  \x20   return p\n";
+    let rust = "#[iii_sdk::function]\n\
+                async fn keep(input: String) -> Result<String, Error> { Ok(input) }\n";
+    for files in [
+        vec![("main.go", go), ("go.mod", "module w\n\ngo 1.24\n")],
+        vec![("worker.py", python)],
+        vec![
+            ("src/main.rs", rust),
+            ("Cargo.toml", "[package]\nname = \"w\"\n"),
+        ],
+    ] {
+        assert_eq!(schemas(&files), BTreeMap::new(), "{:?}", files[0].0);
+    }
 }

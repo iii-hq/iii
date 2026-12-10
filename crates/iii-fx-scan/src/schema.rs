@@ -158,11 +158,17 @@ fn bare(node: N) -> N {
     )
 }
 
-/// The function of a handler expression: `async (p: In) => ..`, `function f() {}`.
+/// The function of a handler expression: `async (p: In) => ..`, `function f() {}`,
+/// or the declaration that the handler of an `fn` definition names.
 fn function_of(node: N) -> Option<N> {
     let node = bare(node);
-    node.is(&["arrow_function", "function_expression", "function"])
-        .then_some(node)
+    node.is(&[
+        "arrow_function",
+        "function_expression",
+        "function",
+        "function_declaration",
+    ])
+    .then_some(node)
 }
 
 /// A decimal number literal, with a fraction and an exponent: not `0x10`, `0o7`, `0b1`, `10n`.

@@ -353,11 +353,16 @@ pub(crate) fn scan(
                     .push((file, handler));
                 // The id of a constant with two values can be the other one: no schemas.
                 // A fixed text has its quotes: it is not the name of a constant.
-                if let Id::Written(expression) = id_of {
-                    let written = text(s.langs[file].unwrap(Some(expression)));
-                    if !ambiguous.contains(last_part(last_part(&written, "::"), ".")) {
-                        sites.push((id, file, handler));
+                let ambiguous_id = match id_of {
+                    Id::Written(expression) => {
+                        let written = text(s.langs[file].unwrap(Some(expression)));
+                        ambiguous.contains(last_part(last_part(&written, "::"), "."))
                     }
+                    _ => false,
+                };
+                // A registration or an `fn` definition: TypeScript types give the schemas.
+                if !ambiguous_id {
+                    sites.push((id, file, handler));
                 }
             } else if let Id::Written(expression) = id_of {
                 // A registration helper: the id and the handler come from its callers.

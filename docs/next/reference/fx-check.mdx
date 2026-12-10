@@ -243,6 +243,9 @@ an item.
   function) in a scope around the call or in a relative import. The first such call of an id with a
   type counts. A constant that the worker declares with two values gives no schema: the scan keeps
   one of its values.
+- An `fn` definition is the same as a call: its handler is the function that the scan finds for it
+  (see [The functions of the source](#the-functions-of-the-source)), and its id is `function_id` or
+  the inferred id. An `fn` definition whose id the scan does not know gives no schema, and no ERROR.
 - The first parameter is the first one after a `this` parameter.
 - A parameter or a result with no type, `void`, or `undefined` gives `null`, with no warning.
 - The worker under test reads no `interface.json` during the check (see

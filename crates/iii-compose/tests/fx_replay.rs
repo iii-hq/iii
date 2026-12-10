@@ -266,6 +266,50 @@ fn typescript_types_give_the_schemas_that_the_run_did_not_register() {
     assert_eq!(price.get("request"), Some(&registered));
 }
 
+/// The `fn` form of the same functions, `typed/fn` of the worker `orders`:
+/// each id is the name of the handler, or the `function_id` of an arrow. The
+/// check writes the same `typed/interface.json` as for the registration form.
+/// An arrow with no `function_id` has an id that the scan does not know: no
+/// schema, and no ERROR.
+#[test]
+fn typescript_types_of_fn_definitions_give_the_same_schemas() {
+    let fixture = Fixture::new("orders");
+    let mut observed: Observed = fixture.json("observed.json");
+    let registered: Json =
+        serde_json::from_str(r#"{"properties": {"qty": {"type": "integer"}}, "type": "object"}"#)
+            .expect("JSON");
+    let Some(Json::Object(price)) = observed.catalog.get_mut("orders::price") else {
+        panic!("orders::price is in the catalog");
+    };
+    price.insert("request_schema".into(), registered);
+    let mut plan = fixture.plan(&observed);
+    let typed = Fixture::new("typed");
+    let scan =
+        iii_fx_scan::scan_worker(&typed.folder.join("fn"), None, Some("orders")).expect("the scan");
+    assert_eq!(
+        scan.schemas.keys().collect::<Vec<_>>(),
+        [
+            "orders::create",
+            "orders::get",
+            "orders::price",
+            "orders::summary"
+        ]
+    );
+    plan.schemas = scan.schemas;
+    let mut driver = Replay::new(observed);
+    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+    assert_eq!(
+        checked.warnings,
+        ["worker.ts:28: orders::summary has no response schema: `Page<Order>` is a generic type"]
+    );
+    assert_eq!(
+        checked.interface_text(),
+        typed.text("interface.json").expect("interface.json"),
+        "typed/interface.json"
+    );
+}
+
 /// A step of another run is an error of the replay, not a wrong list.
 #[test]
 fn the_replay_refuses_a_step_of_another_run() {

@@ -89,6 +89,11 @@ that registered no schema in the run gets the schemas of its handler's types.
 `FX_TYPED_BLESS=1 cargo test -p iii-compose --test fx_replay` writes the file
 again.
 
+`typed/fn/` is the same functions in the `fn` form, for the worker `orders`:
+the scan gives the same schemas, and the replay writes the same
+`typed/interface.json`. Its last `fn`, an arrow with no `function_id`, has an
+id that the scan does not know: no schema, and no ERROR.
+
 ## `fx::generate`
 
 `tests/fx_generate.rs` makes a project of the six interfaces above (`http` as a
