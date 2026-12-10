@@ -270,11 +270,11 @@ an item.
 - Any other type gives no schema for that part and a warning: a generic type with parameters, a
   conditional, mapped, `typeof`, `keyof` or template literal type, an enum, a class, an interface
   with `extends`, an interface declared twice in one scope, an intersection that is not a brand, a
-  function type or a method, a computed key, a number key other than a decimal integer, a key type
-  other than `string`, a `Promise` inside a value, a type from a package or not found (also one with
-  the name `Promise`, `Record` or `Array`), a rest element, a generic handler, two types with one
-  name in one schema, and a type nested more than 64 levels. It is never an ERROR, and the grade of
-  the function does not change.
+  function type or a method, a computed key, a number key other than a safe decimal integer (up to
+  2^53 - 1), a key type other than `string`, a `Promise` inside a value, a type from a package or
+  not found (also one with the name `Promise`, `Record` or `Array`), a rest element, a generic
+  handler, two types with one name in one schema, and a type nested more than 64 levels. It is never
+  an ERROR, and the grade of the function does not change.
 
 ```text
 worker.ts:33: orders::summary has no response schema: `Page<Order>` is a generic type

@@ -1114,11 +1114,20 @@ fn a_number_key_is_its_javascript_name() {
             "type": "object"
         })
     );
-    for key in ["0x10", "1.5"] {
+    // The largest safe integer is a key; one past it is rounded by JavaScript.
+    assert_eq!(
+        schema(request("", "{ 9007199254740991: string }")),
+        json!({
+            "properties": { "9007199254740991": { "type": "string" } },
+            "required": ["9007199254740991"],
+            "type": "object"
+        })
+    );
+    for key in ["0x10", "1.5", "9007199254740992", "1000000000000000100"] {
         assert_eq!(
             warning(request("", &format!("{{ {key}: string }}"))),
             format!(
-                "worker.ts:2: w::f has no request schema: `{key}: string` is a number key other than a decimal integer"
+                "worker.ts:2: w::f has no request schema: `{key}: string` is a number key other than a safe decimal integer"
             )
         );
     }

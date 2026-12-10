@@ -167,6 +167,9 @@ fn function_of(node: N) -> Option<N> {
 
 /// A decimal number literal, with a fraction and an exponent: not `0x10`, `0o7`, `0b1`, `10n`.
 /// Its value is the one of JavaScript: the nearest double, an integer when it is one.
+/// The largest integer that a JavaScript number holds exactly.
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
 fn number(text: &str) -> Option<Number> {
     let value = text.replace('_', "").parse::<f64>().ok()?;
     // Below 2^63, an integer double is an exact `i64`.
@@ -810,13 +813,20 @@ impl<'m, 'a> Converter<'m, 'a> {
                     let name = match key.map(N::kind) {
                         Some("property_identifier") => text(key),
                         // `1_000` and `1e3` are the key "1000" in JavaScript.
+                        // Past 2^53 - 1 a double rounds the key, so the name
+                        // JavaScript prints is not the exact integer.
                         Some("number") => match number(&text(key)) {
-                            Some(n) if n.is_i64() => n.to_string(),
+                            Some(n)
+                                if n.as_i64()
+                                    .is_some_and(|v| v.unsigned_abs() <= MAX_SAFE_INTEGER) =>
+                            {
+                                n.to_string()
+                            }
                             _ => {
                                 return unread(
                                     file,
                                     member,
-                                    "a number key other than a decimal integer",
+                                    "a number key other than a safe decimal integer",
                                 );
                             }
                         },
