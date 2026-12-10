@@ -114,14 +114,32 @@ class _Hint:
         self.__wrapped__ = func
 
 
+def _class_names(func: Any) -> dict[str, Any] | None:
+    """For a bound method: the names of the class that defines it (a nested
+    model), as its annotations see them when they are not strings."""
+    try:
+        func = inspect.unwrap(func)  # a wrapper made with functools.wraps
+    except ValueError:
+        return None
+    bound = getattr(func, "__self__", None)
+    name = getattr(func, "__name__", None)
+    if bound is None or name is None:
+        return None
+    for cls in (bound if isinstance(bound, type) else type(bound)).__mro__:
+        if name in vars(cls):
+            return dict(vars(cls))
+    return None
+
+
 def resolve_hint(func: Any, name: str, annotation: Any) -> Any:
     """``annotation`` of ``func``, resolved on its own: another annotation of
-    ``func`` that does not resolve does not stop it.
+    ``func`` that does not resolve does not stop it. A method also sees the
+    names of its class.
 
     Raises:
         Exception: The annotation does not resolve (a ``NameError``, ...).
     """
-    return get_type_hints(_Hint(func, name, annotation))[name]
+    return get_type_hints(_Hint(func, name, annotation), localns=_class_names(func))[name]
 
 
 def extract_request_format(func: Any) -> dict[str, Any] | None:

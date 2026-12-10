@@ -829,3 +829,25 @@ def test_options_over_the_message_limit_fail_when_defined(monkeypatch: pytest.Mo
         fn(lambda data: data, function_id="orders::big", metadata={"text": "x" * 2048})
     assert error.value.code == "payload_too_large"
     assert _defined() == []
+
+
+class Nested:
+    class Input(BaseModel):
+        value: int
+
+    def __call__(self, data: Input) -> dict[str, int]:
+        return {"value": data.value * 2}
+
+
+class SubNested(Nested):
+    pass
+
+
+@pytest.mark.parametrize("handler", [Nested(), SubNested()], ids=["class", "subclass"])
+def test_a_callable_object_reads_a_model_nested_in_its_class(
+    handler: Nested, connect: Callable[..., III], engine: FakeEngine
+) -> None:
+    fn(handler, function_id="orders::nested")
+    connect(engine)
+    assert _registered(engine, "orders::nested")["request_format"]["title"] == "Input"
+    assert _answer(engine, "orders::nested", {"value": 21}, "inv-1")["result"] == {"value": 42}
