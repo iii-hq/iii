@@ -199,15 +199,35 @@ pub fn stale(library: &Library, target: &str, called: &BTreeSet<&str>) -> Vec<St
         .collect()
 }
 
-/// Where the VM of a worker has the library: the place that the worker
-/// folder `worker` has to `<base>/worker-clients` on the host (a folder or a
-/// link), from `/work`. `/work/..` is `/`, so a worker in `workers/<w>` or
-/// deeper has `/worker-clients`, and a worker in the compose folder
-/// `/work/worker-clients`. With no relative path (another drive): `/worker-clients`.
+/// The path from a worker folder to `<base>/worker-clients/<sub>`, as the
+/// worker refers to the library: by the name `worker-clients`, a folder or a
+/// link, not by the folder that a link goes to. `worker` and `base` are
+/// canonical. The install line of `fx::generate` and the place of the library
+/// in a VM of the check ([`guest_place`]) both come from it: the host, the Go
+/// build copy and the VM read the same path.
+pub fn library_path(worker: &Path, base: &Path, sub: &str) -> String {
+    let mut place = base.join(WORKER_CLIENTS_DIR);
+    if !sub.is_empty() {
+        place = place.join(sub);
+    }
+    relative(worker, &place)
+}
+
+/// Where the VM of a worker has the library: the [`library_path`] of the
+/// worker folder, from `/work` ([`guest_path`]). So a worker in
+/// `workers/<w>` or deeper has `/worker-clients`, and a worker in the compose
+/// folder `/work/worker-clients`. With no relative path (another drive):
+/// `/worker-clients`.
 pub fn guest_place(library: &Library, worker: &Path) -> String {
-    let path = relative(worker, &library.base.join(WORKER_CLIENTS_DIR));
-    if Path::new(&path).is_absolute() || Path::new(&path).has_root() {
-        return WORKER_CLIENTS_GUEST_PATH.to_string();
+    guest_path(&library_path(worker, &library.base, ""))
+        .unwrap_or_else(|| WORKER_CLIENTS_GUEST_PATH.to_string())
+}
+
+/// A path relative to the worker as a shell in the VM reads it from `/work`:
+/// `..` at `/` stays at `/`. None for a path with a root (another drive).
+pub fn guest_path(path: &str) -> Option<String> {
+    if Path::new(path).is_absolute() || Path::new(path).has_root() {
+        return None;
     }
     let mut parts: Vec<&str> = WORK.split('/').filter(|part| !part.is_empty()).collect();
     for part in path.split('/') {
@@ -219,7 +239,7 @@ pub fn guest_place(library: &Library, worker: &Path) -> String {
             name => parts.push(name),
         }
     }
-    format!("/{}", parts.join("/"))
+    Some(format!("/{}", parts.join("/")))
 }
 
 /// Whether a file of a worker folder is a file of the library: the VM gets

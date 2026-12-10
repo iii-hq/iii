@@ -258,6 +258,98 @@ fn each_target_names_the_install_of_its_workers() {
     );
 }
 
+/// `worker-clients` links to `shared/clients`, with a worker in the compose
+/// folder and one in `workers/other`. The library is written in the target of
+/// the link, and each install goes through the link: the VM of `fx::check`
+/// has the library there.
+#[cfg(unix)]
+#[test]
+fn a_linked_library_installs_through_its_link_in_each_target() {
+    use iii_compose::config::ComposeFile;
+    use iii_compose::fx::clients::{guest_path, guest_place, library_of};
+    let targets = [
+        ("javascript", "typescript", "npm install "),
+        ("rust", "rust", "cargo add --path "),
+        ("python", "python", "pip install -e "),
+        (
+            "go",
+            "go",
+            "go mod edit -require=worker-clients@v0.0.0 -replace=worker-clients=",
+        ),
+    ];
+    for (target, language, command) in targets {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let root = fs::canonicalize(dir.path()).expect("canonical");
+        fs::write(
+            root.join("worker-compose.yaml"),
+            "containers:\n  web:\n    worker: path://.\n  other:\n    worker: path://workers/other\n",
+        )
+        .expect("compose");
+        let workers = [(root.clone(), "web"), (root.join("workers/other"), "other")];
+        for (folder, name) in &workers {
+            fs::create_dir_all(folder).expect("folder");
+            fs::write(
+                folder.join("iii.worker.yaml"),
+                format!("name: {name}\nlanguage: {language}\n"),
+            )
+            .expect("manifest");
+            let id = format!("{name}::get");
+            fs::write(
+                folder.join("interface.json"),
+                serde_json::json!({ "functions": [{ "id": id }] }).to_string(),
+            )
+            .expect("interface");
+            match language {
+                "rust" => fs::write(folder.join("Cargo.toml"), cargo_toml(RUST_SDK)),
+                "go" => fs::write(folder.join("go.mod"), go_mod(GO_SDK)),
+                _ => Ok(()),
+            }
+            .expect("the SDK");
+        }
+        fs::create_dir_all(root.join("shared/clients")).expect("folder");
+        std::os::unix::fs::symlink("shared/clients", root.join("worker-clients")).expect("a link");
+
+        let result = run(&root, target, &["web", "other"]);
+        assert_eq!(result.library, root.join("shared/clients").join(target));
+        assert!(
+            fs::read_dir(&result.library).expect("written").count() > 0,
+            "{target}"
+        );
+        let mut installs = result.installs;
+        installs.sort_by(|a, b| a.worker.cmp(&b.worker));
+        let install = |worker: &str, folder: &str, path: &str| Install {
+            worker: worker.into(),
+            folder: folder.into(),
+            command: format!("{command}{path}"),
+        };
+        assert_eq!(
+            installs,
+            [
+                install(
+                    "other",
+                    "workers/other",
+                    &format!("../../worker-clients/{target}")
+                ),
+                install("web", ".", &format!("./worker-clients/{target}")),
+            ]
+        );
+
+        // From `/work`, each path is the place of the library in the VM.
+        let compose = ComposeFile::load(root.join("worker-compose.yaml")).expect("compose");
+        let library = library_of(&compose).expect("a library");
+        for (folder, name) in &workers {
+            let line = installs.iter().find(|install| install.worker == *name);
+            let path = line.expect("an install").command.rsplit(['=', ' ']).next();
+            let place = format!("{}/{target}", guest_place(&library, folder));
+            assert_eq!(
+                guest_path(path.expect("a path")),
+                Some(place),
+                "{target} {name}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_second_call_gives_the_same_bytes_in_each_target() {
     let root = project();
