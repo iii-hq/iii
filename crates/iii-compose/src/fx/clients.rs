@@ -18,8 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use iii_sandbox_contract::RESERVED_GUEST_PATHS;
 use sha2::{Digest, Sha256};
 
+use super::error::FxError;
 use super::generate::text::MARK;
 use super::json::{Json, Obj};
 use super::source::relative;
@@ -233,6 +235,66 @@ pub fn guest_alias(library: &Library, worker: &Path) -> Option<String> {
     let alias = guest_path(&relative(worker, &library.folder))?;
     let apart = !Path::new(&alias).starts_with(&place) && !Path::new(&place).starts_with(&alias);
     apart.then_some(alias)
+}
+
+/// The worker languages whose install is npm, as the JavaScript writer
+/// names them: npm saves the target of a link.
+const NPM_LANGUAGES: [&str; 2] = ["javascript", "typescript"];
+
+/// The second place of a linked library in the VM of an npm worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alias {
+    /// The place in the VM: a link there goes to the library.
+    pub place: String,
+    /// The folder that `worker-clients` links to, from the compose folder.
+    pub target: String,
+}
+
+impl Alias {
+    /// Why the VM of `worker` cannot have the alias (`why`), and what to do.
+    pub fn refused(&self, worker: &str, why: &str) -> FxError {
+        FxError::bad(format!(
+            "`worker-clients` links to `{}`. npm saves that folder in the `package.json` of `{worker}`, \
+             so its VM needs the library at {} too, but {why}. Make `worker-clients` a real folder, \
+             or link it to a folder whose place in the VM is free, as a folder in the compose folder.",
+            self.target, self.place
+        ))
+    }
+}
+
+/// The alias of the VM of a worker in `language` ([`guest_alias`]): only for
+/// npm. An error when its place is at or under a folder of the system
+/// ([`RESERVED_GUEST_PATHS`] of the sandbox contract): the check puts no link
+/// there, and finds it before it builds or starts a VM.
+pub fn alias_of(
+    library: &Library,
+    name: &str,
+    worker: &Path,
+    language: Option<&str>,
+) -> Result<Option<Alias>, FxError> {
+    if !language.is_some_and(|language| NPM_LANGUAGES.contains(&language)) {
+        return Ok(None);
+    }
+    let Some(place) = guest_alias(library, worker) else {
+        return Ok(None);
+    };
+    let alias = Alias {
+        place,
+        target: relative(&library.base, &library.folder),
+    };
+    let system = RESERVED_GUEST_PATHS
+        .iter()
+        .find(|system| Path::new(&alias.place).starts_with(system));
+    match system {
+        Some(system) if alias.place == *system => {
+            Err(alias.refused(name, &format!("{system} is a folder of the system")))
+        }
+        Some(system) => Err(alias.refused(
+            name,
+            &format!("{} is in {system}, a folder of the system", alias.place),
+        )),
+        None => Ok(Some(alias)),
+    }
 }
 
 /// A path relative to the worker as a shell in the VM reads it from `/work`:
@@ -591,6 +653,60 @@ mod tests {
             &library,
             &tree.path("worker-clients/javascript/state.js")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_worker_has_no_alias_in_a_folder_of_the_system() {
+        // `worker-clients -> lib`: from `workers/state`, the alias is `/lib`.
+        let tree = project();
+        fs::rename(tree.path("worker-clients"), tree.path("lib")).expect("move");
+        std::os::unix::fs::symlink("lib", tree.path("worker-clients")).expect("a link");
+        let library = library_of(&tree.compose()).expect("a library");
+        let alias = |worker: &str, language: &str| {
+            alias_of(&library, "web", &tree.path(worker), Some(language))
+        };
+        let error = alias("workers/state", "typescript").expect_err("a folder of the system");
+        assert_eq!(error.code(), "FX_BAD_REQUEST");
+        assert_eq!(
+            error.to_string(),
+            "`worker-clients` links to `lib`. npm saves that folder in the `package.json` of \
+             `web`, so its VM needs the library at /lib too, but /lib is a folder of the system. \
+             Make `worker-clients` a real folder, or link it to a folder whose place in the VM is \
+             free, as a folder in the compose folder."
+        );
+        // Under a folder of the system too.
+        fs::create_dir_all(tree.path("usr")).expect("mkdir");
+        fs::rename(tree.path("lib"), tree.path("usr/clients")).expect("move");
+        fs::remove_file(tree.path("worker-clients")).expect("rm");
+        std::os::unix::fs::symlink("usr/clients", tree.path("worker-clients")).expect("a link");
+        let library = library_of(&tree.compose()).expect("a library");
+        let error = alias_of(
+            &library,
+            "web",
+            &tree.path("workers/state"),
+            Some("javascript"),
+        )
+        .expect_err("in a folder of the system");
+        assert!(
+            error.to_string().contains(
+                "at /usr/clients too, but /usr/clients is in /usr, a folder of the system"
+            ),
+            "{error}"
+        );
+        // Not npm: no alias. A free place: the alias.
+        let free = |worker: &str, language: Option<&str>| {
+            alias_of(&library, "web", &tree.path(worker), language).expect("no error")
+        };
+        assert_eq!(free("workers/state", Some("python")), None);
+        assert_eq!(free("workers/state", None), None);
+        assert_eq!(
+            free(".", Some("typescript")),
+            Some(Alias {
+                place: "/work/usr/clients".into(),
+                target: "usr/clients".into(),
+            })
+        );
     }
 
     #[test]
