@@ -350,13 +350,15 @@ impl<'a> Modules<'a> {
     /// The type can be `undefined`: `void`, `undefined`, a union with one of
     /// them, or an alias of one. The converter knows it before it reads the
     /// type, for the references from inside the type. `known` has each alias
-    /// already walked, by (file, start): each alias is walked once.
+    /// already walked, by (file, start, depth): each alias is walked once at
+    /// each depth. The depth is in the key: past the depth limit, the walk
+    /// stops, and a nearer visit can find more.
     fn absent(
         &self,
         file: usize,
         node: N<'a>,
         depth: usize,
-        known: &mut HashMap<(usize, usize), bool>,
+        known: &mut HashMap<(usize, usize, usize), bool>,
     ) -> bool {
         let node = unwrapped(node);
         match node.kind() {
@@ -376,7 +378,7 @@ impl<'a> Modules<'a> {
                 let Some((at, declaration)) = self.find_type(file, node, &node.text(), 0) else {
                     return false;
                 };
-                let place = (at, declaration.start());
+                let place = (at, declaration.start(), depth);
                 if let Some(&absent) = known.get(&place) {
                     return absent;
                 }

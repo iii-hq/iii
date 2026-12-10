@@ -1417,3 +1417,27 @@ fn a_loop_of_aliases_with_two_members_ends() {
     wait.recv_timeout(std::time::Duration::from_secs(30))
         .expect("the scan ends in time");
 }
+
+#[test]
+fn an_alias_cut_by_the_depth_limit_is_walked_again_nearer() {
+    // In the walk of `Root`, `A1` is first reached past the depth limit
+    // (through `A32`), then near the top: there it can be `undefined`.
+    let types: String = std::iter::once("type A0 = string | undefined".to_string())
+        .chain((1..=32).map(|n| format!("type A{n} = A{} | null", n - 1)))
+        .chain(std::iter::once(
+            "type Root = A32 | A1 | { next: Root }".to_string(),
+        ))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let found = schema(request(&types, "{ seed: A1; chain: A32; root: Root }"));
+    let next = found["$defs"]["Root"]["anyOf"]
+        .as_array()
+        .and_then(|members| members.iter().find(|m| m.get("properties").is_some()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        next,
+        json!({ "properties": { "next": { "$ref": "#/$defs/Root" } }, "type": "object" }),
+        "{found}"
+    );
+}
