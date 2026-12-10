@@ -14,7 +14,7 @@ use std::path::Path;
 
 use fx_fixture::{CheckFile, Fixture, Resolved};
 use iii_compose::fx::json::{Json, to_json};
-use iii_compose::fx::list::Fault;
+use iii_compose::fx::list::{Checked, Fault};
 use iii_compose::fx::run::{Observed, Plan, Replay, check};
 use iii_compose::fx::target::read_target;
 use iii_fx_scan::Scan;
@@ -184,6 +184,41 @@ fn an_inferred_id_that_the_run_did_not_register_is_a_warning() {
     );
 }
 
+/// The schema that `orders::price` registers in the typed runs.
+const PRICE_REQUEST: &str = r#"{"properties": {"qty": {"type": "integer"}}, "type": "object"}"#;
+
+/// The recorded run of `orders` with these schemas of the types: `orders::price`
+/// registered a request schema in the run, and no other function did.
+fn typed_check(schemas: std::collections::BTreeMap<String, iii_fx_scan::Schemas>) -> Checked {
+    let fixture = Fixture::new("orders");
+    let mut observed: Observed = fixture.json("observed.json");
+    let registered: Json = serde_json::from_str(PRICE_REQUEST).expect("JSON");
+    let Some(Json::Object(price)) = observed.catalog.get_mut("orders::price") else {
+        panic!("orders::price is in the catalog");
+    };
+    price.insert("request_schema".into(), registered);
+    let mut plan = fixture.plan(&observed);
+    plan.schemas = schemas;
+    let mut driver = Replay::new(observed);
+    futures::executor::block_on(check(&plan, &mut driver)).expect("the replay")
+}
+
+/// The `interface.json` of the registration form, `typed/source`.
+fn typed_source_check() -> Checked {
+    let typed = Fixture::new("typed");
+    typed_check(
+        iii_fx_scan::scan(&typed.folder.join("source"), None)
+            .expect("the scan")
+            .schemas,
+    )
+}
+
+/// The golden file is written by one test only, and compared when it is not
+/// written: the other tests compare with the registration form in memory.
+fn blessing() -> bool {
+    std::env::var_os("FX_TYPED_BLESS").is_some()
+}
+
 /// The TypeScript types of `tests/fx/typed/source` over the recorded run of
 /// `orders`: each function that registered no schema in the run gets the
 /// schemas of its handler's types, and a type that the check does not read is
@@ -191,22 +226,9 @@ fn an_inferred_id_that_the_run_did_not_register_is_a_warning() {
 #[test]
 fn typescript_types_give_the_schemas_that_the_run_did_not_register() {
     let fixture = Fixture::new("orders");
-    let mut observed: Observed = fixture.json("observed.json");
-    // The run registered a request schema for `orders::price`, and none else.
-    let registered: Json =
-        serde_json::from_str(r#"{"properties": {"qty": {"type": "integer"}}, "type": "object"}"#)
-            .expect("JSON");
-    let Some(Json::Object(price)) = observed.catalog.get_mut("orders::price") else {
-        panic!("orders::price is in the catalog");
-    };
-    price.insert("request_schema".into(), registered.clone());
-    let mut plan = fixture.plan(&observed);
+    let registered: Json = serde_json::from_str(PRICE_REQUEST).expect("JSON");
     let typed = Fixture::new("typed");
-    plan.schemas = iii_fx_scan::scan(&typed.folder.join("source"), None)
-        .expect("the scan")
-        .schemas;
-    let mut driver = Replay::new(observed);
-    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    let checked = typed_source_check();
     assert!(checked.errors.is_empty(), "{:?}", checked.errors);
     assert_eq!(
         checked.warnings,
@@ -214,9 +236,8 @@ fn typescript_types_give_the_schemas_that_the_run_did_not_register() {
     );
 
     let text = checked.interface_text();
-    let golden = typed.folder.join("interface.json");
-    if std::env::var_os("FX_TYPED_BLESS").is_some() {
-        std::fs::write(&golden, &text).expect("write the golden file");
+    if blessing() {
+        std::fs::write(typed.folder.join("interface.json"), &text).expect("write the golden file");
     }
     assert_eq!(
         text,
@@ -268,21 +289,11 @@ fn typescript_types_give_the_schemas_that_the_run_did_not_register() {
 
 /// The `fn` form of the same functions, `typed/fn` of the worker `orders`:
 /// each id is the name of the handler, or the `function_id` of an arrow. The
-/// check writes the same `typed/interface.json` as for the registration form.
-/// An arrow with no `function_id` has an id that the scan does not know: no
-/// schema, and no ERROR.
+/// check writes the same `interface.json` as for the registration form, and
+/// so the same `typed/interface.json`. An arrow with no `function_id` has an
+/// id that the scan does not know: no schema, and no ERROR.
 #[test]
 fn typescript_types_of_fn_definitions_give_the_same_schemas() {
-    let fixture = Fixture::new("orders");
-    let mut observed: Observed = fixture.json("observed.json");
-    let registered: Json =
-        serde_json::from_str(r#"{"properties": {"qty": {"type": "integer"}}, "type": "object"}"#)
-            .expect("JSON");
-    let Some(Json::Object(price)) = observed.catalog.get_mut("orders::price") else {
-        panic!("orders::price is in the catalog");
-    };
-    price.insert("request_schema".into(), registered);
-    let mut plan = fixture.plan(&observed);
     let typed = Fixture::new("typed");
     let scan =
         iii_fx_scan::scan_worker(&typed.folder.join("fn"), None, Some("orders")).expect("the scan");
@@ -295,19 +306,25 @@ fn typescript_types_of_fn_definitions_give_the_same_schemas() {
             "orders::summary"
         ]
     );
-    plan.schemas = scan.schemas;
-    let mut driver = Replay::new(observed);
-    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    let checked = typed_check(scan.schemas);
     assert!(checked.errors.is_empty(), "{:?}", checked.errors);
     assert_eq!(
         checked.warnings,
         ["worker.ts:28: orders::summary has no response schema: `Page<Order>` is a generic type"]
     );
+    let text = checked.interface_text();
     assert_eq!(
-        checked.interface_text(),
-        typed.text("interface.json").expect("interface.json"),
-        "typed/interface.json"
+        text,
+        typed_source_check().interface_text(),
+        "the registration form"
     );
+    if !blessing() {
+        assert_eq!(
+            text,
+            typed.text("interface.json").expect("interface.json"),
+            "typed/interface.json"
+        );
+    }
 }
 
 /// A step of another run is an error of the replay, not a wrong list.
