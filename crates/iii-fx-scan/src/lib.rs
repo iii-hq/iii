@@ -75,12 +75,22 @@
 //! Rust        RegisterFunction::new_async(handler).fx::<Idempotent>()
 //! ```
 //!
+//! The schemas: the JSON Schema of the request and of the response of a
+//! TypeScript handler, from its plain types (see [`Schemas`]).
+//!
+//! ```text
+//! TypeScript  iii.registerFunction('orders::get', async (p: GetOrder): Promise<Order | null> => ..)
+//! TypeScript  fn(async function get(p: GetOrder): Promise<Order | null> {..})
+//! ```
+//!
 //! This crate is a port of the reference scanner `scan.py` of the effects
 //! study, with the same grammars: for one folder, the two give the same result.
-//! `scan.py` does not read `fn` definitions.
+//! `scan.py` does not read `fn` definitions, and the schemas are not in the
+//! reference.
 
 mod lang;
 mod scan;
+mod schema;
 mod source;
 mod tree;
 mod value;
@@ -90,6 +100,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+pub use schema::{Derived, Schemas};
 pub use source::{LANGUAGES, Source, language_of, source_files, sources, syntax_error};
 pub use value::{EFFECT, Effect, Value};
 
@@ -207,6 +218,10 @@ pub struct Scan {
     /// The `fn` definitions of JavaScript and TypeScript with an inferred id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inferred: Vec<Inferred>,
+    /// {id: the schemas that the TypeScript types of its handler give}. A
+    /// function whose handler states no type is not here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub schemas: BTreeMap<String, Schemas>,
 }
 
 /// The engine calls and the effect types in the source of a worker folder.

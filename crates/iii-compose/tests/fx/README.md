@@ -79,6 +79,21 @@ that the scan is `scan.json`, and replays `observed.json` with it: the same
 `orders::create2` in place of `orders::create`, as a build tool that renames
 the function does, and expects the warning of the check.
 
+## `typed`: schemas from TypeScript types
+
+`typed/source/` is the TypeScript source of a few `orders` functions with
+plain types (the types of the spec's example, one file importing another).
+`tests/fx_replay.rs` scans it, gives its schemas to the plan of the recorded
+`orders` run, and checks `typed/interface.json` byte for byte: each function
+that registered no schema in the run gets the schemas of its handler's types.
+`FX_TYPED_BLESS=1 cargo test -p iii-compose --test fx_replay` writes the file
+again.
+
+`typed/fn/` is the same functions in the `fn` form, for the worker `orders`:
+the scan gives the same schemas, and the replay writes the same
+`typed/interface.json`. Its last `fn`, an arrow with no `function_id`, has an
+id that the scan does not know: no schema, and no ERROR.
+
 ## `fx::generate`
 
 `tests/fx_generate.rs` makes a project of the six interfaces above (`http` as a

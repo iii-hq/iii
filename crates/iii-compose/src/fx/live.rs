@@ -42,6 +42,7 @@ use super::stack::{
 };
 use super::target::{self, BINARY_IMAGE, Member, Run, Target};
 use super::vm::{Measure, STATE, Vm, archive};
+use crate::spawn::INTERFACE_ENV;
 use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
 
 /// The env var with the `HOME` of the adapter: where it keeps its images.
@@ -464,6 +465,35 @@ async fn library_archive(library: Library) -> Result<Vec<u8>, FxError> {
         .map_err(|error| FxError::bad(format!("the files of {}: {error}", folder.display())))
 }
 
+/// The env of a worker's start: the check's engine and the worker's name, then
+/// what compose gives. The target gets what its cases give, the env of its
+/// coverage tool, and last `III_INTERFACE` empty: its SDK reads no
+/// `interface.json`, so the schemas and the effects that it registers are the
+/// ones of its code, and not the ones of the last check.
+fn start_env(
+    url: String,
+    worker: &Worker,
+    target: Option<(&Given, Vec<(String, String)>)>,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = vec![
+        ("III_URL".into(), url),
+        ("III_WORKER_NAME".into(), worker.name.clone()),
+    ];
+    env.extend(worker.environment.clone());
+    if let Some((test, measure)) = target {
+        if let Some(given) = test.env.as_obj() {
+            env.extend(
+                given
+                    .iter()
+                    .map(|(key, value)| (key.clone(), py_str(value))),
+            );
+        }
+        env.extend(measure);
+        env.push((INTERFACE_ENV.into(), String::new()));
+    }
+    env
+}
+
 /// The live [`Driver`].
 pub struct Live {
     stack: Stack,
@@ -608,20 +638,14 @@ impl Live {
             progress.working(&worker.name, "starting").await;
             vm.policy(stack, NetworkMode::Observe, vec![port], Vec::new())
                 .await?;
-            let mut env: Vec<(String, String)> = vec![
-                ("III_URL".into(), vm.engine_url(port)),
-                ("III_WORKER_NAME".into(), worker.name.clone()),
-            ];
-            env.extend(worker.environment.clone());
+            let measure = match (&self.measure, is_target) {
+                (Some(measure), true) => measure.env(),
+                _ => Vec::new(),
+            };
+            let target = is_target.then_some((&self.test, measure));
+            let env = start_env(vm.engine_url(port), worker, target);
             let mut config = worker.config.clone();
             if is_target {
-                if let Some(given) = self.test.env.as_obj() {
-                    env.extend(
-                        given
-                            .iter()
-                            .map(|(key, value)| (key.clone(), py_str(value))),
-                    );
-                }
                 config = over(&config, &self.test.config);
             }
             if config.truthy() {
@@ -646,9 +670,6 @@ impl Live {
                         ),
                         log: None,
                     })?;
-            }
-            if is_target && let Some(measure) = &self.measure {
-                env.extend(measure.env());
             }
             vm.start(stack, &env, &worker.start).await?;
 
@@ -1168,6 +1189,98 @@ mod tests {
         // From the compose folder, `lib` is `/work/lib`: free.
         let web = aliases_of(".").expect("aliases");
         assert_eq!(web["web"].place, "/work/lib");
+    }
+
+    /// The worker under test reads no `interface.json` in the check: the
+    /// file of the last check is not uploaded, and its start has
+    /// `III_INTERFACE` empty, last, over what its cases give (compose refuses
+    /// the name in `environment`). So
+    /// the schemas of its TypeScript types are the ones of the code now. A
+    /// dependency gets its file beside its program, and no `III_INTERFACE`.
+    #[test]
+    fn the_worker_under_test_reads_no_interface_json() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        };
+        write(
+            "worker-compose.yaml",
+            "containers:\n  web:\n    worker: path://.\n    start_after: [dep]\n  \
+             dep:\n    worker: path://./workers/dep\n",
+        );
+        let source = "language: typescript\nscripts:\n  start: node w.ts\n";
+        write("iii.worker.yaml", &format!("name: web\n{source}"));
+        write("w.ts", "");
+        let old = r#"{"worker": "web", "functions": [{"id": "web::get", "request": {"type": "string"}}]}"#;
+        write("interface.json", old);
+        write("sub/interface.json", old);
+        write(
+            "cases.json",
+            r#"{"env": {"III_INTERFACE": "/work/sub/interface.json"}, "cases": [{"function": "web::get"}]}"#,
+        );
+        write(
+            "workers/dep/iii.worker.yaml",
+            &format!("name: dep\n{source}"),
+        );
+        write("workers/dep/w.ts", "");
+        write(
+            "workers/dep/interface.json",
+            r#"{"worker": "dep", "functions": []}"#,
+        );
+        let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
+        let checked = target::read_target(".", &root, Some(&compose)).expect("target");
+        let worker_of = |member: &Member| {
+            let folder = member.folder.clone().expect("a folder");
+            let built = build::Built {
+                kind: build::Kind::Source,
+                files: build::source_files(&folder).expect("files"),
+                root: folder,
+                binary: None,
+                coverage: None,
+                log: root.join("build.log"),
+            };
+            Worker::built(member, &built, None, None)
+        };
+        let web = worker_of(checked.target());
+        let names: Vec<&str> = web.files.iter().map(|(_, name)| name.as_str()).collect();
+        assert!(
+            !names.iter().any(|name| name.ends_with("interface.json")),
+            "{names:?}"
+        );
+        let measure = vec![("NODE_V8_COVERAGE".to_string(), "/state/cov".to_string())];
+        let env = start_env("ws://e".into(), &web, Some((&checked.cases.test, measure)));
+        assert_eq!(
+            env.last(),
+            Some(&("III_INTERFACE".to_string(), String::new()))
+        );
+        // `env` gives the last value of a name.
+        let interface: Vec<&str> = env
+            .iter()
+            .filter(|(key, _)| key == "III_INTERFACE")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(interface, ["/work/sub/interface.json", ""]);
+        assert!(env.contains(&("NODE_V8_COVERAGE".to_string(), "/state/cov".to_string())));
+
+        let dep = checked
+            .members
+            .iter()
+            .find(|member| member.name == "dep")
+            .expect("dep");
+        let dep = worker_of(dep);
+        assert!(
+            dep.files.iter().any(|(_, name)| name == "interface.json"),
+            "{:?}",
+            dep.files
+        );
+        let env = start_env("ws://e".into(), &dep, None);
+        assert!(
+            !env.iter().any(|(key, _)| key == "III_INTERFACE"),
+            "{env:?}"
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 
 use crate::lang::{BindingsCache, Id, Key, Lang, Site};
+use crate::schema::Modules;
 use crate::source::{Source, sources};
 use crate::tree::{N, keyed, last_part, squeeze, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
@@ -285,11 +286,18 @@ pub(crate) fn scan(
         return Ok(Scan::default());
     }
     let mut s = Scanner::new(&files);
+    // The constants with two values or more: the scan keeps one of them.
+    let mut ambiguous = HashSet::new();
 
     for (file, &root) in s.roots.clone().iter().enumerate() {
         let lang = s.langs[file];
         for (name, value) in lang.constants(root) {
-            s.constants.insert(name, value);
+            if s.constants
+                .insert(name.clone(), value.clone())
+                .is_some_and(|old| old != value)
+            {
+                ambiguous.insert(name);
+            }
         }
         for node in root.walk() {
             if node.is(lang.function_types()) && !in_tests(node) {
@@ -312,6 +320,8 @@ pub(crate) fn scan(
     let mut private = BTreeSet::new();
     let mut registrations: Vec<(usize, N, Option<String>)> = Vec::new();
     let mut inferred_ids = Vec::new();
+    // The function sites with a known id, whose handler types give the schemas: (id, file, handler).
+    let mut sites: Vec<(String, usize, N)> = Vec::new();
     for (file, &root) in s.roots.iter().enumerate() {
         for Site {
             call,
@@ -337,7 +347,23 @@ pub(crate) fn scan(
                         id: id.clone(),
                     });
                 }
-                s.handlers.entry(id).or_default().push((file, handler));
+                s.handlers
+                    .entry(id.clone())
+                    .or_default()
+                    .push((file, handler));
+                // The id of a constant with two values can be the other one: no schemas.
+                // A fixed text has its quotes: it is not the name of a constant.
+                let ambiguous_id = match id_of {
+                    Id::Written(expression) => {
+                        let written = text(s.langs[file].unwrap(Some(expression)));
+                        ambiguous.contains(last_part(last_part(&written, "::"), "."))
+                    }
+                    _ => false,
+                };
+                // A registration or an `fn` definition: TypeScript types give the schemas.
+                if !ambiguous_id {
+                    sites.push((id, file, handler));
+                }
             } else if let Id::Written(expression) = id_of {
                 // A registration helper: the id and the handler come from its callers.
                 let mut ids = BTreeSet::new();
@@ -663,5 +689,6 @@ pub(crate) fn scan(
         private,
         laws,
         inferred: inferred_ids,
+        schemas: Modules::new(&files).schemas(&sites),
     })
 }

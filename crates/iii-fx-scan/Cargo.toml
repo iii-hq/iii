@@ -19,6 +19,8 @@ path = "src/lib.rs"
 anyhow = { workspace = true }
 regex = "1"
 serde = { workspace = true }
+# The JSON Schemas of the TypeScript types.
+serde_json = { workspace = true }
 sha2 = "0.10"
 # Python reads each name in NFKC.
 icu_normalizer = "2"
@@ -32,4 +34,4 @@ tree-sitter-rust = "=0.24.2"
 tree-sitter-typescript = "=0.23.2"
 
 [dev-dependencies]
-serde_json = { workspace = true }
+tempfile = { workspace = true }

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
-use iii_fx_scan::{Call, Inferred, Observer, START, Scan};
+use iii_fx_scan::{Call, Inferred, Observer, START, Scan, Schemas};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -362,6 +362,9 @@ pub struct Plan {
     /// The `fn` definitions of JavaScript and TypeScript of the target whose
     /// id is the name of the function: the run must register each id.
     pub inferred: Vec<Inferred>,
+    /// The schemas that the TypeScript types of the target's handlers give:
+    /// a function that registered no schema in the run gets them.
+    pub schemas: BTreeMap<String, Schemas>,
 }
 
 impl Plan {
@@ -415,6 +418,7 @@ impl Plan {
             plan.handlers = Some(scan.functions.clone());
             plan.laws = scan.laws.clone();
             plan.inferred = scan.inferred.clone();
+            plan.schemas = scan.schemas.clone();
         }
         plan
     }
@@ -853,6 +857,35 @@ mod tests {
             .as_obj()
             .cloned()
             .expect("an object")
+    }
+
+    /// The plan keeps the schemas of the target's types, and not the ones of
+    /// another worker of the run.
+    #[test]
+    fn the_plan_has_the_schemas_of_the_target() {
+        let schemas = |id: &str| {
+            let schemas = Schemas {
+                request: Some(iii_fx_scan::Derived::Schema(serde_json::json!({}))),
+                response: None,
+            };
+            BTreeMap::from([(id.to_string(), schemas)])
+        };
+        let read = |name: &str| Read {
+            name: name.into(),
+            scan: Scan {
+                schemas: schemas(&format!("{name}::f")),
+                ..Scan::default()
+            },
+            ..Read::default()
+        };
+        let plan = Plan::new(
+            "t",
+            None,
+            vec![],
+            &[read("dep"), read("t")],
+            &IndexMap::new(),
+        );
+        assert_eq!(plan.schemas, schemas("t::f"));
     }
 
     #[test]

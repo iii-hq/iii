@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use iii_fx_scan::START;
+use iii_fx_scan::{Derived, START};
 use indexmap::IndexMap;
 
 use super::json::{Json, Obj, dumps_sorted};
@@ -459,6 +459,9 @@ pub fn called(
 /// The interface of the worker: for each function that it registered, what the
 /// engine has for it (its description and its schemas) and what the list says.
 /// Without source no effect and no law is known: `null` says "not known", `[]` "none".
+/// A function that registered no request or response schema gets the one of
+/// the TypeScript types of its handler (`plan.schemas`); a type that the scan
+/// does not read is a warning.
 ///
 /// After each `call` item come the items of the called function, each with
 /// `from` (see [`Callees`]): from this run for a function of the worker, from
@@ -487,18 +490,37 @@ pub fn interface_of(
 
     let mut callees = Callees::new(&own, &plan.files, hosted, owners);
     let mut functions = Vec::new();
+    let mut unread = Vec::new();
     for function_id in ids {
         let detail = &catalog[function_id];
         let mut entry = fx_obj! { "id" => function_id.as_str() };
         if plan.private.contains(function_id) || detail.get("private").is_some_and(Json::truthy) {
             entry.insert("private".into(), true.into()); // only its own worker calls it
         }
+        entry.insert(
+            "description".into(),
+            detail.get("description").cloned().unwrap_or_default(),
+        );
+        let typed = plan.schemas.get(function_id.as_str());
         for (key, from) in [
-            ("description", "description"),
             ("request", "request_schema"),
             ("response", "response_schema"),
         ] {
-            entry.insert(key.into(), detail.get(from).cloned().unwrap_or_default());
+            let registered = detail.get(from).filter(|schema| !schema.is_null());
+            let derived = typed.and_then(|typed| match key {
+                "request" => typed.request.as_ref(),
+                _ => typed.response.as_ref(),
+            });
+            let schema = match (registered, derived) {
+                (Some(schema), _) => schema.clone(),
+                (None, Some(Derived::Schema(schema))) => Json::from(schema),
+                (None, Some(Derived::Unread(warning))) => {
+                    unread.push(warning.clone());
+                    Json::Null
+                }
+                (None, None) => Json::Null,
+            };
+            entry.insert(key.into(), schema);
         }
         let errors: Vec<Json> = errors_of(faults, function_id)
             .into_iter()
@@ -543,7 +565,9 @@ pub fn interface_of(
         out.insert("build".into(), Json::Object(build.clone()));
     }
     out.insert("functions".into(), Json::Array(functions));
-    (out, callees.warnings)
+    let mut warnings = callees.warnings;
+    warnings.extend(unread);
+    (out, warnings)
 }
 
 fn coverage_json(coverage: Option<&Coverage>) -> Json {
@@ -1334,6 +1358,58 @@ mod tests {
                 Json::Array(vec!["a type of nobody".into()])
             );
         }
+    }
+
+    /// A schema that the run registered wins; with none (or `null`), the one
+    /// of the TypeScript types. A type that is not read is a warning only
+    /// where its schema is used.
+    #[test]
+    fn the_schemas_of_the_types_fill_what_the_run_did_not_register() {
+        use iii_fx_scan::Schemas;
+        let (mut plan, list, mut catalog) = plan_and_list();
+        let unread = |text: &str| Some(Derived::Unread(text.to_string()));
+        let typed = |schema: serde_json::Value| Some(Derived::Schema(schema));
+        plan.schemas.insert(
+            "a::f".into(),
+            Schemas {
+                request: typed(serde_json::json!({ "type": "string" })),
+                response: unread("w.ts:1: a::f has no response schema"),
+            },
+        );
+        plan.schemas.insert(
+            "a::h".into(),
+            Schemas {
+                request: unread("w.ts:2: a::h has no request schema"),
+                response: typed(serde_json::json!({ "type": "number" })),
+            },
+        );
+        catalog.insert(
+            "a::h".into(),
+            Json::Object(obj(
+                r#"{"description": "d", "request_schema": {"type": "integer"}, "response_schema": null}"#,
+            )),
+        );
+        let hosted = BTreeSet::from(["engine::x".to_string()]);
+        let (interface, warnings) =
+            interface_of(&plan, &list, &catalog, &[], &hosted, &IndexMap::new());
+        let parts = |id: &str| {
+            let entry = entries_of(&interface)
+                .find(|e| e.get("id").and_then(Json::as_str) == Some(id))
+                .expect("an entry");
+            (entry["request"].clone(), entry["response"].clone())
+        };
+        let kind = |name: &str| Json::Object(fx_obj! { "type" => name });
+        assert_eq!(parts("a::f"), (kind("string"), Json::Null));
+        assert_eq!(parts("a::h"), (kind("integer"), kind("number")));
+        assert_eq!(
+            warnings.last().map(String::as_str),
+            Some("w.ts:1: a::f has no response schema")
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("a::h has no request schema"))
+        );
     }
 
     #[test]

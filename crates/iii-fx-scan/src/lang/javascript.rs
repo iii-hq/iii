@@ -577,7 +577,7 @@ fn chain(node: Option<N>) -> (Option<N>, Vec<String>) {
 
 /// The value of a string literal, with its escapes: `'s\u0065t'` is `set`.
 /// None for another node, or a string that is not text (a lone surrogate).
-fn string_value(node: Option<N>) -> Option<String> {
+pub(crate) fn string_value(node: Option<N>) -> Option<String> {
     let node = node.filter(|n| n.kind() == "string")?;
     let mut units: Vec<u16> = Vec::new(); // UTF-16, as JavaScript reads a string
     for part in node.named() {
