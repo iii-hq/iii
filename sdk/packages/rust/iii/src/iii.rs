@@ -1506,6 +1506,10 @@ fn handler_output<R: serde::Serialize + 'static>(output: R) -> Result<Value, Err
 /// Helper trait used internally to convert a sync function into a
 /// [`RemoteFunctionHandlerWithMetadata`].
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a sync handler of `RegisterFunction::new`",
+    note = "a handler takes the request `T: Deserialize + JsonSchema`, and the metadata `Option<Value>` as an optional second argument, and returns `Result<R, iii_sdk::Error>` with `R: Serialize + JsonSchema`"
+)]
 pub trait IntoSyncHandler<Marker>: Send + Sync + 'static {
     fn into_handler(self) -> RemoteFunctionHandlerWithMetadata;
     fn request_format() -> Option<Value> {
@@ -1582,6 +1586,10 @@ where
 /// Helper trait used internally to convert an async function into a
 /// [`RemoteFunctionHandlerWithMetadata`].
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an async handler of `RegisterFunction::new_async`",
+    note = "a handler takes the request `T: Deserialize + JsonSchema`, and the metadata `Option<Value>` as an optional second argument, and returns a `Send + 'static` future of `Result<R, iii_sdk::Error>` with `R: Serialize + JsonSchema`"
+)]
 pub trait IntoAsyncHandler<Marker>: Send + Sync + 'static {
     fn into_handler(self) -> RemoteFunctionHandlerWithMetadata;
     fn request_format() -> Option<Value> {
