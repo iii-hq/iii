@@ -174,6 +174,12 @@ tables below.
   `[workspace.dependencies]` of the workspace root: the crate itself with `[workspace]`, else the
   folder of `package.workspace`, else the first folder above with `[workspace]`. The `Cargo.toml` of
   that root is in `source`, not its lockfile.
+- Each Rust module file that a `#[path]` attribute names in that code, when the scan does not read
+  it: out of the worker folder or in a folder that the scan skips. The path is relative to the
+  folder of the file with the `mod` item; in an inline `mod` block, to the folder of the block, as
+  rustc reads it. The `#[path]` attributes and the `mod` items of such a file are read in turn. A
+  file that is not there, a module named `tests` or `test` or under `#[cfg(test)]`, and a generated
+  file are not in `source`.
 - A key is the path from the worker folder, with `/`: `../crates/worker-paths/src/lib.rs`. The keys
   are in the order of their path parts.
 - A local path dependency of a Go, JavaScript, or Python worker is a warning; its code is not in

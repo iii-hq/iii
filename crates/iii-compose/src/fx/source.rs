@@ -15,6 +15,8 @@
 //!                          each one also of a path dependency: `../crates/x/src/lib.rs`
 //! Rust workspace roots     the Cargo.toml of each root that a `{ workspace = true }`
 //!                          dependency reads (not its lockfile): `../Cargo.toml`
+//! Rust `#[path]` modules   the file of a `#[path]` module of that code that the scan
+//!                          does not read: `../crates/config-client/src/initialization.rs`
 //! ```
 //!
 //! A key is a path from the worker folder. A local path dependency of Go,
@@ -79,13 +81,13 @@ fn digest(bytes: &[u8]) -> String {
 /// The `source` of the worker in `folder` (a canonical path), in the order of
 /// the path parts, and the warnings of its local path dependencies.
 pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
-    let mut files = code(folder, "")?;
+    let mut files = code(folder, folder)?;
     files.extend(top_files(folder, "", &FILES)?);
     let mut seen = BTreeSet::from([folder.to_path_buf()]);
     let mut roots = BTreeSet::new();
     for dependency in path_dependencies(folder, &mut seen, &mut roots)? {
+        files.extend(code(folder, &dependency)?);
         let prefix = prefix_of(folder, &dependency);
-        files.extend(code(&dependency, &prefix)?);
         files.extend(top_files(&dependency, &prefix, &["Cargo.toml"])?);
     }
     // A workspace gives the version and the features of a dependency too.
@@ -102,14 +104,24 @@ pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
     Ok((source, warnings))
 }
 
-/// The files that the scan reads, each key with `prefix`.
-fn code(folder: &Path, prefix: &str) -> Result<Vec<(String, String)>, FxError> {
-    let files = iii_fx_scan::source_files(folder)
-        .map_err(|error| bad(format!("the source of {}: {error:#}", folder.display())))?;
-    Ok(files
+/// The files that the scan reads in `dir` (the worker folder `folder`, or a
+/// path dependency), and the Rust modules that a `#[path]` of them names, each
+/// keyed from `folder`.
+fn code(folder: &Path, dir: &Path) -> Result<Vec<(String, String)>, FxError> {
+    let failed =
+        |error: &dyn std::fmt::Display| bad(format!("the source of {}: {error:#}", dir.display()));
+    let prefix = prefix_of(folder, dir);
+    let mut files: Vec<(String, String)> = iii_fx_scan::source_files(dir)
+        .map_err(|error| failed(&error))?
         .into_iter()
         .map(|(name, hash)| (format!("{prefix}{name}"), hash))
-        .collect())
+        .collect();
+    for file in iii_fx_scan::path_modules(dir).map_err(|error| failed(&error))? {
+        let bytes =
+            fs::read(&file).map_err(|e| bad(format!("cannot read {}: {e}", file.display())))?;
+        files.push((relative(folder, &file), digest(&bytes)));
+    }
+    Ok(files)
 }
 
 /// Each of `names` that is a file at the top of `folder`, with its hash.
@@ -666,6 +678,48 @@ mod tests {
         assert!(
             error.to_string().contains("the path dependency `gone`"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_rust_path_module_out_of_the_folder_is_in_the_source() {
+        let tree = Tree::new();
+        // As `config-client` in the workers of iii-hq/workers.
+        tree.write(
+            "state/Cargo.toml",
+            "[package]\nname = \"state\"\n[dependencies]\npaths = { path = \"../crates/paths\" }\n",
+        )
+        .write("state/src/main.rs", "mod configuration;\nfn main() {}\n")
+        .write(
+            "state/src/configuration.rs",
+            "#[path = \"../../crates/config-client/src/initialization.rs\"]\nmod initialization;\n",
+        )
+        .write(
+            "crates/config-client/src/initialization.rs",
+            "pub fn ensure() {}\n",
+        )
+        .write("crates/paths/Cargo.toml", "[package]\nname = \"paths\"\n")
+        .write(
+            "crates/paths/src/lib.rs",
+            "#[path = \"../../shared/x.rs\"]\nmod x;\n",
+        )
+        .write("crates/shared/x.rs", "pub fn x() {}\n");
+        let (source, _) = source_of(&tree.path("state")).expect("source");
+        assert_eq!(
+            keys(&source),
+            [
+                "../crates/config-client/src/initialization.rs",
+                "../crates/paths/Cargo.toml",
+                "../crates/paths/src/lib.rs",
+                "../crates/shared/x.rs",
+                "Cargo.toml",
+                "src/configuration.rs",
+                "src/main.rs",
+            ]
+        );
+        assert_eq!(
+            source["../crates/config-client/src/initialization.rs"],
+            Json::String(digest(b"pub fn ensure() {}\n"))
         );
     }
 

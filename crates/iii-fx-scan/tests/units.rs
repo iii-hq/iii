@@ -1160,3 +1160,72 @@ fn a_syntax_error_is_found_at_its_line() {
     );
     assert!(syntax_error(".json", b"{}").is_err());
 }
+
+/// A `#[path]` module is where rustc reads it: from the folder of the file of
+/// the `mod` item, or from the folder of its inline block. The modules are the
+/// files that `source_files` does not list: in a skipped folder or out of the
+/// worker folder, and the modules of those files in turn.
+#[test]
+fn rust_path_modules() {
+    let root = worker(
+        "path-modules",
+        &[
+            ("w/Cargo.toml", "[package]\nname = \"w\"\n"),
+            (
+                "w/src/main.rs",
+                "#[path = \"vendor/impl/real.rs\"]\nmod x;\n\
+                 mod a;\n\
+                 mod vendor {\n    #[path = \"other.rs\"]\n    mod inner;\n}\n\
+                 /// As `config-client` in the workers of iii-hq/workers.\n\
+                 #[path = \"../../shared/src/config.rs\"]\npub(crate) mod config;\n\
+                 #[path = \"gone.rs\"]\nmod gone;\n\
+                 #[path = \"vendor/gen.rs\"]\nmod generated;\n\
+                 #[cfg(test)]\n#[path = \"vendor/check.rs\"]\nmod check;\n\
+                 #[path = \"vendor/tests.rs\"]\nmod tests;\n\
+                 fn main() {}\n",
+            ),
+            (
+                "w/src/a.rs",
+                "mod vendor {\n    #[path = \"b.rs\"]\n    mod b;\n}\n",
+            ),
+            ("w/src/vendor/impl/real.rs", "pub fn real() {}\n"),
+            ("w/src/vendor/other.rs", "pub fn other() {}\n"),
+            ("w/src/a/vendor/b.rs", "pub fn b() {}\n"),
+            ("w/src/vendor/gen.rs", "// iii:generated\n"),
+            ("w/src/vendor/check.rs", "fn t() {}\n"),
+            ("w/src/vendor/tests.rs", "fn t() {}\n"),
+            (
+                "shared/src/config.rs",
+                "#[path = \"impl/real.rs\"]\nmod x;\nmod helpers;\n",
+            ),
+            ("shared/src/impl/real.rs", "pub fn real() {}\n"),
+            ("shared/src/helpers.rs", "pub fn h() {}\n"),
+        ],
+    );
+    let root = fs::canonicalize(&root).expect("canonical");
+    let found = iii_fx_scan::path_modules(&root.join("w")).expect("the path modules");
+    let found: Vec<String> = found
+        .iter()
+        .map(|file| {
+            let file = file.strip_prefix(&root).expect("under the root");
+            file.to_string_lossy().replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "shared/src/config.rs",
+            "shared/src/helpers.rs",
+            "shared/src/impl/real.rs",
+            "w/src/a/vendor/b.rs",
+            "w/src/vendor/impl/real.rs",
+            "w/src/vendor/other.rs",
+        ]
+    );
+    // A folder with no Rust code has no path modules.
+    assert!(
+        iii_fx_scan::path_modules(&root.join("none"))
+            .expect("none")
+            .is_empty()
+    );
+}

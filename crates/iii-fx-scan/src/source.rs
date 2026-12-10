@@ -6,6 +6,7 @@
 
 //! The files of a worker folder that the scan reads.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use sha2::{Digest, Sha256};
 use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::lang::Lang;
+use crate::tree::{N, text, unquote};
 
 /// The suffixes that the scan reads, and the language of each one. TypeScript
 /// is `javascript`: the two share the shapes of the scan, each with its grammar.
@@ -133,6 +135,16 @@ fn suffix(name: &str) -> &str {
     }
 }
 
+/// A file that the generator wrote: its text starts with `// iii:generated`
+/// or `# iii:generated`.
+fn generated(code: &[u8]) -> bool {
+    let start = code
+        .iter()
+        .position(|b| !b" \t\n\r\x0b\x0c".contains(b))
+        .unwrap_or(code.len());
+    code[start..].starts_with(b"// iii:generated") || code[start..].starts_with(b"# iii:generated")
+}
+
 /// Every path under `folder`, as Python's `folder.rglob("*")` lists them: it does
 /// not go into a link to a folder. The folders that the scan skips are not read.
 /// A folder or an entry that it cannot read is an error, as a file is.
@@ -197,13 +209,7 @@ pub fn sources(folder: &Path) -> Result<Vec<Source>> {
             continue; // a hidden file or folder: a temp copy of an editor, or the files of a tool
         }
         let code = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let start = code
-            .iter()
-            .position(|b| !b" \t\n\r\x0b\x0c".contains(b))
-            .unwrap_or(code.len());
-        if code[start..].starts_with(b"// iii:generated")
-            || code[start..].starts_with(b"# iii:generated")
-        {
+        if generated(&code) {
             continue; // a module of bindings, which the generator wrote
         }
         let mut parser = Parser::new();
@@ -239,4 +245,151 @@ pub fn source_files(folder: &Path) -> Result<Vec<(String, String)>> {
         out.push((src.name, hex));
     }
     Ok(out)
+}
+
+/// A Rust file whose inline modules are folders beside it (`mod-rs` in the
+/// Rust reference): a crate root or a `mod.rs`. The ones of `x.rs` are in `x/`.
+fn owns_its_folder(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('/').collect();
+    matches!(parts.last(), Some(&("mod.rs" | "lib.rs" | "main.rs")))
+        || parts == ["build.rs"]
+        || matches!(parts.as_slice(), ["src", "bin", _])
+}
+
+/// The attributes of an item: the `#[...]` items before it.
+fn attributes(item: N) -> Vec<N> {
+    let mut out = Vec::new();
+    let mut before = item.prev_sibling();
+    while let Some(node) = before {
+        match node.kind() {
+            "attribute_item" => {
+                out.extend(node.named().into_iter().filter(|a| a.kind() == "attribute"))
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        before = node.prev_sibling();
+    }
+    out.reverse();
+    out
+}
+
+/// A module of tests: `mod tests`, `mod test`, or `#[cfg(test)]`.
+fn test_module(item: N, attributes: &[N]) -> bool {
+    ["tests", "test"].contains(&text(item.field("name")).as_str())
+        || attributes
+            .iter()
+            .any(|a| a.text().split_whitespace().collect::<String>() == "cfg(test)")
+}
+
+/// The value of the first `#[path = "..."]`, as rustc reads it.
+fn path_attribute(attributes: &[N]) -> Option<String> {
+    let attribute = attributes.iter().find(|a| {
+        a.named()
+            .first()
+            .is_some_and(|p| p.kind() == "identifier" && p.text() == "path")
+    })?;
+    unquote(attribute.field("value"))
+}
+
+/// A file to read for modules: its path, and the folder of its inline modules
+/// in its own folder (`x` for `x.rs`), or None (a `mod.rs`, a `#[path]` file).
+type Next = (PathBuf, Option<String>);
+
+/// The files of the `mod` items of `list` (a file, or the block of an inline
+/// module) into `out`. `dir` and `relative` are the folder of the module, as
+/// rustc keeps it. `plain`: a `mod x;` with no `#[path]` is read too.
+fn modules(list: N, dir: &Path, relative: Option<&str>, plain: bool, out: &mut Vec<Next>) {
+    let base = || relative.map_or_else(|| dir.to_path_buf(), |r| dir.join(r));
+    for item in list.named() {
+        if item.kind() != "mod_item" {
+            continue;
+        }
+        let attributes = attributes(item);
+        if test_module(item, &attributes) {
+            continue;
+        }
+        let name = text(item.field("name"));
+        let name = name.strip_prefix("r#").unwrap_or(&name);
+        match (item.field("body"), path_attribute(&attributes)) {
+            (None, Some(path)) => out.push((dir.join(path), None)),
+            (None, None) if plain => {
+                out.push((base().join(format!("{name}.rs")), Some(name.to_string())));
+                out.push((base().join(name).join("mod.rs"), None));
+            }
+            (None, None) => {}
+            (Some(body), Some(path)) => modules(body, &dir.join(path), None, plain, out),
+            (Some(body), None) => modules(body, &base().join(name), None, plain, out),
+        }
+    }
+}
+
+fn parse_rust(path: &Path, code: &[u8]) -> Result<Tree> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&Language::new(tree_sitter_rust::LANGUAGE))
+        .with_context(|| format!("the grammar of {}", path.display()))?;
+    parser
+        .parse(code, None)
+        .ok_or_else(|| anyhow!("tree-sitter did not parse {}", path.display()))
+}
+
+/// The Rust module files that a `#[path]` attribute names and [`sources`] does
+/// not list (in a skipped folder, or out of `folder`), as canonical paths in
+/// their order: from the Rust files of [`sources`], and from each of these
+/// files in turn. rustc's rule (the Rust reference, "The `path` attribute"):
+/// the path is relative to the folder of the file of the `mod` item, or, in an
+/// inline `mod` block, to the folder of the block. A `#[path]` file has its
+/// modules beside it, as a `mod.rs`. In a file that [`sources`] does not list,
+/// a `mod x;` is `x.rs` or `x/mod.rs` too. A file that is not there, a module
+/// of tests, and a generated file are not in the list.
+pub fn path_modules(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut listed = BTreeSet::new();
+    let mut next: Vec<Next> = Vec::new();
+    for src in sources(folder)? {
+        if src.language != "rust" {
+            continue;
+        }
+        let dir = src.path.parent().unwrap_or(folder);
+        let relative = (!owns_its_folder(&src.name)).then(|| {
+            let file = src.name.rsplit('/').next().unwrap_or(&src.name);
+            file.strip_suffix(".rs").unwrap_or(file).to_string()
+        });
+        let root = N::new(src.root(), &src.code);
+        modules(root, dir, relative.as_deref(), false, &mut next);
+        listed.insert(
+            fs::canonicalize(&src.path).with_context(|| format!("read {}", src.path.display()))?,
+        );
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    while let Some((path, relative)) = next.pop() {
+        if !path.is_file() {
+            continue; // not there: as a `mod` of a file that is not there
+        }
+        let canonical =
+            fs::canonicalize(&path).with_context(|| format!("read {}", path.display()))?;
+        if !seen.insert((canonical.clone(), relative.clone())) {
+            continue;
+        }
+        let code = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        if generated(&code) {
+            continue;
+        }
+        let tree = parse_rust(&path, &code)?;
+        let dir = path.parent().unwrap_or(folder);
+        // The modules without `#[path]` of a listed file are listed.
+        let new = !listed.contains(&canonical);
+        modules(
+            N::new(tree.root_node(), &code),
+            dir,
+            relative.as_deref(),
+            new,
+            &mut next,
+        );
+        if new {
+            out.insert(canonical);
+        }
+    }
+    Ok(out.into_iter().collect())
 }
