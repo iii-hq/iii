@@ -9,7 +9,7 @@ name = "worker-clients"
 version = "0.0.0"
 description = "The typed calls of the workers of the compose file."
 requires-python = ">=3.10"
-dependencies = ["iii-sdk>=0.28.0rc2", "typing-extensions>=4.7"]
+dependencies = ["iii-sdk>={SDK_PEP440}", "typing-extensions>=4.7"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["worker_clients"]
