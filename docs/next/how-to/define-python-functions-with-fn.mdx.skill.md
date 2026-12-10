@@ -61,6 +61,7 @@ and the function id must come from the worker's name and the handler's name.
     | The manifest has no top-level `name` as plain or quoted text  | `name: [orders]`                |
     | The worker name has a `.`                                     | `name: acme.orders`             |
     | The worker name has a `:` or white space                      | `name: orders:v2`               |
+    | A worker or handler name has a character not in `A-Za-z0-9_-` | `name: pedidos-ção`             |
 
     Set the id by hand:
 
@@ -71,7 +72,9 @@ and the function id must come from the worker's name and the handler's name.
     fn(lambda data: data, function_id="orders::echo")
     ```
 
-    `function_id` also keeps an id fixed when you rename the handler.
+    An inferred id matches `^[A-Za-z0-9_-]+(::[A-Za-z0-9_-]+)+$`. `@fn` checks only that a
+    `function_id` is a non-empty string. `function_id` also keeps an id fixed when you rename the
+    handler.
 
   </Step>
   <Step title="Make the client">

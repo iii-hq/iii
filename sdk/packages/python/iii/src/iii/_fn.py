@@ -44,9 +44,9 @@ log = logging.getLogger("iii.fn")
 
 H = TypeVar("H", bound=Callable[..., Any])
 
-#: The worker part of an inferred id: no `.` (spec), no `:` (it would move the
-#: `::` that ends the part), no white space.
-_WORKER_PART = re.compile(r"[^\s:.]+")
+#: A part of an inferred id (the spec's `FunctionId`: `^[A-Za-z0-9_-]+(::[A-Za-z0-9_-]+)+$`),
+#: the same rule in every SDK and in the scan of `fx::check`.
+_ID_PART = re.compile(r"[A-Za-z0-9_-]+")
 
 
 @dataclass(frozen=True)
@@ -219,20 +219,23 @@ def _worker_name() -> str:
         raise _NoInferredId(f"{manifest} has no top-level `name` written as a plain or quoted text")
     if "." in name:
         raise _NoInferredId(f"the worker name {name!r} of {manifest} has a `.`")
-    if not _WORKER_PART.fullmatch(name):
+    if not _ID_PART.fullmatch(name):
         raise _NoInferredId(f"the worker name {name!r} of {manifest} is not a part of a function id")
     return name
 
 
 def _inferred_id(handler: Callable[..., Any]) -> str:
     name = getattr(handler, "__name__", None)
+    named = isinstance(name, str) and name.isidentifier()
     try:
-        if not isinstance(name, str) or not name.isidentifier():
+        if not isinstance(name, str) or not named:
             shown = repr(name) if isinstance(name, str) else f"a {type(handler).__name__}"
             raise _NoInferredId(f"the handler {shown} has no name")
+        if not _ID_PART.fullmatch(name):
+            raise _NoInferredId(f"the handler name {name!r} is not a part of a function id")
         worker = _worker_name()
     except _NoInferredId as error:
-        example = f"<worker>::{name}" if isinstance(name, str) and name.isidentifier() else "<worker>::<name>"
+        example = f"<worker>::{name}" if named and _ID_PART.fullmatch(str(name)) else "<worker>::<name>"
         raise ValueError(f'@fn needs function_id: {error}. Pass @fn(function_id="{example}")') from None
     return f"{worker}::{name}"
 
@@ -357,8 +360,9 @@ def fn(
     Args:
         handler: The handler, sync or async, as ``register_function`` takes it.
         function_id: The id. Required for a handler with no name (a
-            ``lambda``), with no ``iii.worker.yaml``, or with a worker name that
-            has a ``.`` or is not a part of a function id.
+            ``lambda``), with no ``iii.worker.yaml``, or when the worker name
+            or the handler name is not ``[A-Za-z0-9_-]+``. Only checked to be
+            a non-empty string.
         description: Human-readable description of what the function does.
         metadata: Arbitrary metadata attached to the function.
         request_format: Schema of the input.

@@ -248,7 +248,7 @@ def test_a_worker_name_with_a_dot_needs_function_id(program: Callable[..., Path]
     _needs_function_id(lambda: fn(create), "has a `.`")
 
 
-@pytest.mark.parametrize("name", ["my orders", "orders:v2", "'a::b'"])
+@pytest.mark.parametrize("name", ["my orders", "orders:v2", "'a::b'", "pedidos-ção", "acme/orders", "'@orders'"])
 def test_a_worker_name_that_is_not_an_id_part_needs_function_id(program: Callable[..., Path], name: str) -> None:
     program(f"name: {name}\n")
 
@@ -256,6 +256,28 @@ def test_a_worker_name_that_is_not_an_id_part_needs_function_id(program: Callabl
         return data
 
     _needs_function_id(lambda: fn(create), "is not a part of a function id")
+
+
+def test_a_handler_name_that_is_not_an_id_part_needs_function_id(program: Callable[..., Path]) -> None:
+    program()
+
+    def criar_pedido_ção(data: Any) -> Any:
+        return data
+
+    _needs_function_id(lambda: fn(criar_pedido_ção), "the handler name 'criar_pedido_ção' is not a part")
+    # An explicit id is only checked to be a non-empty string.
+    fn(criar_pedido_ção, function_id="pedidos::criar_pedido_ção")
+    assert _defined() == ["pedidos::criar_pedido_ção"]
+
+
+def test_an_inferred_id_has_letters_digits_underscores_and_dashes(program: Callable[..., Path]) -> None:
+    program("name: Orders_v2-eu\n")
+
+    def create_V2(data: Any) -> Any:
+        return data
+
+    fn(create_V2)
+    assert _defined() == ["Orders_v2-eu::create_V2"]
 
 
 def test_an_empty_function_id_is_refused(program: Callable[..., Path]) -> None:

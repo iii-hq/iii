@@ -67,8 +67,8 @@ calls pass the input and result by reference), `observable=False` (nobody may
 observe it) and `local_dispatch`.
 
 `@fn` defines a function at module level, before the client exists. Its id is
-`<name of iii.worker.yaml>::<function name>` (`orders::create` below), or
-`function_id=` when given. Every client of the process registers each
+`<name of iii.worker.yaml>::<function name>` (`orders::create` below), each
+part `[A-Za-z0-9_-]+`, or `function_id=` when given. Every client of the process registers each
 definition when it is made, and a definition made later registers on each
 live client. It takes the same options, and a handler whose first parameter
 is a Pydantic model gets the payload as that model:
