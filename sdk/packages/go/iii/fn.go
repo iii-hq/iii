@@ -103,6 +103,10 @@ func newFnDef[Req any, Resp any](handler TypedHandler[Req, Resp], opts []Registe
 		local := *cfg.LocalDispatch
 		cfg.LocalDispatch = &local
 	}
+	if cfg.Observable != nil {
+		observable := *cfg.Observable
+		cfg.Observable = &observable
+	}
 	// Each client builds the message again; this one finds a bad format or size now.
 	msg, err := registerFunctionMessage("Fn", id, cfg)
 	if err != nil {

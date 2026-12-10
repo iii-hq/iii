@@ -142,10 +142,12 @@ func TestFnKeepsNoBufferOfTheCaller(t *testing.T) {
 	request := []byte(`{"type":"object"}`)
 	metadata := []byte(`{"team":"a"}`)
 	local := false
-	def := Fn(fnTestCreate, RegisterFunctionOptions{RequestFormat: request, Metadata: metadata, LocalDispatch: &local})
+	observable := false
+	def := Fn(fnTestCreate, RegisterFunctionOptions{RequestFormat: request, Metadata: metadata, LocalDispatch: &local, Observable: &observable})
 	copy(request, []byte(`{"type":"string"}`))
 	copy(metadata, []byte(`{"team":"b"}`))
 	local = true
+	observable = true
 	if got := string(def.cfg.RequestFormat); got != `{"type":"object"}` {
 		t.Fatalf("request format %s", got)
 	}
@@ -154,6 +156,9 @@ func TestFnKeepsNoBufferOfTheCaller(t *testing.T) {
 	}
 	if *def.cfg.LocalDispatch {
 		t.Fatal("local dispatch changed with the caller's variable")
+	}
+	if *def.cfg.Observable {
+		t.Fatal("observable changed with the caller's variable")
 	}
 }
 
