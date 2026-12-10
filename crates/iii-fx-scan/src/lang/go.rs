@@ -221,13 +221,13 @@ fn declared(node: N, out: &mut Vec<String>) {
             }
         }
         // `type state = Local`: `state.Set(&l, ctx, x)` is a method expression.
+        "var_spec" | "const_spec" | "type_spec" | "type_alias" => {
+            out.extend(node.fields("name").into_iter().map(N::text));
+        }
+        // A spec of a group binds its names for the specs after it.
         "var_declaration" | "const_declaration" | "var_spec_list" | "type_declaration" => {
             for spec in node.named() {
-                if spec.is(&["var_spec", "const_spec", "type_spec", "type_alias"]) {
-                    out.extend(spec.fields("name").into_iter().map(N::text));
-                } else {
-                    declared(spec, out);
-                }
+                declared(spec, out);
             }
         }
         _ => {}

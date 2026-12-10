@@ -149,8 +149,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
     let mut events: Vec<(usize, Event)> = Vec::new();
     let mut in_functions: HashSet<String> = HashSet::new(); // the names of those imports
     for node in root.walk() {
-        let mut library = HashMap::new();
-        library_imports(node, &mut library);
+        let bound = bindings_of(node);
         let star = node.kind() == "import_from_statement"
             && library_path(&nfkc(&text(node.field("module_name"))))
                 .is_some_and(|prefix| prefix.is_empty())
@@ -158,24 +157,23 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
                 .named()
                 .iter()
                 .any(|part| part.kind() == "wildcard_import");
-        let mut other = Vec::new();
-        binds(node, &mut other);
-        if library.is_empty() && other.is_empty() && !star {
+        if bound.is_empty() && !star {
             continue;
         }
         if scope_of(node).is_some() {
-            in_functions.extend(library.into_keys());
+            in_functions.extend(
+                bound
+                    .into_iter()
+                    .filter_map(|(_, name, path)| path.map(|_| name)),
+            );
             continue;
         }
-        let at = bound_at(node);
-        events.extend(other.into_iter().map(|name| (at, Event::Other(name))));
-        events.extend(
-            library
-                .into_iter()
-                .map(|(name, path)| (at, Event::Library(name, path))),
-        );
+        events.extend(bound.into_iter().map(|(at, name, path)| match path {
+            Some(path) => (at, Event::Library(name, path)),
+            None => (at, Event::Other(name)),
+        }));
         if star {
-            events.push((at, Event::Star));
+            events.push((bound_at(node), Event::Star));
         }
     }
     // A node binds at its end, and a node in it can end before: the events go
@@ -336,6 +334,54 @@ fn runs_at_load(node: N) -> bool {
     true
 }
 
+/// The names that a node binds, in their order, each with its place and its
+/// path in the library (None: another value). The clauses of `import a as s,
+/// b as s` are in their order: the last one binds `s`.
+fn bindings_of(node: N) -> Vec<(usize, String, Option<Vec<String>>)> {
+    let at = bound_at(node);
+    if node.kind() == "import_statement" {
+        return node
+            .named()
+            .into_iter()
+            .map(|part| {
+                let (name, path) = import_clause(part);
+                (at, name, path)
+            })
+            .collect();
+    }
+    let mut other = Vec::new();
+    binds(node, &mut other);
+    let mut library = HashMap::new();
+    library_imports(node, &mut library);
+    other
+        .into_iter()
+        .map(|name| (at, name, None))
+        .chain(
+            library
+                .into_iter()
+                .map(|(name, path)| (at, name, Some(path))),
+        )
+        .collect()
+}
+
+/// The name that one clause of `import` binds, and its path in the library
+/// (None: another module).
+fn import_clause(part: N) -> (String, Option<Vec<String>>) {
+    let aliased = part.kind() == "aliased_import";
+    let name = nfkc(&if aliased {
+        text(part.field("name"))
+    } else {
+        part.text()
+    });
+    let path = import_of(&name, aliased);
+    let bound = if aliased {
+        nfkc(&text(part.field("alias")))
+    } else {
+        name.split('.').next().unwrap_or_default().to_string()
+    };
+    (bound, path)
+}
+
 /// The place where a node binds its names: its end. A `for` binds its target
 /// before its body, after the value it reads.
 fn bound_at(node: N) -> usize {
@@ -416,18 +462,8 @@ fn binds(node: N, out: &mut Vec<String>) {
         "function_definition" | "class_definition" => out.push(nfkc(&text(node.field("name")))),
         "import_statement" => {
             for part in node.named() {
-                let aliased = part.kind() == "aliased_import";
-                let name = nfkc(&if aliased {
-                    text(part.field("name"))
-                } else {
-                    part.text()
-                });
-                if import_of(&name, aliased).is_none() {
-                    out.push(if aliased {
-                        nfkc(&text(part.field("alias")))
-                    } else {
-                        name.split('.').next().unwrap_or_default().to_string()
-                    });
+                if let (name, None) = import_clause(part) {
+                    out.push(name);
                 }
             }
         }
@@ -534,16 +570,12 @@ fn local_binding(node: N, name: &str) -> Option<Local> {
                         found.clear();
                         break;
                     }
-                    let mut other = Vec::new();
-                    binds(n, &mut other);
-                    if other.iter().any(|bound| bound == name) {
-                        found.push((bound_at(n), None));
-                    }
-                    let mut library = HashMap::new();
-                    library_imports(n, &mut library);
-                    if let Some(path) = library.remove(name) {
-                        found.push((bound_at(n), Some(path)));
-                    }
+                    found.extend(
+                        bindings_of(n)
+                            .into_iter()
+                            .filter(|(_, bound, _)| bound == name)
+                            .map(|(at, _, path)| (at, path)),
+                    );
                     // A nested function, class or comprehension has its own scope;
                     // its name is bound here, and `:=` in a comprehension is too.
                     if !n.is(&["function_definition", "lambda", "class_definition"]) {
@@ -566,10 +598,10 @@ fn local_binding(node: N, name: &str) -> Option<Local> {
                         None => return Some(Local::Hidden),
                     }
                 }
-                if !class {
-                    later = true;
-                    nested = true;
-                }
+                // Out of a scope, an outer class body is not seen: not from a
+                // function, and not from a class body in it.
+                nested = true;
+                later |= !class;
             }
             "list_comprehension"
             | "set_comprehension"
@@ -616,19 +648,8 @@ fn library_imports(node: N, out: &mut HashMap<String, Vec<String>>) {
         }
     } else if node.kind() == "import_statement" {
         for part in node.named() {
-            let aliased = part.kind() == "aliased_import";
-            let name = nfkc(&if aliased {
-                text(part.field("name"))
-            } else {
-                part.text()
-            });
-            if let Some(prefix) = import_of(&name, aliased) {
-                let bound_as = if aliased {
-                    nfkc(&text(part.field("alias")))
-                } else {
-                    name.split('.').next().unwrap_or_default().to_string()
-                };
-                out.insert(bound_as, prefix);
+            if let (name, Some(path)) = import_clause(part) {
+                out.insert(name, path);
             }
         }
     }

@@ -329,6 +329,32 @@ fn javascript_the_cases_of_a_switch_are_one_block_and_a_for_var_is_the_function_
     );
 }
 
+/// A computed key of a method runs outside the scope of its parameters.
+#[test]
+fn javascript_a_computed_method_key_is_outside_its_parameters() {
+    let folder = worker(
+        "js-computed-key",
+        &[(
+            "worker.ts",
+            "import { state } from 'worker-clients'\n\
+             class C {\n\
+             \x20 [state.set({})](state) {\n\
+             \x20   return state.set({})\n\
+             \x20 }\n\
+             }\n\
+             const o = { [state.set({})](state) { return state.set({}) } }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&javascript())).expect("the scan");
+    assert_eq!(
+        bound(&found),
+        [
+            row(3, "state::set", "state.set"),
+            row(7, "state::set", "state.set"),
+        ]
+    );
+}
+
 /// A local object with the name of an import is not the library: its
 /// `set` is the local function, and the handler reaches it.
 #[test]
@@ -872,6 +898,59 @@ fn python_a_scope_runs_in_order_and_a_class_body_is_a_scope() {
     );
 }
 
+/// The clauses of one `import` bind in their order, and a class body in a
+/// class body does not see the outer class body.
+#[test]
+fn python_import_clauses_in_order_and_a_class_in_a_class() {
+    let folder = worker(
+        "py-clauses",
+        &[
+            (
+                "clauses.py",
+                "import worker_clients.state as s, other as s\n\
+                 s.set({})\n\
+                 import other as s, worker_clients.state as s\n\
+                 s.set({})\n\
+                 def f():\n\
+                 \x20   import worker_clients.state as s, other as s\n\
+                 \x20   s.set({})\n\
+                 def g():\n\
+                 \x20   import other as s, worker_clients.state as s\n\
+                 \x20   s.set({})\n",
+            ),
+            (
+                "classes.py",
+                "import other as s\n\
+                 class A:\n\
+                 \x20   import worker_clients.state as s\n\
+                 \x20   s.set({})\n\
+                 \x20   class B(s.set({})):\n\
+                 \x20       s.set({})\n",
+            ),
+        ],
+    );
+    let found = scan(&folder, Some(&python())).expect("the scan");
+    let mut rows: Vec<(&str, usize)> = found
+        .calls
+        .iter()
+        .filter(|call| call.how == "binding")
+        .map(|call| {
+            assert_eq!(call.target.as_deref(), Some("state::set"));
+            (call.file.as_str(), call.line)
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            ("classes.py", 4),
+            ("classes.py", 5),
+            ("clauses.py", 4),
+            ("clauses.py", 10),
+        ]
+    );
+}
+
 // ---------------------------------------------------------------- Rust
 
 fn rust() -> Bindings {
@@ -1336,6 +1415,33 @@ fn go_an_import_path_with_escapes_is_its_value() {
             row(12, "state::set", "r.Set"),
         ]
     );
+}
+
+/// A spec of a grouped `var` binds its name for the specs after it.
+#[test]
+fn go_a_spec_of_a_group_binds_for_the_specs_after_it() {
+    let folder = worker(
+        "go-group",
+        &[(
+            "main.go",
+            "package main\n\
+             import \"worker-clients/state\"\n\
+             func a() {\n\
+             \tvar (\n\
+             \t\tstate = Local{}\n\
+             \t\tresult = state.Set(ctx, input)\n\
+             \t)\n\
+             }\n\
+             func b() {\n\
+             \tvar (\n\
+             \t\tresult = state.Set(ctx, input)\n\
+             \t\tstate = Local{}\n\
+             \t)\n\
+             }\n",
+        )],
+    );
+    let found = scan(&folder, Some(&go())).expect("the scan");
+    assert_eq!(bound(&found), [row(11, "state::set", "state.Set")]);
 }
 
 /// A local value with the name of a package is not the library: its

@@ -222,7 +222,10 @@ fn shadowed(node: N, name: &str) -> bool {
         ]) {
             local.push(text(scope.field("name")));
         }
-        if scope.is(&FUNCTIONS) {
+        // A computed key of a method (`[state.set({})](state) {}`) is outside
+        // the scope of its parameters.
+        let in_key = scope.field("name").is_some_and(|key| within(node, key));
+        if scope.is(&FUNCTIONS) && !in_key {
             pattern_names(scope.field("parameters"), &mut local);
             pattern_names(scope.field("parameter"), &mut local);
             // `var` belongs to the function, in any block of its body. A default
