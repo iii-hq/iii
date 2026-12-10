@@ -797,6 +797,11 @@ function single() {
     fn(inBlock)
   }
 }
+function declared() {
+  function decl(p) { return p }
+  if (true) { var decl = async function replaced(p) { return p } }
+  fn(decl)
+}
 function switched() {
   var sw = async function outer(p) { return p }
   switch (0) {
