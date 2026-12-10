@@ -1394,6 +1394,22 @@ mod tests {
     /// Under Compose the console reads its own container's entry, not
     /// `console`, so the announcer has to look up the same name.
     #[test]
+    fn ade_containers_names_every_container_running_the_ade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  state:\n    worker: package://state\n    version: \"latest\"\n  web:\n    worker: package://ade\n    version: \"latest\"\n  legacy:\n    worker: package://console\n    version: \"latest\"\n",
+        )
+        .unwrap();
+        assert_eq!(ade_containers(&path), vec!["web", "legacy"]);
+        assert_eq!(
+            ade_containers(&dir.path().join("missing.yaml")),
+            vec!["ade"]
+        );
+    }
+
+    #[test]
     fn the_console_entry_is_the_ade_containers_compose_name() {
         let parse = |text: &str| {
             iii_compose::config::ComposeFile::parse(text, "/tmp/worker-compose.yaml").unwrap()
