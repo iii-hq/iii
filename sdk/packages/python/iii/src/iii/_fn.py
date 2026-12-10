@@ -66,6 +66,7 @@ class _Annotation:
     globals of ``target``, without the other annotations."""
 
     def __init__(self, target: Callable[..., Any], name: str, annotation: Any) -> None:
+        self.name = name
         self.__annotations__ = {name: annotation}
         self.__wrapped__ = target
 
@@ -82,8 +83,9 @@ def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
 
     The model is resolved at the first call, so a model defined after the
     handler counts. The wrapper keeps the signature and the hints of the
-    handler (of its ``__call__`` for a callable object), so the schemas and
-    the ``metadata`` argument stay as they are.
+    handler (of its ``__call__`` for a callable object, also when its input
+    has no annotation), so the schemas and the ``metadata`` argument stay as
+    they are.
     """
     # A callable object: the hints of its bound `__call__`; the object is what runs.
     call: Callable[..., Any] | None = getattr(handler, "__call__", None)
@@ -92,16 +94,20 @@ def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
         first = next(iter(inspect.signature(target).parameters.values()), None)
     except (TypeError, ValueError):
         return handler
-    if first is None or first.annotation is inspect.Parameter.empty:
-        return handler
-    hint = _Annotation(target, first.name, first.annotation)
+    hint: _Annotation | None = None
+    if first is not None and first.annotation is not inspect.Parameter.empty:
+        hint = _Annotation(target, first.name, first.annotation)
+    elif target is handler:
+        return handler  # nothing to convert, and its own hints are readable
     #: The model once resolved (``None``: not a model); empty until then.
     resolved: list[type[BaseModel] | None] = []
 
     def payload(data: Any) -> Any:
+        if hint is None:
+            return data  # no input annotation: the wrapper only carries the hints
         if not resolved:
             try:
-                annotation = get_type_hints(hint)[first.name]
+                annotation = get_type_hints(hint)[hint.name]
             except Exception:
                 return data  # not resolved yet: tried again on the next call
             resolved.append(annotation if _is_model(annotation) else None)

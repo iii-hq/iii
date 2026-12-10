@@ -693,3 +693,20 @@ def test_the_options_are_kept_as_they_were_when_defined(
         assert frame["metadata"] == {"tags": ["a"]}
         assert frame["request_format"] == {"type": "object", "properties": {"id": {"type": "string"}}}
         assert frame["args_format"] == {"type": "object", "properties": {"every": {"type": "string"}}}
+
+
+class UntypedInput:
+    def __call__(self, data, metadata=None) -> Count:
+        return Count(value=data["value"] * 2)
+
+
+def test_a_callable_object_with_an_untyped_input_keeps_its_response_schema(
+    connect: Callable[..., III], engine: FakeEngine
+) -> None:
+    fn(UntypedInput(), function_id="orders::untyped")
+    connect(engine)
+    frame = _registered(engine, "orders::untyped")
+    assert frame["response_format"]["title"] == "Count"
+    assert "request_format" not in frame
+    # The payload reaches the object as it is.
+    assert _answer(engine, "orders::untyped", {"value": 21}, "inv-1")["result"] == {"value": 42}
