@@ -824,6 +824,7 @@ fn(async function c(p) { return p }, { function_id: 'w::three', 'function_id': '
 fn(async function d(p) { return p }, { function_id: 'w::kept', get other() { return 1 } })
 fn(async function e(p) { return p }, { function_id: 'w::five', 'function\u005fid': 'w::six' })
 fn(async function f(p) { return p }, { function_id: 'w::seven', function\u005fid: 'w::eight' })
+fn(async function g(p) { return p }, { function_id: 'w::nine', function\u005fid })
 "#;
 
 /// A method or an accessor with a quoted or computed name, or a key with an
