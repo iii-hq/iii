@@ -107,11 +107,13 @@ def python_type_to_format(annotation: Any) -> dict[str, Any] | None:
 
 class _Hint:
     """One annotation of ``func``, as ``get_type_hints`` reads it: in the
-    globals of ``func``, without its other annotations."""
+    globals of ``func`` and with its type parameters (PEP 695), without its
+    other annotations."""
 
     def __init__(self, func: Any, name: str, annotation: Any) -> None:
         self.__annotations__ = {name: annotation}
         self.__wrapped__ = func
+        self.__type_params__ = getattr(func, "__type_params__", ())
 
 
 def _class_names(func: Any) -> dict[str, Any] | None:
