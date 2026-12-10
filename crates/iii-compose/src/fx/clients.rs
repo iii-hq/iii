@@ -223,6 +223,18 @@ pub fn guest_place(library: &Library, worker: &Path) -> String {
         .unwrap_or_else(|| WORKER_CLIENTS_GUEST_PATH.to_string())
 }
 
+/// The second place of a linked library in the VM of a worker: the folder
+/// that `worker-clients` links to, by the same rule. npm saves that folder (it
+/// resolves links) in `package.json` and `package-lock.json`, whatever path
+/// its install names. A link there goes to [`guest_place`]: one read-only
+/// copy. None for a folder, or when one place is in the other.
+pub fn guest_alias(library: &Library, worker: &Path) -> Option<String> {
+    let place = guest_place(library, worker);
+    let alias = guest_path(&relative(worker, &library.folder))?;
+    let apart = !Path::new(&alias).starts_with(&place) && !Path::new(&place).starts_with(&alias);
+    apart.then_some(alias)
+}
+
 /// A path relative to the worker as a shell in the VM reads it from `/work`:
 /// `..` at `/` stays at `/`. None for a path with a root (another drive).
 pub fn guest_path(path: &str) -> Option<String> {
@@ -550,6 +562,9 @@ mod tests {
         assert_eq!(place(&library, "state"), "/worker-clients");
         assert_eq!(place(&library, "a/b/c"), "/worker-clients");
         assert_eq!(place(&library, "."), "/work/worker-clients");
+        // A folder has one place.
+        assert_eq!(guest_alias(&library, &tree.path(".")), None);
+        assert_eq!(guest_alias(&library, &tree.path("workers/state")), None);
         assert!(holds(
             &library,
             &tree.path("worker-clients/javascript/state.js")
@@ -563,6 +578,11 @@ mod tests {
         assert_eq!(library.folder, tree.path("shared/clients"));
         assert_eq!(place(&library, "."), "/work/worker-clients");
         assert_eq!(place(&library, "workers/state"), "/worker-clients");
+        // The place of the target too, from the same worker folder.
+        let alias = |worker: &str| guest_alias(&library, &tree.path(worker));
+        assert_eq!(alias(".").as_deref(), Some("/work/shared/clients"));
+        assert_eq!(alias("workers/state").as_deref(), Some("/shared/clients"));
+        assert_eq!(alias("shared").as_deref(), Some("/work/clients"));
         assert!(holds(
             &library,
             &tree.path("shared/clients/javascript/state.js")

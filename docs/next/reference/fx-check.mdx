@@ -338,7 +338,15 @@ A path from `/work` resolves with any number of `../`: `/work/..` is `/`, so
 `../worker-clients/javascript` and `../../worker-clients/javascript` are both
 `/worker-clients/javascript`. A link `worker-clients` keeps its name in the VM, with the files of
 the folder that it links to. The upload of a worker in the compose folder has no file of the
-library: the library archive gives them.
+library: the library archive gives them. The install paths of `fx::generate` go through the same
+name, so they read the library in the VM.
+
+When `worker-clients` is a link, the VM also has a link at the place of its target, by the same
+rule: with `worker-clients -> shared/clients`, `/work/shared/clients` for a worker in the compose
+folder and `/shared/clients` for a worker in `workers/<w>`. It goes to the one copy of the library.
+npm saves the target of a link in `package.json` and `package-lock.json`
+(`file:../../shared/clients/javascript`), whatever path its install names. The link is best effort:
+a file or folder already at that place stays.
 
 The names that stay out of the upload of a worker stay out of the library archive too. Each VM gets
 its own copy: a write in it does not reach the library on the host. The files and folders of the

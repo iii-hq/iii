@@ -346,18 +346,20 @@ impl Vm {
     /// Puts the library `worker-clients` of the project at `place` (see
     /// [`super::clients::guest_place`]), so a path from the worker folder
     /// (`../../worker-clients/javascript`, `./worker-clients/javascript`)
-    /// reads the same files from `/work` as on the host. See [`library_script`].
+    /// reads the same files from `/work` as on the host. A linked library has
+    /// a link at `alias` too ([`super::clients::guest_alias`]). See [`library_script`].
     pub async fn upload_library(
         &self,
         stack: &Stack,
         archive: Vec<u8>,
         place: &str,
+        alias: Option<&str>,
     ) -> Result<(), FxError> {
         let staged = format!("{STATE}/worker-clients.tar.gz");
         self.write(stack, &staged, Content::Bytes(archive)).await?;
         self.must(
             stack,
-            &library_script(&staged, place),
+            &library_script(&staged, place, alias),
             "the upload of worker-clients",
         )
         .await
@@ -759,12 +761,21 @@ pub fn quote(text: &str) -> String {
 /// no write bit, then a read-only bind mount. `sandbox::fs::write` has no
 /// read-only mode, so the guest does it. The mount is best effort: when
 /// `mount` is not there or fails, the folder keeps only the mode, which root
-/// can still write through.
-pub fn library_script(staged: &str, place: &str) -> String {
+/// can still write through. With `alias`, a link there goes to `place`,
+/// unless something is there already; it is best effort too.
+pub fn library_script(staged: &str, place: &str, alias: Option<&str>) -> String {
     let guest = quote(place);
+    let link = alias.map_or_else(String::new, |alias| {
+        let parent = Path::new(alias).parent().unwrap_or(Path::new("/"));
+        format!(
+            " && {{ [ -e {link} ] || [ -L {link} ] || {{ mkdir -p {parent} && ln -s {guest} {link}; }} 2>/dev/null || true; }}",
+            link = quote(alias),
+            parent = quote(&parent.to_string_lossy()),
+        )
+    });
     format!(
         "mkdir -p {guest} && tar -xzf {staged} -C {guest} && rm {staged} && chmod -R a-w {guest} && \
-         {{ {{ mount --bind {guest} {guest} && mount -o remount,bind,ro {guest}; }} 2>/dev/null || true; }}",
+         {{ {{ mount --bind {guest} {guest} && mount -o remount,bind,ro {guest}; }} 2>/dev/null || true; }}{link}",
         staged = quote(staged)
     )
 }
@@ -921,7 +932,7 @@ mod tests {
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).expect("mkdir");
         let log = root.join("mount.log");
-        let run = |guest: &Path, mounts: bool| {
+        let run = |guest: &Path, mounts: bool, alias: Option<&Path>| {
             let staged = root.join("staged.tar.gz");
             std::fs::write(&staged, &bytes).expect("write");
             let stub = bin.join("mount");
@@ -935,8 +946,12 @@ mod tests {
             )
             .expect("write");
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-            let script =
-                library_script(&staged.display().to_string(), &guest.display().to_string());
+            let alias = alias.map(|alias| alias.display().to_string());
+            let script = library_script(
+                &staged.display().to_string(),
+                &guest.display().to_string(),
+                alias.as_deref(),
+            );
             let path = format!(
                 "{}:{}",
                 bin.display(),
@@ -951,7 +966,8 @@ mod tests {
             assert!(!staged.exists(), "the archive is removed");
         };
         let guest = root.join("guest");
-        run(&guest, false);
+        let alias = root.join("shared/clients");
+        run(&guest, false, Some(&alias));
         assert_eq!(
             std::fs::read_to_string(guest.join("javascript/state.js")).expect("read"),
             "// iii:generated\n"
@@ -961,6 +977,12 @@ mod tests {
             "go\n"
         );
         assert!(!guest.join("javascript/node_modules").exists());
+        // The alias is a link to the one copy.
+        assert_eq!(std::fs::read_link(&alias).expect("a link"), guest);
+        assert_eq!(
+            std::fs::read_to_string(alias.join("javascript/state.js")).expect("read"),
+            "// iii:generated\n"
+        );
         let mode = |path: &Path| {
             std::fs::metadata(path)
                 .expect("metadata")
@@ -977,7 +999,11 @@ mod tests {
         // A guest with `mount`: the bind mount, then read-only.
         let other = root.join("other");
         std::fs::remove_file(&log).expect("rm");
-        run(&other, true);
+        // A folder at the alias place stays as it is.
+        let taken = root.join("taken");
+        std::fs::create_dir(&taken).expect("mkdir");
+        run(&other, true, Some(&taken));
+        assert_eq!(std::fs::read_dir(&taken).expect("read").count(), 0);
         let o = other.display().to_string();
         assert_eq!(
             std::fs::read_to_string(&log).expect("log"),

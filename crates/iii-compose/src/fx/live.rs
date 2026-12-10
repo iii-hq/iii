@@ -356,6 +356,8 @@ struct Worker {
     files: Vec<(PathBuf, String)>,
     /// Where its VM has the library (see [`clients::guest_place`]).
     library: String,
+    /// The second place of a linked library (see [`clients::guest_alias`]).
+    alias: Option<String>,
     install: String,
     start: String,
     environment: IndexMap<String, String>,
@@ -372,6 +374,7 @@ impl Worker {
             image: BINARY_IMAGE,
             files: vec![(binary.to_path_buf(), name.clone())],
             library: WORKER_CLIENTS_GUEST_PATH.to_string(),
+            alias: None,
             install: String::new(),
             start: format!("./{name}"),
             environment: member.environment.clone(),
@@ -400,15 +403,19 @@ impl Worker {
             Run::Build { start, .. } | Run::Binary { start, .. } => (String::new(), start.clone()),
             Run::Package { .. } => (String::new(), String::new()),
         };
-        let library = match (library, &member.folder) {
-            (Some(library), Some(folder)) => clients::guest_place(library, folder),
-            _ => WORKER_CLIENTS_GUEST_PATH.to_string(),
+        let (library, alias) = match (library, &member.folder) {
+            (Some(library), Some(folder)) => (
+                clients::guest_place(library, folder),
+                clients::guest_alias(library, folder),
+            ),
+            _ => (WORKER_CLIENTS_GUEST_PATH.to_string(), None),
         };
         Worker {
             name: member.name.clone(),
             image: member.run.image(),
             files,
             library,
+            alias,
             install,
             start,
             environment: member.environment.clone(),
@@ -520,7 +527,8 @@ impl Live {
             async move {
                 vm.upload(stack, bytes).await?;
                 if let Some(library) = library {
-                    vm.upload_library(stack, library, &worker.library).await?;
+                    vm.upload_library(stack, library, &worker.library, worker.alias.as_deref())
+                        .await?;
                 }
                 Ok::<_, FxError>(())
             }
@@ -1073,11 +1081,16 @@ mod tests {
                 "link: {link}"
             );
             assert_eq!(web.library, "/work/worker-clients", "link: {link}");
-            assert_eq!(
-                worker("workers/other").library,
-                "/worker-clients",
-                "link: {link}"
-            );
+            let other = worker("workers/other");
+            assert_eq!(other.library, "/worker-clients", "link: {link}");
+            // npm saves the target of a link: the VM has it there too.
+            let (web_alias, other_alias) = if link {
+                (Some("/work/shared/clients"), Some("/shared/clients"))
+            } else {
+                (None, None)
+            };
+            assert_eq!(web.alias.as_deref(), web_alias, "link: {link}");
+            assert_eq!(other.alias.as_deref(), other_alias, "link: {link}");
         }
     }
 
