@@ -1,5 +1,6 @@
 mod channels;
 pub mod context;
+mod definitions;
 mod dispatch;
 pub mod engine;
 pub mod error;
@@ -47,6 +48,110 @@ pub mod errors {
 // the crate root. Grouping them here would re-surface clean-break helpers
 // types into the SDK, which the `compile_fail` doctests below deliberately
 // forbid. Hence the `internal` grouping is a no-op for Rust.
+
+/// Defines a function at module level, and [`register_worker`] registers it.
+///
+/// The function stays as written: other code calls it as a plain `fn`. The
+/// attribute adds a definition beside it, collected before `main` runs. Each
+/// client that [`register_worker`] makes registers every definition of the
+/// process, before it connects, with the same `RegisterFunction` message as
+/// [`IIIClient::register_function`].
+///
+/// ```rust,no_run
+/// use iii_sdk::{Error, InitOptions, register_worker};
+/// use schemars::JsonSchema;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Deserialize, JsonSchema)]
+/// pub struct NewOrder {
+///     sku: String,
+///     qty: u32,
+/// }
+///
+/// #[derive(Serialize, JsonSchema)]
+/// pub struct Order {
+///     id: String,
+/// }
+///
+/// #[iii_sdk::function(function_id = "orders::create", description = "Create an order")]
+/// pub async fn create(order: NewOrder) -> Result<Order, Error> {
+///     Ok(Order { id: format!("{}-{}", order.sku, order.qty) })
+/// }
+///
+/// let worker = register_worker("ws://localhost:49134", InitOptions::default());
+/// // `orders::create` is registered on `worker`.
+/// # worker.shutdown();
+/// ```
+///
+/// # The function
+///
+/// A module-level `fn`, sync or `async`, in a form of
+/// [`RegisterFunction::new`] and [`RegisterFunction::new_async`]: the request
+/// as its argument, and the metadata (`Option<Value>`) as an optional second
+/// one. It returns `Result<R, Error>`.
+///
+/// # The id
+///
+/// `function_id = "<worker>::<name>"` sets the id. Without it, the id is the
+/// worker's name, `::`, and the function's name as written: `create` in the
+/// `orders` worker is `orders::create`. The worker's name is the top-level
+/// `name` of the nearest `iii.worker.yaml` at or above the crate's folder
+/// (`CARGO_MANIFEST_DIR`), read when the crate compiles. Cargo compiles the
+/// crate again when that file changes. `III_WORKER_NAME` does not change ids.
+///
+/// Cargo does not compile the crate again when a nearer `iii.worker.yaml` is
+/// added later: stable Rust cannot track a file that does not exist, so an
+/// incremental build keeps the ids of the manifest above it. After you add a
+/// nearer manifest, set `function_id`, change a source file of the crate, or
+/// run `cargo clean`.
+///
+/// The inferred id must match the pattern of a function id: two parts or
+/// more of ASCII letters, digits, `_` and `-`, joined by `::`. `function_id`
+/// is required, and its absence is a compile error, when no manifest is
+/// found, the manifest has no top-level `name`, or the inferred id does not
+/// match the pattern (a worker name with a `.`, for example). An id set with
+/// `function_id` is taken as the registration call takes it: any id that is
+/// not empty.
+///
+/// # Options
+///
+/// The options of the registration call, by the names of the
+/// [`RegisterFunction`] methods:
+///
+/// | Option | Value | Same as |
+/// | --- | --- | --- |
+/// | `function_id` | string literal | the id of [`IIIClient::register_function`] |
+/// | `description` | `impl Into<String>` | [`RegisterFunction::description`] |
+/// | `metadata` | `Value` | [`RegisterFunction::metadata`] |
+/// | `request_format` | `Value` | [`RegisterFunction::request_format`] |
+/// | `response_format` | `Value` | [`RegisterFunction::response_format`] |
+/// | `args_format` | a type | [`RegisterFunction::args_format`] |
+/// | `args_format_value` | `Value` | [`RegisterFunction::args_format_value`] |
+/// | `private` | none, or `bool` | [`RegisterFunction::private`] |
+/// | `observable` | `bool` | [`RegisterFunction::observable`] |
+/// | `local_dispatch` | `bool` | [`RegisterFunction::local_dispatch`] |
+///
+/// The values other than `function_id` are expressions, evaluated each time
+/// a client registers the function.
+///
+/// # Schemas
+///
+/// The request and response schemas come from the first of: the options,
+/// the handler's types (as [`RegisterFunction::new`] derives them), and the
+/// `request` and `response` of the function's entry in `interface.json`.
+///
+/// # A duplicate id
+///
+/// Two definitions with one id, or a definition and a registration call with
+/// its id, panic as two registration calls with one id do.
+pub use iii_sdk_macros::function;
+
+/// Items of the expansion of [`function`]. Not public API.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::definitions::{FunctionDefinition, private};
+    pub use inventory;
+}
 
 pub use context::{InvocationCtx, current_client, current_invocation, scope};
 pub use error::{Error, InvocationError};
@@ -195,6 +300,9 @@ pub fn register_worker(address: &str, options: InitOptions) -> IIIClient {
     if let Some(cfg) = otel {
         iii.set_otel_config(cfg);
     }
+
+    // The functions of `#[iii_sdk::function]`, in the first registrations.
+    definitions::register_all(&iii);
 
     iii.connect();
 
