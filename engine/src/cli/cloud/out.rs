@@ -32,6 +32,9 @@ pub struct Out {
     /// What [`Out::json`] printed, for a test to read.
     #[cfg(test)]
     pub printed: std::sync::Mutex<Vec<Value>>,
+    /// The lines [`Out::line`] printed, for a test to read.
+    #[cfg(test)]
+    pub lines: std::sync::Mutex<Vec<String>>,
 }
 
 impl Out {
@@ -52,11 +55,15 @@ impl Out {
             github: std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true"),
             #[cfg(test)]
             printed: Default::default(),
+            #[cfg(test)]
+            lines: Default::default(),
         }
     }
 
     /// One line for a person.
     pub fn line(&self, text: &str) {
+        #[cfg(test)]
+        self.lines.lock().unwrap().push(text.to_owned());
         if self.json {
             let _ = writeln!(std::io::stderr().lock(), "{text}");
         } else {
@@ -67,17 +74,32 @@ impl Out {
     /// The first line of a failure: `::error::` in GitHub Actions (shown as an annotation), else
     /// `error:`.
     fn failure_line(&self, text: &str) -> String {
+        self.flagged(text, "error", "31")
+    }
+
+    /// `text` flagged as `kind` (`error`, `warning`): `::<kind>::` in GitHub Actions (shown as an
+    /// annotation), else `<kind>:`, in `color` on a terminal.
+    fn flagged(&self, text: &str, kind: &str, color: &str) -> String {
         if self.github {
             let escaped = text
                 .replace('%', "%25")
                 .replace('\r', "%0D")
                 .replace('\n', "%0A");
-            format!("::error::{escaped}")
+            format!("::{kind}::{escaped}")
         } else if self.err_color {
-            format!("\x1b[31merror:\x1b[0m {text}")
+            format!("\x1b[{color}m{kind}:\x1b[0m {text}")
         } else {
-            format!("error: {text}")
+            format!("{kind}: {text}")
         }
+    }
+
+    /// Something the command did that may not be what was meant, on stderr: `::warning::` in
+    /// GitHub Actions, else `warning:`.
+    pub fn warn(&self, text: &str) {
+        let line = self.flagged(text, "warning", "33");
+        #[cfg(test)]
+        self.lines.lock().unwrap().push(line.clone());
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
     }
 
     /// Why the command did not succeed, on stderr, then the lines that say what to do.
@@ -124,6 +146,7 @@ impl Out {
             err_color: false,
             github: false,
             printed: Default::default(),
+            lines: Default::default(),
         }
     }
 

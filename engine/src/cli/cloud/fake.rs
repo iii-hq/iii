@@ -26,6 +26,8 @@ use super::session::Source;
 pub struct Received {
     pub head: String,
     pub size: usize,
+    /// The archive sent.
+    pub body: Vec<u8>,
 }
 
 /// The uploads the proxy received, in order.
@@ -271,6 +273,7 @@ async fn upload(
     uploads.lock().unwrap().push(Received {
         head: head.clone(),
         size: body.len(),
+        body: body.clone(),
     });
     let busy_now = {
         let mut left = busy.lock().unwrap();
