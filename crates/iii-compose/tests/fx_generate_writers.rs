@@ -426,6 +426,7 @@ fn a_python_module_has_the_name_that_python_reads() {
     let ids: &[&str] = &[
         "\u{ff53}\u{ff54}\u{ff41}\u{ff54}\u{ff45}::get",
         "clients::get",
+        "clients::calls::get",
         "shop::a-b::x",
         "shop::a::b::y",
     ];
@@ -463,20 +464,24 @@ fn a_python_module_has_the_name_that_python_reads() {
     ] {
         assert!(shop.contains(line), "{line}\n{shop}");
     }
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 5] = [
         (
             &["\u{ff43}lient::get"],
             "`w`: `\u{ff43}lient::get` gives the module `client`, a name that the package cannot give a module.",
         ),
         (
-            // `ℂlient` is `Client`: the name of the client type of the package.
-            &["\u{2102}lient::get"],
-            "`w`: `\u{2102}lient::get` gives the module `Client`, a name that the package cannot give a module.",
-        ),
-        (
             // `ℂlients` is `Clients`, the class of `with_client`.
             &["\u{2102}lients::get"],
-            "`w`: `\u{2102}lients::get` gives the module `Clients`, a name that the package cannot give a module.",
+            "`w`: `\u{2102}lients::get` gives the Python name `\u{2102}lients`, which Python reads as `Clients`: a name with an upper-case letter can be a name of the package.",
+        ),
+        (
+            // `ℂalls` is `Calls`, the class of the calls of the module.
+            &["state::\u{2102}alls::get"],
+            "`w`: `state::\u{2102}alls::get` gives the Python name `\u{2102}alls`, which Python reads as `Calls`: a name with an upper-case letter can be a name of the package.",
+        ),
+        (
+            &["with_client::get"],
+            "`w`: `with_client::get` gives the module `with_client`, a name that the package cannot give a module.",
         ),
         (
             &["state::a", "\u{ff53}tate::b"],

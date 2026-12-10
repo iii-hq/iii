@@ -42,10 +42,10 @@ const PACKAGE: &str = "worker_clients";
 /// The end of the name of the async call of a function.
 const ASYNC: &str = "_async";
 
-/// The names that `worker_clients/__init__.py` gives: no module of a worker
-/// can have one. (`binding_names` gives a name in lower case, with `_` first
-/// only before a digit; an upper-case letter comes from NFKC: `ℂ` is `C`.)
-const ROOT: [&str; 3] = ["Client", "Clients", "with_client"];
+/// The names in lower case that `worker_clients/__init__.py` gives: no module
+/// of a worker can have one. Its other names (`Client`, `Clients`) have an
+/// upper-case letter, and no name of a call can (see [`check_name`]).
+const ROOT: [&str; 1] = ["with_client"];
 
 /// The files of the package, in lower case: a file system that folds case
 /// reads `Client.py` as `client.py`.
@@ -218,10 +218,23 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
 }
 
 /// A name of a module, a namespace or a call that Python takes, else why not.
+///
+/// `binding_names` gives a name in lower case, and the classes, types and
+/// imports of the package have an upper-case letter or start with `_`. A
+/// letter with no lower case can still give an upper-case letter in NFKC,
+/// as Python reads a name (`ℂalls` is `Calls`): such a name is refused, so
+/// that no call replaces a name of the package.
 fn check_name(worker: &str, name: &str, id: &str) -> Result<(), FxError> {
     if !is_identifier(name) {
         return Err(bad(format!(
             "`{worker}`: `{id}` gives the Python name `{name}`, which is not a name of Python."
+        )));
+    }
+    let read = folded(name, true);
+    if read != read.to_lowercase() {
+        return Err(bad(format!(
+            "`{worker}`: `{id}` gives the Python name `{name}`, which Python reads as `{read}`: \
+             a name with an upper-case letter can be a name of the package."
         )));
     }
     Ok(())
