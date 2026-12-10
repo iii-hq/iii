@@ -276,14 +276,25 @@ fn help_sections(meta: &Value) -> Vec<String> {
     sections
 }
 
-/// The effects that the function registered (iii fx): its grade, the laws
-/// that its author states, and one row per item. `None` when the function
-/// registered none, as with an engine without iii fx.
+/// The effects that the function registered (iii fx): the grade that counts,
+/// the laws that its author states, and one row per item. `None` when the
+/// function registered none, as with an engine without iii fx.
 fn effects_md(meta: &Value) -> Option<String> {
     let effects = meta.get("effects").filter(|v| v.is_object())?;
     let text = |value: Option<&Value>| cell(value.and_then(Value::as_str).unwrap_or(""));
 
-    let mut md = format!("\n**Effects:** grade `{}`", text(effects.get("grade")));
+    // The grade that counts is the row's `grade`. An engine without the
+    // ceiling sends none: the grade of the file counts.
+    let file = text(effects.get("grade"));
+    let counts = meta
+        .get("grade")
+        .filter(|grade| grade.is_string())
+        .map_or_else(|| file.clone(), |grade| text(Some(grade)));
+    let mut md = format!("\n**Effects:** grade `{counts}`");
+    if counts != file {
+        // Lower than the file grade, so it is the ceiling of the worker.
+        md.push_str(&format!(" (file: `{file}`, ceiling: `{counts}`)"));
+    }
     let laws: Vec<String> = effects
         .get("laws")
         .and_then(Value::as_array)
@@ -294,6 +305,11 @@ fn effects_md(meta: &Value) -> Option<String> {
     }
     md.push('\n');
 
+    // `list: null`: a function with no source; `[]`: no effects.
+    if effects.get("list").is_some_and(Value::is_null) {
+        md.push_str("\n  *(not known: no source)*\n");
+        return Some(md);
+    }
     let list = effects.get("list").and_then(Value::as_array);
     let Some(list) = list.filter(|list| !list.is_empty()) else {
         md.push_str("\n  *(no effects)*\n");
@@ -638,6 +654,36 @@ mod tests {
     }
 
     #[test]
+    fn the_effects_show_the_grade_that_counts_and_the_file_grade_when_they_differ() {
+        let effects = json!({ "list": [], "grade": "confirmed", "laws": ["idempotent"] });
+
+        let capped = json!({ "effects": effects, "grade": "self-declared" });
+        assert!(
+            rendered(&capped).contains(
+                "**Effects:** grade `self-declared` (file: `confirmed`, ceiling: \
+                 `self-declared`) · idempotent (stated)\n"
+            ),
+            "{}",
+            rendered(&capped)
+        );
+
+        let same = json!({ "effects": effects, "grade": "confirmed" });
+        assert!(
+            rendered(&same).contains("**Effects:** grade `confirmed` · idempotent (stated)\n"),
+            "{}",
+            rendered(&same)
+        );
+
+        // An engine without the ceiling sends no `grade`: the file grade counts.
+        let older = json!({ "effects": effects });
+        assert!(
+            rendered(&older).contains("**Effects:** grade `confirmed` · idempotent (stated)\n"),
+            "{}",
+            rendered(&older)
+        );
+    }
+
+    #[test]
     fn effects_without_items_say_so_and_no_effects_show_nothing() {
         let meta = json!({ "effects": { "list": [], "grade": "declared", "laws": [] } });
         let help = rendered(&meta);
@@ -645,6 +691,18 @@ mod tests {
         assert!(help.contains("*(no effects)*"), "{help}");
 
         assert!(!rendered(&json!({ "function_id": "a::b" })).contains("**Effects"));
+    }
+
+    #[test]
+    fn a_null_list_says_that_the_effects_are_not_known() {
+        let meta = json!({
+            "effects": { "list": null, "grade": "unknown", "laws": null },
+            "grade": "unknown"
+        });
+        let help = rendered(&meta);
+        assert!(help.contains("**Effects:** grade `unknown`\n"), "{help}");
+        assert!(help.contains("*(not known: no source)*"), "{help}");
+        assert!(!help.contains("*(no effects)*"), "{help}");
     }
 
     #[test]
