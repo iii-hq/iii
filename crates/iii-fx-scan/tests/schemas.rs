@@ -9,32 +9,20 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iii_fx_scan::{Derived, Schemas, scan};
 use serde_json::{Value, json};
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-/// A new worker folder with these files.
-fn worker(files: &[(&str, &str)]) -> PathBuf {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("iii-fx-scan-schemas")
-        .join(NEXT.fetch_add(1, Ordering::SeqCst).to_string());
-    if folder.exists() {
-        fs::remove_dir_all(&folder).expect("remove the old folder");
-    }
+/// The schemas of a new worker folder with these files. The folder is gone
+/// after the scan.
+fn schemas(files: &[(&str, &str)]) -> BTreeMap<String, Schemas> {
+    let folder = tempfile::tempdir().expect("a folder");
     for (file, text) in files {
-        let path = folder.join(file);
+        let path = folder.path().join(file);
         fs::create_dir_all(path.parent().expect("a parent")).expect("make the folder");
         fs::write(path, text).expect("write the file");
     }
-    folder
-}
-
-fn schemas(files: &[(&str, &str)]) -> BTreeMap<String, Schemas> {
-    scan(&worker(files), None).expect("the scan").schemas
+    scan(folder.path(), None).expect("the scan").schemas
 }
 
 /// The schemas of `w::f`, a handler after `types` (one line of types: the handler is on line 2).
