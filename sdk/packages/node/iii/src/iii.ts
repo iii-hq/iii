@@ -31,6 +31,7 @@ import {
 import { streamInUseError } from './channels'
 import { InvocationError, isErrorBody, ObserveRejection, RegistrationRejectedError, StreamAbortedError } from './errors'
 import { compileFilter, FilterError } from './filter'
+import { registerDefinitions } from './fn'
 import {
   DEFAULT_BRIDGE_RECONNECTION_CONFIG,
   DEFAULT_INVOCATION_TIMEOUT_MS,
@@ -558,6 +559,10 @@ class Sdk implements IIIClient {
     this.interface = iface
     if (warning) this.logWarn(warning)
 
+    // The functions that `fn` defined in the process. Before the connection:
+    // a definition this client refuses leaves no client and no socket.
+    registerDefinitions(this)
+
     // Lets `iii ps` find this worker however it was started.
     this.removeProcessMarker = announceProcess(this.address, this.workerName)
 
@@ -617,8 +622,12 @@ class Sdk implements IIIClient {
     // `localDispatch` is this SDK's alone; `private: false` and
     // `observable: true` are the defaults and are not sent.
     const { localDispatch, private: isPrivate, observable, ...wireOptions } = options ?? {}
+    // iii fx: a schema of the options wins; else the one of `interface.json`.
+    const schemas = this.interface.schemas(functionId)
     const registration = {
       ...wireOptions,
+      ...(wireOptions.request_format == null && schemas.request ? { request_format: schemas.request } : {}),
+      ...(wireOptions.response_format == null && schemas.response ? { response_format: schemas.response } : {}),
       ...(isPrivate === true ? { private: true } : {}),
       ...(observable === false ? { observable: false } : {}),
     }
