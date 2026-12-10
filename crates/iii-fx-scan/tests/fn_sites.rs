@@ -834,3 +834,20 @@ fn quoted_and_computed_names_in_the_options() {
     let found = scan_worker(&folder, None, Some("w")).expect("the scan");
     assert_eq!(ids(&found), ["w::four", "w::kept"]);
 }
+
+const RUST_ROOTED: &str = r#"use std as iii_sdk;
+
+#[::iii_sdk::function]
+fn rooted(p: In) -> Out { p }
+
+#[iii_sdk::function]
+fn aliased(p: In) -> Out { p }
+"#;
+
+/// `::iii_sdk` is the crate, whatever a `use` names `iii_sdk`.
+#[test]
+fn rust_rooted_path() {
+    let folder = worker("rust-rooted", &[("src/main.rs", RUST_ROOTED)]);
+    let found = scan_worker(&folder, None, Some("w")).expect("the scan");
+    assert_eq!(ids(&found), ["w::rooted"]);
+}

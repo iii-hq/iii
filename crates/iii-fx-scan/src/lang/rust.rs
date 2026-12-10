@@ -557,12 +557,16 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
         let Some(attribute) = node.named().into_iter().find(|n| n.kind() == "attribute") else {
             continue;
         };
-        // `::iii_sdk::function` is `iii_sdk::function`.
-        let path: Vec<String> = parts(attribute.named().first().copied())
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect();
-        if path.is_empty() || resolved(node, &path) != sdk {
+        let mut path = parts(attribute.named().first().copied());
+        // `::iii_sdk::function` names the crate: a `use` does not change it.
+        let rooted = path.first().is_some_and(String::is_empty);
+        path.retain(|part| !part.is_empty());
+        let full = if rooted || path.is_empty() {
+            path
+        } else {
+            resolved(node, &path)
+        };
+        if full != sdk {
             continue;
         }
         // The item of the attribute: the function after it and its other attributes.
