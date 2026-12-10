@@ -95,8 +95,10 @@ pub enum CloudCommand {
     /// An environment built by its CI (Built by your CI, in its settings) builds nothing: only
     /// that compose file and lock are sent, at the path of the environment's compose file, and
     /// the rest of the folder stays here. Run `iii build --publish` first, in the folder of the
-    /// compose file; without its files, or with `--commit`, the deploy is refused before
-    /// anything is sent.
+    /// compose file; in a git checkout, git must be installed, to check that they were built
+    /// from that compose file. Without its files, with files built from another compose file, or
+    /// with `--commit`, the deploy is refused before anything is sent. An iii cloud that doesn't
+    /// say how the environment deploys gets the whole folder, with a warning.
     ///
     /// `III_TOKEN` (an API key, `iii_…`) names the environment, or, for a key of several
     /// environments, `--env` picks one of them. In GitHub Actions without it, a job with
@@ -636,9 +638,12 @@ where
 
 /// Runs `git -C <dir> <args>`: its trimmed output, or `None` when git fails or says nothing.
 pub fn git(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+    // The repository of `dir`, not one the environment names (a git hook sets `GIT_DIR`).
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .args(args)
         .output()
         .ok()?;
