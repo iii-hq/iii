@@ -1,0 +1,109 @@
+---
+title: "Define functions with fn"
+description:
+  "Define the functions of a Node.js worker at module level with fn: the id comes from the worker's
+  name and the function's name, and each client of the process registers them."
+owner: "devrel"
+type: "how-to"
+---
+
+Use `fn` when a JavaScript or TypeScript worker defines its functions at module level, before it
+makes its client, and each function id is the worker's name and the function's name.
+
+<Callout type="info">
+  For each option of the registration, see
+  [`registerFunction`](../reference/sdk-node#registerfunction). For the `request` and `response`
+  keys of `interface.json`, see [`fx::check`](../reference/fx-check#a-function).
+</Callout>
+
+## Before you start
+
+- A worker folder with an `iii.worker.yaml`. Its top-level `name` is the first part of each id
+  that `fn` infers:
+
+  ```yaml iii.worker.yaml
+  iii: v1
+  name: orders
+  ```
+
+## Steps
+
+<Steps>
+  <Step title="Define the function">
+    Declare a named function, and pass it to `fn` with the options of `registerFunction`:
+
+    ```typescript src/orders.ts
+    import { fn } from 'iii-sdk'
+
+    type NewOrder = { sku: string; qty: number }
+    type Order = NewOrder & { total: number }
+
+    async function create(order: NewOrder): Promise<Order> {
+      return { ...order, total: order.qty * 10 }
+    }
+
+    fn(create, { description: 'Price an order' })
+    ```
+
+    The id is `orders::create`: the `name` of the nearest `iii.worker.yaml` at or above the folder
+    of the program, `::`, and the name of the function. `III_WORKER_NAME` does not change it.
+
+    `fn` returns a `FunctionRef`. Keep it to set observer hooks or to unregister the function. Its
+    hooks apply on each client.
+
+  </Step>
+  <Step title="Make the client">
+    In the entry file, import the modules that define the functions, then make the client:
+
+    ```typescript src/main.ts
+    import { registerWorker } from 'iii-sdk'
+    import './orders'
+
+    const worker = registerWorker()
+    ```
+
+    The client registers each definition of the process when you make it, and sends them when it
+    connects. A definition that you make after `registerWorker` registers on each client at once.
+
+  </Step>
+  <Step title="Set the id where fn cannot infer it">
+    Pass `function_id` when the inferred id is missing a part or is not a valid id:
+
+    ```typescript src/orders.ts
+    fn(async (order: NewOrder) => ({ ...order, total: 0 }), { function_id: 'orders::quote' })
+    ```
+
+    `fn` throws, with a message that asks for `function_id`, for:
+
+    - A function with no name, such as an arrow function passed directly.
+    - A function name with a character other than letters, digits, `_` and `-`, such as
+      `bound create` from `create.bind(null)`.
+    - No `iii.worker.yaml` at or above the folder of the program, or no top-level `name` in it.
+    - A worker name with a `.` or another character other than letters, digits, `_` and `-`.
+
+    `function_id` also keeps the id when you rename the function.
+
+  </Step>
+  <Step title="Give the schemas">
+    Set `request_format` and `response_format` in the options. When the options give no schema,
+    `fn` sends the `request` and `response` of the function's entry in `interface.json`. A `null`
+    there gives no schema. `worker.registerFunction` takes the schemas in the same order.
+  </Step>
+</Steps>
+
+<Warning>
+  A build tool that renames functions changes the inferred id. esbuild without `keepNames`, as in
+  Vite and Vitest, renames the function in `const create = fn(async function create() {})` to
+  `create2`. Declare the function as in step 1, or pass `function_id`. tsx keeps the names.
+</Warning>
+
+## Result
+
+The engine lists the function under its id:
+
+```bash
+iii call engine::functions::info function_id=orders::create
+```
+
+The answer has `"function_id": "orders::create"`, and `request_schema` and `response_schema` when
+the options or `interface.json` gave them.
