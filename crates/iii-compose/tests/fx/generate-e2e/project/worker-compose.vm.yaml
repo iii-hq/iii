@@ -1,0 +1,25 @@
+# The same project with the two callers in VMs; `state` stays on the host.
+# STATE_DIR: as in worker-compose.yaml. `./adapter`: a local build of
+# sandbox-libkrun with the `/worker-clients` mount; the test writes its manifest.
+stop_timeout: 10s
+startup_timeout: 300s
+containers:
+  state:
+    worker: path://${STATE_DIR}
+    scripts:
+      run: ./state
+  sandbox-libkrun:
+    worker: path://./adapter
+    config_override: { image_allowlist: [node] }
+  orders-a:
+    worker: path://./workers/orders-a
+    start_after: [state, sandbox-libkrun]
+    scripts:
+      build: iii call sandbox::build worker=orders-a
+      run: iii call sandbox::start worker=orders-a
+  orders-b:
+    worker: path://./workers/orders-b
+    start_after: [state, sandbox-libkrun]
+    scripts:
+      build: iii call sandbox::build worker=orders-b
+      run: iii call sandbox::start worker=orders-b
