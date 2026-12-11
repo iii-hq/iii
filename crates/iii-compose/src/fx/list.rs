@@ -84,6 +84,8 @@ pub struct Checked {
     pub warnings: Vec<String>,
     /// The interface. An ERROR does not stop it: its function is `unknown`.
     pub interface: Obj,
+    /// Where the workers ran; none in a replay.
+    pub boundary: Option<super::boundary::Chosen>,
 }
 
 impl Checked {

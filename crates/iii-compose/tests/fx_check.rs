@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fx_fixture::Fixture;
+use iii_compose::fx::boundary::{Boundary, Chosen, SandboxChoice};
 use iii_compose::fx::error::FxError;
 use iii_compose::fx::json::Json;
 use iii_compose::fx::list::Checked;
@@ -45,6 +46,7 @@ impl Bench for ReplayBench {
         &self,
         folder: &Path,
         _compose: Option<&Path>,
+        _sandbox: SandboxChoice,
         _progress: &Progress,
     ) -> impl Future<Output = Result<Checked, FxError>> + Send {
         replay(folder)
@@ -59,6 +61,7 @@ impl Bench for Changed {
         &self,
         folder: &Path,
         _compose: Option<&Path>,
+        _sandbox: SandboxChoice,
         _progress: &Progress,
     ) -> impl Future<Output = Result<Checked, FxError>> + Send {
         let fixture = Fixture {
@@ -102,10 +105,44 @@ impl Bench for Failing {
         &self,
         _folder: &Path,
         _compose: Option<&Path>,
+        _sandbox: SandboxChoice,
         _progress: &Progress,
     ) -> impl Future<Output = Result<Checked, FxError>> + Send {
         let error = (self.0)();
         async move { Err(error) }
+    }
+}
+
+/// A replay that ran in the boundary it was given: a jail for `auto`, as on
+/// a Linux host without KVM. It keeps the choice that it got.
+#[derive(Default)]
+struct Bounded {
+    asked: std::sync::Mutex<Vec<SandboxChoice>>,
+}
+
+impl Bench for Bounded {
+    fn check(
+        &self,
+        folder: &Path,
+        _compose: Option<&Path>,
+        sandbox: SandboxChoice,
+        _progress: &Progress,
+    ) -> impl Future<Output = Result<Checked, FxError>> + Send {
+        self.asked.lock().expect("asked").push(sandbox);
+        let checked = replay(folder);
+        async move {
+            let boundary = match sandbox {
+                SandboxChoice::Vm => Boundary::Vm,
+                SandboxChoice::Auto | SandboxChoice::Jail => Boundary::Jail,
+            };
+            Ok(Checked {
+                boundary: Some(Chosen {
+                    boundary,
+                    why: "the bench".into(),
+                }),
+                ..checked.await?
+            })
+        }
     }
 }
 
@@ -148,6 +185,7 @@ impl Bench for Waiting {
         &self,
         folder: &Path,
         compose: Option<&Path>,
+        _sandbox: SandboxChoice,
         _progress: &Progress,
     ) -> impl Future<Output = Result<Checked, FxError>> + Send {
         self.seen
@@ -229,6 +267,7 @@ async fn each_fixture_through_the_function_writes_the_interface_of_the_demo() {
         assert_eq!(
             keys,
             [
+                "boundary",
                 "changed",
                 "coverage",
                 "errors",
@@ -256,6 +295,11 @@ async fn each_fixture_through_the_function_writes_the_interface_of_the_demo() {
         let check: Value = fixture.json("check.json");
         assert_eq!(result["warnings"], check["warnings"], "{worker}: warnings");
         assert_eq!(result["errors"], serde_json::json!([]), "{worker}: errors");
+        assert_eq!(
+            result["boundary"],
+            Value::Null,
+            "{worker}: a replay runs no sandbox"
+        );
 
         let functions = result["functions"].as_array().expect("functions");
         let listed = list["functions"].as_object().expect("listed");
@@ -296,6 +340,47 @@ async fn each_fixture_through_the_function_writes_the_interface_of_the_demo() {
         assert_eq!(again["changed"], false, "{worker}: the same bytes");
         let written = std::fs::read_to_string(folder.join("interface.json")).expect("written");
         assert_eq!(written, wanted, "{worker}: the bytes stay");
+    }
+}
+
+/// The request's `sandbox` reaches the bench, `auto` by default; the result
+/// names the boundary, and `interface.json` has the same bytes in a jail.
+#[tokio::test]
+async fn the_result_names_the_boundary_and_the_file_does_not() {
+    let read = |value: Value| serde_json::from_value::<CheckRequest>(value).expect("a request");
+    assert_eq!(
+        read(serde_json::json!({ "path": "state" })).sandbox,
+        SandboxChoice::Auto
+    );
+    assert!(
+        serde_json::from_value::<CheckRequest>(serde_json::json!({
+            "path": "state",
+            "sandbox": "container"
+        }))
+        .is_err()
+    );
+    let wanted = Fixture::new("state")
+        .text("interface.json")
+        .expect("interface");
+    for (sandbox, boundary) in [("auto", "jail"), ("jail", "jail"), ("vm", "vm")] {
+        let root = tempfile::tempdir().expect("root");
+        let folder = copy("state", root.path());
+        let bench = Bounded::default();
+        let request = read(serde_json::json!({ "path": "state", "sandbox": sandbox }));
+        let result = run(&bench, &request, &place(root.path()))
+            .await
+            .expect("check");
+        assert_eq!(
+            serde_json::to_value(&*bench.asked.lock().expect("asked")).expect("json"),
+            serde_json::json!([sandbox])
+        );
+        assert_eq!(result["boundary"], boundary, "sandbox={sandbox}");
+        let written = std::fs::read_to_string(folder.join("interface.json")).expect("written");
+        assert_eq!(
+            written, wanted,
+            "sandbox={sandbox}: the bytes of interface.json"
+        );
+        assert!(!written.contains("boundary") && !written.contains("jail"));
     }
 }
 

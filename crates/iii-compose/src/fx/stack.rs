@@ -40,6 +40,7 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::boundary::Boundary;
 use super::error::FxError;
 use super::mocks::FunctionMocks;
 use super::run::{Delivered, Flow, refused_text};
@@ -228,6 +229,8 @@ pub struct Stack {
     client: IIIClient,
     vms: Vms,
     parts: Parts,
+    /// The boundary that each `sandbox::create` asks for. None: the adapter's default.
+    boundary: Option<Boundary>,
 }
 
 impl Stack {
@@ -291,6 +294,7 @@ impl Stack {
             client,
             vms: parts.vms.clone(),
             parts,
+            boundary: None,
         };
         match stack.wait_engine(log).await {
             Ok(()) => Ok(stack),
@@ -365,6 +369,16 @@ impl Stack {
     /// The VMs the cleanup stops.
     pub fn vms(&self) -> &Vms {
         &self.vms
+    }
+
+    /// The boundary that each `sandbox::create` asks for.
+    pub fn boundary(&self) -> Option<Boundary> {
+        self.boundary
+    }
+
+    /// Each `sandbox::create` from now on asks for `boundary`.
+    pub fn set_boundary(&mut self, boundary: Boundary) {
+        self.boundary = Some(boundary);
     }
 
     /// The pid of the engine, until the cleanup.

@@ -844,6 +844,7 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
         errors,
         warnings,
         interface,
+        boundary: None,
     })
 }
 

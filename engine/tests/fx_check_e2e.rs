@@ -21,6 +21,8 @@
 //!   Default: none, the worker runs alone. For `state`: the demo project
 //!   with `state` as a `path://` worker, as its fixture was made
 //!   (`crates/iii-compose/tests/fx/README.md`).
+//! - `III_FX_E2E_SANDBOX`: `vm` or `jail`, given as `sandbox`, and the
+//!   `boundary` the result must name. Default: none (`auto`).
 //! - `III_FX_SANDBOX_ADAPTER`, `III_FX_SANDBOX_HOME`: as for `fx::check`.
 //!
 //! Run it with HOME set to a scratch folder: the engine and the daemon keep
@@ -185,6 +187,12 @@ fn fx_check_writes_the_interface_the_worker_has() {
     if let Some(file) = &compose {
         call.arg(format!("file={}", file.display()));
     }
+    let sandbox = std::env::var("III_FX_E2E_SANDBOX")
+        .ok()
+        .filter(|sandbox| !sandbox.is_empty());
+    if let Some(sandbox) = &sandbox {
+        call.arg(format!("sandbox={sandbox}"));
+    }
     let began = Instant::now();
     let out = call
         .current_dir(&daemon_dir)
@@ -204,6 +212,7 @@ fn fx_check_writes_the_interface_the_worker_has() {
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "worker": result["worker"],
+            "boundary": result["boundary"],
             "changed": result["changed"],
             "coverage": result["coverage"],
             "functions": result["functions"],
@@ -224,4 +233,12 @@ fn fx_check_writes_the_interface_the_worker_has() {
         );
     }
     assert_eq!(result["changed"], Value::Bool(false));
+    let boundary = result["boundary"].as_str().unwrap_or_default();
+    match &sandbox {
+        Some(sandbox) => assert_eq!(boundary, sandbox, "the boundary of sandbox={sandbox}"),
+        None => assert!(
+            matches!(boundary, "vm" | "jail"),
+            "the boundary: {boundary}"
+        ),
+    }
 }
