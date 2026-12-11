@@ -60,7 +60,8 @@ def apply(source: str, patches) -> str:
 #   - a handler or a deliver hook that throws (remote or local call): the
 #     engine's error body, a plain `{ code: 'invocation_failed', message,
 #     stacktrace }` object (Node: an `InvocationError` whose message is
-#     `invocation_failed: <message>`);
+#     `invocation_failed: <message>`, or, for a thrown `InvocationError`, its
+#     own code and message);
 #   - a call that times out (remote or local): an `Error` with the message
 #     `Invocation timeout after <ms>ms: <function_id>` and `code: 'TIMEOUT'`,
 #     `function_id` (Node: an `InvocationError` whose message is
