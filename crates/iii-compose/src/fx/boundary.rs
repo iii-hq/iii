@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use super::builder::slash_target;
 use super::error::FxError;
 use super::stack::{ADAPTER, ADAPTER_ENV};
+use super::vm::quote;
 
 /// The launcher of the jail, in the adapter's package beside its binary.
 pub const JAIL_LAUNCHER: &str = "iii-jail";
@@ -146,11 +147,17 @@ pub fn host_vm() -> Result<(), String> {
 
 /// The root step of the jail: the command that installs its launcher, beside
 /// the adapter binary, with its AppArmor profile. A Linux command: its path is
-/// joined with `/` on each host.
+/// joined with `/` on each host, and quoted for `sh` when it has a character
+/// out of a plain path.
 pub fn root_step(adapter: &Path) -> String {
     let folder = slash_target(adapter.parent().unwrap_or(Path::new("")));
     let folder = if folder.is_empty() { "." } else { &folder };
-    format!("sudo {folder}/{JAIL_LAUNCHER} install")
+    let launcher = format!("{folder}/{JAIL_LAUNCHER}");
+    let plain = launcher
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"/._-+,:@%=".contains(&byte));
+    let launcher = if plain { launcher } else { quote(&launcher) };
+    format!("sudo {launcher} install")
 }
 
 /// The boundary of a check: what the request asks, against the host and the
@@ -430,6 +437,26 @@ mod tests {
             root_step(Path::new("sandbox-libkrun")),
             "sudo ./iii-jail install"
         );
+    }
+
+    /// A path with a space or a `'` is quoted: the command copies into a shell
+    /// as three words.
+    #[test]
+    fn the_root_step_quotes_a_path_that_needs_it() {
+        let step = root_step(Path::new("/tmp/my adapter/it's/sandbox-libkrun"));
+        assert_eq!(step, r"sudo '/tmp/my adapter/it'\''s/iii-jail' install");
+        #[cfg(unix)]
+        {
+            let words = step.replacen("sudo", "printf '%s\\n'", 1);
+            let out = std::process::Command::new("sh")
+                .args(["-c", &words])
+                .output()
+                .expect("sh");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "/tmp/my adapter/it's/iii-jail\ninstall\n"
+            );
+        }
     }
 
     #[test]
