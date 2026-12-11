@@ -27,10 +27,10 @@ use crate::{Archive, Tool};
 /// The Go counters since the start: `(file, span)` to the sum of its counts.
 pub type GoTotals = BTreeMap<(String, String), u64>;
 
-/// The most bytes that the host decodes from one LLVM archive: the VM is not
-/// trusted. An archive of the `state` worker decodes to 860 KB (two exports
-/// of 424 KB); this is about 78 times that.
-pub const LLVM_ARCHIVE_BUDGET: u64 = 64 * 1024 * 1024;
+/// The most bytes that the host decodes from one archive of the VM, LLVM or
+/// Go: the VM is not trusted. An LLVM archive of the `state` worker decodes
+/// to 860 KB (two exports of 424 KB); this is about 78 times that.
+pub const ARCHIVE_BUDGET: u64 = 64 * 1024 * 1024;
 
 /// The most lines that the host keeps from one LLVM export, or from the
 /// `last` or the total of one Go snapshot, over its files. Each file stops at
@@ -61,7 +61,7 @@ pub struct HostCoverage {
     /// LLVM: the exports since the last good snapshot, as one: the counts of
     /// each line of their `last`, and the newest total.
     exports: Option<(Lines, Lines)>,
-    /// LLVM: the decoded bytes of one archive, at most.
+    /// LLVM, Go: the decoded bytes of one archive, at most.
     budget: u64,
     /// LLVM: the lines of one export, at most.
     lines_budget: usize,
@@ -126,7 +126,7 @@ impl HostCoverage {
             go_totals: GoTotals::new(),
             pending: Vec::new(),
             exports: None,
-            budget: LLVM_ARCHIVE_BUDGET,
+            budget: ARCHIVE_BUDGET,
             lines_budget: LINES_BUDGET,
             outside: BTreeSet::new(),
             summaries: None,
@@ -248,8 +248,9 @@ impl HostCoverage {
         }
         let folder = self.dir.join(format!("s{seq}"));
         let taken = self.take_raw(seq, bytes, &folder);
-        if let Err(Failure::Host(_)) = taken {
-            // Nothing of it stays on the host: the next `add` unpacks it again.
+        if taken.is_err() {
+            // Nothing of it stays on the host: the next `add` unpacks it
+            // again, or it is left out.
             let _ = fs::remove_dir_all(&folder);
         }
         taken
@@ -260,7 +261,7 @@ impl HostCoverage {
     /// first: a folder that covdata rejects stays out, as every later read
     /// would fail with it.
     fn take_raw(&mut self, seq: u64, bytes: &[u8], folder: &Path) -> Result<(), Failure> {
-        unpack(bytes, folder)
+        unpack(bytes, folder, self.budget)
             .map_err(|failure| failure.map(|note| format!("archive {seq}: {note}")))?;
         self.textfmt(
             std::slice::from_ref(&folder.to_path_buf()),
@@ -447,15 +448,66 @@ fn tar_reader(bytes: &[u8]) -> Box<dyn Read + '_> {
     }
 }
 
-/// Unpacks the tar.gz of an archive into `folder`: the files and the folders
-/// only, inside `folder`. It reads the whole archive in memory first: a tar.gz
-/// that does not read is rejected. Then a failure is the host's.
-fn unpack(bytes: &[u8], folder: &Path) -> Result<(), Failure> {
-    read_all(tar::Archive::new(tar_reader(bytes)))
-        .map_err(|error| Failure::Rejected(format!("its tar.gz does not read: {error}")))?;
-    write_all(tar::Archive::new(tar_reader(bytes)), folder).map_err(|error| {
+/// Unpacks the tar.gz of an archive into `folder`, with at most `budget`
+/// decoded bytes. It reads the whole archive first, and writes nothing when
+/// it is rejected: a tar.gz that does not read, that decodes to more than
+/// the budget, or that has an entry other than a regular file or a folder,
+/// or a name with `..` or from the root. Then a failure is the host's.
+fn unpack(bytes: &[u8], folder: &Path, budget: u64) -> Result<(), Failure> {
+    let over = Rc::new(Cell::new(false));
+    let stream = Budget {
+        inner: tar_reader(bytes),
+        left: budget,
+        over: Rc::clone(&over),
+    };
+    let checked = check_all(tar::Archive::new(stream));
+    if over.get() {
+        return Err(Failure::Rejected(over_archive_budget(budget)));
+    }
+    checked.map_err(Failure::Rejected)?;
+    let over = Rc::new(Cell::new(false));
+    let stream = Budget {
+        inner: tar_reader(bytes),
+        left: budget,
+        over: Rc::clone(&over),
+    };
+    write_all(tar::Archive::new(stream), folder).map_err(|error| {
+        if over.get() {
+            return Failure::Rejected(over_archive_budget(budget));
+        }
         Failure::Host(format!("cannot unpack it in {}: {error}", folder.display()))
     })
+}
+
+fn over_archive_budget(budget: u64) -> String {
+    format!("its tar.gz decodes to more than ARCHIVE_BUDGET ({budget} bytes)")
+}
+
+/// Reads each entry of an archive to its end: only regular files and
+/// folders, each named in the folder of the archive.
+fn check_all(mut tar: tar::Archive<impl Read>) -> Result<(), String> {
+    let unread = |error: std::io::Error| format!("its tar.gz does not read: {error}");
+    for entry in tar.entries().map_err(unread)? {
+        let mut entry = entry.map_err(unread)?;
+        let path = entry.path().map_err(unread)?.into_owned();
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir()) {
+            return Err(format!(
+                "its tar.gz has {path:?}, which is not a regular file or a folder"
+            ));
+        }
+        let inside = path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        });
+        if !inside {
+            return Err(format!("its tar.gz has {path:?}, a name out of its folder"));
+        }
+        std::io::copy(&mut entry, &mut std::io::sink()).map_err(unread)?;
+    }
+    Ok(())
 }
 
 /// What the host reads of an LLVM archive.
@@ -479,9 +531,7 @@ fn read_exports(bytes: &[u8], budget: u64, bounds: &Bounds) -> Result<Exports, S
     let mut read = Exports::default();
     let done = read_entries(tar::Archive::new(stream), bounds, &mut read);
     if over.get() {
-        return Err(format!(
-            "its tar.gz decodes to more than LLVM_ARCHIVE_BUDGET ({budget} bytes)"
-        ));
+        return Err(over_archive_budget(budget));
     }
     done.map(|()| read)
 }
@@ -540,14 +590,7 @@ impl<R: Read> Read for Budget<R> {
     }
 }
 
-fn read_all(mut tar: tar::Archive<Box<dyn Read + '_>>) -> std::io::Result<()> {
-    for entry in tar.entries()? {
-        std::io::copy(&mut entry?, &mut std::io::sink())?;
-    }
-    Ok(())
-}
-
-fn write_all(mut tar: tar::Archive<Box<dyn Read + '_>>, folder: &Path) -> std::io::Result<()> {
+fn write_all(mut tar: tar::Archive<impl Read>, folder: &Path) -> std::io::Result<()> {
     // What an earlier, stopped unpack left.
     if folder.exists() {
         fs::remove_dir_all(folder)?;
@@ -1115,6 +1158,121 @@ mod tests {
         assert_eq!(good.total["main.go"].not_run, [(3, "func main() {".into())]);
     }
 
+    /// A Go host with a `go` that writes the blocks of the archive as its
+    /// profile.
+    #[cfg(unix)]
+    fn go_host(work: &Path) -> HostCoverage {
+        let folder = work.join("worker");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("main.go"), "package main\n\nfunc main() {\n}\n").unwrap();
+        let go = work.join("go");
+        script(
+            &go,
+            "for a; do case $a in -i=*) in=${a#-i=};; -o=*) out=${a#-o=};; esac; done\n\
+             { echo 'mode: atomic'; cat \"$in/covcounters.x\"; } > \"$out\"\n",
+        );
+        HostCoverage::from_parts(Tool::GoCover, &folder, &work.join("data"), go, "m".into())
+            .unwrap()
+    }
+
+    /// An entry of [`raw_targz`]: `(name, kind, link, content)`.
+    type RawEntry<'a> = (&'a str, tar::EntryType, &'a str, &'a [u8]);
+
+    /// A tar.gz of entries as given. The name goes in the header as it is,
+    /// `..` and `/` too.
+    fn raw_targz(entries: &[RawEntry]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        for (name, kind, link, content) in entries {
+            let mut header = tar::Header::new_old();
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
+            header.set_entry_type(*kind);
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append(&header, *content).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// A Go archive that decodes to more than the budget is left out with a
+    /// note, and nothing of it stays on the host.
+    #[cfg(unix)]
+    #[test]
+    fn go_archive_over_the_budget_is_left_out_and_cleaned() {
+        assert_eq!(ARCHIVE_BUDGET, 64 * 1024 * 1024);
+        let work = tempfile::tempdir().unwrap();
+        let mut host = go_host(work.path());
+        host.budget = 64 * 1024;
+        let big = vec![b' '; 100 * 1024];
+        assert_eq!(host.add(&next(&host, &[("./covcounters.x", &big)])), None);
+        assert_eq!(
+            host.note(),
+            Some("archive 1: its tar.gz decodes to more than ARCHIVE_BUDGET (65536 bytes)")
+        );
+        assert_eq!(host.taken(), 1);
+        assert!(!work.path().join("data/s1").exists());
+        let good = host.add(&next(
+            &host,
+            &[("./covcounters.x", b"m/main.go:3.13,4.2 1 1\n")],
+        ));
+        assert_eq!(good.unwrap().last["main.go"], [3, 4]);
+    }
+
+    /// A Go archive with a link, a device, or a name out of its folder is
+    /// left out with a note before the host writes any file of it.
+    #[cfg(unix)]
+    #[test]
+    fn go_archive_with_a_link_or_a_name_out_of_its_folder_is_left_out() {
+        use tar::EntryType;
+        let work = tempfile::tempdir().unwrap();
+        let mut host = go_host(work.path());
+        let counters: &[u8] = b"m/main.go:3.13,4.2 1 1\n";
+        let cases: [(&[RawEntry], &str); 5] = [
+            (
+                &[("./covmeta.x", EntryType::Symlink, "/etc/passwd", b"")],
+                "\"./covmeta.x\", which is not a regular file or a folder",
+            ),
+            (
+                &[("./covmeta.x", EntryType::Link, "../../outside", b"")],
+                "\"./covmeta.x\", which is not a regular file or a folder",
+            ),
+            (
+                &[("./null", EntryType::Char, "", b"")],
+                "\"./null\", which is not a regular file or a folder",
+            ),
+            (
+                &[("../covcounters.x", EntryType::Regular, "", counters)],
+                "\"../covcounters.x\", a name out of its folder",
+            ),
+            (
+                &[("/tmp/covcounters.x", EntryType::Regular, "", counters)],
+                "\"/tmp/covcounters.x\", a name out of its folder",
+            ),
+        ];
+        for (n, (entries, why)) in cases.into_iter().enumerate() {
+            let seq = n as u64 + 1;
+            let mut all = vec![("./covcounters.x", EntryType::Regular, "", counters)];
+            all.extend_from_slice(entries);
+            assert_eq!(host.add(&[archive(seq, &raw_targz(&all))]), None);
+            let note = host.note().unwrap();
+            assert_eq!(note, format!("archive {seq}: its tar.gz has {why}"));
+            assert_eq!(host.taken(), seq);
+            assert!(!work.path().join(format!("data/s{seq}")).exists());
+        }
+        assert!(!work.path().join("tmp").exists() && !work.path().join("outside").exists());
+        // Only regular files and folders: it is read.
+        let good = raw_targz(&[
+            ("./", EntryType::Directory, "", b""),
+            ("./covcounters.x", EntryType::Regular, "", counters),
+        ]);
+        let snapshot = host.add(&[archive(6, &good)]);
+        assert_eq!(snapshot.unwrap().last["main.go"], [3, 4]);
+    }
+
     /// The `last` and the total of a Go snapshot each have a budget of lines.
     #[test]
     fn go_lines_over_the_budget_are_an_error_and_keep_the_totals() {
@@ -1577,14 +1735,14 @@ mod tests {
         assert_eq!(read.last.unwrap()["src/main.rs"][&1], [1]);
         assert_eq!(read.total.unwrap()["src/main.rs"][&1], [1]);
         let over = read_exports(&bytes, 1 << 20, &bounds).unwrap_err();
-        assert!(over.contains("LLVM_ARCHIVE_BUDGET"), "{over}");
+        assert!(over.contains("ARCHIVE_BUDGET"), "{over}");
     }
 
     /// An archive that decodes to more than the budget is left out with a
     /// note, and taken: the next snapshot does not read it again.
     #[test]
     fn llvm_archive_over_the_budget_is_left_out_with_a_note() {
-        assert_eq!(LLVM_ARCHIVE_BUDGET, 64 * 1024 * 1024);
+        assert_eq!(ARCHIVE_BUDGET, 64 * 1024 * 1024);
         let work = tempfile::tempdir().unwrap();
         let (mut host, lines) = rust_worker(work.path());
         host.budget = 64 * 1024;
@@ -1595,7 +1753,7 @@ mod tests {
         assert_eq!(host.add(&[archive]), None);
         assert_eq!(
             host.note(),
-            Some("archive 1: its tar.gz decodes to more than LLVM_ARCHIVE_BUDGET (65536 bytes)")
+            Some("archive 1: its tar.gz decodes to more than ARCHIVE_BUDGET (65536 bytes)")
         );
         assert_eq!(host.taken(), 1);
         let snapshot = host.add(&[exports(

@@ -113,8 +113,10 @@
 //!   with the total, or of an export fails that snapshot only: its raw
 //!   profiles stay in its stage folder, and the next snapshot takes them
 //!   again.
-//! - The host decodes at most [`LLVM_ARCHIVE_BUDGET`] bytes of an LLVM
-//!   archive. It keeps at most [`LINES_BUDGET`] lines of an LLVM export, and
+//! - The host decodes at most [`ARCHIVE_BUDGET`] bytes of an LLVM or Go
+//!   archive, and unpacks only the regular files and the folders of a Go
+//!   archive, each named in its folder: another archive is left out with a
+//!   note, and nothing of it stays on the host. It keeps at most [`LINES_BUDGET`] lines of an LLVM export, and
 //!   of the `last` or the total of a Go snapshot; the lines of a file stop
 //!   at its end on the host. The coverage may name a file of the worker
 //!   folder (a link of the developer is followed) or of its build
@@ -138,7 +140,7 @@ pub mod shims;
 use serde::{Deserialize, Serialize};
 
 pub use build::{BuildAdditions, BuildFile, GoBuild, RustBuild, build_additions};
-pub use host::{GoTotals, HostCoverage, LINES_BUDGET, LLVM_ARCHIVE_BUDGET, go_lines, llvm_lines};
+pub use host::{ARCHIVE_BUDGET, GoTotals, HostCoverage, LINES_BUDGET, go_lines, llvm_lines};
 pub use snapshot::{
     FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
 };
