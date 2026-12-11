@@ -253,7 +253,12 @@ impl Vm {
     }
 
     /// An exec that must end with 0; else an error that says `what`.
-    async fn must(&self, stack: &Stack, script: &str, what: &str) -> Result<Exec, FxError> {
+    pub(crate) async fn must(
+        &self,
+        stack: &Stack,
+        script: &str,
+        what: &str,
+    ) -> Result<Exec, FxError> {
         let done = self.exec(stack, script, EXEC_TIMEOUT).await?;
         if done.ok() {
             return Ok(done);
@@ -601,18 +606,19 @@ impl Vm {
         }
     }
 
-    /// Stops the VM. One that does not stop is left to the stack's cleanup.
-    pub async fn stop(&self, stack: &Stack) {
-        let stopped = stack
+    /// Stops the VM. One that does not stop stays for the stack's cleanup,
+    /// and the error says why.
+    pub async fn stop(&self, stack: &Stack) -> Result<(), FxError> {
+        stack
             .call(
                 "sandbox::stop",
                 json!({ "sandbox_id": self.id, "wait": true }),
                 STOP,
             )
-            .await;
-        if stopped.is_ok() {
-            stack.vms().remove(&self.id);
-        }
+            .await
+            .map_err(|error| sandbox_error(format!("`{}` did not stop: {error}", self.name)))?;
+        stack.vms().remove(&self.id);
+        Ok(())
     }
 }
 
