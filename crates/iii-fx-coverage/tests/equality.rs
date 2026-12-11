@@ -22,6 +22,13 @@
 //! - `vm-side.json`: the files, commands and env of validate.py's `Vm`, per tool,
 //!   and the sha256 of its shim strings.
 //!
+//! `llvm-pending/` has the `llvm-cov export` of a run of the same Rust worker
+//! with the LLVM tools of Rust 1.100.0 (LLVM 23), its folder renamed
+//! `/worker`: four snapshots (the start, the calls `a`, `bb` and `a`), each
+//! export of the raw profile of one snapshot (`s<n>.last.json`) and of the
+//! raw profiles since the start (`s<n>.total.json`), and the export of the
+//! merge of the raw profiles of snapshots 3 and 4 (`s34.last.json`).
+//!
 //! The JSON is compact, with the files sorted, as the crate writes it.
 
 use std::fs;
@@ -77,8 +84,7 @@ fn assert_same(snapshot: &Option<Snapshot>, expected_file: &str) {
 /// Each summary output is the archive of its snapshot, read by `HostCoverage`.
 fn vm_snapshots(tool: Tool, name: &str) {
     let work = tempfile::tempdir().unwrap();
-    let mut host =
-        HostCoverage::new(tool, &fixture(name), &work.path().join("host"), None).unwrap();
+    let mut host = HostCoverage::new(tool, &fixture(name), &work.path().join("host")).unwrap();
     for n in 1..=SNAPSHOTS {
         let bytes = read(&format!("{name}/s{n}.out")).into_bytes();
         let archive = Archive {
@@ -110,20 +116,140 @@ fn go_snapshots_are_the_ones_of_validate_py() {
     let mut totals = GoTotals::new();
     for n in 1..=SNAPSHOTS {
         let profile = read(&format!("go/s{n}.profile.txt"));
-        let (last, total) = go_lines(&profile, "example.com/fxgo", &mut totals);
+        let (last, total) = go_lines(
+            &profile,
+            "example.com/fxgo",
+            &fixture("go/worker"),
+            &mut totals,
+        )
+        .unwrap();
         let snapshot = Some(result(&last, &total, source_of("go/worker")));
         assert_same(&snapshot, &format!("go/s{n}.raw.json"));
         assert_same(&without_fx(snapshot), &format!("go/s{n}.json"));
     }
 }
 
+/// The export of a fixture with the folder `/worker` renamed to the fixture
+/// worker's folder, as the VM gives it for the worker at that place.
+fn export_at(path: &str, worker: &str) -> String {
+    let folder = serde_json::to_string(&format!("{}/", fixture(worker).display())).unwrap();
+    read(path).replace("\"/worker/", &folder[..folder.len() - 1])
+}
+
+/// The archive of a Rust snapshot in the VM: a tar.gz of `files`.
+fn llvm_archive(seq: u64, files: &[(&str, String)]) -> (Archive, Vec<u8>) {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+    ));
+    for (name, text) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, name, text.as_bytes()).unwrap();
+    }
+    let bytes = tar.into_inner().unwrap().finish().unwrap();
+    let archive = Archive {
+        seq,
+        path: format!("/run/.iii-fx/coverage-out/{seq}.tar.gz"),
+        size: bytes.len() as u64,
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+    };
+    (archive, bytes)
+}
+
+/// The exports of the raw data of the run of validate.py, as the VM of the
+/// worker gives them, read by `HostCoverage`: the snapshots of validate.py.
+#[test]
+fn llvm_archives_of_the_vm_give_the_snapshots_of_validate_py() {
+    let work = tempfile::tempdir().unwrap();
+    let worker = fixture("llvm/worker");
+    let mut host = HostCoverage::new(Tool::Llvm, &worker, &work.path().join("host")).unwrap();
+    for n in 1..=SNAPSHOTS {
+        let part = |part: &str| export_at(&format!("llvm/s{n}.{part}.json"), "llvm/worker");
+        let archive = llvm_archive(
+            n as u64,
+            &[
+                ("./last.json", part("last")),
+                ("./notes", String::new()),
+                ("./total.json", part("total")),
+            ],
+        );
+        let snapshot = host.add(&[archive]);
+        assert!(snapshot.is_some(), "{:?}", host.note());
+        assert_same(&snapshot, &format!("llvm/s{n}.raw.json"));
+        assert_same(&without_fx(snapshot), &format!("llvm/s{n}.json"));
+    }
+}
+
+/// Two archives in one manifest: the `last` of their exports, a line run in
+/// one of them, is the `last` of the export of the merge of their raw
+/// profiles. Each snapshot is the `result` of its real exports.
+#[test]
+fn llvm_last_of_two_archives_is_the_last_of_the_merge_of_their_raws() {
+    let lines = |path: &str| -> Lines {
+        llvm_lines(
+            &export_at(&format!("llvm-pending/{path}.json"), "llvm/worker"),
+            &fixture("llvm/worker"),
+        )
+        .unwrap()
+    };
+    let expected = |last: &str, total: &str| {
+        Some(result(
+            &lines(last),
+            &lines(total),
+            source_of("llvm/worker"),
+        ))
+    };
+    let work = tempfile::tempdir().unwrap();
+    let worker = fixture("llvm/worker");
+    let mut host = HostCoverage::new(Tool::Llvm, &worker, &work.path().join("host")).unwrap();
+    let archive = |n: u64| {
+        let part = |part: &str| export_at(&format!("llvm-pending/s{n}.{part}.json"), "llvm/worker");
+        llvm_archive(
+            n,
+            &[
+                ("./last.json", part("last")),
+                ("./notes", String::new()),
+                ("./total.json", part("total")),
+            ],
+        )
+    };
+    for n in 1..=2 {
+        let snapshot = host.add(&[archive(n)]);
+        assert_eq!(
+            snapshot,
+            expected(&format!("s{n}.last"), &format!("s{n}.total"))
+        );
+    }
+    let both = host.add(&[archive(3), archive(4)]);
+    let merged = expected("s34.last", "s4.total");
+    assert_eq!(both, merged);
+    // Lines that ran in snapshot 3 (call `bb`) and in 4 (call `a`) only.
+    let ran = |snapshot: &Option<Snapshot>| snapshot.as_ref().unwrap().last["src/main.rs"].clone();
+    let (three, four) = (
+        expected("s3.last", "s3.total"),
+        expected("s4.last", "s4.total"),
+    );
+    assert!(ran(&three).iter().any(|n| !ran(&four).contains(n)));
+    assert!(ran(&four).iter().any(|n| !ran(&three).contains(n)));
+    let mut union = ran(&three);
+    union.extend(ran(&four));
+    union.sort_unstable();
+    union.dedup();
+    assert_eq!(ran(&both), union);
+}
+
 #[test]
 fn llvm_snapshots_are_the_ones_of_validate_py() {
     for n in 1..=SNAPSHOTS {
+        // The lines of a file stop at its end: the export names the files
+        // of the fixture worker.
         let lines = |part: &str| -> Lines {
             llvm_lines(
-                &read(&format!("llvm/s{n}.{part}.json")),
-                Path::new("/worker"),
+                &export_at(&format!("llvm/s{n}.{part}.json"), "llvm/worker"),
+                &fixture("llvm/worker"),
             )
             .unwrap()
         };
@@ -183,8 +309,19 @@ fn the_vm_side_is_the_one_of_validate_py() {
             }
         }
         assert_eq!(serde_json::to_value(env).unwrap(), theirs, "{tool}");
-        match (install_command(tool), expected["install"].as_str()) {
+        match (
+            install_command(tool, state, None),
+            expected["install"].as_str(),
+        ) {
             (None, None) => {}
+            // New: the LLVM tools of the VM read the raw data (validate.py
+            // read it on the host).
+            (Some(mine), None) if tool == Tool::Llvm => {
+                assert!(
+                    mine.starts_with("rustup component add llvm-tools"),
+                    "{mine}"
+                );
+            }
             (Some(mine), Some(theirs)) => {
                 // validate.py: `pip ... | tail -2 && site=... && printf ... > .pth`.
                 let (pip, pth) = theirs.split_once(" && ").unwrap();
@@ -197,7 +334,7 @@ fn the_vm_side_is_the_one_of_validate_py() {
             }
             other => panic!("{tool}: {other:?}"),
         }
-        let mine = snapshot_command(tool, state, root);
+        let mine = snapshot_command(tool, state, root, Some("/work/w"));
         let theirs = expected["snapshot"].as_str().unwrap();
         for part in [
             "kill -0 $p 2>/dev/null || continue",
@@ -210,7 +347,7 @@ fn the_vm_side_is_the_one_of_validate_py() {
             );
         }
         let their_last = theirs.lines().last().unwrap();
-        if tool.on_host() {
+        if matches!(tool, Tool::GoCover | Tool::Llvm) {
             assert!(
                 their_last.ends_with(" && rm -f covcounters.* *.profraw"),
                 "{their_last}"

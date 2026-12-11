@@ -33,7 +33,7 @@
 //! ```
 //!
 //! Cancel: drop the future of [`build`]. The step that runs is killed with
-//! its process group; a blocking step (the LLVM tools, the Go copy) ends alone.
+//! its process group; a blocking step (the Go copy) ends alone.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -41,7 +41,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use iii_fx_coverage::{BuildAdditions, BuildFile, Tool, build_additions, llvm_tools};
+use iii_fx_coverage::{BuildAdditions, BuildFile, Tool, build_additions};
 
 use super::builder::{GUEST_BUILD, GUEST_TARGET, guest_join, guest_path};
 use crate::process::{Outcome, Supervised, spawn_supervised};
@@ -205,9 +205,6 @@ pub enum Kind {
 pub enum Need {
     /// A program on `PATH`.
     Program(&'static str),
-    /// The LLVM tools of the Rust of the worker: the host reads the coverage
-    /// of a Rust worker.
-    LlvmTools,
 }
 
 /// A command of the build.
@@ -278,10 +275,16 @@ pub struct Coverage {
     pub tool: Tool,
     /// The worker's folder: the paths of its coverage are relative to it.
     pub folder: PathBuf,
-    /// Rust: the binary whose coverage map `llvm-cov` reads.
+    /// Rust: the binary whose coverage map `llvm-cov` reads in the VM of the
+    /// worker.
     pub binary: Option<PathBuf>,
-    /// Rust: the LLVM tools of the worker's Rust.
-    pub llvm_tools: Option<PathBuf>,
+    /// Rust: the channel whose LLVM tools rustup installs in that VM (a named
+    /// channel of the toolchain file); `None`: the Rust of its image.
+    pub toolchain: Option<String>,
+    /// Rust: the files of its build out of `folder` (a `#[path]` module, a
+    /// path dependency). Its coverage may name them, and no other file out of
+    /// `folder`.
+    pub build_files: Vec<PathBuf>,
 }
 
 /// Why a build did not end.
@@ -434,7 +437,6 @@ fn rust(plan: &mut Plan, request: &Request, bin: &str) -> Result<(), String> {
             request.name
         ));
     }
-    plan.needs.push(Need::LlvmTools);
     plan.tool = Some(Tool::Llvm);
     let Some(BuildAdditions::Rust(additions)) = build_additions(Tool::Llvm, &build, bin) else {
         return Err("no Rust build additions".to_string());
@@ -596,9 +598,7 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         );
         return Err(log.error(BuildErrorKind::Worker, message));
     }
-    let llvm = preflight(&plan, request)
-        .await
-        .map_err(|m| log.error(BuildErrorKind::Tools, m))?;
+    preflight(&plan, &request.name).map_err(|m| log.error(BuildErrorKind::Tools, m))?;
     prepare(&plan, &request.folder)
         .await
         .map_err(|m| log.error(BuildErrorKind::Failed, m))?;
@@ -645,7 +645,8 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         tool,
         folder: request.folder.clone(),
         binary: binary.clone().filter(|_| tool == Tool::Llvm),
-        llvm_tools: llvm,
+        toolchain: None,
+        build_files: Vec::new(),
     });
     Ok(Built {
         kind: plan.kind,
@@ -687,37 +688,22 @@ pub(crate) fn executable_of(messages: &str, bin: &str) -> Option<PathBuf> {
         .next_back()
 }
 
-/// Checks each tool of `plan` on the host; the LLVM tools (of the Rust of the
-/// builder VM) are added when that Rust has none. Gives the LLVM tools folder.
-pub(crate) async fn preflight(plan: &Plan, request: &Request) -> Result<Option<PathBuf>, String> {
-    let mut missing = Vec::new();
-    let mut llvm = None;
+/// Checks each tool of `plan` on the host.
+fn preflight(plan: &Plan, name: &str) -> Result<(), String> {
     let path = std::env::var_os("PATH");
-    for need in &plan.needs {
-        match need {
-            Need::Program(program) => {
-                if on_path(program, path.as_deref()).is_none() {
-                    missing.push(format!("`{program}`: {}", hint(program)));
-                }
-            }
-            Need::LlvmTools => {
-                let folder = request.folder.clone();
-                let tools = move || {
-                    let image = super::builder::rust_image(&folder).map_err(|e| e.to_string())?;
-                    llvm_tools(&folder, Some(image.toolchain())).map_err(|e| format!("{e:#}"))
-                };
-                match tokio::task::spawn_blocking(tools).await {
-                    Ok(Ok(tools)) => llvm = Some(tools),
-                    Ok(Err(error)) => missing.push(error),
-                    Err(error) => missing.push(format!("the LLVM tools: {error}")),
-                }
-            }
-        }
-    }
+    let missing: Vec<String> = plan
+        .needs
+        .iter()
+        .filter_map(|need| match need {
+            Need::Program(program) => on_path(program, path.as_deref())
+                .is_none()
+                .then(|| format!("`{program}`: {}", hint(program))),
+        })
+        .collect();
     if missing.is_empty() {
-        return Ok(llvm);
+        return Ok(());
     }
-    Err(tools_message(&request.name, &missing))
+    Err(tools_message(name, &missing))
 }
 
 fn tools_message(name: &str, missing: &[String]) -> String {
@@ -1097,7 +1083,7 @@ mod tests {
         for host in [LINUX_X86, ARM] {
             let plan = plan_of(host, &req, &["/w/state/Cargo.toml"]).unwrap();
             assert_eq!((plan.kind, plan.tool), (Kind::Rust, Some(Tool::Llvm)));
-            assert_eq!(plan.needs, [Need::LlvmTools]);
+            assert_eq!(plan.needs, []);
             assert_eq!(plan.build, PathBuf::from("/t/build/state"));
             assert_eq!(
                 plan.dirs,
@@ -1813,7 +1799,8 @@ not json: a line of a tool
                 tool: Tool::CoveragePy,
                 folder,
                 binary: None,
-                llvm_tools: None
+                toolchain: None,
+                build_files: Vec::new(),
             })
         );
         assert_eq!(built.log, temp.join("logs/build-audit.log"));

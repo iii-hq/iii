@@ -8,7 +8,7 @@
 //! run in a VM, on an engine of this build. Ignored: it needs KVM (or HVF),
 //! a `sandbox-libkrun` with `network.policy` (`III_FX_SANDBOX_ADAPTER`), the
 //! network, and `go`. The Rust workers build in the builder VM; a Rust worker
-//! under test needs the LLVM tools of its toolchain on the host.
+//! under test reads its coverage in its own VM.
 //!
 //! - `III_FX_LIVE_PROJECT`: a copy of the demo project. The check writes in it.
 //!   The builds are locked: give `notes` a `Cargo.lock`

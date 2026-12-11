@@ -39,23 +39,56 @@ pub fn prepare_command(state: &str) -> String {
     )
 }
 
-/// The command to run in the VM after the worker's install, or `None`. For
-/// coverage.py: it installs coverage.py and, only when pip succeeds, a `.pth`
-/// file that starts it before the worker when `III_FX_COVERAGE` is set. It
-/// fails when pip fails.
-pub fn install_command(tool: Tool) -> Option<String> {
-    if tool != Tool::CoveragePy {
-        return None;
+/// The command to run in the VM after the worker's install, or `None`.
+///
+/// - coverage.py: it installs coverage.py and, only when pip succeeds, a
+///   `.pth` file that starts it before the worker when `III_FX_COVERAGE` is
+///   set. It fails when pip fails.
+/// - LLVM: it adds the `llvm-tools` of the Rust of the build with rustup, and
+///   links their folder at `<state>/llvm-tools`, where [`snapshot_command`]
+///   runs them. `toolchain`: a channel that rustup installs first (a named
+///   channel, such as `stable`); `None`: the default Rust of the VM. It runs
+///   with that Rust on `PATH` (`rustup`, `rustc`), and fails when rustup
+///   fails or the tools are not there.
+pub fn install_command(tool: Tool, state: &str, toolchain: Option<&str>) -> Option<String> {
+    match tool {
+        Tool::CoveragePy => {
+            let pth = shims::PY_COVERAGE_PTH.replace('\'', "'\\''");
+            Some(format!(
+                "out=$(pip install -q coverage 2>&1); status=$?; \
+                 [ -z \"$out\" ] || printf '%s\\n' \"$out\" | tail -2; \
+                 [ $status -eq 0 ] && \
+                 site=$(python -c \"import sysconfig; print(sysconfig.get_paths()['purelib'])\") && \
+                 printf '%s' '{pth}' > \"$site/iii_fx_coverage.pth\""
+            ))
+        }
+        Tool::Llvm => {
+            let rustup = match toolchain {
+                Some(channel) => format!(
+                    "rustup toolchain install {channel} --profile minimal --component llvm-tools || exit $?\n\
+                     export RUSTUP_TOOLCHAIN={channel}\n",
+                    channel = shell_quote(channel)
+                ),
+                None => "rustup component add llvm-tools || exit $?\n".to_string(),
+            };
+            Some(format!(
+                r#"{rustup}sysroot=$(rustc --print sysroot) || exit $?
+host=$(rustc -vV | sed -n 's/^host: //p')
+bin="$sysroot/lib/rustlib/$host/bin"
+[ -x "$bin/llvm-profdata" ] && [ -x "$bin/llvm-cov" ] || {{ echo "iii-fx-coverage: no LLVM tools in $bin"; exit 3; }}
+ln -sfn "$bin" {link}"#,
+                link = shell_quote(&format!("{state}/{LLVM_TOOLS}"))
+            ))
+        }
+        Tool::V8 | Tool::GoCover => None,
     }
-    let pth = shims::PY_COVERAGE_PTH.replace('\'', "'\\''");
-    Some(format!(
-        "out=$(pip install -q coverage 2>&1); status=$?; \
-         [ -z \"$out\" ] || printf '%s\\n' \"$out\" | tail -2; \
-         [ $status -eq 0 ] && \
-         site=$(python -c \"import sysconfig; print(sysconfig.get_paths()['purelib'])\") && \
-         printf '%s' '{pth}' > \"$site/iii_fx_coverage.pth\""
-    ))
 }
+
+/// The link to the LLVM tools folder, under the state folder.
+const LLVM_TOOLS: &str = "llvm-tools";
+/// The LLVM profile of every good raw profile since the start, under the
+/// state folder.
+const LLVM_TOTAL: &str = "coverage-total.profdata";
 
 /// The env of the worker's start command, over the env of the worker.
 pub fn start_env(tool: Tool, state: &str, root: &str) -> Vec<(String, String)> {
@@ -137,16 +170,29 @@ pub struct Manifest {
 ///   then a rename), and only then commits its state. A summary that stopped
 ///   between the two finishes the commit at its next start; one that stopped
 ///   before the rename drops its output, and reads the same data again.
-/// - Go, LLVM: it moves the raw files into the stage folder `<seq>`, makes the
-///   tar.gz of that folder, and removes it. A file that a worker writes after
-///   the move stays for the next snapshot. A stage folder in the archive is
-///   never read again: the snapshot fails when it cannot mark it, and the
-///   next one marks it. The files of a stage folder without an archive (a
-///   failure, or a snapshot that stopped) go into the next archive.
+/// - Go, LLVM: it moves the raw files into the stage folder `<seq>`. A file
+///   that a worker writes after the move stays for the next snapshot. A stage
+///   folder in an archive is never read again: the snapshot fails when it
+///   cannot mark it, and the next one marks it. The files of a stage folder
+///   without an archive (a failure, or a snapshot that stopped) go into the
+///   next archive.
+/// - Go: the archive is the tar.gz of the stage folder.
+/// - LLVM: the tools of the install ([`install_command`]) read the raw
+///   profiles of the stage folder, and the archive is a tar.gz of
+///   `last.json` and `total.json`, the `llvm-cov export` of `program` (the
+///   worker's binary) with the profiles of this snapshot and of every
+///   snapshot since the start, and `notes`. Each raw profile is merged alone
+///   first: one that `llvm-profdata` rejects is left out, with a line in
+///   `notes`. With no good raw profile, the archive has `notes` only. A tool
+///   that does not start or that a signal stops, or a failed merge or export
+///   of the good ones, fails the snapshot: the raw profiles stay for the
+///   next one. The total since the start is kept in the state folder when
+///   the archive is out (the next snapshot keeps it when this one stopped
+///   before).
 ///
 /// Last, it prints the [`Manifest`] of every archive there
 /// ([`read_manifest`]).
-pub fn snapshot_command(tool: Tool, state: &str, root: &str) -> String {
+pub fn snapshot_command(tool: Tool, state: &str, root: &str, program: Option<&str>) -> String {
     let q = |text: String| shell_quote(&text);
     let pids = q(format!("{state}/{PIDS}"));
     let signal_and_wait = format!(
@@ -191,13 +237,36 @@ if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
             q(state.to_string()),
             q(root.to_string()),
         ),
-        // The tools of Go and LLVM are on the host. The raw data goes there.
-        Tool::GoCover | Tool::Llvm => format!(
-            r#"data={data}
+        Tool::GoCover | Tool::Llvm => {
+            // LLVM: the total of a snapshot whose archive is out, kept before
+            // its stage folder is marked.
+            let keep = match tool {
+                Tool::Llvm => {
+                    "    [ ! -e \"$stages/$d/total.profdata\" ] || mv \"$stages/$d/total.profdata\" \"$total\" \
+                     || fail \"cannot keep the total of $stages/$d\"\n"
+                }
+                _ => "",
+            };
+            let (head, pack, archived) = match tool {
+                Tool::Llvm => (
+                    format!(
+                        "tools={}\nprogram={}\ntotal={}\n",
+                        q(format!("{state}/{LLVM_TOOLS}")),
+                        q(program.unwrap_or_default().to_string()),
+                        q(format!("{state}/{LLVM_TOTAL}")),
+                    ),
+                    LLVM_PACK,
+                    r#"[ ! -e "$stage/total.profdata" ] || mv "$stage/total.profdata" "$total" || fail "cannot keep the total of $stage"
+"#,
+                ),
+                _ => (String::new(), GO_PACK, ""),
+            };
+            format!(
+                r#"data={data}
 stages={stages}
 stage="$stages/$seq"
 tmp="$out/$seq.tmp"
-# Moves the raw files of a folder into the stage folder. Only a snapshot
+{head}# Moves the raw files of a folder into the stage folder. Only a snapshot
 # writes there: a name in use takes the number of the folder of the file.
 take() {{
   for f in "$1"/covcounters.* "$1"/*.profraw; do
@@ -214,30 +283,26 @@ take "$data" || fail "cannot move the raw files of $data"
 # The stage folder of a snapshot that failed or stopped: when its archive is
 # out, it is marked; else its files go into this archive too.
 names=$(ls "$stages") || fail "cannot list $stages"
-for d in $(printf '%s\n' "$names" | grep -E '^[0-9]+$'); do
+for d in $(printf '%s\n' "$names" | grep -E '^[0-9]+$' | sort -n); do
   [ "$d" = "$seq" ] && continue
   if [ -e "$out/$d.tar.gz" ]; then
-    mv "$stages/$d" "$stages/$d.published" || fail "cannot mark $stages/$d as archived"
+{keep}    mv "$stages/$d" "$stages/$d.published" || fail "cannot mark $stages/$d as archived"
   else
     take "$stages/$d" || fail "cannot move the raw files of $stages/$d"
     rm -rf "$stages/$d" 2>/dev/null
   fi
 done
 rm -rf "$stages"/*.published 2>/dev/null
-# Go: the meta-data files, which the worker writes once, at its start.
-for f in "$data"/covmeta.*; do
-  [ -f "$f" ] || continue
-  cp "$f" "$stage/" || fail "cannot copy $f"
-done
-{{ (cd "$stage" && tar -czf "$tmp" .) 2>/dev/null && tar -tzf "$tmp" > /dev/null 2>&1 && mv "$tmp" "$out/$seq.tar.gz"; }} || {{ rm -f "$tmp"; fail "cannot archive $data"; }}
+{pack}{{ (cd "$packed" && tar -czf "$tmp" .) 2>/dev/null && tar -tzf "$tmp" > /dev/null 2>&1 && mv "$tmp" "$out/$seq.tar.gz"; }} || {{ rm -f "$tmp"; fail "cannot archive $data"; }}
 # The archive is out: no snapshot reads the stage folder again. When it
 # cannot be marked, the snapshot fails, and the next one marks it.
-mv "$stage" "$stage.published" || fail "cannot mark $stage as archived"
+{archived}mv "$stage" "$stage.published" || fail "cannot mark $stage as archived"
 rm -rf "$stage.published" 2>/dev/null
 "#,
-            data = q(format!("{state}/{DATA}")),
-            stages = q(format!("{state}/{STAGE}")),
-        ),
+                data = q(format!("{state}/{DATA}")),
+                stages = q(format!("{state}/{STAGE}")),
+            )
+        }
     };
     // The JSON string of the path of each archive, but its file name and its
     // closing quote.
@@ -266,6 +331,62 @@ printf '{{"archives":[%s]}}\n' "$list""#,
     );
     signal_and_wait + &archive
 }
+
+/// The Go part of a raw snapshot: the folder to archive is the stage folder,
+/// with the meta-data files.
+const GO_PACK: &str = r#"# Go: the meta-data files, which the worker writes once, at its start.
+for f in "$data"/covmeta.*; do
+  [ -f "$f" ] || continue
+  cp "$f" "$stage/" || fail "cannot copy $f"
+done
+packed="$stage"
+"#;
+
+/// The LLVM part of a raw snapshot: the exports of the raw profiles of the
+/// stage folder, in `$stage/pack`.
+const LLVM_PACK: &str = r#"packed="$stage/pack"
+rm -rf "$packed"; mkdir -p "$packed" || fail "cannot make $packed"
+: > "$packed/notes" || fail "cannot write $packed/notes"
+[ -x "$tools/llvm-profdata" ] && [ -x "$tools/llvm-cov" ] || fail "no LLVM tools in $tools"
+# The start of the stderr of the last tool, on one line.
+why() { tr '\n' ' ' < "$stage/tool.err" | head -c 200; }
+# Each raw profile alone first. One that llvm-profdata rejects is left out,
+# with a note: every later total would fail with it.
+set --
+for raw in "$stage"/*.profraw; do
+  [ -f "$raw" ] || continue
+  "$tools/llvm-profdata" merge -sparse "$raw" -o "$raw.profdata" 2> "$stage/tool.err"
+  status=$?
+  if [ $status -eq 0 ]; then
+    set -- "$@" "$raw"
+  elif [ $status -eq 126 ] || [ $status -eq 127 ] || [ $status -gt 128 ]; then
+    fail "llvm-profdata did not run ($status): $(why)"
+  else
+    printf 'its raw profile %s is left out: llvm-profdata merge failed: %s\n' "${raw##*/}" "$(why)" >> "$packed/notes" \
+      || fail "cannot write $packed/notes"
+  fi
+done
+if [ $# -gt 0 ]; then
+  [ -f "$program" ] || fail "no program $program to export"
+  # last: the good raw profiles of this snapshot; total: with the total since the start.
+  if [ $# -eq 1 ]; then
+    mv "$1.profdata" "$stage/last.profdata" || fail "cannot move $1.profdata"
+  else
+    "$tools/llvm-profdata" merge -sparse "$@" -o "$stage/last.profdata" 2> "$stage/tool.err" \
+      || fail "llvm-profdata merge failed: $(why)"
+  fi
+  if [ -e "$total" ]; then
+    "$tools/llvm-profdata" merge -sparse "$total" "$stage/last.profdata" -o "$stage/total.profdata" 2> "$stage/tool.err" \
+      || fail "llvm-profdata merge of the total failed: $(why)"
+  else
+    cp "$stage/last.profdata" "$stage/total.profdata" || fail "cannot copy $stage/last.profdata"
+  fi
+  for part in last total; do
+    "$tools/llvm-cov" export -format=text -instr-profile="$stage/$part.profdata" "$program" > "$packed/$part.json" 2> "$stage/tool.err" \
+      || fail "llvm-cov export failed: $(why)"
+  done
+fi
+"#;
 
 /// `text` in single quotes, for sh.
 fn shell_quote(text: &str) -> String {
@@ -415,11 +536,28 @@ mod tests {
     }
 
     #[test]
-    fn install_command_is_for_coverage_py_only() {
-        for tool in [Tool::V8, Tool::GoCover, Tool::Llvm] {
-            assert_eq!(install_command(tool), None);
+    fn install_command_is_for_coverage_py_and_llvm() {
+        for tool in [Tool::V8, Tool::GoCover] {
+            assert_eq!(install_command(tool, STATE, None), None);
         }
-        let command = install_command(Tool::CoveragePy).unwrap();
+        let llvm = install_command(Tool::Llvm, STATE, None).unwrap();
+        assert!(
+            llvm.starts_with("rustup component add llvm-tools || exit $?\n"),
+            "{llvm}"
+        );
+        assert!(
+            llvm.ends_with("ln -sfn \"$bin\" '/run/.iii-fx/llvm-tools'"),
+            "{llvm}"
+        );
+        let named = install_command(Tool::Llvm, STATE, Some("nightly-2026-12-01")).unwrap();
+        assert!(
+            named.starts_with(
+                "rustup toolchain install 'nightly-2026-12-01' --profile minimal \
+                 --component llvm-tools || exit $?\nexport RUSTUP_TOOLCHAIN='nightly-2026-12-01'\n"
+            ),
+            "{named}"
+        );
+        let command = install_command(Tool::CoveragePy, STATE, None).unwrap();
         assert!(command.starts_with("out=$(pip install -q coverage 2>&1); status=$?;"));
         assert!(command.ends_with(
             "printf '%s' 'import os; exec(open(os.environ['\\''III_FX_COVERAGE'\\'']).read(), \
@@ -444,7 +582,7 @@ mod tests {
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(install_command(Tool::CoveragePy).unwrap())
+            .arg(install_command(Tool::CoveragePy, STATE, None).unwrap())
             .env("PATH", path)
             .output()
             .unwrap();
@@ -478,7 +616,7 @@ mod tests {
 
     #[test]
     fn snapshot_command_signals_waits_then_summarizes() {
-        let command = |tool| snapshot_command(tool, STATE, "/work");
+        let command = |tool| snapshot_command(tool, STATE, "/work", Some("/work/w"));
         for tool in [Tool::V8, Tool::CoveragePy, Tool::GoCover, Tool::Llvm] {
             let text = command(tool);
             assert!(
@@ -499,9 +637,19 @@ mod tests {
         assert!(command(Tool::CoveragePy).contains(
             "python '/run/.iii-fx/coverage_summary.py' '/run/.iii-fx' '/work' \"$out/$seq.json\""
         ));
-        assert_eq!(command(Tool::GoCover), command(Tool::Llvm));
-        assert!(command(Tool::GoCover).contains("data='/run/.iii-fx/coverage'\n"));
-        assert!(command(Tool::GoCover).contains("prefix='\"/run/.iii-fx/coverage-out/'\n"));
+        for tool in [Tool::GoCover, Tool::Llvm] {
+            assert!(command(tool).contains("data='/run/.iii-fx/coverage'\n"));
+            assert!(command(tool).contains("prefix='\"/run/.iii-fx/coverage-out/'\n"));
+        }
+        let llvm = command(Tool::Llvm);
+        assert!(
+            llvm.contains(
+                "tools='/run/.iii-fx/llvm-tools'\nprogram='/work/w'\n\
+                 total='/run/.iii-fx/coverage-total.profdata'\n"
+            ),
+            "{llvm}"
+        );
+        assert!(!command(Tool::GoCover).contains("llvm"));
         for tool in [Tool::V8, Tool::CoveragePy, Tool::GoCover, Tool::Llvm] {
             assert!(command(tool).ends_with("printf '{\"archives\":[%s]}\\n' \"$list\""));
         }
@@ -598,7 +746,7 @@ mod tests {
         bin: Option<&std::path::Path>,
     ) -> (Option<i32>, String, String) {
         let state = pids.parent().unwrap().display().to_string();
-        run_sh_with(&snapshot_command(Tool::GoCover, &state, "/work"), bin)
+        run_sh_with(&snapshot_command(Tool::GoCover, &state, "/work", None), bin)
     }
 
     /// A good Go snapshot: the files of its newest archive, `(name, text)`.
@@ -996,7 +1144,7 @@ mod tests {
         let (code, _, err) = run_sh(&prepare_command(&text));
         assert_eq!(code, Some(0), "{err}");
         std::fs::write(state.join(DATA).join("covcounters.x"), "c").unwrap();
-        let (code, out, err) = run_sh(&snapshot_command(Tool::GoCover, &text, "/work"));
+        let (code, out, err) = run_sh(&snapshot_command(Tool::GoCover, &text, "/work", None));
         assert_eq!(code, Some(0), "{err}");
         let manifest = read_manifest(&out).unwrap_or_else(|| panic!("{out}"));
         let path = std::path::Path::new(&manifest.archives[0].path);
@@ -1102,8 +1250,10 @@ mod tests {
                 ],
             ),
         ] {
-            let (code, out, err) =
-                run_sh_with(&snapshot_command(tool, &state_text, &root_text), Some(&bin));
+            let (code, out, err) = run_sh_with(
+                &snapshot_command(tool, &state_text, &root_text, None),
+                Some(&bin),
+            );
             assert_eq!(code, Some(0), "{tool}: {err}");
             let manifest = read_manifest(&out).unwrap_or_else(|| panic!("{out}"));
             let archive = manifest.archives.last().unwrap();
@@ -1231,5 +1381,316 @@ mod tests {
             Some("iii-fx-coverage: snapshot failed: 12: no answer in 5 s")
         );
         assert_eq!(snapshot_failure(json), None);
+    }
+
+    /// A fake `llvm-profdata merge -sparse <in>... -o <out>`: its output has
+    /// the lines of its inputs, in order; an input that says `bad` is rejected.
+    #[cfg(unix)]
+    const FAKE_PROFDATA: &str = r#"[ "$1 $2" = "merge -sparse" ] || { echo "not a merge: $*" >&2; exit 2; }
+shift 2
+out=''; prev=''
+for a; do [ "$prev" = -o ] && out=$a; prev=$a; done
+for a; do
+  [ "$a" = -o ] && break
+  if [ "$(cat "$a")" = bad ]; then printf '%s: malformed\ndata\n' "$a" >&2; exit 1; fi
+done
+{ for a; do [ "$a" = -o ] && break; cat "$a"; done; } > "$out"
+"#;
+
+    /// A fake `llvm-cov export -format=text -instr-profile=<p> <program>`: the
+    /// lines of the profile and the program, as JSON.
+    #[cfg(unix)]
+    const FAKE_COV: &str = r#"for a; do case $a in -instr-profile=*) p=${a#-instr-profile=};; esac; program=$a; done
+printf '{"profile":"%s","program":"%s"}\n' "$(tr '\n' ' ' < "$p")" "$program"
+"#;
+
+    /// A state folder for a Rust worker, with fake LLVM tools in
+    /// `llvm-tools` and a program: the state, its pids and data folders.
+    #[cfg(unix)]
+    fn llvm_state() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_path_buf();
+        run_sh(&prepare_command(&state.display().to_string()));
+        let tools = state.join(LLVM_TOOLS);
+        std::fs::create_dir_all(&tools).unwrap();
+        script(&tools.join("llvm-profdata"), FAKE_PROFDATA);
+        script(&tools.join("llvm-cov"), FAKE_COV);
+        std::fs::write(state.join("program"), "elf").unwrap();
+        (dir, state.join(PIDS), state.join(DATA))
+    }
+
+    #[cfg(unix)]
+    fn llvm_snapshot_with(
+        pids: &std::path::Path,
+        bin: Option<&std::path::Path>,
+    ) -> (Option<i32>, String, String) {
+        let state = pids.parent().unwrap().display().to_string();
+        let program = format!("{state}/program");
+        run_sh_with(
+            &snapshot_command(Tool::Llvm, &state, "/work", Some(&program)),
+            bin,
+        )
+    }
+
+    /// A good LLVM snapshot: the files of its newest archive, `(name, text)`.
+    #[cfg(unix)]
+    fn newest_llvm(pids: &std::path::Path, bin: Option<&std::path::Path>) -> Vec<(String, String)> {
+        let (code, out, err) = llvm_snapshot_with(pids, bin);
+        assert_eq!(code, Some(0), "{err}");
+        let manifest = read_manifest(&out).unwrap_or_else(|| panic!("{out}"));
+        let mut files = files_of(&std::fs::read(&manifest.archives.last().unwrap().path).unwrap());
+        files.retain(|(name, _)| name != "./");
+        files.sort();
+        files
+    }
+
+    /// The export of the fake llvm-cov for a profile with `lines`.
+    #[cfg(unix)]
+    fn export_of(pids: &std::path::Path, lines: &str) -> String {
+        let program = pids.parent().unwrap().join("program");
+        format!(
+            "{{\"profile\":\"{lines}\",\"program\":\"{}\"}}\n",
+            program.display()
+        )
+    }
+
+    /// The archive of a Rust snapshot: the export of its raw profiles
+    /// (`last`) and of every good raw profile since the start (`total`), and
+    /// the notes. A raw profile that llvm-profdata rejects is left out with a
+    /// note; with no good one, the archive has the notes only. The raw
+    /// profiles of a stopped snapshot are in the next one.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_snapshot_exports_last_and_total_and_notes_a_rejected_raw() {
+        let (dir, pids, data) = llvm_state();
+        std::fs::write(data.join("worker.profraw"), "1\n").unwrap();
+        assert_eq!(
+            newest_llvm(&pids, None),
+            [
+                ("./last.json".to_string(), export_of(&pids, "1 ")),
+                ("./notes".to_string(), String::new()),
+                ("./total.json".to_string(), export_of(&pids, "1 ")),
+            ]
+        );
+        std::fs::write(data.join("worker.profraw"), "bad").unwrap();
+        let files = newest_llvm(&pids, None);
+        assert_eq!(files.len(), 1, "{files:?}");
+        let (name, notes) = &files[0];
+        assert_eq!(name, "./notes");
+        assert!(
+            notes.starts_with(
+                "its raw profile worker.profraw is left out: llvm-profdata merge failed: "
+            ),
+            "{notes}"
+        );
+        assert!(notes.contains(": malformed data "), "{notes}");
+        assert_eq!(notes.lines().count(), 1, "{notes}");
+        // A stopped snapshot left a raw profile, and a bad one: the good ones
+        // are merged, in the order of their names.
+        let stopped = dir.path().join(STAGE).join("7");
+        std::fs::create_dir_all(&stopped).unwrap();
+        std::fs::write(stopped.join("worker.profraw"), "3a\n").unwrap();
+        std::fs::write(stopped.join("other.profraw"), "bad").unwrap();
+        std::fs::write(data.join("worker.profraw"), "3b\n").unwrap();
+        let files = newest_llvm(&pids, None);
+        assert_eq!(
+            files[0],
+            ("./last.json".to_string(), export_of(&pids, "3a 3b "))
+        );
+        assert_eq!(
+            files[2],
+            ("./total.json".to_string(), export_of(&pids, "1 3a 3b "))
+        );
+        assert!(
+            files[1]
+                .1
+                .starts_with("its raw profile other.profraw is left out"),
+            "{files:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(LLVM_TOTAL)).unwrap(),
+            "1\n3a\n3b\n"
+        );
+        assert_eq!(names(&dir.path().join(STAGE)), Vec::<String>::new());
+    }
+
+    /// A snapshot stops after its archive is out, before it keeps its total:
+    /// the next snapshot keeps it, and its total has each raw profile once.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_total_is_kept_once_when_a_snapshot_stops_after_its_archive() {
+        let (dir, pids, data) = llvm_state();
+        std::fs::write(data.join("worker.profraw"), "1\n").unwrap();
+        newest_llvm(&pids, None);
+        let bin = dir.path().join("bin");
+        wrap(
+            &bin,
+            "mv",
+            r#"case "$1" in */total.profdata) exit 1;; esac"#,
+        );
+        std::fs::write(data.join("worker.profraw"), "2\n").unwrap();
+        let (code, out, err) = llvm_snapshot_with(&pids, Some(&bin));
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(err.contains("cannot keep the total"), "{err}");
+        assert!(dir.path().join(OUT).join("2.tar.gz").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(LLVM_TOTAL)).unwrap(),
+            "1\n"
+        );
+        std::fs::write(data.join("worker.profraw"), "3\n").unwrap();
+        let (code, out, err) = llvm_snapshot_with(&pids, None);
+        assert_eq!(code, Some(0), "{err}");
+        let manifest = read_manifest(&out).unwrap();
+        let seqs: Vec<u64> = manifest.archives.iter().map(|a| a.seq).collect();
+        assert_eq!(seqs, [1, 2, 3]);
+        let mut second = files_of(&std::fs::read(&manifest.archives[1].path).unwrap());
+        second.retain(|(name, _)| name == "./total.json");
+        assert_eq!(second[0].1, export_of(&pids, "1 2 "));
+        let third = files_of(&std::fs::read(&manifest.archives[2].path).unwrap());
+        assert!(
+            third.contains(&("./last.json".to_string(), export_of(&pids, "3 "))),
+            "{third:?}"
+        );
+        assert!(
+            third.contains(&("./total.json".to_string(), export_of(&pids, "1 2 3 "))),
+            "{third:?}"
+        );
+        assert_eq!(names(&dir.path().join(STAGE)), Vec::<String>::new());
+    }
+
+    /// A failed export fails the snapshot, with no archive and no change to
+    /// the total: the next snapshot has the raw profile in its `last`.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_snapshot_keeps_the_raws_when_the_export_fails() {
+        let (dir, pids, data) = llvm_state();
+        let cov = dir.path().join(LLVM_TOOLS).join("llvm-cov");
+        script(&cov, "echo 'llvm-cov: bad binary' >&2\nexit 1\n");
+        std::fs::write(data.join("worker.profraw"), "1\n").unwrap();
+        let (code, out, err) = llvm_snapshot_with(&pids, None);
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(
+            err.contains("llvm-cov export failed: llvm-cov: bad binary"),
+            "{err}"
+        );
+        assert_eq!(names(&dir.path().join(OUT)), ["seq"]);
+        assert!(!dir.path().join(LLVM_TOTAL).exists());
+        script(&cov, FAKE_COV);
+        std::fs::write(data.join("worker.profraw"), "2\n").unwrap();
+        let files = newest_llvm(&pids, None);
+        assert_eq!(
+            files[0],
+            ("./last.json".to_string(), export_of(&pids, "1 2 "))
+        );
+        assert_eq!(
+            files[2],
+            ("./total.json".to_string(), export_of(&pids, "1 2 "))
+        );
+    }
+
+    /// No LLVM tools, or a tool that a signal stops: the snapshot fails, and
+    /// the raw profile is in the next good one.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_snapshot_fails_when_its_tools_do_not_run() {
+        let (dir, pids, data) = llvm_state();
+        let tools = dir.path().join(LLVM_TOOLS);
+        let away = dir.path().join("tools.away");
+        std::fs::rename(&tools, &away).unwrap();
+        std::fs::write(data.join("worker.profraw"), "1\n").unwrap();
+        let (code, out, err) = llvm_snapshot_with(&pids, None);
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(err.contains("no LLVM tools in"), "{err}");
+        std::fs::rename(&away, &tools).unwrap();
+        let profdata = tools.join("llvm-profdata");
+        script(&profdata, "kill -9 $$\n");
+        let (code, out, err) = llvm_snapshot_with(&pids, None);
+        assert_eq!(code, Some(3), "{out}{err}");
+        assert!(err.contains("llvm-profdata did not run (137)"), "{err}");
+        script(&profdata, FAKE_PROFDATA);
+        let files = newest_llvm(&pids, None);
+        assert_eq!(
+            files[0],
+            ("./last.json".to_string(), export_of(&pids, "1 "))
+        );
+    }
+
+    /// Runs the LLVM install with a fake rustup (that exits with
+    /// `rustup_exit`) and rustc, whose sysroot has the tools when `tools`.
+    /// Gives its success, its output, the target of the link, and the log of
+    /// the fakes.
+    #[cfg(unix)]
+    fn install_llvm(
+        toolchain: Option<&str>,
+        rustup_exit: u8,
+        tools: bool,
+    ) -> (bool, String, Option<std::path::PathBuf>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, state) = (dir.path().join("bin"), dir.path().join("state"));
+        let sysroot = dir.path().join("sysroot");
+        let tools_dir = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&tools_dir).unwrap();
+        if tools {
+            script(&tools_dir.join("llvm-profdata"), "");
+            script(&tools_dir.join("llvm-cov"), "");
+        }
+        let log = dir.path().join("log");
+        script(
+            &bin.join("rustup"),
+            &format!(
+                "echo \"rustup $*\" >> {log}\necho 'info: rustup says hi'\nexit {rustup_exit}\n",
+                log = log.display()
+            ),
+        );
+        script(
+            &bin.join("rustc"),
+            &format!(
+                "echo \"rustc $* [$RUSTUP_TOOLCHAIN]\" >> {log}\n\
+                 case \"$1\" in --print) echo {sysroot};; -vV) printf 'rustc 1.0.0\\nhost: x86_64-unknown-linux-gnu\\n';; esac\n",
+                log = log.display(),
+                sysroot = sysroot.display()
+            ),
+        );
+        let command = install_command(Tool::Llvm, &state.display().to_string(), toolchain).unwrap();
+        // The VM has no RUSTUP_TOOLCHAIN; cargo sets one for its tests.
+        let (code, out, err) =
+            run_sh_with(&format!("unset RUSTUP_TOOLCHAIN\n{command}"), Some(&bin));
+        let link = std::fs::read_link(state.join(LLVM_TOOLS)).ok();
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        (
+            code == Some(0),
+            out + &err,
+            link.filter(|l| *l == tools_dir),
+            log,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn llvm_install_adds_the_tools_and_links_them() {
+        let (ok, out, link, log) = install_llvm(None, 0, true);
+        assert!(ok && link.is_some(), "{out}");
+        assert_eq!(
+            log,
+            "rustup component add llvm-tools\nrustc --print sysroot []\nrustc -vV []\n"
+        );
+        let (ok, out, link, log) = install_llvm(Some("stable"), 0, true);
+        assert!(ok && link.is_some(), "{out}");
+        assert_eq!(
+            log,
+            "rustup toolchain install stable --profile minimal --component llvm-tools\n\
+             rustc --print sysroot [stable]\nrustc -vV [stable]\n"
+        );
+        // rustup fails: the install fails, with no link.
+        let (ok, out, link, log) = install_llvm(None, 1, true);
+        assert!(!ok && link.is_none(), "{out}");
+        assert!(out.contains("rustup says hi"), "{out}");
+        assert_eq!(log, "rustup component add llvm-tools\n");
+        // No tools in the sysroot.
+        let (ok, out, link, _) = install_llvm(None, 0, false);
+        assert!(!ok && link.is_none(), "{out}");
+        assert!(out.contains("iii-fx-coverage: no LLVM tools in"), "{out}");
     }
 }

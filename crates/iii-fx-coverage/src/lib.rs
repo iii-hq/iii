@@ -17,7 +17,9 @@
 //!  JS / TS      V8             preload + summary (node)       read the JSON
 //!  Python       coverage.py    .pth + preload + summary       read the JSON
 //!  Go           go cover       extra file in the build        go tool covdata textfmt
-//!  Rust         LLVM           C object linked in the build   llvm-profdata + llvm-cov
+//!  Rust         LLVM           C object linked in the build;  read the JSON
+//!                              llvm-tools (install): merge
+//!                              and export
 //! ```
 //!
 //! The flow of one snapshot:
@@ -30,14 +32,16 @@
 //!        ├─ V8, coverage.py: the summary JSON ──▶ <state>/coverage-out/<seq>.json
 //!        │     (<seq>.json.tmp, rename, then the summary commits its state)
 //!        ├─ Go, LLVM: raw files ─mv─▶ <state>/coverage-stage/<seq>
-//!        │     tar.gz of it ─────────▶ <state>/coverage-out/<seq>.tar.gz
+//!        │     Go: tar.gz of it ─────▶ <state>/coverage-out/<seq>.tar.gz
+//!        │     LLVM: llvm-profdata merge, llvm-cov export ─▶ tar.gz of
+//!        │       last.json, total.json, notes ─▶ <state>/coverage-out/<seq>.tar.gz
 //!        │     (then the stage folder is marked; on a failure it waits for the next)
 //!        └─ stdout: Manifest {archives: [{seq, path, size, sha256}]}, each archive there
 //!
 //!  host: read_manifest ─▶ read each archive with seq > taken()
 //!                          (sandbox fs::read of its path, or read_commands in parts)
 //!        HostCoverage::add([(archive, bytes)]) ─▶ checks size + sha256, then
-//!                          V8, coverage.py: the JSON; Go: go tool covdata; LLVM: llvm-profdata + llvm-cov
+//!                          V8, coverage.py, LLVM: the JSON; Go: go tool covdata
 //!        confirm_command(state, taken()) ─▶ removes the archives that the host took
 //! ```
 //!
@@ -50,7 +54,8 @@
 //! so one that the host could not read, or read cut, is in the next manifest
 //! again: the host reads it then, and its next snapshot covers both calls. On
 //! the host, data that the tool accepts stays pending until a good snapshot.
-//! Only data that the tool rejects is left out, with a note. When the host
+//! Only data that the tool rejects is left out, with a note (LLVM rejects a
+//! raw profile in the VM, and its archive has the note). When the host
 //! cannot read an archive (a write fails, a tool does not start or a signal
 //! stops it), [`HostCoverage::taken`] stays before it: it is read again.
 //!
@@ -68,13 +73,17 @@
 //!   to the archive before the `.next` file is committed.) A lookup error
 //!   other than "no such file" stops the summary and keeps the `.next` file.
 //! - A Go or LLVM snapshot moves the raw files into a stage folder, then
-//!   archives that folder: a file that a worker writes after the move (Go and
+//!   archives that folder (LLVM: the exports of its raw profiles): a file
+//!   that a worker writes after the move (Go and
 //!   LLVM write at exit too) stays for the next snapshot. A stage folder whose
 //!   archive is out is marked, and never read again: the manifest lists the
 //!   archive only when the folder is marked. The files of a stage folder
 //!   without an archive (a failure, or a snapshot that stopped) go into the
 //!   stage folder of the next snapshot, never back to the data folder, where
-//!   they could replace a file of the worker.
+//!   they could replace a file of the worker. LLVM keeps the total of its
+//!   raw profiles since the start in the state folder: a snapshot keeps its
+//!   total when its archive is out, and the next one keeps the total of a
+//!   snapshot that stopped between the two, before it marks its folder.
 //!
 //! The transfer is the caller's. The sandbox contract has two ways to read a
 //! file of the VM: `sandbox::fs::read`, whose `content` channel streams the
@@ -96,9 +105,43 @@
 //! - A source file that changes on disk after the worker loaded it is mapped
 //!   on its text on disk, not on the text that ran: the V8 and coverage.py
 //!   summaries read the file when they run.
-//! - A tool (`go tool covdata`, `llvm-profdata`) that exits with an error
-//!   because the host cannot write its output (a full disk) is taken as a
-//!   rejection: the archive is left out with a note, not read again.
+//! - A tool that exits with an error because it cannot write its output (a
+//!   full disk) is taken as a rejection where it admits data: `go tool
+//!   covdata` on the host, and `llvm-profdata` on each raw profile alone in
+//!   the VM. That data is left out with a note, not read again. A failure of
+//!   the LLVM merge of the good raw profiles of a snapshot, of their merge
+//!   with the total, or of an export fails that snapshot only: its raw
+//!   profiles stay in its stage folder, and the next snapshot takes them
+//!   again.
+//! - The host decodes at most [`ARCHIVE_BUDGET`] bytes of an LLVM or Go
+//!   archive, and reads it to its end: the gzip CRC and size must match, and
+//!   no byte may follow its one gzip member (a second member too). Zeros
+//!   after the end of the tar are its padding. The host unpacks only the
+//!   regular files and the folders of a Go archive, each named in its
+//!   folder. Another archive is left out with a note, and nothing of it
+//!   stays on the host.
+//! - The host keeps at most [`LINES_BUDGET`] lines of each LLVM export (a
+//!   snapshot can join more exports), and of the `last` and of the total of
+//!   a Go snapshot, each: it counts the lines of each span before it adds
+//!   them. The lines of a file stop at its end on the host. More lines leave
+//!   the data out with a note.
+//! - The coverage may name a file of the worker folder (a link of the
+//!   developer is followed) or of its build
+//!   ([`HostCoverage::with_build_files`]). A name with a `..` part resolves
+//!   on the host, links too: the real file must be in the real folder, or a
+//!   file of the build. Another name (also one with an empty or `.` part or
+//!   a NUL) leaves the data out with a note: the LLVM archive, or the Go
+//!   folders of the snapshot. The promise is per name: the host checks each
+//!   name before it opens that file. Go checks each name of a snapshot
+//!   first; in an LLVM export, a bad name can reject the archive after the
+//!   host read the files of the names before it (to count their lines). At
+//!   each snapshot, Go checks again the names of its totals that the
+//!   snapshot does not name: one that fails now (a link changed) leaves the
+//!   totals, with a note.
+//! - The host opens only a regular file of the worker (after its links), to
+//!   count or show its lines, and an LLVM file only when a segment gives it
+//!   a count. Another file (a FIFO, a device), or one that the host cannot
+//!   read, has no lines, and a note. A file that is not there has no lines.
 //!
 //! The worker's code does not change: the preloads and the build additions are
 //! files of this crate (`shims/`). They started as the strings of the Python
@@ -114,8 +157,8 @@ pub mod shims;
 
 use serde::{Deserialize, Serialize};
 
-pub use build::{BuildAdditions, BuildFile, GoBuild, RustBuild, build_additions, llvm_tools};
-pub use host::{GoTotals, HostCoverage, go_lines, llvm_lines};
+pub use build::{BuildAdditions, BuildFile, GoBuild, RustBuild, build_additions};
+pub use host::{ARCHIVE_BUDGET, GoTotals, HostCoverage, LINES_BUDGET, go_lines, llvm_lines};
 pub use snapshot::{
     FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
 };
@@ -178,9 +221,10 @@ impl Tool {
         }
     }
 
-    /// The tools of Go and LLVM read the raw data on the host.
+    /// The tool of Go reads the raw data on the host. The others read it in
+    /// the VM: the host gets JSON.
     pub fn on_host(self) -> bool {
-        matches!(self, Tool::GoCover | Tool::Llvm)
+        self == Tool::GoCover
     }
 }
 
@@ -221,7 +265,7 @@ mod tests {
             );
             assert_eq!(tool.to_string(), name);
         }
-        assert!(Tool::GoCover.on_host() && Tool::Llvm.on_host());
-        assert!(!Tool::V8.on_host() && !Tool::CoveragePy.on_host());
+        assert!(Tool::GoCover.on_host());
+        assert!(!Tool::V8.on_host() && !Tool::CoveragePy.on_host() && !Tool::Llvm.on_host());
     }
 }
