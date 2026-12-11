@@ -32,9 +32,6 @@ pub type GoTotals = BTreeMap<(String, String), u64>;
 pub struct HostCoverage {
     tool: Tool,
     folder: PathBuf,
-    /// The folder of the paths of the coverage map: the worker's folder where
-    /// its build ran.
-    map_folder: PathBuf,
     dir: PathBuf,
     binary: Option<PathBuf>,
     /// The `go` program (Go), or the LLVM tools folder (Rust).
@@ -89,26 +86,23 @@ impl HostCoverage {
         Self::from_parts(tool, worker_folder, dir, binary, program, module)
     }
 
-    /// For a Rust worker in `worker_folder` whose build ran in another place
-    /// (the builder VM): the paths of its coverage map are under `map_folder`,
-    /// and `llvm_tools` is the LLVM tools folder of the Rust of that build.
+    /// For a Rust worker in `worker_folder` whose build ran with another Rust
+    /// (the builder VM, at the same paths): `llvm_tools` is the LLVM tools
+    /// folder of that Rust.
     pub fn for_rust_build(
         worker_folder: &Path,
-        map_folder: &Path,
         llvm_tools: PathBuf,
         dir: &Path,
         binary: PathBuf,
     ) -> Result<Self> {
-        let mut coverage = Self::from_parts(
+        Self::from_parts(
             Tool::Llvm,
             worker_folder,
             dir,
             Some(binary),
             llvm_tools,
             String::new(),
-        )?;
-        coverage.map_folder = map_folder.to_path_buf();
-        Ok(coverage)
+        )
     }
 
     fn from_parts(
@@ -126,7 +120,6 @@ impl HostCoverage {
         Ok(Self {
             tool,
             folder: folder.to_path_buf(),
-            map_folder: folder.to_path_buf(),
             dir: dir.to_path_buf(),
             binary,
             program,
@@ -413,7 +406,7 @@ impl HostCoverage {
             .arg(format!("-instr-profile={}", data.display()))
             .arg(binary);
         let stdout = run_tool(&mut command, "llvm-cov", "export")?;
-        llvm_lines(&String::from_utf8_lossy(&stdout), &self.map_folder)
+        llvm_lines(&String::from_utf8_lossy(&stdout), &self.folder)
             .map_err(|error| Failure::Rejected(format!("{error:#}")))
     }
 }
@@ -1063,7 +1056,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_rust_build_in_a_vm_has_its_tools_and_the_paths_of_the_vm() {
+    fn a_rust_build_in_a_vm_has_the_tools_of_its_rust() {
         let work = tempfile::tempdir().unwrap();
         let tools = work.path().join("tools");
         let folder = work.path().join("worker");
@@ -1074,20 +1067,18 @@ mod tests {
             &tools.join("llvm-profdata"),
             "out=''; for a; do out=$a; done\ntouch \"$out\"\n",
         );
-        let guest = Path::new("/fx/src").join(folder.strip_prefix("/").unwrap());
         script(
             &tools.join("llvm-cov"),
             &format!(
                 "cat <<'EOF'\n{}\nEOF\n",
                 export(&[(
-                    &format!("{}/src/main.rs", guest.display()),
+                    &format!("{}/src/main.rs", folder.display()),
                     "[[1,11,1,true,true,false],[3,2,0,false,false,false]]"
                 )])
             ),
         );
         let mut host = HostCoverage::for_rust_build(
             &folder,
-            &guest,
             tools.clone(),
             &work.path().join("data"),
             work.path().join("bin"),

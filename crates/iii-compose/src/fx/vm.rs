@@ -633,17 +633,13 @@ impl Measure {
             coverage.binary.clone(),
             dir.to_path_buf(),
         );
-        // A Rust build in the builder VM: its map paths, and the LLVM tools of its Rust.
-        let vm_build = match (&coverage.map_folder, &coverage.llvm_tools, &coverage.binary) {
-            (Some(map), Some(tools), Some(binary)) => {
-                Some((map.clone(), tools.clone(), binary.clone()))
-            }
+        // A Rust build in the builder VM: the LLVM tools of its Rust.
+        let vm_build = match (&coverage.llvm_tools, &coverage.binary) {
+            (Some(tools), Some(binary)) => Some((tools.clone(), binary.clone())),
             _ => None,
         };
         let host = tokio::task::spawn_blocking(move || match vm_build {
-            Some((map, tools, binary)) => {
-                HostCoverage::for_rust_build(&folder, &map, tools, &dir, binary)
-            }
+            Some((tools, binary)) => HostCoverage::for_rust_build(&folder, tools, &dir, binary),
             None => HostCoverage::new(tool, &folder, &dir, binary),
         })
         .await
@@ -892,11 +888,26 @@ pub fn start_script(env: &[(String, String)], command: &str) -> String {
 /// The files of a worker as one tar.gz: `(file on the host, name in /work)`.
 /// It follows a link to a file and keeps the mode, as Python's `tarfile`.
 pub fn archive(files: &[(PathBuf, String)]) -> std::io::Result<Vec<u8>> {
+    archive_with_links(files, &[])
+}
+
+/// [`archive`], and each link of `links` (its name, then its target) as a link.
+pub fn archive_with_links(
+    files: &[(PathBuf, String)],
+    links: &[(String, String)],
+) -> std::io::Result<Vec<u8>> {
     let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut tar = tar::Builder::new(encoder);
     tar.follow_symlinks(true);
     for (path, name) in files {
         tar.append_path_with_name(path, name)?;
+    }
+    for (name, target) in links {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        tar.append_link(&mut header, name, target)?;
     }
     let mut encoder = tar.into_inner()?;
     encoder.flush()?;

@@ -10,7 +10,8 @@
 //! ```text
 //!  host                                        builder VM: rust:<tag>-slim-bookworm
 //!  the toolchain file above the worker ──▶ the image (and the VM image of the worker)
-//!  the closure of each worker ──tar.gz──▶  /fx/src/<host path>      the same layout
+//!  the closure of each worker ──tar.gz──▶  <host path>              the same paths, and
+//!                                          the links of the host on the way to them
 //!  coverage.c, rustc-coverage, build.sh ─▶ /fx/build/<name>/
 //!                                          sh build.sh: cc, then cargo rustc (the worker
 //!                                          under test) or cargo build (another worker)
@@ -35,14 +36,12 @@ use iii_sandbox_contract::NetworkMode;
 use super::build::{self, Arch, BuildErrorKind, Built, Coverage, Host, Kind, Log, Plan, Request};
 use super::error::FxError;
 use super::report::Progress;
-use super::source::Link;
+use super::source::Symlink;
 use super::stack::Stack;
-use super::vm::{Content, STATE, Size, Vm, archive, quote};
+use super::vm::{Content, STATE, Size, Vm, archive_with_links, quote};
 
 /// The Rust of a worker with no toolchain file.
 pub const DEFAULT_RUST: &str = "1.97.1";
-/// The folder of the closure in the builder VM: a host path `/a/b` is `/fx/src/a/b`.
-pub const GUEST_SRC: &str = "/fx/src";
 /// The build files of each worker in the builder VM: `/fx/build/<name>`.
 pub const GUEST_BUILD: &str = "/fx/build";
 /// The target folder of each worker in the builder VM: `/fx/target/<name>`.
@@ -54,6 +53,12 @@ pub const BUILDER_MAX_CPUS: u32 = 16;
 /// The build of one worker.
 pub const BUILD_LIMIT: Duration = Duration::from_secs(1800);
 const SHORT: Duration = Duration::from_secs(30);
+/// The folders of the builder image, and of the builder (`/fx`): no file of
+/// the upload goes in them.
+pub const SYSTEM_FOLDERS: [&str; 15] = [
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/proc", "/sys",
+    "/dev", "/run", "/var", "/boot", "/fx",
+];
 
 /// The env of each build in the VM, over the daemon's: the Rust of the image.
 pub const VM_ENV: [(&str, &str); 4] = [
@@ -204,11 +209,12 @@ pub fn rust_image(folder: &Path) -> Result<RustImage, FxError> {
     Ok(RustImage::of(channel.as_deref()))
 }
 
-/// The place of the host path `host` (absolute) in the builder VM: under
-/// [`GUEST_SRC`], with the same parts, so `..` and `#[path]` resolve as on the host.
-/// The VM is Linux: the parts are joined with `/`, and a drive or root is left out.
+/// The place of the host path `host` (absolute) in the builder VM: the same
+/// path, so absolute paths, `..`, `#[path]` and workspace roots resolve as on
+/// the host. The VM is Linux: the parts are joined with `/`, and a drive is
+/// left out.
 pub fn guest_path(host: &Path) -> PathBuf {
-    guest_join(Path::new(GUEST_SRC), &slash_path(host))
+    guest_join(Path::new("/"), &slash_path(host))
 }
 
 /// `base/name`, a path of the builder VM: joined with `/` on each host.
@@ -232,9 +238,52 @@ pub fn slash_path(path: &Path) -> String {
     parts.join("/")
 }
 
-/// The name of `file` (a host path) in the archive of the closure, from [`GUEST_SRC`].
+/// The name of `file` (a host path) in the archive of the closure, from `/`.
 fn archive_name(file: &Path) -> String {
     slash_path(file)
+}
+
+/// The target of a link of the host, as the Linux of the VM reads it.
+pub fn link_target(target: &Path) -> String {
+    if target.has_root() {
+        return text(&guest_path(target));
+    }
+    let parts: Vec<_> = target
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy()),
+            Component::ParentDir => Some("..".into()),
+            Component::CurDir => Some(".".into()),
+            _ => None,
+        })
+        .collect();
+    parts.join("/")
+}
+
+/// Refuses the host path `host` when its place in the builder VM is in
+/// [`SYSTEM_FOLDERS`], or (`link`) is a top folder of the image.
+pub fn check_place(host: &Path, link: bool) -> Result<(), FxError> {
+    let guest = text(&guest_path(host));
+    let system = SYSTEM_FOLDERS
+        .iter()
+        .find(|folder| guest == **folder || guest.starts_with(&format!("{folder}/")));
+    if let Some(folder) = system {
+        return Err(FxError::bad(format!(
+            "{} is in {folder} of the builder VM, a folder of its image: the build reads \
+             each file at its host path there. Move the worker and the crates that it \
+             reads out of {}.",
+            host.display(),
+            SYSTEM_FOLDERS.join(", ")
+        )));
+    }
+    if link && guest.matches('/').count() == 1 {
+        return Err(FxError::bad(format!(
+            "{} is a link at the top of the file system: in the builder VM it would take \
+             the place of a folder of the image. Name its target in the manifest.",
+            host.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The env of the daemon that the build in the VM gets: each name with a
@@ -338,13 +387,22 @@ pub struct Job {
     pub image: RustImage,
     /// The host files of [`super::source::build_closure`] of its folder.
     pub closure: Vec<PathBuf>,
-    /// Its links in the VM ([`vm_link`]): the place, then what is there.
+    /// The links of the host on the way to them: the name in the archive,
+    /// then the target ([`link_target`]).
     pub links: Vec<(String, String)>,
 }
 
 impl Job {
     /// The job of the Rust worker of `request`, with its outputs under `temp`.
-    pub fn new(host: Host, request: Request, temp: &Path) -> Result<Job, FxError> {
+    /// It builds in the real folder of the worker, as cargo on the host does.
+    pub fn new(host: Host, mut request: Request, temp: &Path) -> Result<Job, FxError> {
+        request.folder = std::fs::canonicalize(&request.folder).map_err(|error| {
+            FxError::bad(format!(
+                "the folder of `{}`: {}: {error}",
+                request.name,
+                request.folder.display()
+            ))
+        })?;
         let plan = build::plan(host, &request, temp).map_err(FxError::bad)?;
         if plan.kind != Kind::Rust {
             return Err(FxError::bad(format!(
@@ -354,11 +412,13 @@ impl Job {
         }
         let image = rust_image(&request.folder)?;
         let closure = super::source::build_closure(&request.folder, host_cargo_home().as_deref())?;
-        let links = closure
-            .links
-            .iter()
-            .map(vm_link)
-            .collect::<Result<Vec<_>, _>>()?;
+        for file in &closure.files {
+            check_place(file, false)?;
+        }
+        for link in &closure.links {
+            check_place(&link.path, true)?;
+        }
+        let links = closure.links.iter().map(link_entry).collect();
         Ok(Job {
             request,
             plan,
@@ -369,50 +429,9 @@ impl Job {
     }
 }
 
-/// The link of the builder VM for `link`: its place (an absolute path of a
-/// manifest stays as it is; another is under [`GUEST_SRC`]) and its target.
-pub fn vm_link(link: &Link) -> Result<(String, String), FxError> {
-    let place = if link.absolute {
-        guest_join(Path::new("/"), &slash_path(&link.place))
-    } else {
-        guest_path(&link.place)
-    };
-    let place = text(&place);
-    let kept = place.is_empty() || place == "/" || place == "/fx" || place.starts_with("/fx/");
-    if link.absolute && kept {
-        return Err(FxError::bad(format!(
-            "{} of a Cargo manifest is a place that the builder VM keeps for itself (/fx).",
-            link.place.display()
-        )));
-    }
-    Ok((place, text(&guest_path(&link.target))))
-}
-
-/// The exit of [`link_script`] when a place is taken.
-pub const LINK_TAKEN: i32 = 4;
-
-/// The script that makes each link of `links` (place, target) in the builder
-/// VM. A place that is already that link stays; a place that has another
-/// thing (a folder of the image, as `/tmp`) stops the script with
-/// [`LINK_TAKEN`] and a line that names it: cargo would read that thing, not
-/// the copy of the host.
-pub fn link_script(links: &[(String, String)]) -> String {
-    links
-        .iter()
-        .map(|(place, target)| {
-            let taken = quote(&format!(
-                "{place} is already in the builder VM: a Cargo manifest names it, and cargo \
-                 would read what the image has there, not the copy of the host. Give a path \
-                 that the image does not have, or a path relative to the manifest."
-            ));
-            let (place, target) = (quote(place), quote(target));
-            format!(
-                "if [ -L {place} ] && [ \"$(readlink {place})\" = {target} ]; then :\n\
-                 elif [ -e {place} ] || [ -L {place} ]; then printf '%s\\n' {taken}; exit {LINK_TAKEN}\n\
-                 else mkdir -p \"$(dirname {place})\" && ln -s {target} {place} || exit $?; fi\n"
-            )
-        })
-        .collect()
+/// The entry of `link` in the archive of the closure: its name, then its target.
+fn link_entry(link: &Symlink) -> (String, String) {
+    (archive_name(&link.path), link_target(&link.target))
 }
 
 /// The images of `jobs`, each key once, in their order. Two channels of one
@@ -512,29 +531,18 @@ async fn build_group(
             .into_iter()
             .map(|file| (file.clone(), archive_name(file)))
             .collect();
-        let bytes = tokio::task::spawn_blocking(move || archive(&names))
-            .await
-            .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
-            .map_err(|error| FxError::bad(format!("the files of the build: {error}")))?;
-        vm.upload_to(stack, bytes, GUEST_SRC, "the upload of the source")
-            .await?;
         let links: BTreeSet<(String, String)> = group
             .iter()
             .flat_map(|&index| jobs[index].links.iter().cloned())
             .collect();
-        if !links.is_empty() {
-            let links: Vec<_> = links.into_iter().collect();
-            let done = vm.exec(stack, &link_script(&links), SHORT).await?;
-            if done.code == Some(LINK_TAKEN) {
-                return Err(FxError::bad(done.output().trim().to_string()));
-            }
-            if !done.ok() {
-                return Err(FxError::NoSandbox(format!(
-                    "the links of the source in the builder VM failed: {}",
-                    done.output().trim()
-                )));
-            }
-        }
+        let links: Vec<_> = links.into_iter().collect();
+        let bytes = tokio::task::spawn_blocking(move || archive_with_links(&names, &links))
+            .await
+            .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
+            .map_err(|error| FxError::bad(format!("the files of the build: {error}")))?;
+        // Each file at its host path.
+        vm.upload_to(stack, bytes, "/", "the upload of the source")
+            .await?;
         let env = build_env(std::env::vars_os());
         let mut built = Vec::new();
         for (position, &index) in group.iter().enumerate() {
@@ -664,7 +672,6 @@ async fn build_one(
     let coverage = plan.tool.map(|tool| Coverage {
         tool,
         folder: request.folder.clone(),
-        map_folder: Some(guest_path(&request.folder)),
         binary: Some(binary.clone()),
         llvm_tools,
     });
@@ -846,10 +853,10 @@ mod tests {
     }
 
     #[test]
-    fn a_host_path_keeps_its_parts_under_fx_src() {
+    fn a_host_path_is_the_same_path_in_the_vm() {
         assert_eq!(
             guest_path(Path::new("/Users/u/workers/state")),
-            PathBuf::from("/fx/src/Users/u/workers/state")
+            PathBuf::from("/Users/u/workers/state")
         );
         assert_eq!(
             archive_name(Path::new("/home/u/workers/state/src/main.rs")),
@@ -871,20 +878,23 @@ mod tests {
         .collect();
         let file = host.join("src").join("main.rs");
         let guest = guest_path(&host);
-        assert_eq!(guest.to_str(), Some("/fx/src/Users/u/workers/state"));
+        assert_eq!(guest.to_str(), Some("/Users/u/workers/state"));
         assert_eq!(archive_name(&file), "Users/u/workers/state/src/main.rs");
         assert_eq!(
             guest_join(&guest, "Cargo.toml").to_str(),
-            Some("/fx/src/Users/u/workers/state/Cargo.toml")
+            Some("/Users/u/workers/state/Cargo.toml")
         );
         assert_eq!(
             guest_join(Path::new("/fx/build/"), "/a").to_str(),
             Some("/fx/build/a")
         );
         assert_eq!(
-            guest_join(Path::new("/fx/src"), "").to_str(),
-            Some("/fx/src")
+            guest_join(Path::new("/fx/build"), "").to_str(),
+            Some("/fx/build")
         );
+        let up: PathBuf = ["..", "real", "m"].iter().collect();
+        assert_eq!(link_target(&up), "../real/m");
+        assert_eq!(link_target(&host), "/Users/u/workers/state");
     }
 
     #[cfg(windows)]
@@ -892,8 +902,9 @@ mod tests {
     fn a_windows_drive_is_left_out_as_the_root() {
         assert_eq!(
             guest_path(Path::new(r"C:\Users\u\state")).to_str(),
-            Some("/fx/src/Users/u/state")
+            Some("/Users/u/state")
         );
+        assert_eq!(link_target(Path::new(r"C:\Users\u\real")), "/Users/u/real");
         assert_eq!(
             archive_name(Path::new(r"C:\Users\u\state\src\main.rs")),
             "Users/u/state/src/main.rs"
@@ -922,71 +933,82 @@ mod tests {
     }
 
     #[test]
-    fn a_link_of_the_vm_is_at_the_place_that_cargo_reads() {
-        let link = |place: &str, absolute: bool, target: &str| Link {
-            place: PathBuf::from(place),
-            absolute,
+    fn a_link_of_the_host_keeps_its_target_in_the_archive() {
+        let link = |path: &str, target: &str| Symlink {
+            path: PathBuf::from(path),
             target: PathBuf::from(target),
         };
         assert_eq!(
-            vm_link(&link("/home/u/alias", false, "/home/u/real/lib")).expect("a link"),
-            (
-                "/fx/src/home/u/alias".to_string(),
-                "/fx/src/home/u/real/lib".to_string()
-            )
+            link_entry(&link("/home/u/ws/alias", "../outside/m")),
+            ("home/u/ws/alias".to_string(), "../outside/m".to_string())
         );
         assert_eq!(
-            vm_link(&link("/tmp/project/lib", true, "/tmp/project/lib")).expect("a link"),
-            (
-                "/tmp/project/lib".to_string(),
-                "/fx/src/tmp/project/lib".to_string()
-            )
+            link_entry(&link("/home/u/dep", "/home/u/real/dep")),
+            ("home/u/dep".to_string(), "/home/u/real/dep".to_string())
         );
-        for place in ["/fx/src/x", "/fx", "/"] {
-            let error = vm_link(&link(place, true, "/x")).expect_err(place);
+    }
+
+    #[test]
+    fn a_place_in_a_folder_of_the_image_is_refused_by_name() {
+        for place in [
+            "/usr/src/lib/Cargo.toml",
+            "/lib",
+            "/var/home/u/w/src/main.rs",
+            "/fx/build/x",
+            "/run/x",
+        ] {
+            let error = check_place(Path::new(place), false).expect_err(place);
             assert_eq!(error.code(), "FX_BAD_REQUEST");
+            assert!(error.to_string().starts_with(place), "{error}");
         }
+        for place in [
+            "/home/u/w/Cargo.toml",
+            "/Users/u/w/Cargo.toml",
+            "/tmp/w/Cargo.toml",
+            "/opt/w/x",
+            "/root/w/x",
+            "/usrx/w/x",
+            "/Cargo.toml",
+        ] {
+            check_place(Path::new(place), false).expect(place);
+        }
+        // A link at the top would take the place of a folder of the image.
+        let error = check_place(Path::new("/tmp"), true).expect_err("a top link");
+        assert!(error.to_string().starts_with("/tmp is a link"), "{error}");
+        check_place(Path::new("/tmp/ws/alias"), true).expect("a link below");
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_link_script_makes_each_link_once_and_refuses_a_taken_place() {
+    fn the_archive_has_the_files_and_the_links_at_their_host_paths() {
         let dir = tree();
         let root = dir.path();
-        std::fs::create_dir_all(root.join("src/real/lib")).expect("mkdir");
-        std::fs::write(root.join("src/real/lib/Cargo.toml"), "x").expect("write");
-        std::fs::create_dir_all(root.join("image/tmp")).expect("mkdir");
-        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("other")).expect("link");
-        let at = |name: &str| root.join(name).display().to_string();
-        let run = |links: &[(String, String)]| {
-            std::process::Command::new("sh")
-                .args(["-c", &link_script(links)])
-                .output()
-                .expect("sh")
-        };
-        let links = [(at("abs/project/lib"), at("src/real/lib"))];
-        // A second run finds its own link.
-        for _ in 0..2 {
-            assert!(run(&links).status.success());
-        }
+        std::fs::create_dir_all(root.join("ws/real/m")).expect("mkdir");
+        std::fs::write(root.join("ws/real/m/Cargo.toml"), "m").expect("write");
+        let names = vec![(
+            root.join("ws/real/m/Cargo.toml"),
+            "h/ws/real/m/Cargo.toml".to_string(),
+        )];
+        let links = vec![("h/ws/alias".to_string(), "real/m".to_string())];
+        let bytes = archive_with_links(&names, &links).expect("archive");
+        let out = root.join("vm");
+        std::fs::create_dir_all(&out).expect("mkdir");
+        std::fs::write(root.join("a.tar.gz"), bytes).expect("write");
+        let status = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(root.join("a.tar.gz"))
+            .arg("-C")
+            .arg(&out)
+            .status()
+            .expect("tar");
+        assert!(status.success());
         assert_eq!(
-            std::fs::read_to_string(root.join("abs/project/lib/Cargo.toml")).expect("linked"),
-            "x"
+            std::fs::read_link(out.join("h/ws/alias")).expect("a link"),
+            PathBuf::from("real/m")
         );
-        // A folder of the image, or a link to another place: refused, by name.
-        for taken in ["image/tmp", "other"] {
-            let out = run(&[(at(taken), at("src/real/lib"))]);
-            assert_eq!(out.status.code(), Some(LINK_TAKEN), "{taken}");
-            let said = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                said.starts_with(&format!("{} is already in the builder VM", at(taken))),
-                "{said}"
-            );
-        }
-        assert!(
-            !std::fs::symlink_metadata(root.join("image/tmp"))
-                .expect("there")
-                .is_symlink()
+        assert_eq!(
+            std::fs::read_to_string(out.join("h/ws/alias/Cargo.toml")).expect("through it"),
+            "m"
         );
     }
 
@@ -1103,12 +1125,12 @@ mod tests {
              printf '%s\\n' '$ cd /fx/build/state && cc -c -fPIC -O2 -o /fx/build/state/coverage.o /fx/build/state/coverage.c'\n\
              cd '/fx/build/state' || exit $?\n\
              'cc' '-c' '-fPIC' '-O2' '-o' '/fx/build/state/coverage.o' '/fx/build/state/coverage.c' || exit $?\n\
-             printf '%s\\n' '$ cd /fx/src/home/u/workers/state && CARGO_TARGET_DIR=/fx/target/state \
+             printf '%s\\n' '$ cd /home/u/workers/state && CARGO_TARGET_DIR=/fx/target/state \
              RUSTC_WORKSPACE_WRAPPER=/fx/build/state/rustc-coverage \
              LLVM_PROFILE_FILE=/fx/build/state/profiles/%p.profraw cargo rustc --release --locked \
              --message-format=json-render-diagnostics --features a,b --bin state -- -C \
              link-arg=/fx/build/state/coverage.o > /fx/build/state/cargo-messages.json'\n\
-             cd '/fx/src/home/u/workers/state' || exit $?\n\
+             cd '/home/u/workers/state' || exit $?\n\
              CARGO_TARGET_DIR='/fx/target/state' RUSTC_WORKSPACE_WRAPPER='/fx/build/state/rustc-coverage' \
              LLVM_PROFILE_FILE='/fx/build/state/profiles/%p.profraw' 'cargo' 'rustc' '--release' '--locked' \
              '--message-format=json-render-diagnostics' '--features' 'a,b' '--bin' 'state' '--' '-C' \
@@ -1125,10 +1147,10 @@ mod tests {
             lines,
             [
                 "mkdir -p '/fx/build/notes' || exit $?",
-                "printf '%s\\n' '$ cd /fx/src/home/u/workers/notes && CARGO_TARGET_DIR=/fx/target/notes \
+                "printf '%s\\n' '$ cd /home/u/workers/notes && CARGO_TARGET_DIR=/fx/target/notes \
                  cargo build --release --locked --message-format=json-render-diagnostics --features a,b \
                  --bin notes > /fx/build/notes/cargo-messages.json'",
-                "cd '/fx/src/home/u/workers/notes' || exit $?",
+                "cd '/home/u/workers/notes' || exit $?",
                 "CARGO_TARGET_DIR='/fx/target/notes' 'cargo' 'build' '--release' '--locked' \
                  '--message-format=json-render-diagnostics' '--features' 'a,b' '--bin' 'notes' \
                  > '/fx/build/notes/cargo-messages.json' || exit $?",

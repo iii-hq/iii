@@ -270,48 +270,25 @@ fn path_dependencies(
     roots: &mut BTreeSet<PathBuf>,
 ) -> Result<Vec<PathBuf>, FxError> {
     let mut links = BTreeSet::new();
-    let place = Place::of(folder);
-    path_crates(
+    let crates = path_crates(
         folder,
-        &place,
+        folder,
         seen,
         roots,
         &mut links,
         &CARGO_TABLES,
         false,
-    )
+    )?;
+    Ok(crates
+        .into_iter()
+        .map(|(_, crate_folder)| crate_folder)
+        .collect())
 }
 
-/// Where cargo reads a crate: the path that the manifests give, joined with
-/// no `.` or `..` (as cargo does), and not through the links of the host.
-#[derive(Clone, Debug)]
-struct Place {
-    path: PathBuf,
-    /// A manifest on the way gives an absolute path.
-    absolute: bool,
-}
-
-impl Place {
-    fn of(folder: &Path) -> Place {
-        Place {
-            path: folder.to_path_buf(),
-            absolute: false,
-        }
-    }
-
-    /// The place of `path` (as a manifest gives it) from this one.
-    fn join(&self, path: &str) -> Place {
-        if Path::new(path).is_absolute() {
-            return Place {
-                path: lexical(Path::new(path)),
-                absolute: true,
-            };
-        }
-        Place {
-            path: lexical(&self.path.join(path)),
-            absolute: self.absolute,
-        }
-    }
+/// Where cargo reads the path `declared` of a manifest in `from`: joined with
+/// no `.` or `..`, as cargo does, and not through the links of the host.
+fn cargo_join(from: &Path, declared: &str) -> PathBuf {
+    lexical(&from.join(declared))
 }
 
 /// `path` with no `.` and with each `..` taken out with the name before it.
@@ -329,41 +306,84 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// A place that a manifest names and that the builder VM has at another
-/// place: a path through a link of the host, or an absolute path. The VM
-/// gets a link from `place` to the copy of `target`.
+/// A link of the host on the way to a place that cargo reads (a path through
+/// `alias -> real/m`): the builder VM gets it as it is.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Link {
-    /// As cargo reads it (see [`Place`]).
-    pub place: PathBuf,
-    /// The place is an absolute path in the VM too, not one under its copy of the host.
-    pub absolute: bool,
-    /// The canonical host path that is there.
+pub struct Symlink {
+    /// The link, in its canonical folder.
+    pub path: PathBuf,
+    /// What the link has: a relative or an absolute path.
     pub target: PathBuf,
 }
 
-/// The upload of a Rust worker to the builder VM.
+/// The upload of a Rust worker to the builder VM: each file at its host path.
 #[derive(Clone, Debug, Default)]
 pub struct BuildClosure {
-    /// Each host file that the build reads, canonical, sorted.
+    /// Each host file that the build reads, in its canonical folder, sorted.
+    /// A link to a file is a file.
     pub files: Vec<PathBuf>,
-    /// The links that cargo needs in the VM.
-    pub links: Vec<Link>,
+    /// The links of the host on the way to them.
+    pub links: Vec<Symlink>,
+}
+
+/// The most links on the way to one place, as in Linux.
+const MOST_LINKS: usize = 40;
+
+/// The canonical path of the folder `path`, and each link on the way to it
+/// in `links`: a link is followed from the folder that has it, a `..` from
+/// the real folder, as the kernel does.
+fn follow(path: &Path, links: &mut BTreeSet<Symlink>) -> std::io::Result<PathBuf> {
+    fn walk(
+        mut real: PathBuf,
+        path: &Path,
+        links: &mut BTreeSet<Symlink>,
+        hops: &mut usize,
+    ) -> std::io::Result<PathBuf> {
+        for part in path.components() {
+            match part {
+                Component::Prefix(_) | Component::RootDir => real.push(part.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    real.pop();
+                }
+                Component::Normal(name) => {
+                    let next = real.join(name);
+                    if !fs::symlink_metadata(&next)?.file_type().is_symlink() {
+                        real = next;
+                        continue;
+                    }
+                    *hops += 1;
+                    if *hops > MOST_LINKS {
+                        return Err(std::io::Error::other("too many levels of links"));
+                    }
+                    let target = fs::read_link(&next)?;
+                    links.insert(Symlink {
+                        path: next,
+                        target: target.clone(),
+                    });
+                    real = walk(real, &target, links, hops)?;
+                }
+            }
+        }
+        Ok(real)
+    }
+    walk(PathBuf::new(), path, links, &mut 0)
 }
 
 /// [`path_dependencies`] of the dependency `tables` of `folder`, and of
-/// [`CARGO_TABLES`] below it. `place`: where cargo reads `folder`; `links`
-/// gets each place of a dependency that is not its folder. `library`: a
-/// package of the library `worker-clients` is in the list too.
+/// [`CARGO_TABLES`] below it: where cargo reads each one ([`cargo_join`]), and
+/// its canonical folder. `place`: where cargo reads `folder`; `links` gets
+/// the links of the host on the way to each place. `library`: a package of
+/// the library `worker-clients` is in the list too.
 fn path_crates(
     folder: &Path,
-    place: &Place,
+    place: &Path,
     seen: &mut BTreeSet<PathBuf>,
     roots: &mut BTreeSet<PathBuf>,
-    links: &mut BTreeSet<Link>,
+    links: &mut BTreeSet<Symlink>,
     keys: &[&str],
     library: bool,
-) -> Result<Vec<PathBuf>, FxError> {
+) -> Result<Vec<(PathBuf, PathBuf)>, FxError> {
     let manifest = folder.join("Cargo.toml");
     if !manifest.is_file() {
         return Ok(Vec::new());
@@ -387,63 +407,50 @@ fn path_crates(
         let Some(spec) = spec.as_table() else {
             continue; // a version
         };
-        // The folder that the path is from, on the host and for cargo.
-        // The place that the path is from, as cargo reads it.
+        // The place that the path is from, as cargo reads it: the workspace
+        // root is the first one above the place of the crate.
         let (from, declared) = match spec.get("path").and_then(toml::Value::as_str) {
-            Some(path) => (place.clone(), path),
+            Some(path) => (place.to_path_buf(), path),
             None if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
                 if workspace.is_none() {
-                    workspace = Some(workspace_root(folder, &table)?);
+                    workspace = Some(workspace_root(place, &table)?);
                 }
                 let Some(Some((root, root_table))) = &workspace else {
                     continue;
                 };
                 roots.insert(root.clone());
                 match workspace_path(root_table, name) {
-                    Some(path) => {
-                        let from = Place {
-                            path: root.clone(),
-                            absolute: place.absolute,
-                        };
-                        (from, path)
-                    }
+                    Some(path) => (root.clone(), path),
                     None => continue,
                 }
             }
             None => continue,
         };
-        // Cargo joins the path with no `.` or `..` and does not follow links.
-        let at = from.join(declared);
-        let dependency = fs::canonicalize(&at.path).map_err(|e| {
+        let at = cargo_join(&from, declared);
+        let dependency = follow(&at, links).map_err(|e| {
             bad(format!(
                 "the path dependency `{name}` of {}: {}: {e}",
                 manifest.display(),
-                at.path.display()
+                at.display()
             ))
         })?;
         if !library && generated_package(&dependency) {
             continue;
         }
-        if at.absolute || at.path != dependency {
-            links.insert(Link {
-                place: at.path.clone(),
-                absolute: at.absolute,
-                target: dependency.clone(),
-            });
-        }
         if !seen.insert(dependency.clone()) {
             continue;
         }
         let more = path_crates(&dependency, &at, seen, roots, links, &CARGO_TABLES, library)?;
-        out.push(dependency);
+        out.push((at, dependency));
         out.extend(more);
     }
     Ok(out)
 }
 
 /// The host files that the build of the Rust worker in `folder` (a canonical
-/// path) reads, as canonical paths, sorted: the upload to the builder VM. With
-/// the links that cargo needs in the VM.
+/// path) reads, sorted, and the links of the host on the way to them: the
+/// upload to the builder VM, where each one is at its host path. So cargo
+/// reads the same paths as on the host.
 ///
 /// ```text
 /// folders   the worker folder; the folder of its workspace and each member of
@@ -455,30 +462,24 @@ fn path_crates(
 /// config    .cargo/config(.toml) and rust-toolchain(.toml) of `folder` and of
 ///           each folder above it
 /// not       the config of `cargo_home` (the build in the VM has its own)
-/// links     each path through a link of the host, each absolute path, and the
-///           workspace root of an absolute path
+/// links     each link of the host on the way to a member, a dependency, a
+///           workspace root or a file, from where cargo reads it
 /// ```
 ///
 /// A path that is not UTF-8 is refused: the VM gets its files by name.
 pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildClosure, FxError> {
     let manifest = read_toml(&folder.join("Cargo.toml"))?;
     let mut folders = vec![folder.to_path_buf()];
-    // A member of a workspace: cargo loads each member of it, and its lockfile.
-    let mut members = vec![(Place::of(folder), folder.to_path_buf())];
     let mut links = BTreeSet::new();
+    // A member of a workspace: cargo loads each member of it, and its lockfile.
+    let mut members = vec![(folder.to_path_buf(), folder.to_path_buf())];
     if let Some((root, root_table)) = workspace_root(folder, &manifest)? {
         if root != folder {
             folders.push(root.clone());
         }
         for (place, member) in workspace_members(&root, &root_table) {
-            // A member that the root names through a link: cargo reads it there.
-            if place.absolute || place.path != member {
-                links.insert(Link {
-                    place: place.path.clone(),
-                    absolute: place.absolute,
-                    target: member.clone(),
-                });
-            }
+            follow(&place, &mut links)
+                .map_err(|e| bad(format!("the member {}: {e}", place.display())))?;
             if !members.iter().any(|(_, known)| *known == member) {
                 if !member.starts_with(&root) {
                     folders.push(member.clone());
@@ -502,57 +503,50 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         )?);
     }
     // A path dependency reads the fields that it inherits from its workspace.
-    for dependency in &crates {
+    for (place, dependency) in &crates {
         let table = read_toml(&dependency.join("Cargo.toml"))?;
-        if let Some((root, _)) = workspace_root(dependency, &table)?
-            && root != *dependency
+        if let Some((root, _)) = workspace_root(place, &table)?
+            && root != *place
         {
-            // Cargo looks for it above the absolute place of the crate.
-            let absolute = links.iter().any(|link| {
-                link.absolute && link.target == *dependency && link.place == *dependency
-            });
-            if absolute {
-                links.insert(Link {
-                    place: root.join("Cargo.toml"),
-                    absolute: true,
-                    target: root.join("Cargo.toml"),
-                });
-            }
             roots.insert(root);
         }
     }
-    folders.extend(crates);
-    let mut files = BTreeSet::new();
+    folders.extend(crates.into_iter().map(|(_, dependency)| dependency));
+    let mut found = BTreeSet::new();
     for dir in &folders {
         let failed = |error: &dyn std::fmt::Display| {
             bad(format!("the build files of {}: {error:#}", dir.display()))
         };
-        files.extend(source_files(dir).map_err(|error| failed(&error))?);
+        found.extend(source_files(dir).map_err(|error| failed(&error))?);
         let modules = iii_fx_scan::path_modules(dir, &crate_roots(dir)?);
-        files.extend(modules.map_err(|error| failed(&error))?);
+        found.extend(modules.map_err(|error| failed(&error))?);
     }
-    files.extend(
-        roots
-            .iter()
-            .map(|root| root.join("Cargo.toml"))
-            .filter(|manifest| manifest.is_file()),
-    );
-    files.extend(config_files(folder));
+    found.extend(roots.iter().map(|root| root.join("Cargo.toml")));
+    found.extend(config_files(folder));
     // The config of the host's cargo home, wherever the walks found it.
-    if let Some(home) = cargo_home {
-        let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-        files.retain(|file| {
-            !(file.parent() == Some(home.as_path())
-                && file
-                    .file_name()
-                    .is_some_and(|name| name == "config" || name == "config.toml"))
-        });
+    let home = cargo_home.map(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()));
+    let mut files = BTreeSet::new();
+    for file in found {
+        let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+            continue;
+        };
+        let mut on_the_way = BTreeSet::new();
+        let dir = follow(dir, &mut on_the_way)
+            .map_err(|e| bad(format!("the build file {}: {e}", file.display())))?;
+        let config = name == "config" || name == "config.toml";
+        if config && home.as_deref() == Some(dir.as_path()) {
+            continue;
+        }
+        let file = dir.join(name);
+        if file.is_file() {
+            files.insert(file);
+            links.extend(on_the_way);
+        }
     }
-    let links: Vec<Link> = links.into_iter().collect();
-    let paths = files
+    let names = files
         .iter()
-        .chain(links.iter().flat_map(|link| [&link.place, &link.target]));
-    if let Some(path) = paths.into_iter().find(|path| path.to_str().is_none()) {
+        .chain(links.iter().flat_map(|link| [&link.path, &link.target]));
+    if let Some(path) = names.into_iter().find(|path| path.to_str().is_none()) {
         return Err(bad(format!(
             "{} has a name that is not UTF-8: the builder VM gets each file by its name.",
             path.display()
@@ -560,7 +554,7 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
     }
     Ok(BuildClosure {
         files: files.into_iter().collect(),
-        links,
+        links: links.into_iter().collect(),
     })
 }
 
@@ -578,7 +572,7 @@ fn config_files(folder: &Path) -> Vec<PathBuf> {
 /// root when it has a `[package]`, and each folder of `members` that
 /// `exclude` does not name. A `members` entry may have `*` and `?` in its
 /// names (one folder each).
-fn workspace_members(root: &Path, table: &toml::Table) -> Vec<(Place, PathBuf)> {
+fn workspace_members(root: &Path, table: &toml::Table) -> Vec<(PathBuf, PathBuf)> {
     let list = |key: &str| -> Vec<&str> {
         table
             .get("workspace")
@@ -591,22 +585,18 @@ fn workspace_members(root: &Path, table: &toml::Table) -> Vec<(Place, PathBuf)> 
         .iter()
         .map(|path| lexical(&root.join(path)))
         .collect();
-    let mut members: Vec<(Place, PathBuf)> = Vec::new();
+    let mut members: Vec<(PathBuf, PathBuf)> = Vec::new();
     if table.contains_key("package") {
-        members.push((Place::of(root), root.to_path_buf()));
+        members.push((root.to_path_buf(), root.to_path_buf()));
     }
     for pattern in list("members") {
-        let absolute = Path::new(pattern).is_absolute();
         for dir in matching_folders(root, pattern) {
-            let place = Place {
-                path: lexical(&dir),
-                absolute,
-            };
-            if exclude.iter().any(|out| place.path.starts_with(out)) {
+            let place = lexical(&dir);
+            if exclude.iter().any(|out| place.starts_with(out)) {
                 continue;
             }
-            if place.path.join("Cargo.toml").is_file()
-                && let Ok(dir) = fs::canonicalize(&place.path)
+            if place.join("Cargo.toml").is_file()
+                && let Ok(dir) = fs::canonicalize(&place)
                 && !members.iter().any(|(_, known)| *known == dir)
             {
                 members.push((place, dir));
@@ -690,7 +680,9 @@ pub(crate) fn workspace_root(
         .and_then(toml::Value::as_str);
     if let Some(named) = named {
         let manifest = folder.join("Cargo.toml");
-        let root = fs::canonicalize(folder.join(named)).map_err(|e| {
+        // Cargo joins it with no `.` or `..`, from the place of the crate.
+        let root = cargo_join(folder, named);
+        fs::canonicalize(&root).map_err(|e| {
             bad(format!(
                 "the workspace `{named}` of {}: {e}",
                 manifest.display()
@@ -1669,7 +1661,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_build_closure_links_a_path_through_a_link_and_an_absolute_path() {
+    fn the_build_closure_keeps_the_links_and_the_absolute_paths_of_the_host() {
         let tree = Tree::new();
         let abs = tree.path("abs/lib");
         tree.write(
@@ -1687,82 +1679,107 @@ mod tests {
             "abs/Cargo.toml",
             "[workspace]\n[workspace.package]\nversion = \"1.0.0\"\n",
         )
+        // An absolute crate with a relative path dependency.
         .write(
             "abs/lib/Cargo.toml",
-            "[package]\nname = \"abs\"\nversion.workspace = true\n",
+            "[package]\nname = \"abs\"\nversion.workspace = true\n\
+             [dependencies]\nchild = { path = \"../child\" }\n",
         )
-        .write("abs/lib/src/lib.rs", "");
-        std::os::unix::fs::symlink(tree.path("real/lib"), tree.path("alias")).expect("link");
+        .write("abs/lib/src/lib.rs", "")
+        .write("abs/child/Cargo.toml", "[package]\nname = \"child\"\n")
+        .write("abs/child/src/lib.rs", "");
+        std::os::unix::fs::symlink("real/lib", tree.path("alias")).expect("link");
         let built = build_closure(&tree.path("w"), None).expect("closure");
-        assert!(built.files.contains(&tree.path("real/lib/src/lib.rs")));
-        assert!(built.files.contains(&tree.path("abs/lib/src/lib.rs")));
-        assert!(built.files.contains(&tree.path("abs/Cargo.toml")));
+        for file in [
+            "real/lib/src/lib.rs",
+            "abs/lib/src/lib.rs",
+            "abs/child/src/lib.rs",
+            "abs/Cargo.toml",
+        ] {
+            assert!(built.files.contains(&tree.path(file)), "{file}");
+        }
+        // The files are at their own paths: only the link of the host, as it is.
         assert_eq!(
             built.links,
-            [
-                // The workspace that the absolute crate inherits from, at its absolute place.
-                Link {
-                    place: tree.path("abs/Cargo.toml"),
-                    absolute: true,
-                    target: tree.path("abs/Cargo.toml"),
-                },
-                Link {
-                    place: abs.clone(),
-                    absolute: true,
-                    target: abs,
-                },
-                Link {
-                    place: tree.path("alias"),
-                    absolute: false,
-                    target: tree.path("real/lib"),
-                },
-            ]
+            [Symlink {
+                path: tree.path("alias"),
+                target: PathBuf::from("real/lib"),
+            }]
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_build_closure_links_a_member_that_the_root_names_through_a_link() {
+    fn the_build_closure_reads_a_member_from_where_the_root_names_it() {
         let tree = Tree::new();
-        let outside = tree.path("outside/o");
+        let absolute = tree.path("absm");
         tree.write(
             "ws/Cargo.toml",
             &format!(
-                "[workspace]\nmembers = [\"w\", \"alias\", \"{}\"]\n",
-                outside.display()
+                "[workspace]\nmembers = [\"w\", \"alias\", \"{}\"]\n\
+                 [workspace.package]\nversion = \"1.0.0\"\n\
+                 [workspace.dependencies]\next = {{ path = \"../ext\" }}\n",
+                absolute.display()
             ),
         )
-        .write("outside/o/Cargo.toml", "[package]\nname = \"o\"\n")
         .write("ws/w/Cargo.toml", "[package]\nname = \"w\"\n")
         .write("ws/w/src/main.rs", "fn main() {}\n")
-        // From `ws/alias`, as cargo reads it: `ws/ext`, not `ws/real/ext`.
+        // Through `ws/alias`: its workspace is `ws`, which gives it `ext`.
         .write(
-            "ws/real/m/Cargo.toml",
-            "[package]\nname = \"m\"\n[dependencies]\next = { path = \"../ext\" }\n",
+            "outside/m/Cargo.toml",
+            "[package]\nname = \"m\"\n[dependencies]\next = { workspace = true }\n",
         )
-        .write("ws/real/m/src/lib.rs", "")
-        .write("ws/ext/Cargo.toml", "[package]\nname = \"ext\"\n");
-        std::os::unix::fs::symlink(tree.path("ws/real/m"), tree.path("ws/alias")).expect("link");
+        .write("outside/m/src/lib.rs", "")
+        .write("ext/Cargo.toml", "[package]\nname = \"ext\"\n")
+        .write("ext/src/lib.rs", "")
+        // An absolute member with an absolute `package.workspace`.
+        .write(
+            "absm/Cargo.toml",
+            &format!(
+                "[package]\nname = \"absm\"\nworkspace = \"{}\"\nversion.workspace = true\n",
+                tree.path("ws").display()
+            ),
+        )
+        .write("absm/src/lib.rs", "");
+        std::os::unix::fs::symlink("../outside/m", tree.path("ws/alias")).expect("link");
         let built = build_closure(&tree.path("ws/w"), None).expect("closure");
-        assert!(built.files.contains(&tree.path("ws/real/m/Cargo.toml")));
-        assert!(built.files.contains(&tree.path("ws/ext/Cargo.toml")));
-        assert!(built.files.contains(&outside.join("Cargo.toml")));
-        // An absolute member is read at its own path in the VM too.
+        for file in [
+            "ws/Cargo.toml",
+            "outside/m/src/lib.rs",
+            "ext/src/lib.rs",
+            "absm/Cargo.toml",
+            "absm/src/lib.rs",
+        ] {
+            assert!(built.files.contains(&tree.path(file)), "{file}");
+        }
         assert_eq!(
             built.links,
-            [
-                Link {
-                    place: outside.clone(),
-                    absolute: true,
-                    target: outside.clone(),
-                },
-                Link {
-                    place: tree.path("ws/alias"),
-                    absolute: false,
-                    target: tree.path("ws/real/m"),
-                },
-            ]
+            [Symlink {
+                path: tree.path("ws/alias"),
+                target: PathBuf::from("../outside/m"),
+            }]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_is_a_file_in_its_canonical_folder() {
+        let tree = Tree::new();
+        tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("w/src/main.rs", "fn main() {}\n")
+            .write("shared/notes.md", "x");
+        std::os::unix::fs::symlink(tree.path("shared/notes.md"), tree.path("w/notes.md"))
+            .expect("link");
+        std::os::unix::fs::symlink("w", tree.path("view")).expect("link");
+        let mut links = BTreeSet::new();
+        assert_eq!(
+            follow(&tree.path("view/src"), &mut links).expect("follow"),
+            tree.path("w/src")
+        );
+        assert_eq!(links.len(), 1);
+        let built = build_closure(&tree.path("w"), None).expect("closure");
+        assert!(built.files.contains(&tree.path("w/notes.md")));
+        assert!(built.links.is_empty(), "{:?}", built.links);
     }
 
     #[cfg(target_os = "linux")]

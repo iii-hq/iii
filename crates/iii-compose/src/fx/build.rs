@@ -224,7 +224,8 @@ pub struct Command {
 
 /// The build of one worker, before it runs. The `dirs`, `files`, `steps`,
 /// `binary` and `messages` of a Rust plan are paths of the builder VM
-/// ([`super::builder`]): the worker's folder is at [`guest_path`] there.
+/// ([`super::builder`]): the worker's folder is at its host path there
+/// ([`guest_path`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub kind: Kind,
@@ -277,9 +278,6 @@ pub struct Coverage {
     pub tool: Tool,
     /// The worker's folder: the paths of its coverage are relative to it.
     pub folder: PathBuf,
-    /// Rust: the worker's folder in the builder VM, the folder of the paths
-    /// of the coverage map.
-    pub map_folder: Option<PathBuf>,
     /// Rust: the binary whose coverage map `llvm-cov` reads.
     pub binary: Option<PathBuf>,
     /// Rust: the LLVM tools of the worker's Rust.
@@ -646,7 +644,6 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
     let coverage = plan.tool.map(|tool| Coverage {
         tool,
         folder: request.folder.clone(),
-        map_folder: None,
         binary: binary.clone().filter(|_| tool == Tool::Llvm),
         llvm_tools: llvm,
     });
@@ -1147,7 +1144,7 @@ mod tests {
                             "-C",
                             "link-arg=/fx/build/state/coverage.o"
                         ]),
-                        cwd: PathBuf::from("/fx/src/w/state"),
+                        cwd: PathBuf::from("/w/state"),
                         env: env(&[
                             ("CARGO_TARGET_DIR", "/fx/target/state"),
                             ("RUSTC_WORKSPACE_WRAPPER", "/fx/build/state/rustc-coverage"),
@@ -1190,7 +1187,7 @@ mod tests {
                         "--bin",
                         "notes"
                     ]),
-                    cwd: PathBuf::from("/fx/src/w/notes"),
+                    cwd: PathBuf::from("/w/notes"),
                     env: env(&[("CARGO_TARGET_DIR", "/fx/target/notes")]),
                     stdout: Some(PathBuf::from("/fx/build/notes/cargo-messages.json")),
                 }]
@@ -1815,7 +1812,6 @@ not json: a line of a tool
             Some(Coverage {
                 tool: Tool::CoveragePy,
                 folder,
-                map_folder: None,
                 binary: None,
                 llvm_tools: None
             })
