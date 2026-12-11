@@ -2967,10 +2967,11 @@ class III:
         matched calls reach the engine. ``dispatch="remote"`` (or
         ``action=Enqueue``) always goes through the engine. Whatever a local
         handler raises, ``BaseException``s such as ``KeyboardInterrupt`` and
-        ``SystemExit`` included, reaches the caller as
-        ``InvocationError("invocation_failed")`` with the original as its
-        ``__cause__`` (for a ``Void`` call nothing reaches the caller: the
-        error is logged).
+        ``SystemExit`` included, reaches the caller as an
+        :class:`InvocationError` with the original as its ``__cause__``: an
+        ``InvocationError`` the handler raised keeps its code, anything else
+        is ``invocation_failed`` (for a ``Void`` call nothing reaches the
+        caller: the error is logged).
 
         ``metadata`` is any JSON value; the handler receives it beside the
         payload, and ``None`` is no metadata.
