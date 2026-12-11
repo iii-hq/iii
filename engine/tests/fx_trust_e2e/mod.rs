@@ -396,7 +396,9 @@ impl Trust {
             _folder: folder,
         };
         wait_for("compose::up", &daemon_log, UP, || {
-            trust.ids().contains(&"compose::up".to_string())
+            trust
+                .ids()
+                .is_some_and(|ids| ids.contains(&"compose::up".to_string()))
         });
         trust
     }
@@ -432,12 +434,12 @@ impl Trust {
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
-    fn ids(&self) -> Vec<String> {
+    /// The function ids of the engine, or `None` when the list call fails.
+    fn ids(&self) -> Option<Vec<String>> {
+        let list = self.call("engine::functions::list", &json!({})).ok()?;
         let mut ids = Vec::new();
-        if let Ok(list) = self.call("engine::functions::list", &json!({})) {
-            collect_ids(&list, &mut ids);
-        }
-        ids
+        collect_ids(&list, &mut ids);
+        Some(ids)
     }
 
     /// A folder of the run with `worker-compose.yaml` (`compose`).
@@ -458,10 +460,11 @@ impl Trust {
             &self.logs.join("daemon.log"),
             UP,
             || {
-                let ids = self.ids();
-                FILE_GRADES
-                    .iter()
-                    .all(|(id, _)| ids.contains(&id.to_string()))
+                self.ids().is_some_and(|ids| {
+                    FILE_GRADES
+                        .iter()
+                        .all(|(id, _)| ids.contains(&id.to_string()))
+                })
             },
         );
     }
@@ -474,10 +477,12 @@ impl Trust {
             &self.logs.join("daemon.log"),
             UP,
             || {
-                let ids = self.ids();
-                !FILE_GRADES
-                    .iter()
-                    .any(|(id, _)| ids.contains(&id.to_string()))
+                // A failed list proves nothing: wait for a list without them.
+                self.ids().is_some_and(|ids| {
+                    !FILE_GRADES
+                        .iter()
+                        .any(|(id, _)| ids.contains(&id.to_string()))
+                })
             },
         );
     }
