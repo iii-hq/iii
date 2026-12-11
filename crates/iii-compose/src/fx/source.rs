@@ -34,7 +34,7 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::build::NOT_SOURCE;
+use super::build::source_files;
 use super::clients::generated_package;
 use super::error::FxError;
 use super::json::{Json, Obj};
@@ -468,8 +468,9 @@ fn path_crates(
 /// folders   the worker folder; the folder of its workspace and each member of
 ///           it; each Rust path dependency of them, a package of the library
 ///           `worker-clients` too, and the dev-dependencies of each member (a
-///           path dependency in the root too): each file of them, as
-///           `source_files` lists it, and each folder that a link in them names
+///           path dependency in the root too); a target folder of them through
+///           a link ([`target_folders`]): each file of them, as `source_files`
+///           lists it
 /// roots     the Cargo.toml of the workspace root of each path dependency
 /// #[path]   each module file that a `#[path]` of their code names, at the
 ///           path that rustc opens
@@ -477,9 +478,8 @@ fn path_crates(
 ///           each folder above it
 /// not       the config of `cargo_home` (the build in the VM has its own)
 /// links     each link of the host on the way to a member, a dependency, a
-///           workspace root or a file, from where cargo or rustc reads it, and
-///           each link to a folder in the folders (not to a folder above it,
-///           nor to a folder of the builder image)
+///           workspace root, a target folder or a file, from where cargo or
+///           rustc reads it; not another link to a folder (`data -> ...`)
 /// ```
 ///
 /// A path that is not UTF-8 is refused: the VM gets its files by name.
@@ -547,14 +547,28 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         let modules = modules.map_err(|error| failed(&error))?;
         found.extend(modules.into_iter().map(|(declared, _)| declared));
     }
-    // Each folder once, and each folder that a link in one of them names.
+    // A target folder through a link (`src -> ../shared-src`): the link, and
+    // the folder that it reaches.
+    for dir in folders.clone() {
+        for target in target_folders(&dir)? {
+            if fs::symlink_metadata(&target).is_err() {
+                continue;
+            }
+            let mut on_the_way = BTreeSet::new();
+            let real = follow(&target, &mut on_the_way)
+                .map_err(|e| bad(format!("the build files of {}: {e}", target.display())))?;
+            if !on_the_way.is_empty() {
+                links.extend(on_the_way);
+                folders.push(real);
+            }
+        }
+    }
     let mut walked = BTreeSet::new();
-    while let Some(dir) = folders.pop() {
-        let real = fs::canonicalize(&dir)
-            .map_err(|e| bad(format!("the build files of {}: {e}", dir.display())))?;
+    for dir in &folders {
+        let failed = |e: std::io::Error| bad(format!("the build files of {}: {e}", dir.display()));
+        let real = fs::canonicalize(dir).map_err(failed)?;
         if walked.insert(real.clone()) {
-            walk_build(&real, &mut found, &mut links, &mut folders)
-                .map_err(|e| bad(format!("the build files of {}: {e}", dir.display())))?;
+            found.extend(source_files(&real).map_err(failed)?);
         }
     }
     found.extend(roots.iter().map(|root| root.join("Cargo.toml")));
@@ -594,42 +608,41 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
     })
 }
 
-/// The files of the folder `dir` (canonical) for the build, as
-/// [`super::build::source_files`] lists them: a link to a file is a file. A link to a
-/// folder goes into `links` as it is, and the folder that it names into
-/// `next`: not a folder above the link (`up -> ..`), nor a folder of the
-/// builder image.
-fn walk_build(
-    dir: &Path,
-    files: &mut BTreeSet<PathBuf>,
-    links: &mut BTreeSet<Symlink>,
-    next: &mut Vec<PathBuf>,
-) -> std::io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if NOT_SOURCE.iter().any(|name| entry.file_name() == **name) {
-            continue;
-        }
-        let path = entry.path();
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            walk_build(&path, files, links, next)?;
-        } else if kind.is_file() || (kind.is_symlink() && path.is_file()) {
-            files.insert(path);
-        } else if kind.is_symlink() && path.is_dir() {
-            let target = fs::canonicalize(&path)?;
-            let image = crate::fx::builder::check_place(&target, false).is_err();
-            if dir.starts_with(&target) || image {
-                continue;
-            }
-            links.insert(Symlink {
-                path: path.clone(),
-                target: fs::read_link(&path)?,
-            });
-            next.push(target);
+/// The folders of the targets of the package in `dir` that the compiler
+/// reads, from `dir`: `src`, the folder of each `path` of `[lib]`, `[[bin]]`,
+/// `[[example]]`, `[[test]]`, `[[bench]]`, and of the build script.
+fn target_folders(dir: &Path) -> Result<Vec<PathBuf>, FxError> {
+    let manifest = dir.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Ok(Vec::new());
+    }
+    let table = read_toml(&manifest)?;
+    fn path(target: &toml::Value) -> Option<&str> {
+        target.get("path").and_then(toml::Value::as_str)
+    }
+    let lists = ["bin", "example", "test", "bench"]
+        .into_iter()
+        .filter_map(|key| table.get(key).and_then(toml::Value::as_array))
+        .flatten();
+    let build = table
+        .get("package")
+        .and_then(|p| p.get("build"))
+        .and_then(toml::Value::as_str);
+    let files = table
+        .get("lib")
+        .and_then(path)
+        .into_iter()
+        .chain(lists.filter_map(path));
+    let mut folders = vec![dir.join("src")];
+    for file in files.chain(build) {
+        if let Some(parent) = Path::new(file).parent()
+            && parent != Path::new("")
+        {
+            folders.push(dir.join(parent));
         }
     }
-    Ok(())
+    folders.dedup();
+    Ok(folders)
 }
 
 /// The folders that the `exclude` of the workspace in `root` names.
@@ -1902,14 +1915,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_build_closure_has_a_folder_that_a_link_in_it_names() {
+    fn the_build_closure_follows_a_link_to_a_target_folder_only() {
         let tree = Tree::new();
-        tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
-            .write("shared-src/main.rs", "mod util;\nfn main() {}\n")
-            .write("shared-src/util.rs", "")
-            .write("shared-src/data.txt", "x");
+        tree.write(
+            "w/Cargo.toml",
+            "[package]\nname = \"w\"\n[[bin]]\nname = \"tool\"\npath = \"tools/main.rs\"\n",
+        )
+        .write("shared-src/main.rs", "mod util;\nfn main() {}\n")
+        .write("shared-src/util.rs", "")
+        .write("shared-src/data.txt", "x")
+        .write("shared-tools/main.rs", "fn main() {}\n")
+        .write("datasets/big.bin", &"0".repeat(1 << 16));
         std::os::unix::fs::symlink("../shared-src", tree.path("w/src")).expect("link");
-        // A link to a folder above it, and a second link to the same folder.
+        std::os::unix::fs::symlink("../shared-tools", tree.path("w/tools")).expect("link");
+        // Not on the way to a target: left out.
+        std::os::unix::fs::symlink("../datasets", tree.path("w/data")).expect("link");
         std::os::unix::fs::symlink("..", tree.path("w/up")).expect("link");
         std::os::unix::fs::symlink(tree.path("shared-src"), tree.path("w/again")).expect("link");
         let built = build_closure(&tree.path("w"), None).expect("closure");
@@ -1917,19 +1937,28 @@ mod tests {
             "shared-src/main.rs",
             "shared-src/util.rs",
             "shared-src/data.txt",
+            "shared-tools/main.rs",
         ] {
             assert!(built.files.contains(&tree.path(file)), "{file}");
         }
+        assert!(
+            !built
+                .files
+                .iter()
+                .any(|file| file.starts_with(tree.path("datasets"))),
+            "{:?}",
+            built.files
+        );
         assert_eq!(
             built.links,
             [
                 Symlink {
-                    path: tree.path("w/again"),
-                    target: tree.path("shared-src"),
-                },
-                Symlink {
                     path: tree.path("w/src"),
                     target: PathBuf::from("../shared-src"),
+                },
+                Symlink {
+                    path: tree.path("w/tools"),
+                    target: PathBuf::from("../shared-tools"),
                 },
             ]
         );
