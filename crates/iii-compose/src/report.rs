@@ -1301,6 +1301,16 @@ impl Console {
         self.size = size;
     }
 
+    /// Startup has finished and no mutation is in progress: nothing in the
+    /// panel will change again.
+    fn panel_settled(&self) -> bool {
+        self.startup_finished
+            && !self.updates.values().any(|rows| {
+                rows.values()
+                    .any(|row| matches!(row.state, UpdateState::Active(_)))
+            })
+    }
+
     fn clear_block(&mut self, out: &mut String) {
         if self.drawn == 0 {
             return;
@@ -1637,6 +1647,15 @@ pub fn stdout_line(text: &str) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let size = terminal_size();
     let shares_terminal = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    if shares_terminal && state.drawn > 0 && state.panel_settled() {
+        // A settled panel is history, and another process (the
+        // `--learn-iii` parent) may have written below it since, so its
+        // cursor offset is unsafe: leave it on screen and stop tracking it,
+        // as a resize does.
+        state.static_output = true;
+        state.drawn = 0;
+    }
+    let shares_terminal = shares_terminal && state.drawn > 0;
     if shares_terminal {
         state.observe_size(size);
         let mut cleared = String::new();

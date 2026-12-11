@@ -595,10 +595,12 @@ async fn pump_stream(
         }
     }
 
+    // EOF closes the last line even when the log buffer is empty: a tagged
+    // line of exactly one chunk is still pending in the surfacer.
+    if let Some(surfacer) = &mut surfacer {
+        surfacer.feed(&line, true);
+    }
     if !line.is_empty() {
-        if let Some(surfacer) = &mut surfacer {
-            surfacer.feed(&line, true);
-        }
         let _ = send_line(&sender, &container, stream, line).await;
     }
 }
@@ -1290,6 +1292,16 @@ mod stdout_tag_tests {
         let line = surfacer.piece(b"tail\n", true).unwrap();
         assert!(line.starts_with(b"[stdout] "));
         assert_eq!(line.len(), MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn a_tagged_line_of_exactly_one_chunk_closed_by_eof_is_surfaced() {
+        let mut surfacer = StdoutSurfacer::new("ns".into(), "w");
+        let mut chunk = b"[stdout] ".to_vec();
+        chunk.resize(MAX_LINE_BYTES, b'a');
+        assert_eq!(surfacer.piece(&chunk, false), None);
+        // EOF with an empty remainder still closes the line.
+        assert_eq!(surfacer.piece(b"", true), Some(chunk));
     }
 
     #[test]
