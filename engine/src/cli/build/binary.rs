@@ -16,10 +16,12 @@ use sha2::{Digest, Sha256};
 
 use super::CliError;
 
-/// The target iii cloud runs: static, so it does not depend on the glibc of the cloud's image.
-pub const DEFAULT_TARGET: &str = "x86_64-unknown-linux-musl";
+/// The target built when none is given: iii cloud runs it on an image with glibc 2.41, and on a
+/// Linux machine it needs no other C toolchain. musl, though static, needs a musl C compiler for
+/// any crate with C code, as the SDK's TLS (`ring`).
+pub const DEFAULT_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// The targets iii cloud runs a binary package on, preferred first.
-pub const CLOUD_TARGETS: [&str; 2] = [DEFAULT_TARGET, "x86_64-unknown-linux-gnu"];
+pub const CLOUD_TARGETS: [&str; 2] = ["x86_64-unknown-linux-musl", DEFAULT_TARGET];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lang {

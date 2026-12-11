@@ -54,7 +54,7 @@ iii build [OPTIONS]
 | `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
 | `--team <SLUG\|ID>` | With `--publish` and the `iii cloud login` session: the team whose private workers to publish, by slug or id. Default: your only team |
 | `--env <NAME>` | With `--publish` in GitHub Actions: the environment whose GitHub Actions key signs in, when several environments trust the branch |
-| `--target <TRIPLE>` | A target to build Rust and Go containers for, `x86_64-unknown-linux-musl` (what iii cloud runs) by default; repeat it for several. Bundles ignore it |
+| `--target <TRIPLE>` | A target to build Rust and Go containers for, `x86_64-unknown-linux-gnu` (what iii cloud runs) by default; repeat it for several. Bundles ignore it |
 
 ### `iii call`
 
