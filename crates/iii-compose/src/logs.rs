@@ -204,13 +204,19 @@ fn muted_from(value: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// The [`MUTE_STDOUT_ENV`] value naming `containers`. `%` and `,` inside a
-/// name are escaped as `%25` and `%2C`, so a name holding a comma stays one
-/// entry; plain names are written as-is.
+/// The [`MUTE_STDOUT_ENV`] value naming `containers`. `%`, `,` and spaces
+/// inside a name are escaped as `%25`, `%2C` and `%20`, so a name holding a
+/// comma or surrounding spaces survives the list's splitting and trimming;
+/// plain names are written as-is.
 pub fn encode_mute_list<S: AsRef<str>>(containers: &[S]) -> String {
     containers
         .iter()
-        .map(|name| name.as_ref().replace('%', "%25").replace(',', "%2C"))
+        .map(|name| {
+            name.as_ref()
+                .replace('%', "%25")
+                .replace(',', "%2C")
+                .replace(' ', "%20")
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -229,6 +235,9 @@ fn decode_mute_name(name: &str) -> String {
             rest = after;
         } else if let Some(after) = escape.strip_prefix("%25") {
             out.push('%');
+            rest = after;
+        } else if let Some(after) = escape.strip_prefix("%20") {
+            out.push(' ');
             rest = after;
         } else {
             out.push('%');
@@ -1310,6 +1319,10 @@ mod stdout_tag_tests {
         assert_eq!(encoded, "ade%2Cweb,50%25,plain");
         assert_eq!(muted_from(Some(&encoded)), vec!["ade,web", "50%", "plain"]);
         assert_eq!(muted_from(Some("ade,web")), vec!["ade", "web"]);
+        let spaced = encode_mute_list(&[" ade ", "web"]);
+        assert_eq!(spaced, "%20ade%20,web");
+        assert_eq!(muted_from(Some(&spaced)), vec![" ade ", "web"]);
+        assert_eq!(muted_from(Some("ade, web")), vec!["ade", "web"]);
     }
 
     #[test]
