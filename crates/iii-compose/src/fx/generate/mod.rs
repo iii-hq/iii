@@ -261,7 +261,13 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
     warnings.extend(selection.warnings.iter().cloned());
     if request.verify {
         let named = &request.workers;
-        verify_headers(target_name, named, &folder, &found, &selection, &shown_file)?;
+        let library = Library {
+            target: target_name,
+            folder: &folder,
+            found: &found,
+            shown_file: &shown_file,
+        };
+        verify_headers(writer, &library, named, &selection)?;
         let folder = fs::canonicalize(&folder).unwrap_or(folder);
         let (installs, unread) = installs(writer, target_name, &compose, &folder);
         warnings.extend(unread);
@@ -294,18 +300,26 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
     })
 }
 
-/// `verify`: each file of a worker that the call writes must name the
-/// interface of the worker now in its header (`from <file> sha256:<hex>`),
-/// and no worker of the library may have left the compose file. Else
-/// `FX_STALE`, with a line for each file.
+/// The library folder of a call with `verify`, as the call found it.
+struct Library<'a> {
+    target: &'a str,
+    folder: &'a Path,
+    found: &'a Found,
+    shown_file: &'a dyn Fn(&str) -> String,
+}
+
+/// `verify`: each file that the call would write for a worker must be there
+/// and name the interface of the worker now in its header (`from <file>
+/// sha256:<hex>`); no other file of the worker may be there, and no worker
+/// of the library may have left the compose file. Else `FX_STALE`, with a
+/// line for each file. The files are made in memory only.
 fn verify_headers(
-    target: &str,
+    writer: &dyn Writer,
+    library: &Library<'_>,
     named: &[String],
-    folder: &Path,
-    found: &Found,
     selection: &Selection,
-    shown_file: &dyn Fn(&str) -> String,
 ) -> Result<(), FxError> {
+    let (found, shown_file) = (library.found, library.shown_file);
     let mut lines = Vec::new();
     for worker in &selection.remove {
         for name in found.workers.get(worker).into_iter().flatten() {
@@ -320,16 +334,28 @@ fn verify_headers(
             .workers
             .get(&interface.worker)
             .map_or(&[][..], Vec::as_slice);
-        if names.is_empty() {
+        let (files, _) = writer.worker_files(interface)?;
+        let wanted: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+        for name in wanted
+            .iter()
+            .filter(|name| !names.iter().any(|n| n == *name))
+        {
             lines.push(format!(
-                "`{}` has no file in {}.",
-                interface.worker,
-                shown_file("")
+                "{}: the file of `{}` is not there.",
+                shown_file(name),
+                interface.worker
+            ));
+        }
+        for name in names.iter().filter(|name| !wanted.contains(&name.as_str())) {
+            lines.push(format!(
+                "{}: `{}` does not give this file now.",
+                shown_file(name),
+                interface.worker
             ));
         }
         let from = text::one_line(&interface.shown);
-        for name in names {
-            let text = fs::read_to_string(folder.join(name))
+        for name in names.iter().filter(|name| wanted.contains(&name.as_str())) {
+            let text = fs::read_to_string(library.folder.join(name))
                 .map_err(|error| bad(format!("cannot read {}: {error}", shown_file(name))))?;
             let sources = super::clients::sources_of(&text);
             match sources.iter().find(|(path, _)| *path == from) {
@@ -350,6 +376,7 @@ fn verify_headers(
         return Ok(());
     }
     let workers: String = named.iter().map(|name| format!(" worker={name}")).collect();
+    let target = library.target;
     Err(FxError::Stale(format!(
         "the library is older than the interfaces. `iii call fx::generate target={target}{workers}` \
          makes it again.\n{}",

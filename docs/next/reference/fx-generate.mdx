@@ -396,10 +396,12 @@ removes nothing. Each of these is `FX_STALE`, one line each in the message:
 | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
 | `<file>: from <path> sha256:<hex>, and the file has sha256:<hex> now.` | The `from` line of a worker file names other bytes than the `interface.json` now. |
 | `<file>: its header has no from <path> line.`                          | A worker file with no `from` line for the `interface.json` of its worker.         |
-| `<key> has no file in <library>.`                                      | A named worker with no file in the library.                                       |
+| `<file>: the file of <key> is not there.`                              | A file that the call would write for the worker is not in the library.            |
+| `<file>: <key> does not give this file now.`                           | A file of the worker that the call would remove.                                  |
 | `<file>: <key> left the compose file.`                                 | A worker file whose container is not in the compose file.                         |
 
-The common files and the generator's own text are not compared: only the hashes of the headers.
+The common files and the text of the worker files are not compared: only the names of the worker
+files and the hashes of their headers.
 
 ## Warnings
 
@@ -439,7 +441,7 @@ The common files and the generator's own text are not compared: only the hashes 
 | `FX_BAD_REQUEST`     | A file at a library name does not start with the header mark.                                                                  |
 | `FX_BAD_REQUEST`     | A file or a folder cannot be read, written, or removed.                                                                        |
 | `FX_GENERATE_FAILED` | A file that the call made does not parse (tree-sitter for `.js`, `.d.ts`, `.rs`, `.py`, `.go`; JSON; TOML). It wrote nothing.  |
-| `FX_STALE`           | `verify`: a header hash differs, or a worker file is missing or left. See [`verify`](#verify). It wrote nothing.               |
+| `FX_STALE`           | `verify`: a header hash differs, or a worker file is missing, extra, or left. See [`verify`](#verify). It wrote nothing.       |
 
 ## Limits
 
