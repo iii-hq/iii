@@ -4039,6 +4039,7 @@ pub(crate) mod tests {
                     adapter_version: "0.5.0".into(),
                     contract: contract::ContractVersion::CURRENT,
                     features: advertised.clone(),
+                    boundaries: None,
                 }),
                 "sandbox-libkrun::worker::destroy" => answered(serde_json::json!({
                     "destroyed": true,

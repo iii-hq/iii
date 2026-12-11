@@ -1167,6 +1167,7 @@ fn fake_adapter() {
                     adapter_version: "0.5.0".into(),
                     contract: ContractVersion::CURRENT,
                     features: features.clone(),
+                    boundaries: None,
                 })?)
             },
         ),
