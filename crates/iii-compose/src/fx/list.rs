@@ -570,6 +570,88 @@ pub fn interface_of(
     (out, warnings)
 }
 
+/// The interface `committed` with each `from` item made again from `files`,
+/// the `interface.json` of the other workers. The own items, the grades and
+/// each other key stay as `committed` has them: no case runs. Returns the
+/// interface and its warnings.
+///
+/// The functions that the engine hosts are not known with no run: a call to
+/// a function that no file has, and that has no `from` item in `committed`,
+/// is to one of them, and gets no item. None when two files have a called
+/// function: only the run says which worker registered it.
+pub fn relink(committed: &Obj, files: &IndexMap<String, Obj>) -> Option<(Obj, Vec<String>)> {
+    let own: IndexMap<String, (Json, Vec<Obj>)> = entries_of(committed)
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            let grade = entry
+                .get("grade")
+                .cloned()
+                .unwrap_or_else(|| "unknown".into());
+            let items = effects_of(entry)
+                .iter()
+                .filter_map(Json::as_obj)
+                .filter(|item| is_own(item))
+                .cloned()
+                .collect();
+            Some((id.to_string(), (grade, items)))
+        })
+        .collect();
+    let inherited: BTreeSet<&str> = entries_of(committed)
+        .flat_map(effects_of)
+        .filter_map(Json::as_obj)
+        .filter_map(|item| item.get("from")?.get("function")?.as_str())
+        .collect();
+    let (none, owners) = (BTreeSet::new(), IndexMap::new());
+    let hosted: BTreeSet<String> = {
+        let probe = Callees::new(&own, files, &none, &owners);
+        let reachable = probe.reachable();
+        let twice = |called: &str| probe.filed.get(called).is_some_and(|l| l.len() > 1);
+        if reachable.iter().any(|called| twice(called)) {
+            return None;
+        }
+        reachable
+            .into_iter()
+            .filter(|called| {
+                !probe.filed.contains_key(called.as_str()) && !inherited.contains(called.as_str())
+            })
+            .collect()
+    };
+    let mut callees = Callees::new(&own, files, &hosted, &owners);
+    let functions = committed
+        .get("functions")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .map(|entry| {
+            let Json::Object(entry) = entry else {
+                return entry.clone();
+            };
+            let id = entry.get("id").and_then(Json::as_str);
+            let (Some(id), Some(Json::Array(_))) = (id, entry.get("effects")) else {
+                return Json::Object(entry.clone());
+            };
+            let mut seen = HashSet::from([id.to_string()]);
+            let mut effects = Vec::new();
+            for item in own[id].1.clone() {
+                let called = call_target(&item).map(str::to_string);
+                effects.push(item);
+                if let Some(called) = called
+                    && seen.insert(called.clone())
+                {
+                    callees.inherit(&called, &mut seen, &mut effects);
+                }
+            }
+            let mut entry = entry.clone();
+            let effects = merged(effects).into_iter().map(Json::Object).collect();
+            entry.insert("effects".into(), Json::Array(effects));
+            Json::Object(entry)
+        })
+        .collect();
+    let mut out = committed.clone();
+    out.insert("functions".into(), Json::Array(functions));
+    Some((out, callees.warnings))
+}
+
 fn coverage_json(coverage: Option<&Coverage>) -> Json {
     let Some(coverage) = coverage else {
         return Json::Null;

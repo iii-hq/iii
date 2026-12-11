@@ -130,7 +130,7 @@ fn generated_header(text: &str) -> Option<Vec<&str>> {
 }
 
 /// Each `from <path> sha256:<hex>` line of a generated file: (path, hex).
-fn sources_of(text: &str) -> Vec<(&str, &str)> {
+pub(crate) fn sources_of(text: &str) -> Vec<(&str, &str)> {
     generated_header(text)
         .unwrap_or_default()
         .into_iter()

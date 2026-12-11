@@ -70,7 +70,8 @@ const TARGETS: [&str; 4] = ["javascript", "rust", "python", "go"];
 const DESCRIPTION: &str = "Write the typed client library of the workers of a compose file: \
 worker-clients/<target>/ beside the compose file (javascript, rust, python or go), from the \
 interface.json of each worker. Named workers get their files; with no names, each file of the \
-library is made again. It reads files only.";
+library is made again. It reads files only. With verify=true it writes nothing: a file whose header \
+hash is not the interface.json now is FX_STALE.";
 
 /// The request of `fx::generate`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -85,6 +86,9 @@ pub struct GenerateRequest {
     /// The containers that get their file (`iii call` collects each `worker=`). Empty: each
     /// worker file of the library is made again.
     pub workers: Vec<String>,
+    /// Write nothing: compare the `from <file> sha256:<hex>` line of the header of each file of
+    /// these workers with the `interface.json` now. A difference is `FX_STALE`.
+    pub verify: bool,
 }
 
 /// What `fx::generate` answers.
@@ -95,7 +99,7 @@ pub struct GenerateResult {
     pub library: PathBuf,
     /// The workers of the library after the call.
     pub workers: Vec<String>,
-    /// The files with new bytes, from the folder of the compose file.
+    /// The files with new bytes, from the folder of the compose file. Empty with `verify`.
     pub written: Vec<String>,
     /// The files that left the library: their container left the compose file, or the
     /// worker has no such name now.
@@ -255,6 +259,22 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
     }
     let selection = select::select(&compose, &existing, &request.workers)?;
     warnings.extend(selection.warnings.iter().cloned());
+    if request.verify {
+        let named = &request.workers;
+        verify_headers(target_name, named, &folder, &found, &selection, &shown_file)?;
+        let folder = fs::canonicalize(&folder).unwrap_or(folder);
+        let (installs, unread) = installs(writer, target_name, &compose, &folder);
+        warnings.extend(unread);
+        return Ok(GenerateResult {
+            target: target_name.to_string(),
+            library: folder,
+            workers: selection.workers(),
+            written: Vec::new(),
+            removed: Vec::new(),
+            warnings,
+            installs,
+        });
+    }
 
     let (files, common) = files_of(writer, &compose, &folder, &selection, &found, &shown_file)?;
     warnings.extend(common);
@@ -272,6 +292,69 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
         warnings,
         installs,
     })
+}
+
+/// `verify`: each file of a worker that the call writes must name the
+/// interface of the worker now in its header (`from <file> sha256:<hex>`),
+/// and no worker of the library may have left the compose file. Else
+/// `FX_STALE`, with a line for each file.
+fn verify_headers(
+    target: &str,
+    named: &[String],
+    folder: &Path,
+    found: &Found,
+    selection: &Selection,
+    shown_file: &dyn Fn(&str) -> String,
+) -> Result<(), FxError> {
+    let mut lines = Vec::new();
+    for worker in &selection.remove {
+        for name in found.workers.get(worker).into_iter().flatten() {
+            lines.push(format!(
+                "{}: `{worker}` left the compose file.",
+                shown_file(name)
+            ));
+        }
+    }
+    for interface in &selection.write {
+        let names = found
+            .workers
+            .get(&interface.worker)
+            .map_or(&[][..], Vec::as_slice);
+        if names.is_empty() {
+            lines.push(format!(
+                "`{}` has no file in {}.",
+                interface.worker,
+                shown_file("")
+            ));
+        }
+        let from = text::one_line(&interface.shown);
+        for name in names {
+            let text = fs::read_to_string(folder.join(name))
+                .map_err(|error| bad(format!("cannot read {}: {error}", shown_file(name))))?;
+            let sources = super::clients::sources_of(&text);
+            match sources.iter().find(|(path, _)| *path == from) {
+                Some((_, sha256)) if sha256.eq_ignore_ascii_case(&interface.sha256) => {}
+                Some((_, sha256)) => lines.push(format!(
+                    "{}: from {from} sha256:{sha256}, and the file has sha256:{} now.",
+                    shown_file(name),
+                    interface.sha256
+                )),
+                None => lines.push(format!(
+                    "{}: its header has no `from {from}` line.",
+                    shown_file(name)
+                )),
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let workers: String = named.iter().map(|name| format!(" worker={name}")).collect();
+    Err(FxError::Stale(format!(
+        "the library is older than the interfaces. `iii call fx::generate target={target}{workers}` \
+         makes it again.\n{}",
+        lines.join("\n")
+    )))
 }
 
 /// The compose file of the request, else the daemon's.

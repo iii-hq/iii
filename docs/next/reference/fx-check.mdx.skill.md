@@ -7,7 +7,8 @@
 (`iii compose` with no compose file) serves it too. It runs one worker and the workers of its
 compose run, each in its own microVM on an engine of the check, calls each case of the worker's
 `cases.json`, and records each connection, disk write, and call. It writes `interface.json` in the
-worker folder. An ERROR of the check makes its function `unknown` in the file.
+worker folder. An ERROR of the check makes its function `unknown` in the file. With `verify=true` it
+writes nothing: it compares its bytes with the file. See [`verify`](#verify).
 
 ```text
 iii call fx::check path=./state
@@ -22,13 +23,15 @@ iii call fx::check path=./state
 
 ## Request
 
-| Field          | Type   | Required | Default                   | Description                                                                                                                                                                                                                 |
-| -------------- | ------ | -------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `path`         | string | yes      |                           | The worker folder. It holds `iii.worker.yaml` and `cases.json`. A relative path is relative to the folder of the compose file of the check (its real folder, when the file is a link), else to the daemon's working folder. |
-| `file`         | string | no       | The daemon's compose file | The compose file of the run. A relative file is relative to the daemon's working folder. With no file, or no container whose `path://` is the folder, the worker runs alone.                                                |
-| `operation_id` | string | no       | A new id                  | The id of the check's operation, for `compose::cancel`. An id in use fails with `OPERATION_ID_ALREADY_EXISTS`.                                                                                                              |
-| `stderr`       | stream | no       | Bound by `iii call`       | The stream of the progress rows and of the report.                                                                                                                                                                          |
-| `terminal`     | object | no       | Set by `iii call`         | What `iii call` says of its terminal, as for `compose::*`.                                                                                                                                                                  |
+| Field          | Type    | Required | Default                   | Description                                                                                                                                                                                                                 |
+| -------------- | ------- | -------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `path`         | string  | yes      |                           | The worker folder. It holds `iii.worker.yaml` and `cases.json`. A relative path is relative to the folder of the compose file of the check (its real folder, when the file is a link), else to the daemon's working folder. |
+| `file`         | string  | no       | The daemon's compose file | The compose file of the run. A relative file is relative to the daemon's working folder. With no file, or no container whose `path://` is the folder, the worker runs alone.                                                |
+| `verify`       | boolean | no       | `false`                   | Write nothing: compare the bytes of the check with `interface.json`. See [`verify`](#verify).                                                                                                                               |
+| `full`         | boolean | no       | `false`                   | With `verify`: run the cases also when the `source` and the `build` of the file are the folder now (no relink).                                                                                                             |
+| `operation_id` | string  | no       | A new id                  | The id of the check's operation, for `compose::cancel`. An id in use fails with `OPERATION_ID_ALREADY_EXISTS`.                                                                                                              |
+| `stderr`       | stream  | no       | Bound by `iii call`       | The stream of the progress rows and of the report.                                                                                                                                                                          |
+| `terminal`     | object  | no       | Set by `iii call`         | What `iii call` says of its terminal, as for `compose::*`.                                                                                                                                                                  |
 
 The function metadata sets `default_timeout_ms: 3600000`. With a `stderr` stream, `iii call` has no
 time limit unless `--timeout-ms` sets one. With or without a stream, the function answers once the
@@ -36,17 +39,20 @@ check ended.
 
 ## Result
 
-| Field       | Type             | Description                                                                                   |
-| ----------- | ---------------- | --------------------------------------------------------------------------------------------- |
-| `worker`    | string           | The name of the worker: its compose container key, else the manifest `name`, else the folder. |
-| `path`      | string           | The worker folder, absolute.                                                                  |
-| `interface` | string           | The `interface.json` of the worker, absolute.                                                 |
-| `changed`   | boolean          | `true` when the check wrote new bytes; `false` when the file had the same bytes already.      |
-| `errors`    | array of strings | Each ERROR of the check. The functions that it names are `unknown`. Empty with no ERROR.      |
-| `functions` | array            | One item per function of the worker. See below.                                               |
-| `coverage`  | object or `null` | The lines of the worker and the lines that ran. `null` when the run measured no coverage.     |
-| `warnings`  | array of strings | The warnings of the check.                                                                    |
-| `list`      | object           | What each function does: its effects, calls, grade, and coverage, as the report shows them.   |
+| Field       | Type             | Description                                                                                                            |
+| ----------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `worker`    | string           | The name of the worker: its compose container key, else the manifest `name`, else the folder.                          |
+| `path`      | string           | The worker folder, absolute.                                                                                           |
+| `interface` | string           | The `interface.json` of the worker, absolute.                                                                          |
+| `changed`   | boolean          | `true` when the check wrote new bytes; `false` when the file had the same bytes already. Always `false` with `verify`. |
+| `stale`     | boolean          | With `verify`: `true` when the bytes of the check differ from the file (`fx.stale: warn`). Else `false`.               |
+| `diff`      | string or `null` | With `verify` and `stale`: the unified diff from the file to the bytes of the check. Else `null`.                      |
+| `relinked`  | boolean          | With `verify`: `true` when no case ran (see [The relink](#the-relink)). Else `false`.                                  |
+| `errors`    | array of strings | Each ERROR of the check. The functions that it names are `unknown`. Empty with no ERROR.                               |
+| `functions` | array            | One item per function of the worker. See below.                                                                        |
+| `coverage`  | object or `null` | The lines of the worker and the lines that ran. `null` when the run measured no coverage.                              |
+| `warnings`  | array of strings | The warnings of the check.                                                                                             |
+| `list`      | object or `null` | What each function does: its effects, calls, grade, and coverage, as the report shows them. `null` when `relinked`.    |
 
 `functions[]`:
 
@@ -54,7 +60,7 @@ check ended.
 | ------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | `id`          | string  | The function id.                                                                                                                      |
 | `grade`       | string  | `confirmed` when each line of the function ran in the run of the worker, else `declared`. `unknown` when an ERROR names the function. |
-| `cases`       | integer | The cases of the function.                                                                                                            |
+| `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                       |
 | `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                         |
 | `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                 |
 
@@ -72,14 +78,55 @@ A line of the function that ran only at the start counts as run.
 The `stderr` stream shows one row per worker while the check runs, then the report under the
 worker's label: the list of each function, the grade of each function, and the errors and warnings.
 
+## `verify`
+
+```text
+iii call fx::check path=./state verify=true
+ │ read     iii.worker.yaml (fx.stale), interface.json
+ │ source   the source and the build of the file are the folder now, and no full=true
+ │            yes ─► the relink: the from items again, from the files of the other workers; no VM
+ │            no  ─► the run of the cases, as without verify
+ ▼ compare  the bytes of the check with the bytes of the file; nothing is written
+```
+
+`fx.stale` in `iii.worker.yaml` says what a difference does:
+
+| `fx.stale`         | A difference                                         |
+| ------------------ | ---------------------------------------------------- |
+| `refuse` (default) | `FX_STALE`. The message has the unified diff.        |
+| `warn`             | The result has `stale: true`, `diff`, and a warning. |
+| `ignore`           | No compare: `stale` is `false`, `diff` is `null`.    |
+
+```yaml
+fx:
+  stale: warn
+```
+
+`fx` takes only `stale`. Another key or value is `FX_BAD_REQUEST`, with or without `verify`. A
+change to the key changes the hash of `iii.worker.yaml` in `source`. A folder with no
+`interface.json` is compared with no bytes.
+
+### The relink
+
+| Condition                                                                                                                                                  | Result               |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `full` is `false`, the file has `source` and `build`, each hash of `source` is the hash of its file now, and `build` is the block of `iii.worker.yaml` now | The relink           |
+| Any other case, or two `interface.json` of the run have one called function                                                                                | The run of the cases |
+
+The relink keeps each key, each grade, and each own item of the file. It makes each `from` item
+again, as the run does (see [An item](#an-item)), from the `interface.json` of the other workers of
+the compose file and of the `package://` workers of the run. A call to a function that no file has,
+and that has no `from` item in the file, is a function that the engine hosts: no item. Each text of
+the `errors` of a function stays an ERROR. No engine, adapter, or VM starts.
+
 ## The worker folder
 
-| File              | Read or written | Use                                                                                                                     |
-| ----------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `iii.worker.yaml` | read            | `name`, `language`, `deploy`, `bin`, `scripts.install`, `scripts.start`, `dependencies`, `build`.                       |
-| `cases.json`      | read            | The cases. See [`cases.json`](#casesjson).                                                                              |
-| the source files  | read            | The scan of the functions and the effect types, and the files uploaded to the VM.                                       |
-| `interface.json`  | written         | Written by each check that ends, with or without ERRORs, when its bytes change. See [`interface.json`](#interfacejson). |
+| File              | Read or written | Use                                                                                                                                                       |
+| ----------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `iii.worker.yaml` | read            | `name`, `language`, `deploy`, `bin`, `scripts.install`, `scripts.start`, `dependencies`, `build`, `fx.stale`.                                             |
+| `cases.json`      | read            | The cases. See [`cases.json`](#casesjson).                                                                                                                |
+| the source files  | read            | The scan of the functions and the effect types, and the files uploaded to the VM.                                                                         |
+| `interface.json`  | written         | Written by each check that ends, with or without ERRORs, when its bytes change. See [`interface.json`](#interfacejson). With `verify`: read, not written. |
 
 The check writes nothing else in the folder. Builds, coverage files, and logs go to
 `$TMPDIR/iii-fx-check-<uuid>/`. These names stay out of the upload and the Go copy, at any depth:
@@ -657,6 +704,7 @@ The daemon reads these from its own environment.
 | `FX_WORKER_NOT_UP`    | A worker did not register its functions in 40 s. At its turn in the start, the worker under test must register each function of its cases that does not start with the name of a later worker and `::`. Before the first case, the run must have each function of the cases. The message gives the end of the log of the worker, or of the worker under test for a missing case function.                                                                                                                                                                                                                                     |
 | `FX_COVERAGE_LOST`    | A step of the run has no coverage snapshot.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `FX_RECORD_LOST`      | `engine::calls::events` or `sandbox::network::events` lost events.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `FX_STALE`            | `verify`: the bytes of the check differ from `interface.json`, and `fx.stale` is `refuse`. The message has the unified diff. Nothing is written.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `FX_BUSY`             | A check of the same folder runs now.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `OPERATION_CANCELLED` | `compose::cancel` with the operation id, or the first `Ctrl+C` of `iii call`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
