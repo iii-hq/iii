@@ -36,8 +36,12 @@ function worker() {
   sdk.registerFunction('orders::crash', async () => {
     throw new Error('boom')
   })
+  sdk.registerFunction('orders::status', async () => {
+    // a code the engine could not decode (a number from plain JS)
+    throw new InvocationError({ code: 404 as never, message: 'no order o-9' })
+  })
   socket.open()
-  for (const id of ['orders::get', 'orders::pay', 'orders::export', 'orders::crash']) {
+  for (const id of ['orders::get', 'orders::pay', 'orders::export', 'orders::crash', 'orders::status']) {
     socket.deliver(functionRegistered(id))
   }
   return { sdk, socket }
@@ -50,6 +54,7 @@ describe('a handler that throws an InvocationError', () => {
     socket.deliver(invokeFunction('orders::pay', {}, { invocation_id: 'i-2' }))
     socket.deliver(invokeFunction('orders::export', {}, { invocation_id: 'i-3' }))
     socket.deliver(invokeFunction('orders::crash', {}, { invocation_id: 'i-4' }))
+    socket.deliver(invokeFunction('orders::status', {}, { invocation_id: 'i-5' }))
     await settle()
     expect(resultOf(socket, 'i-1')?.error).toEqual({ code: 'NOT_FOUND', message: 'no order o-9' })
     expect(resultOf(socket, 'i-2')?.error).toEqual({
@@ -64,6 +69,8 @@ describe('a handler that throws an InvocationError', () => {
       message: 'boom',
       stacktrace: expect.stringContaining('Error: boom'),
     })
+    // a code that is not a string is not kept
+    expect(resultOf(socket, 'i-5')?.error).toMatchObject({ code: 'invocation_failed', message: '404: no order o-9' })
   })
 
   it('rejects a local call with the same code and message', async () => {

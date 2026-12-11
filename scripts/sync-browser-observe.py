@@ -134,15 +134,16 @@ MODULES = {
  * The error a handler's failure becomes, the same on the local and the remote
  * path: an {@link InvocationError} (thrown by the handler, or a call it made
  * that failed, rethrown) keeps its code, message and stacktrace; anything else
- * is `invocation_failed`. The Go and Rust SDKs do the same.
+ * is `invocation_failed`. The Go and Rust SDKs do the same. A code that is not
+ * a string is not kept: the engine could not decode the answer.
  */
 export function handlerErrorBody(error: unknown): ErrorBody {
-  if (error instanceof InvocationError) {
+  if (error instanceof InvocationError && typeof error.code === 'string') {
     const prefix = `${error.code}: `
     return {
       code: error.code,
       message: error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message,
-      stacktrace: error.stacktrace,
+      stacktrace: typeof error.stacktrace === 'string' ? error.stacktrace : undefined,
     }
   }
   const isError = error instanceof Error
