@@ -11,21 +11,55 @@
 //! `{"list": [..], "grade": "..", "laws": [..]}`. The engine keeps them with
 //! the function and shows them in `engine::functions::info`. It does not
 //! check a call against them.
+//!
+//! A worker that compose starts also sends a ceiling (`fx` of
+//! `engine::workers::register`). The grade that counts is the grade of the
+//! file, at most that ceiling. The engine computes it when it is read.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-/// The grade that the check wrote for a function in `interface.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+/// The grade of a function in `interface.json`, or the ceiling of a worker.
+/// The order is `unknown < self-declared < declared < confirmed`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum Grade {
     /// The check could not read the function.
     Unknown,
+    /// The author of the worker says so. Nobody that the user trusts checked it.
+    SelfDeclared,
     /// The check read every effect of the function in its code.
     Declared,
     /// Declared, and a test ran every line of the function.
     Confirmed,
+}
+
+impl Grade {
+    /// The grade that counts: this grade, at most `ceiling`. No ceiling
+    /// keeps this grade.
+    pub fn under(self, ceiling: Option<Grade>) -> Grade {
+        ceiling.map_or(self, |ceiling| self.min(ceiling))
+    }
+}
+
+/// The `fx` of `engine::workers::register`: what compose says about a
+/// worker that it starts (env `III_FX`, which the SDK sends on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerFx {
+    /// The highest grade that a function of the worker can have.
+    pub ceiling: Grade,
+}
+
+impl WorkerFx {
+    /// Reads the `fx` of a registration. An error says what is wrong; the
+    /// engine then refuses the registration.
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        Self::deserialize(value).map_err(|error| error.to_string())
+    }
 }
 
 /// A law that the author of a function states. No test proves a law.
@@ -45,11 +79,14 @@ pub enum Law {
 #[serde(deny_unknown_fields)]
 pub struct FunctionEffects {
     /// The items of `interface.json`, as the worker sent them. An item with
-    /// `from` is inherited from the function that `from` names.
-    pub list: Vec<Value>,
+    /// `from` is inherited from the function that `from` names. `null`: a
+    /// function with no source, nothing known (`[]` is no effects).
+    #[serde(deserialize_with = "required_or_null")]
+    pub list: Option<Vec<Value>>,
     pub grade: Grade,
-    #[serde(default, deserialize_with = "null_as_empty")]
-    pub laws: Vec<Law>,
+    /// `null` or absent: no laws, as for a function with no source.
+    #[serde(default)]
+    pub laws: Option<Vec<Law>>,
 }
 
 /// The kinds of an item that name a resource or a host in `name`.
@@ -63,7 +100,7 @@ impl FunctionEffects {
     /// the function then registers with no effects, as `unknown`.
     pub fn parse(value: &Value) -> Result<Self, String> {
         let effects = Self::deserialize(value).map_err(|error| error.to_string())?;
-        for (index, item) in effects.list.iter().enumerate() {
+        for (index, item) in effects.list.iter().flatten().enumerate() {
             check_item(item).map_err(|reason| format!("list[{index}]: {reason}"))?;
         }
         Ok(effects)
@@ -103,12 +140,13 @@ fn is_text(value: Option<&Value>) -> bool {
         .is_some_and(|text| !text.is_empty())
 }
 
-/// `laws: null` is what the check writes for a function it could not read.
-fn null_as_empty<'de, D>(deserializer: D) -> Result<Vec<Law>, D::Error>
+/// A key that must be there, and may be `null`.
+fn required_or_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Option::<Vec<Law>>::deserialize(deserializer).map(Option::unwrap_or_default)
+    Option::<T>::deserialize(deserializer)
 }
 
 #[cfg(test)]
@@ -136,8 +174,8 @@ mod tests {
         let value = notes_save();
         let effects = FunctionEffects::parse(&value).unwrap();
         assert_eq!(effects.grade, Grade::Confirmed);
-        assert_eq!(effects.laws, [Law::Idempotent]);
-        assert_eq!(effects.list, value["list"].as_array().unwrap().clone());
+        assert_eq!(effects.laws, Some(vec![Law::Idempotent]));
+        assert_eq!(effects.list.as_ref(), value["list"].as_array());
         // Shown as it came.
         assert_eq!(serde_json::to_value(&effects).unwrap(), value);
     }
@@ -150,9 +188,26 @@ mod tests {
                 value["laws"] = laws;
             }
             let effects = FunctionEffects::parse(&value).unwrap();
-            assert!(effects.laws.is_empty());
+            assert!(effects.laws.is_none());
             assert_eq!(effects.grade, Grade::Unknown);
         }
+    }
+
+    /// A function with no source: `interface.json` has `effects: null` and
+    /// `laws: null`, which the SDK sends as `list: null`. Nothing is known,
+    /// which is not the same as `[]`, no effects.
+    #[test]
+    fn a_null_list_is_unknown_and_is_kept_as_null() {
+        let value = json!({ "list": null, "grade": "unknown", "laws": null });
+        let effects = FunctionEffects::parse(&value).unwrap();
+        assert_eq!(effects.list, None);
+        assert_eq!(effects.grade, Grade::Unknown);
+        assert_eq!(serde_json::to_value(&effects).unwrap(), value);
+
+        let none = json!({ "list": [], "grade": "declared", "laws": [] });
+        let effects = FunctionEffects::parse(&none).unwrap();
+        assert_eq!(effects.list, Some(Vec::new()));
+        assert_eq!(serde_json::to_value(&effects).unwrap(), none);
     }
 
     #[test]
@@ -207,6 +262,80 @@ mod tests {
         ];
         for (value, reason) in cases {
             let error = FunctionEffects::parse(&value).unwrap_err();
+            assert!(error.contains(reason), "{value}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_grades_go_from_unknown_to_confirmed() {
+        let grades = [
+            Grade::Unknown,
+            Grade::SelfDeclared,
+            Grade::Declared,
+            Grade::Confirmed,
+        ];
+        assert!(grades.windows(2).all(|pair| pair[0] < pair[1]));
+        let names: Vec<Value> = grades
+            .iter()
+            .map(|grade| serde_json::to_value(grade).unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                json!("unknown"),
+                json!("self-declared"),
+                json!("declared"),
+                json!("confirmed")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_can_have_the_grade_self_declared() {
+        let effects =
+            FunctionEffects::parse(&json!({ "list": [], "grade": "self-declared" })).unwrap();
+        assert_eq!(effects.grade, Grade::SelfDeclared);
+        assert!(FunctionEffects::parse(&json!({ "list": [], "grade": "self_declared" })).is_err());
+    }
+
+    #[test]
+    fn the_grade_that_counts_is_the_lower_of_the_file_and_the_ceiling() {
+        use Grade::*;
+        let cases = [
+            (Confirmed, None, Confirmed),
+            (Confirmed, Some(Confirmed), Confirmed),
+            (Confirmed, Some(SelfDeclared), SelfDeclared),
+            (Declared, Some(SelfDeclared), SelfDeclared),
+            (SelfDeclared, Some(Confirmed), SelfDeclared),
+            (Unknown, Some(Confirmed), Unknown),
+            (Unknown, Some(SelfDeclared), Unknown),
+            (Declared, Some(Unknown), Unknown),
+        ];
+        for (file, ceiling, counts) in cases {
+            assert_eq!(file.under(ceiling), counts, "{file:?} under {ceiling:?}");
+        }
+    }
+
+    #[test]
+    fn worker_fx_has_a_ceiling_and_nothing_else() {
+        assert_eq!(
+            WorkerFx::parse(&json!({ "ceiling": "self-declared" })).unwrap(),
+            WorkerFx {
+                ceiling: Grade::SelfDeclared
+            }
+        );
+        let cases = [
+            (json!("confirmed"), "invalid type"),
+            (json!({}), "missing field `ceiling`"),
+            (json!({ "ceiling": "enforced" }), "unknown variant"),
+            (json!({ "ceiling": null }), "invalid type"),
+            (
+                json!({ "ceiling": "confirmed", "tiers": [] }),
+                "unknown field `tiers`",
+            ),
+        ];
+        for (value, reason) in cases {
+            let error = WorkerFx::parse(&value).unwrap_err();
             assert!(error.contains(reason), "{value}: {error}");
         }
     }

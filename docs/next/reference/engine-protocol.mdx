@@ -42,9 +42,9 @@ worker a UUID and sends a `WorkerRegistered { worker_id, reattach_token, feature
 it. The worker sends the registrations it holds in memory (each `RegisterFunction` it intends to
 expose, then each `Observe` it owns) and calls `engine::workers::register` to publish its own
 metadata (runtime, version, OS, PID, isolation, optional `namespace`, an optional one-line
-`description`, and the protocol `features` it supports), which the engine acknowledges with a
-`RegisterWorkerResult`. See [Feature negotiation](#feature-negotiation) for what `features` turns
-on.
+`description`, the protocol `features` it supports, and an optional `fx` ceiling), which the engine
+acknowledges with a `RegisterWorkerResult`. See [Feature negotiation](#feature-negotiation) for what
+`features` turns on, and [Effects grade](#effects-grade) for `fx`.
 
 The engine answers every request on the worker listener (`/`, `/otel`, `/ws/channels/{id}`),
 including the WebSocket upgrade, with an `x-iii-capabilities` response header: optional transport
@@ -262,7 +262,7 @@ Every frame is a JSON object discriminated by `type` (the lowercased variant nam
 | `args_format`             | none    | JSON Schema the engine validates each observer's `args` against (`INVALID_ARGS`). A function without it takes no args. A value that is not a valid JSON Schema is refused with `INVALID_ARGS_FORMAT`.       |
 | `private`                 | `false` | `true`: the engine accepts an `InvokeFunction` of the function only from the connection that hosts it. Other workers may observe it. A private function cannot be an observer's target. Needs `observe.v2`. |
 | `observable`              | `true`  | `false`: every `Observe` of the function fails with `NOT_OBSERVABLE`.                                                                                                                                       |
-| `effects`                 | none    | iii fx: the function's entry of the worker's `interface.json`, `{ list, grade, laws }`, which the SDK sends. `engine::functions::info` shows it. A malformed value registers the function without it.       |
+| `effects`                 | none    | iii fx: the function's entry of the worker's `interface.json`, `{ list, grade, laws }`, which the SDK sends. `grade` is `unknown`, `self-declared`, `declared`, or `confirmed`. `list` and `laws` are `null` for a function with no source: nothing is known (`list: []` is no effects). `engine::functions::info` shows it as sent, with the grade that counts beside it ([Effects grade](#effects-grade)). A malformed value registers the function without it. |
 | `invocation`              | none    | Reserved for external HTTP functions (`HttpInvocationRef`). Leave it out for in-process handlers.                                                                                                           |
 
 A field that is not set is left out, and so are `private: false` and `observable: true`. The engine
@@ -1419,10 +1419,10 @@ lifecycle. Defined in
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `engine::channels::create`   | Create a streaming-channel reader / writer pair.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `engine::functions::list`    | List every registered function (filterable by `include_internal`). Each row carries `args_format`, `private`, `observable`, and `observer_count`.                                                                                                                                                                                                                                                                                                                                                                             |
-| `engine::functions::info`    | Inspect one or more functions (a single `function_id`, or up to 32 `function_ids`): schemas, host, `args_format`, `private`, `observable`, `effects`, and `observer_count`. Accepts an optional `namespace`.                                                                                                                                                                                                                                                                                                                  |
+| `engine::functions::info`    | Inspect one or more functions (a single `function_id`, or up to 32 `function_ids`): schemas, host, `args_format`, `private`, `observable`, `effects`, `grade` (the grade that counts), and `observer_count`. Accepts an optional `namespace`.                                                                                                                                                                                                                                                                                                                  |
 | `engine::workers::list`      | List every connected worker with metrics.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `engine::workers::info`      | Inspect one connected worker's full surface: the `functions` it hosts and the `observers` it created. Takes `name` plus an optional `namespace`.                                                                                                                                                                                                                                                                                                                                                                              |
-| `engine::workers::register`  | Publish the calling worker's metadata (runtime, version, OS, PID, isolation, optional `namespace`, optional `description`, and `features`).                                                                                                                                                                                                                                                                                                                                                                                   |
+| `engine::workers::info`      | Inspect one connected worker's full surface: the `functions` it hosts, the `observers` it created, and its `fx` when it sent one. Takes `name` plus an optional `namespace`.                                                                                                                                                                                                                                                                                                                                                                              |
+| `engine::workers::register`  | Publish the calling worker's metadata (runtime, version, OS, PID, isolation, optional `namespace`, optional `description`, `features`, and optional `fx`).                                                                                                                                                                                                                                                                                                                                                                                   |
 | `engine::observers::list`    | List observers. Optional filters: `function_id`, `namespace`, and `worker` (the observing worker's name or connection id). Returns `{ observers: [...] }`: id, function, `args`, normalized `filters`, `target`, `capture`, `fires_on` (the outcomes that fire it), observing worker, `state`, `reason`, `fires` (the number of activations), drops and activation failures by reason, the policy (`max_fires`, `expires_in_ms`, `max_in_flight`), and `created_at_ms`. Never the observer's metadata. Under RBAC, only observers of functions the caller may invoke are listed. |
 | `engine::observers::get`     | Inspect one observer by `id`, in the same shape. An observer the caller may not see fails with `OBSERVER_NOT_FOUND`.                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `engine::observers::dispose` | Dispose an observer by `id`; returns `{ disposed: true }`. Only the observing worker or an unrestricted caller (an in-process engine call, or a connection without an `rbac` section) may dispose it; anyone else gets `FORBIDDEN`.                                                                                                                                                                                                                                                                                           |
@@ -1431,6 +1431,49 @@ Every row returned by `engine::functions::list`, `engine::functions::info`, `eng
 and `engine::workers::info` carries a `namespace` field naming the registry key under which the
 entry is registered. It distinguishes two rows that share a `function_id` or a worker `name`.
 Neither `list` function takes a `namespace` filter; both return every namespace.
+
+## Effects grade
+
+iii fx gives each function a grade. The order is `unknown` < `self-declared` < `declared` <
+`confirmed`. A worker that compose starts gets a ceiling in the env `III_FX`. Its SDK sends the
+ceiling as `fx` on `engine::workers::register`:
+
+```json
+{
+  "type": "invokefunction",
+  "function_id": "engine::workers::register",
+  "data": {
+    "runtime": "node",
+    "name": "notes",
+    "isolation": "libkrun",
+    "fx": { "ceiling": "self-declared" }
+  },
+  "action": { "type": "void" }
+}
+```
+
+| Field        | Default | Meaning                                                                                                                             |
+| ------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `fx`         | none    | An object with one key, `ceiling`. Absent: the worker has no ceiling.                                                               |
+| `fx.ceiling` | none    | Required in `fx`. The highest grade that a function of the worker can have: `unknown`, `self-declared`, `declared`, or `confirmed`. |
+
+The engine refuses an `fx` that is not an object, has another key, or has no grade in `ceiling`. It
+returns `INVALID_FX`, stores nothing for the worker, and closes the connection. No function of the
+connection stays registered.
+
+The engine keeps the ceiling with the connection. The grade that counts for a function is the lower
+of two grades: the `effects.grade` that the function registered, and the ceiling of the worker that
+hosts it. With no ceiling, the `effects.grade` counts. The engine computes the grade when a call
+reads it, so the order of `RegisterFunction` and `engine::workers::register` does not change it.
+
+| Surface                      | Field       | Meaning                                                                                                                           |
+| ---------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `engine::functions::info`    | `grade`     | The grade that counts. Absent when the function has no `effects`. `effects` stays as the worker sent it.                          |
+| `engine::workers::info`      | `worker.fx` | The `fx` that the worker sent. Absent when it sent none.                                                                          |
+| `iii call <function> --help` | `Effects`   | The grade that counts. When it is lower than `effects.grade`: both, as `self-declared (file: confirmed, ceiling: self-declared)`. |
+
+The engine does not check the ceiling. A client that does not use an iii SDK can send any ceiling,
+or none.
 
 ## Call record
 
