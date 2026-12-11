@@ -116,7 +116,13 @@ fn go_snapshots_are_the_ones_of_validate_py() {
     let mut totals = GoTotals::new();
     for n in 1..=SNAPSHOTS {
         let profile = read(&format!("go/s{n}.profile.txt"));
-        let (last, total) = go_lines(&profile, "example.com/fxgo", &mut totals);
+        let (last, total) = go_lines(
+            &profile,
+            "example.com/fxgo",
+            &fixture("go/worker"),
+            &mut totals,
+        )
+        .unwrap();
         let snapshot = Some(result(&last, &total, source_of("go/worker")));
         assert_same(&snapshot, &format!("go/s{n}.raw.json"));
         assert_same(&without_fx(snapshot), &format!("go/s{n}.json"));

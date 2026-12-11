@@ -32,10 +32,11 @@ pub type GoTotals = BTreeMap<(String, String), u64>;
 /// of 424 KB); this is about 78 times that.
 pub const LLVM_ARCHIVE_BUDGET: u64 = 64 * 1024 * 1024;
 
-/// The most lines that the host keeps from one LLVM export, over its files.
-/// Each file stops at its last line on the host first; this is a backstop.
-/// An export of the `state` worker has 2392.
-pub const LLVM_LINES_BUDGET: usize = 1_000_000;
+/// The most lines that the host keeps from one LLVM export, or from the
+/// `last` or the total of one Go snapshot, over its files. Each file stops at
+/// its last line on the host first; this is a backstop. An export of the
+/// `state` worker has 2392.
+pub const LINES_BUDGET: usize = 1_000_000;
 
 /// Takes the archives of the snapshots of one worker, in order, and gives one
 /// [`Snapshot`] for each good snapshot (`HostCoverage` of validate.py, for
@@ -126,7 +127,7 @@ impl HostCoverage {
             pending: Vec::new(),
             exports: None,
             budget: LLVM_ARCHIVE_BUDGET,
-            lines_budget: LLVM_LINES_BUDGET,
+            lines_budget: LINES_BUDGET,
             outside: BTreeSet::new(),
             summaries: None,
             note: None,
@@ -333,9 +334,18 @@ impl HostCoverage {
             return Err(format!("go tool covdata wrote no {}", profile.display()));
         };
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        // The totals add the counters of the pending folders once, here.
-        let (last, total) = go_lines(&text, &self.module, &mut self.go_totals);
+        let bounds = Bounds {
+            folder: &self.folder,
+            outside: &self.outside,
+            lines: self.lines_budget,
+        };
+        // The totals add the counters of the pending folders once, here. Bad
+        // data is left out, with the folders: the next snapshot does not
+        // read it again.
+        let lines = go_lines_in(&text, &self.module, &bounds, &mut self.go_totals);
         self.pending.clear();
+        let (last, total) =
+            lines.map_err(|error| format!("its Go coverage is left out: {error:#}"))?;
         Ok(result(&last, &total, |file| self.source(file)))
     }
 
@@ -557,41 +567,108 @@ fn write_all(mut tar: tar::Archive<Box<dyn Read + '_>>, folder: &Path) -> std::i
 ///
 /// Each block adds its count to `totals`. Returns the lines of this snapshot
 /// (`last`) and of the total since the start, for [`result`]. The files are
-/// relative to the module; the file of the coverage build is left out.
-pub fn go_lines(profile: &str, module: &str, totals: &mut GoTotals) -> (Lines, Lines) {
+/// relative to the module; a file out of the module, and the file of the
+/// coverage build, are left out. The lines of a file stop at its last line
+/// in `folder`. A file name that goes out of `folder` (with `..`, an empty
+/// or `.` part, or a NUL), or more than [`LINES_BUDGET`] lines, is an error,
+/// and then `totals` does not change.
+pub fn go_lines(
+    profile: &str,
+    module: &str,
+    folder: &Path,
+    totals: &mut GoTotals,
+) -> Result<(Lines, Lines)> {
+    let bounds = Bounds {
+        folder,
+        outside: &BTreeSet::new(),
+        lines: LINES_BUDGET,
+    };
+    go_lines_in(profile, module, &bounds, totals)
+}
+
+fn go_lines_in(
+    profile: &str,
+    module: &str,
+    bounds: &Bounds,
+    totals: &mut GoTotals,
+) -> Result<(Lines, Lines)> {
     let prefix = format!("{module}/");
+    let blocks: Vec<(String, String, u64, (u32, u32))> = py_splitlines(profile)
+        .into_iter()
+        .skip(1)
+        .filter_map(|line| {
+            let (file, span, count) = go_block(line, &prefix)?;
+            let lines = go_span(&span)?;
+            Some((file, span, count, lines))
+        })
+        .collect();
+    // Each name, before the host reads a file.
+    let names: BTreeSet<&str> = blocks.iter().map(|block| block.0.as_str()).collect();
+    for name in names {
+        worker_file(bounds.folder, name, bounds.outside)
+            .map_err(|why| anyhow::anyhow!("the Go coverage names {name:?}: {why}"))?;
+    }
+    let mut ends = Ends::new(bounds.folder);
     let mut last = Lines::new();
-    for line in py_splitlines(profile).into_iter().skip(1) {
-        let Some((file, span, count)) = go_block(line, &prefix) else {
-            continue;
-        };
-        let Some((first, end)) = go_span(&span) else {
-            continue;
-        };
-        *totals.entry((file.clone(), span)).or_insert(0) += count;
-        for n in first..=end {
-            last.entry(file.clone())
-                .or_default()
-                .entry(n)
-                .or_default()
-                .push(count);
+    let mut kept = 0usize;
+    for (file, _, count, (first, end)) in &blocks {
+        let lines = last.entry(file.clone()).or_default();
+        for n in (*first).max(1)..=(*end).min(ends.of(file)) {
+            lines.entry(n).or_default().push(*count);
+            kept += 1;
         }
+        over_budget(kept, bounds.lines, "the Go coverage")?;
+    }
+    let mut next = totals.clone();
+    for (file, span, count, _) in blocks {
+        *next.entry((file, span)).or_insert(0) += count;
     }
     let mut total = Lines::new();
-    for ((file, span), &count) in totals.iter() {
+    let mut kept = 0usize;
+    for ((file, span), &count) in &next {
         let Some((first, end)) = go_span(span) else {
             continue;
         };
-        for n in first..=end {
-            total
-                .entry(file.clone())
-                .or_default()
-                .entry(n)
-                .or_default()
-                .push(count);
+        let lines = total.entry(file.clone()).or_default();
+        for n in first.max(1)..=end.min(ends.of(file)) {
+            lines.entry(n).or_default().push(count);
+            kept += 1;
+        }
+        over_budget(kept, bounds.lines, "the Go coverage")?;
+    }
+    *totals = next;
+    Ok((last, total))
+}
+
+/// The number of lines of each file of a folder on the host, read once.
+struct Ends<'a> {
+    folder: &'a Path,
+    lines: BTreeMap<String, u32>,
+}
+
+impl<'a> Ends<'a> {
+    fn new(folder: &'a Path) -> Self {
+        Ends {
+            folder,
+            lines: BTreeMap::new(),
         }
     }
-    (last, total)
+
+    fn of(&mut self, file: &str) -> u32 {
+        if let Some(&end) = self.lines.get(file) {
+            return end;
+        }
+        let end = u32::try_from(read_source(self.folder, file).len()).unwrap_or(u32::MAX);
+        self.lines.insert(file.to_string(), end);
+        end
+    }
+}
+
+fn over_budget(kept: usize, budget: usize, what: &str) -> Result<()> {
+    if kept > budget {
+        bail!("{what} has more than LINES_BUDGET ({budget}) lines");
+    }
+    Ok(())
 }
 
 /// The module path of a go.mod, as Go reads it: `module <path>`, the path
@@ -700,7 +777,8 @@ fn go_block(line: &str, prefix: &str) -> Option<(String, String, u64)> {
     let (place, count) = line.rsplit_once(' ').unwrap_or(("", line));
     let block = place.rsplit_once(' ').map_or("", |(block, _)| block);
     let (file, span) = block.rsplit_once(':').unwrap_or(("", block));
-    let file = file.strip_prefix(prefix).unwrap_or(file);
+    // Only the packages of the module are covered.
+    let file = file.strip_prefix(prefix)?;
     if file.starts_with("zz_iii_fx_coverage") {
         return None;
     }
@@ -726,13 +804,13 @@ fn go_span(span: &str) -> Option<(u32, u32)> {
 /// JSON, or has no `data[0].files`, is an error; one with no file is no
 /// error. So is a file name under `folder` that goes out of it (with `..`,
 /// an empty or `.` part, or a NUL), and an export of more than
-/// [`LLVM_LINES_BUDGET`] lines.
+/// [`LINES_BUDGET`] lines.
 pub fn llvm_lines(export: &str, folder: &Path) -> Result<Lines> {
     let json: Value = serde_json::from_str(export).context("the llvm-cov export is not JSON")?;
     let bounds = Bounds {
         folder,
         outside: &BTreeSet::new(),
-        lines: LLVM_LINES_BUDGET,
+        lines: LINES_BUDGET,
     };
     export_lines(&json, &bounds)
 }
@@ -756,8 +834,7 @@ fn export_lines(json: &Value, bounds: &Bounds) -> Result<Lines> {
     // As Python's str(Path): no trailing slash.
     let folder: PathBuf = bounds.folder.components().collect();
     let prefix = format!("{}/", folder.display());
-    // The number of lines of each file on the host.
-    let mut ends: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut ends = Ends::new(&folder);
     let mut kept = 0usize;
     for entry in files {
         let Some(name) = entry.get("filename").and_then(Value::as_str) else {
@@ -768,9 +845,7 @@ fn export_lines(json: &Value, bounds: &Bounds) -> Result<Lines> {
         };
         worker_file(&folder, file, bounds.outside)
             .map_err(|why| anyhow::anyhow!("the export names {name:?}: {why}"))?;
-        let end = *ends
-            .entry(file)
-            .or_insert_with(|| u32::try_from(read_source(&folder, file).len()).unwrap_or(u32::MAX));
+        let end = ends.of(file);
         let lines = out.entry(file.to_string()).or_default();
         let segments: Vec<Segment> = entry
             .get("segments")
@@ -797,12 +872,7 @@ fn export_lines(json: &Value, bounds: &Bounds) -> Result<Lines> {
         }
         // A file named again counts again.
         kept = kept.saturating_add(lines.len());
-        if kept > bounds.lines {
-            bail!(
-                "the llvm-cov export has more than LLVM_LINES_BUDGET ({}) lines",
-                bounds.lines
-            );
-        }
+        over_budget(kept, bounds.lines, "the llvm-cov export")?;
     }
     Ok(out)
 }
@@ -873,6 +943,16 @@ mod tests {
         lines[file].iter().map(|(n, c)| (*n, c.clone())).collect()
     }
 
+    /// A Go worker with `main.go` and `fx/fx.go` of ten lines each.
+    fn go_worker() -> tempfile::TempDir {
+        let work = tempfile::tempdir().unwrap();
+        fs::create_dir_all(work.path().join("fx")).unwrap();
+        for file in ["main.go", "fx/fx.go", "a.go"] {
+            fs::write(work.path().join(file), "x\n".repeat(10)).unwrap();
+        }
+        work
+    }
+
     /// The forms that `go mod edit -json` of Go 1.24 reads, and some it refuses.
     #[test]
     fn go_module_reads_each_form_that_go_accepts() {
@@ -921,8 +1001,9 @@ mod tests {
 
     #[test]
     fn go_lines_reads_a_textfmt_profile() {
+        let work = go_worker();
         let mut totals = GoTotals::new();
-        let (last, total) = go_lines(PROFILE_1, "example.com/w", &mut totals);
+        let (last, total) = go_lines(PROFILE_1, "example.com/w", work.path(), &mut totals).unwrap();
         assert_eq!(last.keys().collect::<Vec<_>>(), ["fx/fx.go", "main.go"]);
         assert_eq!(
             counts(&last, "main.go"),
@@ -940,9 +1021,10 @@ mod tests {
 
     #[test]
     fn go_totals_sum_the_counters_of_each_snapshot() {
+        let work = go_worker();
         let mut totals = GoTotals::new();
-        go_lines(PROFILE_1, "example.com/w", &mut totals);
-        let (last, total) = go_lines(PROFILE_2, "example.com/w", &mut totals);
+        go_lines(PROFILE_1, "example.com/w", work.path(), &mut totals).unwrap();
+        let (last, total) = go_lines(PROFILE_2, "example.com/w", work.path(), &mut totals).unwrap();
         assert_eq!(counts(&last, "main.go")[3], (7, vec![1]));
         assert_eq!(counts(&total, "main.go")[0], (3, vec![3]));
         assert_eq!(counts(&total, "main.go")[3], (7, vec![1]));
@@ -954,8 +1036,114 @@ mod tests {
     fn go_lines_has_a_count_per_block_on_a_line() {
         let profile =
             "mode: atomic\nm/a.go:2.10,2.20 1 1\nm/a.go:2.20,2.30 1 0\nbad line\nm/a.go:x,y 1 1\n";
-        let (last, _) = go_lines(profile, "m", &mut GoTotals::new());
+        let work = go_worker();
+        let (last, _) = go_lines(profile, "m", work.path(), &mut GoTotals::new()).unwrap();
         assert_eq!(counts(&last, "a.go"), [(2, vec![1, 0])]);
+    }
+
+    /// A block to the last line that a u32 holds stops at the end of the file;
+    /// a file out of the module is left out.
+    #[test]
+    fn go_lines_stop_at_the_end_of_each_file() {
+        let work = go_worker();
+        let profile = "mode: atomic\nm/a.go:1.1,4294967295.2 1 1\nother/b.go:1.1,2.2 1 1\n";
+        let start = std::time::Instant::now();
+        let (last, total) = go_lines(profile, "m", work.path(), &mut GoTotals::new()).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // Ten lines, and the empty one after the last newline.
+        assert_eq!(
+            counts(&last, "a.go"),
+            (1..=11).map(|n| (n, vec![1])).collect::<Vec<_>>()
+        );
+        assert_eq!(last, total);
+        assert_eq!(last.keys().collect::<Vec<_>>(), ["a.go"]);
+    }
+
+    /// A Go name out of the worker folder leaves the snapshot out, with its
+    /// folders and before any read of a source; a good one is read after it.
+    #[cfg(unix)]
+    #[test]
+    fn go_coverage_naming_a_file_out_of_the_folder_is_left_out() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("a/worker");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("main.go"), "package main\n\nfunc main() {\n}\n").unwrap();
+        fs::write(work.path().join("outside.txt"), "secret\n").unwrap();
+        // A go that writes the blocks of the archive as its profile.
+        let go = work.path().join("go");
+        script(
+            &go,
+            "for a; do case $a in -i=*) in=${a#-i=};; -o=*) out=${a#-o=};; esac; done\n\
+             { echo 'mode: atomic'; cat \"$in/covcounters.x\"; } > \"$out\"\n",
+        );
+        let mut host = HostCoverage::from_parts(
+            Tool::GoCover,
+            &folder,
+            &work.path().join("data"),
+            go,
+            "m".to_string(),
+        )
+        .unwrap();
+        for (bad, why) in [
+            (
+                "m/../../outside.txt:1.1,1.7 1 0",
+                "out of the worker folder and of the files of its build",
+            ),
+            ("m/./main.go:3.13,4.2 1 0", "an empty or `.` part"),
+        ] {
+            let blocks = format!("m/main.go:3.13,4.2 1 1\n{bad}\n");
+            assert_eq!(
+                host.add(&next(&host, &[("./covcounters.x", blocks.as_bytes())])),
+                None
+            );
+            let note = host.note().unwrap();
+            assert!(
+                note.starts_with("its Go coverage is left out: the Go coverage names "),
+                "{note}"
+            );
+            assert!(note.ends_with(why), "{note}");
+            assert!(!note.contains("secret"), "{note}");
+            assert!(host.pending.is_empty() && host.go_totals.is_empty());
+        }
+        let good = host
+            .add(&next(
+                &host,
+                &[("./covcounters.x", b"m/main.go:3.13,4.2 1 0\n")],
+            ))
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        // A lone `}` is no code.
+        assert_eq!(good.total["main.go"].not_run, [(3, "func main() {".into())]);
+    }
+
+    /// The `last` and the total of a Go snapshot each have a budget of lines.
+    #[test]
+    fn go_lines_over_the_budget_are_an_error_and_keep_the_totals() {
+        let work = go_worker();
+        let bounds = Bounds {
+            folder: work.path(),
+            outside: &BTreeSet::new(),
+            lines: 5,
+        };
+        let mut totals = GoTotals::new();
+        go_lines_in(
+            "mode: atomic\nm/a.go:1.1,3.2 1 1\n",
+            "m",
+            &bounds,
+            &mut totals,
+        )
+        .unwrap();
+        let error = go_lines_in(
+            "mode: atomic\nm/a.go:4.1,6.2 1 1\n",
+            "m",
+            &bounds,
+            &mut totals,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the Go coverage has more than LINES_BUDGET (5) lines"
+        );
+        assert_eq!(totals.len(), 1);
     }
 
     fn export(files: &[(&str, &str)]) -> String {
@@ -1047,7 +1235,7 @@ mod tests {
     /// file named again too.
     #[test]
     fn llvm_export_over_the_lines_budget_is_left_out_with_a_note() {
-        assert_eq!(LLVM_LINES_BUDGET, 1_000_000);
+        assert_eq!(LINES_BUDGET, 1_000_000);
         let work = tempfile::tempdir().unwrap();
         let (mut host, lines) = rust_worker(work.path());
         host.lines_budget = 3;
@@ -1061,7 +1249,7 @@ mod tests {
         assert_eq!(host.add(&[archive]), None);
         assert_eq!(
             host.note(),
-            Some("archive 2: the llvm-cov export has more than LLVM_LINES_BUDGET (3) lines")
+            Some("archive 2: the llvm-cov export has more than LINES_BUDGET (3) lines")
         );
         assert_eq!(host.taken(), 2);
     }
@@ -1383,7 +1571,7 @@ mod tests {
         let bounds = Bounds {
             folder: &host.folder,
             outside: &host.outside,
-            lines: LLVM_LINES_BUDGET,
+            lines: LINES_BUDGET,
         };
         let read = read_exports(&bytes, 5 << 20, &bounds).unwrap();
         assert_eq!(read.last.unwrap()["src/main.rs"][&1], [1]);

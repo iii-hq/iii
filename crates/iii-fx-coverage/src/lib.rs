@@ -114,12 +114,14 @@
 //!   profiles stay in its stage folder, and the next snapshot takes them
 //!   again.
 //! - The host decodes at most [`LLVM_ARCHIVE_BUDGET`] bytes of an LLVM
-//!   archive, and keeps at most [`LLVM_LINES_BUDGET`] lines of an export; the
-//!   lines of a file stop at its end on the host. An export may name a file
-//!   of the worker folder (a link of the developer is followed) or of its
-//!   build ([`HostCoverage::with_build_files`]); another name (`..` out of
-//!   them, an empty or `.` part, a NUL) makes its archive left out with a
-//!   note, as an archive over the budget.
+//!   archive. It keeps at most [`LINES_BUDGET`] lines of an LLVM export, and
+//!   of the `last` or the total of a Go snapshot; the lines of a file stop
+//!   at its end on the host. The coverage may name a file of the worker
+//!   folder (a link of the developer is followed) or of its build
+//!   ([`HostCoverage::with_build_files`]). Another name (`..` out of them,
+//!   an empty or `.` part, a NUL), or more lines, leaves the data out with a
+//!   note before the host reads a source: the LLVM archive, or the Go
+//!   folders of the snapshot.
 //!
 //! The worker's code does not change: the preloads and the build additions are
 //! files of this crate (`shims/`). They started as the strings of the Python
@@ -136,9 +138,7 @@ pub mod shims;
 use serde::{Deserialize, Serialize};
 
 pub use build::{BuildAdditions, BuildFile, GoBuild, RustBuild, build_additions};
-pub use host::{
-    GoTotals, HostCoverage, LLVM_ARCHIVE_BUDGET, LLVM_LINES_BUDGET, go_lines, llvm_lines,
-};
+pub use host::{GoTotals, HostCoverage, LINES_BUDGET, LLVM_ARCHIVE_BUDGET, go_lines, llvm_lines};
 pub use snapshot::{
     FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
 };
