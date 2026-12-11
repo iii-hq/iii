@@ -549,10 +549,19 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         let failed = |error: &dyn std::fmt::Display| {
             bad(format!("the build files of {}: {error:#}", dir.display()))
         };
-        // Where rustc opens it: the links on the way go into the upload.
+        // Where rustc opens it: the links on the way go into the upload, and
+        // a module folder through a link is uploaded whole (`include_str!`).
         let modules = iii_fx_scan::path_modules_declared(dir, &crate_roots(dir)?);
-        let modules = modules.map_err(|error| failed(&error))?;
-        found.extend(modules.into_iter().map(|(declared, _)| declared));
+        for (declared, _) in modules.map_err(|error| failed(&error))? {
+            let mut on_the_way = BTreeSet::new();
+            let parent = declared.parent().unwrap_or(dir);
+            let real = follow(parent, &mut on_the_way).map_err(|error| failed(&error))?;
+            if !on_the_way.is_empty() {
+                links.extend(on_the_way);
+                folders.push(real);
+            }
+            found.insert(declared);
+        }
     }
     // A target folder through a link (`src -> ../shared-src`): the link, and
     // the folder that it reaches.
@@ -2001,14 +2010,18 @@ mod tests {
         let tree = Tree::new();
         tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
             .write("w/src/main.rs", "mod util;\nfn main() {}\n")
-            .write("ext-util/mod.rs", "mod helper;\n")
+            .write(
+                "ext-util/mod.rs",
+                "mod helper;\nconst DATA: &str = include_str!(\"data.txt\");\n",
+            )
             .write("ext-util/helper.rs", "")
+            .write("ext-util/data.txt", "x")
             .write("junk/big.bin", "x");
         std::os::unix::fs::symlink("../../ext-util", tree.path("w/src/util")).expect("link");
         // No `mod` reads it: left out.
         std::os::unix::fs::symlink("../../junk", tree.path("w/src/junk")).expect("link");
         let built = build_closure(&tree.path("w"), None).expect("closure");
-        for file in ["ext-util/mod.rs", "ext-util/helper.rs"] {
+        for file in ["ext-util/mod.rs", "ext-util/helper.rs", "ext-util/data.txt"] {
             assert!(built.files.contains(&tree.path(file)), "{file}");
         }
         assert!(!built.files.contains(&tree.path("junk/big.bin")));
