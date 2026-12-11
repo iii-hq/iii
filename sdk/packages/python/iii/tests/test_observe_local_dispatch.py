@@ -318,6 +318,54 @@ def test_a_failing_handler_raises_the_invocation_error_the_remote_path_gives(eng
         assert isinstance(raised.value.__cause__, ValueError)
 
 
+def test_a_handler_that_raises_an_invocation_error_keeps_its_code(engine: FakeEngine, connect: Any) -> None:
+    client = connect(engine)
+
+    def missing(data: Any) -> None:
+        raise InvocationError("NOT_FOUND", "no order o-9")
+
+    def traced(data: Any) -> None:
+        raise InvocationError("CONFLICT", "order o-1 is already paid", stacktrace="at orders.pay")
+
+    def crash(data: Any) -> None:
+        raise ValueError("out of stock")
+
+    def status(data: Any) -> None:
+        # a code the engine could not decode
+        raise InvocationError(404, "no order o-9")  # type: ignore[arg-type]
+
+    client.register_function("orders::get", missing)
+    client.register_function("orders::pay", traced)
+    client.register_function("orders::crash", crash)
+    client.register_function("orders::status", status)
+    for fn in ("orders::get", "orders::pay", "orders::crash", "orders::status"):
+        _confirm(client, engine, fn)
+    # the local path: the caller's InvocationError carries the handler's code
+    with pytest.raises(InvocationError) as raised:
+        client.call({"function_id": "orders::get", "payload": {}})
+    assert (raised.value.code, raised.value.message, raised.value.stacktrace) == ("NOT_FOUND", "no order o-9", None)
+    assert raised.value.function_id == "orders::get"
+    # the remote path: the answer's error body carries it, and the error's own stacktrace, if any
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-1", "function_id": "orders::get", "data": {}})
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-2", "function_id": "orders::pay", "data": {}})
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-3", "function_id": "orders::crash", "data": {}})
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-4", "function_id": "orders::status", "data": {}})
+    engine.wait_for(lambda: len(engine.frames_of("invocationresult")) == 4, what="the answers")
+    errors = {f["invocation_id"]: f["error"] for f in engine.frames_of("invocationresult")}
+    # any other error is still invocation_failed, with its own traceback
+    crashed = errors.pop("r-3")
+    assert (crashed["code"], crashed["message"]) == ("invocation_failed", "out of stock")
+    assert "ValueError: out of stock" in crashed["stacktrace"]
+    assert "_TraceContextError" not in crashed["stacktrace"]
+    # a code that is not a string is not kept
+    status_error = errors.pop("r-4")
+    assert (status_error["code"], status_error["message"]) == ("invocation_failed", "404: no order o-9")
+    assert errors == {
+        "r-1": {"code": "NOT_FOUND", "message": "no order o-9"},
+        "r-2": {"code": "CONFLICT", "message": "order o-1 is already paid", "stacktrace": "at orders.pay"},
+    }
+
+
 def test_times_out_like_the_remote_path_and_the_handler_runs_to_its_end(engine: FakeEngine, connect: Any) -> None:
     client = connect(engine)
     events: list[str] = []

@@ -60,7 +60,8 @@ def apply(source: str, patches) -> str:
 #   - a handler or a deliver hook that throws (remote or local call): the
 #     engine's error body, a plain `{ code: 'invocation_failed', message,
 #     stacktrace }` object (Node: an `InvocationError` whose message is
-#     `invocation_failed: <message>`);
+#     `invocation_failed: <message>`, or, for a thrown `InvocationError`, its
+#     own code and message);
 #   - a call that times out (remote or local): an `Error` with the message
 #     `Invocation timeout after <ms>ms: <function_id>` and `code: 'TIMEOUT'`,
 #     `function_id` (Node: an `InvocationError` whose message is
@@ -129,8 +130,22 @@ MODULES = {
             1,
         ),
         (
-            """/** The error a handler's failure becomes, the same on the local and the remote path. */
+            """/**
+ * The error a handler's failure becomes, the same on the local and the remote
+ * path: an {@link InvocationError} (thrown by the handler, or a call it made
+ * that failed, rethrown) keeps its code, message and stacktrace; anything else
+ * is `invocation_failed`. The Go and Rust SDKs do the same. A code that is not
+ * a string is not kept: the engine could not decode the answer.
+ */
 export function handlerErrorBody(error: unknown): ErrorBody {
+  if (error instanceof InvocationError && typeof error.code === 'string') {
+    const prefix = `${error.code}: `
+    return {
+      code: error.code,
+      message: error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message,
+      stacktrace: typeof error.stacktrace === 'string' ? error.stacktrace : undefined,
+    }
+  }
   const isError = error instanceof Error
   return {
     code: 'invocation_failed',
@@ -140,20 +155,12 @@ export function handlerErrorBody(error: unknown): ErrorBody {
 }
 
 /**
- * The error a deliver hook's failure becomes: an {@link ObserveRejection} or
- * an {@link InvocationError} (a call it made that failed, rethrown) keeps its
- * code and message; anything else is a handler failure (`invocation_failed`).
+ * The error a deliver hook's failure becomes: an {@link ObserveRejection}
+ * keeps its code and message; anything else is a handler failure
+ * ({@link handlerErrorBody}).
  */
 export function deliverErrorBody(error: unknown): ErrorBody {
   if (error instanceof ObserveRejection) return { code: error.code, message: error.message }
-  if (error instanceof InvocationError) {
-    const prefix = `${error.code}: `
-    return {
-      code: error.code,
-      message: error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message,
-      stacktrace: error.stacktrace,
-    }
-  }
   return handlerErrorBody(error)
 }
 

@@ -569,7 +569,9 @@ Failure:
 nothing, and on an answer that carries `error`.
 
 `ErrorBody.code` values that appear in `InvocationResult.error` include `invocation_failed` (handler
-threw), `invocation_stopped` (the hosting worker disconnected mid-flight, so the engine cancels the
+threw; a handler that throws (Node, Python) or returns (Go) an `InvocationError`, or a Rust handler
+that returns `Error::Remote` or a stream error, answers with that error's code instead),
+`invocation_stopped` (the hosting worker disconnected mid-flight, so the engine cancels the
 in-flight call and surfaces this code to the caller), `function_not_found`,
 `function_not_invokable`, `TIMEOUT` (client-side timeout), and `FORBIDDEN` (RBAC denial, or a call
 to a private function from a connection that does not host it). A call through an observer can also

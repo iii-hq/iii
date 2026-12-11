@@ -94,7 +94,7 @@ environment instead of the engine's.
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { registerWorker } from "iii-sdk";
+    import { InvocationError, registerWorker } from "iii-sdk";
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
@@ -115,14 +115,15 @@ environment instead of the engine's.
         });
         const text = await res.text();
         if (res.status >= 400) {
-          // Callers see a thrown error as invocation_failed: keep the service's code in the message.
+          // An InvocationError reaches the caller with its code: keep the service's, a string.
           let code = `HTTP ${res.status}`;
           try {
-            code = JSON.parse(text)?.error?.code ?? code;
+            const serviceCode = JSON.parse(text)?.error?.code;
+            if (typeof serviceCode === "string") code = serviceCode;
           } catch {
             // Not a JSON error body.
           }
-          throw new Error(`${code}: math service request failed`);
+          throw new InvocationError({ code, message: "math service request failed" });
         }
         if (res.status >= 200 && res.status < 300) return text ? JSON.parse(text) : null;
         // 1xx or 3xx: a success with no result unless the body is JSON, as the engine did.
@@ -144,7 +145,7 @@ environment instead of the engine's.
     import urllib.error
     import urllib.request
 
-    from iii import InitOptions, register_worker
+    from iii import InitOptions, InvocationError, register_worker
 
     worker = register_worker(
         os.environ["III_URL"],
@@ -180,12 +181,15 @@ environment instead of the engine's.
                     return json.loads(error.read())
                 except ValueError:
                     return None
-            # Callers see a raised error as invocation_failed: keep the service's code in the message.
+            # An InvocationError reaches the caller with its code: keep the service's, a string.
+            code = f"HTTP {error.code}"
             try:
-                code = json.loads(error.read())["error"]["code"]
+                service_code = json.loads(error.read())["error"]["code"]
+                if isinstance(service_code, str):
+                    code = service_code
             except (ValueError, KeyError, TypeError):
-                code = f"HTTP {error.code}"
-            raise RuntimeError(f"{code}: math service request failed") from error
+                pass  # Not a JSON error body.
+            raise InvocationError(code, "math service request failed") from error
         return json.loads(body) if body else None
 
 
@@ -206,9 +210,9 @@ Keep the details the engine handled for you:
 
 - **Errors:** the engine treated a status of 400 or more as a failure and passed the `error.code`
   and `error.message` of a JSON error body to the caller. An error that a handler throws or raises
-  reaches the caller as `invocation_failed` with your message, so the service's code is not kept.
-  The examples put the code in the message. Update callers and observer filters that match on
-  service codes such as `LIMIT_EXCEEDED`.
+  reaches the caller as `invocation_failed` with your message, unless it is an `InvocationError`:
+  that one keeps its code. The examples throw one with the service's code, so callers and observer
+  filters that match on service codes such as `LIMIT_EXCEEDED` keep working.
 - **Redirects:** the engine never followed redirects, and returned a 1xx or 3xx response as a
   success with no result unless its body was JSON. The examples do the same. Following a redirect
   can also send the `Authorization` header to another host, so keep redirects off unless the
