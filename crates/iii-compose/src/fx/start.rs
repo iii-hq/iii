@@ -27,6 +27,7 @@ use super::source::{relative, source_of};
 use super::target::INTERFACE_FILE;
 use crate::config::{ComposeFile, Container, FxStale, WorkerSource};
 use crate::error::ComposeError;
+use crate::sandbox::shell_word;
 
 /// The changed files that a message names; it counts the others.
 const NAMED: usize = 3;
@@ -136,17 +137,21 @@ pub(crate) async fn check(
     let Compared::Stale(reason) = compared else {
         return Ok(());
     };
+    // With its compose file: a daemon with several projects reads `path` against the one named.
+    let command = format!(
+        "iii call fx::check {} {}",
+        shell_word(&format!("file={}", file.path.display())),
+        shell_word(&format!("path={shown_dir}"))
+    );
     match rule {
         FxStale::Refuse => Err(ComposeError::InterfaceStale {
             container: key.to_string(),
             reason,
-            dir: shown_dir,
+            command,
         }),
         FxStale::Warn => {
-            let detail = format!(
-                "{reason}. Its effects can be wrong: `iii call fx::check path={shown_dir}` writes \
-                 it again."
-            );
+            let detail =
+                format!("{reason}. Its effects can be wrong: `{command}` writes it again.");
             match operation {
                 Some(operation) => {
                     operation
@@ -276,13 +281,17 @@ mod tests {
 
     /// `warn` starts the worker with one warning in the operation, else on the daemon's
     /// output; `refuse` fails with `INTERFACE_STALE`; `ignore` and a current file say nothing.
+    /// The command that writes the file again names the compose file, in quotes when it must be:
+    /// a daemon with several projects reads `path` against the file it names.
     #[tokio::test]
     async fn the_rule_of_the_entry_warns_refuses_or_ignores() {
         let root = tempfile::tempdir().unwrap();
-        worker(root.path(), "api", true);
-        worker(root.path(), "fresh", false);
+        let app = root.path().join("my app");
+        std::fs::create_dir(&app).unwrap();
+        worker(&app, "api", true);
+        worker(&app, "fresh", false);
         let file = project(
-            root.path(),
+            &app,
             "  warned: {worker: path://./api}\n  refused: {worker: path://./api, fx: {stale: refuse}}\n  \
              ignored: {worker: path://./api, fx: {stale: ignore}}\n  fresh: {worker: path://./fresh, fx: {stale: refuse}}\n",
         );
@@ -290,14 +299,16 @@ mod tests {
             crate::report::capture_daemon_lines(check(&file, key, &file.containers[key], None))
         };
 
+        let command = format!("iii call fx::check 'file={}' path=api", file.path.display());
+
         let (warned, lines) = run("warned").await;
         assert!(warned.is_ok());
         assert_eq!(
             lines,
-            [
+            [format!(
                 "warning: warned: api/interface.json is older than its source: worker.py changed. \
-              Its effects can be wrong: `iii call fx::check path=api` writes it again."
-            ]
+                 Its effects can be wrong: `{command}` writes it again."
+            )]
         );
 
         let (refused, lines) = run("refused").await;
@@ -305,9 +316,11 @@ mod tests {
         assert_eq!(error.code(), "INTERFACE_STALE");
         assert_eq!(
             error.to_string(),
-            "container 'refused' does not start: api/interface.json is older than its source: \
-             worker.py changed. Its fx.stale is refuse: run `iii call fx::check path=api` to \
-             write the file again, or set fx.stale to warn"
+            format!(
+                "container 'refused' does not start: api/interface.json is older than its \
+                 source: worker.py changed. Its fx.stale is refuse: run `{command}` to write the \
+                 file again, or set fx.stale to warn"
+            )
         );
         assert!(lines.is_empty(), "{lines:?}");
 

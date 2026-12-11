@@ -188,13 +188,14 @@ pub enum ComposeError {
     /// iii fx: the `interface.json` of a `path://` worker is older than its source, or the
     /// compare cannot run, and its `fx.stale` is `refuse`.
     #[error(
-        "container '{container}' does not start: {reason}. Its fx.stale is refuse: run `iii call \
-         fx::check path={dir}` to write the file again, or set fx.stale to warn"
+        "container '{container}' does not start: {reason}. Its fx.stale is refuse: run `{command}` \
+         to write the file again, or set fx.stale to warn"
     )]
     InterfaceStale {
         container: String,
         reason: String,
-        dir: String,
+        /// The `iii call fx::check` that writes the file again.
+        command: String,
     },
 
     #[error(
