@@ -200,8 +200,93 @@ fn muted_from(value: Option<&str>) -> Vec<String> {
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(str::to_string)
+        .map(decode_mute_name)
         .collect()
+}
+
+/// The [`MUTE_STDOUT_ENV`] value naming `containers`. `%` and `,` inside a
+/// name are escaped as `%25` and `%2C`, so a name holding a comma stays one
+/// entry; plain names are written as-is.
+pub fn encode_mute_list<S: AsRef<str>>(containers: &[S]) -> String {
+    containers
+        .iter()
+        .map(|name| name.as_ref().replace('%', "%25").replace(',', "%2C"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_mute_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(index) = rest.find('%') {
+        out.push_str(&rest[..index]);
+        let escape = &rest[index..];
+        if let Some(after) = escape
+            .strip_prefix("%2C")
+            .or_else(|| escape.strip_prefix("%2c"))
+        {
+            out.push(',');
+            rest = after;
+        } else if let Some(after) = escape.strip_prefix("%25") {
+            out.push('%');
+            rest = after;
+        } else {
+            out.push('%');
+            rest = &escape[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Decides, per logical stdout line, whether it carries [`STDOUT_TAG`]. A line
+/// longer than the log's chunk limit reaches it in several pieces: only the
+/// first piece of a line can start with the tag, and a tagged line is
+/// surfaced whole (up to [`MAX_LINE_BYTES`]) once its newline arrives.
+struct StdoutSurfacer {
+    namespace: Arc<str>,
+    container: String,
+    at_line_start: bool,
+    pending: Option<Vec<u8>>,
+}
+
+impl StdoutSurfacer {
+    fn new(namespace: Arc<str>, container: &str) -> Self {
+        Self {
+            namespace,
+            container: container.to_string(),
+            at_line_start: true,
+            pending: None,
+        }
+    }
+
+    /// One piece of the current logical line and print it when it closes a
+    /// tagged line.
+    fn feed(&mut self, bytes: &[u8], ends_line: bool) {
+        if let Some(line) = self.piece(bytes, ends_line) {
+            surface_stdout(&self.namespace, &self.container, &line);
+        }
+    }
+
+    /// One piece of the current logical line; `ends_line` when it closes it.
+    /// Returns the whole tagged line (bounded) once it is closed.
+    fn piece(&mut self, bytes: &[u8], ends_line: bool) -> Option<Vec<u8>> {
+        if self.at_line_start {
+            self.at_line_start = false;
+            if bytes.starts_with(STDOUT_TAG) {
+                self.pending = Some(Vec::new());
+            }
+        }
+        if let Some(pending) = &mut self.pending {
+            let room = MAX_LINE_BYTES.saturating_sub(pending.len());
+            pending.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        }
+        if ends_line {
+            self.at_line_start = true;
+            return self.pending.take();
+        }
+        None
+    }
 }
 
 /// Print a tagged line on the CLI. The console lock keeps it from interleaving
@@ -469,6 +554,7 @@ async fn pump_stream(
     let mut sanitizer = TerminalSanitizer::default();
     let mut read_buffer = vec![0_u8; 8 * 1024];
     let mut line = Vec::new();
+    let mut surfacer = surface.map(|namespace| StdoutSurfacer::new(namespace, &container));
 
     while let Ok(count) = reader.read(&mut read_buffer).await {
         if count == 0 {
@@ -486,6 +572,9 @@ async fn pump_stream(
             while line.len() >= MAX_LINE_BYTES {
                 let rest = line.split_off(MAX_LINE_BYTES);
                 let chunk = std::mem::replace(&mut line, rest);
+                if let Some(surfacer) = &mut surfacer {
+                    surfacer.feed(&chunk, false);
+                }
                 if send_line(&sender, &container, stream, chunk).await.is_err() {
                     return;
                 }
@@ -493,8 +582,8 @@ async fn pump_stream(
 
             if newline.is_some() {
                 let complete = std::mem::take(&mut line);
-                if let Some(namespace) = &surface {
-                    surface_stdout(namespace, &container, &complete);
+                if let Some(surfacer) = &mut surfacer {
+                    surfacer.feed(&complete, true);
                 }
                 if send_line(&sender, &container, stream, complete)
                     .await
@@ -507,8 +596,8 @@ async fn pump_stream(
     }
 
     if !line.is_empty() {
-        if let Some(namespace) = &surface {
-            surface_stdout(namespace, &container, &line);
+        if let Some(surfacer) = &mut surfacer {
+            surfacer.feed(&line, true);
         }
         let _ = send_line(&sender, &container, stream, line).await;
     }
@@ -1177,7 +1266,39 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod stdout_tag_tests {
-    use super::{muted_from, tagged_stdout};
+    use super::{MAX_LINE_BYTES, StdoutSurfacer, encode_mute_list, muted_from, tagged_stdout};
+
+    #[test]
+    fn a_tag_after_a_chunk_split_is_mid_line_and_not_surfaced() {
+        let mut surfacer = StdoutSurfacer::new("ns".into(), "w");
+        let filler = vec![b'x'; MAX_LINE_BYTES];
+        assert_eq!(surfacer.piece(&filler, false), None);
+        assert_eq!(surfacer.piece(b"[stdout] hello\n", true), None);
+        // The next line starts fresh.
+        assert_eq!(
+            surfacer.piece(b"[stdout] next\n", true),
+            Some(b"[stdout] next\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_tagged_line_longer_than_a_chunk_is_surfaced_once_bounded() {
+        let mut surfacer = StdoutSurfacer::new("ns".into(), "w");
+        let mut first = b"[stdout] ".to_vec();
+        first.resize(MAX_LINE_BYTES, b'a');
+        assert_eq!(surfacer.piece(&first, false), None);
+        let line = surfacer.piece(b"tail\n", true).unwrap();
+        assert!(line.starts_with(b"[stdout] "));
+        assert_eq!(line.len(), MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn mute_names_holding_commas_round_trip() {
+        let encoded = encode_mute_list(&["ade,web", "50%", "plain"]);
+        assert_eq!(encoded, "ade%2Cweb,50%25,plain");
+        assert_eq!(muted_from(Some(&encoded)), vec!["ade,web", "50%", "plain"]);
+        assert_eq!(muted_from(Some("ade,web")), vec!["ade", "web"]);
+    }
 
     #[test]
     fn the_mute_list_is_comma_separated_container_names() {

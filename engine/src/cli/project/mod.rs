@@ -429,7 +429,7 @@ async fn run_tour(dir: &Path) -> i32 {
         // `[stdout]` URL line off the terminal.
         .env(
             iii_compose::logs::MUTE_STDOUT_ENV,
-            ade_containers(&dir.join("worker-compose.yaml")).join(","),
+            iii_compose::logs::encode_mute_list(&ade_containers(&dir.join("worker-compose.yaml"))),
         )
         .current_dir(dir)
         .status()

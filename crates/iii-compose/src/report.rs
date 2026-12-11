@@ -1626,16 +1626,36 @@ pub fn line(text: &str) {
     let _ = stderr.flush();
 }
 
-/// One line on stdout, serialized with the console's own writes so it does
-/// not interleave with the startup renderer.
+/// One line on stdout, serialized with the console's own writes. When stdout
+/// shares the terminal with the live panel on stderr, the panel is cleared
+/// first and redrawn below the line, so its cursor bookkeeping stays right;
+/// redirected stdout gets the plain line and the panel is left alone.
 pub fn stdout_line(text: &str) {
     let console = console();
-    let _state = console
+    let mut state = console
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{text}");
-    let _ = stdout.flush();
+    let size = terminal_size();
+    let shares_terminal = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    if shares_terminal {
+        state.observe_size(size);
+        let mut cleared = String::new();
+        state.clear_block(&mut cleared);
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(stderr, "{cleared}");
+        let _ = stderr.flush();
+    }
+    {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{text}");
+        let _ = stdout.flush();
+    }
+    if shares_terminal {
+        let out = state.render(size);
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(stderr, "{out}");
+        let _ = stderr.flush();
+    }
 }
 
 /// Turns the frame for the whole block. One task, not one per container: the
