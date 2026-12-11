@@ -863,6 +863,32 @@ newer events. Each event has `kind`, `at_ms` (host time, milliseconds since the 
 The adapter keeps a bounded number of events per sandbox. The reply's `dropped` counts the events
 after `after` that it did not keep; a check that must see every event fails when it is not 0.
 
+## Boundaries
+
+A sandbox runs in a boundary that the adapter makes: `vm`, a microVM, or `jail`, Linux namespaces on
+the host's kernel. `sandbox::adapter::info` lists in `info.boundaries` the boundaries that the
+adapter makes on this host now, its default first. `sandbox::create` takes `boundary` to pick one,
+and its reply and each row of `sandbox::list` name it (contract 1.7).
+
+```bash
+# the boundaries of this host, the default first, such as ["vm","jail"]
+iii call sandbox::adapter::info | jq -c .info.boundaries
+
+SB=$(iii call sandbox::create image=python boundary=jail | jq -r .sandbox_id)
+iii call sandbox::list | jq -c '.sandboxes[] | {sandbox_id, boundary}'
+iii call sandbox::stop sandbox_id=$SB
+```
+
+- **The default.** A create without `boundary` gets the first item of `boundaries`.
+- **A boundary not made here.** A `boundary` that is not in the list gets [S305](#S305). The message
+  names the boundaries that the adapter makes. An empty list means that the host can make none.
+- **What a jail serves.** `exec`, `fs::read`, `fs::write`, `stop`, `network::set`, and
+  `network::events`, with the network policy and the events of a VM. Another `fs::*` function in a
+  jail may answer [S219](#S219). `sandbox::run` takes no `boundary`: it gets the default.
+- **An older adapter.** An adapter before contract 1.7 sends no `boundaries`, makes VMs only, and
+  ignores `boundary`, and its replies have no `boundary`. Read a missing `boundary` as `vm`, and
+  check `info.contract` before you ask for a jail.
+
 ## VM workers
 
 A Compose container runs in a VM when its compose file says so:
@@ -1294,6 +1320,8 @@ and every adapter returns the rest.
   sandbox.adapter in its engine config
 - <a id="S304"></a>**S304** (platform): OperationUnsupported: the adapter does not implement this
   operation
+- <a id="S305"></a>**S305** (platform): BoundaryUnavailable: sandbox::create asked for a boundary
+  that the adapter does not make on this host; the message names the ones it makes
 - <a id="S400"></a>**S400** (config): resource limit exceeded (cpu/memory/concurrency cap)
 - <a id="S501"></a>**S501** (validation): SourceRejected: bad manifest, host_path outside the
   allowed roots, an invalid binary executable, or a binary source outside a build (worker::prepare,

@@ -140,8 +140,9 @@ Boot a microVM and return a `sandbox_id`. Recommended `timeoutMs`: `300_000` (co
 | `network` | boolean | `false` | Enable guest networking. Relayed network payload then counts as liveness for the idle reaper — a sandbox serving traffic is not "idle". |
 | `idle_timeout_secs` | number | `default_idle_timeout_secs` | Override the per-sandbox idle reaper. |
 | `env` | string[] | `[]` | `K=V` entries injected into the guest. |
+| `boundary` | string | the adapter's default | `vm` or `jail`: one of the `boundaries` that `adapter::info` lists, the default first. One the adapter does not make on this host returns `S305`. Contract 1.7; an older adapter ignores it and makes a VM. |
 
-Returns: `{ sandbox_id, image }`.
+Returns: `{ sandbox_id, image, boundary }`. An adapter before contract 1.7 sends no `boundary`: a VM.
 
 #### `sandbox::exec`
 
@@ -161,7 +162,7 @@ Returns: `{ stdout, stderr, exit_code, timed_out, duration_ms, success, stdout_t
 
 #### `sandbox::list`
 
-Enumerate active sandboxes. Empty payload (`{}`). Returns `{ sandboxes: [{ sandbox_id, name, image, age_secs, exec_in_progress, exec_in_flight, exec_slots_free, stopped }] }`. Use `exec_slots_free` for admission, not `exec_in_progress`.
+Enumerate active sandboxes. Empty payload (`{}`). Returns `{ sandboxes: [{ sandbox_id, name, image, age_secs, exec_in_progress, exec_in_flight, exec_slots_free, stopped, boundary }] }`; `boundary` is absent from an adapter before contract 1.7. Use `exec_slots_free` for admission, not `exec_in_progress`.
 
 #### `sandbox::stop`
 

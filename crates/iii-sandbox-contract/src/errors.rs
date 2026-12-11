@@ -35,6 +35,9 @@ pub enum SandboxErrorCode {
     S302,
     S303,
     S304,
+    /// BoundaryUnavailable: `sandbox::create` asked for a `boundary` that the adapter does not
+    /// make on this host; the message names the ones it makes. Since contract 1.7.
+    S305,
     S400,
     S501,
     S502,
@@ -78,6 +81,7 @@ impl SandboxErrorCode {
             Self::S302 => "S302",
             Self::S303 => "S303",
             Self::S304 => "S304",
+            Self::S305 => "S305",
             Self::S400 => "S400",
             Self::S501 => "S501",
             Self::S502 => "S502",
@@ -117,7 +121,7 @@ impl SandboxErrorCode {
             | Self::S216
             | Self::S217
             | Self::S219 => "filesystem",
-            Self::S300 | Self::S304 => "platform",
+            Self::S300 | Self::S304 | Self::S305 => "platform",
         }
     }
 

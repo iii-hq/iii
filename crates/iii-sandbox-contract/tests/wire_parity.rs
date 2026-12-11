@@ -1,12 +1,13 @@
 use iii_sandbox_contract::{
-    AdapterInfo, AdapterInfoRequest, BaseImageRef, CONTRACT_MAJOR, CONTRACT_MINOR,
-    CatalogListRequest, ChannelDirection, ContractVersion, DOCS_BASE, EnvShape, ExecRequest,
-    ExecResponse, FEATURE_BINARY, FEATURE_BUILD, FEATURE_LOGS_FROM_END, FEATURE_MOUNTS,
-    FEATURE_NETWORK_POLICY, FEATURE_PRUNE, FEATURE_SCOPED_AUTH, FlowAction, FlowPeer, GrepRequest,
-    ListRequest, LogRecord, LogStream, MkdirRequest, NetworkEvent, NetworkEventsRequest,
-    NetworkEventsResponse, NetworkMode, NetworkPolicy, NetworkSetRequest, NetworkSetResponse,
-    OPERATIONS, ReadResponse, RouterInfo, RunResponse, SandboxErrorCode, SedRequest, State,
-    StopRequest, StreamChannelRef, WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse,
+    AdapterInfo, AdapterInfoRequest, BOUNDARY_JAIL, BOUNDARY_VM, BaseImageRef, CONTRACT_MAJOR,
+    CONTRACT_MINOR, CatalogListRequest, ChannelDirection, ContractVersion, CreateRequest,
+    CreateResponse, DOCS_BASE, EnvShape, ExecRequest, ExecResponse, FEATURE_BINARY, FEATURE_BUILD,
+    FEATURE_LOGS_FROM_END, FEATURE_MOUNTS, FEATURE_NETWORK_POLICY, FEATURE_PRUNE,
+    FEATURE_SCOPED_AUTH, FlowAction, FlowPeer, GrepRequest, ListRequest, ListResponse, LogRecord,
+    LogStream, MkdirRequest, NetworkEvent, NetworkEventsRequest, NetworkEventsResponse,
+    NetworkMode, NetworkPolicy, NetworkSetRequest, NetworkSetResponse, OPERATIONS, ReadResponse,
+    RouterInfo, RunResponse, SandboxErrorCode, SandboxSummary, SedRequest, State, StopRequest,
+    StreamChannelRef, WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse,
     WorkerDestroyRequest, WorkerDestroyResponse, WorkerLogsRequest, WorkerLogsResponse,
     WorkerMount, WorkerPrepareRequest, WorkerPrepareResponse, WorkerSource, WorkerStartRequest,
     WorkerStartResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest, WriteContent,
@@ -43,15 +44,15 @@ fn fixture() -> Fixture {
 fn enforce_exhaustive(c: SandboxErrorCode) -> SandboxErrorCode {
     match c {
         S001 | S002 | S003 | S004 | S100 | S101 | S102 | S200 | S210 | S211 | S212 | S213
-        | S214 | S215 | S216 | S217 | S218 | S219 | S300 | S301 | S302 | S303 | S304 | S400
-        | S501 | S502 | S503 | S504 | S505 | S506 | S507 | S508 | S509 => c,
+        | S214 | S215 | S216 | S217 | S218 | S219 | S300 | S301 | S302 | S303 | S304 | S305
+        | S400 | S501 | S502 | S503 | S504 | S505 | S506 | S507 | S508 | S509 => c,
     }
 }
 
-const ALL: [SandboxErrorCode; 33] = [
+const ALL: [SandboxErrorCode; 34] = [
     S001, S002, S003, S004, S100, S101, S102, S200, S210, S211, S212, S213, S214, S215, S216, S217,
-    S218, S219, S300, S301, S302, S303, S304, S400, S501, S502, S503, S504, S505, S506, S507, S508,
-    S509,
+    S218, S219, S300, S301, S302, S303, S304, S305, S400, S501, S502, S503, S504, S505, S506, S507,
+    S508, S509,
 ];
 
 #[test]
@@ -100,6 +101,15 @@ fn build_codes_have_their_categories() {
         assert_eq!(p["retryable"], false, "{}", code.as_str());
         assert_eq!(code_of(&p.to_string()), Some(code));
     }
+}
+
+/// S305 is the adapter's answer to a `boundary` it does not offer on its host. Since contract 1.7.
+#[test]
+fn the_boundary_code_is_a_platform_error() {
+    let p = error_payload(S305, "no jail on this host; it offers: vm", None, None);
+    assert_eq!(p["type"], "platform");
+    assert_eq!(p["retryable"], false);
+    assert_eq!(code_of(&p.to_string()), Some(S305));
 }
 
 #[test]
@@ -382,7 +392,7 @@ fn router_info_unbound_json() {
     };
     assert_eq!(
         to_value(unbound).unwrap(),
-        json!({"adapter": null, "namespace": null, "contract": {"major": 1, "minor": 6}, "info": null})
+        json!({"adapter": null, "namespace": null, "contract": {"major": 1, "minor": 7}, "info": null})
     );
 }
 
@@ -391,8 +401,8 @@ fn wire_examples() -> BTreeMap<String, Value> {
 }
 
 #[test]
-fn contract_1_6_announces_its_features() {
-    assert_eq!((CONTRACT_MAJOR, CONTRACT_MINOR), (1, 6));
+fn contract_1_7_announces_its_features() {
+    assert_eq!((CONTRACT_MAJOR, CONTRACT_MINOR), (1, 7));
     assert_eq!(FEATURE_BUILD, "worker.build");
     assert_eq!(FEATURE_BINARY, "worker.binary");
     assert_eq!(FEATURE_PRUNE, "worker.prune");
@@ -415,6 +425,95 @@ fn contract_1_6_announces_its_features() {
     assert!(info.supports(FEATURE_PRUNE));
     assert!(info.supports(FEATURE_NETWORK_POLICY));
     assert!(info.supports(FEATURE_MOUNTS));
+    assert_eq!(
+        info.boundaries.as_deref(),
+        Some(&["vm".into(), "jail".into()][..])
+    );
+}
+
+/// A 1.7 adapter lists the boundaries it can make on its host, its default first.
+#[test]
+fn an_adapter_lists_its_boundaries() {
+    assert_eq!((BOUNDARY_VM, BOUNDARY_JAIL), ("vm", "jail"));
+    let info = |boundaries: Value| -> AdapterInfo {
+        from_value(json!({
+            "adapter": "sandbox-libkrun",
+            "adapter_version": "0.5.4",
+            "contract": {"major": 1, "minor": 7},
+            "boundaries": boundaries
+        }))
+        .unwrap()
+    };
+
+    let both = info(json!(["vm", "jail"]));
+    assert!(both.offers(BOUNDARY_VM) && both.offers(BOUNDARY_JAIL));
+    assert_eq!(both.default_boundary(), Some(BOUNDARY_VM));
+
+    // A Linux host without KVM, after the root step of the jail.
+    let jail = info(json!(["jail"]));
+    assert!(!jail.offers(BOUNDARY_VM) && jail.offers(BOUNDARY_JAIL));
+    assert_eq!(jail.default_boundary(), Some(BOUNDARY_JAIL));
+
+    // Nothing usable here: an empty list is not the 1.6 "absent".
+    let none = info(json!([]));
+    assert!(!none.offers(BOUNDARY_VM) && !none.offers(BOUNDARY_JAIL));
+    assert_eq!(none.default_boundary(), None);
+    assert_eq!(to_value(&none).unwrap()["boundaries"], json!([]));
+
+    assert!(!both.offers("container"));
+}
+
+/// A 1.6 adapter sends no `boundaries`: it makes VMs only, and its info serializes again unchanged.
+#[test]
+fn boundaries_read_as_a_vm_from_a_1_6_peer() {
+    let examples = wire_examples();
+    let info_1_6 = &examples["AdapterInfo@1.6"];
+    let info: AdapterInfo = from_value(info_1_6.clone()).unwrap();
+    assert!(info.boundaries.is_none());
+    assert!(info.offers(BOUNDARY_VM));
+    assert!(!info.offers(BOUNDARY_JAIL));
+    assert_eq!(info.default_boundary(), Some(BOUNDARY_VM));
+    assert_eq!(&to_value(&info).unwrap(), info_1_6);
+}
+
+/// `sandbox::create` takes an optional `boundary`; the reply and `sandbox::list` name it. A 1.6
+/// peer sends none of them, and its shapes serialize again unchanged.
+#[test]
+fn create_and_list_name_the_boundary() {
+    let request: CreateRequest = from_value(json!({"image": "node"})).unwrap();
+    assert!(request.boundary.is_none());
+    assert!(to_value(&request).unwrap().get("boundary").is_none());
+    let request: CreateRequest =
+        from_value(json!({"image": "node", "network": true, "boundary": "jail"})).unwrap();
+    assert_eq!(request.boundary.as_deref(), Some(BOUNDARY_JAIL));
+    assert_eq!(to_value(&request).unwrap()["boundary"], "jail");
+
+    let old = json!({"sandbox_id": "sb-1", "image": "node"});
+    let reply: CreateResponse = from_value(old.clone()).unwrap();
+    assert!(reply.boundary.is_none());
+    assert_eq!(to_value(&reply).unwrap(), old);
+    let new = json!({"sandbox_id": "sb-1", "image": "node", "boundary": "jail"});
+    let reply: CreateResponse = from_value(new.clone()).unwrap();
+    assert_eq!(reply.boundary.as_deref(), Some(BOUNDARY_JAIL));
+    assert_eq!(to_value(&reply).unwrap(), new);
+
+    let row = |boundary: Option<&str>| {
+        let mut row = json!({
+            "sandbox_id": "sb-1", "name": null, "image": "node", "age_secs": 3,
+            "exec_in_progress": false, "exec_in_flight": 0, "exec_slots_free": 4, "stopped": false
+        });
+        if let Some(boundary) = boundary {
+            row["boundary"] = json!(boundary);
+        }
+        row
+    };
+    for (sent, read) in [(row(None), None), (row(Some("vm")), Some(BOUNDARY_VM))] {
+        let list = json!({"sandboxes": [sent]});
+        let parsed: ListResponse = from_value(list.clone()).unwrap();
+        let summary: &SandboxSummary = &parsed.sandboxes[0];
+        assert_eq!(summary.boundary.as_deref(), read);
+        assert_eq!(to_value(&parsed).unwrap(), list);
+    }
 }
 
 /// A 1.5 peer sends no `mounts`: a 1.5 request reads as no mounts and serializes again unchanged,
