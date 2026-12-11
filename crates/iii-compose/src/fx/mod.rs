@@ -28,6 +28,7 @@
 //! live    the live Driver: the build, the stack and a VM for each worker
 //! report  the progress rows and the end report of the demo
 //! generate `fx::generate`: the typed client library, from the interfaces
+//! trust   who compose trusts: the ceiling of the grade of each worker it starts (`III_FX`)
 //! ```
 //!
 //! The function: the request, the folder of the worker (D5), one check of a
@@ -50,6 +51,7 @@ pub mod run;
 pub mod source;
 pub mod stack;
 pub mod target;
+pub mod trust;
 pub mod vm;
 
 use std::collections::HashSet;

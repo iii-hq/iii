@@ -747,6 +747,7 @@ impl Registry {
             // iii cloud reads `DEFAULT_REGISTRY` as its own registry (another one is never asked
             // about nor named in the token that downloads a team's private workers).
             registry: iii_registry::DEFAULT_REGISTRY.to_string(),
+            author: self.author(node),
             version: version.to_string(),
             kind: "bundle".to_string(),
             artifacts: std::iter::once((
@@ -759,6 +760,23 @@ impl Registry {
             .collect(),
             default_config: None,
         })
+    }
+
+    /// iii fx: the author of a `/resolve` graph node, which compose's trust rule reads from the
+    /// lock. Kept only when the registry that answered is the default one: [`Self::resolve`]
+    /// locks the default registry whatever `base` is, and another registry can name any author.
+    fn author(&self, node: &Value) -> Option<String> {
+        let default = iii_registry::credentials::RegistryOrigin::default_registry();
+        url::Url::parse(&self.base)
+            .ok()
+            .and_then(|base| iii_registry::credentials::RegistryOrigin::of(&base))
+            .filter(|origin| *origin == default)
+            .and_then(|_| {
+                iii_compose::fx::trust::lock_author(
+                    iii_registry::DEFAULT_REGISTRY,
+                    node["author"]["handle"].as_str(),
+                )
+            })
     }
 
     /// Publishes `bundle` as the private worker `name@version`. `false` when that version was
@@ -1877,7 +1895,8 @@ mod tests {
             .and(header("X-API-Key", "wk_1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"graph": [{
                 "name": "@acme/orders", "version": "1.4.1", "type": "bundle",
-                "archive_url": "https://cdn/orders.tar.gz", "sha256": "AB".repeat(32)
+                "archive_url": "https://cdn/orders.tar.gz", "sha256": "AB".repeat(32),
+                "author": {"handle": "iii", "verified": true}
             }]})))
             .mount(&server)
             .await;
@@ -1893,5 +1912,44 @@ mod tests {
         let artifact = resolved.artifacts.values().next().unwrap();
         assert_eq!(artifact.sha256, "ab".repeat(32));
         assert_eq!(artifact.url, "https://cdn/orders.tar.gz");
+        // iii fx: this registry is not the default one, so its word on the author is not kept.
+        assert_eq!(resolved.author, None);
+    }
+
+    /// iii fx: the lock keeps the author of an answer of the default registry only, whatever
+    /// `III_REGISTRY_URL` names, so a custom registry cannot make a worker `iii`'s.
+    #[test]
+    fn the_author_counts_only_from_the_default_registry() {
+        let node = json!({"author": {"handle": "iii", "verified": true}});
+        for base in [
+            iii_registry::DEFAULT_REGISTRY,
+            "https://api.workers.iii.dev/",
+            "https://API.workers.iii.dev:443",
+        ] {
+            assert_eq!(
+                Registry::new(base, "wk_1".into()).author(&node).as_deref(),
+                Some("iii"),
+                "{base}"
+            );
+        }
+        for base in [
+            "https://registry.example.test",
+            "http://api.workers.iii.dev",
+            "https://api.workers.iii.dev:8443",
+            "https://api.workers.iii.dev.example.test",
+            "http://127.0.0.1:49200",
+        ] {
+            assert_eq!(
+                Registry::new(base, "wk_1".into()).author(&node),
+                None,
+                "{base}"
+            );
+        }
+        let registry = Registry::new(iii_registry::DEFAULT_REGISTRY, "wk_1".into());
+        assert_eq!(registry.author(&json!({"author": null})), None);
+        assert_eq!(
+            registry.author(&json!({"author": {"handle": "Acme"}})),
+            None
+        );
     }
 }

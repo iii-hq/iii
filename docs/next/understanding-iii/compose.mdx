@@ -421,8 +421,8 @@ you set are kept. The container gets its first build when it starts.
 ## The package lock
 
 The compose file keeps the requested selector. The lock keeps the resolved dependency graph,
-versions, package types, artifact URLs, SHA-256 digests, and default configuration returned by the
-registry.
+versions, package types, artifact URLs, SHA-256 digests, default configuration, and author returned
+by the registry.
 
 ```text
 worker-compose.yaml: next
@@ -462,6 +462,31 @@ instead of the host's build. See [Binary packages in a VM](../reference/vm-worke
 
 `compose::validate` reads the lock to know which packages are bundles, so its warning about
 containers the next `up` rewrites does not name a package the lock does not record yet.
+
+### The author of a package
+
+For a package of the default registry, the lock also records its author: the handle of the
+organization that owns the worker, as the registry's `/resolve` names it. The author is the
+registry's word, received over HTTPS. The registry knows it because only that organization's key
+can publish a version of the worker. Compose keeps the author in the lock so that a start needs no
+network.
+
+The author is what the trust rule of iii fx reads. A worker by `iii`, or by an author that
+`fx.trust.authors` lists, keeps the grade of its `interface.json`. Another worker can claim no more
+than `self-declared`. A `path://` worker is the project's own code, so it is trusted with no author.
+
+Compose never records an author for another registry. Another registry can name any author, and
+the name `iii` from it proves nothing. So a package from another registry is `self-declared`,
+whatever the file lists.
+
+A lock written before iii fx has no author. It still reads, and `--frozen` still starts from it,
+because a missing author is not a changed package. Those workers start at `self-declared`, with a
+warning, until `compose::update` records the author. A worker whose organization is gone has no
+author either.
+
+The lock is a text file, so a hand edit can write any author. That edit has the same power as an
+edit of `fx.trust.authors`: review both in the same way. A worker that replaces its SDK can also
+send any ceiling to the engine.
 
 ## How iii compose build prepares packages
 

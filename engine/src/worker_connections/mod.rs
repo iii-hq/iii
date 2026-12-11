@@ -208,6 +208,20 @@ impl WorkerConnectionRegistry {
         }
     }
 
+    /// Records the `fx` that `worker_id` sent on `engine::workers::register`.
+    pub fn set_worker_fx(&self, worker_id: &Uuid, fx: crate::fx::WorkerFx) {
+        if let Some(mut worker) = self.workers.get_mut(worker_id) {
+            worker.fx = Some(fx);
+        }
+    }
+
+    /// The ceiling of `worker_id` (iii fx), when it sent one.
+    pub fn fx_ceiling(&self, worker_id: &Uuid) -> Option<crate::fx::Grade> {
+        self.workers
+            .get(worker_id)
+            .and_then(|worker| worker.fx.map(|fx| fx.ceiling))
+    }
+
     /// Records the protocol features `worker_id` declared on
     /// `engine::workers::register`. Every clone of the connection sees them.
     /// Returns whether the declaration was kept ([`WorkerFeatures::set`]).
@@ -385,6 +399,9 @@ pub struct WorkerConnection {
     pub telemetry: Option<WorkerConnectionTelemetryMeta>,
     pub pid: Option<u32>,
     pub isolation: Option<String>,
+    /// iii fx: the `fx` sent on `engine::workers::register`. Its ceiling caps
+    /// the grade of each function of the worker. `None`: no ceiling.
+    pub fx: Option<crate::fx::WorkerFx>,
     /// Namespace this connection registered with, reported via
     /// `engine::workers::register`. `None` means the worker sent no namespace
     /// and is treated as [`DEFAULT_NAMESPACE`] — read it through
@@ -491,6 +508,7 @@ impl WorkerConnection {
             telemetry: None,
             pid: None,
             isolation: None,
+            fx: None,
             namespace: None,
             handshake_namespace: None,
             receive_message_limit: Arc::new(AtomicUsize::new(
@@ -534,6 +552,7 @@ impl WorkerConnection {
             telemetry: None,
             pid: None,
             isolation: None,
+            fx: None,
             namespace: None,
             handshake_namespace: None,
             session: Some(Arc::new(session)),
