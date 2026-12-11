@@ -105,9 +105,16 @@
 //! - A source file that changes on disk after the worker loaded it is mapped
 //!   on its text on disk, not on the text that ran: the V8 and coverage.py
 //!   summaries read the file when they run.
-//! - A tool (`go tool covdata`, `llvm-profdata`) that exits with an error
-//!   because it cannot write its output (a full disk) is taken as a
-//!   rejection: the data is left out with a note, not read again.
+//! - A tool that exits with an error because it cannot write its output (a
+//!   full disk) is taken as a rejection where it admits data: `go tool
+//!   covdata` on the host, and `llvm-profdata` on each raw profile alone in
+//!   the VM. That data is left out with a note, not read again. A failure of
+//!   the LLVM merge of the good raw profiles of a snapshot, of their merge
+//!   with the total, or of an export fails that snapshot only: its raw
+//!   profiles stay in its stage folder, and the next snapshot takes them
+//!   again.
+//! - The host decodes at most [`LLVM_ARCHIVE_BUDGET`] bytes of an LLVM
+//!   archive. One that is longer is left out with a note.
 //!
 //! The worker's code does not change: the preloads and the build additions are
 //! files of this crate (`shims/`). They started as the strings of the Python
@@ -124,7 +131,7 @@ pub mod shims;
 use serde::{Deserialize, Serialize};
 
 pub use build::{BuildAdditions, BuildFile, GoBuild, RustBuild, build_additions};
-pub use host::{GoTotals, HostCoverage, go_lines, llvm_lines};
+pub use host::{GoTotals, HostCoverage, LLVM_ARCHIVE_BUDGET, go_lines, llvm_lines};
 pub use snapshot::{
     FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
 };

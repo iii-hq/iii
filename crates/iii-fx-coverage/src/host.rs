@@ -9,11 +9,13 @@
 //! the VM; Rust gives the `llvm-cov export` of its VM; Go gives its raw data,
 //! read on the host with `go tool covdata`.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -24,6 +26,11 @@ use crate::{Archive, Tool};
 
 /// The Go counters since the start: `(file, span)` to the sum of its counts.
 pub type GoTotals = BTreeMap<(String, String), u64>;
+
+/// The most bytes that the host decodes from one LLVM archive: the VM is not
+/// trusted. An archive of the `state` worker decodes to 860 KB (two exports
+/// of 424 KB); this is about 78 times that.
+pub const LLVM_ARCHIVE_BUDGET: u64 = 64 * 1024 * 1024;
 
 /// Takes the archives of the snapshots of one worker, in order, and gives one
 /// [`Snapshot`] for each good snapshot (`HostCoverage` of validate.py, for
@@ -48,6 +55,8 @@ pub struct HostCoverage {
     /// LLVM: the exports since the last good snapshot, as one: the counts of
     /// each line of their `last`, and the newest total.
     exports: Option<(Lines, Lines)>,
+    /// LLVM: the decoded bytes of one archive, at most.
+    budget: u64,
     /// V8, coverage.py: the summaries since the last good snapshot, as one:
     /// each line of their `last`, and the newest total.
     summaries: Option<Snapshot>,
@@ -95,6 +104,7 @@ impl HostCoverage {
             go_totals: GoTotals::new(),
             pending: Vec::new(),
             exports: None,
+            budget: LLVM_ARCHIVE_BUDGET,
             summaries: None,
             note: None,
         })
@@ -246,24 +256,18 @@ impl HostCoverage {
         bytes: &[u8],
         notes: &mut Vec<String>,
     ) -> Result<(), Failure> {
-        let files = read_files(bytes).map_err(|error| {
-            Failure::Rejected(format!("archive {seq}: its tar.gz does not read: {error}"))
-        })?;
-        let text = |name: &str| {
-            files
-                .get(name)
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-        };
+        let read = read_exports(bytes, self.budget, &self.folder)
+            .map_err(|error| Failure::Rejected(format!("archive {seq}: {error}")))?;
         let before = notes.len();
-        let vm_notes = text("notes").unwrap_or_default();
-        for line in vm_notes
+        for line in read
+            .notes
             .lines()
             .map(py_strip)
             .filter(|line| !line.is_empty())
         {
             notes.push(format!("archive {seq}: {line}"));
         }
-        let Some(last) = text("last.json") else {
+        let Some(last) = read.last else {
             if notes.len() == before {
                 return Err(Failure::Rejected(format!(
                     "archive {seq} has no raw profile"
@@ -272,14 +276,9 @@ impl HostCoverage {
             // Each raw profile of it was rejected: its notes say why.
             return Ok(());
         };
-        let total = text("total.json").ok_or_else(|| {
+        let total = read.total.ok_or_else(|| {
             Failure::Rejected(format!("archive {seq} has a last.json and no total.json"))
         })?;
-        let lines = |json: &str| {
-            llvm_lines(json, &self.folder)
-                .map_err(|error| Failure::Rejected(format!("archive {seq}: {error:#}")))
-        };
-        let (last, total) = (lines(&last)?, lines(&total)?);
         let (pending, newest) = self.exports.get_or_insert_with(Default::default);
         for (file, counts) in last {
             let known = pending.entry(file).or_default();
@@ -421,20 +420,86 @@ fn unpack(bytes: &[u8], folder: &Path) -> Result<(), Failure> {
     })
 }
 
-/// The files of the tar.gz of an archive, by name (with no `./`), in memory.
-fn read_files(bytes: &[u8]) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
-    let mut files = BTreeMap::new();
-    for entry in tar::Archive::new(tar_reader(bytes)).entries()? {
-        let mut entry = entry?;
+/// What the host reads of an LLVM archive.
+#[derive(Debug, Default)]
+struct Exports {
+    notes: String,
+    last: Option<Lines>,
+    total: Option<Lines>,
+}
+
+/// Reads an LLVM archive with at most `budget` decoded bytes: its `notes`,
+/// and the lines of `last.json` and `total.json`, each parsed as it streams.
+/// The other entries are skipped and not kept.
+fn read_exports(bytes: &[u8], budget: u64, folder: &Path) -> Result<Exports, String> {
+    let over = Rc::new(Cell::new(false));
+    let stream = Budget {
+        inner: tar_reader(bytes),
+        left: budget,
+        over: Rc::clone(&over),
+    };
+    let mut read = Exports::default();
+    let done = read_entries(tar::Archive::new(stream), folder, &mut read);
+    if over.get() {
+        return Err(format!(
+            "its tar.gz decodes to more than LLVM_ARCHIVE_BUDGET ({budget} bytes)"
+        ));
+    }
+    done.map(|()| read)
+}
+
+fn read_entries(
+    mut tar: tar::Archive<impl Read>,
+    folder: &Path,
+    read: &mut Exports,
+) -> Result<(), String> {
+    let unread = |error: std::io::Error| format!("its tar.gz does not read: {error}");
+    for entry in tar.entries().map_err(unread)? {
+        let mut entry = entry.map_err(unread)?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let name = entry.path()?.to_string_lossy().into_owned();
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
-        files.insert(name.trim_start_matches("./").to_string(), data);
+        let name = entry.path().map_err(unread)?.to_string_lossy().into_owned();
+        let slot = match name.trim_start_matches("./") {
+            "last.json" => &mut read.last,
+            "total.json" => &mut read.total,
+            "notes" => {
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).map_err(unread)?;
+                read.notes = String::from_utf8(data)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                continue;
+            }
+            // Not read here: the next entry skips its bytes.
+            _ => continue,
+        };
+        let json: Value = serde_json::from_reader(BufReader::new(&mut entry))
+            .map_err(|error| format!("the llvm-cov export is not JSON: {error}"))?;
+        *slot = Some(export_lines(&json, folder).map_err(|error| format!("{error:#}"))?);
     }
-    Ok(files)
+    Ok(())
+}
+
+/// A reader that fails past `left` bytes, and sets `over`.
+struct Budget<R> {
+    inner: R,
+    left: u64,
+    over: Rc<Cell<bool>>,
+}
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // One byte past the budget shows a stream that is longer.
+        let most = usize::try_from(self.left.saturating_add(1)).unwrap_or(usize::MAX);
+        let end = buf.len().min(most);
+        let n = self.inner.read(&mut buf[..end])?;
+        if n as u64 > self.left {
+            self.over.set(true);
+            return Err(std::io::Error::other("over the budget"));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
 }
 
 fn read_all(mut tar: tar::Archive<Box<dyn Read + '_>>) -> std::io::Result<()> {
@@ -632,8 +697,13 @@ fn go_span(span: &str) -> Option<(u32, u32)> {
 /// export that is not JSON, or has no `data[0].files`, is an error; one with
 /// no file is no error.
 pub fn llvm_lines(export: &str, folder: &Path) -> Result<Lines> {
-    let mut out = Lines::new();
     let json: Value = serde_json::from_str(export).context("the llvm-cov export is not JSON")?;
+    export_lines(&json, folder)
+}
+
+/// [`llvm_lines`] of a parsed export.
+fn export_lines(json: &Value, folder: &Path) -> Result<Lines> {
+    let mut out = Lines::new();
     let files = json
         .get("data")
         .and_then(|data| data.get(0))
@@ -1024,6 +1094,52 @@ mod tests {
         assert_eq!(host.taken(), 4);
         let snapshot = host.add(&[exports(
             5,
+            &[("./last.json", &good), ("./total.json", &good)],
+        )]);
+        assert_eq!(snapshot.unwrap().last["src/main.rs"], [1]);
+    }
+
+    /// An entry that the host does not read is skipped, not kept: only its
+    /// decoded bytes count toward the budget.
+    #[test]
+    fn llvm_archive_skips_an_entry_that_it_does_not_read() {
+        let work = tempfile::tempdir().unwrap();
+        let (host, lines) = rust_worker(work.path());
+        let good = lines(&[(1, 1)]);
+        let big = vec![b'x'; 4 << 20];
+        let bytes = targz(&[
+            ("./big.bin", &big),
+            ("./last.json", good.as_bytes()),
+            ("./total.json", good.as_bytes()),
+            ("./notes", b""),
+        ]);
+        let read = read_exports(&bytes, 5 << 20, &host.folder).unwrap();
+        assert_eq!(read.last.unwrap()["src/main.rs"][&1], [1]);
+        assert_eq!(read.total.unwrap()["src/main.rs"][&1], [1]);
+        let over = read_exports(&bytes, 1 << 20, &host.folder).unwrap_err();
+        assert!(over.contains("LLVM_ARCHIVE_BUDGET"), "{over}");
+    }
+
+    /// An archive that decodes to more than the budget is left out with a
+    /// note, and taken: the next snapshot does not read it again.
+    #[test]
+    fn llvm_archive_over_the_budget_is_left_out_with_a_note() {
+        assert_eq!(LLVM_ARCHIVE_BUDGET, 64 * 1024 * 1024);
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, lines) = rust_worker(work.path());
+        host.budget = 64 * 1024;
+        let good = lines(&[(1, 1)]);
+        // Valid JSON: the spaces after it are white space.
+        let long = format!("{good}{}", " ".repeat(100 * 1024));
+        let archive = exports(1, &[("./last.json", &long), ("./total.json", &good)]);
+        assert_eq!(host.add(&[archive]), None);
+        assert_eq!(
+            host.note(),
+            Some("archive 1: its tar.gz decodes to more than LLVM_ARCHIVE_BUDGET (65536 bytes)")
+        );
+        assert_eq!(host.taken(), 1);
+        let snapshot = host.add(&[exports(
+            2,
             &[("./last.json", &good), ("./total.json", &good)],
         )]);
         assert_eq!(snapshot.unwrap().last["src/main.rs"], [1]);
