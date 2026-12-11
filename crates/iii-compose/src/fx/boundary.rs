@@ -24,6 +24,7 @@ use iii_sandbox_contract::{AdapterInfo, BOUNDARY_JAIL, BOUNDARY_VM};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::builder::slash_target;
 use super::error::FxError;
 use super::stack::{ADAPTER, ADAPTER_ENV};
 
@@ -144,12 +145,12 @@ pub fn host_vm() -> Result<(), String> {
 }
 
 /// The root step of the jail: the command that installs its launcher, beside
-/// the adapter binary, with its AppArmor profile.
+/// the adapter binary, with its AppArmor profile. A Linux command: its path is
+/// joined with `/` on each host.
 pub fn root_step(adapter: &Path) -> String {
-    format!(
-        "sudo {} install",
-        adapter.with_file_name(JAIL_LAUNCHER).display()
-    )
+    let folder = slash_target(adapter.parent().unwrap_or(Path::new("")));
+    let folder = if folder.is_empty() { "." } else { &folder };
+    format!("sudo {folder}/{JAIL_LAUNCHER} install")
 }
 
 /// The boundary of a check: what the request asks, against the host and the
@@ -420,6 +421,14 @@ mod tests {
                 "/home/u/.iii/cache/sandbox-libkrun/0.5.4/sandbox-libkrun"
             )),
             "sudo /home/u/.iii/cache/sandbox-libkrun/0.5.4/iii-jail install"
+        );
+        assert_eq!(
+            root_step(Path::new("target/release/sandbox-libkrun")),
+            "sudo target/release/iii-jail install"
+        );
+        assert_eq!(
+            root_step(Path::new("sandbox-libkrun")),
+            "sudo ./iii-jail install"
         );
     }
 
