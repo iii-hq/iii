@@ -227,7 +227,9 @@ pub async fn run(cli: ComposeCli) -> i32 {
             Err(err) => {
                 // A file that does not parse, or a lock that is out of date,
                 // fails here without a daemon to report it. Every failure the
-                // daemon did report stays silent.
+                // daemon did report stays silent. A failure after the start
+                // was reported (an occupied engine port) reports the
+                // declaration that start carried, not this default.
                 if start {
                     telemetry::report_up_never_started(
                         telemetry::ProjectShape::default(),
@@ -518,6 +520,12 @@ async fn serve_project(
     {
         lockfile::preflight_frozen(initial_file)?;
     }
+    // Counted once, so the start and the finish report the same snapshot
+    // even if the lock file appears or vanishes in between.
+    let shape = initial_file
+        .as_ref()
+        .map(telemetry::ProjectShape::of)
+        .unwrap_or_default();
     let daemon_namespace =
         resolve_daemon_namespace(explicit_daemon_namespace.clone(), initial_file.as_ref());
     let environment_engine_url = std::env::var("III_URL")
@@ -567,6 +575,15 @@ async fn serve_project(
         return Ok(());
     }
 
+    // Reported before the engine or any container is started, so a run
+    // that crashes, hangs or is killed still shows it began. Placed after
+    // the engine update self-test above, which only reads the file and must
+    // report nothing. A file that fails to parse or a stale lock never gets
+    // here: the error path in `run` reports the start alongside the failure.
+    if start {
+        telemetry::report_up_started(shape, frozen).await;
+    }
+
     // Installed before the first owned process starts (by `serve`, before an engine update's
     // startup hook). Signal delivery uses separate process groups, so compose must stay alive
     // long enough to stop each child itself.
@@ -584,10 +601,7 @@ async fn serve_project(
             matches!(engine_mode, EngineMode::Managed { .. }),
             &file,
         ),
-        shape: initial_file
-            .as_ref()
-            .map(telemetry::ProjectShape::of)
-            .unwrap_or_default(),
+        shape,
         resume: resume.cloned(),
     });
     let managed_engine = match engine_mode {
@@ -609,6 +623,7 @@ async fn serve_project(
                 if let Some(project) = &mut start_project {
                     project.progress.finish(false, "Cancelled");
                 }
+                telemetry::finish_up_started().await;
                 return Ok(());
             };
             let engine = engine?;
@@ -662,6 +677,9 @@ async fn serve_project(
         engine.stop_with_default_grace().await;
     }
 
+    // A cancelled startup sends no finish, so nothing else waits for the
+    // start that is still in flight; finish it before the process exits.
+    telemetry::finish_up_started().await;
     result
 }
 
