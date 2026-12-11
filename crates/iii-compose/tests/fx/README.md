@@ -124,6 +124,12 @@ module bindings); they need `pnpm install` at the root of the repository, and
 the first one builds the Node SDK (`pnpm --filter iii-sdk... run build`):
 `cargo test -p iii-compose --test fx_generate -- --ignored`.
 
+`engine/tests/fx_test_version_e2e/`, in the `fx_generate_e2e` binary, puts
+`state/interface.json` in the package of a test version of `state` on a stub
+registry. The `state.js` and `state.d.ts` that it generates from that package
+must have the bytes of `generate/javascript/`, but the header line with the
+path of the file.
+
 `tests/fx_generate_writers.rs` calls `fx::generate` with `target=rust`,
 `python` and `go` on the same six interfaces; its Rust workers take
 `iii-sdk = "0.28"` and its Go worker the Go SDK `v0.28.0-rc.4`, so the golden

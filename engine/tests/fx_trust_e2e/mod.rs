@@ -83,11 +83,7 @@ fn needs() -> Result<(), String> {
     if !tool_runs("pnpm") {
         return Err("`pnpm` is not in PATH".into());
     }
-    let openssl = Command::new("openssl")
-        .arg("version")
-        .stdin(Stdio::null())
-        .output();
-    if !openssl.is_ok_and(|output| output.status.success()) {
+    if !openssl_runs() {
         return Err("`openssl` is not in PATH".into());
     }
     if !repository()
@@ -99,19 +95,29 @@ fn needs() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `openssl` runs: [`Tls::new`] makes the CA of the run with it.
+pub(super) fn openssl_runs() -> bool {
+    Command::new("openssl")
+        .arg("version")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 fn fixture() -> PathBuf {
     repository().join("crates/iii-compose/tests/fx/trust-e2e/orders")
 }
 
 /// A CA of the run, and a server certificate for 127.0.0.1 that it signs.
-struct Tls {
-    ca: PathBuf,
+pub(super) struct Tls {
+    /// The CA: the one file of `SSL_CERT_FILE`.
+    pub(super) ca: PathBuf,
     cert: PathBuf,
     key: PathBuf,
 }
 
 impl Tls {
-    fn new(dir: &Path) -> Tls {
+    pub(super) fn new(dir: &Path) -> Tls {
         std::fs::create_dir_all(dir).expect("tls folder");
         std::fs::write(
             dir.join("tls.cnf"),
@@ -196,17 +202,18 @@ fn archive(worker: &Path) -> Vec<u8> {
         .expect("the archive")
 }
 
-/// The stub registry: wiremock behind a TLS front on 127.0.0.1. Compose
+/// A stub registry: wiremock behind a TLS front on 127.0.0.1. Compose
 /// reaches a registry only on HTTPS.
-struct Registry {
-    mock: MockServer,
-    url: String,
+pub(super) struct Registry {
+    pub(super) mock: MockServer,
+    pub(super) url: String,
     /// Last: the front and the mock run on it.
-    runtime: tokio::runtime::Runtime,
+    pub(super) runtime: tokio::runtime::Runtime,
 }
 
 impl Registry {
-    fn start(tls: &Tls, archive: Vec<u8>) -> Registry {
+    /// The stub with no mock yet.
+    pub(super) fn serve(tls: &Tls) -> Registry {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -220,40 +227,6 @@ impl Registry {
             listener.local_addr().expect("addr").port()
         );
         let mock = runtime.block_on(MockServer::start());
-
-        let download = format!("/{PACKAGE}-{VERSION}.tar.gz");
-        let artifact = json!({
-            "sha256": hex::encode(sha2::Sha256::digest(&archive)),
-            "url": format!("{url}{download}"),
-        });
-        let binaries: serde_json::Map<String, Value> = iii_compose::registry::host_targets()
-            .iter()
-            .map(|target| (target.to_string(), artifact.clone()))
-            .collect();
-        let answer = json!({
-            "graph": [{
-                "name": PACKAGE,
-                "version": VERSION,
-                "type": "binary",
-                "binaries": binaries,
-                "author": { "handle": AUTHOR, "verified": true },
-            }],
-            "edges": [],
-        });
-        runtime.block_on(async {
-            Mock::given(matchers::method("POST"))
-                .and(matchers::path("/resolve"))
-                .and(matchers::body_partial_json(json!({ "worker": PACKAGE })))
-                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
-                .mount(&mock)
-                .await;
-            Mock::given(matchers::method("GET"))
-                .and(matchers::path(download))
-                .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
-                .mount(&mock)
-                .await;
-        });
-
         let acceptor = tls.acceptor();
         let backend = *mock.address();
         runtime.spawn(async move {
@@ -271,6 +244,45 @@ impl Registry {
             }
         });
         Registry { mock, url, runtime }
+    }
+
+    /// The stub of this test: its `/resolve` answers the package `orders`
+    /// 1.0.0 by `acme`, and the archive downloads.
+    fn start(tls: &Tls, archive: Vec<u8>) -> Registry {
+        let registry = Registry::serve(tls);
+        let download = format!("/{PACKAGE}-{VERSION}.tar.gz");
+        let artifact = json!({
+            "sha256": hex::encode(sha2::Sha256::digest(&archive)),
+            "url": format!("{}{download}", registry.url),
+        });
+        let binaries: serde_json::Map<String, Value> = iii_compose::registry::host_targets()
+            .iter()
+            .map(|target| (target.to_string(), artifact.clone()))
+            .collect();
+        let answer = json!({
+            "graph": [{
+                "name": PACKAGE,
+                "version": VERSION,
+                "type": "binary",
+                "binaries": binaries,
+                "author": { "handle": AUTHOR, "verified": true },
+            }],
+            "edges": [],
+        });
+        registry.runtime.block_on(async {
+            Mock::given(matchers::method("POST"))
+                .and(matchers::path("/resolve"))
+                .and(matchers::body_partial_json(json!({ "worker": PACKAGE })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&registry.mock)
+                .await;
+            Mock::given(matchers::method("GET"))
+                .and(matchers::path(download))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+                .mount(&registry.mock)
+                .await;
+        });
+        registry
     }
 
     /// The `/resolve` requests that the stub got.
