@@ -114,16 +114,29 @@
 //!   profiles stay in its stage folder, and the next snapshot takes them
 //!   again.
 //! - The host decodes at most [`ARCHIVE_BUDGET`] bytes of an LLVM or Go
-//!   archive, and unpacks only the regular files and the folders of a Go
-//!   archive, each named in its folder: another archive is left out with a
-//!   note, and nothing of it stays on the host. It keeps at most [`LINES_BUDGET`] lines of an LLVM export, and
-//!   of the `last` or the total of a Go snapshot; the lines of a file stop
-//!   at its end on the host. The coverage may name a file of the worker
-//!   folder (a link of the developer is followed) or of its build
-//!   ([`HostCoverage::with_build_files`]). Another name (`..` out of them,
-//!   an empty or `.` part, a NUL), or more lines, leaves the data out with a
-//!   note before the host reads a source: the LLVM archive, or the Go
-//!   folders of the snapshot.
+//!   archive, and reads it to its end: the gzip CRC and size must match, and
+//!   no byte may follow its one gzip member (a second member too). Zeros
+//!   after the end of the tar are its padding. The host unpacks only the
+//!   regular files and the folders of a Go archive, each named in its
+//!   folder. Another archive is left out with a note, and nothing of it
+//!   stays on the host.
+//! - The host keeps at most [`LINES_BUDGET`] lines of an LLVM export, and of
+//!   the `last` or the total of a Go snapshot: it counts the lines of each
+//!   span before it adds them. The lines of a file stop at its end on the
+//!   host. More lines leave the data out with a note.
+//! - The coverage may name a file of the worker folder (a link of the
+//!   developer is followed) or of its build
+//!   ([`HostCoverage::with_build_files`]). A name with a `..` part resolves
+//!   on the host, links too: the real file must be in the real folder, or a
+//!   file of the build. Another name (also one with an empty or `.` part or
+//!   a NUL) leaves the data out with a note: the LLVM archive, or the Go
+//!   folders of the snapshot. The promise is per name: the host checks each
+//!   name before it opens that file. Go checks each name of a snapshot
+//!   first; in an LLVM export, a bad name can reject the archive after the
+//!   host read the files of the names before it (to count their lines).
+//! - The host opens only a regular file of the worker (after its links), to
+//!   count or show its lines: another one (a FIFO, a device) has no lines,
+//!   and a note.
 //!
 //! The worker's code does not change: the preloads and the build additions are
 //! files of this crate (`shims/`). They started as the strings of the Python
