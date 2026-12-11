@@ -5267,6 +5267,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn on_log_event_without_trace_or_scope_matches_its_schema() {
+        let mut schema =
+            serde_json::to_value(schemars::schema_for!(crate::event_formats::LogEvent))
+                .expect("schema serializes");
+        // Closed, as `observer::events` registers it.
+        schema["additionalProperties"] = Value::Bool(false);
+        let validator = jsonschema::Validator::new(&schema).expect("schema compiles");
+        for log in [
+            make_log(None, None, "INFO", 9, "outside a trace", "svc", 1),
+            make_log(Some("t1"), Some("s1"), "INFO", 9, "in a trace", "svc", 2),
+        ] {
+            let event = log_event(&log);
+            let errors: Vec<String> = validator
+                .iter_errors(&event)
+                .map(|e| e.to_string())
+                .collect();
+            assert!(errors.is_empty(), "{event}: {errors:?}");
+        }
+    }
+
     fn make_test_module(engine: Arc<Engine>) -> ObservabilityWorker {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         ObservabilityWorker {

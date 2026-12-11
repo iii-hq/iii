@@ -100,18 +100,18 @@ pub struct LogEvent {
     pub body: String,
     /// Log attributes
     pub attributes: Value,
-    /// Trace ID
-    pub trace_id: String,
-    /// Span ID
-    pub span_id: String,
+    /// Trace ID, or null when the record was logged outside a trace
+    pub trace_id: Option<String>,
+    /// Span ID, or null when the record was logged outside a trace
+    pub span_id: Option<String>,
     /// OpenTelemetry resource
     pub resource: Value,
     /// Service name
     pub service_name: String,
-    /// Instrumentation scope name
-    pub instrumentation_scope_name: String,
-    /// Instrumentation scope version
-    pub instrumentation_scope_version: String,
+    /// Instrumentation scope name, or null when the sender gave none
+    pub instrumentation_scope_name: Option<String>,
+    /// Instrumentation scope version, or null when the sender gave none
+    pub instrumentation_scope_version: Option<String>,
 }
 
 // ── Span (observability) ────────────────────────────────────────────────
