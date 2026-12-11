@@ -46,6 +46,9 @@ mod fx_fn_e2e;
 // The end to end of trust: the source of a worker gives the ceiling of its
 // grades. In this binary for the same reason.
 mod fx_trust_e2e;
+// The end to end of a test version of a worker: only an exact pin gets it, and
+// the library has its effects. It uses the stub registry of `fx_trust_e2e`.
+mod fx_test_version_e2e;
 
 use std::ffi::OsString;
 use std::net::{TcpListener, TcpStream};
