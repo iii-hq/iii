@@ -201,3 +201,5 @@ criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
 tempfile = "3"
 wiremock = "0.6"
 libc = "0.2"
+# The HTTPS stub registry of the fx trust e2e. Already in the tree via reqwest.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
