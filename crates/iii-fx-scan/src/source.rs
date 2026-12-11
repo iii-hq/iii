@@ -456,9 +456,9 @@ pub fn path_modules(folder: &Path, roots: &[String]) -> Result<Vec<PathBuf>> {
 
 /// [`path_modules`] for a build, in the same order: each file with the path
 /// that rustc opens (the path of its `#[path]` or `mod`, from the folder of
-/// its module, as written) and its canonical path. With the crate roots that
-/// a link to a folder keeps out of [`sources`] (`src -> ../shared-src`), and
-/// their modules.
+/// its module, as written) and its canonical path. With the crate roots and
+/// the `mod` files that a link to a folder keeps out of [`sources`]
+/// (`src -> ../shared-src`, `src/util -> ../ext-util`), and their modules.
 pub fn path_modules_declared(folder: &Path, roots: &[String]) -> Result<Vec<(PathBuf, PathBuf)>> {
     modules_of(folder, roots, true)
 }
@@ -499,7 +499,8 @@ fn modules_of(folder: &Path, roots: &[String], build: bool) -> Result<Vec<(PathB
         let relative =
             (!owns_its_folder).then(|| file.strip_suffix(".rs").unwrap_or(file).to_string());
         let root = N::new(src.root(), &src.code);
-        modules(root, dir, relative.as_deref(), false, &mut next);
+        // A build reads each `mod x;` too: `x` may be a link to a folder.
+        modules(root, dir, relative.as_deref(), build, &mut next);
         listed.insert(canonical);
     }
     if build {
@@ -537,7 +538,7 @@ fn modules_of(folder: &Path, roots: &[String], build: bool) -> Result<Vec<(PathB
             N::new(tree.root_node(), &code),
             dir,
             relative.as_deref(),
-            new,
+            new || build,
             &mut next,
         );
         if new {

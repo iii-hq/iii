@@ -537,8 +537,15 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         }
     }
     folders.extend(crates.into_iter().map(|(_, dependency)| dependency));
+    // Each package: a member in the root too.
+    let mut packages = folders.clone();
+    for (_, member) in &members {
+        if !packages.contains(member) {
+            packages.push(member.clone());
+        }
+    }
     let mut found = BTreeSet::new();
-    for dir in &folders {
+    for dir in &packages {
         let failed = |error: &dyn std::fmt::Display| {
             bad(format!("the build files of {}: {error:#}", dir.display()))
         };
@@ -549,8 +556,8 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
     }
     // A target folder through a link (`src -> ../shared-src`): the link, and
     // the folder that it reaches.
-    for dir in folders.clone() {
-        for target in target_folders(&dir)? {
+    for dir in &packages {
+        for target in target_folders(dir)? {
             if fs::symlink_metadata(&target).is_err() {
                 continue;
             }
@@ -1961,6 +1968,56 @@ mod tests {
                     target: PathBuf::from("../shared-tools"),
                 },
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_build_closure_follows_a_target_link_of_a_member_in_the_root() {
+        let tree = Tree::new();
+        tree.write(
+            "ws/Cargo.toml",
+            "[workspace]\nmembers = [\"w\", \"other\"]\n",
+        )
+        .write("ws/w/Cargo.toml", "[package]\nname = \"w\"\n")
+        .write("ws/w/src/main.rs", "fn main() {}\n")
+        .write("ws/other/Cargo.toml", "[package]\nname = \"other\"\n")
+        .write("shared/lib.rs", "");
+        std::os::unix::fs::symlink("../../shared", tree.path("ws/other/src")).expect("link");
+        let built = build_closure(&tree.path("ws/w"), None).expect("closure");
+        assert!(built.files.contains(&tree.path("shared/lib.rs")));
+        assert_eq!(
+            built.links,
+            [Symlink {
+                path: tree.path("ws/other/src"),
+                target: PathBuf::from("../../shared"),
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_build_closure_follows_a_link_to_a_module_folder() {
+        let tree = Tree::new();
+        tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("w/src/main.rs", "mod util;\nfn main() {}\n")
+            .write("ext-util/mod.rs", "mod helper;\n")
+            .write("ext-util/helper.rs", "")
+            .write("junk/big.bin", "x");
+        std::os::unix::fs::symlink("../../ext-util", tree.path("w/src/util")).expect("link");
+        // No `mod` reads it: left out.
+        std::os::unix::fs::symlink("../../junk", tree.path("w/src/junk")).expect("link");
+        let built = build_closure(&tree.path("w"), None).expect("closure");
+        for file in ["ext-util/mod.rs", "ext-util/helper.rs"] {
+            assert!(built.files.contains(&tree.path(file)), "{file}");
+        }
+        assert!(!built.files.contains(&tree.path("junk/big.bin")));
+        assert_eq!(
+            built.links,
+            [Symlink {
+                path: tree.path("w/src/util"),
+                target: PathBuf::from("../../ext-util"),
+            }]
         );
     }
 
