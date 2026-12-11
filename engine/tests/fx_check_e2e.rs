@@ -35,6 +35,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -78,6 +79,18 @@ impl Drop for Process {
         unsafe { libc::kill(group, libc::SIGKILL) };
         let _ = self.0.wait();
     }
+}
+
+/// The tests of this file check the same worker folder: one at a time, from
+/// before the first read of its `interface.json` to after its bytes are back.
+static WORKER: Mutex<()> = Mutex::new(());
+
+/// The folder of the worker, for this test only. A test that panicked
+/// put its bytes back before it let go.
+fn worker_lock() -> MutexGuard<'static, ()> {
+    WORKER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The bytes of a file, put back on drop.
@@ -258,6 +271,8 @@ fn same_bytes(interface: &Path, before: &[u8], restore: Restore) {
 #[test]
 #[ignore = "needs KVM or HVF, a sandbox adapter, the network and the build tools"]
 fn fx_check_writes_the_interface_the_worker_has() {
+    // Dropped last: the bytes are back before the other test reads them.
+    let _worker = worker_lock();
     let (worker, compose) = worker_and_compose();
     let interface = worker.join("interface.json");
     let restore = Restore {
@@ -280,6 +295,8 @@ fn fx_check_writes_the_interface_the_worker_has() {
 #[test]
 #[ignore = "needs KVM or HVF, a sandbox adapter, the network and the build tools"]
 fn fx_check_verify_finds_the_interface_the_worker_has() {
+    // Dropped last: the bytes are back before the other test reads them.
+    let _worker = worker_lock();
     let (worker, compose) = worker_and_compose();
     let interface = worker.join("interface.json");
     let restore = Restore {
