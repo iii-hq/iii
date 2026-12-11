@@ -32,6 +32,9 @@ pub type GoTotals = BTreeMap<(String, String), u64>;
 pub struct HostCoverage {
     tool: Tool,
     folder: PathBuf,
+    /// The folder of the paths of the coverage map: the worker's folder where
+    /// its build ran.
+    map_folder: PathBuf,
     dir: PathBuf,
     binary: Option<PathBuf>,
     /// The `go` program (Go), or the LLVM tools folder (Rust).
@@ -55,14 +58,17 @@ pub struct HostCoverage {
 }
 
 impl HostCoverage {
-    /// For the worker in `worker_folder` (the folder of its source, as its
-    /// build saw it). `dir` is a folder of the check for the raw data: it is
-    /// removed and made again, as validate.py does. `binary` is the Rust
-    /// binary that the build made with [`crate::build_additions`]. V8 and
-    /// coverage.py need no tool on the host.
+    /// For the worker in `worker_folder` (the folder of its source on the
+    /// host). `map_folder`: the worker's folder as its build saw it, when the
+    /// build ran in another place (a Rust build in a VM); the paths of the
+    /// coverage map are under it. `dir` is a folder of the check for the raw
+    /// data: it is removed and made again, as validate.py does. `binary` is
+    /// the Rust binary that the build made with [`crate::build_additions`].
+    /// V8 and coverage.py need no tool on the host.
     pub fn new(
         tool: Tool,
         worker_folder: &Path,
+        map_folder: Option<&Path>,
         dir: &Path,
         binary: Option<PathBuf>,
     ) -> Result<Self> {
@@ -83,7 +89,11 @@ impl HostCoverage {
             }
             Tool::V8 | Tool::CoveragePy => (PathBuf::new(), String::new()),
         };
-        Self::from_parts(tool, worker_folder, dir, binary, program, module)
+        let mut coverage = Self::from_parts(tool, worker_folder, dir, binary, program, module)?;
+        if let Some(map_folder) = map_folder {
+            coverage.map_folder = map_folder.to_path_buf();
+        }
+        Ok(coverage)
     }
 
     fn from_parts(
@@ -101,6 +111,7 @@ impl HostCoverage {
         Ok(Self {
             tool,
             folder: folder.to_path_buf(),
+            map_folder: folder.to_path_buf(),
             dir: dir.to_path_buf(),
             binary,
             program,
@@ -387,7 +398,7 @@ impl HostCoverage {
             .arg(format!("-instr-profile={}", data.display()))
             .arg(binary);
         let stdout = run_tool(&mut command, "llvm-cov", "export")?;
-        llvm_lines(&String::from_utf8_lossy(&stdout), &self.folder)
+        llvm_lines(&String::from_utf8_lossy(&stdout), &self.map_folder)
             .map_err(|error| Failure::Rejected(format!("{error:#}")))
     }
 }
@@ -1167,7 +1178,7 @@ mod tests {
     fn add_takes_the_new_archives_and_stops_at_a_bad_one() {
         let work = tempfile::tempdir().unwrap();
         let data = work.path().join("data");
-        let mut host = HostCoverage::new(Tool::V8, work.path(), &data, None).unwrap();
+        let mut host = HostCoverage::new(Tool::V8, work.path(), None, &data, None).unwrap();
         let summary = |last: &str, ran: u32| {
             format!(
                 r#"{{"last":{{"main.js":{last}}},"total":{{"main.js":{{"lines":4,"ran":{ran},"partly":[],"not_run":[]}}}}}}"#
@@ -1383,16 +1394,16 @@ mod tests {
     fn new_refuses_a_go_worker_with_no_go_mod_and_a_rust_worker_with_no_binary() {
         let work = tempfile::tempdir().unwrap();
         let data = work.path().join("data");
-        assert!(HostCoverage::new(Tool::V8, work.path(), &data, None).is_ok());
-        assert!(HostCoverage::new(Tool::CoveragePy, work.path(), &data, None).is_ok());
-        assert!(HostCoverage::new(Tool::Llvm, work.path(), &data, None).is_err());
-        assert!(HostCoverage::new(Tool::GoCover, work.path(), &data, None).is_err());
+        assert!(HostCoverage::new(Tool::V8, work.path(), None, &data, None).is_ok());
+        assert!(HostCoverage::new(Tool::CoveragePy, work.path(), None, &data, None).is_ok());
+        assert!(HostCoverage::new(Tool::Llvm, work.path(), None, &data, None).is_err());
+        assert!(HostCoverage::new(Tool::GoCover, work.path(), None, &data, None).is_err());
         fs::write(
             work.path().join("go.mod"),
             "// x\nmodule example.com/w\n\ngo 1.24\n",
         )
         .unwrap();
-        let host = HostCoverage::new(Tool::GoCover, work.path(), &data, None).unwrap();
+        let host = HostCoverage::new(Tool::GoCover, work.path(), None, &data, None).unwrap();
         assert_eq!(host.module, "example.com/w");
     }
 
