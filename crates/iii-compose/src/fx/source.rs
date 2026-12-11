@@ -1210,7 +1210,7 @@ mod tests {
             .filter_map(|file| {
                 file.strip_prefix(&root)
                     .ok()
-                    .map(|file| file.to_string_lossy().into_owned())
+                    .map(crate::fx::builder::slash_path)
             })
             .collect()
     }

@@ -43,7 +43,7 @@ use std::process::Stdio;
 
 use iii_fx_coverage::{BuildAdditions, BuildFile, Tool, build_additions, llvm_tools};
 
-use super::builder::{GUEST_BUILD, GUEST_TARGET, guest_path};
+use super::builder::{GUEST_BUILD, GUEST_TARGET, guest_join, guest_path};
 use crate::process::{Outcome, Supervised, spawn_supervised};
 use crate::vm_call::WORKER_CLIENTS_DIR as LIBRARY;
 
@@ -404,14 +404,15 @@ pub(crate) fn plan_with(
 /// `<temp>/build/<name>/<bin>` (`plan.build`).
 fn rust(plan: &mut Plan, request: &Request, bin: &str) -> Result<(), String> {
     plan.kind = Kind::Rust;
-    let build = Path::new(GUEST_BUILD).join(&request.name);
-    let target = Path::new(GUEST_TARGET).join(&request.name);
+    // Paths of the Linux of the VM: `/` on each host.
+    let build = guest_join(Path::new(GUEST_BUILD), &request.name);
+    let target = guest_join(Path::new(GUEST_TARGET), &request.name);
     let folder = guest_path(&request.folder);
     plan.dirs.push(build.clone());
     // A `build.target` in the worker's cargo config moves the program: cargo names its place.
-    let messages = build.join("cargo-messages.json");
+    let messages = guest_join(&build, "cargo-messages.json");
     plan.messages = Some(messages.clone());
-    plan.binary = Some(target.join("release").join(bin));
+    plan.binary = Some(guest_join(&target, &format!("release/{bin}")));
     let target_dir = ("CARGO_TARGET_DIR".to_string(), path_text(&target));
     // Known limit: the target folder is new for each check, so each build is cold.
     if !request.coverage {
@@ -440,7 +441,7 @@ fn rust(plan: &mut Plan, request: &Request, bin: &str) -> Result<(), String> {
     let Some(BuildAdditions::Rust(additions)) = build_additions(Tool::Llvm, &build, bin) else {
         return Err("no Rust build additions".to_string());
     };
-    let profiles = build.join("profiles");
+    let profiles = guest_join(&build, "profiles");
     plan.dirs.push(profiles.clone());
     plan.files = additions
         .files
@@ -465,7 +466,7 @@ fn rust(plan: &mut Plan, request: &Request, bin: &str) -> Result<(), String> {
         .collect();
     env.push((
         "LLVM_PROFILE_FILE".to_string(),
-        path_text(&profiles.join("%p.profraw")),
+        path_text(&guest_join(&profiles, "%p.profraw")),
     ));
     let mut options = vec!["--locked".to_string(), MESSAGE_FORMAT.to_string()];
     options.extend(request.feature_options());

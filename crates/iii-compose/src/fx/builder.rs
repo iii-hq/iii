@@ -174,22 +174,35 @@ pub fn rust_image(folder: &Path) -> Result<RustImage, FxError> {
 
 /// The place of the host path `host` (absolute) in the builder VM: under
 /// [`GUEST_SRC`], with the same parts, so `..` and `#[path]` resolve as on the host.
+/// The VM is Linux: the parts are joined with `/`, and a drive or root is left out.
 pub fn guest_path(host: &Path) -> PathBuf {
-    let mut guest = PathBuf::from(GUEST_SRC);
-    guest.extend(
-        host.components()
-            .filter(|part| matches!(part, Component::Normal(_))),
-    );
-    guest
+    guest_join(Path::new(GUEST_SRC), &slash_path(host))
+}
+
+/// `base/name`, a path of the builder VM: joined with `/` on each host.
+pub fn guest_join(base: &Path, name: &str) -> PathBuf {
+    let base = base.to_string_lossy();
+    match (base.trim_end_matches('/'), name.trim_start_matches('/')) {
+        (base, "") => PathBuf::from(base),
+        (base, name) => PathBuf::from(format!("{base}/{name}")),
+    }
+}
+
+/// The parts of `path` (its names, with no drive or root) joined with `/`.
+pub fn slash_path(path: &Path) -> String {
+    let parts: Vec<_> = path
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    parts.join("/")
 }
 
 /// The name of `file` (a host path) in the archive of the closure, from [`GUEST_SRC`].
 fn archive_name(file: &Path) -> String {
-    let parts: PathBuf = file
-        .components()
-        .filter(|part| matches!(part, Component::Normal(_)))
-        .collect();
-    parts.to_string_lossy().into_owned()
+    slash_path(file)
 }
 
 /// The env of the daemon that the build in the VM gets: each name with a
@@ -239,7 +252,7 @@ pub fn build_script(plan: &Plan, env: &[(String, String)]) -> String {
     for (dir, file) in plan.files.iter().filter(|(_, file)| file.executable) {
         script.push_str(&format!(
             "chmod 755 {} || exit $?\n",
-            quote(&text(&dir.join(file.name)))
+            quote(&text(&guest_join(dir, file.name)))
         ));
     }
     for step in &plan.steps {
@@ -465,16 +478,16 @@ async fn build_one(
 ) -> Result<Built, FxError> {
     let (request, plan) = (&job.request, &job.plan);
     let name = &request.name;
-    let build_dir = Path::new(GUEST_BUILD).join(name);
+    let build_dir = guest_join(Path::new(GUEST_BUILD), name);
     for (dir, file) in &plan.files {
         vm.write(
             stack,
-            &text(&dir.join(file.name)),
+            &text(&guest_join(dir, file.name)),
             Content::Text(file.content.to_string()),
         )
         .await?;
     }
-    let script = build_dir.join("build.sh");
+    let script = guest_join(&build_dir, "build.sh");
     vm.write(
         stack,
         &text(&script),
@@ -715,6 +728,49 @@ mod tests {
         assert_eq!(
             archive_name(Path::new("/home/u/workers/state/src/main.rs")),
             "home/u/workers/state/src/main.rs"
+        );
+    }
+
+    #[test]
+    fn a_path_of_this_host_gives_slashes_in_the_vm() {
+        // Made with the separator of this host: a backslash on Windows.
+        let host: PathBuf = [
+            std::path::MAIN_SEPARATOR_STR,
+            "Users",
+            "u",
+            "workers",
+            "state",
+        ]
+        .iter()
+        .collect();
+        let file = host.join("src").join("main.rs");
+        let guest = guest_path(&host);
+        assert_eq!(guest.to_str(), Some("/fx/src/Users/u/workers/state"));
+        assert_eq!(archive_name(&file), "Users/u/workers/state/src/main.rs");
+        assert_eq!(
+            guest_join(&guest, "Cargo.toml").to_str(),
+            Some("/fx/src/Users/u/workers/state/Cargo.toml")
+        );
+        assert_eq!(
+            guest_join(Path::new("/fx/build/"), "/a").to_str(),
+            Some("/fx/build/a")
+        );
+        assert_eq!(
+            guest_join(Path::new("/fx/src"), "").to_str(),
+            Some("/fx/src")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_drive_is_left_out_as_the_root() {
+        assert_eq!(
+            guest_path(Path::new(r"C:\Users\u\state")).to_str(),
+            Some("/fx/src/Users/u/state")
+        );
+        assert_eq!(
+            archive_name(Path::new(r"C:\Users\u\state\src\main.rs")),
+            "Users/u/state/src/main.rs"
         );
     }
 

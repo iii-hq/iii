@@ -119,9 +119,9 @@ pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAddit
             flags: vec!["-cover".to_string(), "-covermode=atomic".to_string()],
         })),
         Tool::Llvm => {
-            let path = |name: &str| build.join(name).display().to_string();
-            let target = build.join("target");
-            let release = target.join("release");
+            // The build runs on Linux: `/` on each host.
+            let path = |name: &str| format!("{}/{name}", build.display());
+            let target = path("target");
             let mut compile = vec!["cc".to_string()];
             compile.extend(
                 [
@@ -149,7 +149,7 @@ pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAddit
                 ],
                 compile,
                 env: vec![
-                    ("CARGO_TARGET_DIR".to_string(), target.display().to_string()),
+                    ("CARGO_TARGET_DIR".to_string(), target.clone()),
                     (
                         "RUSTC_WORKSPACE_WRAPPER".to_string(),
                         path("rustc-coverage"),
@@ -157,7 +157,7 @@ pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAddit
                 ],
                 bin: bin.to_string(),
                 rustc_args: vec!["-C".to_string(), format!("link-arg={}", path("coverage.o"))],
-                binary: release.join(bin),
+                binary: PathBuf::from(format!("{target}/release/{bin}")),
             }))
         }
         Tool::V8 | Tool::CoveragePy => None,
