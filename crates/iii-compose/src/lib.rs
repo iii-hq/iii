@@ -556,6 +556,7 @@ async fn serve(
                 if let Some(project) = &mut start_project {
                     project.progress.finish(false, "Cancelled");
                 }
+                telemetry::finish_up_started().await;
                 return Ok(());
             };
             let engine = engine?;
@@ -609,6 +610,9 @@ async fn serve(
         engine.stop_with_default_grace().await;
     }
 
+    // A cancelled startup sends no finish, so nothing else waits for the
+    // start that is still in flight; finish it before the process exits.
+    telemetry::finish_up_started().await;
     result
 }
 

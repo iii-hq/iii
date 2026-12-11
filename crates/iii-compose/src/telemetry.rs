@@ -142,6 +142,13 @@ impl PendingSend {
 /// The `compose_up_started` send, while it may still be in flight.
 static UP_STARTED_SEND: PendingSend = PendingSend::new();
 
+/// Finishes the `compose_up_started` send before a graceful exit that has no
+/// finish of its own to send, such as a startup cancelled by the operator.
+/// Bounded by the reporter's timeout; nothing to wait for once drained.
+pub(crate) async fn finish_up_started() {
+    UP_STARTED_SEND.drain().await;
+}
+
 /// Set once this process has reported a startup.
 ///
 /// A compose file that does not parse, or a lock that is out of date, fails
