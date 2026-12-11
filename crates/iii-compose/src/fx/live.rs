@@ -10,7 +10,8 @@
 //! ```text
 //! read      the target, its run, its cases; the packages; the scan, the plan
 //! stack     the engine with iii-calls-record, the adapter (with the image of
-//!           each Rust worker)
+//!           each Rust worker); the boundary of the VMs, from its adapter::info
+//!           and the host: a VM, or a jail on Linux without KVM (boundary.rs)
 //! build     each path:// worker, the target with its coverage: Rust in the
 //!           builder VM, the others on the host at the same time; the mocks
 //! VMs       create each; upload (and worker-clients/ at /worker-clients), then
@@ -29,6 +30,7 @@ use iii_sandbox_contract::NetworkMode;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
+use super::boundary::{self, Chosen, HostProbe, SandboxChoice};
 use super::build::{self, Built, Host, Kind, ProjectLibrary, Request};
 use super::builder::{self, Job};
 use super::clients::{self, Alias, Library};
@@ -114,56 +116,16 @@ impl Drop for Scratch {
     }
 }
 
-/// Fails when the host cannot run a VM: no KVM, or no Hypervisor.framework.
-pub fn host_vm() -> Result<(), FxError> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/kvm")
-            .map(drop)
-            .map_err(|error| {
-                FxError::NoSandbox(format!(
-                    "this host has no KVM for the VMs of the check (/dev/kvm: {error})"
-                ))
-            })
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let found = std::process::Command::new("sysctl")
-            .args(["-n", "kern.hv_support"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "1");
-        if found {
-            Ok(())
-        } else {
-            Err(FxError::NoSandbox(
-                "this Mac has no Hypervisor.framework for the VMs of the check \
-                 (kern.hv_support is not 1)"
-                    .into(),
-            ))
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        Err(FxError::NoSandbox(
-            "the VMs of the check run on Linux with KVM or on a Mac with Apple Silicon".into(),
-        ))
-    }
-}
-
 /// The check of the worker in `folder`, with the compose file that runs it.
 pub async fn check(
     folder: &Path,
     compose: Option<&Path>,
     settings: &Settings,
+    sandbox: SandboxChoice,
     progress: &Progress,
 ) -> Result<Checked, FxError> {
     let mut scratch = Scratch::new()?;
-    let checked = check_in(folder, compose, settings, progress, &scratch).await;
+    let checked = check_in(folder, compose, settings, sandbox, progress, &scratch).await;
     if checked.is_err() {
         scratch.failed();
     }
@@ -174,13 +136,13 @@ async fn check_in(
     folder: &Path,
     compose: Option<&Path>,
     settings: &Settings,
+    sandbox: SandboxChoice,
     progress: &Progress,
     scratch: &Scratch,
 ) -> Result<Checked, FxError> {
     progress.phase("reading the worker").await;
     let compose = compose.map(target::load_compose).transpose()?;
     let mut target = target::read_target(&folder.to_string_lossy(), folder, compose.as_ref())?;
-    host_vm()?;
     let host = Host::current()?;
     let cache = crate::state::StateStore::package_cache()
         .map_err(|error| FxError::NoSandbox(format!("the package cache: {error}")))?;
@@ -251,8 +213,17 @@ async fn check_in(
     options.temp_root = scratch.dir().to_path_buf();
     let mut stack = Stack::start(&options).await?;
     progress.phase("starting the sandbox").await;
-    let ready = match start_sandbox(&mut stack, &cache, images).await {
-        Ok(()) => {
+    let mut chosen = None;
+    let ready = match start_sandbox(&mut stack, &cache, images, sandbox).await {
+        Ok(boundary) => {
+            progress
+                .phase(format!(
+                    "boundary: {} ({})",
+                    boundary.boundary.as_str(),
+                    boundary.why
+                ))
+                .await;
+            chosen = Some(boundary);
             let built = build_all(&stack, host, &on_host, &jobs, scratch.dir(), progress).await;
             match built {
                 Ok(built) => ready(&target, &binaries, built, aliases, scratch.dir()).await,
@@ -272,7 +243,10 @@ async fn check_in(
     };
     let mut live = Live::new(stack, &target, workers, measure, mocks, progress.clone());
     let result = match run::check(&plan, &mut live).await {
-        Ok(checked) => Ok(checked),
+        Ok(checked) => Ok(Checked {
+            boundary: chosen,
+            ..checked
+        }),
         Err(error) => {
             save_logs(&live.stack, &live.vms, &scratch.logs()).await;
             Err(noted(error.into(), &scratch.logs()))
@@ -284,19 +258,25 @@ async fn check_in(
 }
 
 /// The adapter of the check, with the images of its VMs: the presets, and
-/// `custom_images`, the image of each Rust builder.
+/// `custom_images`, the image of each Rust builder. Then the boundary of the
+/// check, from its `adapter::info` and the host: each VM asks for it.
 async fn start_sandbox(
     stack: &mut Stack,
     cache: &Path,
     custom_images: BTreeMap<String, String>,
-) -> Result<(), FxError> {
-    let mut sandbox = Sandbox::new(stack::adapter_binary(cache).await?);
+    asked: SandboxChoice,
+) -> Result<Chosen, FxError> {
+    let binary = stack::adapter_binary(cache).await?;
+    let mut sandbox = Sandbox::new(&binary);
     sandbox.home = std::env::var_os(SANDBOX_HOME_ENV)
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
     sandbox.images = IMAGES.iter().map(|image| image.to_string()).collect();
     sandbox.custom_images = custom_images;
-    stack.start_sandbox(&sandbox).await.map(drop)
+    let info = stack.start_sandbox(&sandbox).await?;
+    let chosen = boundary::choose(asked, &HostProbe::current(), &info, &binary)?;
+    stack.set_boundary(chosen.boundary);
+    Ok(chosen)
 }
 
 /// What each path:// worker of the run built, by its name.

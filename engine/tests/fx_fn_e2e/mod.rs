@@ -38,6 +38,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
+use iii_compose::fx::boundary::SandboxChoice;
 use iii_compose::fx::error::FxError;
 use iii_compose::fx::json::Json;
 use iii_compose::fx::list::Checked;
@@ -288,6 +289,7 @@ impl Bench for HostBench {
         &self,
         folder: &Path,
         compose: Option<&Path>,
+        _sandbox: SandboxChoice,
         _progress: &Progress,
     ) -> Result<Checked, FxError> {
         assert!(compose.is_none(), "the worker runs alone");

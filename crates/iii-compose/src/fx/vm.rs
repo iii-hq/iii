@@ -8,8 +8,9 @@
 //! ephemeral `sandbox::*` calls of the stack's adapter.
 //!
 //! ```text
-//! create    sandbox::create {image, network: true, memory_mb, cpus}, 3 tries
-//! upload    one tar.gz (sandbox::fs::write, a stream), then tar -xzf in /work;
+//! create    sandbox::create {image, network: true, memory_mb, cpus, boundary}, 3 tries
+//! upload    one tar.gz (sandbox::fs::write, a stream), then tar -xzf in /work, as the
+//!           user of the guest (a jail maps one uid: a chown to another fails);
 //!           the library worker-clients the same way, read-only, at its place from
 //!           the worker folder: /worker-clients, or /work/worker-clients at the compose folder
 //! disk      scan.sh in /run/.iii-fx: a listing of the disk, against the last one
@@ -186,6 +187,10 @@ impl Vm {
         if let Some(cpus) = size.cpus {
             request["cpus"] = json!(cpus);
         }
+        let boundary = stack.boundary();
+        if let Some(boundary) = boundary {
+            request["boundary"] = json!(boundary.as_str());
+        }
         let mut last = String::new();
         for _ in 0..CREATE_TRIES {
             match stack
@@ -199,6 +204,11 @@ impl Vm {
                         )));
                     };
                     stack.vms().add(id);
+                    if let Some(boundary) = boundary {
+                        super::boundary::made(&created, boundary).map_err(|why| {
+                            sandbox_error(format!("sandbox::create for `{name}`: {why}"))
+                        })?;
+                    }
                     return Ok(Vm {
                         name: name.to_string(),
                         id: id.to_string(),
@@ -341,17 +351,9 @@ impl Vm {
     ) -> Result<(), FxError> {
         let staged = format!("{STATE}/upload.tar.gz");
         self.write(stack, &staged, Content::Bytes(archive)).await?;
-        self.must(
-            stack,
-            &format!(
-                "mkdir -p {dir} && cd {dir} && tar -xzf {staged} && rm {staged}",
-                dir = quote(dir),
-                staged = quote(&staged)
-            ),
-            what,
-        )
-        .await
-        .map(drop)
+        self.must(stack, &upload_script(&staged, dir), what)
+            .await
+            .map(drop)
     }
 
     /// Puts the files of the worker in `/work`, and reads the address of the host.
@@ -827,6 +829,17 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// The files of the tar.gz `staged` in `dir`. The files belong to the user of
+/// the guest, not to the uid of the host that the archive has: a jail maps one
+/// uid, and a chown to another fails.
+pub fn upload_script(staged: &str, dir: &str) -> String {
+    format!(
+        "mkdir -p {dir} && cd {dir} && tar --no-same-owner -xzf {staged} && rm {staged}",
+        dir = quote(dir),
+        staged = quote(staged)
+    )
+}
+
 /// Unpacks the library archive `staged` at `place` and makes it read-only:
 /// no write bit, then a read-only bind mount. `sandbox::fs::write` has no
 /// read-only mode, so the guest does it. The mount is best effort: when
@@ -849,7 +862,7 @@ pub fn library_script(staged: &str, place: &str, alias: Option<&str>) -> String 
         )
     });
     format!(
-        "mkdir -p {guest} && tar -xzf {staged} -C {guest} && rm {staged} && chmod -R a-w {guest} && \
+        "mkdir -p {guest} && tar --no-same-owner -xzf {staged} -C {guest} && rm {staged} && chmod -R a-w {guest} && \
          {{ {{ mount --bind {guest} {guest} && mount -o remount,bind,ro {guest}; }} 2>/dev/null || true; }}{link}",
         staged = quote(staged)
     )
@@ -1003,6 +1016,75 @@ mod tests {
         assert!(status.success());
         let out = std::fs::read_to_string(dir.path().join("out")).expect("out");
         assert_eq!(out, "x y\n");
+    }
+
+    /// A jail maps one uid: a tar that keeps the owners of the archive fails
+    /// there. The stub `tar` fails as it would, unless the script asks for the
+    /// user of the guest.
+    #[cfg(unix)]
+    #[test]
+    fn each_upload_unpacks_as_the_user_of_the_guest() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("dir");
+        let source = root.path().join("main.py");
+        std::fs::write(&source, "print(1)\n").expect("write");
+        let bytes = archive(&[(source, "main.py".into())]).expect("archive");
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let real = String::from_utf8(
+            std::process::Command::new("sh")
+                .args(["-c", "command -v tar"])
+                .output()
+                .expect("sh")
+                .stdout,
+        )
+        .expect("utf-8");
+        let stub = bin.join("tar");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *' --no-same-owner '*) ;; \
+                 *) echo 'tar: Cannot change ownership to uid 1000' >&2; exit 2 ;; esac\n\
+                 exec {} \"$@\"\n",
+                real.trim()
+            ),
+        )
+        .expect("write");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let run = |script: String| {
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("PATH", path)
+                .output()
+                .expect("sh");
+            assert!(out.status.success(), "{script}: {out:?}");
+        };
+        let staged = |name: &str| {
+            let staged = root.path().join(name);
+            std::fs::write(&staged, &bytes).expect("write");
+            staged.display().to_string()
+        };
+        let work = root.path().join("work");
+        run(upload_script(
+            &staged("worker.tar.gz"),
+            &work.display().to_string(),
+        ));
+        assert_eq!(
+            std::fs::read_to_string(work.join("main.py")).expect("read"),
+            "print(1)\n"
+        );
+        let clients = root.path().join("worker-clients");
+        run(library_script(
+            &staged("library.tar.gz"),
+            &clients.display().to_string(),
+            None,
+        ));
+        assert!(clients.join("main.py").is_file());
     }
 
     #[test]

@@ -91,6 +91,12 @@
         }
       ],
       "properties": {
+        "boundary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "cpus": {
           "format": "uint32",
           "minimum": 0.0,
@@ -147,6 +153,12 @@
     "response": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
+        "boundary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "image": {
           "type": "string"
         },
@@ -1089,6 +1101,12 @@
               "format": "uint64",
               "minimum": 0.0,
               "type": "integer"
+            },
+            "boundary": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "exec_in_flight": {
               "format": "uint32",
