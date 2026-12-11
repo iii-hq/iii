@@ -267,11 +267,18 @@ fn archive_name(file: &Path) -> String {
     slash_path(file)
 }
 
-/// The target of a link of the host, as the Linux of the VM reads it.
+/// The target of a link of the host, as the Linux of the VM reads it: the
+/// text of the link on Unix, else [`slash_target`].
 pub fn link_target(target: &Path) -> String {
-    if target.has_root() {
-        return text(&guest_path(target));
+    if cfg!(unix) {
+        return target.to_string_lossy().into_owned();
     }
+    slash_target(target)
+}
+
+/// `target` with `/` and no drive, each `..` kept: the kernel reads it
+/// after the links before it.
+pub fn slash_target(target: &Path) -> String {
     let parts: Vec<_> = target
         .components()
         .filter_map(|part| match part {
@@ -281,7 +288,11 @@ pub fn link_target(target: &Path) -> String {
             _ => None,
         })
         .collect();
-    parts.join("/")
+    let text = parts.join("/");
+    match target.has_root() {
+        true => format!("/{text}"),
+        false => text,
+    }
 }
 
 /// Refuses the host path `host` when its place in the builder VM is in
@@ -919,6 +930,13 @@ mod tests {
         let up: PathBuf = ["..", "real", "m"].iter().collect();
         assert_eq!(link_target(&up), "../real/m");
         assert_eq!(link_target(&host), "/Users/u/workers/state");
+        // A `..` after a link of the host is not the `..` of the text.
+        let mut deep = host.join("src");
+        deep.push("..");
+        deep.push("..");
+        deep.push("dep");
+        assert_eq!(slash_target(&deep), "/Users/u/workers/state/src/../../dep");
+        assert_eq!(link_target(&deep), slash_target(&deep));
     }
 
     #[cfg(windows)]
@@ -929,6 +947,7 @@ mod tests {
             Some("/Users/u/state")
         );
         assert_eq!(link_target(Path::new(r"C:\Users\u\real")), "/Users/u/real");
+        assert_eq!(link_target(Path::new(r"C:\p\w\..\dep")), "/p/w/../dep");
         assert_eq!(
             archive_name(Path::new(r"C:\Users\u\state\src\main.rs")),
             "Users/u/state/src/main.rs"
@@ -970,6 +989,17 @@ mod tests {
             link_entry(&link("/home/u/dep", "/home/u/real/dep")),
             ("home/u/dep".to_string(), "/home/u/real/dep".to_string())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_link_keeps_its_text_on_unix() {
+        let target = "/tmp/p/w/src/../../dep";
+        let link = Symlink {
+            path: PathBuf::from("/tmp/p/alias"),
+            target: PathBuf::from(target),
+        };
+        assert_eq!(link_entry(&link).1, target);
     }
 
     #[test]

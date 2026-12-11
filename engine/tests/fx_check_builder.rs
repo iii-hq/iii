@@ -193,7 +193,8 @@ fn with_placed_dependencies(root: &Path, worker: &Path) {
 /// The worker `linked`, a member of the workspace `lws` with two members at
 /// places of the host: `alias` (a link to `../lout/m`, which inherits the
 /// path dependency `lext` from `lws`), and `labs` at an absolute path, with an
-/// absolute `package.workspace` and a version from it.
+/// absolute `package.workspace` and a version from it. Its `src` is a link to
+/// `../../lsrc`, whose `#[path]` module is through the link `lalias -> lreal`.
 fn linked_workspace(root: &Path) -> PathBuf {
     let lib = |name: &str, more: &str| {
         format!(
@@ -225,8 +226,12 @@ fn linked_workspace(root: &Path) -> PathBuf {
                 "[package]\nname = \"linked\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
             ),
             (
-                "lws/linked/src/main.rs",
-                "fn main() {\n    println!(\"linked\");\n}\n",
+                "lsrc/main.rs",
+                "#[path = \"../lalias/x.rs\"]\nmod x;\n\nfn main() {\n    println!(\"{}\", x::name());\n}\n",
+            ),
+            (
+                "lreal/x.rs",
+                "pub fn name() -> &'static str {\n    \"linked\"\n}\n",
             ),
             (
                 "lout/m/Cargo.toml",
@@ -252,6 +257,8 @@ fn linked_workspace(root: &Path) -> PathBuf {
         ],
     );
     std::os::unix::fs::symlink("../lout/m", root.join("lws/alias")).expect("a link");
+    std::os::unix::fs::symlink("../../lsrc", root.join("lws/linked/src")).expect("a link");
+    std::os::unix::fs::symlink("lreal", root.join("lalias")).expect("a link");
     root.join("lws/linked")
 }
 

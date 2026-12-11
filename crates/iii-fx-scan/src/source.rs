@@ -6,7 +6,7 @@
 
 //! The files of a worker folder that the scan reads.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -450,6 +450,36 @@ fn parse_rust(path: &Path, code: &[u8]) -> Result<Tree> {
 /// too. A file that is not there, a module of tests, and a generated file are
 /// not in the list.
 pub fn path_modules(folder: &Path, roots: &[String]) -> Result<Vec<PathBuf>> {
+    let found = modules_of(folder, roots, false)?;
+    Ok(found.into_iter().map(|(_, canonical)| canonical).collect())
+}
+
+/// [`path_modules`] for a build, in the same order: each file with the path
+/// that rustc opens (the path of its `#[path]` or `mod`, from the folder of
+/// its module, as written) and its canonical path. With the crate roots that
+/// a link to a folder keeps out of [`sources`] (`src -> ../shared-src`), and
+/// their modules.
+pub fn path_modules_declared(folder: &Path, roots: &[String]) -> Result<Vec<(PathBuf, PathBuf)>> {
+    modules_of(folder, roots, true)
+}
+
+/// The crate roots that Cargo finds by itself in `folder`, as paths from it.
+fn default_roots(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = ["src/main.rs", "src/lib.rs", "build.rs"]
+        .map(str::to_string)
+        .to_vec();
+    if let Ok(entries) = fs::read_dir(folder.join("src/bin")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            names.push(format!("src/bin/{name}"));
+            names.push(format!("src/bin/{name}/main.rs"));
+        }
+    }
+    names
+}
+
+fn modules_of(folder: &Path, roots: &[String], build: bool) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let named = roots;
     let roots: BTreeSet<PathBuf> = roots
         .iter()
         .filter_map(|root| fs::canonicalize(folder.join(root)).ok())
@@ -472,8 +502,20 @@ pub fn path_modules(folder: &Path, roots: &[String]) -> Result<Vec<PathBuf>> {
         modules(root, dir, relative.as_deref(), false, &mut next);
         listed.insert(canonical);
     }
+    if build {
+        // A crate root behind a link to a folder: it owns its folder.
+        for name in default_roots(folder).iter().chain(named) {
+            let path = folder.join(name);
+            if path.is_file()
+                && let Ok(canonical) = fs::canonicalize(&path)
+                && !listed.contains(&canonical)
+            {
+                next.push((path, None));
+            }
+        }
+    }
     let mut seen = BTreeSet::new();
-    let mut out = BTreeSet::new();
+    let mut out = BTreeMap::new();
     while let Some((path, relative)) = next.pop() {
         if !path.is_file() {
             continue; // not there: as a `mod` of a file that is not there
@@ -499,8 +541,11 @@ pub fn path_modules(folder: &Path, roots: &[String]) -> Result<Vec<PathBuf>> {
             &mut next,
         );
         if new {
-            out.insert(canonical);
+            out.entry(canonical).or_insert(path);
         }
     }
-    Ok(out.into_iter().collect())
+    Ok(out
+        .into_iter()
+        .map(|(canonical, path)| (path, canonical))
+        .collect())
 }
