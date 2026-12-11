@@ -6184,6 +6184,70 @@ mod tests {
     }
 
     #[test]
+    fn test_log_storage_where_dotted_key_falls_back_to_a_shorter_attribute_name() {
+        let storage = otel::InMemoryLogStorage::new(100);
+        storage.add_logs(vec![make_log_with_attributes(
+            "both",
+            "svc",
+            1000,
+            &[
+                (
+                    "log",
+                    serde_json::json!({"data": {"id": "outer", "other": "shadowed"}}),
+                ),
+                ("log.data", serde_json::json!({"other": "inner"})),
+            ],
+        )]);
+        for (key, value, expected) in [
+            // `log.data` is the longer name, so its `other` is the one read.
+            ("log.data.other", "inner", vec!["both"]),
+            ("log.data.other", "shadowed", vec![]),
+            // `log.data` has no `id`, so `log` is tried next.
+            ("log.data.id", "outer", vec!["both"]),
+            ("log.data.none", "outer", vec![]),
+        ] {
+            let attrs = pairs(&[(key, value)]);
+            let (_, logs) = storage.get_logs_where(
+                &otel::LogsFilter {
+                    attributes: Some(&attrs),
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            assert_eq!(bodies(&logs), expected, "{key}={value}");
+        }
+    }
+
+    #[test]
+    fn test_log_storage_where_long_dotted_key_returns_quickly() {
+        // Many dots and no matching attribute: one pass over the key per
+        // record, not a hash of every prefix (quadratic in the key).
+        let storage = attribute_test_storage();
+        let key = "x.".repeat(128 * 1024);
+        let attrs = pairs(&[(key.as_str(), "1")]);
+        let started = std::time::Instant::now();
+        let (included, _) = storage.get_logs_where(
+            &otel::LogsFilter {
+                attributes: Some(&attrs),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let (kept, _) = storage.get_logs_where(
+            &otel::LogsFilter {
+                exclude_attributes: Some(&attrs),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!((included, kept), (0, 3));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
     fn test_log_storage_where_exclude_attributes_drops_any_match() {
         let storage = attribute_test_storage();
         let excl = pairs(&[("status", "500"), ("retry", "true")]);

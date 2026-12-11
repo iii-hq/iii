@@ -5273,9 +5273,18 @@ fn log_attribute<'a>(log: &'a StoredLog, key: &str) -> Option<&'a serde_json::Va
     if let Some(value) = log.attributes.get(key) {
         return Some(value);
     }
-    key.match_indices('.').rev().find_map(|(at, _)| {
-        let root = log.attributes.get(&key[..at])?;
-        key[at + 1..]
+    // Candidates come from the record's own attribute names, not from every
+    // prefix of the key, so a key with many dots costs one pass over it.
+    let mut roots: Vec<(&String, &serde_json::Value)> = log
+        .attributes
+        .iter()
+        .filter(|(name, _)| {
+            key.as_bytes().get(name.len()) == Some(&b'.') && key.starts_with(name.as_str())
+        })
+        .collect();
+    roots.sort_unstable_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    roots.into_iter().find_map(|(name, root)| {
+        key[name.len() + 1..]
             .split('.')
             .try_fold(root, |value, segment| value.as_object()?.get(segment))
     })
