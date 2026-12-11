@@ -185,6 +185,18 @@ pub enum ComposeError {
         range: String,
     },
 
+    /// iii fx: the `interface.json` of a `path://` worker is older than its source, or the
+    /// compare cannot run, and its `fx.stale` is `refuse`.
+    #[error(
+        "container '{container}' does not start: {reason}. Its fx.stale is refuse: run `iii call \
+         fx::check path={dir}` to write the file again, or set fx.stale to warn"
+    )]
+    InterfaceStale {
+        container: String,
+        reason: String,
+        dir: String,
+    },
+
     #[error(
         "container '{container}': runtime.base_image '{value}' is not an image reference, such as \
          docker.io/library/alpine:3.20"
@@ -889,6 +901,7 @@ impl ComposeError {
                 "VM_SCRIPTS_MISSING"
             }
             Self::SandboxAdapterTooOld { .. } => "SANDBOX_ADAPTER_TOO_OLD",
+            Self::InterfaceStale { .. } => "INTERFACE_STALE",
             Self::SandboxRunNotAVmWorker { .. } => "SANDBOX_RUN_NOT_A_VM_WORKER",
             Self::SandboxBuildWithoutRun { .. } => "SANDBOX_BUILD_WITHOUT_RUN",
             Self::SandboxRunWithoutBuild { .. } => "SANDBOX_RUN_WITHOUT_BUILD",

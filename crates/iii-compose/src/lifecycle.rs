@@ -1542,6 +1542,24 @@ async fn start_one_until_shutdown(
         })?;
     }
 
+    // iii fx: compared now, as the build or `pre_run` can write `interface.json`. A refused start
+    // undoes `pre_run`, as a failed readiness does.
+    let compared = {
+        let operation = operation_id.and_then(crate::operation::active);
+        wait_or_interrupt!(crate::fx::start::check(
+            ctx.file,
+            key,
+            container,
+            operation.as_deref()
+        ))
+    };
+    if let Err(error) = compared {
+        if container.scripts.pre_run.is_some() {
+            fire_post_run(ctx, &spawn_ctx, container).await;
+        }
+        return Err(error.into());
+    }
+
     // iii fx: chosen now, as the build or `pre_run` can write `interface.json`.
     let mut run_env = user_env.clone();
     if let Some(interface) = interface_env(&ctx.file.path, key, container) {
