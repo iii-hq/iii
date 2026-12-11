@@ -22,7 +22,7 @@
 
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -30,6 +30,7 @@ use std::{
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
+use tokio::task::JoinHandle;
 
 use crate::{
     config::{ComposeFile, WorkerSource},
@@ -92,11 +93,54 @@ pub(crate) async fn report(event: &str, properties: Value) {
 /// waits for it. One that leaves has to wait, or the report never goes out.
 pub(crate) async fn send_waiting(reports: Vec<Report>, wait: bool) {
     if wait {
-        send(reports).await;
+        send_before_exit(reports).await;
     } else {
         tokio::spawn(send(reports));
     }
 }
+
+/// Sends a batch the process is about to leave after, and finishes the
+/// pending start send beside it, so leaving does not abandon the start.
+///
+/// Both run at once, so the exit waits for one reporter timeout, not two.
+async fn send_before_exit(reports: Vec<Report>) {
+    tokio::join!(UP_STARTED_SEND.drain(), send(reports));
+}
+
+/// A send that was not waited for when it started, kept so that a process
+/// about to leave can still finish it.
+#[derive(Default)]
+pub(crate) struct PendingSend(Mutex<Option<JoinHandle<()>>>);
+
+impl PendingSend {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// Starts sending `reports` without waiting, and keeps the send.
+    pub(crate) fn spawn(&self, reports: Vec<Report>) {
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending = Some(tokio::spawn(send(reports)));
+    }
+
+    /// Waits for the kept send, if there is one still to finish.
+    pub(crate) async fn drain(&self) {
+        let pending = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pending) = pending {
+            let _ = pending.await;
+        }
+    }
+}
+
+/// The `compose_up_started` send, while it may still be in flight.
+static UP_STARTED_SEND: PendingSend = PendingSend::new();
 
 /// Set once this process has reported a startup.
 ///
@@ -124,6 +168,10 @@ pub(crate) fn up_reports(properties: Value, result: Option<&OpResult>) -> Vec<Re
 /// Set once this process has reported the start of a startup.
 static UP_STARTED_REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// The declaration the start reported, so a finish sent from an error path
+/// that no longer has the parsed file reports the same one.
+static UP_STARTED_SHAPE: OnceLock<ProjectShape> = OnceLock::new();
+
 /// Builds the `compose_up_started` report for one startup.
 pub(crate) fn up_started_report(shape: ProjectShape, frozen: bool) -> Report {
     (UP_STARTED.to_string(), up_started_properties(shape, frozen))
@@ -131,24 +179,40 @@ pub(crate) fn up_started_report(shape: ProjectShape, frozen: bool) -> Report {
 
 /// Claims the start of the startup for this process, once.
 fn claim_up_started(shape: ProjectShape, frozen: bool) -> Option<Report> {
-    (!UP_STARTED_REPORTED.swap(true, Ordering::AcqRel)).then(|| up_started_report(shape, frozen))
+    if UP_STARTED_REPORTED.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let _ = UP_STARTED_SHAPE.set(shape);
+    Some(up_started_report(shape, frozen))
+}
+
+/// The declaration a failed startup reports: the one its start reported,
+/// or, when nothing reported a start, the one the error path has.
+fn failure_shape(started: Option<ProjectShape>, fallback: ProjectShape) -> ProjectShape {
+    started.unwrap_or(fallback)
 }
 
 /// Reports that a startup began, unless this process already did.
 ///
-/// Never waited for: a startup must not be held or failed by its report.
+/// Never waited for: a startup must not be held or failed by its report. The
+/// send is kept, so a process that leaves early finishes it first.
 pub(crate) async fn report_up_started(shape: ProjectShape, frozen: bool) {
-    send_waiting(claim_up_started(shape, frozen).into_iter().collect(), false).await;
+    if let Some(report) = claim_up_started(shape, frozen) {
+        UP_STARTED_SEND.spawn(vec![report]);
+    }
 }
 
 /// Reports a startup that failed before the daemon could report it itself.
 ///
 /// A startup that failed before it reported its start sends that start in
-/// the same batch, so every finish has a start before it.
+/// the same batch, so every finish has a start before it. One that already
+/// reported its start reports the declaration that start carried, since the
+/// error path no longer has the parsed file.
 pub(crate) async fn report_up_never_started(shape: ProjectShape, frozen: bool, error_kind: &str) {
     if UP_REPORTED.load(Ordering::Acquire) {
         return;
     }
+    let shape = failure_shape(UP_STARTED_SHAPE.get().copied(), shape);
     let mut reports: Vec<Report> = claim_up_started(shape, frozen).into_iter().collect();
     reports.extend(up_reports(
         up_properties(
@@ -163,7 +227,7 @@ pub(crate) async fn report_up_never_started(shape: ProjectShape, frozen: bool, e
         ),
         None,
     ));
-    send(reports).await;
+    send_before_exit(reports).await;
 }
 
 /// What a project declares, before anything is resolved or started.
@@ -651,5 +715,37 @@ mod tests {
         assert!(claim_up_started(ProjectShape::default(), false).is_none());
         report_up_started(ProjectShape::default(), false).await;
         assert!(UP_STARTED_REPORTED.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn a_kept_start_returns_at_once_and_is_finished_before_an_exit() {
+        let recorder = recorder::install();
+        let marker = recorder::marker();
+        let pending = PendingSend::new();
+
+        let began = std::time::Instant::now();
+        pending.spawn(vec![(UP_STARTED.to_string(), json!({"marker": marker}))]);
+        assert!(
+            began.elapsed() < recorder::HOLD,
+            "the start held its caller"
+        );
+        assert!(recorder.reports_where(|p| p["marker"] == marker).is_empty());
+
+        pending.drain().await;
+        assert_eq!(recorder.reports_where(|p| p["marker"] == marker).len(), 1);
+        // Drained once: a second exit path has nothing left to wait for.
+        pending.drain().await;
+    }
+
+    #[test]
+    fn a_failure_after_the_start_reports_the_declaration_the_start_reported() {
+        let parsed = ProjectShape {
+            declared: 1,
+            source_package: 1,
+            managed_engine: true,
+            ..ProjectShape::default()
+        };
+        assert_eq!(failure_shape(Some(parsed), ProjectShape::default()), parsed);
+        assert_eq!(failure_shape(None, parsed), parsed);
     }
 }

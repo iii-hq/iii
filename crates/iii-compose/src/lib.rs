@@ -225,7 +225,9 @@ pub async fn run(cli: ComposeCli) -> i32 {
             Err(err) => {
                 // A file that does not parse, or a lock that is out of date,
                 // fails here without a daemon to report it. Every failure the
-                // daemon did report stays silent.
+                // daemon did report stays silent. A failure after the start
+                // was reported (an occupied engine port) reports the
+                // declaration that start carried, not this default.
                 if start {
                     telemetry::report_up_never_started(
                         telemetry::ProjectShape::default(),
