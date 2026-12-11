@@ -26,8 +26,11 @@ type: "reference"
 
   The first command publishes local `path://` workers as private packages for the team. Use
   a Cloud login, an API key in `III_TOKEN`, or a GitHub Actions key with OIDC; CI keys need
-  the `publish` permission. A separate registry publish key is not required. The second
-  command uploads only the generated compose file and lock from `.iii/cloud/`, not the source
+  the `publish` permission. No separate registry key is needed when the Cloud server supports
+  publishing. If it returns `503 NOT_CONFIGURED`, the CLI uses a saved registry publish key
+  or fails if none is available. In that case you can set `REGISTRY_API_KEY` and retry.
+
+  The second command uploads only the generated compose file and lock from `.iii/cloud/`, not the source
   tree. This two-file upload is specific to a prebuilt environment: a Cloud server that does
   not report the deployment mode still receives the folder, with a warning. See
   [Managing iii Cloud deployments](../using-iii/cli#managing-iii-cloud-deployments).
@@ -41,7 +44,8 @@ type: "reference"
 
   ## Observe calls from the terminal
 
-  `iii observe` prints one JSON line for each successful call. Use `--filter` to select calls
+  `iii observe` streams successful calls as JSON lines. Delivery is best effort: if stdout is
+  slow and the queue fills, observations can be dropped. Use `--filter` to select calls
   and `--once` to exit after the first match. For example, wait for one change in the `run` scope:
 
   ```bash
