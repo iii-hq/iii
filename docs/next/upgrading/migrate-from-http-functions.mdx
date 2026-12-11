@@ -121,10 +121,11 @@ environment instead of the engine's.
         });
         const text = await res.text();
         if (res.status >= 400) {
-          // An InvocationError reaches the caller with its code: keep the service's.
+          // An InvocationError reaches the caller with its code: keep the service's, a string.
           let code = `HTTP ${res.status}`;
           try {
-            code = JSON.parse(text)?.error?.code ?? code;
+            const serviceCode = JSON.parse(text)?.error?.code;
+            if (typeof serviceCode === "string") code = serviceCode;
           } catch {
             // Not a JSON error body.
           }
@@ -186,11 +187,14 @@ environment instead of the engine's.
                     return json.loads(error.read())
                 except ValueError:
                     return None
-            # An InvocationError reaches the caller with its code: keep the service's.
+            # An InvocationError reaches the caller with its code: keep the service's, a string.
+            code = f"HTTP {error.code}"
             try:
-                code = json.loads(error.read())["error"]["code"]
+                service_code = json.loads(error.read())["error"]["code"]
+                if isinstance(service_code, str):
+                    code = service_code
             except (ValueError, KeyError, TypeError):
-                code = f"HTTP {error.code}"
+                pass  # Not a JSON error body.
             raise InvocationError(code, "math service request failed") from error
         return json.loads(body) if body else None
 
