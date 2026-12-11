@@ -184,8 +184,8 @@ fn llvm_archives_of_the_vm_give_the_snapshots_of_validate_py() {
 fn llvm_last_of_two_archives_is_the_last_of_the_merge_of_their_raws() {
     let lines = |path: &str| -> Lines {
         llvm_lines(
-            &read(&format!("llvm-pending/{path}.json")),
-            Path::new("/worker"),
+            &export_at(&format!("llvm-pending/{path}.json"), "llvm/worker"),
+            &fixture("llvm/worker"),
         )
         .unwrap()
     };
@@ -238,10 +238,12 @@ fn llvm_last_of_two_archives_is_the_last_of_the_merge_of_their_raws() {
 #[test]
 fn llvm_snapshots_are_the_ones_of_validate_py() {
     for n in 1..=SNAPSHOTS {
+        // The lines of a file stop at its end: the export names the files
+        // of the fixture worker.
         let lines = |part: &str| -> Lines {
             llvm_lines(
-                &read(&format!("llvm/s{n}.{part}.json")),
-                Path::new("/worker"),
+                &export_at(&format!("llvm/s{n}.{part}.json"), "llvm/worker"),
+                &fixture("llvm/worker"),
             )
             .unwrap()
         };

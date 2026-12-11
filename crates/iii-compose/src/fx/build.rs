@@ -281,6 +281,10 @@ pub struct Coverage {
     /// Rust: the channel whose LLVM tools rustup installs in that VM (a named
     /// channel of the toolchain file); `None`: the Rust of its image.
     pub toolchain: Option<String>,
+    /// Rust: the files of its build out of `folder` (a `#[path]` module, a
+    /// path dependency). Its coverage may name them, and no other file out of
+    /// `folder`.
+    pub build_files: Vec<PathBuf>,
 }
 
 /// Why a build did not end.
@@ -642,6 +646,7 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         folder: request.folder.clone(),
         binary: binary.clone().filter(|_| tool == Tool::Llvm),
         toolchain: None,
+        build_files: Vec::new(),
     });
     Ok(Built {
         kind: plan.kind,
@@ -1794,7 +1799,8 @@ not json: a line of a tool
                 tool: Tool::CoveragePy,
                 folder,
                 binary: None,
-                toolchain: None
+                toolchain: None,
+                build_files: Vec::new(),
             })
         );
         assert_eq!(built.log, temp.join("logs/build-audit.log"));

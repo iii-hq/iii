@@ -10,14 +10,14 @@
 //! read on the host with `go tool covdata`.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -31,6 +31,11 @@ pub type GoTotals = BTreeMap<(String, String), u64>;
 /// trusted. An archive of the `state` worker decodes to 860 KB (two exports
 /// of 424 KB); this is about 78 times that.
 pub const LLVM_ARCHIVE_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// The most lines that the host keeps from one LLVM export, over its files.
+/// Each file stops at its last line on the host first; this is a backstop.
+/// An export of the `state` worker has 2392.
+pub const LLVM_LINES_BUDGET: usize = 1_000_000;
 
 /// Takes the archives of the snapshots of one worker, in order, and gives one
 /// [`Snapshot`] for each good snapshot (`HostCoverage` of validate.py, for
@@ -57,6 +62,11 @@ pub struct HostCoverage {
     exports: Option<(Lines, Lines)>,
     /// LLVM: the decoded bytes of one archive, at most.
     budget: u64,
+    /// LLVM: the lines of one export, at most.
+    lines_budget: usize,
+    /// LLVM: the files of the build out of the worker folder, which an export
+    /// may name.
+    outside: BTreeSet<PathBuf>,
     /// V8, coverage.py: the summaries since the last good snapshot, as one:
     /// each line of their `last`, and the newest total.
     summaries: Option<Snapshot>,
@@ -83,6 +93,17 @@ impl HostCoverage {
         Self::from_parts(tool, worker_folder, dir, program, module)
     }
 
+    /// Rust: the files of the worker's build out of its folder (a `#[path]`
+    /// module, a path dependency). Its export may name them; a name out of
+    /// the folder and of these files makes its archive rejected.
+    pub fn with_build_files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.outside = files
+            .into_iter()
+            .filter(|file| !file.starts_with(&self.folder))
+            .collect();
+        self
+    }
+
     fn from_parts(
         tool: Tool,
         folder: &Path,
@@ -105,6 +126,8 @@ impl HostCoverage {
             pending: Vec::new(),
             exports: None,
             budget: LLVM_ARCHIVE_BUDGET,
+            lines_budget: LLVM_LINES_BUDGET,
+            outside: BTreeSet::new(),
             summaries: None,
             note: None,
         })
@@ -256,7 +279,12 @@ impl HostCoverage {
         bytes: &[u8],
         notes: &mut Vec<String>,
     ) -> Result<(), Failure> {
-        let read = read_exports(bytes, self.budget, &self.folder)
+        let bounds = Bounds {
+            folder: &self.folder,
+            outside: &self.outside,
+            lines: self.lines_budget,
+        };
+        let read = read_exports(bytes, self.budget, &bounds)
             .map_err(|error| Failure::Rejected(format!("archive {seq}: {error}")))?;
         let before = notes.len();
         for line in read
@@ -431,7 +459,7 @@ struct Exports {
 /// Reads an LLVM archive with at most `budget` decoded bytes: its `notes`,
 /// and the lines of `last.json` and `total.json`, each parsed as it streams.
 /// The other entries are skipped and not kept.
-fn read_exports(bytes: &[u8], budget: u64, folder: &Path) -> Result<Exports, String> {
+fn read_exports(bytes: &[u8], budget: u64, bounds: &Bounds) -> Result<Exports, String> {
     let over = Rc::new(Cell::new(false));
     let stream = Budget {
         inner: tar_reader(bytes),
@@ -439,7 +467,7 @@ fn read_exports(bytes: &[u8], budget: u64, folder: &Path) -> Result<Exports, Str
         over: Rc::clone(&over),
     };
     let mut read = Exports::default();
-    let done = read_entries(tar::Archive::new(stream), folder, &mut read);
+    let done = read_entries(tar::Archive::new(stream), bounds, &mut read);
     if over.get() {
         return Err(format!(
             "its tar.gz decodes to more than LLVM_ARCHIVE_BUDGET ({budget} bytes)"
@@ -450,7 +478,7 @@ fn read_exports(bytes: &[u8], budget: u64, folder: &Path) -> Result<Exports, Str
 
 fn read_entries(
     mut tar: tar::Archive<impl Read>,
-    folder: &Path,
+    bounds: &Bounds,
     read: &mut Exports,
 ) -> Result<(), String> {
     let unread = |error: std::io::Error| format!("its tar.gz does not read: {error}");
@@ -475,7 +503,7 @@ fn read_entries(
         };
         let json: Value = serde_json::from_reader(BufReader::new(&mut entry))
             .map_err(|error| format!("the llvm-cov export is not JSON: {error}"))?;
-        *slot = Some(export_lines(&json, folder).map_err(|error| format!("{error:#}"))?);
+        *slot = Some(export_lines(&json, bounds).map_err(|error| format!("{error:#}"))?);
     }
     Ok(())
 }
@@ -693,16 +721,31 @@ fn go_span(span: &str) -> Option<(u32, u32)> {
 ///
 /// A segment is `[line, column, count, has count, region entry, gap]`. A line
 /// gets the count of each segment that starts on it. A line inside a region,
-/// with no segment of its own, gets the count of the segment before it. An
-/// export that is not JSON, or has no `data[0].files`, is an error; one with
-/// no file is no error.
+/// with no segment of its own, gets the count of the segment before it. The
+/// lines of a file stop at its last line in `folder`. An export that is not
+/// JSON, or has no `data[0].files`, is an error; one with no file is no
+/// error. So is a file name under `folder` that goes out of it (with `..`,
+/// an empty or `.` part, or a NUL), and an export of more than
+/// [`LLVM_LINES_BUDGET`] lines.
 pub fn llvm_lines(export: &str, folder: &Path) -> Result<Lines> {
     let json: Value = serde_json::from_str(export).context("the llvm-cov export is not JSON")?;
-    export_lines(&json, folder)
+    let bounds = Bounds {
+        folder,
+        outside: &BTreeSet::new(),
+        lines: LLVM_LINES_BUDGET,
+    };
+    export_lines(&json, &bounds)
+}
+
+/// What an LLVM export may name, and how many lines it may give.
+struct Bounds<'a> {
+    folder: &'a Path,
+    outside: &'a BTreeSet<PathBuf>,
+    lines: usize,
 }
 
 /// [`llvm_lines`] of a parsed export.
-fn export_lines(json: &Value, folder: &Path) -> Result<Lines> {
+fn export_lines(json: &Value, bounds: &Bounds) -> Result<Lines> {
     let mut out = Lines::new();
     let files = json
         .get("data")
@@ -711,16 +754,23 @@ fn export_lines(json: &Value, folder: &Path) -> Result<Lines> {
         .and_then(Value::as_array)
         .context("the llvm-cov export has no data[0].files")?;
     // As Python's str(Path): no trailing slash.
-    let folder: PathBuf = folder.components().collect();
+    let folder: PathBuf = bounds.folder.components().collect();
     let prefix = format!("{}/", folder.display());
+    // The number of lines of each file on the host.
+    let mut ends: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut kept = 0usize;
     for entry in files {
-        let Some(file) = entry
-            .get("filename")
-            .and_then(Value::as_str)
-            .and_then(|name| name.strip_prefix(&prefix))
-        else {
+        let Some(name) = entry.get("filename").and_then(Value::as_str) else {
             continue;
         };
+        let Some(file) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        worker_file(&folder, file, bounds.outside)
+            .map_err(|why| anyhow::anyhow!("the export names {name:?}: {why}"))?;
+        let end = *ends
+            .entry(file)
+            .or_insert_with(|| u32::try_from(read_source(&folder, file).len()).unwrap_or(u32::MAX));
         let lines = out.entry(file.to_string()).or_default();
         let segments: Vec<Segment> = entry
             .get("segments")
@@ -728,22 +778,63 @@ fn export_lines(json: &Value, folder: &Path) -> Result<Lines> {
             .map(|list| list.iter().filter_map(segment).collect())
             .unwrap_or_default();
         for &(line, _, count, has_count, _, gap) in &segments {
-            if has_count && !gap {
+            if has_count && !gap && (1..=end).contains(&line) {
                 lines.entry(line).or_default().push(count);
             }
         }
         let mut sorted = segments;
         sorted.sort();
         for (i, &(line, _, count, has_count, _, gap)) in sorted.iter().enumerate() {
-            let stop = sorted.get(i + 1).map_or(line, |next| next.0);
+            let stop = sorted
+                .get(i + 1)
+                .map_or(line, |next| next.0)
+                .min(end.saturating_add(1));
             if has_count && !gap {
                 for n in line.saturating_add(1)..stop {
                     lines.entry(n).or_insert_with(|| vec![count]);
                 }
             }
         }
+        // A file named again counts again.
+        kept = kept.saturating_add(lines.len());
+        if kept > bounds.lines {
+            bail!(
+                "the llvm-cov export has more than LLVM_LINES_BUDGET ({}) lines",
+                bounds.lines
+            );
+        }
     }
     Ok(out)
+}
+
+/// Checks `file`, the name of a file of an export after the worker folder:
+/// no empty or `.` part and no NUL, and with its `..` parts taken as text, a
+/// place in `folder` or one of `outside`. A link of the developer does not
+/// make a file of `folder` out of it; a name through a link that opens one of
+/// `outside` (a `#[path]` module) is good too.
+fn worker_file(folder: &Path, file: &str, outside: &BTreeSet<PathBuf>) -> Result<(), String> {
+    let mut path = folder.to_path_buf();
+    for part in file.split('/') {
+        match part {
+            "" | "." => return Err("an empty or `.` part".to_string()),
+            _ if part.contains('\0') => return Err("a NUL".to_string()),
+            ".." => {
+                if !path.pop() {
+                    return Err("a `..` above the root".to_string());
+                }
+            }
+            part => path.push(part),
+        }
+    }
+    if path.starts_with(folder) || outside.contains(&path) {
+        return Ok(());
+    }
+    if !outside.is_empty()
+        && fs::canonicalize(folder.join(file)).is_ok_and(|real| outside.contains(&real))
+    {
+        return Ok(());
+    }
+    Err("out of the worker folder and of the files of its build".to_string())
 }
 
 /// `(line, column, count, has count, region entry, gap)`.
@@ -882,15 +973,22 @@ mod tests {
 
     #[test]
     fn llvm_lines_reads_the_segments_of_the_worker_files() {
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().join("w");
+        fs::create_dir_all(w.join("src")).unwrap();
+        fs::write(w.join("src/main.rs"), "x\n".repeat(9)).unwrap();
+        fs::write(w.join("src/empty.rs"), "").unwrap();
+        let main = named(&w, "src/main.rs");
+        let empty = named(&w, "src/empty.rs");
         let json = export(&[
             (
-                "/w/src/main.rs",
+                &main,
                 "[[1,1,1,true,true,false],[3,5,0,true,true,false],[3,9,1,true,false,false],[5,2,0,false,false,false],[7,1,4,true,true,true],[8,1,0,false,false,false]]",
             ),
             ("/elsewhere/lib.rs", "[[1,1,1,true,true,false]]"),
-            ("/w/src/empty.rs", "[]"),
+            (&empty, "[]"),
         ]);
-        let lines = llvm_lines(&json, Path::new("/w/")).unwrap();
+        let lines = llvm_lines(&json, &w.join("")).unwrap();
         assert_eq!(
             lines.keys().collect::<Vec<_>>(),
             ["src/empty.rs", "src/main.rs"]
@@ -901,6 +999,175 @@ mod tests {
         assert_eq!(
             counts(&lines, "src/main.rs"),
             [(1, vec![1]), (2, vec![1]), (3, vec![0, 1]), (4, vec![1])]
+        );
+    }
+
+    /// `folder/file` as a JSON string of an export, without its quotes.
+    fn named(folder: &Path, file: &str) -> String {
+        let name = serde_json::to_string(&format!("{}/{file}", folder.display())).unwrap();
+        name[1..name.len() - 1].to_string()
+    }
+
+    /// A segment on the last line that a u32 holds: the lines stop at the end
+    /// of the file on the host.
+    #[test]
+    fn llvm_lines_stop_at_the_end_of_each_file() {
+        let work = tempfile::tempdir().unwrap();
+        fs::create_dir_all(work.path().join("src")).unwrap();
+        fs::write(work.path().join("src/main.rs"), "a\nb\nc\nd\n").unwrap();
+        let json = export(&[(
+            &named(work.path(), "src/main.rs"),
+            "[[1,1,1,true,true,false],[4294967295,1,0,false,false,false]]",
+        )]);
+        let start = std::time::Instant::now();
+        let lines = llvm_lines(&json, work.path()).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // Four lines, and the empty one after the last newline.
+        assert_eq!(
+            counts(&lines, "src/main.rs"),
+            (1..=5).map(|n| (n, vec![1])).collect::<Vec<_>>()
+        );
+        // A segment past the end is no line; a file not on the host has none.
+        let json = export(&[
+            (
+                &named(work.path(), "src/main.rs"),
+                "[[4294967295,1,7,true,true,false]]",
+            ),
+            (
+                &named(work.path(), "src/gone.rs"),
+                "[[1,1,1,true,true,false],[9,1,0,false,false,false]]",
+            ),
+        ]);
+        let lines = llvm_lines(&json, work.path()).unwrap();
+        assert!(lines["src/main.rs"].is_empty());
+        assert!(lines["src/gone.rs"].is_empty());
+    }
+
+    /// The lines of all the files of an export count toward its budget, a
+    /// file named again too.
+    #[test]
+    fn llvm_export_over_the_lines_budget_is_left_out_with_a_note() {
+        assert_eq!(LLVM_LINES_BUDGET, 1_000_000);
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, lines) = rust_worker(work.path());
+        host.lines_budget = 3;
+        let three = lines(&[(1, 1), (2, 1), (3, 1)]);
+        let good = |seq| exports(seq, &[("./last.json", &three), ("./total.json", &three)]);
+        assert!(host.add(&[good(1)]).is_some(), "{:?}", host.note());
+        let file = named(&work.path().join("worker"), "src/main.rs");
+        let segments = "[[1,1,1,true,true,false],[3,99,0,false,false,false]]";
+        let twice = export(&[(&file, segments), (&file, segments)]);
+        let archive = exports(2, &[("./last.json", &twice), ("./total.json", &three)]);
+        assert_eq!(host.add(&[archive]), None);
+        assert_eq!(
+            host.note(),
+            Some("archive 2: the llvm-cov export has more than LLVM_LINES_BUDGET (3) lines")
+        );
+        assert_eq!(host.taken(), 2);
+    }
+
+    /// A name that goes out of the worker folder, by `..` or other forms,
+    /// makes the archive rejected: the host does not read that file.
+    #[test]
+    fn llvm_archive_naming_a_file_out_of_the_folder_is_rejected() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("a/w");
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(work.path().join("outside.txt"), "secret\n").unwrap();
+        let mut host = HostCoverage::new(Tool::Llvm, &folder, &work.path().join("data")).unwrap();
+        let zero = "[[1,1,0,true,true,false],[1,9,0,false,false,false]]";
+        for (seq, file, why) in [
+            (
+                1,
+                "../../outside.txt",
+                "out of the worker folder and of the files of its build",
+            ),
+            (
+                2,
+                "src/../../../outside.txt",
+                "out of the worker folder and of the files of its build",
+            ),
+            (3, "./src/main.rs", "an empty or `.` part"),
+            (4, "src//main.rs", "an empty or `.` part"),
+            (5, "src/main.rs/", "an empty or `.` part"),
+            (6, "src/\0main.rs", "a NUL"),
+        ] {
+            let json = export(&[(&named(&folder, file), zero)]);
+            let archive = exports(seq, &[("./last.json", &json), ("./total.json", &json)]);
+            assert_eq!(host.add(&[archive]), None, "{file}");
+            let note = host.note().unwrap();
+            assert!(
+                note.starts_with(&format!("archive {seq}: the export names ")),
+                "{note}"
+            );
+            assert!(note.ends_with(why), "{note}");
+            assert!(!note.contains("secret"), "{note}");
+            assert_eq!(host.taken(), seq);
+        }
+        // A `..` that stays in the folder is a file of it.
+        let json = export(&[(&named(&folder, "src/../src/main.rs"), zero)]);
+        let archive = exports(7, &[("./last.json", &json), ("./total.json", &json)]);
+        let snapshot = host
+            .add(&[archive])
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(
+            snapshot.total["src/../src/main.rs"].not_run,
+            [(1, "fn main() {}".into())]
+        );
+    }
+
+    /// A file of the build out of the folder (a `#[path]` module) is read
+    /// when the build gave it; a folder link of the developer is followed.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_reads_a_build_file_out_of_the_folder_and_through_a_folder_link() {
+        let work = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(work.path()).unwrap();
+        let folder = root.join("w");
+        fs::create_dir_all(&folder).unwrap();
+        // src -> ../shared/a/src, out of the folder.
+        fs::create_dir_all(root.join("shared/a/src")).unwrap();
+        fs::write(root.join("shared/a/src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::os::unix::fs::symlink("../shared/a/src", folder.join("src")).unwrap();
+        fs::write(root.join("shared/init.rs"), "pub fn init() {}\n").unwrap();
+        fs::create_dir_all(root.join("crates")).unwrap();
+        fs::write(root.join("crates/x.rs"), "pub fn x() {}\n").unwrap();
+        let zero = "[[1,1,0,true,true,false],[1,9,0,false,false,false]]";
+        let json = export(&[
+            // Through the link.
+            (&named(&folder, "src/lib.rs"), zero),
+            // `#[path = "../crates/x.rs"]` in the folder.
+            (&named(&folder, "../crates/x.rs"), zero),
+            // `#[path = "../../init.rs"]` in src: rustc opens shared/init.rs.
+            (&named(&folder, "src/../../init.rs"), zero),
+        ]);
+        let archive = |seq| exports(seq, &[("./last.json", &json), ("./total.json", &json)]);
+        let data = root.join("data");
+        let mut host = HostCoverage::new(Tool::Llvm, &folder, &data).unwrap();
+        assert_eq!(host.add(&[archive(1)]), None);
+        assert!(
+            host.note().unwrap().contains("crates/x.rs"),
+            "{:?}",
+            host.note()
+        );
+        let build = [
+            root.join("crates/x.rs"),
+            root.join("shared/init.rs"),
+            folder.join("Cargo.toml"),
+        ];
+        let mut host = HostCoverage::new(Tool::Llvm, &folder, &data)
+            .unwrap()
+            .with_build_files(build);
+        let snapshot = host
+            .add(&[archive(1)])
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        let not_run = |file: &str| snapshot.total[file].not_run.clone();
+        assert_eq!(not_run("src/lib.rs"), [(1, "pub fn a() {}".into())]);
+        assert_eq!(not_run("../crates/x.rs"), [(1, "pub fn x() {}".into())]);
+        assert_eq!(
+            not_run("src/../../init.rs"),
+            [(1, "pub fn init() {}".into())]
         );
     }
 
@@ -1113,10 +1380,15 @@ mod tests {
             ("./total.json", good.as_bytes()),
             ("./notes", b""),
         ]);
-        let read = read_exports(&bytes, 5 << 20, &host.folder).unwrap();
+        let bounds = Bounds {
+            folder: &host.folder,
+            outside: &host.outside,
+            lines: LLVM_LINES_BUDGET,
+        };
+        let read = read_exports(&bytes, 5 << 20, &bounds).unwrap();
         assert_eq!(read.last.unwrap()["src/main.rs"][&1], [1]);
         assert_eq!(read.total.unwrap()["src/main.rs"][&1], [1]);
-        let over = read_exports(&bytes, 1 << 20, &host.folder).unwrap_err();
+        let over = read_exports(&bytes, 1 << 20, &bounds).unwrap_err();
         assert!(over.contains("LLVM_ARCHIVE_BUDGET"), "{over}");
     }
 

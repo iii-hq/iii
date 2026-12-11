@@ -636,10 +636,13 @@ impl Measure {
     /// Its host side; `dir` is a folder of the check for the raw data.
     pub async fn new(coverage: &build::Coverage, dir: &Path) -> Result<Measure, FxError> {
         let (tool, folder, dir) = (coverage.tool, coverage.folder.clone(), dir.to_path_buf());
-        let host = tokio::task::spawn_blocking(move || HostCoverage::new(tool, &folder, &dir))
-            .await
-            .map_err(|error| FxError::CoverageLost(format!("the coverage: {error}")))?
-            .map_err(|error| FxError::CoverageLost(format!("the coverage: {error:#}")))?;
+        let files = coverage.build_files.clone();
+        let host = tokio::task::spawn_blocking(move || {
+            HostCoverage::new(tool, &folder, &dir).map(|host| host.with_build_files(files))
+        })
+        .await
+        .map_err(|error| FxError::CoverageLost(format!("the coverage: {error}")))?
+        .map_err(|error| FxError::CoverageLost(format!("the coverage: {error:#}")))?;
         Ok(Measure {
             tool,
             program: program_in_vm(coverage),
@@ -1253,6 +1256,7 @@ mod tests {
             folder: PathBuf::from("/w"),
             binary: binary.map(PathBuf::from),
             toolchain: None,
+            build_files: Vec::new(),
         };
         let state = coverage(Tool::Llvm, Some("/t/build/state/state"));
         assert_eq!(program_in_vm(&state).as_deref(), Some("/work/state"));

@@ -694,6 +694,12 @@ async fn build_one(
         folder: request.folder.clone(),
         binary: Some(binary.clone()),
         toolchain: job.image.named_channel().map(str::to_string),
+        build_files: job
+            .closure
+            .iter()
+            .filter(|file| !file.starts_with(&request.folder))
+            .cloned()
+            .collect(),
     });
     Ok(Built {
         kind: Kind::Rust,
