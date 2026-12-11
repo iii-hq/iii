@@ -388,8 +388,9 @@ fn path_crates(
             continue; // a version
         };
         // The folder that the path is from, on the host and for cargo.
-        let (base, from, declared) = match spec.get("path").and_then(toml::Value::as_str) {
-            Some(path) => (folder.to_path_buf(), place.clone(), path),
+        // The place that the path is from, as cargo reads it.
+        let (from, declared) = match spec.get("path").and_then(toml::Value::as_str) {
+            Some(path) => (place.clone(), path),
             None if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
                 if workspace.is_none() {
                     workspace = Some(workspace_root(folder, &table)?);
@@ -404,20 +405,20 @@ fn path_crates(
                             path: root.clone(),
                             absolute: place.absolute,
                         };
-                        (root.clone(), from, path)
+                        (from, path)
                     }
                     None => continue,
                 }
             }
             None => continue,
         };
-        let path = base.join(declared);
+        // Cargo joins the path with no `.` or `..` and does not follow links.
         let at = from.join(declared);
-        let dependency = fs::canonicalize(&path).map_err(|e| {
+        let dependency = fs::canonicalize(&at.path).map_err(|e| {
             bad(format!(
                 "the path dependency `{name}` of {}: {}: {e}",
                 manifest.display(),
-                path.display()
+                at.path.display()
             ))
         })?;
         if !library && generated_package(&dependency) {
@@ -463,28 +464,36 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
     let manifest = read_toml(&folder.join("Cargo.toml"))?;
     let mut folders = vec![folder.to_path_buf()];
     // A member of a workspace: cargo loads each member of it, and its lockfile.
-    let mut members = vec![folder.to_path_buf()];
+    let mut members = vec![(Place::of(folder), folder.to_path_buf())];
+    let mut links = BTreeSet::new();
     if let Some((root, root_table)) = workspace_root(folder, &manifest)? {
         if root != folder {
             folders.push(root.clone());
         }
-        for member in workspace_members(&root, &root_table) {
-            if !members.contains(&member) {
+        for (place, member) in workspace_members(&root, &root_table) {
+            // A member that the root names through a link: cargo reads it there.
+            if place.absolute || place.path != member {
+                links.insert(Link {
+                    place: place.path.clone(),
+                    absolute: place.absolute,
+                    target: member.clone(),
+                });
+            }
+            if !members.iter().any(|(_, known)| *known == member) {
                 if !member.starts_with(&root) {
                     folders.push(member.clone());
                 }
-                members.push(member);
+                members.push((place, member));
             }
         }
     }
-    let mut seen: BTreeSet<PathBuf> = members.iter().cloned().collect();
+    let mut seen: BTreeSet<PathBuf> = members.iter().map(|(_, member)| member.clone()).collect();
     let mut roots = BTreeSet::new();
-    let mut links = BTreeSet::new();
     let mut crates = Vec::new();
-    for member in &members {
+    for (place, member) in &members {
         crates.extend(path_crates(
             member,
-            &Place::of(member),
+            place,
             &mut seen,
             &mut roots,
             &mut links,
@@ -564,11 +573,12 @@ fn config_files(folder: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The folders of the members of the workspace in `root` (its manifest is
-/// `table`), canonical, each with a `Cargo.toml`: the root when it has a
-/// `[package]`, and each folder of `members` that `exclude` does not name.
-/// A `members` entry may have `*` and `?` in its names (one folder each).
-fn workspace_members(root: &Path, table: &toml::Table) -> Vec<PathBuf> {
+/// The members of the workspace in `root` (its manifest is `table`), each
+/// with a `Cargo.toml`: where cargo reads it, and its canonical folder. The
+/// root when it has a `[package]`, and each folder of `members` that
+/// `exclude` does not name. A `members` entry may have `*` and `?` in its
+/// names (one folder each).
+fn workspace_members(root: &Path, table: &toml::Table) -> Vec<(Place, PathBuf)> {
     let list = |key: &str| -> Vec<&str> {
         table
             .get("workspace")
@@ -581,21 +591,25 @@ fn workspace_members(root: &Path, table: &toml::Table) -> Vec<PathBuf> {
         .iter()
         .map(|path| lexical(&root.join(path)))
         .collect();
-    let mut members = Vec::new();
+    let mut members: Vec<(Place, PathBuf)> = Vec::new();
     if table.contains_key("package") {
-        members.push(root.to_path_buf());
+        members.push((Place::of(root), root.to_path_buf()));
     }
     for pattern in list("members") {
+        let absolute = Path::new(pattern).is_absolute();
         for dir in matching_folders(root, pattern) {
-            let dir = lexical(&dir);
-            if exclude.iter().any(|out| dir.starts_with(out)) {
+            let place = Place {
+                path: lexical(&dir),
+                absolute,
+            };
+            if exclude.iter().any(|out| place.path.starts_with(out)) {
                 continue;
             }
-            if dir.join("Cargo.toml").is_file()
-                && let Ok(dir) = fs::canonicalize(&dir)
-                && !members.contains(&dir)
+            if place.path.join("Cargo.toml").is_file()
+                && let Ok(dir) = fs::canonicalize(&place.path)
+                && !members.iter().any(|(_, known)| *known == dir)
             {
-                members.push(dir);
+                members.push((place, dir));
             }
         }
     }
@@ -606,9 +620,14 @@ fn workspace_members(root: &Path, table: &toml::Table) -> Vec<PathBuf> {
 /// or `?` matches each folder of that name.
 fn matching_folders(root: &Path, pattern: &str) -> Vec<PathBuf> {
     let mut found = vec![root.to_path_buf()];
-    for part in pattern.split('/').filter(|part| !part.is_empty()) {
-        if !part.contains(['*', '?']) {
-            found = found.into_iter().map(|dir| dir.join(part)).collect();
+    for component in Path::new(pattern).components() {
+        // A drive or a `/` takes the place of the root, as in `Path::join`.
+        let part = component.as_os_str().to_string_lossy();
+        if !matches!(component, Component::Normal(_)) || !part.contains(['*', '?']) {
+            found = found
+                .into_iter()
+                .map(|dir| dir.join(component.as_os_str()))
+                .collect();
             continue;
         }
         let mut next = Vec::new();
@@ -619,7 +638,7 @@ fn matching_folders(root: &Path, pattern: &str) -> Vec<PathBuf> {
             let mut names: Vec<PathBuf> = entries
                 .flatten()
                 .filter(|entry| entry.path().is_dir())
-                .filter(|entry| wildcard(part, &entry.file_name().to_string_lossy()))
+                .filter(|entry| wildcard(&part, &entry.file_name().to_string_lossy()))
                 .map(|entry| entry.path())
                 .collect();
             names.sort();
@@ -1696,6 +1715,51 @@ mod tests {
                     place: tree.path("alias"),
                     absolute: false,
                     target: tree.path("real/lib"),
+                },
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_build_closure_links_a_member_that_the_root_names_through_a_link() {
+        let tree = Tree::new();
+        let outside = tree.path("outside/o");
+        tree.write(
+            "ws/Cargo.toml",
+            &format!(
+                "[workspace]\nmembers = [\"w\", \"alias\", \"{}\"]\n",
+                outside.display()
+            ),
+        )
+        .write("outside/o/Cargo.toml", "[package]\nname = \"o\"\n")
+        .write("ws/w/Cargo.toml", "[package]\nname = \"w\"\n")
+        .write("ws/w/src/main.rs", "fn main() {}\n")
+        // From `ws/alias`, as cargo reads it: `ws/ext`, not `ws/real/ext`.
+        .write(
+            "ws/real/m/Cargo.toml",
+            "[package]\nname = \"m\"\n[dependencies]\next = { path = \"../ext\" }\n",
+        )
+        .write("ws/real/m/src/lib.rs", "")
+        .write("ws/ext/Cargo.toml", "[package]\nname = \"ext\"\n");
+        std::os::unix::fs::symlink(tree.path("ws/real/m"), tree.path("ws/alias")).expect("link");
+        let built = build_closure(&tree.path("ws/w"), None).expect("closure");
+        assert!(built.files.contains(&tree.path("ws/real/m/Cargo.toml")));
+        assert!(built.files.contains(&tree.path("ws/ext/Cargo.toml")));
+        assert!(built.files.contains(&outside.join("Cargo.toml")));
+        // An absolute member is read at its own path in the VM too.
+        assert_eq!(
+            built.links,
+            [
+                Link {
+                    place: outside.clone(),
+                    absolute: true,
+                    target: outside.clone(),
+                },
+                Link {
+                    place: tree.path("ws/alias"),
+                    absolute: false,
+                    target: tree.path("ws/real/m"),
                 },
             ]
         );

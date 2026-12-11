@@ -253,12 +253,7 @@ impl Vm {
     }
 
     /// An exec that must end with 0; else an error that says `what`.
-    pub(crate) async fn must(
-        &self,
-        stack: &Stack,
-        script: &str,
-        what: &str,
-    ) -> Result<Exec, FxError> {
+    async fn must(&self, stack: &Stack, script: &str, what: &str) -> Result<Exec, FxError> {
         let done = self.exec(stack, script, EXEC_TIMEOUT).await?;
         if done.ok() {
             return Ok(done);

@@ -388,16 +388,28 @@ pub fn vm_link(link: &Link) -> Result<(String, String), FxError> {
     Ok((place, text(&guest_path(&link.target))))
 }
 
+/// The exit of [`link_script`] when a place is taken.
+pub const LINK_TAKEN: i32 = 4;
+
 /// The script that makes each link of `links` (place, target) in the builder
-/// VM, when nothing is at its place.
+/// VM. A place that is already that link stays; a place that has another
+/// thing (a folder of the image, as `/tmp`) stops the script with
+/// [`LINK_TAKEN`] and a line that names it: cargo would read that thing, not
+/// the copy of the host.
 pub fn link_script(links: &[(String, String)]) -> String {
     links
         .iter()
         .map(|(place, target)| {
-            let place = quote(place);
+            let taken = quote(&format!(
+                "{place} is already in the builder VM: a Cargo manifest names it, and cargo \
+                 would read what the image has there, not the copy of the host. Give a path \
+                 that the image does not have, or a path relative to the manifest."
+            ));
+            let (place, target) = (quote(place), quote(target));
             format!(
-                "if [ ! -e {place} ] && [ ! -L {place} ]; then mkdir -p \"$(dirname {place})\" && ln -s {} {place} || exit $?; fi\n",
-                quote(target)
+                "if [ -L {place} ] && [ \"$(readlink {place})\" = {target} ]; then :\n\
+                 elif [ -e {place} ] || [ -L {place} ]; then printf '%s\\n' {taken}; exit {LINK_TAKEN}\n\
+                 else mkdir -p \"$(dirname {place})\" && ln -s {target} {place} || exit $?; fi\n"
             )
         })
         .collect()
@@ -512,8 +524,16 @@ async fn build_group(
             .collect();
         if !links.is_empty() {
             let links: Vec<_> = links.into_iter().collect();
-            vm.must(stack, &link_script(&links), "the links of the source")
-                .await?;
+            let done = vm.exec(stack, &link_script(&links), SHORT).await?;
+            if done.code == Some(LINK_TAKEN) {
+                return Err(FxError::bad(done.output().trim().to_string()));
+            }
+            if !done.ok() {
+                return Err(FxError::NoSandbox(format!(
+                    "the links of the source in the builder VM failed: {}",
+                    done.output().trim()
+                )));
+            }
         }
         let env = build_env(std::env::vars_os());
         let mut built = Vec::new();
@@ -930,32 +950,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_link_script_makes_each_link_once() {
+    fn the_link_script_makes_each_link_once_and_refuses_a_taken_place() {
         let dir = tree();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src/real/lib")).expect("mkdir");
         std::fs::write(root.join("src/real/lib/Cargo.toml"), "x").expect("write");
-        std::fs::create_dir_all(root.join("taken")).expect("mkdir");
+        std::fs::create_dir_all(root.join("image/tmp")).expect("mkdir");
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("other")).expect("link");
         let at = |name: &str| root.join(name).display().to_string();
-        let links = [
-            (at("abs/project/lib"), at("src/real/lib")),
-            (at("taken"), at("src/real/lib")),
-        ];
+        let run = |links: &[(String, String)]| {
+            std::process::Command::new("sh")
+                .args(["-c", &link_script(links)])
+                .output()
+                .expect("sh")
+        };
+        let links = [(at("abs/project/lib"), at("src/real/lib"))];
+        // A second run finds its own link.
         for _ in 0..2 {
-            let status = std::process::Command::new("sh")
-                .args(["-c", &link_script(&links)])
-                .status()
-                .expect("sh");
-            assert!(status.success());
+            assert!(run(&links).status.success());
         }
         assert_eq!(
             std::fs::read_to_string(root.join("abs/project/lib/Cargo.toml")).expect("linked"),
             "x"
         );
-        // A place that is there keeps what it has.
+        // A folder of the image, or a link to another place: refused, by name.
+        for taken in ["image/tmp", "other"] {
+            let out = run(&[(at(taken), at("src/real/lib"))]);
+            assert_eq!(out.status.code(), Some(LINK_TAKEN), "{taken}");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                said.starts_with(&format!("{} is already in the builder VM", at(taken))),
+                "{said}"
+            );
+        }
         assert!(
-            !std::fs::symlink_metadata(root.join("taken"))
-                .expect("taken")
+            !std::fs::symlink_metadata(root.join("image/tmp"))
+                .expect("there")
                 .is_symlink()
         );
     }
