@@ -16,7 +16,7 @@ use std::sync::Arc;
 use fx_fixture::Fixture;
 use iii_compose::fx::boundary::{Boundary, Chosen, SandboxChoice};
 use iii_compose::fx::error::FxError;
-use iii_compose::fx::json::Json;
+use iii_compose::fx::json::{Json, Obj};
 use iii_compose::fx::list::Checked;
 use iii_compose::fx::report::Progress;
 use iii_compose::fx::run::{FileChange, Observed, Replay, check};
@@ -270,11 +270,14 @@ async fn each_fixture_through_the_function_writes_the_interface_of_the_demo() {
                 "boundary",
                 "changed",
                 "coverage",
+                "diff",
                 "errors",
                 "functions",
                 "interface",
                 "list",
                 "path",
+                "relinked",
+                "stale",
                 "warnings",
                 "worker"
             ],
@@ -288,6 +291,9 @@ async fn each_fixture_through_the_function_writes_the_interface_of_the_demo() {
             canonical.join("interface.json").display().to_string()
         );
         assert_eq!(result["changed"], true, "{worker}: the first check writes");
+        assert_eq!(result["stale"], false, "{worker}: no compare");
+        assert_eq!(result["diff"], Value::Null, "{worker}");
+        assert_eq!(result["relinked"], false, "{worker}");
 
         let list: Value =
             serde_json::from_str(&fixture.text("effects.json").expect("effects")).expect("list");
@@ -683,4 +689,493 @@ async fn a_relative_path_starts_at_the_folder_of_the_file_a_link_names() {
     let seen: Vec<Asked> = bench.seen.lock().expect("seen").clone();
     let expected = (canonical(&in_project), Some(canonical(&compose)));
     assert_eq!(seen, vec![expected.clone(), expected]);
+}
+
+// ---------------------------------------------------------------------------
+// verify=true
+// ---------------------------------------------------------------------------
+
+/// The SHA-256 of the golden `interface.json` of `state`: no test changes it.
+const STATE_GOLDEN: &str = "16affcb1d483bc3a689fdc4168fd6c87e0152149d777fa1c8ab4d66b19eae528";
+
+/// A bench that must not run: a relinked check runs no case and starts no VM.
+struct NoRun;
+
+impl Bench for NoRun {
+    fn check(
+        &self,
+        folder: &Path,
+        _compose: Option<&Path>,
+        _sandbox: SandboxChoice,
+        _progress: &Progress,
+    ) -> impl Future<Output = Result<Checked, FxError>> + Send {
+        let folder = folder.to_path_buf();
+        async move { ran(&folder) }
+    }
+}
+
+fn ran(folder: &Path) -> Result<Checked, FxError> {
+    panic!(
+        "the bench ran for {}: a relink runs no VM",
+        folder.display()
+    )
+}
+
+fn verify(path: &str) -> CheckRequest {
+    CheckRequest {
+        verify: true,
+        ..request(path)
+    }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// The `state` fixture with the golden `interface.json` (or `text`), and
+/// `manifest` as its `iii.worker.yaml`.
+fn state_with(root: &Path, text: &str, manifest: &str) -> PathBuf {
+    let folder = copy("state", root);
+    std::fs::write(folder.join("iii.worker.yaml"), manifest).expect("manifest");
+    std::fs::write(folder.join("interface.json"), text).expect("interface");
+    folder
+}
+
+fn golden() -> String {
+    let text = Fixture::new("state")
+        .text("interface.json")
+        .expect("the golden file");
+    assert_eq!(sha256(text.as_bytes()), STATE_GOLDEN, "the golden file");
+    text
+}
+
+/// The golden file with one byte changed: the first `"declared"` grade is
+/// `"Declared"`. Returns the text, the line before and the line after.
+fn one_byte_edited() -> (String, String, String) {
+    let text = golden();
+    let line = text
+        .lines()
+        .find(|line| line.contains("\"declared\""))
+        .expect("a declared grade")
+        .to_string();
+    let edited = line.replacen("\"declared\"", "\"Declared\"", 1);
+    let at = text.find(&line).expect("the line");
+    let mut out = text.clone();
+    out.replace_range(at..at + line.len(), &edited);
+    assert_eq!(out.len(), text.len());
+    (out, edited, line)
+}
+
+#[tokio::test]
+async fn verify_of_the_same_bytes_passes_and_writes_nothing() {
+    let root = tempfile::tempdir().expect("root");
+    let folder = state_with(root.path(), &golden(), "name: state\n");
+    let result = run(&ReplayBench, &verify("state"), &place(root.path()))
+        .await
+        .expect("the same bytes pass");
+    assert_eq!(result["stale"], false);
+    assert_eq!(result["diff"], Value::Null);
+    assert_eq!(result["changed"], false);
+    // The fixture folder has no source: its `source` is not the folder's, and the cases ran.
+    assert_eq!(result["relinked"], false);
+    assert_eq!(result["errors"], serde_json::json!([]));
+    let after = std::fs::read(folder.join("interface.json")).expect("the file");
+    assert_eq!(sha256(&after), STATE_GOLDEN);
+}
+
+#[tokio::test]
+async fn verify_of_one_edited_byte_is_fx_stale_with_the_diff() {
+    let root = tempfile::tempdir().expect("root");
+    let (edited, before, after) = one_byte_edited();
+    let folder = state_with(root.path(), &edited, "name: state\n");
+    let error = run(&ReplayBench, &verify("state"), &place(root.path()))
+        .await
+        .expect_err("a stale file");
+    assert_eq!(error.code(), "FX_STALE");
+    let message = error.to_string();
+    let file = folder
+        .canonicalize()
+        .expect("canonical")
+        .join("interface.json");
+    assert!(
+        message.starts_with(&format!(
+            "{} is not what the check makes (fx.stale: refuse).",
+            file.display()
+        )),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "--- {0} (the file)\n+++ {0} (the check)\n@@ ",
+            file.display()
+        )),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("\n-{before}\n+{after}\n")),
+        "{message}"
+    );
+    // One line differs: one `-` line and one `+` line after the header.
+    let changed = message
+        .lines()
+        .filter(|line| {
+            (line.starts_with('-') && !line.starts_with("---"))
+                || (line.starts_with('+') && !line.starts_with("+++"))
+        })
+        .count();
+    assert_eq!(changed, 2, "{message}");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("interface.json")).expect("the file"),
+        edited,
+        "verify writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn verify_with_stale_warn_passes_with_the_diff_and_a_warning() {
+    let root = tempfile::tempdir().expect("root");
+    let (edited, before, after) = one_byte_edited();
+    let folder = state_with(root.path(), &edited, "name: state\nfx:\n  stale: warn\n");
+    let result = run(&ReplayBench, &verify("state"), &place(root.path()))
+        .await
+        .expect("warn passes");
+    assert_eq!(result["stale"], true);
+    assert_eq!(result["changed"], false);
+    let diff = result["diff"].as_str().expect("a diff");
+    assert!(diff.contains(&format!("\n-{before}\n+{after}\n")), "{diff}");
+    let warnings = result["warnings"].as_array().expect("warnings");
+    let warned: Vec<&str> = warnings
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.contains("fx.stale: warn"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{warnings:?}");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("interface.json")).expect("the file"),
+        edited
+    );
+}
+
+#[tokio::test]
+async fn verify_with_stale_ignore_does_not_compare() {
+    let root = tempfile::tempdir().expect("root");
+    let (edited, _, _) = one_byte_edited();
+    let folder = state_with(root.path(), &edited, "name: state\nfx:\n  stale: ignore\n");
+    let result = run(&ReplayBench, &verify("state"), &place(root.path()))
+        .await
+        .expect("ignore passes");
+    assert_eq!(result["stale"], false);
+    assert_eq!(result["diff"], Value::Null);
+    assert!(
+        !result["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.contains("fx.stale"))),
+        "{}",
+        result["warnings"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("interface.json")).expect("the file"),
+        edited
+    );
+}
+
+#[tokio::test]
+async fn verify_with_no_file_is_stale_and_writes_none() {
+    let root = tempfile::tempdir().expect("root");
+    let folder = copy("stock", root.path());
+    let error = run(&ReplayBench, &verify("stock"), &place(root.path()))
+        .await
+        .expect_err("no file is a stale file");
+    assert_eq!(error.code(), "FX_STALE");
+    assert!(error.to_string().contains("\n+{\n"), "{error}");
+    assert!(
+        !folder.join("interface.json").exists(),
+        "verify writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_value_of_fx_stale_is_refused() {
+    let root = tempfile::tempdir().expect("root");
+    state_with(root.path(), &golden(), "name: state\nfx:\n  stale: never\n");
+    let error = run(&ReplayBench, &verify("state"), &place(root.path()))
+        .await
+        .expect_err("refused");
+    assert_eq!(error.code(), "FX_BAD_REQUEST");
+    assert!(
+        error
+            .to_string()
+            .contains("is `never`: it takes `refuse`, `warn` or `ignore`."),
+        "{error}"
+    );
+}
+
+// ---- the relink: `source` and `build` are the folder now
+
+/// The workers that `orders` calls, with the `interface.json` of each in the
+/// fixture of `orders`.
+fn callees() -> indexmap::IndexMap<String, Obj> {
+    Fixture::new("orders").interfaces()
+}
+
+fn text_of(interface: &Obj) -> String {
+    iii_compose::fx::json::to_json(&Json::Object(interface.clone())) + "\n"
+}
+
+/// A project: `orders` (a TypeScript worker with no code) and a `path://`
+/// folder for each worker it calls, with its `interface.json`. The file of
+/// `orders` is the fixture's, with the `source` of its folder now: the
+/// source and the build are equal, and a check relinks it. Returns the
+/// compose file, the folder of `orders` and its file.
+fn relink_project(root: &Path, fx: &str) -> (PathBuf, PathBuf, String) {
+    let mut compose = String::from("containers:\n  orders:\n    worker: path://./orders\n");
+    for (name, interface) in callees() {
+        let folder = root.join(&name);
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join("iii.worker.yaml"), format!("name: {name}\n")).expect("yaml");
+        std::fs::write(folder.join("interface.json"), text_of(&interface)).expect("interface");
+        compose.push_str(&format!("  {name}:\n    worker: path://./{name}\n"));
+    }
+    let file = root.join("worker-compose.yaml");
+    std::fs::write(&file, compose).expect("compose");
+    let orders = root.join("orders");
+    std::fs::create_dir_all(&orders).expect("orders");
+    std::fs::write(
+        orders.join("iii.worker.yaml"),
+        format!("name: orders\nlanguage: typescript\nscripts:\n  start: node index.js\n{fx}"),
+    )
+    .expect("manifest");
+    std::fs::write(orders.join("cases.json"), "{\"cases\": []}\n").expect("cases");
+    let orders = orders.canonicalize().expect("canonical");
+    let (source, _) = iii_compose::fx::source::source_of(&orders).expect("the source");
+    let mut interface: Obj = Fixture::new("orders").json("interface.json");
+    interface.insert("source".into(), Json::Object(source));
+    let text = text_of(&interface);
+    std::fs::write(orders.join("interface.json"), &text).expect("the file");
+    (file, orders, text)
+}
+
+fn project_place(compose: &Path) -> Place {
+    Place {
+        compose: Some(compose.to_path_buf()),
+        working: compose.parent().expect("a folder").to_path_buf(),
+    }
+}
+
+/// `notes::save` is `declared` in the file of `notes` now.
+fn notes_save_declared(root: &Path) {
+    let file = root.join("notes/interface.json");
+    let mut interface: Obj =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("notes")).expect("JSON");
+    let Some(Json::Array(functions)) = interface.get_mut("functions") else {
+        panic!("functions");
+    };
+    let save = functions
+        .iter_mut()
+        .filter_map(|entry| match entry {
+            Json::Object(entry) => Some(entry),
+            _ => None,
+        })
+        .find(|entry| entry.get("id").and_then(Json::as_str) == Some("notes::save"))
+        .expect("notes::save");
+    assert_eq!(save.get("grade").and_then(Json::as_str), Some("confirmed"));
+    save.insert("grade".into(), "declared".into());
+    std::fs::write(&file, text_of(&interface)).expect("notes");
+}
+
+#[tokio::test]
+async fn equal_source_and_build_relink_with_no_run() {
+    let root = tempfile::tempdir().expect("root");
+    let (compose, orders, text) = relink_project(root.path(), "");
+    let result = run(&NoRun, &verify("./orders"), &project_place(&compose))
+        .await
+        .expect("relinked");
+    assert_eq!(result["relinked"], true);
+    assert_eq!(result["stale"], false, "{}", result["diff"]);
+    assert_eq!(result["list"], Value::Null);
+    assert_eq!(result["boundary"], Value::Null, "no worker ran");
+    assert_eq!(result["coverage"], Value::Null);
+    let interface: Value = serde_json::from_str(&text).expect("JSON");
+    let functions = result["functions"].as_array().expect("functions");
+    let entries = interface["functions"].as_array().expect("entries");
+    assert_eq!(functions.len(), entries.len());
+    for (function, entry) in functions.iter().zip(entries) {
+        assert_eq!(function["id"], entry["id"]);
+        assert_eq!(function["grade"], entry["grade"], "{}", entry["id"]);
+        assert_eq!(function["cases"], 0);
+    }
+    assert_eq!(
+        std::fs::read_to_string(orders.join("interface.json")).expect("file"),
+        text
+    );
+}
+
+#[tokio::test]
+async fn a_called_file_that_changed_changes_only_the_from_items() {
+    let root = tempfile::tempdir().expect("root");
+    let (compose, orders, text) = relink_project(root.path(), "fx:\n  stale: warn\n");
+    notes_save_declared(root.path());
+    let result = run(&NoRun, &verify("./orders"), &project_place(&compose))
+        .await
+        .expect("warn passes");
+    assert_eq!(result["relinked"], true);
+    assert_eq!(result["stale"], true);
+    let diff = result["diff"].as_str().expect("a diff");
+    let changed: Vec<&str> = diff
+        .lines()
+        .filter(|line| {
+            (line.starts_with('-') && !line.starts_with("---"))
+                || (line.starts_with('+') && !line.starts_with("+++"))
+        })
+        .collect();
+    assert!(!changed.is_empty(), "{diff}");
+    for line in &changed {
+        let grade = line[1..].trim();
+        assert!(
+            grade == "\"grade\": \"confirmed\"" || grade == "\"grade\": \"declared\"",
+            "only the grade of a `from` item changes: {line}\n{diff}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(orders.join("interface.json")).expect("file"),
+        text,
+        "verify writes nothing"
+    );
+
+    // The same with `fx.stale` at its default: FX_STALE, and no run either.
+    let root = tempfile::tempdir().expect("root");
+    let (compose, _, _) = relink_project(root.path(), "");
+    notes_save_declared(root.path());
+    let error = run(&NoRun, &verify("./orders"), &project_place(&compose))
+        .await
+        .expect_err("stale");
+    assert_eq!(error.code(), "FX_STALE");
+}
+
+#[tokio::test]
+async fn full_runs_the_cases_with_equal_source_and_build() {
+    let root = tempfile::tempdir().expect("root");
+    let (compose, _, _) = relink_project(root.path(), "");
+    let mut asked = verify("./orders");
+    asked.full = true;
+    let error = run(
+        &Failing(|| FxError::bad("the bench ran")),
+        &asked,
+        &project_place(&compose),
+    )
+    .await
+    .expect_err("the bench ran");
+    assert_eq!(error.to_string(), "the bench ran");
+
+    // A changed source: the cases run.
+    std::fs::write(root.path().join("orders/index.ts"), "export {}\n").expect("code");
+    let error = run(
+        &Failing(|| FxError::bad("the bench ran")),
+        &verify("./orders"),
+        &project_place(&compose),
+    )
+    .await
+    .expect_err("the bench ran");
+    assert_eq!(error.to_string(), "the bench ran");
+}
+
+#[test]
+fn the_relink_of_a_file_with_the_same_called_files_is_the_file() {
+    let orders: Obj = Fixture::new("orders").json("interface.json");
+    let (relinked, warnings) =
+        iii_compose::fx::list::relink(&orders, &callees()).expect("relinked");
+    assert_eq!(text_of(&relinked), text_of(&orders));
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // `state` calls functions that the engine hosts: no file has them, and
+    // the file has no `from` item of them.
+    let text = golden();
+    let state: Obj = serde_json::from_str(&text).expect("JSON");
+    let (relinked, _) =
+        iii_compose::fx::list::relink(&state, &indexmap::IndexMap::new()).expect("relinked");
+    assert_eq!(text_of(&relinked), text);
+}
+
+#[test]
+fn the_relink_changes_only_the_from_items() {
+    let root = tempfile::tempdir().expect("root");
+    let orders: Obj = Fixture::new("orders").json("interface.json");
+    let mut files = callees();
+    let notes = root.path().join("notes/interface.json");
+    std::fs::create_dir_all(notes.parent().expect("folder")).expect("folder");
+    std::fs::write(&notes, text_of(&files["notes"])).expect("notes");
+    notes_save_declared(root.path());
+    files.insert(
+        "notes".into(),
+        serde_json::from_str(&std::fs::read_to_string(&notes).expect("notes")).expect("JSON"),
+    );
+    let (relinked, _) = iii_compose::fx::list::relink(&orders, &files).expect("relinked");
+    let entries = |interface: &Obj| -> Vec<Obj> {
+        interface
+            .get("functions")
+            .and_then(Json::as_array)
+            .expect("functions")
+            .iter()
+            .filter_map(Json::as_obj)
+            .cloned()
+            .collect()
+    };
+    let mut from_save = 0;
+    for (before, after) in entries(&orders).iter().zip(entries(&relinked)) {
+        let rest = |entry: &Obj| -> Obj {
+            entry
+                .iter()
+                .filter(|(key, _)| *key != "effects")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        assert_eq!(rest(before), rest(&after));
+        let items = |entry: &Obj| -> Vec<Obj> {
+            entry
+                .get("effects")
+                .and_then(Json::as_array)
+                .expect("effects")
+                .iter()
+                .filter_map(Json::as_obj)
+                .cloned()
+                .collect()
+        };
+        let (old, new) = (items(before), items(&after));
+        assert_eq!(old.len(), new.len());
+        for (old, new) in old.iter().zip(&new) {
+            let from = |item: &Obj| -> Option<String> {
+                item.get("from")?
+                    .get("function")?
+                    .as_str()
+                    .map(str::to_string)
+            };
+            if from(old).as_deref() == Some("notes::save") {
+                from_save += 1;
+                let grade = new.get("from").and_then(|f| f.get("grade"));
+                assert_eq!(grade.and_then(Json::as_str), Some("declared"));
+                let strip = |item: &Obj| -> Obj {
+                    item.iter()
+                        .filter(|(key, _)| *key != "from")
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                };
+                assert_eq!(strip(old), strip(new));
+            } else {
+                assert_eq!(old, new, "an item that is not of notes::save");
+            }
+        }
+    }
+    assert!(from_save > 0, "orders calls notes::save");
+}
+
+#[test]
+fn two_files_of_one_called_function_need_a_run() {
+    let orders: Obj = Fixture::new("orders").json("interface.json");
+    let mut files = callees();
+    let notes = files["notes"].clone();
+    files.insert("notes-copy".into(), notes);
+    assert!(iii_compose::fx::list::relink(&orders, &files).is_none());
 }

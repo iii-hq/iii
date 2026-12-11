@@ -6,7 +6,8 @@
 `fx::generate` is a function of the Compose daemon, the process that serves `compose::*`. It reads
 the compose file and the `interface.json` of each worker, and writes a typed client library in
 `worker-clients/<target>/`, beside the compose file. It reads files only: no engine runs, and
-nothing is downloaded.
+nothing is downloaded. With `verify=true` it writes nothing: it compares the hashes of the headers
+with the interfaces. See [`verify`](#verify).
 
 ```text
 iii call fx::generate target=rust worker=state
@@ -23,21 +24,22 @@ iii call fx::generate target=rust worker=state
 | `file`    | string           | no       | The daemon's compose file | The compose file. A relative file is relative to the daemon's working folder.                                                                                                                           |
 | `target`  | string           | yes      |                           | The language of the library: `javascript` (ES modules with `.d.ts` types), `rust`, `python`, or `go`.                                                                                                   |
 | `workers` | array of strings | no       | `[]`                      | The container keys that get their files. `iii call` collects each `worker=<key>` into this list, as a string: `worker=123` is `"123"`. Empty: each worker file of the library is made again. See below. |
+| `verify`  | boolean          | no       | `false`                   | Write nothing: compare the header of each file of these workers with their `interface.json` now. See [`verify`](#verify).                                                                               |
 
 The function metadata sets `default_timeout_ms: 60000` and `idempotent: true`. One call at a time
 writes a library; a second call waits for the first.
 
 ## Result
 
-| Field      | Type             | Description                                                                                                                                   |
-| ---------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `target`   | string           | The target of the request.                                                                                                                    |
-| `library`  | string           | The folder of the library, absolute: `<compose folder>/worker-clients/<target>`. When `worker-clients` is a link: the folder it links to.     |
-| `workers`  | array of strings | The workers that have files in the library after the call, in the order of their names.                                                       |
-| `written`  | array of strings | The files with new bytes, from the folder of the compose file. A file with the same bytes is not written.                                     |
-| `removed`  | array of strings | The files of the containers that left the compose file, and the files of a written worker that it does not give now, from the compose folder. |
-| `warnings` | array of strings | See [Warnings](#warnings).                                                                                                                    |
-| `installs` | array            | One item per `path://` container whose `iii.worker.yaml` has the language of the target. Empty when the library has no manifest file.         |
+| Field      | Type             | Description                                                                                                                                                        |
+| ---------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `target`   | string           | The target of the request.                                                                                                                                         |
+| `library`  | string           | The folder of the library, absolute: `<compose folder>/worker-clients/<target>`. When `worker-clients` is a link: the folder it links to.                          |
+| `workers`  | array of strings | The workers that have files in the library after the call, in the order of their names.                                                                            |
+| `written`  | array of strings | The files with new bytes, from the folder of the compose file. A file with the same bytes is not written. Empty with `verify`.                                     |
+| `removed`  | array of strings | The files of the containers that left the compose file, and the files of a written worker that it does not give now, from the compose folder. Empty with `verify`. |
+| `warnings` | array of strings | See [Warnings](#warnings).                                                                                                                                         |
+| `installs` | array            | One item per `path://` container whose `iii.worker.yaml` has the language of the target. Empty when the library has no manifest file.                              |
 
 `installs[]`:
 
@@ -380,6 +382,22 @@ after it, and a Go file has `// Code generated by fx::generate. DO NOT EDIT.` la
 have no `from` line. `package.json` has `"//": "iii:generated by fx::generate. Do not edit."` as its
 first key. The scan of `fx::check` skips a file that starts with `// iii:generated`.
 
+## `verify`
+
+With `verify=true` the call selects the workers by [the add rules](#the-add-rules), and writes and
+removes nothing. Each of these is `FX_STALE`, one line each in the message:
+
+| Line                                                                   | When                                                                              |
+| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `<file>: from <path> sha256:<hex>, and the file has sha256:<hex> now.` | The `from` line of a worker file names other bytes than the `interface.json` now. |
+| `<file>: its header has no from <path> line.`                          | A worker file with no `from` line for the `interface.json` of its worker.         |
+| `<file>: the file of <key> is not there.`                              | A file that the call would write for the worker is not in the library.            |
+| `<file>: <key> does not give this file now.`                           | A file of the worker that the call would remove.                                  |
+| `<file>: <key> left the compose file.`                                 | A worker file whose container is not in the compose file.                         |
+
+The common files and the text of the worker files are not compared: only the names of the worker
+files and the hashes of their headers.
+
 ## Warnings
 
 | Warning                                                                      | When                                                                                  |
@@ -418,6 +436,7 @@ first key. The scan of `fx::check` skips a file that starts with `// iii:generat
 | `FX_BAD_REQUEST`     | A file at a library name does not start with the header mark.                                                                  |
 | `FX_BAD_REQUEST`     | A file or a folder cannot be read, written, or removed.                                                                        |
 | `FX_GENERATE_FAILED` | A file that the call made does not parse (tree-sitter for `.js`, `.d.ts`, `.rs`, `.py`, `.go`; JSON; TOML). It wrote nothing.  |
+| `FX_STALE`           | `verify`: a header hash differs, or a worker file is missing, extra, or left. See [`verify`](#verify). It wrote nothing.       |
 
 ## Limits
 

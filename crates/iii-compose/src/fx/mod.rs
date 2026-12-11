@@ -30,12 +30,14 @@
 //! report  the progress rows and the end report of the demo
 //! generate `fx::generate`: the typed client library, from the interfaces
 //! trust   who compose trusts: the ceiling of the grade of each worker it starts (`III_FX`)
+//! verify  `verify=true`: the compare with the file, `fx.stale`, the relink with no run
 //! ```
 //!
 //! The function: the request, the folder of the worker (D5), one check of a
 //! folder at a time, the operation of the daemon (D7), and `interface.json`
 //! in the plan format: an ERROR makes its function `unknown`, and the check
-//! writes the file and answers with its `errors`.
+//! writes the file and answers with its `errors`. With `verify=true` it
+//! writes nothing: it compares its bytes with the file (see [`verify`]).
 
 pub mod boundary;
 pub mod build;
@@ -56,6 +58,7 @@ pub mod stack;
 pub mod start;
 pub mod target;
 pub mod trust;
+pub mod verify;
 pub mod vm;
 
 use std::collections::HashSet;
@@ -78,6 +81,7 @@ use error::FxError;
 use json::{Json, py_str};
 use list::Checked;
 use report::Progress;
+use verify::Stale;
 
 /// The id of the function.
 pub const FUNCTION_ID: &str = "fx::check";
@@ -89,7 +93,9 @@ const DESCRIPTION: &str = "Check the effects of a worker. It builds the worker, 
 workers of its compose run, each in its own microVM (or a jail on a Linux host without KVM) on an \
 engine of the check, calls each case of its cases.json, and records each connection, disk write and \
 call. It writes interface.json in the worker folder. An ERROR makes its function `unknown` in the \
-file, and the result lists it in `errors`.";
+file, and the result lists it in `errors`. With verify=true it writes nothing: it compares its bytes \
+with interface.json, and a difference is FX_STALE with the diff (fx.stale of iii.worker.yaml: \
+refuse, warn or ignore).";
 
 /// The request of `fx::check`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -103,6 +109,13 @@ pub struct CheckRequest {
     /// daemon's own file. A relative file is relative to the daemon's working folder. With no
     /// file, or no entry whose `path://` is the folder, the worker runs alone.
     pub file: Option<String>,
+    /// Write nothing: compare the bytes of the check with `interface.json`. A difference is
+    /// `FX_STALE`, with the diff, unless `fx.stale` of `iii.worker.yaml` is `warn` or `ignore`.
+    /// When the `source` and the `build` of the file are the folder now, no case runs: the
+    /// check makes only the `from` items again, from the files of the other workers.
+    pub verify: bool,
+    /// With `verify`: run the cases even when the `source` and the `build` are the folder now.
+    pub full: bool,
     /// The id of the operation, so `compose::cancel` can stop the check.
     pub operation_id: Option<String>,
     /// The stream the progress and the report are drawn into.
@@ -120,10 +133,17 @@ pub struct CheckResult {
     pub worker: String,
     /// The worker folder, absolute.
     pub path: PathBuf,
-    /// The `interface.json` that the check wrote.
+    /// The `interface.json` that the check wrote, or compared with `verify`.
     pub interface: PathBuf,
-    /// The new bytes differ from the file before.
+    /// The new bytes differ from the file before. Always false with `verify`.
     pub changed: bool,
+    /// With `verify`: the bytes of the check differ from the file (`fx.stale: warn`).
+    pub stale: bool,
+    /// With `verify` and a stale file: the unified diff from the file to the bytes of the check.
+    pub diff: Option<String>,
+    /// With `verify`: no case ran. The `source` and the `build` of the file are the folder
+    /// now, and the check made only the `from` items again. `cases` is 0, `list` is `null`.
+    pub relinked: bool,
     /// Each ERROR of the check. Its functions are `unknown` in the file.
     pub errors: Vec<String>,
     pub functions: Vec<FunctionResult>,
@@ -134,6 +154,10 @@ pub struct CheckResult {
     pub list: Value,
     /// `vm` or `jail`: where the workers of the check ran. `interface.json` does not name it.
     pub boundary: Option<Boundary>,
+    /// The `fx.stale` of a check with `verify`, for the end line.
+    #[serde(skip)]
+    #[schemars(skip)]
+    verified: Option<Stale>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -244,18 +268,117 @@ pub async fn check_request<B: Bench>(
     let base = target::base_dir(compose.as_deref(), &place.working);
     let folder = target::worker_folder(&request.path, &base)?;
     let _running = Running::take(&folder)?;
+    let file = folder.join(target::INTERFACE_FILE);
+    if request.verify {
+        return verify_folder(request, folder, file, compose.as_deref(), bench, progress).await;
+    }
     let checked = bench
         .check(&folder, compose.as_deref(), request.sandbox, progress)
         .await?;
     let worker = checked.list.get("worker").map(py_str).unwrap_or_default();
+    progress.lines(&worker, &report_lines(&checked));
+    let changed = write_new(&file, &checked.interface_text())?;
+    Ok(result_of(worker, folder, file, changed, checked))
+}
+
+/// The check of a request with `verify`: it writes nothing. The relink when
+/// the source and the build of the file are the folder now, else the run of
+/// the bench; then the compare, as `fx.stale` says.
+async fn verify_folder<B: Bench>(
+    request: &CheckRequest,
+    folder: PathBuf,
+    file: PathBuf,
+    compose: Option<&Path>,
+    bench: &B,
+    progress: &Progress,
+) -> Result<CheckResult, FxError> {
+    let manifest = target::read_manifest(&folder)?.unwrap_or_default();
+    let committed = match std::fs::read(&file) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(FxError::bad(format!(
+                "cannot read {}: {error}",
+                file.display()
+            )));
+        }
+    };
+    let relinked = match committed.as_deref() {
+        Some(bytes) if !request.full => verify::relinked(&folder, compose, bytes, progress).await?,
+        _ => None,
+    };
+    let (checked, worker) = match relinked {
+        Some(checked) => {
+            let worker = checked
+                .interface
+                .get("worker")
+                .map(py_str)
+                .unwrap_or_default();
+            let mut lines = vec![format!(
+                "relinked: the source and the build of {} are the folder now; no case ran.",
+                target::INTERFACE_FILE
+            )];
+            lines.extend(report::check_lines(
+                &checked.error_texts(),
+                &checked.warnings,
+            ));
+            progress.lines(&worker, &lines);
+            (checked, Some(worker))
+        }
+        None => (
+            bench
+                .check(&folder, compose, request.sandbox, progress)
+                .await?,
+            None,
+        ),
+    };
+    let relinked = worker.is_some();
+    let worker = worker.unwrap_or_else(|| {
+        let worker = checked.list.get("worker").map(py_str).unwrap_or_default();
+        progress.lines(&worker, &report_lines(&checked));
+        worker
+    });
+    let text = checked.interface_text();
+    let old = committed.unwrap_or_default();
+    let stale = manifest.stale != Stale::Ignore && old != text.as_bytes();
+    let diff = stale.then(|| {
+        let name = file.display().to_string();
+        verify::diff(&String::from_utf8_lossy(&old), &text, &name)
+    });
+    if let (Stale::Refuse, Some(diff)) = (manifest.stale, &diff) {
+        return Err(FxError::Stale(format!(
+            "{} is not what the check makes (fx.stale: refuse). `iii call fx::check path={}` \
+             writes it.\n{diff}",
+            file.display(),
+            folder.display()
+        )));
+    }
+    let functions = relinked.then(|| interface_functions(&checked));
+    let mut result = result_of(worker, folder, file, false, checked);
+    if stale {
+        result.warnings.push(format!(
+            "{} is not what the check makes (fx.stale: warn): see `diff`.",
+            result.interface.display()
+        ));
+    }
+    if let Some(functions) = functions {
+        result.relinked = true;
+        result.list = Value::Null;
+        result.functions = functions;
+    }
+    result.stale = stale;
+    result.diff = diff;
+    result.verified = Some(manifest.stale);
+    Ok(result)
+}
+
+/// The report of a run of the cases, and the line of its boundary.
+fn report_lines(checked: &Checked) -> Vec<String> {
     let mut lines = report::report(&checked.list, &checked.errors, &checked.warnings);
     if let Some(chosen) = &checked.boundary {
         lines.extend([String::new(), chosen.line()]);
     }
-    progress.lines(&worker, &lines);
-    let file = folder.join(target::INTERFACE_FILE);
-    let changed = write_new(&file, &checked.interface_text())?;
-    Ok(result_of(worker, folder, file, changed, checked))
+    lines
 }
 
 /// Writes `text` to `file` when it differs from its bytes, through a temp file
@@ -348,13 +471,41 @@ fn result_of(
         path,
         interface,
         changed,
+        stale: false,
+        diff: None,
+        relinked: false,
         errors: checked.error_texts(),
         functions,
         coverage,
         warnings: checked.warnings,
         list: to_value(&Json::Object(checked.list)),
         boundary: checked.boundary.map(|chosen| chosen.boundary),
+        verified: None,
     }
+}
+
+/// The functions of a relinked check: the grade of each entry of its
+/// interface. No case ran.
+fn interface_functions(checked: &Checked) -> Vec<FunctionResult> {
+    checked
+        .interface
+        .get("functions")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Json::as_obj)
+        .filter_map(|entry| {
+            let id = entry.get("id").and_then(Json::as_str)?;
+            let grade = entry.get("grade").map(py_str).unwrap_or_default();
+            Some(FunctionResult {
+                id: id.to_string(),
+                grade: checked.grade_of(id, grade),
+                cases: 0,
+                stopped: false,
+                not_reached: json!({}),
+            })
+        })
+        .collect()
 }
 
 fn to_value(value: &Json) -> Value {
@@ -468,6 +619,29 @@ fn ending(result: &Result<CheckResult, FxError>) -> Ending {
         n => format!(" with {n} ERRORs"),
     };
     match result {
+        Ok(result) if result.verified == Some(Stale::Ignore) => Ending::Succeeded(format!(
+            "checked {}{}: did not compare {} (fx.stale: ignore)",
+            result.worker,
+            errors(result),
+            result.interface.display()
+        )),
+        Ok(result) if result.stale => Ending::Succeeded(format!(
+            "checked {}{}: {} is not what the check makes (fx.stale: warn)",
+            result.worker,
+            errors(result),
+            result.interface.display()
+        )),
+        Ok(result) if result.verified.is_some() => Ending::Succeeded(format!(
+            "checked {}{}: {} is what the check makes{}",
+            result.worker,
+            errors(result),
+            result.interface.display(),
+            if result.relinked {
+                " (relinked, no case ran)"
+            } else {
+                ""
+            }
+        )),
         Ok(result) if result.changed => Ending::Succeeded(format!(
             "checked {}{}: wrote {}",
             result.worker,

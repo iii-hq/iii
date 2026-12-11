@@ -106,7 +106,16 @@ fn request(workers: &[&str]) -> GenerateRequest {
         file: None,
         target: "javascript".into(),
         workers: workers.iter().map(|w| w.to_string()).collect(),
+        ..GenerateRequest::default()
     }
+}
+
+fn verify(root: &Path, workers: &[&str]) -> Result<GenerateResult, FxError> {
+    let request = GenerateRequest {
+        verify: true,
+        ..request(workers)
+    };
+    generate(&request, &place(root))
 }
 
 fn run(root: &Path, workers: &[&str]) -> GenerateResult {
@@ -224,6 +233,152 @@ fn a_second_call_gives_the_same_bytes() {
     assert!(again.written.is_empty(), "{:?}", again.written);
     assert_eq!(again.workers, all());
     assert_eq!(files(&root.path().join(LIBRARY)), first);
+}
+
+#[test]
+fn verify_passes_when_each_header_hash_is_the_interface_now() {
+    let root = project();
+    run(root.path(), &all());
+    let library = root.path().join(LIBRARY);
+    let before = files(&library);
+    for workers in [all(), vec![], vec!["state"]] {
+        let result = verify(root.path(), &workers).expect("the library is up to date");
+        assert!(result.written.is_empty() && result.removed.is_empty());
+        assert_eq!(result.workers, all(), "{workers:?}");
+    }
+    assert_eq!(files(&library), before);
+}
+
+#[test]
+fn verify_is_fx_stale_when_a_header_hash_differs_and_writes_nothing() {
+    let root = project();
+    run(root.path(), &all());
+    let library = root.path().join(LIBRARY);
+    let before = files(&library);
+    // One byte of the interface of `state` changes.
+    let file = root.path().join("workers/state/interface.json");
+    let text = fs::read_to_string(&file).expect("state");
+    fs::write(&file, text.replacen("\"declared\"", "\"Declared\"", 1)).expect("edit");
+    let now = {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(fs::read(&file).expect("read")))
+    };
+
+    let error = verify(root.path(), &[]).expect_err("stale");
+    assert_eq!(error.code(), "FX_STALE");
+    let message = error.to_string();
+    assert!(
+        message.starts_with(
+            "the library is older than the interfaces. `iii call fx::generate target=javascript` makes it again.\n"
+        ),
+        "{message}"
+    );
+    for name in ["state.js", "state.d.ts"] {
+        assert!(
+            message.contains(&format!(
+                "{LIBRARY}/{name}: from workers/state/interface.json sha256:"
+            )) && message.contains(&format!("and the file has sha256:{now} now.")),
+            "{name}: {message}"
+        );
+    }
+    assert!(!message.contains("orders.js"), "{message}");
+    // A named worker that did not change passes; the one that changed does not.
+    verify(root.path(), &["orders"]).expect("orders is up to date");
+    let error = verify(root.path(), &["state"]).expect_err("stale");
+    assert!(
+        error
+            .to_string()
+            .contains("`iii call fx::generate target=javascript worker=state`"),
+        "{error}"
+    );
+    assert_eq!(files(&library), before, "verify writes nothing");
+}
+
+#[test]
+fn verify_is_fx_stale_for_a_worker_that_left_or_is_not_in_the_library() {
+    let root = project();
+    run(root.path(), &["orders", "state"]);
+    let error = verify(root.path(), &["notes"]).expect_err("notes has no file");
+    assert_eq!(error.code(), "FX_STALE");
+    for name in ["notes.js", "notes.d.ts"] {
+        assert!(
+            error.to_string().contains(&format!(
+                "{LIBRARY}/{name}: the file of `notes` is not there."
+            )),
+            "{error}"
+        );
+    }
+    fs::write(
+        root.path().join("worker-compose.yaml"),
+        compose_text(&["orders"]),
+    )
+    .expect("compose");
+    let error = verify(root.path(), &[]).expect_err("state left");
+    assert_eq!(error.code(), "FX_STALE");
+    assert!(
+        error.to_string().contains(&format!(
+            "{LIBRARY}/state.js: `state` left the compose file."
+        )),
+        "{error}"
+    );
+    assert!(root.path().join(LIBRARY).join("state.js").is_file());
+}
+
+/// The index imports both files of a worker: one gone is a library that
+/// does not load, and the call would write it.
+#[test]
+fn verify_is_fx_stale_when_one_file_of_a_worker_is_gone() {
+    let root = project();
+    run(root.path(), &all());
+    let library = root.path().join(LIBRARY);
+    fs::remove_file(library.join("state.js")).expect("remove");
+    let before = files(&library);
+    for workers in [vec![], vec!["state"]] {
+        let error = verify(root.path(), &workers).expect_err("state.js is gone");
+        assert_eq!(error.code(), "FX_STALE", "{workers:?}");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!(
+                "{LIBRARY}/state.js: the file of `state` is not there."
+            )),
+            "{message}"
+        );
+        assert!(!message.contains("state.d.ts"), "{message}");
+    }
+    assert_eq!(files(&library), before, "verify writes nothing");
+}
+
+#[test]
+fn verify_is_fx_stale_for_a_file_that_the_worker_does_not_give_now() {
+    let root = project();
+    let (target, workers) = ("rust", ["state"]);
+    let request = GenerateRequest {
+        target: target.into(),
+        ..request(&workers)
+    };
+    generate(&request, &place(root.path())).expect("generated");
+    let old = root.path().join("worker-clients/rust/src/old_state.rs");
+    fs::write(
+        &old,
+        "// iii:generated by fx::generate. Do not edit.\n// worker: state\n",
+    )
+    .expect("an old file");
+    let error = generate(
+        &GenerateRequest {
+            verify: true,
+            ..request
+        },
+        &place(root.path()),
+    )
+    .expect_err("an old file of state");
+    assert_eq!(error.code(), "FX_STALE");
+    assert!(
+        error
+            .to_string()
+            .contains("worker-clients/rust/src/old_state.rs: `state` does not give this file now."),
+        "{error}"
+    );
+    assert!(old.is_file(), "verify removes nothing");
 }
 
 #[test]

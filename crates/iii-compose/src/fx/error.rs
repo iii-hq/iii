@@ -76,6 +76,12 @@ pub enum FxError {
     /// `fx::generate` made a file that does not parse. It wrote nothing.
     #[error("{0}")]
     GenerateFailed(String),
+
+    /// `verify=true`: `interface.json` is not the bytes that the check makes
+    /// (the message has the unified diff), or a file of the library is older
+    /// than its interface. Nothing was written.
+    #[error("{0}")]
+    Stale(String),
 }
 
 /// A message, then the log it points at and the last lines of it.
@@ -130,6 +136,7 @@ impl FxError {
             Self::Busy { .. } => "FX_BUSY",
             Self::Cancelled { .. } => "OPERATION_CANCELLED",
             Self::GenerateFailed(_) => "FX_GENERATE_FAILED",
+            Self::Stale(_) => "FX_STALE",
         }
     }
 
@@ -151,7 +158,8 @@ impl FxError {
             Self::BadRequest(_)
             | Self::NoSandbox(_)
             | Self::CoverageLost(_)
-            | Self::GenerateFailed(_) => None,
+            | Self::GenerateFailed(_)
+            | Self::Stale(_) => None,
         }
     }
 
@@ -219,6 +227,7 @@ mod tests {
                 "OPERATION_CANCELLED",
             ),
             (FxError::GenerateFailed(String::new()), "FX_GENERATE_FAILED"),
+            (FxError::Stale(String::new()), "FX_STALE"),
         ];
         for (error, code) in cases {
             assert_eq!(error.code(), code);

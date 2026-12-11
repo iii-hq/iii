@@ -74,6 +74,8 @@ toml = "1"
 # names that the compiler reads as one (NFC, NFKC) are a clash.
 unicode-ident = "1"
 icu_normalizer = "2"
+# fx::check verify=true: the diff of a stale interface.json.
+similar = "2"
 
 # Teardown signals whole process groups, which std cannot express.
 [target.'cfg(unix)'.dependencies]
