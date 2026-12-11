@@ -2,6 +2,7 @@
 
 # fx::generate
 
+
 `fx::generate` is a function of the Compose daemon, the process that serves `compose::*`. It reads
 the compose file and the `interface.json` of each worker, and writes a typed client library in
 `worker-clients/<target>/`, beside the compose file. It reads files only: no engine runs, and

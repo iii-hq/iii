@@ -2,6 +2,7 @@
 
 # fx::check
 
+
 `fx::check` is a function of the Compose daemon, the process that serves `compose::*`. A bare daemon
 (`iii compose` with no compose file) serves it too. It runs one worker and the workers of its
 compose run, each in its own microVM (a jail on a Linux host without KVM) on an engine of the check,
