@@ -38,6 +38,9 @@ from websockets.asyncio.client import ClientConnection
 from . import _wire_json
 from . import streams as _streams
 from ._channels import resolve_headers
+from ._fn import attach
+from ._fx_env import FX_ENV, parse_fx_env
+from ._interface import Interface
 from .errors import (
     InvocationError,
     ObserveRejection,
@@ -94,6 +97,7 @@ from .invocation_context import (
     guard_exit,
     original_error,
     public_context,
+    remove_client,
     reset_context,
     run_in_thread,
     set_context,
@@ -572,6 +576,9 @@ class III:
         >>> worker = register_worker('ws://localhost:49134', InitOptions(worker_name='my-worker'))
     """
 
+    # iii fx: the ceiling from ``III_FX``, read once in ``__init__``. ``None``: no ``fx``.
+    _fx: dict[str, str] | None = None
+
     def _call_namespace(self, explicit: str | None, source: str) -> str | None:
         """The namespace one call or one binding resolves in.
 
@@ -639,6 +646,8 @@ class III:
         return managed if managed and managed.strip() else None
 
     def __init__(self, address: str, options: InitOptions | None = None) -> None:
+        # iii fx: a bad III_FX raises here, before anything starts.
+        self._fx = parse_fx_env(os.environ.get(FX_ENV))
         self._address = address
         self._options = options or InitOptions()
         self._ws: ClientConnection | None = None
@@ -717,6 +726,10 @@ class III:
         self._observe_host = _ObserveHost(self)
         self._reporter = Reporter(self._observe_host)
         self._observe_host.reporter = self._reporter
+        # iii fx: the `interface.json` of the worker, read once at the start.
+        self._interface, interface_warning = Interface.from_env()
+        if interface_warning:
+            log.warning(interface_warning)
 
         # Background event loop thread
         self._loop = asyncio.new_event_loop()
@@ -740,6 +753,8 @@ class III:
         self._initial_connect_task = self._loop.create_task(self.connect_async())
         self._initial_connect_task.add_done_callback(self._background_done)
         self._thread.start()
+        # For `current_client()`, and the definitions of `fn`.
+        attach(self)
 
     def _run_on_loop(self, coro: Coroutine[Any, Any, TResult]) -> TResult:
         if threading.current_thread() is self._thread:
@@ -784,7 +799,9 @@ class III:
         Cancels any pending reconnection attempts, rejects all in-flight
         invocations with an error, closes the WebSocket connection, and
         stops the background event-loop thread.  After this call the
-        instance must not be reused.
+        instance must not be reused. The client leaves the clients of the
+        process: out of a handler, ``current_client()`` no longer gives it. A
+        handler of it that still runs (or work that has its context) keeps it.
 
         Examples:
             >>> worker = register_worker('ws://localhost:49134')
@@ -837,7 +854,9 @@ class III:
         Cancels any pending reconnection attempts, rejects all in-flight
         invocations with an error, closes the WebSocket connection, and
         stops the background event-loop thread.  After this call the
-        instance must not be reused.
+        instance must not be reused. The client leaves the clients of the
+        process: out of a handler, ``current_client()`` no longer gives it. A
+        handler of it that still runs (or work that has its context) keeps it.
 
         Examples:
             >>> worker = register_worker('ws://localhost:49134')
@@ -847,6 +866,7 @@ class III:
         await self._on_sdk_loop(self._shutdown_on_loop())
 
     async def _shutdown_on_loop(self) -> None:
+        remove_client(self)
         self._running = False
         self._remove_process_marker()
 
@@ -1040,6 +1060,8 @@ class III:
         # function that needs observe.v2 waits for this connection's
         # `WorkerRegistered` (_on_engine_features).
         for function_id, function_data in list(self._functions.items()):
+            if self._functions.get(function_id) is not function_data:
+                continue  # taken back or replaced during the replay: not sent stale
             replayed = cast(FunctionObservers, function_data.observe)
             if self._needs_v2(function_id, function_data) or replayed.sent_epoch == self._connection_epoch:
                 continue
@@ -1238,12 +1260,6 @@ class III:
             log.warning("Message queue full, dropping oldest message")
             self._queue.pop(0)
         self._queue.append(data)
-
-    def _send_if_connected(self, msg: Any) -> None:
-        self._prepare_json(msg)
-        if not (self._ws and self._ws.state.name == "OPEN"):
-            return
-        self._schedule_on_loop(self._send(msg))
 
     @staticmethod
     def _log_task_exception(task: asyncio.Task[Any]) -> None:
@@ -1524,19 +1540,41 @@ class III:
         an engine with ``observe.v2`` (decision 18)."""
         return data.needs_v2 or function_id in self._match_hooks or function_id in self._deliver_hooks
 
-    def _schedule_registration(self, function_id: str) -> None:
+    def _schedule_registration(self, function_id: str, data: RemoteFunctionData | None = None) -> None:
         try:
-            self._loop.call_soon_threadsafe(self._sync_registration, function_id)
+            self._loop.call_soon_threadsafe(self._sync_registration, function_id, data)
         except RuntimeError:
             pass  # shut down
 
-    def _sync_registration(self, function_id: str) -> None:
+    def _schedule_withdrawal(self, function_id: str, data: RemoteFunctionData) -> None:
+        try:
+            self._loop.call_soon_threadsafe(self._withdraw, function_id, data)
+        except RuntimeError:
+            pass  # shut down
+
+    def _withdraw(self, function_id: str, data: RemoteFunctionData) -> None:
+        """SDK loop: ``unregisterfunction`` for ``data``, a registration taken
+        back. It goes only when ``data`` went out on this connection and no
+        later registration of the id did: one never sent here is not on the
+        engine (it dropped the previous connection's functions), and a later
+        one already replaced it there (a re-claim by the same worker), which a
+        withdrawal would remove. A closed connection sends nothing."""
+        epoch = self._connection_epoch
+        if cast(FunctionObservers, data.observe).sent_epoch != epoch:
+            return
+        later = self._functions.get(function_id)
+        if later is not None and cast(FunctionObservers, later.observe).sent_epoch == epoch:
+            return
+        self._send_frame(self._prepare_json(UnregisterFunctionMessage(id=function_id)))
+
+    def _sync_registration(self, function_id: str, data_of: RemoteFunctionData | None = None) -> None:
         """SDK loop: sends a function's ``registerfunction`` on the current
         connection when it may go, and keeps a function that needs
         ``observe.v2`` off an engine without it, released there (no local
-        dispatch, no observers)."""
+        dispatch, no observers). ``data_of``: the registration that scheduled
+        it; a later one of the same id has its own."""
         data = self._functions.get(function_id)
-        if data is None or not self._is_open():
+        if data is None or (data_of is not None and data is not data_of) or not self._is_open():
             return  # replayed on the next connection
         state = cast(FunctionObservers, data.observe)
         epoch = self._connection_epoch
@@ -2040,6 +2078,7 @@ class III:
                 caller=caller,
                 activation=activation,
                 metadata=metadata,
+                client=self,
             )
         )
         try:
@@ -2449,7 +2488,10 @@ class III:
         (the default).  To opt out of auto-extraction, pass an explicit
         schema (``RegisterFunctionFormat`` or ``dict``).  This behavior
         is Python-specific; the Node SDK relies on explicit schemas because
-        TypeScript types are erased at runtime.
+        TypeScript types are erased at runtime.  A schema that neither the
+        option nor the type hints give is the ``request`` or ``response``
+        of the function's entry in the worker's ``interface.json`` (iii fx),
+        when the entry has one.
 
         Args:
             function_id: Unique string identifier for the function.
@@ -2462,12 +2504,13 @@ class III:
             metadata: Arbitrary metadata attached to the function.
             request_format: Schema describing expected input.  When
                 ``None`` (default), auto-extracted from the handler's
-                first-parameter type hint.  Pass an explicit schema to
-                override; there is no way to register with no schema
-                when the handler is typed.
+                first-parameter type hint, else ``request`` of the
+                function's entry in ``interface.json``.  Pass an explicit
+                schema to override; there is no way to register with no
+                schema when the handler is typed.
             response_format: Schema describing the handler's return value,
                 what observers observe.  Same auto-extraction semantics as
-                ``request_format``.
+                ``request_format`` (the file's ``response``).
             args_format: JSON Schema (or a Pydantic model) of the observers'
                 ``args``; the engine validates them (``INVALID_ARGS``). A
                 function without it takes no args.
@@ -2541,6 +2584,13 @@ class III:
             request_format = extract_request_format(handler_for_extraction)
         if response_format is None and handler_for_extraction is not None:
             response_format = extract_response_format(handler_for_extraction)
+        # iii fx: the schemas of the function's entry in `interface.json`, when
+        # the options and the handler's types give none.
+        file_request, file_response = self._interface.schemas(function_id)
+        if request_format is None:
+            request_format = file_request
+        if response_format is None:
+            response_format = file_response
         func = RegisterFunctionInput(
             id=function_id,
             description=description,
@@ -2551,6 +2601,11 @@ class III:
         # Only what the engine reads travels: the defaults (`private: false`,
         # `observable: true`) are left out, and hooks and `local_dispatch`
         # stay in this SDK.
+        # iii fx: the function's entry of `interface.json`, the only source of
+        # `effects`. A reconnect sends this same message again.
+        effects, effects_warning = self._interface.effects(function_id)
+        if effects_warning:
+            log.warning(effects_warning)
         msg = RegisterFunctionMessage(
             id=func.id,
             invocation=handler_or_invocation if isinstance(handler_or_invocation, HttpInvocationConfig) else None,
@@ -2561,6 +2616,7 @@ class III:
             args_format=resolved_args_format,
             private=True if private else None,
             observable=None if observable else False,
+            effects=effects,
         )
         # Isolate retained JSON fields from later caller mutations.
         msg = msg.model_copy(deep=True)
@@ -2616,7 +2672,7 @@ class III:
             )
         # Stored before it is sent: the engine's `functionregistered` must find it.
         self._functions[func.id] = data
-        self._schedule_registration(func.id)
+        self._schedule_registration(func.id, data)
 
         if (
             self._has_observer_hooks(function_id)
@@ -2630,7 +2686,7 @@ class III:
         def unregister() -> None:
             if self._functions.get(func_id) is data:
                 del self._functions[func_id]
-            self._send_if_connected(UnregisterFunctionMessage(id=func_id))
+            self._schedule_withdrawal(func_id, data)
             observe_state.dispose()
 
         return FunctionRef(self, func_id, unregister)
@@ -3406,6 +3462,7 @@ class III:
             caller=caller,
             metadata=metadata,
             local_depth=(parent.local_depth if parent is not None else 0) + 1,
+            client=self,
         )
         # Matched against the observers active when the call starts.
         local = _LocalInvocation(
@@ -4014,6 +4071,9 @@ class III:
         isolation = os.environ.get("III_ISOLATION")
         if isolation:
             metadata["isolation"] = isolation
+        # iii fx: the ceiling that compose gave the worker. Absent with no III_FX.
+        if self._fx is not None:
+            metadata["fx"] = dict(self._fx)
         if self._options.worker_description:
             metadata["description"] = self._options.worker_description
         return metadata
@@ -4125,6 +4185,12 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
     flushes registrations once connected. Use
     ``add_connection_state_listener`` to observe the actual transition.
 
+    iii compose sets ``III_FX`` for each worker that it starts. This call reads
+    it once and the worker sends it to the engine as its ``fx``. It raises
+    ``ValueError`` when ``III_FX`` is set and is not a JSON object with only a
+    ``ceiling`` that is one of ``unknown``, ``self-declared``, ``declared``,
+    ``confirmed``.
+
     Args:
         address: WebSocket URL of the III engine (e.g. ``ws://localhost:49134``). When omitted,
             resolves from ``III_URL`` and then ``DEFAULT_ENGINE_URL``.
@@ -4136,6 +4202,7 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
 
     Raises:
         ConnectionError: If the connection fails or exceeds max retries.
+        ValueError: If ``III_FX`` is bad (see above).
 
     Examples:
         >>> from iii import register_worker, InitOptions
@@ -4143,5 +4210,11 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
         >>> other = register_worker('ws://localhost:49134', InitOptions(worker_name='my-worker'))
     """
     client = III(resolve_engine_url(address), options)
-    client._wait_until_connected()
+    try:
+        client._wait_until_connected()
+    except BaseException:
+        # The caller gets no client to shut down: it leaves the process here.
+        # A client still connecting after the wait is returned, and stays.
+        remove_client(client)
+        raise
     return client

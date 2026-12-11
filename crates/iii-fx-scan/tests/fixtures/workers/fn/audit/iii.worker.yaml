@@ -1,0 +1,4 @@
+name: audit
+language: python
+scripts:
+  start: python worker.py

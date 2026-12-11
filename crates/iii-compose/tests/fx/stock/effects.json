@@ -1,0 +1,204 @@
+{
+  "worker": "stock",
+  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run). grade of a function: confirmed (the cases ran each line of it), declared (a line did not run). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran.",
+  "functions": {
+    "start": {
+      "effects": [
+        {
+          "kind": "call",
+          "function": "configuration::get",
+          "type": null,
+          "at": "main.go:103",
+          "grade": "ran"
+        },
+        {
+          "kind": "unknown",
+          "function": "configuration::get",
+          "by": "configuration::get"
+        }
+      ]
+    },
+    "stock::reserve": {
+      "grade": "declared",
+      "laws": ["commutative"],
+      "effects": [
+        {
+          "kind": "write",
+          "memory": "stock",
+          "name": "stock:Stock",
+          "type": "fx.Write[Stock]",
+          "at": "main.go:58",
+          "grade": "ran"
+        },
+        {
+          "kind": "call",
+          "function": "audit::log",
+          "type": null,
+          "at": "main.go:52",
+          "grade": "in code"
+        },
+        {
+          "file": "/work/audit.log",
+          "kind": "write",
+          "name": "audit:AuditLog",
+          "by": "audit::log"
+        },
+        {
+          "function": "notes::get",
+          "kind": "call",
+          "by": "audit::log"
+        },
+        {
+          "kind": "read",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "by": "audit::log"
+        },
+        {
+          "kind": "call",
+          "function": "stock::on-reserved",
+          "type": null,
+          "at": "main.go:62",
+          "grade": "in code"
+        },
+        {
+          "kind": "read",
+          "memory": "stock",
+          "name": "stock:Stock",
+          "by": "stock::on-reserved"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "main.go": "42-44,47,57-62,65,70-72"
+      },
+      "not_reached": {
+        "main.go": "45,50,52-54,63"
+      }
+    },
+    "stock::refill": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "post",
+          "config": "supplier.url",
+          "host": "api.supplier.example",
+          "port": 443,
+          "name": "stock:supplier.url",
+          "type": "fx.Post[Supplier]",
+          "at": "main.go:113",
+          "grade": "seen"
+        }
+      ],
+      "cases": 1,
+      "stopped": true,
+      "lines": {
+        "main.go": "112-118"
+      },
+      "mocks": {
+        "given": 1,
+        "used": 1,
+        "new_lines": {
+          "main.go": "117-118"
+        }
+      }
+    },
+    "stock::on-reserved": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "memory": "stock",
+          "name": "stock:Stock",
+          "type": "fx.Read[Stock]",
+          "at": "main.go:71",
+          "grade": "in code"
+        }
+      ]
+    }
+  },
+  "coverage": {
+    "tool": "go cover",
+    "files": {
+      "main.go": {
+        "lines": 47,
+        "ran": 30,
+        "partly": [
+          {
+            "line": 44,
+            "code": "if err := json.Unmarshal(data, &input); err != nil {"
+          },
+          {
+            "line": 47,
+            "code": "if input.Qty > 1000 {"
+          },
+          {
+            "line": 62,
+            "code": "if _, err := client.III.Call(ctx, iii.CallRequest{FunctionID: \"stock::on-reserved\", Payload: payload}); err != nil {"
+          },
+          {
+            "line": 74,
+            "code": "if err := client.III.Connect(context.Background()); err != nil {"
+          },
+          {
+            "line": 80,
+            "code": "if err != nil {"
+          },
+          {
+            "line": 104,
+            "code": "if err != nil {"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 28,
+            "code": "func (Stock) Place() fx.Place { return fx.Memory{Name: \"stock\"} }"
+          },
+          {
+            "line": 45,
+            "code": "return nil, err"
+          },
+          {
+            "line": 50,
+            "code": "event := map[string]any{\"event\": \"big-reserve\", \"sku\": input.Sku}"
+          },
+          {
+            "line": 52,
+            "code": "_, err := workers.Audit.Log(ctx, event)"
+          },
+          {
+            "line": 53,
+            "code": "if err != nil {"
+          },
+          {
+            "line": 54,
+            "code": "return nil, err"
+          },
+          {
+            "line": 63,
+            "code": "return nil, err"
+          },
+          {
+            "line": 75,
+            "code": "log.Fatal(err)"
+          },
+          {
+            "line": 81,
+            "code": "log.Fatal(err)"
+          },
+          {
+            "line": 90,
+            "code": "func (Supplier) Address() fx.Address { return fx.Config{Key: \"supplier.url\"} }"
+          },
+          {
+            "line": 105,
+            "code": "return entry.Value, err"
+          }
+        ]
+      }
+    }
+  }
+}

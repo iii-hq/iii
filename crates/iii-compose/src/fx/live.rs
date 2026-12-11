@@ -1,0 +1,1448 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The live check: each worker of the run in its own VM, on the check's own
+//! engine. The order is the demo's:
+//!
+//! ```text
+//! read      the target, its run, its cases; the packages; the scan, the plan
+//! stack     the engine with iii-calls-record, the adapter (with the image of
+//!           each Rust worker); the boundary of the VMs, from its adapter::info
+//!           and the host: a VM, or a jail on Linux without KVM (boundary.rs)
+//! build     each path:// worker, the target with its coverage: Rust in the
+//!           builder VM, the others on the host at the same time; the mocks
+//! VMs       create each; upload (and worker-clients/ at /worker-clients), then
+//!           install, all at once (network open)
+//! start     one at a time, in the order of the run (network observed);
+//!           the start step of the target at its turn
+//! cases     run::check, over this Driver
+//! cleanup   stop the VMs, the adapter, the engine (always: the stack's guard)
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use iii_sandbox_contract::NetworkMode;
+use indexmap::IndexMap;
+use serde_json::{Value, json};
+
+use super::boundary::{self, Chosen, HostProbe, SandboxChoice};
+use super::build::{self, Built, Host, Kind, ProjectLibrary, Request};
+use super::builder::{self, Job};
+use super::clients::{self, Alias, Library};
+use super::error::FxError;
+use super::json::{Json, py_str};
+use super::list::Checked;
+use super::mocks::{FunctionMocks, Mocks, file_mocks};
+use super::places::{Given, over};
+use super::report::Progress;
+use super::run::{self, Driver, Run as CaseRun, RunError, Started, Step};
+use super::stack::{
+    self, CallsReader, IMAGES, Options, RecordedCall, Sandbox, Stack, WORKER_UP, calls_of,
+    set_mocks,
+};
+use super::target::{self, BINARY_IMAGE, Member, Run, Target};
+use super::vm::{Measure, STATE, Size, Vm, archive};
+use crate::spawn::INTERFACE_ENV;
+use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
+
+/// The env var with the `HOME` of the adapter: where it keeps its images.
+/// Default: the daemon's own.
+pub const SANDBOX_HOME_ENV: &str = "III_FX_SANDBOX_HOME";
+
+/// One case call, as the demo.
+const CALL: Duration = Duration::from_secs(20);
+/// After the start of a worker, as the demo.
+const SETTLE: Duration = Duration::from_millis(600);
+/// An observer runs after the call, and nobody waits for it.
+const OBSERVER: Duration = Duration::from_millis(500);
+const SHORT: Duration = Duration::from_secs(10);
+/// The most time the copy of the logs of a failed check takes.
+const SAVE_LOGS: Duration = Duration::from_secs(60);
+const LOG_LINES: usize = 12;
+
+/// Where the live check runs, beside the daemon's own settings.
+#[derive(Clone, Debug, Default)]
+pub struct Settings {
+    /// The `iii` binary of the engine. None: the running one.
+    pub iii: Option<PathBuf>,
+}
+
+/// The temp folder of one check: `build/`, `coverage/`, `logs/`, and the
+/// folder of its stack. A check that fails keeps `logs/`, which its error
+/// names; any other end (success, cancel, panic) removes it all.
+pub struct Scratch {
+    dir: PathBuf,
+    keep: bool,
+}
+
+impl Scratch {
+    pub fn new() -> Result<Scratch, FxError> {
+        let dir = std::env::temp_dir().join(format!("iii-fx-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("logs")).map_err(|error| FxError::EngineFailed {
+            message: format!("cannot make {}: {error}", dir.display()),
+            log: None,
+        })?;
+        Ok(Scratch { dir, keep: false })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn logs(&self) -> PathBuf {
+        self.dir.join("logs")
+    }
+
+    pub fn failed(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let logs = std::fs::read_dir(self.logs()).is_ok_and(|mut logs| logs.next().is_some());
+        if self.keep && logs {
+            for part in ["build", "coverage"] {
+                let _ = std::fs::remove_dir_all(self.dir.join(part));
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// The check of the worker in `folder`, with the compose file that runs it.
+pub async fn check(
+    folder: &Path,
+    compose: Option<&Path>,
+    settings: &Settings,
+    sandbox: SandboxChoice,
+    progress: &Progress,
+) -> Result<Checked, FxError> {
+    let mut scratch = Scratch::new()?;
+    let checked = check_in(folder, compose, settings, sandbox, progress, &scratch).await;
+    if checked.is_err() {
+        scratch.failed();
+    }
+    checked
+}
+
+async fn check_in(
+    folder: &Path,
+    compose: Option<&Path>,
+    settings: &Settings,
+    sandbox: SandboxChoice,
+    progress: &Progress,
+    scratch: &Scratch,
+) -> Result<Checked, FxError> {
+    progress.phase("reading the worker").await;
+    let compose = compose.map(target::load_compose).transpose()?;
+    let mut target = target::read_target(&folder.to_string_lossy(), folder, compose.as_ref())?;
+    let host = Host::current()?;
+    let cache = crate::state::StateStore::package_cache()
+        .map_err(|error| FxError::NoSandbox(format!("the package cache: {error}")))?;
+
+    // The Linux build of each package worker.
+    let mut binaries: HashMap<String, PathBuf> = HashMap::new();
+    for member in target.packages() {
+        progress.working(&member.name, "fetching its package").await;
+        let binary = target::fetch_package(member, &cache).await?;
+        progress.done(&member.name, "fetched").await;
+        binaries.insert(member.name.clone(), binary);
+    }
+    let folders: HashMap<String, PathBuf> = binaries
+        .iter()
+        .filter_map(|(name, binary)| Some((name.clone(), binary.parent()?.to_path_buf())))
+        .collect();
+
+    progress.phase("reading the source").await;
+    target.read_library(compose.as_ref());
+    let aliases = aliases(&target, &binaries)?;
+    let interfaces = target.interfaces(&folders)?;
+    let (files, unread) = target.files(&folders);
+    let (target, plan) = tokio::task::spawn_blocking(move || {
+        let reads = target.reads(&interfaces)?;
+        let mut plan = target.plan(&reads, &interfaces)?;
+        plan.files = files;
+        plan.warnings.extend(unread);
+        Ok::<_, FxError>((target, plan))
+    })
+    .await
+    .map_err(|error| FxError::bad(format!("the scan stopped: {error}")))??;
+
+    // Which worker builds where: a Rust worker in the builder VM of its image.
+    let library = target.library.as_ref().map(|library| ProjectLibrary {
+        project: library.base.clone(),
+        folder: library.folder.clone(),
+    });
+    let mut on_host = Vec::new();
+    let mut jobs = Vec::new();
+    for member in &target.members {
+        if binaries.contains_key(&member.name) {
+            continue;
+        }
+        let mut request = member_request(member, member.name == target.name)?;
+        request.library = library.clone();
+        let rust =
+            build::plan(host, &request, scratch.dir()).is_ok_and(|plan| plan.kind == Kind::Rust);
+        if rust {
+            let (job_host, dir) = (host, scratch.dir().to_path_buf());
+            let job = tokio::task::spawn_blocking(move || Job::new(job_host, request, &dir))
+                .await
+                .map_err(|error| FxError::bad(format!("the build files stopped: {error}")))??;
+            jobs.push(job);
+        } else {
+            on_host.push(request);
+        }
+    }
+    let images: BTreeMap<String, String> = builder::images(&jobs)
+        .iter()
+        .map(|image| (image.key(), image.reference()))
+        .collect();
+
+    progress.phase("starting the engine of the check").await;
+    let mut options = match &settings.iii {
+        Some(iii) => Options::with_binary(iii),
+        None => Options::new()?,
+    };
+    options.temp_root = scratch.dir().to_path_buf();
+    let mut stack = Stack::start(&options).await?;
+    progress.phase("starting the sandbox").await;
+    let mut chosen = None;
+    let ready = match start_sandbox(&mut stack, &cache, images, sandbox).await {
+        Ok(boundary) => {
+            progress
+                .phase(format!(
+                    "boundary: {} ({})",
+                    boundary.boundary.as_str(),
+                    boundary.why
+                ))
+                .await;
+            chosen = Some(boundary);
+            let built = build_all(&stack, host, &on_host, &jobs, scratch.dir(), progress).await;
+            match built {
+                Ok(built) => ready(&target, &binaries, built, aliases, scratch.dir()).await,
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    };
+    let (workers, measure, mocks) = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            save_logs(&stack, &[], &scratch.logs()).await;
+            let error = noted(error, &scratch.logs());
+            stack.close().await;
+            return Err(error);
+        }
+    };
+    let mut live = Live::new(stack, &target, workers, measure, mocks, progress.clone());
+    let result = match run::check(&plan, &mut live).await {
+        Ok(checked) => Ok(Checked {
+            boundary: chosen,
+            ..checked
+        }),
+        Err(error) => {
+            save_logs(&live.stack, &live.vms, &scratch.logs()).await;
+            Err(noted(error.into(), &scratch.logs()))
+        }
+    };
+    live.stop().await;
+    live.stack.close().await;
+    result
+}
+
+/// The adapter of the check, with the images of its VMs: the presets, and
+/// `custom_images`, the image of each Rust builder. Then the boundary of the
+/// check, from its `adapter::info` and the host: each VM asks for it.
+async fn start_sandbox(
+    stack: &mut Stack,
+    cache: &Path,
+    custom_images: BTreeMap<String, String>,
+    asked: SandboxChoice,
+) -> Result<Chosen, FxError> {
+    let binary = stack::adapter_binary(cache).await?;
+    let mut sandbox = Sandbox::new(&binary);
+    sandbox.home = std::env::var_os(SANDBOX_HOME_ENV)
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    sandbox.images = IMAGES.iter().map(|image| image.to_string()).collect();
+    sandbox.custom_images = custom_images;
+    let info = stack.start_sandbox(&sandbox).await?;
+    let chosen = boundary::choose(asked, &HostProbe::current(), &info, &binary)?;
+    stack.set_boundary(chosen.boundary);
+    Ok(chosen)
+}
+
+/// What each path:// worker of the run built, by its name.
+type BuiltWorkers = HashMap<String, Built>;
+
+/// The builds of a check: the Rust workers in the builder VM, and the others
+/// on the host at the same time.
+async fn build_all(
+    stack: &Stack,
+    host: Host,
+    on_host: &[Request],
+    jobs: &[Job],
+    temp: &Path,
+    progress: &Progress,
+) -> Result<BuiltWorkers, FxError> {
+    progress.phase("building the workers").await;
+    let host_builds = async {
+        let mut out = Vec::new();
+        for request in on_host {
+            progress.working(&request.name, "building").await;
+            match build::build(host, request, temp).await {
+                Ok(built) => {
+                    progress.done(&request.name, "built").await;
+                    out.push((request.name.clone(), built));
+                }
+                Err(error) => {
+                    progress.failed(&request.name, "the build failed").await;
+                    return Err(FxError::from(error));
+                }
+            }
+        }
+        Ok(out)
+    };
+    let rust_builds = builder::build_rust(stack, host, jobs, temp, progress);
+    let (host_built, rust_built) = tokio::try_join!(host_builds, rust_builds)?;
+    let names = jobs.iter().map(|job| job.request.name.clone());
+    Ok(host_built
+        .into_iter()
+        .chain(names.zip(rust_built))
+        .collect())
+}
+
+/// The workers of the run in their order, the coverage of the target, and the
+/// listeners of the mocks.
+async fn ready(
+    target: &Target,
+    binaries: &HashMap<String, PathBuf>,
+    mut built: BuiltWorkers,
+    mut aliases: HashMap<String, Alias>,
+    temp: &Path,
+) -> Result<(Vec<Worker>, Option<Measure>, Mocks), FxError> {
+    let mut workers = Vec::new();
+    let mut coverage = None;
+    for member in &target.members {
+        let worker = match binaries.get(&member.name) {
+            Some(binary) => Worker::package(member, binary),
+            None => {
+                let built = built
+                    .remove(&member.name)
+                    .ok_or_else(|| FxError::bad(format!("`{}` has no build.", member.name)))?;
+                if member.name == target.name {
+                    coverage = built.coverage.clone();
+                }
+                let alias = aliases.remove(&member.name);
+                Worker::built(member, &built, target.library.as_ref(), alias)
+            }
+        };
+        workers.push(worker);
+    }
+    let mocks = Mocks::start(target.cases.destinations.clone())
+        .await
+        .map_err(|error| FxError::EngineFailed {
+            message: format!("the listeners of the mocks: {error}"),
+            log: None,
+        })?;
+    let measure = match &coverage {
+        Some(coverage) => Some(Measure::new(coverage, &temp.join("coverage")).await?),
+        None => None,
+    };
+    Ok((workers, measure, mocks))
+}
+
+/// The end of each worker's log, and the logs of the engine and of the
+/// adapter, in `logs`: the stack removes its own folder.
+async fn save_logs(stack: &Stack, vms: &[Vm], logs: &Path) {
+    let save = async {
+        for vm in vms {
+            let tail = vm
+                .exec(
+                    stack,
+                    &format!("tail -n 200 {STATE}/worker.log"),
+                    Duration::from_secs(15),
+                )
+                .await
+                .map(|done| done.output())
+                .unwrap_or_else(|error| error.to_string());
+            let _ = std::fs::write(logs.join(format!("worker-{}.log", vm.name)), tail);
+        }
+    };
+    let _ = tokio::time::timeout(SAVE_LOGS, save).await;
+    let _ = std::fs::copy(stack.engine_log(), logs.join("engine.log"));
+    let _ = std::fs::copy(stack.adapter_log(), logs.join("adapter.log"));
+}
+
+/// The build of a path:// worker: the target with its coverage.
+fn member_request(member: &Member, is_target: bool) -> Result<Request, FxError> {
+    let folder = member
+        .folder
+        .clone()
+        .ok_or_else(|| FxError::bad(format!("`{}` has no folder.", member.name)))?;
+    build_request(&member.name, folder, is_target)
+}
+
+/// The build of the worker in `folder`, as its `iii.worker.yaml` says: with
+/// `build.features` and `build.tags`. `coverage`: the worker under test.
+pub fn build_request(
+    name: &str,
+    folder: PathBuf,
+    coverage: bool,
+) -> Result<build::Request, FxError> {
+    let manifest = target::read_manifest(&folder)?.unwrap_or_default();
+    Ok(build::Request {
+        name: name.to_string(),
+        folder,
+        language: manifest.language,
+        deploy: manifest.deploy,
+        bin: manifest.bin,
+        coverage,
+        features: manifest.build.features,
+        tags: manifest.build.tags,
+        library: None,
+    })
+}
+
+/// The alias of each npm worker of the run that is built from its folder
+/// ([`clients::alias_of`]). A refused alias stops the check here, before the
+/// builds and the VMs.
+fn aliases(
+    target: &Target,
+    packages: &HashMap<String, PathBuf>,
+) -> Result<HashMap<String, Alias>, FxError> {
+    let mut out = HashMap::new();
+    let Some(library) = &target.library else {
+        return Ok(out);
+    };
+    for member in &target.members {
+        let Some(folder) = member.folder.as_ref() else {
+            continue;
+        };
+        if packages.contains_key(&member.name) {
+            continue;
+        }
+        if let Some(alias) =
+            clients::alias_of(library, &member.name, folder, member.run.language())?
+        {
+            out.insert(member.name.clone(), alias);
+        }
+    }
+    Ok(out)
+}
+
+/// A worker of the run, ready for its VM.
+struct Worker {
+    name: String,
+    image: String,
+    /// Each file and its name in `/work`.
+    files: Vec<(PathBuf, String)>,
+    /// Where its VM has the library (see [`clients::guest_place`]).
+    library: String,
+    /// The second place of a linked library (see [`clients::alias_of`]).
+    alias: Option<Alias>,
+    install: String,
+    start: String,
+    environment: IndexMap<String, String>,
+    config: Json,
+}
+
+impl Worker {
+    fn package(member: &Member, binary: &Path) -> Worker {
+        let name = binary
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        Worker {
+            name: member.name.clone(),
+            image: BINARY_IMAGE.to_string(),
+            files: vec![(binary.to_path_buf(), name.clone())],
+            library: WORKER_CLIENTS_GUEST_PATH.to_string(),
+            alias: None,
+            install: String::new(),
+            start: format!("./{name}"),
+            environment: member.environment.clone(),
+            config: member.config.clone(),
+        }
+    }
+
+    /// A built worker. A file of the library in its folder (a worker in the
+    /// compose folder) is not its own: the VM gets it with the library.
+    fn built(
+        member: &Member,
+        built: &Built,
+        library: Option<&Library>,
+        alias: Option<Alias>,
+    ) -> Worker {
+        let mut files: Vec<(PathBuf, String)> = built
+            .files
+            .iter()
+            .filter(|file| !library.is_some_and(|library| clients::holds(library, file)))
+            .map(|file| {
+                let name = file.strip_prefix(&built.root).unwrap_or(file);
+                (file.clone(), name.to_string_lossy().into_owned())
+            })
+            .collect();
+        // Beside its program, as a package has it: its SDK reads it.
+        if let Some(interface) = &member.interface {
+            files.push((interface.clone(), target::INTERFACE_FILE.to_string()));
+        }
+        let (install, start) = match &member.run {
+            Run::Source { install, start, .. } => (install.clone(), start.clone()),
+            Run::Build { start, .. } | Run::Binary { start, .. } => (String::new(), start.clone()),
+            Run::Package { .. } => (String::new(), String::new()),
+        };
+        let library = match (library, &member.folder) {
+            (Some(library), Some(folder)) => clients::guest_place(library, folder),
+            _ => WORKER_CLIENTS_GUEST_PATH.to_string(),
+        };
+        // A Rust worker runs in the image of its build.
+        let image = built
+            .image
+            .clone()
+            .unwrap_or_else(|| member.run.image().to_string());
+        Worker {
+            name: member.name.clone(),
+            image,
+            files,
+            library,
+            alias,
+            install,
+            start,
+            environment: member.environment.clone(),
+            config: member.config.clone(),
+        }
+    }
+}
+
+/// The files of the library as one tar.gz, for each VM.
+async fn library_archive(library: Library) -> Result<Vec<u8>, FxError> {
+    let folder = library.folder.clone();
+    tokio::task::spawn_blocking(move || archive(&clients::files(&library)?))
+        .await
+        .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
+        .map_err(|error| FxError::bad(format!("the files of {}: {error}", folder.display())))
+}
+
+/// The env of a worker's start: the check's engine and the worker's name, then
+/// what compose gives. The target gets what its cases give, the env of its
+/// coverage tool, and last `III_INTERFACE` empty: its SDK reads no
+/// `interface.json`, so the schemas and the effects that it registers are the
+/// ones of its code, and not the ones of the last check.
+fn start_env(
+    url: String,
+    worker: &Worker,
+    target: Option<(&Given, Vec<(String, String)>)>,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = vec![
+        ("III_URL".into(), url),
+        ("III_WORKER_NAME".into(), worker.name.clone()),
+    ];
+    env.extend(worker.environment.clone());
+    if let Some((test, measure)) = target {
+        if let Some(given) = test.env.as_obj() {
+            env.extend(
+                given
+                    .iter()
+                    .map(|(key, value)| (key.clone(), py_str(value))),
+            );
+        }
+        env.extend(measure);
+        env.push((INTERFACE_ENV.into(), String::new()));
+    }
+    env
+}
+
+/// The live [`Driver`].
+pub struct Live {
+    stack: Stack,
+    target: String,
+    at: usize,
+    workers: Vec<Worker>,
+    vms: Vec<Vm>,
+    measure: Option<Measure>,
+    mocks: Mocks,
+    calls: CallsReader,
+    /// Calls read and not yet given to a step.
+    pending: Vec<RecordedCall>,
+    function_mocks: FunctionMocks,
+    /// The function ids of the cases: the target is up when it has them.
+    case_ids: Vec<String>,
+    test: Given,
+    progress: Progress,
+    runs: usize,
+    /// The library `worker-clients` of the project: each VM gets it.
+    library: Option<Library>,
+}
+
+impl Live {
+    fn new(
+        stack: Stack,
+        target: &Target,
+        workers: Vec<Worker>,
+        measure: Option<Measure>,
+        mocks: Mocks,
+        progress: Progress,
+    ) -> Live {
+        let at = workers
+            .iter()
+            .position(|worker| worker.name == target.name)
+            .unwrap_or_default();
+        let mut case_ids: Vec<String> = Vec::new();
+        for case in &target.cases.cases {
+            if !case_ids.contains(&case.function) {
+                case_ids.push(case.function.clone());
+            }
+        }
+        Live {
+            stack,
+            target: target.name.clone(),
+            at,
+            workers,
+            vms: Vec::new(),
+            measure,
+            mocks,
+            calls: CallsReader::new(),
+            pending: Vec::new(),
+            function_mocks: FunctionMocks::default(),
+            case_ids,
+            test: target.cases.test.clone(),
+            progress,
+            runs: 0,
+            library: target.library.clone(),
+        }
+    }
+
+    async fn start_all(&mut self) -> Result<Started, FxError> {
+        let stack = &self.stack;
+        let progress = &self.progress;
+
+        progress.phase("starting the VMs").await;
+        for worker in &self.workers {
+            progress.working(&worker.name, "starting its VM").await;
+            let vm = Vm::create(stack, &worker.name, &worker.image, Size::WORKER).await?;
+            vm.check_tools(stack, &worker.image).await?;
+            self.vms.push(vm);
+        }
+
+        progress.phase("putting the workers in their VMs").await;
+        let mut archives = Vec::new();
+        for worker in &self.workers {
+            let files = worker.files.clone();
+            let bytes = tokio::task::spawn_blocking(move || archive(&files))
+                .await
+                .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
+                .map_err(|error| {
+                    FxError::bad(format!("the files of `{}`: {error}", worker.name))
+                })?;
+            archives.push(bytes);
+        }
+        let library = match &self.library {
+            Some(library) => Some(library_archive(library.clone()).await?),
+            None => None,
+        };
+        let uploads = self.vms.iter_mut().zip(archives).zip(&self.workers);
+        futures::future::try_join_all(uploads.map(|((vm, bytes), worker)| {
+            let library = library.clone();
+            async move {
+                vm.upload(stack, bytes).await?;
+                if let Some(library) = library {
+                    vm.upload_library(stack, library, &worker.library, worker.alias.as_ref())
+                        .await?;
+                }
+                Ok::<_, FxError>(())
+            }
+        }))
+        .await?;
+        let target = &self.vms[self.at];
+        target.prepare_disk(stack).await?;
+        if let Some(measure) = &self.measure {
+            measure.prepare(target, stack).await?;
+        }
+
+        progress.phase("installing, with the network open").await;
+        let measure = self.measure.as_ref();
+        let at = self.at;
+        futures::future::try_join_all(self.vms.iter().zip(&self.workers).enumerate().map(
+            |(index, (vm, worker))| async move {
+                vm.policy(stack, NetworkMode::Allow, Vec::new(), Vec::new())
+                    .await?;
+                progress.working(&worker.name, "installing").await;
+                vm.install(stack, &worker.install).await?;
+                if index == at
+                    && let Some(measure) = measure
+                {
+                    measure.install(vm, stack).await?;
+                }
+                // A done row: the time of "ready" counts from the start.
+                progress.done(&worker.name, "installed").await;
+                Ok::<_, FxError>(())
+            },
+        ))
+        .await?;
+        // What the install did is not the worker's.
+        let target = &mut self.vms[self.at];
+        target.flows(stack).await?;
+        target.files(stack).await?;
+
+        progress
+            .phase("starting the workers: from here each connection is recorded")
+            .await;
+        let port = stack.port();
+        let mut started = None;
+        for index in 0..self.workers.len() {
+            let worker = &self.workers[index];
+            let is_target = index == self.at;
+            let vm = &self.vms[index];
+            progress.working(&worker.name, "starting").await;
+            vm.policy(stack, NetworkMode::Observe, vec![port], Vec::new())
+                .await?;
+            let measure = match (&self.measure, is_target) {
+                (Some(measure), true) => measure.env(),
+                _ => Vec::new(),
+            };
+            let target = is_target.then_some((&self.test, measure));
+            let env = start_env(vm.engine_url(port), worker, target);
+            let mut config = worker.config.clone();
+            if is_target {
+                config = over(&config, &self.test.config);
+            }
+            if config.truthy() {
+                let name = env
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key == "III_CONFIG_NAME")
+                    .map_or(worker.name.as_str(), |(_, value)| value.as_str());
+                // As compose does before it starts a container.
+                let value = serde_json::to_value(&config).unwrap_or(Value::Null);
+                stack
+                    .call(
+                        "configuration::set",
+                        json!({ "id": name, "value": value, "flush": false }),
+                        SHORT,
+                    )
+                    .await
+                    .map_err(|error| FxError::EngineFailed {
+                        message: format!(
+                            "cannot give the configuration of `{}` to the engine: {error}",
+                            worker.name
+                        ),
+                        log: None,
+                    })?;
+            }
+            vm.start(stack, &env, &worker.start).await?;
+
+            let name = worker.name.clone();
+            let later: Vec<&str> = self.workers[index + 1..]
+                .iter()
+                .map(|worker| worker.name.as_str())
+                .collect();
+            let case_ids = cases_at_its_turn(&self.case_ids, &later);
+            // Each case function is of a later worker: the target is up with one of its own.
+            let any = case_ids.is_empty() && !self.case_ids.is_empty();
+            let up = self
+                .calls
+                .wait_up(stack.client(), &name, WORKER_UP, |reader| {
+                    if is_target && !any {
+                        reader.has_all(case_ids.iter().map(String::as_str))
+                    } else {
+                        reader.has_any_of(&name)
+                    }
+                })
+                .await;
+            match up {
+                Ok(calls) => self.pending.extend(calls),
+                Err(FxError::WorkerNotUp {
+                    message, refused, ..
+                }) => {
+                    progress.failed(&name, "not up").await;
+                    return Err(FxError::WorkerNotUp {
+                        message,
+                        tail: vm.log_tail(stack).await,
+                        refused,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(SETTLE).await;
+            progress.done(&name, "ready").await;
+            if !is_target {
+                continue;
+            }
+
+            // What the target did at its start.
+            let vm = &mut self.vms[index];
+            let flows = vm.flows(stack).await?;
+            let files = vm.files(stack).await?;
+            self.pending.extend(self.calls.read(stack.client()).await?);
+            let calls = std::mem::take(&mut self.pending);
+            let parts = calls_of(
+                &self.target,
+                &calls,
+                |id| self.calls.is_worker_function(id),
+                &FunctionMocks::default(),
+            );
+            let snapshot = match &mut self.measure {
+                Some(measure) => Some(measure.snapshot(vm, stack, "the start").await?),
+                None => None,
+            };
+            started = Some(Started {
+                mine: self.calls.functions_of(&self.target),
+                step: Step {
+                    found: flows.found,
+                    dns_only: flows.dns_only,
+                    files,
+                    calls: parts.calls,
+                    delivered: parts.delivered,
+                    snapshot,
+                    ..Step::default()
+                },
+            });
+        }
+        let mut started = started
+            .ok_or_else(|| FxError::bad(format!("`{}` is not in its own run.", self.target)))?;
+        // Each case function, of any worker of the run, before the first case.
+        let case_ids = self.case_ids.clone();
+        let up = self
+            .calls
+            .wait_up(stack.client(), &self.target, WORKER_UP, |reader| {
+                reader.has_all(case_ids.iter().map(String::as_str))
+            })
+            .await;
+        match up {
+            Ok(calls) => self.pending.extend(calls),
+            Err(FxError::WorkerNotUp { refused, .. }) => {
+                let missing: Vec<&str> = case_ids
+                    .iter()
+                    .filter(|id| !self.calls.is_worker_function(id))
+                    .map(String::as_str)
+                    .collect();
+                return Err(FxError::WorkerNotUp {
+                    message: format!(
+                        "no worker of the run registered the function of a case in {} s: {}.",
+                        WORKER_UP.as_secs(),
+                        missing.join(", ")
+                    ),
+                    tail: self.vms[self.at].log_tail(stack).await,
+                    refused,
+                });
+            }
+            Err(error) => return Err(error),
+        }
+        // The target can register more while later workers start.
+        started.mine = self.calls.functions_of(&self.target);
+        Ok(started)
+    }
+
+    async fn call_once(&mut self, run: CaseRun<'_>) -> Result<Step, FxError> {
+        let stack = &self.stack;
+        self.runs += 1;
+        let with = if run.with_mocks {
+            ", with its mocks"
+        } else {
+            ""
+        };
+        self.progress
+            .working(
+                &self.target,
+                format!(
+                    "run {}: {}, case `{}`{with}",
+                    self.runs, run.function, run.case.name
+                ),
+            )
+            .await;
+        let given: &[_] = if run.with_mocks { &run.case.mocks } else { &[] };
+        self.mocks.give(given);
+        let vm = &mut self.vms[self.at];
+        vm.policy(
+            stack,
+            NetworkMode::Observe,
+            vec![stack.port()],
+            self.mocks.forwards(),
+        )
+        .await?;
+        self.function_mocks = self.mocks.function_mocks();
+        set_mocks(stack.client(), &self.function_mocks).await?;
+        let files_of_test = file_mocks(&run.case.mocks);
+        for mock in &files_of_test {
+            if run.with_mocks {
+                vm.put_file(stack, mock).await?;
+            } else {
+                vm.remove_file(stack, &mock.path).await?;
+            }
+        }
+        if !files_of_test.is_empty() {
+            // A file of the test is not a write of the worker.
+            vm.files(stack).await?;
+        }
+
+        let payload = match &run.case.payload {
+            Some(payload) => serde_json::to_value(payload).unwrap_or(Value::Null),
+            None => json!({}),
+        };
+        let ok = stack.call(run.function, payload, CALL).await.is_ok();
+        if run.observed {
+            tokio::time::sleep(OBSERVER).await;
+        }
+        self.pending.extend(self.calls.read(stack.client()).await?);
+        let calls = std::mem::take(&mut self.pending);
+        let parts = calls_of(
+            &self.target,
+            &calls,
+            |id| self.calls.is_worker_function(id),
+            &self.function_mocks,
+        );
+        let flows = vm.flows(stack).await?;
+        let taken = self.mocks.taken();
+        let files = vm.files(stack).await?;
+        let snapshot = match &mut self.measure {
+            Some(measure) => {
+                let step = format!("{}, case `{}`", run.function, run.case.name);
+                Some(measure.snapshot(vm, stack, &step).await?)
+            }
+            None => None,
+        };
+        if run.with_mocks && !files_of_test.is_empty() {
+            // The files of the test end with their run: the next case does not read them.
+            for mock in &files_of_test {
+                vm.remove_file(stack, &mock.path).await?;
+            }
+            vm.files(stack).await?;
+        }
+        let used: BTreeSet<usize> = taken.used.into_iter().chain(parts.used).collect();
+        Ok(Step {
+            ok,
+            found: flows.found,
+            dns_only: flows.dns_only,
+            files,
+            requests: taken.requests,
+            calls: parts.calls,
+            delivered: parts.delivered,
+            mocked: parts.mocked,
+            used: used.into_iter().collect(),
+            snapshot,
+        })
+    }
+
+    async fn clear(&mut self) -> Result<(), FxError> {
+        let stack = &self.stack;
+        self.mocks.give(&[]);
+        self.vms[self.at]
+            .policy(stack, NetworkMode::Observe, vec![stack.port()], Vec::new())
+            .await?;
+        self.function_mocks = FunctionMocks::default();
+        set_mocks(stack.client(), &self.function_mocks).await
+    }
+
+    async fn stop(&mut self) {
+        self.progress.phase("stopping the VMs").await;
+        let stack = &self.stack;
+        futures::future::join_all(self.vms.iter().map(|vm| vm.stop(stack))).await;
+    }
+}
+
+/// The entry of a function in the catalog. A failed or odd answer is an
+/// error: the interface lists each function of the target.
+fn catalog_entry<E: std::fmt::Display>(
+    function_id: &str,
+    reply: Result<Value, E>,
+) -> Result<Json, FxError> {
+    let failed = |why: String| FxError::EngineFailed {
+        message: format!(
+            "the engine did not describe `{function_id}` (engine::functions::info): {why}"
+        ),
+        log: None,
+    };
+    match reply {
+        Ok(detail @ Value::Object(_)) => Ok(Json::from(&detail)),
+        Ok(other) => Err(failed(format!("it answered {other}, not an object"))),
+        Err(error) => Err(failed(error.to_string())),
+    }
+}
+
+/// The case functions that the target has at its turn in the start: each one
+/// but those named after a worker that starts later (`<worker>::...`).
+fn cases_at_its_turn(case_ids: &[String], later: &[&str]) -> Vec<String> {
+    case_ids
+        .iter()
+        .filter(|id| {
+            !later.iter().any(|worker| {
+                id.strip_prefix(worker)
+                    .is_some_and(|rest| rest.starts_with("::"))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The error, with the folder of the logs of the check and the end of the
+/// log that says the most.
+fn noted(error: FxError, logs: &Path) -> FxError {
+    let note = |log: &Path| {
+        let tail = stack::tail(log, LOG_LINES);
+        let mut text = String::new();
+        if !tail.trim().is_empty() {
+            text.push_str(&format!("\nThe end of {}:\n{tail}", log.display()));
+        }
+        text.push_str(&format!(
+            "\nThe logs of the check are in {}.",
+            logs.display()
+        ));
+        text
+    };
+    let engine = logs.join("engine.log");
+    let adapter = logs.join("adapter.log");
+    match error {
+        FxError::EngineFailed { message, log } => FxError::EngineFailed {
+            message: message + &note(&engine),
+            log: log.map(|_| engine.clone()),
+        },
+        FxError::NoSandbox(message) => FxError::NoSandbox(message + &note(&adapter)),
+        FxError::WorkerNotUp {
+            message,
+            tail,
+            refused,
+        } => FxError::WorkerNotUp {
+            message: format!("{message} The logs of the check are in {}.", logs.display()),
+            tail,
+            refused,
+        },
+        FxError::CoverageLost(message) => FxError::CoverageLost(format!(
+            "{message}\nThe logs of the check are in {}.",
+            logs.display()
+        )),
+        FxError::BuildFailed {
+            message,
+            log: None,
+            tail,
+        } => FxError::BuildFailed {
+            message: format!(
+                "{message}. The logs of the check are in {}.",
+                logs.display()
+            ),
+            log: None,
+            tail,
+        },
+        other => other,
+    }
+}
+
+impl Driver for Live {
+    async fn start(&mut self) -> Result<Started, RunError> {
+        Ok(self.start_all().await?)
+    }
+
+    async fn catalog(
+        &mut self,
+        functions: &BTreeSet<String>,
+    ) -> Result<IndexMap<String, Json>, RunError> {
+        let stack = &self.stack;
+        let mut out = IndexMap::new();
+        for function_id in functions {
+            let reply = stack
+                .call(
+                    "engine::functions::info",
+                    json!({ "function_id": function_id }),
+                    SHORT,
+                )
+                .await;
+            let detail = catalog_entry(function_id, reply)?;
+            out.insert(function_id.clone(), detail);
+        }
+        Ok(out)
+    }
+
+    async fn call(&mut self, run: CaseRun<'_>) -> Result<Step, RunError> {
+        Ok(self.call_once(run).await?)
+    }
+
+    async fn clear_mocks(&mut self) -> Result<(), RunError> {
+        Ok(self.clear().await?)
+    }
+
+    async fn refused(&mut self) -> Result<bool, RunError> {
+        let calls = self.calls.read(self.stack.client()).await?;
+        self.pending.extend(calls);
+        self.progress.done(&self.target, "checked").await;
+        Ok(self.calls.refused(&self.target))
+    }
+
+    async fn hosted(&mut self, functions: &BTreeSet<String>) -> Result<BTreeSet<String>, RunError> {
+        let mut out = BTreeSet::new();
+        for function_id in functions {
+            if self.calls.is_worker_function(function_id) {
+                continue;
+            }
+            let reply = self
+                .stack
+                .call(
+                    "engine::functions::info",
+                    json!({ "function_id": function_id }),
+                    SHORT,
+                )
+                .await;
+            if is_hosted(function_id, reply)? {
+                out.insert(function_id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn registered(&mut self) -> Result<IndexMap<String, String>, RunError> {
+        Ok(self.calls.registered().clone())
+    }
+}
+
+/// The engine has a function that no worker of the run registered: it hosts
+/// it. A function that it does not have is of no worker of the run.
+fn is_hosted(function_id: &str, reply: Result<Value, iii_sdk::Error>) -> Result<bool, FxError> {
+    match reply {
+        Err(iii_sdk::Error::Remote { code, .. }) if code == "NOT_FOUND" => Ok(false),
+        reply => catalog_entry(function_id, reply).map(|_| true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_with(log: bool) -> (Scratch, PathBuf) {
+        let scratch = Scratch::new().expect("scratch");
+        std::fs::create_dir_all(scratch.dir().join("build")).expect("build");
+        if log {
+            std::fs::write(scratch.logs().join("build-a.log"), "x").expect("log");
+        }
+        let dir = scratch.dir().to_path_buf();
+        (scratch, dir)
+    }
+
+    /// A project with a JavaScript worker in the compose folder and one in
+    /// `workers/other`. The library is in `target`, with a link
+    /// `worker-clients` to it, or in `worker-clients`.
+    #[cfg(unix)]
+    fn library_project(root: &Path, target: Option<&str>) {
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        };
+        write(
+            "worker-compose.yaml",
+            "containers:\n  web:\n    worker: path://.\n  \
+             other:\n    worker: path://./workers/other\n",
+        );
+        let source = "language: javascript\nscripts:\n  start: node w.js\n";
+        write("iii.worker.yaml", &format!("name: web\n{source}"));
+        write("w.js", "");
+        write(
+            "cases.json",
+            r#"{"cases": [{"function": "web::get", "payload": {}}]}"#,
+        );
+        write(
+            "workers/other/iii.worker.yaml",
+            &format!("name: other\n{source}"),
+        );
+        write("workers/other/w.js", "");
+        write(
+            "workers/other/cases.json",
+            r#"{"cases": [{"function": "other::get", "payload": {}}]}"#,
+        );
+        write(
+            &format!(
+                "{}/javascript/package.json",
+                target.unwrap_or("worker-clients")
+            ),
+            "{}",
+        );
+        if let Some(target) = target {
+            std::os::unix::fs::symlink(target, root.join("worker-clients")).expect("a link");
+        }
+    }
+
+    /// A worker in the compose folder, with the library as a folder or as a
+    /// link: its upload has no file of the library, and its VM has the
+    /// library at `/work/worker-clients`, where `./worker-clients/javascript`
+    /// reads it. A worker in `workers/<w>` has it at `/worker-clients`.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_in_the_compose_folder_has_the_library_at_its_place() {
+        for link in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let root = std::fs::canonicalize(dir.path()).expect("canonical");
+            library_project(&root, link.then_some("shared/clients"));
+            let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
+            let worker = |path: &str| {
+                let checked = target::read_target(path, &root, Some(&compose)).expect("target");
+                let member = checked.target();
+                let folder = member.folder.clone().expect("a folder");
+                let built = build::Built {
+                    kind: build::Kind::Source,
+                    files: build::source_files(&folder).expect("files"),
+                    root: folder,
+                    binary: None,
+                    coverage: None,
+                    log: root.join("build.log"),
+                    image: None,
+                };
+                assert!(checked.library.is_some(), "the library of the project");
+                let alias = aliases(&checked, &HashMap::new())
+                    .expect("aliases")
+                    .remove(&member.name);
+                Worker::built(member, &built, checked.library.as_ref(), alias)
+            };
+            let web = worker(".");
+            let names: Vec<&str> = web.files.iter().map(|(_, name)| name.as_str()).collect();
+            assert_eq!(
+                names,
+                [
+                    "iii.worker.yaml",
+                    "w.js",
+                    "worker-compose.yaml",
+                    "workers/other/iii.worker.yaml",
+                    "workers/other/w.js"
+                ],
+                "link: {link}"
+            );
+            assert_eq!(web.library, "/work/worker-clients", "link: {link}");
+            let other = worker("workers/other");
+            assert_eq!(other.library, "/worker-clients", "link: {link}");
+            // npm saves the target of a link: the VM has it there too.
+            let (web_alias, other_alias) = if link {
+                (Some("/work/shared/clients"), Some("/shared/clients"))
+            } else {
+                (None, None)
+            };
+            let place = |worker: &Worker| worker.alias.as_ref().map(|alias| alias.place.clone());
+            assert_eq!(place(&web).as_deref(), web_alias, "link: {link}");
+            assert_eq!(place(&other).as_deref(), other_alias, "link: {link}");
+        }
+    }
+
+    /// `worker-clients -> lib`: the alias of `workers/other` is `/lib`, a
+    /// folder of the system. The check stops before the builds and the VMs.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_on_a_folder_of_the_system_stops_the_check_first() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        library_project(&root, Some("lib"));
+        let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
+        let aliases_of = |path: &str| {
+            let checked = target::read_target(path, &root, Some(&compose)).expect("target");
+            aliases(&checked, &HashMap::new())
+        };
+        let error = aliases_of("workers/other").expect_err("refused");
+        assert_eq!(error.code(), "FX_BAD_REQUEST");
+        assert!(
+            error
+                .to_string()
+                .contains("`other`, so its VM needs the library at /lib too"),
+            "{error}"
+        );
+        // A package is not built from a folder: no alias.
+        let checked = target::read_target("workers/other", &root, Some(&compose)).expect("target");
+        let packages = HashMap::from([("other".to_string(), root.join("other.bin"))]);
+        assert_eq!(
+            aliases(&checked, &packages).expect("no alias"),
+            HashMap::new()
+        );
+        // From the compose folder, `lib` is `/work/lib`: free.
+        let web = aliases_of(".").expect("aliases");
+        assert_eq!(web["web"].place, "/work/lib");
+    }
+
+    /// The worker under test reads no `interface.json` in the check: the
+    /// file of the last check is not uploaded, and its start has
+    /// `III_INTERFACE` empty, last, over what its cases give (compose refuses
+    /// the name in `environment`). So
+    /// the schemas of its TypeScript types are the ones of the code now. A
+    /// dependency gets its file beside its program, and no `III_INTERFACE`.
+    #[test]
+    fn the_worker_under_test_reads_no_interface_json() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        };
+        write(
+            "worker-compose.yaml",
+            "containers:\n  web:\n    worker: path://.\n    start_after: [dep]\n  \
+             dep:\n    worker: path://./workers/dep\n",
+        );
+        let source = "language: typescript\nscripts:\n  start: node w.ts\n";
+        write("iii.worker.yaml", &format!("name: web\n{source}"));
+        write("w.ts", "");
+        let old = r#"{"worker": "web", "functions": [{"id": "web::get", "request": {"type": "string"}}]}"#;
+        write("interface.json", old);
+        write("sub/interface.json", old);
+        write(
+            "cases.json",
+            r#"{"env": {"III_INTERFACE": "/work/sub/interface.json"}, "cases": [{"function": "web::get"}]}"#,
+        );
+        write(
+            "workers/dep/iii.worker.yaml",
+            &format!("name: dep\n{source}"),
+        );
+        write("workers/dep/w.ts", "");
+        write(
+            "workers/dep/interface.json",
+            r#"{"worker": "dep", "functions": []}"#,
+        );
+        let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
+        let checked = target::read_target(".", &root, Some(&compose)).expect("target");
+        let worker_of = |member: &Member| {
+            let folder = member.folder.clone().expect("a folder");
+            let built = build::Built {
+                kind: build::Kind::Source,
+                files: build::source_files(&folder).expect("files"),
+                root: folder,
+                binary: None,
+                coverage: None,
+                log: root.join("build.log"),
+                image: None,
+            };
+            Worker::built(member, &built, None, None)
+        };
+        let web = worker_of(checked.target());
+        let names: Vec<&str> = web.files.iter().map(|(_, name)| name.as_str()).collect();
+        assert!(
+            !names.iter().any(|name| name.ends_with("interface.json")),
+            "{names:?}"
+        );
+        let measure = vec![("NODE_V8_COVERAGE".to_string(), "/state/cov".to_string())];
+        let env = start_env("ws://e".into(), &web, Some((&checked.cases.test, measure)));
+        assert_eq!(
+            env.last(),
+            Some(&("III_INTERFACE".to_string(), String::new()))
+        );
+        // `env` gives the last value of a name.
+        let interface: Vec<&str> = env
+            .iter()
+            .filter(|(key, _)| key == "III_INTERFACE")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(interface, ["/work/sub/interface.json", ""]);
+        assert!(env.contains(&("NODE_V8_COVERAGE".to_string(), "/state/cov".to_string())));
+
+        let dep = checked
+            .members
+            .iter()
+            .find(|member| member.name == "dep")
+            .expect("dep");
+        let dep = worker_of(dep);
+        assert!(
+            dep.files.iter().any(|(_, name)| name == "interface.json"),
+            "{:?}",
+            dep.files
+        );
+        let env = start_env("ws://e".into(), &dep, None);
+        assert!(
+            !env.iter().any(|(key, _)| key == "III_INTERFACE"),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn a_case_function_of_a_later_worker_is_not_waited_for_at_the_turn_of_the_target() {
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let cases = ids(&["target::get", "source::emit", "sourcex::emit", "dep::get"]);
+        assert_eq!(
+            cases_at_its_turn(&cases, &["source"]),
+            ids(&["target::get", "sourcex::emit", "dep::get"])
+        );
+        assert_eq!(cases_at_its_turn(&cases, &[]), cases);
+        assert!(cases_at_its_turn(&ids(&["source::emit"]), &["source"]).is_empty());
+    }
+
+    #[test]
+    fn a_catalog_entry_is_an_object_or_an_error_that_names_the_function() {
+        let entry = catalog_entry::<String>("w::f", Ok(json!({"description": "d"})));
+        assert_eq!(
+            entry.expect("an entry"),
+            Json::from(&json!({"description": "d"}))
+        );
+        for reply in [Ok(json!(null)), Err("TIMEOUT".to_string())] {
+            let error = catalog_entry("w::f", reply).expect_err("an error");
+            assert_eq!(error.code(), "FX_ENGINE_FAILED");
+            assert!(error.to_string().contains("`w::f`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_build_request_has_the_features_and_the_tags_of_the_manifest() {
+        let folder = tempfile::tempdir().expect("a temp folder");
+        let manifest = folder.path().join("iii.worker.yaml");
+        std::fs::write(
+            &manifest,
+            "name: g\nlanguage: go\nbuild:\n  tags: [netgo, fx]\n",
+        )
+        .expect("write");
+        let request = build_request("g", folder.path().to_path_buf(), true).expect("a request");
+        assert_eq!(
+            (request.language.as_deref(), request.tags, request.coverage),
+            (
+                Some("go"),
+                vec!["netgo".to_string(), "fx".to_string()],
+                true
+            )
+        );
+        std::fs::write(
+            &manifest,
+            "name: r\nlanguage: rust\nbuild:\n  features: [a]\n",
+        )
+        .expect("write");
+        let request = build_request("r", folder.path().to_path_buf(), false).expect("a request");
+        assert_eq!(request.features, ["a"]);
+        // No build block: no flag.
+        std::fs::write(&manifest, "name: r\nlanguage: rust\n").expect("write");
+        let request = build_request("r", folder.path().to_path_buf(), false).expect("a request");
+        assert!(request.features.is_empty() && request.tags.is_empty());
+    }
+
+    #[test]
+    fn a_function_the_engine_has_and_no_worker_registered_is_hosted() {
+        let remote = |code: &str| iii_sdk::Error::Remote {
+            code: code.into(),
+            message: "m".into(),
+            stacktrace: None,
+        };
+        assert!(is_hosted("configuration::get", Ok(json!({"worker_name": "engine"}))).expect("ok"));
+        assert!(!is_hosted("billing::pay", Err(remote("NOT_FOUND"))).expect("ok"));
+        // Any other answer: the check cannot tell, and fails.
+        for reply in [Err(remote("TIMEOUT")), Ok(json!(null))] {
+            let error = is_hosted("a::b", reply).expect_err("an error");
+            assert_eq!(error.code(), "FX_ENGINE_FAILED");
+        }
+    }
+
+    #[test]
+    fn a_failed_check_keeps_only_its_logs() {
+        let (mut scratch, dir) = scratch_with(true);
+        scratch.failed();
+        drop(scratch);
+        assert!(dir.join("logs/build-a.log").is_file());
+        assert!(!dir.join("build").exists());
+        std::fs::remove_dir_all(&dir).expect("clean");
+    }
+
+    #[test]
+    fn any_other_end_removes_the_folder() {
+        // Success, cancel or panic.
+        let (scratch, dir) = scratch_with(true);
+        drop(scratch);
+        assert!(!dir.exists());
+        // A failure with no log.
+        let (mut scratch, dir) = scratch_with(false);
+        scratch.failed();
+        drop(scratch);
+        assert!(!dir.exists());
+    }
+}

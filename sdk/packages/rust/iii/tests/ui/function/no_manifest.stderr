@@ -1,0 +1,7 @@
+error: `function_id` is required: no `iii.worker.yaml` at or above the crate gives the worker name of the id `<worker>::create`. Set the id: `#[iii_sdk::function(function_id = "<worker>::create")]`
+ --> tests/ui/function/no_manifest.rs:5:1
+  |
+5 | #[iii_sdk::function(description = "Create an order")]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `iii_sdk::function` (in Nightly builds, run with -Z macro-backtrace for more info)

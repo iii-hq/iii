@@ -2,6 +2,7 @@
 
 from iii_helpers.queue import EnqueueResult
 
+from ._fn import fn
 from .errors import (
     InvocationError,
     ObserveRejection,
@@ -26,7 +27,7 @@ from .iii_types import (
     TriggerActionEnqueue,
     TriggerActionVoid,
 )
-from .invocation_context import InvocationContext, current_invocation
+from .invocation_context import InvocationContext, current_client, current_invocation
 from .observable import Observer
 from .observe_types import (
     AddedHook,
@@ -67,6 +68,7 @@ __all__ = [
     "CallAction",
     "ConnectionStateCallback",
     "DEFAULT_ENGINE_URL",
+    "fn",
     "IIIConnectionState",
     "InitOptions",
     "register_worker",
@@ -98,6 +100,7 @@ __all__ = [
     "Call",
     "Caller",
     "Capture",
+    "current_client",
     "current_invocation",
     "DeliverHook",
     "Filter",

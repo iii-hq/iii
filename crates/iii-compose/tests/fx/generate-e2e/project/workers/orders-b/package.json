@@ -1,0 +1,8 @@
+{
+  "name": "orders-b",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "iii-sdk": "file:vendor/iii-sdk.tgz"
+  }
+}

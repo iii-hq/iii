@@ -1,0 +1,4 @@
+name: stock
+language: go
+deploy: binary
+bin: stock

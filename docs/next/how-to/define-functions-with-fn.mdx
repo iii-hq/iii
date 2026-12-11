@@ -1,0 +1,446 @@
+---
+title: "Define functions with fn"
+description:
+  "Define the functions of a Node.js, Python, Rust, or Go worker at module level with fn: the id
+  comes from the worker's name and the handler's name, and each client of the process registers
+  them."
+owner: "devrel"
+type: "how-to"
+---
+
+Use `fn` when a worker defines its functions at module level, before it makes its client, and each
+function id is the worker's name and the handler's name.
+
+<Callout type="info">
+  For each option of the registration, see
+  [`registerFunction`](../reference/sdk-node#registerfunction) (Node),
+  [`register_function`](../reference/sdk-python#register_function) (Python),
+  [`#[iii_sdk::function]`](../reference/sdk-rust-function) (Rust), and
+  [`Fn`](../reference/sdk-go#fn) (Go). For the `request` and `response` keys of `interface.json`,
+  see [`fx::check`](../reference/fx-check#a-function).
+</Callout>
+
+## Before you start
+
+- A worker folder with an `iii.worker.yaml`. Its top-level `name` is the first part of each id that
+  `fn` infers:
+
+  ```yaml iii.worker.yaml
+  iii: v1
+  name: orders
+  ```
+
+  The SDK reads a top-level `name:` key with a plain, single-quoted, or double-quoted value, and a
+  comment after it. It does not read a quoted key (`"name":`), a `name` in an indented block, or a
+  value of another form (`name: [orders]`).
+
+- The iii SDK of the worker's language: `iii-sdk` from npm, PyPI, or crates.io, or the Go module
+  `github.com/iii-hq/iii/sdk/packages/go/iii`. A Rust worker also needs `serde` and `schemars`.
+- A running iii engine.
+
+## Steps
+
+<Steps>
+  <Step title="Write a typed handler">
+    Write the handler as a named function at module level. Its name is the second part of the id.
+
+    <Tabs>
+      <Tab title="Node / TypeScript">
+        ```typescript src/orders.ts
+        type NewOrder = { sku: string; qty: number }
+        type Order = { id: string; total: number }
+
+        async function create(order: NewOrder): Promise<Order> {
+          return { id: `${order.sku}-${order.qty}`, total: order.qty * 10 }
+        }
+        ```
+
+        The TypeScript types do not exist when the worker runs. Step 5 gives their schemas.
+      </Tab>
+      <Tab title="Python">
+        ```python main.py
+        from pydantic import BaseModel
+
+        class NewOrder(BaseModel):
+            sku: str
+            qty: int
+
+        class Order(BaseModel):
+            id: str
+            total: int
+
+        async def create(order: NewOrder) -> Order:
+            return Order(id=f"{order.sku}-{order.qty}", total=order.qty * 10)
+        ```
+
+        The request schema comes from the type hint of the first parameter, and the response
+        schema from the return type. A handler whose first parameter is a Pydantic model gets the
+        payload as that model. A payload that does not validate fails the call. A sync handler and a
+        handler with a `metadata` parameter work as with `register_function`.
+      </Tab>
+      <Tab title="Rust">
+        ```rust src/main.rs
+        use iii_sdk::{Error, InitOptions, register_worker_from_env};
+        use schemars::JsonSchema;
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Deserialize, JsonSchema)]
+        pub struct NewOrder {
+            sku: String,
+            qty: u32,
+        }
+
+        #[derive(Serialize, JsonSchema)]
+        pub struct Order {
+            id: String,
+            total: u32,
+        }
+
+        pub async fn create(order: NewOrder) -> Result<Order, Error> {
+            Ok(Order { id: format!("{}-{}", order.sku, order.qty), total: order.qty * 10 })
+        }
+        ```
+
+        Write a `fn` or an `async fn` with one request argument. A second argument
+        `metadata: Option<Value>` is optional. The request type is `Deserialize + JsonSchema`, and
+        the result type is `Serialize + JsonSchema`. The schemas come from these types through
+        `schemars`. For each form, see [The function](../reference/sdk-rust-function#the-function).
+      </Tab>
+      <Tab title="Go">
+        ```go main.go
+        package main
+
+        import (
+        	"context"
+        	"fmt"
+        	"os"
+        	"os/signal"
+
+        	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
+        )
+
+        type NewOrder struct {
+        	SKU string `json:"sku" jsonschema:"required"`
+        	Qty int    `json:"qty" jsonschema:"minimum=1"`
+        }
+
+        type Order struct {
+        	ID    string `json:"id"`
+        	Total int    `json:"total"`
+        }
+
+        func create(ctx context.Context, order NewOrder) (Order, error) {
+        	return Order{ID: fmt.Sprintf("%s-%d", order.SKU, order.Qty), Total: order.Qty * 10}, nil
+        }
+        ```
+
+        The request schema comes from `NewOrder`, and the response schema from `Order`. Shape them
+        with `json` and `jsonschema` struct tags.
+      </Tab>
+    </Tabs>
+
+  </Step>
+  <Step title="Define it with fn">
+    Pass the handler to `fn` with the options of the registration, then make the client. The client
+    registers each definition of the process. `III_WORKER_NAME` does not change the id. A second
+    definition of an id, or a registration call with the id of a definition, fails as a second
+    registration does.
+
+    Each schema comes from the first source that has one: `request_format` and `response_format` in
+    the options, then the handler's types (Python, Rust, Go), then the function's entry in
+    `interface.json` (step 5).
+
+    <Tabs>
+      <Tab title="Node / TypeScript">
+        ```typescript src/orders.ts
+        import { fn } from 'iii-sdk'
+
+        // NewOrder, Order, and create of step 1
+
+        fn(create, { description: 'Create an order' })
+        ```
+
+        The id is `orders::create`: the `name` of the nearest `iii.worker.yaml` at or above the
+        folder of the program (`process.argv[1]`), `::`, and the name of the function.
+
+        `fn` returns a `FunctionRef`. Keep it to set observer hooks or to unregister the function.
+        Its hooks apply on each client.
+
+        In the entry file, import the modules that define the functions, then make the client:
+
+        ```typescript src/main.ts
+        import { registerWorker } from 'iii-sdk'
+        import './orders'
+
+        const worker = registerWorker()
+        ```
+
+        The client registers each definition when you make it, and sends them when it connects. A
+        definition that you make after `registerWorker` registers on each client at once.
+
+        <Warning>
+          A build tool that renames functions changes the inferred id. esbuild without `keepNames`,
+          as in Vite, Vitest, and tsup, renames the function in
+          `const create = fn(async function create() {})` to `create2`. Write
+          `async function create() {}`, then `fn(create)`. A minifier renames each function: set
+          `function_id`. tsx keeps the names.
+        </Warning>
+      </Tab>
+      <Tab title="Python">
+        ```python main.py
+        from iii import fn, register_worker
+
+        # NewOrder and Order of step 1
+
+        @fn(description="Create an order")
+        async def create(order: NewOrder) -> Order:
+            return Order(id=f"{order.sku}-{order.qty}", total=order.qty * 10)
+
+        worker = register_worker()
+        ```
+
+        The id is `orders::create`: the `name` of the nearest `iii.worker.yaml` at or above the
+        folder of the program (`__main__.__file__`), `::`, and the name of the handler.
+
+        Put `@fn` last, next to the `def`. A decorator under `@fn` gives `@fn` another function,
+        and `fx::check` does not know its id. `@fn` returns the handler as written, so a test calls
+        it directly.
+
+        Import the modules with the definitions, then call `register_worker`. The client registers
+        each definition when you make it. A definition that you make later registers on each client
+        that is not shut down.
+      </Tab>
+      <Tab title="Rust">
+        ```rust src/main.rs
+        #[iii_sdk::function(description = "Create an order")]
+        pub async fn create(order: NewOrder) -> Result<Order, Error> {
+            Ok(Order { id: format!("{}-{}", order.sku, order.qty), total: order.qty * 10 })
+        }
+
+        fn main() {
+            let worker = register_worker_from_env(InitOptions::default());
+            // the connection runs on a thread of its own: park so the process stays up
+            loop {
+                std::thread::park();
+            }
+        }
+        ```
+
+        The id is `orders::create`. The macro reads the `name` of the nearest `iii.worker.yaml` at
+        or above the folder of the crate (`CARGO_MANIFEST_DIR`) when the crate compiles. The
+        function stays as written: other code calls it as a plain `fn`.
+
+        `register_worker_from_env` registers each definition of the process before the client
+        connects.
+      </Tab>
+      <Tab title="Go">
+        ```go main.go
+        var _ = iii.Fn(create, iii.RegisterFunctionOptions{Description: "Create an order"})
+
+        func main() {
+        	worker := iii.RegisterWorker(os.Getenv("III_URL"))
+        	defer worker.Close()
+
+        	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+        	defer stop()
+        	<-ctx.Done()
+        }
+        ```
+
+        The id is `orders::create`: the `name` of the nearest `iii.worker.yaml` at or above the
+        folder of the executable, else at or above the working folder, `::`, and the name of the
+        handler.
+
+        The client registers each function that `iii.Fn` defined. A function that you define after
+        the client exists registers on it too.
+      </Tab>
+    </Tabs>
+
+  </Step>
+  <Step title="Set the id by hand">
+    Set `function_id` when the SDK cannot infer the id:
+
+    - The handler has no name: an arrow function, a `lambda`, or a Go function literal.
+    - The handler name has a character other than letters, digits, `_`, and `-`, such as
+      `bound create` from `create.bind(null)`.
+    - No `iii.worker.yaml` is at or above the folder that the SDK reads, or it has no top-level
+      `name`.
+    - The worker name has a `.`, a `:`, white space, or another character other than letters,
+      digits, `_`, and `-`.
+
+    The SDK stops with a message that asks for `function_id`. An inferred id matches
+    `^[A-Za-z0-9_-]+(::[A-Za-z0-9_-]+)+$`. A `function_id` is any string that is not empty.
+    `function_id` also keeps the id when you rename the handler.
+
+    <Tabs>
+      <Tab title="Node / TypeScript">
+        ```typescript src/orders.ts
+        fn(async (order: NewOrder) => ({ id: order.sku, total: 0 }), { function_id: 'orders::quote' })
+        ```
+
+        Without `function_id`, `fn` throws when it runs:
+
+        ```text
+        fn: the handler has no name (an anonymous function); pass the id: fn(handler, { function_id: '<worker>::<name>' })
+        ```
+      </Tab>
+      <Tab title="Python">
+        ```python main.py
+        @fn(function_id="orders::quote")
+        async def price(order: NewOrder) -> Order:
+            return Order(id=order.sku, total=0)
+
+        fn(lambda data: data, function_id="orders::echo")
+        ```
+
+        Without `function_id`, `@fn` raises a `ValueError` when it runs:
+
+        ```text
+        ValueError: @fn needs function_id: the handler '<lambda>' has no name. Pass @fn(function_id="<worker>::<name>")
+        ```
+
+        A program with no file, such as `python -c` or a REPL, has no folder: each `@fn` needs
+        `function_id`.
+      </Tab>
+      <Tab title="Rust">
+        ```rust src/main.rs
+        #[iii_sdk::function(function_id = "orders::quote")]
+        pub async fn quote(order: NewOrder) -> Result<Order, Error> {
+            Ok(Order { id: order.sku, total: 0 })
+        }
+        ```
+
+        `function_id` takes a string literal. Without it, the crate does not compile:
+
+        ```text
+        error: `function_id` is required: no `iii.worker.yaml` at or above the crate gives the worker name of the id `<worker>::create`. Set the id: `#[iii_sdk::function(function_id = "<worker>::create")]`
+        ```
+
+        For each compile error, see [Compile errors](../reference/sdk-rust-function#compile-errors).
+      </Tab>
+      <Tab title="Go">
+        ```go main.go
+        var _ = iii.Fn(func(ctx context.Context, order NewOrder) (Order, error) {
+        	return Order{ID: order.SKU}, nil
+        }, iii.RegisterFunctionOptions{FunctionID: "orders::quote"})
+        ```
+
+        Also set `FunctionID` for a method value and for an instance of a generic function. Without
+        it, `iii.Fn` panics when the program starts:
+
+        ```text
+        iii: Fn: the handler is a function literal (main.init.func1), so Fn cannot infer its id: set RegisterFunctionOptions.FunctionID
+        ```
+      </Tab>
+    </Tabs>
+
+  </Step>
+  <Step title="Run the worker, see the id">
+    Start the worker in its folder:
+
+    <Tabs>
+      <Tab title="Node / TypeScript">
+        ```bash
+        npx tsx src/main.ts
+        ```
+
+        The SDK reads `iii.worker.yaml` from the folder of the program, so another working folder
+        gives the same id.
+      </Tab>
+      <Tab title="Python">
+        ```bash
+        python main.py
+        ```
+
+        The SDK reads `iii.worker.yaml` from the folder of the program, so another working folder
+        gives the same id.
+      </Tab>
+      <Tab title="Rust">
+        ```bash
+        cargo run
+        ```
+
+        The id is fixed when the crate compiles. Cargo compiles the crate again when the manifest
+        that gave the name changes. It does not compile it again when you add a nearer
+        `iii.worker.yaml`. After you add one, change a source file of the crate, run `cargo clean`,
+        or set `function_id`.
+      </Tab>
+      <Tab title="Go">
+        ```bash
+        cd workers/orders
+        go run .
+        ```
+
+        `go run` builds the executable in a temporary folder, so `iii.Fn` reads `iii.worker.yaml`
+        from the working folder. Run it in the worker's folder.
+      </Tab>
+    </Tabs>
+
+    List the functions of the worker:
+
+    ```bash
+    iii call engine::functions::list prefix=orders::
+    ```
+
+    The list has a row with `"function_id": "orders::create"`.
+
+  </Step>
+  <Step title="(TypeScript) Get schemas from types">
+    Add a case for each function to `cases.json` in the worker folder:
+
+    ```json cases.json
+    { "cases": [{ "function": "orders::create", "payload": { "sku": "tea", "qty": 2 } }] }
+    ```
+
+    The check starts the worker itself, with the start command of its `iii.worker.yaml` (or the
+    `scripts.run` of its compose entry). The start has no network, so `tsx` must be in the
+    `package.json` of the project (for example, `npm install --save-dev tsx`), and a
+    `scripts.install` of your own must install it. Add the start command:
+
+    ```yaml iii.worker.yaml
+    iii: v1
+    name: orders
+    scripts:
+      start: npx tsx src/main.ts
+    ```
+
+    With a compose daemon that runs (`iii compose`), check the worker folder. A relative `path`
+    starts at the folder of the compose file:
+
+    ```bash
+    iii call fx::check path=workers/orders
+    ```
+
+    The check writes `interface.json` in the worker folder, with the JSON Schema of the type of the
+    first parameter of each handler as `request` and of its return type as `response`. Start the
+    worker again. When the options of `fn` give no schema, `fn` sends the `request` and `response`
+    of the function's entry. A `null` there gives no schema. `worker.registerFunction` takes the
+    schemas in the same order.
+
+    <Callout type="info">
+      For the types that give a schema, see
+      [Schemas from TypeScript types](../reference/fx-check#schemas-from-typescript-types). For
+      the host that runs the check, see [Host requirements](../reference/fx-check#host-requirements).
+    </Callout>
+
+  </Step>
+</Steps>
+
+## Result
+
+The engine has each function under its id, with its description and its schemas:
+
+```bash
+iii call engine::functions::info function_id=orders::create
+```
+
+The answer has `"function_id": "orders::create"`, a `request_schema` of `NewOrder`, and a
+`response_schema` of `Order`. A call of `orders::create` runs `create`:
+
+```bash
+iii call orders::create --json '{"sku": "tea", "qty": 2}'
+```
+
+```json
+{ "id": "tea-2", "total": 20 }
+```

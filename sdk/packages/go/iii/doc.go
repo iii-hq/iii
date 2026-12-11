@@ -63,6 +63,10 @@
 // [APIKeyAuth]). Registrations are replayed on every reconnect until
 // [FunctionRef.Unregister] removes them.
 //
+// [Fn] defines a function with a typed handler at package level, before the client
+// exists, and infers its id from the worker's iii.worker.yaml and the handler's name:
+// every client of the process registers it.
+//
 // # Connection lifecycle
 //
 // [Client.ConnectionState] is the current [ConnectionState], and
@@ -70,8 +74,8 @@
 // [Client.WaitUntilRegistered] blocks until the engine has acknowledged the worker on the
 // current connection, or reports the terminal [Client.FatalError]; [Client.WorkerID] is
 // the id the engine assigned. On each connection the worker announces itself with
-// engine::workers::register, including its isolation (III_ISOLATION) and
-// [TelemetryOptions].
+// engine::workers::register, including its isolation (III_ISOLATION), its fx
+// (III_FX, set by iii compose; see [New]) and [TelemetryOptions].
 //
 // [Client.Shutdown] stops the worker gracefully within a ctx deadline: buffered reports
 // and telemetry are flushed and the socket is closed with a closing handshake.
@@ -128,9 +132,10 @@
 //
 // # Schema inference
 //
-// [RegisterFunctionTyped] infers JSON Schemas for a function's request and response from
-// the Go types and advertises them to the engine. It is the Go counterpart of the Rust SDK's
-// JsonSchema derive.
+// [RegisterFunctionTyped] and [Fn] infer JSON Schemas for a function's request and
+// response from the Go types and advertise them to the engine. It is the Go counterpart of
+// the Rust SDK's JsonSchema derive. A registration with no schema of its own and none from
+// the types takes the request and response of its function's entry in interface.json.
 //
 // # Streams
 //

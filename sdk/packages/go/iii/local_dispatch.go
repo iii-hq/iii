@@ -75,7 +75,7 @@ func (c *Client) invokeLocal(ctx context.Context, fn registeredFunction, st *cal
 	parent := invocationFrom(ctx)
 	workerID, workerName := c.identity()
 	caller := &Caller{WorkerID: workerID, WorkerName: workerName}
-	inv := &invocation{functionID: functionID, invocationID: uuid.NewString(), caller: caller}
+	inv := &invocation{functionID: functionID, invocationID: uuid.NewString(), caller: caller, client: c}
 	if parent != nil {
 		caller.FunctionID = parent.functionID
 		caller.InvocationID = parent.invocationID

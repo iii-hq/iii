@@ -46,7 +46,8 @@ pub enum ComposeError {
     #[error(
         "engine worker '{worker}' is not configurable inside worker-compose.yaml. Move project \
          workers under containers; engine.workers accepts configuration, iii-worker-manager, \
-         iii-http-functions and iii-stream. Sandboxes are configured under engine.sandbox"
+         iii-http-functions, iii-stream and iii-calls-record. Sandboxes are configured under \
+         engine.sandbox"
     )]
     UnsupportedEngineWorker { worker: String },
 
@@ -182,6 +183,19 @@ pub enum ComposeError {
         container: String,
         version: String,
         range: String,
+    },
+
+    /// iii fx: the `interface.json` of a `path://` worker is older than its source, or the
+    /// compare cannot run, and its `fx.stale` is `refuse`.
+    #[error(
+        "container '{container}' does not start: {reason}. Its fx.stale is refuse: run `{command}` \
+         to write the file again, or set fx.stale to warn"
+    )]
+    InterfaceStale {
+        container: String,
+        reason: String,
+        /// The `iii call fx::check` that writes the file again.
+        command: String,
     },
 
     #[error(
@@ -888,6 +902,7 @@ impl ComposeError {
                 "VM_SCRIPTS_MISSING"
             }
             Self::SandboxAdapterTooOld { .. } => "SANDBOX_ADAPTER_TOO_OLD",
+            Self::InterfaceStale { .. } => "INTERFACE_STALE",
             Self::SandboxRunNotAVmWorker { .. } => "SANDBOX_RUN_NOT_A_VM_WORKER",
             Self::SandboxBuildWithoutRun { .. } => "SANDBOX_BUILD_WITHOUT_RUN",
             Self::SandboxRunWithoutBuild { .. } => "SANDBOX_RUN_WITHOUT_BUILD",

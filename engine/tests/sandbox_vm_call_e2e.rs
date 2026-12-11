@@ -1,6 +1,7 @@
 //! `iii call sandbox::build` and `iii call sandbox::start` end to end: the `iii` binary, the
 //! engine's sandbox router, and a fake adapter on the Rust SDK that serves the contract 1.4
-//! `worker::*` calls (tech-specs/2026-11-19-iii-call-sandbox, section 4).
+//! `worker::*` calls (tech-specs/2026-11-19-iii-call-sandbox, section 4), or the 1.6 ones with
+//! `mounts`.
 //!
 //! The request's `state_key` picks how the fake adapter behaves.
 
@@ -78,6 +79,12 @@ fn status(seen: &Seen) -> Value {
 }
 
 async fn start() -> TestEngine {
+    start_with(false).await
+}
+
+/// An engine and a fake adapter; with `mounts`, a contract 1.6 adapter that announces
+/// `worker.mounts`.
+async fn start_with(mounts: bool) -> TestEngine {
     let dir = tempfile::tempdir().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -126,15 +133,27 @@ async fn start() -> TestEngine {
 
     let seen = Arc::new(Seen::default());
     let id = |suffix: &str| format!("{ADAPTER}::{suffix}");
+    let mut features = vec![
+        "worker.scoped_auth",
+        "worker.lease",
+        "worker.logs_from_end",
+        "worker.build",
+        "worker.binary",
+        "worker.prune",
+    ];
+    if mounts {
+        features.push("worker.mounts");
+    }
+    let info = json!({
+        "adapter": ADAPTER, "adapter_version": "0.5.0",
+        "contract": { "major": 1, "minor": if mounts { 6 } else { 4 } },
+        "features": features
+    });
     let mut functions = vec![adapter.register_function(
         id("adapter::info"),
-        RegisterFunction::new_async(|_: Value| async move {
-            Ok::<_, Error>(json!({
-                "adapter": ADAPTER, "adapter_version": "0.5.0",
-                "contract": { "major": 1, "minor": 4 },
-                "features": ["worker.scoped_auth", "worker.lease", "worker.logs_from_end",
-                             "worker.build", "worker.binary", "worker.prune"]
-            }))
+        RegisterFunction::new_async(move |_: Value| {
+            let info = info.clone();
+            async move { Ok::<_, Error>(info) }
         }),
     )];
 
@@ -601,6 +620,96 @@ async fn a_binary_build_says_which_executable_the_guest_runs() {
     assert_eq!(built["base_image"], "docker.io/library/alpine:3.20");
     assert_eq!(built["source"]["kind"], "binary");
     assert_eq!(built["source"]["executable"], "bin/indexer");
+    // No mounts: no field, so an adapter older than 1.6 reads the request as before.
+    assert!(built.get("mounts").is_none(), "{built}");
+}
+
+/// The defaults of `mode` with `mounts` in both requests, as Compose sends them for a project
+/// with `worker-clients/`.
+fn defaults_with_mounts(mode: &str, mounts: &Value) -> String {
+    let mut defaults: Value = serde_json::from_str(&defaults(mode)).unwrap();
+    for function in ["sandbox::build", "sandbox::start"] {
+        defaults["default"][function]["mounts"] = mounts.clone();
+    }
+    defaults.to_string()
+}
+
+fn clients_mount() -> Value {
+    json!([{ "host_path": "/srv/project/worker-clients", "guest_path": "/worker-clients",
+             "read_only": true }])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mounts_reach_worker_build_and_worker_start() {
+    let engine = start_with(true).await;
+    let (mut command, _cwd) = iii_call(&engine, "build-ok", &["sandbox::build", "worker=api"]);
+    command.env(
+        "III_CALL_DEFAULTS",
+        defaults_with_mounts("build-ok", &clients_mount()),
+    );
+    let out = output(command).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let built = engine.seen.built.lock().unwrap().clone().unwrap();
+    assert_eq!(built["mounts"], clients_mount());
+
+    let (mut command, _cwd) = iii_call(&engine, "exit-0", &["sandbox::start", "worker=api"]);
+    command.env(
+        "III_CALL_DEFAULTS",
+        defaults_with_mounts("exit-0", &clients_mount()),
+    );
+    let out = output(command).await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let started = engine.seen.started.lock().unwrap().clone().unwrap();
+    assert_eq!(started["mounts"], clients_mount());
+}
+
+/// An adapter older than 1.6 would boot without the folder: the router refuses before any
+/// `worker::*` call, and names the feature and the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn mounts_need_an_adapter_with_worker_mounts() {
+    let engine = start().await;
+    for (function, mode) in [("sandbox::build", "build-ok"), ("sandbox::start", "exit-0")] {
+        let (mut command, _cwd) = iii_call(&engine, mode, &[function, "worker=api"]);
+        command.env(
+            "III_CALL_DEFAULTS",
+            defaults_with_mounts(mode, &clients_mount()),
+        );
+        let out = output(command).await;
+        assert_eq!(out.status.code(), Some(1), "{function}");
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("SANDBOX_MOUNTS_UNSUPPORTED"), "{stderr}");
+        assert!(
+            stderr.contains(
+                "fake-adapter 0.5.0 does not support worker.mounts, which the VM needs from \
+                 sandbox contract 1.6 to mount /srv/project/worker-clients at /worker-clients"
+            ),
+            "{stderr}"
+        );
+    }
+    assert!(engine.seen.built.lock().unwrap().is_none());
+    assert!(engine.seen.started.lock().unwrap().is_none());
+}
+
+/// The contract's rules hold before the adapter is asked: no mount over `/workspace`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_that_breaks_the_rules_is_refused() {
+    let engine = start_with(true).await;
+    let over_workspace =
+        json!([{ "host_path": "/srv/project/x", "guest_path": "/workspace/x", "read_only": true }]);
+    for (function, mode) in [("sandbox::build", "build-ok"), ("sandbox::start", "exit-0")] {
+        let (mut command, _cwd) = iii_call(&engine, mode, &[function, "worker=api"]);
+        command.env(
+            "III_CALL_DEFAULTS",
+            defaults_with_mounts(mode, &over_workspace),
+        );
+        let out = output(command).await;
+        assert_eq!(out.status.code(), Some(1), "{function}");
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("SANDBOX_INVALID_REQUEST"), "{stderr}");
+        assert!(stderr.contains("which a mount may not hide"), "{stderr}");
+    }
+    assert!(engine.seen.built.lock().unwrap().is_none());
+    assert!(engine.seen.started.lock().unwrap().is_none());
 }
 
 #[cfg(unix)]

@@ -135,6 +135,9 @@ func (c *Client) RegisterFunction(id string, handler Handler, opts ...RegisterFu
 <ParamField body="opts" type="...RegisterFunctionOptions">
 
   <Expandable title="`RegisterFunctionOptions` fields">
+    <ParamField body="FunctionID" type="string">
+      FunctionID sets the id of a function defined with `Fn`, in place of the id that Fn infers. A registration call takes its id as an argument: there FunctionID must be empty or that id.
+    </ParamField>
     <ParamField body="Metadata" type="json.RawMessage">
       Metadata is arbitrary JSON attached to the function registration. It is stored with the function and is distinct from the per-invocation metadata passed to handlers.
     </ParamField>
@@ -145,10 +148,10 @@ func (c *Client) RegisterFunction(id string, handler Handler, opts ...RegisterFu
       Description is a human/LLM-readable summary of the function, sent as "description" and surfaced by engine::functions::list and engine::functions::info. Empty omits it.
     </ParamField>
     <ParamField body="RequestFormat" type="json.RawMessage">
-      RequestFormat is the JSON Schema of the function's request, sent as "request_format". It must be valid JSON; nil omits it. With `RegisterFunctionTyped` it replaces the schema inferred from Req.
+      RequestFormat is the JSON Schema of the function's request, sent as "request_format". It must be valid JSON. With `RegisterFunctionTyped` and `Fn` it replaces the schema inferred from Req. nil takes the schema inferred from Req, else the "request" of the function's entry in interface.json, else omits it.
     </ParamField>
     <ParamField body="ResponseFormat" type="json.RawMessage">
-      ResponseFormat is the JSON Schema of the function's response, sent as "response_format": the handler's return value, which is what observers observe. It must be valid JSON; nil omits it. With `RegisterFunctionTyped` it replaces the schema inferred from Resp.
+      ResponseFormat is the JSON Schema of the function's response, sent as "response_format": the handler's return value, which is what observers observe. It must be valid JSON. With `RegisterFunctionTyped` and `Fn` it replaces the schema inferred from Resp. nil takes the schema inferred from Resp, else the "response" of the function's entry in interface.json, else omits it.
     </ParamField>
     <ParamField body="ArgsFormat" type="json.RawMessage">
       ArgsFormat is the JSON Schema of the observers' args, sent as "args_format": the engine validates every observer's args against it (INVALID_ARGS), and refuses a schema that is not valid (INVALID_ARGS_FORMAT). It must be valid JSON; nil means the function takes no args.
@@ -427,7 +430,7 @@ func (c *Client) Address() string
 
 Close shuts the client down at once: it stops the reconnect loop, gives buffered observe reports and telemetry a short, fixed time to go out (250ms for the reports, at most 10s for the telemetry flush), cancels all pending calls with ErrNotConnected, and drops the socket without a closing handshake. It does not send unregister frames (matching the reference SDKs). Use `Client.Shutdown` to wait for the flushes under a deadline of your own and close the socket gracefully.
 
-Close is idempotent and implements io.Closer; it always returns nil. Called while a Shutdown runs, it cuts that Shutdown short (as http.Server.Close does) and returns once it has finished.
+Close is idempotent and implements io.Closer; it always returns nil. Called while a Shutdown runs, it cuts that Shutdown short (as http.Server.Close does) and returns once it has finished. The client leaves the clients of the process: out of a handler, `CurrentClient` no longer gives it. A handler of it that still runs (or work given the handler's ctx) keeps it.
 
 **Signature**
 
@@ -908,6 +911,9 @@ func (c *Client) RegisterHTTPFunction(id string, invocation HTTPInvocationRef, o
 <ParamField body="opts" type="...RegisterFunctionOptions">
 
   <Expandable title="`RegisterFunctionOptions` fields">
+    <ParamField body="FunctionID" type="string">
+      FunctionID sets the id of a function defined with `Fn`, in place of the id that Fn infers. A registration call takes its id as an argument: there FunctionID must be empty or that id.
+    </ParamField>
     <ParamField body="Metadata" type="json.RawMessage">
       Metadata is arbitrary JSON attached to the function registration. It is stored with the function and is distinct from the per-invocation metadata passed to handlers.
     </ParamField>
@@ -918,10 +924,10 @@ func (c *Client) RegisterHTTPFunction(id string, invocation HTTPInvocationRef, o
       Description is a human/LLM-readable summary of the function, sent as "description" and surfaced by engine::functions::list and engine::functions::info. Empty omits it.
     </ParamField>
     <ParamField body="RequestFormat" type="json.RawMessage">
-      RequestFormat is the JSON Schema of the function's request, sent as "request_format". It must be valid JSON; nil omits it. With `RegisterFunctionTyped` it replaces the schema inferred from Req.
+      RequestFormat is the JSON Schema of the function's request, sent as "request_format". It must be valid JSON. With `RegisterFunctionTyped` and `Fn` it replaces the schema inferred from Req. nil takes the schema inferred from Req, else the "request" of the function's entry in interface.json, else omits it.
     </ParamField>
     <ParamField body="ResponseFormat" type="json.RawMessage">
-      ResponseFormat is the JSON Schema of the function's response, sent as "response_format": the handler's return value, which is what observers observe. It must be valid JSON; nil omits it. With `RegisterFunctionTyped` it replaces the schema inferred from Resp.
+      ResponseFormat is the JSON Schema of the function's response, sent as "response_format": the handler's return value, which is what observers observe. It must be valid JSON. With `RegisterFunctionTyped` and `Fn` it replaces the schema inferred from Resp. nil takes the schema inferred from Resp, else the "response" of the function's entry in interface.json, else omits it.
     </ParamField>
     <ParamField body="ArgsFormat" type="json.RawMessage">
       ArgsFormat is the JSON Schema of the observers' args, sent as "args_format": the engine validates every observer's args against it (INVALID_ARGS), and refuses a schema that is not valid (INVALID_ARGS_FORMAT). It must be valid JSON; nil means the function takes no args.
@@ -942,7 +948,7 @@ func (c *Client) RegisterHTTPFunction(id string, invocation HTTPInvocationRef, o
 
 Shutdown shuts the client down gracefully, as the Node SDK's shutdown does, bounded by ctx like http.Server.Shutdown: it stops the reconnect loop, waits until the buffered observe reports and counters are written, stops the worker gauges, flushes and stops the telemetry exporters, cancels all pending calls with ErrNotConnected, and closes the socket with a normal-closure handshake.
 
-When ctx is done before those steps finish, the remaining work is cut short (the socket is closed at once, also when the engine never answers the close handshake) and ctx.Err() is returned; the client is shut down either way and nil means everything was delivered. A `Client.Close` called meanwhile cuts it short the same way, and Shutdown then returns context.Canceled. Like Close it does not send unregister frames. Shutdown is idempotent: a later Shutdown returns once the first shutdown has finished, or ctx.Err() if its own ctx ends first.
+When ctx is done before those steps finish, the remaining work is cut short (the socket is closed at once, also when the engine never answers the close handshake) and ctx.Err() is returned; the client is shut down either way and nil means everything was delivered. A `Client.Close` called meanwhile cuts it short the same way, and Shutdown then returns context.Canceled. Like Close it does not send unregister frames. Shutdown is idempotent: a later Shutdown returns once the first shutdown has finished, or ctx.Err() if its own ctx ends first. The client leaves the clients of the process, as with Close.
 
 **Signature**
 
@@ -1063,6 +1069,48 @@ func BearerAuth(tokenKey string) json.RawMessage
 
 ---
 
+### CurrentClient
+
+CurrentClient returns the client of the place where the caller runs:
+
+1. With the ctx of a handler (or a ctx made from it): the client that runs the handler.
+2. Else, when the process has one client: that client.
+3. Else an error: the process has no client, or more than one and the SDK does not pick one. Pass the client to the call.
+
+A client is of the process from `New` (or `RegisterWorker`) until its `Client.Close` or `Client.Shutdown`. The shutdown takes it out of step 2 only: a handler of it that still runs keeps it in step 1.
+
+**Signature**
+
+```go
+func CurrentClient(ctx context.Context) (*Client, error)
+```
+
+<Tabs>
+  <Tab title="Parameters">
+
+<ParamField body="ctx" type="context.Context" required>
+</ParamField>
+
+
+  </Tab>
+  <Tab title="Example">
+
+```go
+func handler(ctx context.Context, data json.RawMessage) (any, error) {
+    client, err := iii.CurrentClient(ctx)
+    if err != nil {
+        return nil, err
+    }
+    return client.Call(ctx, iii.CallRequest{FunctionID: "state::get", Payload: data})
+}
+```
+
+
+  </Tab>
+</Tabs>
+
+---
+
 ### DefaultReconnectConfig
 
 DefaultReconnectConfig is the reconnect schedule shared with the Node SDK: start at 1s, double each time, cap at 30s, ±30% jitter, retry forever.
@@ -1102,6 +1150,80 @@ func EnqueueAction(queue string) *CallAction
 <ParamField body="queue" type="string" required>
 </ParamField>
 
+
+---
+
+### Fn
+
+The id is FunctionID of the options, else the name of the worker, "::", and the name of the handler: create in the worker orders is orders::create. The name of the worker is the top-level name of the nearest iii.worker.yaml at or above the folder of the executable, else at or above the working folder, read once per process. III_WORKER_NAME does not change it. Each part of the id has only A-Z, a-z, 0-9, _ and -. Set FunctionID for a function literal, a method value, an instance of a generic function, a process with no iii.worker.yaml, and a worker name with another character, such as a ".".
+
+The schemas are, in order: RequestFormat and ResponseFormat of the options, the schemas that `InferSchema` gives for Req and Resp, and the request and response of the function's entry in interface.json.
+
+Fn panics when the handler is nil, when it gets more than one options value, when it cannot infer the id and FunctionID is empty, when a format is not valid JSON, when a type has no JSON Schema, and when the id is defined already or a live client registered it already.
+
+**Signature**
+
+```go
+func Fn[Req any, Resp any](handler TypedHandler[Req, Resp], opts ...RegisterFunctionOptions) *FnDef
+```
+
+<Tabs>
+  <Tab title="Parameters">
+
+<ParamField body="handler" type="TypedHandler[Req, Resp]" required>
+</ParamField>
+
+<ParamField body="opts" type="...RegisterFunctionOptions">
+
+  <Expandable title="`RegisterFunctionOptions` fields">
+    <ParamField body="FunctionID" type="string">
+      FunctionID sets the id of a function defined with `Fn`, in place of the id that Fn infers. A registration call takes its id as an argument: there FunctionID must be empty or that id.
+    </ParamField>
+    <ParamField body="Metadata" type="json.RawMessage">
+      Metadata is arbitrary JSON attached to the function registration. It is stored with the function and is distinct from the per-invocation metadata passed to handlers.
+    </ParamField>
+    <ParamField body="LocalDispatch" type="*bool">
+      LocalDispatch false keeps every Call of this function on the engine path; nil or true lets Call run it in-process once the engine confirms it (see `Client.Call`: observers see snapshots of the payload and metadata taken at call start, and a handler may outlive a caller whose deadline passed).
+    </ParamField>
+    <ParamField body="Description" type="string">
+      Description is a human/LLM-readable summary of the function, sent as "description" and surfaced by engine::functions::list and engine::functions::info. Empty omits it.
+    </ParamField>
+    <ParamField body="RequestFormat" type="json.RawMessage">
+      RequestFormat is the JSON Schema of the function's request, sent as "request_format". It must be valid JSON. With `RegisterFunctionTyped` and `Fn` it replaces the schema inferred from Req. nil takes the schema inferred from Req, else the "request" of the function's entry in interface.json, else omits it.
+    </ParamField>
+    <ParamField body="ResponseFormat" type="json.RawMessage">
+      ResponseFormat is the JSON Schema of the function's response, sent as "response_format": the handler's return value, which is what observers observe. It must be valid JSON. With `RegisterFunctionTyped` and `Fn` it replaces the schema inferred from Resp. nil takes the schema inferred from Resp, else the "response" of the function's entry in interface.json, else omits it.
+    </ParamField>
+    <ParamField body="ArgsFormat" type="json.RawMessage">
+      ArgsFormat is the JSON Schema of the observers' args, sent as "args_format": the engine validates every observer's args against it (INVALID_ARGS), and refuses a schema that is not valid (INVALID_ARGS_FORMAT). It must be valid JSON; nil means the function takes no args.
+    </ParamField>
+    <ParamField body="Private" type="bool">
+      Private lets only this worker call the function (the engine answers anyone else with FORBIDDEN); other workers may observe it, and it cannot be an observer's target. A call this worker makes to it passes the input and the result by reference: the handler and the hooks treat both as read-only.
+    </ParamField>
+    <ParamField body="Observable" type="*bool">
+      Observable false refuses every observer of the function (NOT_OBSERVABLE), for a function whose payloads carry credentials. nil means true.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+
+  </Tab>
+  <Tab title="Example">
+
+```go
+// Fn defines a function of the process with a typed handler, and returns its
+// definition. It takes the options of Client.RegisterFunction, and sends the
+// same registration: every Client made in the process registers the function
+// when it is made, and a definition made while clients exist registers on each
+// of them. So Fn can run before main makes the client:
+func create(ctx context.Context, p CreateOrder) (*Order, error) { ... }
+
+var _ = iii.Fn(create, iii.RegisterFunctionOptions{Description: "Create an order"})
+```
+
+
+  </Tab>
+</Tabs>
 
 ---
 
@@ -1567,6 +1689,8 @@ client.RegisterFunction("orders::create",
 
 New creates a `Client` for the engine at url (e.g. `DefaultEngineURL`). An empty url means `EngineURLFromEnv`: III_URL when set, else DefaultEngineURL. It does not connect; call `Client.Connect` to start the connection lifecycle, or use `RegisterWorker` to create and connect in one step.
 
+iii compose sets III_FX for each worker that it starts. New reads it once and the client sends it to the engine as the worker's fx. When III_FX is set and is not a JSON object with only a "ceiling" that is one of unknown, self-declared, declared, confirmed, the client fails at once and never dials: `Client.Connect` returns the reason and `Client.FatalError` reports it.
+
 **Signature**
 
 ```go
@@ -1702,6 +1826,9 @@ func RegisterFunctionTyped[Req any, Resp any](c *Client, id string, handler Type
 <ParamField body="opts" type="...RegisterFunctionOptions">
 
   <Expandable title="`RegisterFunctionOptions` fields">
+    <ParamField body="FunctionID" type="string">
+      FunctionID sets the id of a function defined with `Fn`, in place of the id that Fn infers. A registration call takes its id as an argument: there FunctionID must be empty or that id.
+    </ParamField>
     <ParamField body="Metadata" type="json.RawMessage">
       Metadata is arbitrary JSON attached to the function registration. It is stored with the function and is distinct from the per-invocation metadata passed to handlers.
     </ParamField>
@@ -1712,10 +1839,10 @@ func RegisterFunctionTyped[Req any, Resp any](c *Client, id string, handler Type
       Description is a human/LLM-readable summary of the function, sent as "description" and surfaced by engine::functions::list and engine::functions::info. Empty omits it.
     </ParamField>
     <ParamField body="RequestFormat" type="json.RawMessage">
-      RequestFormat is the JSON Schema of the function's request, sent as "request_format". It must be valid JSON; nil omits it. With `RegisterFunctionTyped` it replaces the schema inferred from Req.
+      RequestFormat is the JSON Schema of the function's request, sent as "request_format". It must be valid JSON. With `RegisterFunctionTyped` and `Fn` it replaces the schema inferred from Req. nil takes the schema inferred from Req, else the "request" of the function's entry in interface.json, else omits it.
     </ParamField>
     <ParamField body="ResponseFormat" type="json.RawMessage">
-      ResponseFormat is the JSON Schema of the function's response, sent as "response_format": the handler's return value, which is what observers observe. It must be valid JSON; nil omits it. With `RegisterFunctionTyped` it replaces the schema inferred from Resp.
+      ResponseFormat is the JSON Schema of the function's response, sent as "response_format": the handler's return value, which is what observers observe. It must be valid JSON. With `RegisterFunctionTyped` and `Fn` it replaces the schema inferred from Resp. nil takes the schema inferred from Resp, else the "response" of the function's entry in interface.json, else omits it.
     </ParamField>
     <ParamField body="ArgsFormat" type="json.RawMessage">
       ArgsFormat is the JSON Schema of the observers' args, sent as "args_format": the engine validates every observer's args against it (INVALID_ARGS), and refuses a schema that is not valid (INVALID_ARGS_FORMAT). It must be valid JSON; nil means the function takes no args.
@@ -2214,7 +2341,7 @@ Sentinel errors for the two failure modes that carry no payload. Compare with er
 
 Package iii is a Go SDK for the iii worker protocol.
 
-[`Activation`](#activation) · [`AddedHook`](#addedhook) · [`Args`](#args) · [`Call`](#call) · [`CallAction`](#callaction) · [`CallRequest`](#callrequest) · [`Caller`](#caller) · [`Capture`](#capture) · [`ChannelDirection`](#channeldirection) · [`ConnectionState`](#connectionstate) · [`DecodedMessage`](#decodedmessage) · [`DeliverHook`](#deliverhook) · [`Dispatch`](#dispatch) · [`DroppedReports`](#droppedreports) · [`ErrorBody`](#errorbody) · [`Filters`](#filters) · [`FrameType`](#frametype) · [`FunctionOptions`](#functionoptions) · [`FunctionRef`](#functionref) · [`FunctionRegisteredMessage`](#functionregisteredmessage) · [`Handler`](#handler) · [`InputStream`](#inputstream) · [`Invocation`](#invocation) · [`InvocationError`](#invocationerror) · [`InvocationResultMessage`](#invocationresultmessage) · [`InvocationsObservedMessage`](#invocationsobservedmessage) · [`InvokeFunctionMessage`](#invokefunctionmessage) · [`LocalFunctionStats`](#localfunctionstats) · [`LocalInvocationStatsMessage`](#localinvocationstatsmessage) · [`MatchHook`](#matchhook) · [`MessageType`](#messagetype) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`ObserveMessage`](#observemessage) · [`ObserveMessageSource`](#observemessagesource) · [`ObserveMessageTarget`](#observemessagetarget) · [`ObserveReason`](#observereason) · [`ObserveRejectionError`](#observerejectionerror) · [`ObserveResultMessage`](#observeresultmessage) · [`Observed`](#observed) · [`ObservedItem`](#observeditem) · [`Observer`](#observer) · [`ObserverAckMessage`](#observerackmessage) · [`ObserverAddedMessage`](#observeraddedmessage) · [`ObserverHandle`](#observerhandle) · [`ObserverInfo`](#observerinfo) · [`ObserverOptions`](#observeroptions) · [`ObserverRemovedMessage`](#observerremovedmessage) · [`ObserverState`](#observerstate) · [`ObserverStateChangedMessage`](#observerstatechangedmessage) · [`Op`](#op) · [`Option`](#option) · [`OtelConfig`](#otelconfig) · [`OutputStream`](#outputstream) · [`PingMessage`](#pingmessage) · [`PongMessage`](#pongmessage) · [`ReattachMessage`](#reattachmessage) · [`ReconnectConfig`](#reconnectconfig) · [`RegisterFunctionMessage`](#registerfunctionmessage) · [`RegisterFunctionOptions`](#registerfunctionoptions) · [`RegisterServiceMessage`](#registerservicemessage) · [`RegistrationRejectedError`](#registrationrejectederror) · [`RegistrationRejectedMessage`](#registrationrejectedmessage) · [`RemovedHook`](#removedhook) · [`Source`](#source) · [`StreamChannelRef`](#streamchannelref) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`TelemetryOptions`](#telemetryoptions) · [`TypedHandler`](#typedhandler) · [`UnobserveMessage`](#unobservemessage) · [`UnregisterFunctionMessage`](#unregisterfunctionmessage) · [`WorkerRegisteredMessage`](#workerregisteredmessage)
+[`Activation`](#activation) · [`AddedHook`](#addedhook) · [`Args`](#args) · [`Call`](#call) · [`CallAction`](#callaction) · [`CallRequest`](#callrequest) · [`Caller`](#caller) · [`Capture`](#capture) · [`ChannelDirection`](#channeldirection) · [`ConnectionState`](#connectionstate) · [`DecodedMessage`](#decodedmessage) · [`DeliverHook`](#deliverhook) · [`Dispatch`](#dispatch) · [`DroppedReports`](#droppedreports) · [`ErrorBody`](#errorbody) · [`Filters`](#filters) · [`FnDef`](#fndef) · [`FrameType`](#frametype) · [`FunctionOptions`](#functionoptions) · [`FunctionRef`](#functionref) · [`FunctionRegisteredMessage`](#functionregisteredmessage) · [`Handler`](#handler) · [`InputStream`](#inputstream) · [`Invocation`](#invocation) · [`InvocationError`](#invocationerror) · [`InvocationResultMessage`](#invocationresultmessage) · [`InvocationsObservedMessage`](#invocationsobservedmessage) · [`InvokeFunctionMessage`](#invokefunctionmessage) · [`LocalFunctionStats`](#localfunctionstats) · [`LocalInvocationStatsMessage`](#localinvocationstatsmessage) · [`MatchHook`](#matchhook) · [`MessageType`](#messagetype) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`ObserveMessage`](#observemessage) · [`ObserveMessageSource`](#observemessagesource) · [`ObserveMessageTarget`](#observemessagetarget) · [`ObserveReason`](#observereason) · [`ObserveRejectionError`](#observerejectionerror) · [`ObserveResultMessage`](#observeresultmessage) · [`Observed`](#observed) · [`ObservedItem`](#observeditem) · [`Observer`](#observer) · [`ObserverAckMessage`](#observerackmessage) · [`ObserverAddedMessage`](#observeraddedmessage) · [`ObserverHandle`](#observerhandle) · [`ObserverInfo`](#observerinfo) · [`ObserverOptions`](#observeroptions) · [`ObserverRemovedMessage`](#observerremovedmessage) · [`ObserverState`](#observerstate) · [`ObserverStateChangedMessage`](#observerstatechangedmessage) · [`Op`](#op) · [`Option`](#option) · [`OtelConfig`](#otelconfig) · [`OutputStream`](#outputstream) · [`PingMessage`](#pingmessage) · [`PongMessage`](#pongmessage) · [`ReattachMessage`](#reattachmessage) · [`ReconnectConfig`](#reconnectconfig) · [`RegisterFunctionMessage`](#registerfunctionmessage) · [`RegisterFunctionOptions`](#registerfunctionoptions) · [`RegisterServiceMessage`](#registerservicemessage) · [`RegistrationRejectedError`](#registrationrejectederror) · [`RegistrationRejectedMessage`](#registrationrejectedmessage) · [`RemovedHook`](#removedhook) · [`Source`](#source) · [`StreamChannelRef`](#streamchannelref) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`TelemetryOptions`](#telemetryoptions) · [`TypedHandler`](#typedhandler) · [`UnobserveMessage`](#unobservemessage) · [`UnregisterFunctionMessage`](#unregisterfunctionmessage) · [`WorkerRegisteredMessage`](#workerregisteredmessage)
 
 #### Activation
 
@@ -2453,6 +2580,17 @@ The engine evaluates them for the calls it routes, and the worker that hosts the
 ```go
 type Filters map[string]any
 ```
+
+---
+
+#### FnDef
+
+FnDef is a function defined with `Fn`. Every `Client` of the process registers it.
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `ID` | `string` | Yes | ID is the function's id: `RegisterFunctionOptions`.FunctionID, else the id that Fn inferred. |
+| `Fn` | func[Req any, Resp any](handler [`TypedHandler`](#typedhandler)[Req, Resp], opts ...[`RegisterFunctionOptions`](#registerfunctionoptions)) *[`FnDef`](#fndef) | Yes | Fn defines a function of the process with a typed handler, and returns its definition. It takes the options of `Client.RegisterFunction`, and sends the same registration: every `Client` made in the process registers the function when it is made, and a definition made while clients exist registers on each of them. So Fn can run before main makes the client: |
 
 ---
 
@@ -3188,17 +3326,18 @@ Optional fields are omitted when unset, as the engine writes them (skip_serializ
 
 #### RegisterFunctionOptions
 
-RegisterFunctionOptions configures a function registration. The zero value preserves the default registration shape. `FunctionOptions` is the same type.
+RegisterFunctionOptions configures a function registration, and a function defined with `Fn`. The zero value preserves the default registration shape. `FunctionOptions` is the same type.
 
 ArgsFormat, Private and Observable false need an engine with observe.v2, as a match or deliver hook does: against an older one the function stays unregistered, and the SDK logs UNSUPPORTED once. What the worker does when the function is observed is set with hooks (`FunctionRef.OnObserverAdded` and its siblings).
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
+| `FunctionID` | `string` | No | FunctionID sets the id of a function defined with `Fn`, in place of the id that Fn infers. A registration call takes its id as an argument: there FunctionID must be empty or that id. |
 | `Metadata` | `json.RawMessage` | No | Metadata is arbitrary JSON attached to the function registration. It is stored with the function and is distinct from the per-invocation metadata passed to handlers. |
 | `LocalDispatch` | `*bool` | No | LocalDispatch false keeps every Call of this function on the engine path; nil or true lets Call run it in-process once the engine confirms it (see `Client.Call`: observers see snapshots of the payload and metadata taken at call start, and a handler may outlive a caller whose deadline passed). |
 | `Description` | `string` | No | Description is a human/LLM-readable summary of the function, sent as "description" and surfaced by engine::functions::list and engine::functions::info. Empty omits it. |
-| `RequestFormat` | `json.RawMessage` | No | RequestFormat is the JSON Schema of the function's request, sent as "request_format". It must be valid JSON; nil omits it. With `RegisterFunctionTyped` it replaces the schema inferred from Req. |
-| `ResponseFormat` | `json.RawMessage` | No | ResponseFormat is the JSON Schema of the function's response, sent as "response_format": the handler's return value, which is what observers observe. It must be valid JSON; nil omits it. With `RegisterFunctionTyped` it replaces the schema inferred from Resp. |
+| `RequestFormat` | `json.RawMessage` | No | RequestFormat is the JSON Schema of the function's request, sent as "request_format". It must be valid JSON. With `RegisterFunctionTyped` and `Fn` it replaces the schema inferred from Req. nil takes the schema inferred from Req, else the "request" of the function's entry in interface.json, else omits it. |
+| `ResponseFormat` | `json.RawMessage` | No | ResponseFormat is the JSON Schema of the function's response, sent as "response_format": the handler's return value, which is what observers observe. It must be valid JSON. With `RegisterFunctionTyped` and `Fn` it replaces the schema inferred from Resp. nil takes the schema inferred from Resp, else the "response" of the function's entry in interface.json, else omits it. |
 | `ArgsFormat` | `json.RawMessage` | No | ArgsFormat is the JSON Schema of the observers' args, sent as "args_format": the engine validates every observer's args against it (INVALID_ARGS), and refuses a schema that is not valid (INVALID_ARGS_FORMAT). It must be valid JSON; nil means the function takes no args. |
 | `Private` | `bool` | No | Private lets only this worker call the function (the engine answers anyone else with FORBIDDEN); other workers may observe it, and it cannot be an observer's target. A call this worker makes to it passes the input and the result by reference: the handler and the hooks treat both as read-only. |
 | `Observable` | `*bool` | No | Observable false refuses every observer of the function (NOT_OBSERVABLE), for a function whose payloads carry credentials. nil means true. |

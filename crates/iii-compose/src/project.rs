@@ -2574,6 +2574,44 @@ mod adapter_restart_tests {
         .unwrap()
     }
 
+    /// The library check runs before each build and each start of a VM: once npm reads the
+    /// library of `vm` in its `target/`, which its copy leaves out, its build and its start fail
+    /// with what to do, and nothing boots.
+    #[tokio::test]
+    async fn a_vm_whose_library_went_bad_fails_its_build_and_its_start() {
+        let fixture = fixture("").await;
+        let dir = fixture.dir.path();
+        std::fs::write(
+            dir.join("vm/iii.worker.yaml"),
+            "language: javascript\nruntime: {base_image: python}\nscripts: {start: run}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("vm/target/clients/javascript")).unwrap();
+        std::os::unix::fs::symlink("vm/target/clients", dir.join("worker-clients")).unwrap();
+        let why = "the library of the project reads through `target` of the folder of `vm`";
+
+        let signal = crate::shutdown::ShutdownController::default();
+        let run = fixture
+            .project
+            .build(Some("vm"), "build", &signal.signal())
+            .await
+            .unwrap();
+        let vm = run.results.iter().find(|result| result.worker == "vm");
+        let error = vm.and_then(|result| result.error.as_ref());
+        assert!(
+            error.is_some_and(|error| error.message.contains(why)),
+            "{:?}",
+            run.results
+        );
+
+        let result = fixture.project.restart_one("vm", "restart".into()).await;
+        let reply = serde_json::to_string(&result).unwrap();
+        assert_eq!(result.containers[0].state, ChildStatus::Failed, "{reply}");
+        assert!(reply.contains(why), "{reply}");
+        assert_eq!(fixture.started(), Vec::<String>::new());
+        fixture.project.shutdown().await;
+    }
+
     #[tokio::test]
     async fn restarting_the_adapter_brings_its_vms_back_and_spends_no_budget() {
         let fixture = fixture("").await;
@@ -3333,6 +3371,84 @@ mod adapter_restart_tests {
     }
 
     const EXPLICIT: &str = "start_after: [sb]\n    scripts: {build: iii call sandbox::build, run: iii call sandbox::start}";
+
+    /// iii fx: each start compares the `source` of the `interface.json` of a `path://` worker
+    /// with its files. `warn` (the default) starts it with a warning, `refuse` does not start it
+    /// (`INTERFACE_STALE`), `ignore` starts it and says nothing. The entry's `fx.stale` wins over
+    /// the file's, and the next start compares again.
+    #[tokio::test]
+    async fn a_stale_interface_warns_refuses_or_is_ignored_at_start() {
+        for (top, entry, ready, warned) in [
+            ("", "", true, true),
+            ("fx: {stale: warn}\n", ", fx: {stale: refuse}", false, false),
+            (
+                "fx: {stale: refuse}\n",
+                ", fx: {stale: ignore}",
+                true,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            manifest(dir.path(), "own", "scripts: {start: sh run.sh}\n");
+            std::fs::write(dir.path().join("own/run.sh"), RUN).unwrap();
+            let interface = dir.path().join("own/interface.json");
+            std::fs::write(
+                &interface,
+                r#"{"worker": "own", "source": {"iii.worker.yaml": "sha256:00"}, "build": {}, "functions": []}"#,
+            )
+            .unwrap();
+            let path = dir.path().join("worker-compose.yaml");
+            std::fs::write(
+                &path,
+                format!(
+                    "startup_timeout: 5s\nstop_timeout: 100ms\n{top}containers:\n  own: {{worker: path://./own{entry}}}\n"
+                ),
+            )
+            .unwrap();
+            let project = open_small_project(
+                &path,
+                &format!("fx-stale-{}", uuid::Uuid::new_v4()),
+                |_, _| None,
+            )
+            .await;
+
+            let (up, lines) =
+                crate::report::capture_daemon_lines(project.up(None, "up".into())).await;
+            let case = format!("{top}{entry}: {up:?} {lines:?}");
+            assert_eq!(up.status, OpStatus::Ok, "{case}");
+            assert_eq!(alive(dir.path(), "own").is_some(), ready, "{case}");
+            let warnings = lines
+                .iter()
+                .filter(|line| line.contains("own/interface.json is older than its source"))
+                .count();
+            assert_eq!(warnings, usize::from(warned), "{case}");
+            let error = up.containers[0]
+                .error
+                .as_ref()
+                .map(|error| error.code.as_str());
+            assert_eq!(error, (!ready).then_some("INTERFACE_STALE"), "{case}");
+
+            if !ready {
+                // `iii call fx::check` writes it again: the next start compares again and starts.
+                let folder = dir.path().join("own").canonicalize().unwrap();
+                let (source, _) = crate::fx::source::source_of(&folder).unwrap();
+                let source: serde_json::Map<String, serde_json::Value> = source
+                    .iter()
+                    .map(|(file, hash)| (file.clone(), hash.as_str().unwrap().into()))
+                    .collect();
+                std::fs::write(
+                    &interface,
+                    json!({"worker": "own", "source": source, "build": {}, "functions": []})
+                        .to_string(),
+                )
+                .unwrap();
+                let up = project.up(None, "up".into()).await;
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                assert!(alive(dir.path(), "own").is_some(), "{up:?}");
+            }
+            project.shutdown().await;
+        }
+    }
 
     /// Spec 7.3, step 2: the VM a 0.26 daemon left running holds the worker's name. Once the
     /// adapter is up it is stopped, before the first build, its record is dropped, and its data

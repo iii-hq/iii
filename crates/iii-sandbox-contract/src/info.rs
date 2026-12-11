@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const CONTRACT_MAJOR: u32 = 1;
-pub const CONTRACT_MINOR: u32 = 4;
+pub const CONTRACT_MINOR: u32 = 7;
 
 /// `worker::*` accepts a token scoped to one VM, [`crate::scoped_auth_token`], besides the
 /// project token. Since contract 1.2.
@@ -31,6 +31,18 @@ pub const FEATURE_BINARY: &str = "worker.binary";
 /// `worker::destroy` keeps the VM's data unless [`crate::WorkerDestroyRequest::prune`] is set.
 /// Since contract 1.4.
 pub const FEATURE_PRUNE: &str = "worker.prune";
+/// `network::set` and `network::events`: the policy of a sandbox's network, and the record of what
+/// its guest tried to reach (see [`crate::NetworkPolicy`]). Since contract 1.5.
+pub const FEATURE_NETWORK_POLICY: &str = "network.policy";
+/// `worker::build` and `worker::start` take `mounts`: host folders the guest sees (see
+/// [`crate::WorkerMount`]). Since contract 1.6.
+pub const FEATURE_MOUNTS: &str = "worker.mounts";
+
+/// The boundary of a microVM. The default of an adapter before contract 1.7, which makes no other.
+pub const BOUNDARY_VM: &str = "vm";
+/// The boundary of a jail: Linux namespaces on the host's kernel, with the same network policy as
+/// a VM. Since contract 1.7.
+pub const BOUNDARY_JAIL: &str = "jail";
 
 /// Contract version. A different major is incompatible (S302); a minor only adds fields.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -62,12 +74,34 @@ pub struct AdapterInfo {
     /// Since contract 1.2; an older adapter sends none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// The boundaries that `sandbox::create` makes on this host now, such as [`BOUNDARY_VM`] and
+    /// [`BOUNDARY_JAIL`]; the first is the default, for a create without `boundary`. Empty when
+    /// the host can make none. Since contract 1.7; an older adapter sends none, and makes VMs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundaries: Option<Vec<String>>,
 }
 
 impl AdapterInfo {
     /// Whether the adapter announced `feature`.
     pub fn supports(&self, feature: &str) -> bool {
         self.features.iter().any(|announced| announced == feature)
+    }
+
+    /// Whether `sandbox::create` makes `boundary` here: a listed one, or a VM from an adapter
+    /// before contract 1.7.
+    pub fn offers(&self, boundary: &str) -> bool {
+        match &self.boundaries {
+            Some(listed) => listed.iter().any(|offered| offered == boundary),
+            None => boundary == BOUNDARY_VM,
+        }
+    }
+
+    /// The boundary of a `sandbox::create` without `boundary`; `None` when the host can make none.
+    pub fn default_boundary(&self) -> Option<&str> {
+        match &self.boundaries {
+            Some(listed) => listed.first().map(String::as_str),
+            None => Some(BOUNDARY_VM),
+        }
     }
 }
 

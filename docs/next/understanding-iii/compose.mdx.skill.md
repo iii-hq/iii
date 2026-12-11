@@ -27,10 +27,10 @@ started accidentally.
 
 The daemon is itself a worker. It registers under the name `compose` and exposes the `compose::*`
 functions, so every project operation is a standard function call. Bare `iii compose` reads
-`worker-compose.yaml` in the working directory and starts only the compose worker. `iii compose --up`
-also starts the iii engine and the declared workers. It combines engine and project startup for
-development; independent `iii` and `iii compose` daemons give separate lifecycle control for
-production deployments.
+`worker-compose.yaml` in the working directory and starts only the compose worker.
+`iii compose --up` also starts the iii engine and the declared workers. It combines engine and
+project startup for development; independent `iii` and `iii compose` daemons give separate lifecycle
+control for production deployments.
 
 The engine that `--up` starts is tied to the Compose process. If Compose exits for any reason,
 including an abrupt kill such as `SIGKILL` during startup, the managed engine is terminated too, and
@@ -131,11 +131,11 @@ to the daemon's directory, not the caller's working directory.
 
 ### Namespace rules
 
-The compose file usually declares `namespace`, and `--namespace` overrides it when the daemon starts.
-Compose's own `compose::*` functions live in that same namespace. There is no coercion of an invalid
-namespace to a valid one, so that two spellings can never land in the same place. Two compose
-daemons with different namespaces can share an engine, but a second daemon claiming a namespace
-that is already served is refused at registration.
+The compose file usually declares `namespace`, and `--namespace` overrides it when the daemon
+starts. Compose's own `compose::*` functions live in that same namespace. There is no coercion of an
+invalid namespace to a valid one, so that two spellings can never land in the same place. Two
+compose daemons with different namespaces can share an engine, but a second daemon claiming a
+namespace that is already served is refused at registration.
 
 ## Why the daemon owns seven variables
 
@@ -183,8 +183,8 @@ keeps the property that reading one file tells you where everything in it lands.
 The machine environment visible to the Compose daemon is inherited even when neither `env_file` nor
 `environment` is declared. It is read when the daemon starts, so changing another shell's
 environment does not update an already-running daemon. Workers and hooks inherit the daemon's
-Unicode machine variables, including credentials, subject to the daemon-owned values and the
-project identity exception below.
+Unicode machine variables, including credentials, subject to the daemon-owned values and the project
+identity exception below.
 
 `III_HOST_USER_ID` is not inherited from the machine: it comes from the current project's
 `.iii/project.ini`, or is absent when the project has no device ID. An explicit `env_file` or
@@ -231,8 +231,8 @@ namespace on separate engines. A pattern such as `**/.iii/compose/` also exclude
 nested projects.
 
 Before upgrading from the shared namespace layout, stop existing Compose daemons with the old
-version and confirm that their engines and workers have stopped. The new layout does not migrate
-old process records or logs. Previous state remains under `~/.iii/compose/<namespace>/` (or the old
+version and confirm that their engines and workers have stopped. The new layout does not migrate old
+process records or logs. Previous state remains under `~/.iii/compose/<namespace>/` (or the old
 `III_COMPOSE_STATE_DIR` layout); keep any logs or VM data you need before removing it.
 
 ## Engine observed readiness
@@ -383,7 +383,9 @@ keeping: `restart` changes how many times compose tries, and never what happens 
 not given up on it. It has no PID until the next process starts. During `up`, the active progress
 row shows the retry attempt, its wait, and the successful recovery.
 
-When `max_attempts` is spent during a start, `required` controls whether the operation fails. At run time, the worker is marked `failed`, its dependents are stopped, and `last_error` says the supervisor gave up.
+When `max_attempts` is spent during a start, `required` controls whether the operation fails. At run
+time, the worker is marked `failed`, its dependents are stopped, and `last_error` says the
+supervisor gave up.
 
 ## How compose::add edits a project
 
@@ -415,8 +417,8 @@ you set are kept. The container gets its first build when it starts.
 ## The package lock
 
 The compose file keeps the requested selector. The lock keeps the resolved dependency graph,
-versions, package types, artifact URLs, SHA-256 digests, and default configuration returned by the
-registry.
+versions, package types, artifact URLs, SHA-256 digests, default configuration, and author returned
+by the registry.
 
 ```text
 worker-compose.yaml: next
@@ -456,6 +458,31 @@ instead of the host's build. See [Binary packages in a VM](../reference/vm-worke
 
 `compose::validate` reads the lock to know which packages are bundles, so its warning about
 containers the next `up` rewrites does not name a package the lock does not record yet.
+
+### The author of a package
+
+For a package of the default registry, the lock also records its author: the handle of the
+organization that owns the worker, as the registry's `/resolve` names it. The author is the
+registry's word, received over HTTPS. The registry knows it because only that organization's key
+can publish a version of the worker. Compose keeps the author in the lock so that a start needs no
+network.
+
+The author is what the trust rule of iii fx reads. A worker by `iii`, or by an author that
+`fx.trust.authors` lists, keeps the grade of its `interface.json`. Another worker can claim no more
+than `self-declared`. A `path://` worker is the project's own code, so it is trusted with no author.
+
+Compose never records an author for another registry. Another registry can name any author, and
+the name `iii` from it proves nothing. So a package from another registry is `self-declared`,
+whatever the file lists.
+
+A lock written before iii fx has no author. It still reads, and `--frozen` still starts from it,
+because a missing author is not a changed package. Those workers start at `self-declared`, with a
+warning, until `compose::update` records the author. A worker whose organization is gone has no
+author either.
+
+The lock is a text file, so a hand edit can write any author. That edit has the same power as an
+edit of `fx.trust.authors`: review both in the same way. A worker that replaces its SDK can also
+send any ceiling to the engine.
 
 ## How iii compose build prepares packages
 
@@ -550,7 +577,8 @@ Only the kind is compared, not the command's text. The log line names the change
 - `compose::add` and `compose::up` report the build as a progress step of the container
   (`building`). Their operation finishes after the run started or failed.
 - A failed build fails the container with `BUILD_FAILED`, carrying `{ code, message }` as
-  [`scripts.build`](../using-iii/compose#scriptsbuild) defines them. Nothing is rolled back, as for any failed start.
+  [`scripts.build`](../using-iii/compose#scriptsbuild) defines them. Nothing is rolled back, as for
+  any failed start.
 
 ### Rebuilds
 
@@ -570,8 +598,8 @@ build while the new one builds, so the restart that follows only runs the new bu
 - **A retried add or update** finishes what an earlier one left: it rebuilds a container still on
   the build of its old package, and restarts one it rebuilt but did not restart.
 - **An explicit build**, from `compose::build`, does not make a later add, or a retried add or
-  update, restart its container: that restart is yours. An update that changes a
-  package still restarts the whole project, this container included.
+  update, restart its container: that restart is yours. An update that changes a package still
+  restarts the whole project, this container included.
 - **A cancel** of the add or update (`compose::cancel`) builds nothing more and restarts nothing. It
   fails with `OPERATION_CANCELLED` and, when it already rebuilt some, the message lists them
   (`rebuilt and not yet restarted: <container>`). Retry the add or update to restart them.
@@ -600,8 +628,7 @@ container then runs on its current build. A change of `source` is a package upda
 - **Data.** The VM's data disk is persistent and independent of the build. It keeps whatever the
   worker writes (its home, databases, caches, and the files it writes in `/workspace`) across
   restarts, rebuilds, and a `compose::remove` without `prune`. Only `compose::remove prune=true`
-  resets it. It stays adapter-owned under
-  `~/.iii/sandbox/workers/<vm_id>/`.
+  resets it. It stays adapter-owned under `~/.iii/sandbox/workers/<vm_id>/`.
 - **Root filesystem.** The guest's root is the build image, read-only, with the data disk on top. A
   file the worker modified inside a directory the build also writes, for example under
   `node_modules`, keeps the worker's copy after a rebuild. `compose::remove prune=true` clears it.
@@ -620,16 +647,23 @@ container then runs on its current build. A change of `source` is a package upda
     vendored source there.
 - **Boot cleanup.** A boot never deletes what the build installed or what the worker wrote in
   `/workspace`. Each copy records what it extracted in a manifest on the data disk, outside
-  `/workspace`, and the next boot removes only the entries the host no longer has. The cleanup
-  never removes through a symlink, never touches a name the copy leaves out (a run keeps the
-  build's `vendor/` until the next build), and skips names with a newline or a backslash. A disk
-  that an older adapter wrote has no manifest: its first boot skips the cleanup and logs it.
+  `/workspace`, and the next boot removes only the entries the host no longer has. The cleanup never
+  removes through a symlink, never touches a name the copy leaves out (a run keeps the build's
+  `vendor/` until the next build), and skips names with a newline or a backslash. A disk that an
+  older adapter wrote has no manifest: its first boot skips the cleanup and logs it.
+- **Client libraries.** A project's `worker-clients/` folder, when it exists, is in every VM, the
+  build VM included, at the place that the worker's relative path to it gives from `/workspace`: a
+  worker reaches it with the same relative path on the host and in the VM. For a worker in a folder
+  of its own, it is a read-only mount, the one host folder a guest sees besides its own code, and it
+  needs an adapter that advertises `worker.mounts`. For a worker in the compose folder itself
+  (`path://.`), it is in the copy of the folder, at `/workspace/worker-clients`, with no mount. See
+  [The library in a VM](../reference/vm-workers#the-library-in-a-vm).
 - **Dependencies.** They come from the build. To add one, edit `package.json`, run
   `iii call compose::build worker=<container>`, and restart the container.
 - **Environment.** The guest gets the container's `environment` and `env_file` variables and the
   reserved `III_*` variables, except `III_CALL_DEFAULTS` and the build and package variables of
-  [The worker environment](../using-iii/compose#the-worker-environment). It never gets the host's environment. The
-  build VM gets the same set.
+  [The worker environment](../using-iii/compose#the-worker-environment). It never gets the host's
+  environment. The build VM gets the same set.
 
 ### How `compose::build` runs
 
@@ -649,9 +683,9 @@ Compose first stops a build of that container that is still running, from `compo
 first build. Until the remove ends, a start or rebuild of that container gives up. Removing a
 container also deletes its `.iii/build/<container>/` and `.iii/workers/<container>/` directories.
 For a VM worker, Compose has the sandbox adapter destroy the VM's runtime state and keep its data:
-the data disk. The log says where the data stayed. Add
-`prune=true` to delete the data too. Keeping the data needs an adapter with `worker.prune`; with an
-older one, Compose leaves the VM's state where it is and says so.
+the data disk. The log says where the data stayed. Add `prune=true` to delete the data too. Keeping
+the data needs an adapter with `worker.prune`; with an older one, Compose leaves the VM's state
+where it is and says so.
 
 The kept data belongs to the container key. A container added again under the same key, with any
 package, boots on that data disk, and files the old worker wrote where the new build also writes
@@ -665,8 +699,7 @@ adapter's reported paths, not the client's HOME; the adapter may be on another h
 ### Restarting the sandbox adapter
 
 A VM worker ends with the adapter that hosts it, so restarting the adapter restarts its VM workers
-too.
-`compose::restart worker=sandbox-libkrun` restarts the adapter and then each VM worker it was
+too. `compose::restart worker=sandbox-libkrun` restarts the adapter and then each VM worker it was
 running, dependencies first, without spending any of their `restart` attempts. The response names
 those workers in `affected_workers`. A `required` VM worker that does not come back fails the
 operation. Otherwise, one that does not come back is listed in `not_required_failures`. If the
@@ -678,9 +711,9 @@ under the adapter does not come back.
 ## How iii ps and iii kill find processes
 
 `iii ps` lists every iii process the current user runs: engines with the ports they listen on,
-Compose daemons, and workers with the project each belongs to. Compose marks each worker through
-its environment (`III_COMPOSE_FILE`, `III_WORKER_NAME`, `III_URL`), which identifies it whichever
-SDK version it was built with. Engines and SDK workers started outside Compose write a marker file,
+Compose daemons, and workers with the project each belongs to. Compose marks each worker through its
+environment (`III_COMPOSE_FILE`, `III_WORKER_NAME`, `III_URL`), which identifies it whichever SDK
+version it was built with. Engines and SDK workers started outside Compose write a marker file,
 `~/.iii/run/<kind>-<pid>.json`, while they run. `iii ps` deletes markers whose process is gone.
 
 `iii kill` sends Compose daemons `SIGTERM` first, so each one stops its project in reverse

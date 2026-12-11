@@ -22,6 +22,12 @@ client is returned anyway; it keeps retrying in the background and
 flushes registrations once connected. Use
 ``add_connection_state_listener`` to observe the actual transition.
 
+iii compose sets ``III_FX`` for each worker that it starts. This call reads
+it once and the worker sends it to the engine as its ``fx``. It raises
+``ValueError`` when ``III_FX`` is set and is not a JSON object with only a
+``ceiling`` that is one of ``unknown``, ``self-declared``, ``declared``,
+``confirmed``.
+
 **Signature**
 
 ```python
@@ -1091,7 +1097,9 @@ Gracefully shut down the client, releasing all resources.
 Cancels any pending reconnection attempts, rejects all in-flight
 invocations with an error, closes the WebSocket connection, and
 stops the background event-loop thread.  After this call the
-instance must not be reused.
+instance must not be reused. The client leaves the clients of the
+process: out of a handler, ``current_client()`` no longer gives it. A
+handler of it that still runs (or work that has its context) keeps it.
 
 **Signature**
 
@@ -1117,7 +1125,9 @@ Gracefully shut down the client, releasing all resources.
 Cancels any pending reconnection attempts, rejects all in-flight
 invocations with an error, closes the WebSocket connection, and
 stops the background event-loop thread.  After this call the
-instance must not be reused.
+instance must not be reused. The client leaves the clients of the
+process: out of a handler, ``current_client()`` no longer gives it. A
+handler of it that still runs (or work that has its context) keeps it.
 
 **Signature**
 

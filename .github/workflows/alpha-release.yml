@@ -246,12 +246,24 @@ jobs:
     secrets:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
+  macros-rust:
+    name: SDK Macros Rust (cargo)
+    needs: [prepare]
+    if: ${{ !failure() && !cancelled() }}
+    uses: ./.github/workflows/_rust-cargo.yml
+    with:
+      package_path: sdk/packages/rust/macros
+      ref: ${{ needs.prepare.outputs.tag }}
+      dry_run: ${{ needs.prepare.outputs.dry_run == 'true' }}
+    secrets:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
   sdk-rust:
     name: SDK Rust (cargo)
-    # iii-sdk depends on iii-helpers and iii-filter; cargo publish resolves
-    # them from crates.io, so they must be published first. Waiting for
-    # iii-observability as well keeps one order for the Rust crates.
-    needs: [prepare, helpers-rust, observability-rust, filter-rust]
+    # iii-sdk depends on iii-helpers, iii-filter and iii-sdk-macros; cargo
+    # publish resolves them from crates.io, so they must be published first.
+    # Waiting for iii-observability as well keeps one order for the Rust crates.
+    needs: [prepare, helpers-rust, observability-rust, filter-rust, macros-rust]
     if: ${{ !failure() && !cancelled() }}
     uses: ./.github/workflows/_rust-cargo.yml
     with:

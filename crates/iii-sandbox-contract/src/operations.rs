@@ -1,10 +1,11 @@
 // Copyright Motia LLC and/or licensed to Motia LLC under one or more
 // contributor license agreements. Licensed under the Elastic License 2.0.
 
-//! The sixteen ephemeral operations (the router's public `sandbox::*` ids, each also an
+//! The eighteen ephemeral operations (the router's public `sandbox::*` ids, each also an
 //! adapter function), the adapter id helpers and the worker-VM function suffixes.
 
 use crate::ephemeral::*;
+use crate::network::*;
 use schemars::JsonSchema;
 use serde_json::Value;
 
@@ -75,7 +76,7 @@ macro_rules! op {
     };
 }
 
-/// The 16 ephemeral operations in the daemon's registration order.
+/// The 18 ephemeral operations in the daemon's registration order.
 pub const OPERATIONS: &[Operation] = &[
     op!(
         "create",
@@ -85,7 +86,9 @@ pub const OPERATIONS: &[Operation] = &[
          (`\"python\"`, `\"node\"`) or a key from \
          the adapter's `custom_images` config; \
          OCI refs are NOT accepted unless they match a catalog key. \
-         `env` accepts both `Vec<\"K=V\">` and `{ K: V }` map shapes."
+         `env` accepts both `Vec<\"K=V\">` and `{ K: V }` map shapes. \
+         `boundary` picks one of the `boundaries` of `adapter::info` (`\"vm\"`, `\"jail\"`); \
+         the adapter's default when omitted."
     ),
     op!(
         "exec",
@@ -197,6 +200,28 @@ pub const OPERATIONS: &[Operation] = &[
          under 1 MiB, the response also carries an inline `body` string so callers \
          can short-circuit the subscription. Example: { sandbox_id: \"...\", path: \"/home/app/index.js\" }"
     ),
+    op!(
+        "network::set",
+        NetworkSetRequest,
+        NetworkSetResponse,
+        "Set the policy of a sandbox's outbound network: `allow` lets everything through; \
+         `observe` refuses every connection except `open_ports` of the host, and answers an A \
+         query with an address no real host has and any other DNS query with an empty answer. \
+         `forwards` send a TCP destination to a \
+         port of the host. From the first call on, the adapter records what the guest tries \
+         to reach; read it with sandbox::network::events. Needs the adapter feature \
+         `network.policy` (contract 1.5). Example: { sandbox_id: \"...\", policy: { mode: \
+         \"observe\", open_ports: [49134] } }"
+    ),
+    op!(
+        "network::events",
+        NetworkEventsRequest,
+        NetworkEventsResponse,
+        "Read what a sandbox's guest tried to reach since the first sandbox::network::set: \
+         each DNS query, TCP connection and UDP flow, with the name, the port and what the \
+         network did. Pass the `next` of the previous reply as `after` to read only newer \
+         events. Example: { sandbox_id: \"...\", after: 0 }"
+    ),
 ];
 
 #[cfg(test)]
@@ -225,7 +250,9 @@ mod tests {
                 "fs::grep",
                 "fs::sed",
                 "fs::write",
-                "fs::read"
+                "fs::read",
+                "network::set",
+                "network::events"
             ]
         );
         assert_eq!(

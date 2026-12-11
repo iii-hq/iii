@@ -1506,6 +1506,10 @@ fn handler_output<R: serde::Serialize + 'static>(output: R) -> Result<Value, Err
 /// Helper trait used internally to convert a sync function into a
 /// [`RemoteFunctionHandlerWithMetadata`].
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a sync handler of `RegisterFunction::new`",
+    note = "a handler takes the request `T: Deserialize + JsonSchema`, and the metadata `Option<Value>` as an optional second argument, and returns `Result<R, iii_sdk::Error>` with `R: Serialize + JsonSchema`"
+)]
 pub trait IntoSyncHandler<Marker>: Send + Sync + 'static {
     fn into_handler(self) -> RemoteFunctionHandlerWithMetadata;
     fn request_format() -> Option<Value> {
@@ -1582,6 +1586,10 @@ where
 /// Helper trait used internally to convert an async function into a
 /// [`RemoteFunctionHandlerWithMetadata`].
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an async handler of `RegisterFunction::new_async`",
+    note = "a handler takes the request `T: Deserialize + JsonSchema`, and the metadata `Option<Value>` as an optional second argument, and returns a `Send + 'static` future of `Result<R, iii_sdk::Error>` with `R: Serialize + JsonSchema`"
+)]
 pub trait IntoAsyncHandler<Marker>: Send + Sync + 'static {
     fn into_handler(self) -> RemoteFunctionHandlerWithMetadata;
     fn request_format() -> Option<Value> {
@@ -1733,9 +1741,20 @@ fn empty_message() -> RegisterFunctionMessage {
 /// handler returns the event it is called with. What the worker does when
 /// the function is observed is set with hooks: see [`hooks`](crate::hooks).
 pub struct RegisterFunction {
+    /// The options: its schemas are the ones set with the builder.
     message: RegisterFunctionMessage,
+    /// The schemas derived from the handler's types, apart from the options:
+    /// a `null` option leaves them in place.
+    derived: DerivedSchemas,
     handler: Option<RemoteFunctionHandlerWithMetadata>,
     local_dispatch: bool,
+}
+
+/// The request and response schemas of a handler's types.
+#[derive(Default)]
+struct DerivedSchemas {
+    request: Option<Value>,
+    response: Option<Value>,
 }
 
 /// The parts of a [`RegisterFunction`].
@@ -1754,11 +1773,12 @@ impl RegisterFunction {
     where
         F: IntoSyncHandler<M>,
     {
-        let mut message = empty_message();
-        message.request_format = F::request_format();
-        message.response_format = F::response_format();
         Self {
-            message,
+            message: empty_message(),
+            derived: DerivedSchemas {
+                request: F::request_format(),
+                response: F::response_format(),
+            },
             handler: Some(f.into_handler()),
             local_dispatch: true,
         }
@@ -1772,11 +1792,12 @@ impl RegisterFunction {
     where
         F: IntoAsyncHandler<M>,
     {
-        let mut message = empty_message();
-        message.request_format = F::request_format();
-        message.response_format = F::response_format();
         Self {
-            message,
+            message: empty_message(),
+            derived: DerivedSchemas {
+                request: F::request_format(),
+                response: F::response_format(),
+            },
             handler: Some(f.into_handler()),
             local_dispatch: true,
         }
@@ -1792,6 +1813,7 @@ impl RegisterFunction {
         message.invocation = Some(config);
         Self {
             message,
+            derived: DerivedSchemas::default(),
             handler: None,
             local_dispatch: true,
         }
@@ -1810,12 +1832,16 @@ impl RegisterFunction {
     }
 
     /// Set the request format schema. Overrides any auto-extracted schema.
+    /// `null` clears only this option: the schema then comes from the
+    /// handler's types, else from the function's `interface.json` entry.
     pub fn request_format(mut self, schema: Value) -> Self {
         self.message.request_format = Some(schema);
         self
     }
 
     /// Set the response format schema. Overrides any auto-extracted schema.
+    /// `null` clears only this option: the schema then comes from the
+    /// handler's types, else from the function's `interface.json` entry.
     pub fn response_format(mut self, schema: Value) -> Self {
         self.message.response_format = Some(schema);
         self
@@ -1876,11 +1902,26 @@ impl RegisterFunction {
         self
     }
 
+    /// The registration, with its schemas: the options first, then the
+    /// handler's types. A `null` option counts as no option.
     pub(crate) fn into_parts(self) -> RegistrationParts {
+        let Self {
+            mut message,
+            derived,
+            handler,
+            local_dispatch,
+        } = self;
+        let first = |option: Option<Value>, derived: Option<Value>| {
+            option
+                .filter(|s| !s.is_null())
+                .or(derived.filter(|s| !s.is_null()))
+        };
+        message.request_format = first(message.request_format.take(), derived.request);
+        message.response_format = first(message.response_format.take(), derived.response);
         RegistrationParts {
-            message: self.message,
-            handler: self.handler,
-            local_dispatch: self.local_dispatch,
+            message,
+            handler,
+            local_dispatch,
         }
     }
 }
@@ -1932,6 +1973,11 @@ pub(crate) struct IIIInner {
     /// Observer hooks, by function id and for every function.
     pub(crate) hooks: HookStore,
     worker_metadata: Mutex<Option<WorkerMetadata>>,
+    /// iii fx: the `interface.json` of the worker, read once at the start.
+    interface: crate::interface::Interface,
+    /// iii fx: the `fx` of `engine::workers::register`, from `III_FX`, read
+    /// once at the start. `None`: no `fx` key.
+    fx: Option<Value>,
     connection_state: Mutex<IIIConnectionState>,
     /// Set when the engine rejects registration (fatal, no reconnect).
     fatal_error: Mutex<Option<Error>>,
@@ -1991,12 +2037,17 @@ pub struct IIIClient {
     pub(crate) inner: Arc<IIIInner>,
 }
 
-/// Every client made in this process, for a received stream to bind to when
-/// it is the only one alive.
+/// The clients of this process: each one made and not shut down (or
+/// dropped). A received stream binds to the only one alive, and
+/// [`current_client`](crate::current_client) gives the only one.
 static LIVE_CLIENTS: Mutex<Vec<std::sync::Weak<IIIInner>>> = Mutex::new(Vec::new());
 
 impl IIIClient {
     /// Create a new III with default worker metadata (auto-detected runtime, os, hostname)
+    ///
+    /// # Panics
+    ///
+    /// When `III_FX` is bad, as [`register_worker`](crate::register_worker).
     pub fn new(address: &str) -> Self {
         Self::with_metadata(address, WorkerMetadata::default())
     }
@@ -2005,6 +2056,10 @@ impl IIIClient {
     ///
     /// Non-empty managed identity environment variables override matching
     /// metadata fields so an orchestrator can assign the worker identity.
+    ///
+    /// # Panics
+    ///
+    /// When `III_FX` is bad, as [`register_worker`](crate::register_worker).
     pub fn with_metadata(address: &str, metadata: WorkerMetadata) -> Self {
         Self::with_identity(address, metadata, WorkerIdentityMode::Managed)
     }
@@ -2012,8 +2067,24 @@ impl IIIClient {
     /// Create a client with explicit control over managed environment identity.
     pub(crate) fn with_identity(
         address: &str,
+        metadata: WorkerMetadata,
+        identity_mode: WorkerIdentityMode,
+    ) -> Self {
+        // iii fx: a bad `III_FX` panics here, before anything starts.
+        let fx = crate::fx_env::from_env();
+        let (interface, warning) = crate::interface::Interface::from_env();
+        if let Some(warning) = warning {
+            tracing::warn!("{warning}");
+        }
+        Self::with_interface(address, metadata, identity_mode, interface, fx)
+    }
+
+    fn with_interface(
+        address: &str,
         mut metadata: WorkerMetadata,
         identity_mode: WorkerIdentityMode,
+        interface: crate::interface::Interface,
+        fx: Option<Value>,
     ) -> Self {
         if identity_mode == WorkerIdentityMode::Managed {
             apply_managed_identity_from_env(&mut metadata);
@@ -2057,6 +2128,8 @@ impl IIIClient {
             hook_timeout_ms: AtomicU64::new(crate::observable::HOOK_TIMEOUT.as_millis() as u64),
             held_frames: Mutex::new(Vec::new()),
             marker: Mutex::new(None),
+            interface,
+            fx,
         };
         let inner = Arc::new(inner);
         {
@@ -2069,6 +2142,24 @@ impl IIIClient {
 
     pub(crate) fn from_inner(inner: Arc<IIIInner>) -> Self {
         Self { inner }
+    }
+
+    /// The clients of this process, in the order they were made.
+    pub(crate) fn of_process() -> Vec<IIIClient> {
+        let mut live = LIVE_CLIENTS.lock_or_recover();
+        live.retain(|client| client.strong_count() > 0);
+        live.iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(IIIClient::from_inner)
+            .collect()
+    }
+
+    /// Takes this client out of the clients of the process.
+    fn leave_process(&self) {
+        let me = Arc::downgrade(&self.inner);
+        LIVE_CLIENTS
+            .lock_or_recover()
+            .retain(|client| client.strong_count() > 0 && !client.ptr_eq(&me));
     }
 
     /// The only client alive in this process (not shut down), if there is
@@ -2393,7 +2484,10 @@ impl IIIClient {
     ///
     /// This stops the connection loop, sends a shutdown signal, and joins
     /// the background connection thread. OpenTelemetry is flushed inside the
-    /// connection thread before it exits.
+    /// connection thread before it exits. The client leaves the clients of
+    /// the process: out of a handler, [`current_client`](crate::current_client)
+    /// no longer gives it. A handler of it that still runs (or a task it
+    /// spawned with [`scope`](crate::scope)) keeps it.
     ///
     /// # Examples
     /// ```rust,no_run
@@ -2402,6 +2496,7 @@ impl IIIClient {
     /// worker.shutdown();
     /// ```
     pub fn shutdown(&self) {
+        self.leave_process();
         self.inner.running.store(false, Ordering::SeqCst);
         // reports still buffered will never go out: counted as INACTIVE
         self.inner.reporter.close();
@@ -2418,7 +2513,8 @@ impl IIIClient {
     /// Shutdown the III client.
     ///
     /// This stops the connection loop and sends a shutdown signal, but it
-    /// does not join `connection_thread`.
+    /// does not join `connection_thread`. The client leaves the clients of
+    /// the process, as with [`shutdown`](Self::shutdown).
     ///
     /// This method returns without waiting for `run_connection()` to finish,
     /// making it safe to call from an async context without stalling the
@@ -2436,6 +2532,7 @@ impl IIIClient {
     /// # }
     /// ```
     pub async fn shutdown_async(&self) {
+        self.leave_process();
         self.inner.running.store(false, Ordering::SeqCst);
         // reports still buffered will never go out: counted as INACTIVE
         self.inner.reporter.close();
@@ -2460,13 +2557,30 @@ impl IIIClient {
 
     fn register_function_parts(&self, parts: RegistrationParts) -> FunctionRef {
         let RegistrationParts {
-            message,
+            mut message,
             handler,
             local_dispatch,
         } = parts;
         let id = message.id.clone();
         if id.trim().is_empty() {
             panic!("id is required");
+        }
+        // iii fx: the function's entry of `interface.json`. The file is the
+        // only source; a reconnect sends this same message again.
+        let (effects, warning) = self.inner.interface.effects(&id);
+        if let Some(warning) = warning {
+            tracing::warn!("{warning}");
+        }
+        message.effects = effects;
+        // The schemas: the options, then the handler's types (both merged in
+        // `into_parts`), then the entry of `interface.json`. A `null` left
+        // here means neither the options nor the types gave a schema.
+        message.request_format = message.request_format.take().filter(|s| !s.is_null());
+        message.response_format = message.response_format.take().filter(|s| !s.is_null());
+        if message.request_format.is_none() || message.response_format.is_none() {
+            let (request, response) = self.inner.interface.schemas(&id);
+            message.request_format = message.request_format.take().or(request);
+            message.response_format = message.response_format.take().or(response);
         }
         let new_entry = |deliver: Option<Arc<dyn ErasedDeliverHook>>, matching: Option<Match>| {
             Arc::new(FunctionEntry::new(
@@ -3095,7 +3209,11 @@ impl IIIClient {
     }
 
     /// Built from the same snapshot as the upgrade header, never queued across sockets.
-    fn worker_announcement(mut metadata: WorkerMetadata) -> Result<PreparedEnvelope, Error> {
+    /// `fx` is the ceiling from `III_FX`, beside `isolation`.
+    fn worker_announcement(
+        mut metadata: WorkerMetadata,
+        fx: Option<&Value>,
+    ) -> Result<PreparedEnvelope, Error> {
         let fw = metadata
             .telemetry
             .as_ref()
@@ -3110,6 +3228,9 @@ impl IIIClient {
         // observe messages only to a connection that declared them.
         if let Value::Object(map) = &mut value {
             map.insert("features".to_string(), serde_json::json!(SDK_FEATURES));
+            if let Some(fx) = fx {
+                map.insert("fx".to_string(), fx.clone());
+            }
         }
         Self::prepare_envelope(&Message::InvokeFunction {
             invocation_id: None,
@@ -3345,7 +3466,8 @@ impl IIIClient {
 
                     // Reattach retires the previous socket first. Announce the new
                     // socket's identity before sending any application frames.
-                    let announce = match Self::worker_announcement(metadata) {
+                    let announce = match Self::worker_announcement(metadata, self.inner.fx.as_ref())
+                    {
                         Ok(frame) => self.send_ws(&mut ws_tx, &frame).await,
                         Err(error) => Err(error),
                     };
@@ -5236,6 +5358,130 @@ mod tests {
         assert!(stored.handler.is_some());
     }
 
+    /// iii fx: each registration takes its function's entry of
+    /// `interface.json`, and keeps it in the message that a reconnect sends.
+    #[tokio::test]
+    async fn a_registration_takes_its_entry_of_interface_json() {
+        let dir = std::env::temp_dir().join(format!("iii-fx-client-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("interface.json");
+        std::fs::write(
+            &file,
+            r#"{"functions": [{"id": "notes::save", "grade": "confirmed", "laws": ["idempotent"],
+                "effects": [{"kind": "write", "name": "notes:Notes"}]}]}"#,
+        )
+        .unwrap();
+        let (interface, warning) =
+            crate::interface::Interface::load(&crate::interface::Located::Named(file));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(warning.is_none());
+
+        let iii = IIIClient::with_interface(
+            "ws://127.0.0.1:0",
+            WorkerMetadata::default(),
+            WorkerIdentityMode::Explicit,
+            interface,
+            None,
+        );
+        let handler = || RegisterFunction::new_async(|input: Value| async move { Ok(input) });
+        iii.register_function("notes::save", handler());
+        iii.register_function("notes::other", handler());
+
+        let funcs = iii.inner.functions.lock().unwrap();
+        assert_eq!(
+            funcs["notes::save"].message.effects,
+            Some(json!({
+                "list": [{ "kind": "write", "name": "notes:Notes" }],
+                "grade": "confirmed",
+                "laws": ["idempotent"]
+            }))
+        );
+        assert_eq!(funcs["notes::other"].message.effects, None);
+        drop(funcs);
+        // A reconnect sends the messages kept in memory: the same list.
+        let replay: Vec<Value> = iii
+            .collect_registrations()
+            .iter()
+            .map(|envelope| serde_json::from_str(envelope.payload.as_str()).unwrap())
+            .collect();
+        let saved = replay.iter().find(|m| m["id"] == "notes::save").unwrap();
+        assert_eq!(saved["effects"]["list"][0]["name"], "notes:Notes");
+        let other = replay.iter().find(|m| m["id"] == "notes::other").unwrap();
+        assert!(other.get("effects").is_none());
+    }
+
+    /// iii fx: the schemas of a registration come from its options, then its
+    /// handler's types, then its entry of `interface.json`. `null` is none.
+    #[tokio::test]
+    async fn a_registration_takes_the_schemas_of_interface_json_last() {
+        let dir = std::env::temp_dir().join(format!("iii-fx-schemas-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("interface.json");
+        let entry = |id: &str, request: Value| {
+            json!({ "id": id, "grade": "unknown", "laws": null, "effects": null,
+                    "request": request, "response": { "title": "FileResponse" } })
+        };
+        let request = json!({ "title": "FileRequest" });
+        let functions = json!({ "functions": [
+            entry("s::bare", request.clone()),
+            entry("s::typed", request.clone()),
+            entry("s::options", request.clone()),
+            entry("s::null", Value::Null),
+        ] });
+        std::fs::write(&file, functions.to_string()).unwrap();
+        let (interface, warning) =
+            crate::interface::Interface::load(&crate::interface::Located::Named(file));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(warning.is_none());
+        let iii = IIIClient::with_interface(
+            "ws://127.0.0.1:0",
+            WorkerMetadata::default(),
+            WorkerIdentityMode::Explicit,
+            interface,
+            None,
+        );
+
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct In {}
+        #[derive(serde::Serialize, schemars::JsonSchema)]
+        struct Out {}
+        async fn typed(_: In) -> Result<Out, Error> {
+            Ok(Out {})
+        }
+        // A registration with no handler derives no schema.
+        let bare = |id: &str| RegisterFunctionMessage::with_id(id.to_string());
+        iii.register_function_inner(bare("s::bare"), None);
+        iii.register_function("s::typed", RegisterFunction::new_async(typed));
+        let mut options = bare("s::options");
+        options.request_format = Some(json!({ "title": "Options" }));
+        options.response_format = Some(Value::Null);
+        iii.register_function_inner(options, None);
+        iii.register_function_inner(bare("s::null"), None);
+        iii.register_function_inner(bare("s::absent"), None);
+
+        let funcs = iii.inner.functions.lock().unwrap();
+        let schemas = |id: &str| {
+            let message = &funcs[id].message;
+            let title = |schema: &Option<Value>| schema.as_ref().map(|s| s["title"].clone());
+            (
+                title(&message.request_format),
+                title(&message.response_format),
+            )
+        };
+        let file_response = Some(json!("FileResponse"));
+        assert_eq!(
+            schemas("s::bare"),
+            (Some(json!("FileRequest")), file_response.clone())
+        );
+        assert_eq!(schemas("s::typed"), (Some(json!("In")), Some(json!("Out"))));
+        assert_eq!(
+            schemas("s::options"),
+            (Some(json!("Options")), file_response.clone())
+        );
+        assert_eq!(schemas("s::null"), (None, file_response));
+        assert_eq!(schemas("s::absent"), (None, None));
+    }
+
     #[tokio::test]
     async fn register_function_metadata_builder_is_optional() {
         let clean = RegisterFunction::new_async(|input: Value| async move { Ok(input) });
@@ -5293,7 +5539,7 @@ mod tests {
             })
         }
 
-        let reg = RegisterFunction::new_async(greet);
+        let reg = RegisterFunction::new_async(greet).into_parts();
         assert!(reg.message.request_format.is_some());
         assert!(reg.message.response_format.is_some());
         assert_eq!(reg.message.request_format.as_ref().unwrap()["title"], "In");
@@ -5314,8 +5560,36 @@ mod tests {
         }
 
         let custom = json!({"custom": true});
-        let reg = RegisterFunction::new_async(handler).request_format(custom.clone());
+        let reg = RegisterFunction::new_async(handler)
+            .request_format(custom.clone())
+            .into_parts();
         assert_eq!(reg.message.request_format.as_ref().unwrap(), &custom);
+    }
+
+    /// A `null` option sets no schema: the handler's types still give theirs.
+    #[tokio::test]
+    async fn a_null_schema_option_keeps_the_handler_schema() {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct In {}
+        #[derive(serde::Serialize, schemars::JsonSchema)]
+        struct Out {}
+        async fn typed(_: In) -> Result<Out, Error> {
+            Ok(Out {})
+        }
+
+        let reg = RegisterFunction::new_async(typed)
+            .request_format(Value::Null)
+            .response_format(Value::Null)
+            .into_parts();
+        assert_eq!(reg.message.request_format.unwrap()["title"], "In");
+        assert_eq!(reg.message.response_format.unwrap()["title"], "Out");
+
+        // A schema set, then `null`: the handler's again.
+        let reg = RegisterFunction::new(|_: In| Ok(Out {}))
+            .request_format(json!({ "title": "Options" }))
+            .request_format(Value::Null)
+            .into_parts();
+        assert_eq!(reg.message.request_format.unwrap()["title"], "In");
     }
 
     #[tokio::test]

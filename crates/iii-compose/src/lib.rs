@@ -32,6 +32,7 @@ pub mod engine;
 pub mod engine_compat;
 pub mod engine_update;
 pub mod error;
+pub mod fx;
 pub mod hooks;
 pub mod interpolate;
 pub mod lifecycle;
@@ -1116,6 +1117,8 @@ async fn serve_daemon(
     // remote mutation during initial --up would replace that block and interleave
     // two operations' cursor movement.
     remote::register_mutations(&daemon);
+    fx::register(&daemon);
+    fx::generate::register(&daemon);
 
     // Serve until asked to stop, or until the engine refuses this identity.
     //

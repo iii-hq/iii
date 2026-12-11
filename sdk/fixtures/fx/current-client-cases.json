@@ -1,0 +1,80 @@
+{
+  "description": "iii fx: which client `current_client` gives (Rust `current_client`, Node `currentClient`, Python `current_client`, Go `CurrentClient`). Each SDK runs every case in a process with no client, and runs `steps` in order. `make` makes a client named `client`, connected to a fake engine of its own. `shutdown` shuts that client down. `ask` calls current_client: out of a handler when `in_handler_of` is null, else in a handler that the named client runs for an invocation from its engine. `expect.client` names the client that it must give; `expect.error` is text that the message of the error must contain. At the end, the SDK shuts down each client of the case that is not shut down.",
+  "cases": [
+    {
+      "name": "no client: an error",
+      "steps": [{ "step": "ask", "in_handler_of": null, "expect": { "error": "this process has no iii client" } }]
+    },
+    {
+      "name": "one client, out of a handler: that client",
+      "steps": [
+        { "step": "make", "client": "a" },
+        { "step": "ask", "in_handler_of": null, "expect": { "client": "a" } }
+      ]
+    },
+    {
+      "name": "two clients, out of a handler: an error, the SDK does not pick one",
+      "steps": [
+        { "step": "make", "client": "a" },
+        { "step": "make", "client": "b" },
+        {
+          "step": "ask",
+          "in_handler_of": null,
+          "expect": { "error": "this process has 2 iii clients and no handler runs here: pass the client to the call" }
+        }
+      ]
+    },
+    {
+      "name": "three clients, out of a handler: the error counts them",
+      "steps": [
+        { "step": "make", "client": "a" },
+        { "step": "make", "client": "b" },
+        { "step": "make", "client": "c" },
+        {
+          "step": "ask",
+          "in_handler_of": null,
+          "expect": { "error": "this process has 3 iii clients and no handler runs here: pass the client to the call" }
+        }
+      ]
+    },
+    {
+      "name": "in a handler: the client that runs it",
+      "steps": [{ "step": "make", "client": "a" }, { "step": "ask", "in_handler_of": "a", "expect": { "client": "a" } }]
+    },
+    {
+      "name": "in a handler, with two clients in the process: the client that runs it",
+      "steps": [
+        { "step": "make", "client": "a" },
+        { "step": "make", "client": "b" },
+        { "step": "ask", "in_handler_of": "a", "expect": { "client": "a" } },
+        { "step": "ask", "in_handler_of": "b", "expect": { "client": "b" } }
+      ]
+    },
+    {
+      "name": "a client leaves the process at its shutdown",
+      "steps": [
+        { "step": "make", "client": "a" },
+        { "step": "make", "client": "b" },
+        { "step": "shutdown", "client": "b" },
+        { "step": "ask", "in_handler_of": null, "expect": { "client": "a" } }
+      ]
+    },
+    {
+      "name": "after the shutdown of the only client: no client",
+      "steps": [
+        { "step": "make", "client": "a" },
+        { "step": "shutdown", "client": "a" },
+        { "step": "ask", "in_handler_of": null, "expect": { "error": "this process has no iii client" } }
+      ]
+    },
+    {
+      "name": "a client made after a shutdown is the only one",
+      "steps": [
+        { "step": "make", "client": "a" },
+        { "step": "shutdown", "client": "a" },
+        { "step": "make", "client": "b" },
+        { "step": "ask", "in_handler_of": null, "expect": { "client": "b" } }
+      ]
+    }
+  ]
+}

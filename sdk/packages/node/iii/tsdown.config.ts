@@ -11,6 +11,7 @@ export default defineConfig({
     './src/internal.ts',
     './src/engine.ts',
     './src/protocol.ts',
+    './src/fx.ts',
   ],
   format: ['esm', 'cjs'],
   dts: true,

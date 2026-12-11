@@ -965,6 +965,8 @@ fn compose_remove_keeps_the_data_disk_unless_prune() {
 /// variable, since `--ignored` runs them too.
 const FAKE_ADAPTER: &str = "FAKE_ADAPTER";
 const FAKE_GUEST: &str = "FAKE_GUEST";
+/// Set beside [`FAKE_ADAPTER`]: the fake adapter also announces `worker.mounts`.
+const FAKE_ADAPTER_MOUNTS: &str = "FAKE_ADAPTER_MOUNTS";
 /// In the fake adapter's working directory: one JSON object per call it answered.
 const FAKE_ADAPTER_CALLS: &str = "calls.jsonl";
 /// The image id the fake adapter's builds report.
@@ -1023,8 +1025,8 @@ fn fake_adapter() {
 
     use iii_sandbox_contract::{
         AdapterInfo, ContractVersion, FEATURE_BINARY, FEATURE_BUILD, FEATURE_LEASE,
-        FEATURE_LOGS_FROM_END, FEATURE_PRUNE, FEATURE_SCOPED_AUTH, SandboxErrorCode,
-        scoped_auth_matches,
+        FEATURE_LOGS_FROM_END, FEATURE_MOUNTS, FEATURE_PRUNE, FEATURE_SCOPED_AUTH,
+        SandboxErrorCode, scoped_auth_matches,
     };
     use iii_sdk::RegisterFunction;
 
@@ -1143,24 +1145,29 @@ fn fake_adapter() {
             ),
         );
     }
+    let mut features = [
+        FEATURE_SCOPED_AUTH,
+        FEATURE_LEASE,
+        FEATURE_LOGS_FROM_END,
+        FEATURE_BUILD,
+        FEATURE_BINARY,
+        FEATURE_PRUNE,
+    ]
+    .map(str::to_string)
+    .to_vec();
+    if std::env::var_os(FAKE_ADAPTER_MOUNTS).is_some() {
+        features.push(FEATURE_MOUNTS.to_string());
+    }
     iii.register_function(
         "sandbox-libkrun::adapter::info",
         RegisterFunction::new(
-            |_: Value, _: Option<Value>| -> Result<Value, iii_sdk::Error> {
+            move |_: Value, _: Option<Value>| -> Result<Value, iii_sdk::Error> {
                 Ok(serde_json::to_value(AdapterInfo {
                     adapter: "sandbox-libkrun".into(),
                     adapter_version: "0.5.0".into(),
                     contract: ContractVersion::CURRENT,
-                    features: [
-                        FEATURE_SCOPED_AUTH,
-                        FEATURE_LEASE,
-                        FEATURE_LOGS_FROM_END,
-                        FEATURE_BUILD,
-                        FEATURE_BINARY,
-                        FEATURE_PRUNE,
-                    ]
-                    .map(str::to_string)
-                    .to_vec(),
+                    features: features.clone(),
+                    boundaries: None,
                 })?)
             },
         ),
@@ -1435,6 +1442,60 @@ fn a_path_worker_runs_its_own_vm_through_iii_sandbox_run() {
     assert_eq!(destroyed[0]["request"].get("prune"), None, "{destroyed:?}");
 
     project.shutdown();
+}
+
+/// A project with `worker-clients/` mounts it in its VM, read-only at `/worker-clients`. With an
+/// adapter that lacks `worker.mounts`, the container fails with a clear error instead of booting
+/// without the folder.
+#[test]
+#[serial_test::serial(sandbox_vm)]
+fn a_project_with_worker_clients_mounts_it_in_its_vms() {
+    for mounts in [true, false] {
+        let adapter_env = if mounts {
+            format!("{{{FAKE_ADAPTER}: '1', {FAKE_ADAPTER_MOUNTS}: '1'}}")
+        } else {
+            format!("{{{FAKE_ADAPTER}: '1'}}")
+        };
+        let mut project = Project::declaring(&format!(
+            "  sandbox-libkrun:\n    worker: path://./adapter\n    environment: {adapter_env}\n  app:\n    worker: path://./app\n    start_after: [sandbox-libkrun]\n    scripts: {{build: iii call sandbox::build, run: iii call sandbox::start}}\n",
+        ));
+        let root = project.dir.path().to_path_buf();
+        write_fake_adapter_and_guests(&root, &["app"]);
+        seed_builds(&root, &["app"]);
+        std::fs::create_dir_all(root.join("worker-clients/javascript")).unwrap();
+        project.start();
+        project.wait_ready("sandbox-libkrun", SHORT);
+
+        if mounts {
+            project.wait_ready("app", SHORT);
+            let started = fake_adapter_calls(&root, "worker::start");
+            let clients = std::fs::canonicalize(&root).unwrap().join("worker-clients");
+            assert_eq!(
+                started[0]["request"]["mounts"],
+                json!([{ "host_path": clients, "guest_path": "/worker-clients", "read_only": true }]),
+                "{started:?}"
+            );
+        } else {
+            wait_for(SHORT, "app to fail", || {
+                (project.state("app").as_deref() == Some("failed")).then_some(())
+            });
+            assert_eq!(
+                fake_adapter_calls(&root, "worker::start"),
+                Vec::<Value>::new()
+            );
+            let logs = iii_bin()
+                .current_dir(&root)
+                .env("HOME", project.home.path())
+                .args(["compose", "logs", "--namespace", NAMESPACE, "app"])
+                .output()
+                .unwrap();
+            let logs = String::from_utf8_lossy(&logs.stdout).into_owned()
+                + &String::from_utf8_lossy(&logs.stderr);
+            assert!(logs.contains("SANDBOX_MOUNTS_UNSUPPORTED"), "{logs}");
+            assert!(logs.contains("does not support worker.mounts"), "{logs}");
+        }
+        project.shutdown();
+    }
 }
 
 /// A 0.26 file: its first `up` writes the explicit VM mode, builds through `worker::build` with

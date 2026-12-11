@@ -484,6 +484,24 @@ impl Operation {
         });
     }
 
+    /// Lines that each subscriber gets, however far behind it is: a final report,
+    /// whose size the caller bounds. Ordinary output goes through [`Self::output`].
+    pub fn output_whole(&self, container: &str, lines: &[String]) {
+        let mut subscribers = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        subscribers.list.retain_mut(|subscriber| {
+            lines.iter().all(|line| {
+                subscriber.backlog.fetch_add(1, Ordering::AcqRel);
+                subscriber.send(Delivery::Output {
+                    container: container.to_string(),
+                    line: line.clone(),
+                })
+            })
+        });
+    }
+
     pub fn cancellation(&self) -> watch::Receiver<bool> {
         self.cancel.subscribe()
     }
@@ -986,6 +1004,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_whole_report_reaches_a_subscriber_that_fell_behind() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = OperationManager::new(&client).create(1).await;
+        let mut subscription = operation.subscribe();
+        for index in 0..OUTPUT_BACKLOG + 5 {
+            operation.output("web", &index.to_string());
+        }
+        operation.output_whole("web", &["a".to_string(), "summary".to_string()]);
+        operation.finish(OperationStatus::Succeeded, "done").await;
+
+        let mut out = Vec::new();
+        while let Some(delivery) = subscription.recv().await {
+            match delivery {
+                Delivery::Output { line, .. } => out.push(line),
+                Delivery::Omitted { lines } => out.push(format!("({lines} omitted)")),
+                Delivery::Event(_) => {}
+            }
+        }
+        assert_eq!(out.len(), OUTPUT_BACKLOG + 3);
+        assert_eq!(out[OUTPUT_BACKLOG..], ["(5 omitted)", "a", "summary"]);
+        client.shutdown_async().await;
+    }
+
+    #[tokio::test]
     async fn a_subscription_after_the_terminal_event_ends_at_once() {
         let client = IIIClient::new("ws://127.0.0.1:1/ws");
         let operation = OperationManager::new(&client).create(1).await;
@@ -1030,6 +1072,44 @@ mod tests {
         let next = Operation::new("compose:next-alias-warning".into(), 1, emitter);
         crate::registry::warn_alias("shell", "console", Some("shell"), Some(&next)).await;
         assert_eq!(next.snapshot().await.last_sequence, 1);
+    }
+
+    /// iii fx: a package of the default registry whose lock entry records no author is warned
+    /// about once, with what records it; one with an author is not.
+    #[tokio::test]
+    async fn a_package_without_an_author_is_warned_about_once() {
+        let emitter = ProgressEmitter::register(&IIIClient::new("ws://127.0.0.1:1/ws"));
+        let operation = Operation::new("compose:author-warning".into(), 1, emitter);
+        let mut file = crate::ComposeFile::parse(
+            "containers:\n  state: {worker: package://state, version: 1.0.0}\n  queue: {worker: package://queue, version: 1.0.0}\n",
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        for (key, author) in [("state", None), ("queue", Some("iii"))] {
+            let mut package: crate::registry::ResolvedPackage = serde_yaml::from_str(&format!(
+                "{{name: {key}, version: 1.0.0, type: binary, artifacts: {{}}}}"
+            ))
+            .unwrap();
+            package.author = author.map(str::to_string);
+            file.containers[key].resolved_package = Some(package);
+        }
+        for key in ["state", "state", "queue"] {
+            crate::fx::trust::warn_unrecorded_author(key, &file.containers[key], Some(&operation))
+                .await;
+        }
+        let snapshot = operation.snapshot().await;
+        assert_eq!(snapshot.last_sequence, 1);
+        let event = snapshot.last_event.unwrap();
+        assert_eq!(event.phase, "warning");
+        assert_eq!(event.container.as_deref(), Some("state"));
+        assert!(
+            event.detail.contains("self-declared")
+                && event
+                    .detail
+                    .contains("iii call compose::update worker=state"),
+            "{}",
+            event.detail
+        );
     }
 
     #[test]

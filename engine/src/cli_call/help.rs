@@ -250,6 +250,9 @@ fn help_sections(meta: &Value) -> Vec<String> {
             "\n**Parameters:**\n\n  *(no request schema published)*\n".to_string()
         }));
     }
+    if let Some(effects) = effects_md(meta) {
+        sections.push(effects);
+    }
 
     if !is_observable(meta) {
         sections.push("\n**Not observable:** observing it fails with `NOT_OBSERVABLE`.\n".into());
@@ -271,6 +274,73 @@ fn help_sections(meta: &Value) -> Vec<String> {
         ));
     }
     sections
+}
+
+/// The effects that the function registered (iii fx): the grade that counts,
+/// the laws that its author states, and one row per item. `None` when the
+/// function registered none, as with an engine without iii fx.
+fn effects_md(meta: &Value) -> Option<String> {
+    let effects = meta.get("effects").filter(|v| v.is_object())?;
+    let text = |value: Option<&Value>| cell(value.and_then(Value::as_str).unwrap_or(""));
+
+    // The grade that counts is the row's `grade`. An engine without the
+    // ceiling sends none: the grade of the file counts.
+    let file = text(effects.get("grade"));
+    let counts = meta
+        .get("grade")
+        .filter(|grade| grade.is_string())
+        .map_or_else(|| file.clone(), |grade| text(Some(grade)));
+    let mut md = format!("\n**Effects:** grade `{counts}`");
+    if counts != file {
+        // Lower than the file grade, so it is the ceiling of the worker.
+        md.push_str(&format!(" (file: `{file}`, ceiling: `{counts}`)"));
+    }
+    let laws: Vec<String> = effects
+        .get("laws")
+        .and_then(Value::as_array)
+        .map(|laws| laws.iter().map(|law| text(Some(law))).collect())
+        .unwrap_or_default();
+    if !laws.is_empty() {
+        md.push_str(&format!(" · {} (stated)", laws.join(", ")));
+    }
+    md.push('\n');
+
+    // `list: null`: a function with no source; `[]`: no effects.
+    if effects.get("list").is_some_and(Value::is_null) {
+        md.push_str("\n  *(not known: no source)*\n");
+        return Some(md);
+    }
+    let list = effects.get("list").and_then(Value::as_array);
+    let Some(list) = list.filter(|list| !list.is_empty()) else {
+        md.push_str("\n  *(no effects)*\n");
+        return Some(md);
+    };
+    md.push_str("|:-:|:-:|:-:|:-:|\n|kind|on|grade|from|\n|:-|:-|:-|:-|\n");
+    for item in list {
+        // A resource or a host has a `name`; a call names its `function`.
+        let on = item.get("name").or_else(|| item.get("function"));
+        let from = item.get("from");
+        // An item of a called function has the grade of that function.
+        let grade = item
+            .get("grade")
+            .or_else(|| from.and_then(|from| from.get("grade")));
+        let from = from.and_then(|from| from.get("function"));
+        md.push_str(&format!(
+            "|{}|`{}`|{}|{}|\n",
+            text(item.get("kind")),
+            text(on),
+            text(grade),
+            from.map(|from| format!("`{}`", text(Some(from))))
+                .unwrap_or_default(),
+        ));
+    }
+    md.push_str("|-\n");
+    Some(md)
+}
+
+/// A worker-controlled string as one markdown table cell.
+fn cell(s: &str) -> String {
+    sanitize_cell(s).replace('|', "\\|")
 }
 
 /// `functions::info` names the field `request_schema`; the legacy
@@ -547,6 +617,110 @@ mod tests {
         assert!(help.contains("**Not observable:**"), "{help}");
         assert!(!help.contains("**Observer args"), "{help}");
         assert!(!help.contains("**Observers:**"), "{help}");
+    }
+
+    #[test]
+    fn the_effects_show_the_grade_the_laws_and_each_item() {
+        let meta = json!({
+            "function_id": "notes::save",
+            "effects": {
+                "list": [
+                    { "kind": "write", "name": "notes:Notes", "grade": "ran" },
+                    { "kind": "call", "function": "state::get", "grade": "seen" },
+                    { "kind": "read", "name": "state:file_path",
+                      "from": { "function": "state::get", "grade": "confirmed" } }
+                ],
+                "grade": "confirmed",
+                "laws": ["idempotent", "commutative"]
+            }
+        });
+        let help = rendered(&meta);
+        assert!(
+            help.contains("**Effects:** grade `confirmed` · idempotent, commutative (stated)"),
+            "{help}"
+        );
+        assert!(help.contains("|kind|on|grade|from|"), "{help}");
+        assert!(help.contains("|write|`notes:Notes`|ran||"), "{help}");
+        assert!(help.contains("|call|`state::get`|seen||"), "{help}");
+        assert!(
+            help.contains("|read|`state:file_path`|confirmed|`state::get`|"),
+            "{help}"
+        );
+
+        // Not observable: the effects are still shown.
+        let mut hidden = meta.clone();
+        hidden["observable"] = json!(false);
+        assert!(rendered(&hidden).contains("**Effects:**"));
+    }
+
+    #[test]
+    fn the_effects_show_the_grade_that_counts_and_the_file_grade_when_they_differ() {
+        let effects = json!({ "list": [], "grade": "confirmed", "laws": ["idempotent"] });
+
+        let capped = json!({ "effects": effects, "grade": "self-declared" });
+        assert!(
+            rendered(&capped).contains(
+                "**Effects:** grade `self-declared` (file: `confirmed`, ceiling: \
+                 `self-declared`) · idempotent (stated)\n"
+            ),
+            "{}",
+            rendered(&capped)
+        );
+
+        let same = json!({ "effects": effects, "grade": "confirmed" });
+        assert!(
+            rendered(&same).contains("**Effects:** grade `confirmed` · idempotent (stated)\n"),
+            "{}",
+            rendered(&same)
+        );
+
+        // An engine without the ceiling sends no `grade`: the file grade counts.
+        let older = json!({ "effects": effects });
+        assert!(
+            rendered(&older).contains("**Effects:** grade `confirmed` · idempotent (stated)\n"),
+            "{}",
+            rendered(&older)
+        );
+    }
+
+    #[test]
+    fn effects_without_items_say_so_and_no_effects_show_nothing() {
+        let meta = json!({ "effects": { "list": [], "grade": "declared", "laws": [] } });
+        let help = rendered(&meta);
+        assert!(help.contains("**Effects:** grade `declared`\n"), "{help}");
+        assert!(help.contains("*(no effects)*"), "{help}");
+
+        assert!(!rendered(&json!({ "function_id": "a::b" })).contains("**Effects"));
+    }
+
+    #[test]
+    fn a_null_list_says_that_the_effects_are_not_known() {
+        let meta = json!({
+            "effects": { "list": null, "grade": "unknown", "laws": null },
+            "grade": "unknown"
+        });
+        let help = rendered(&meta);
+        assert!(help.contains("**Effects:** grade `unknown`\n"), "{help}");
+        assert!(help.contains("*(not known: no source)*"), "{help}");
+        assert!(!help.contains("*(no effects)*"), "{help}");
+    }
+
+    #[test]
+    fn worker_controlled_effects_are_sanitized() {
+        let meta = json!({
+            "effects": {
+                "list": [{ "kind": "write\u{1b}[31m", "name": "a|b\nc", "grade": "ran" }],
+                "grade": "con\u{202e}firmed",
+                "laws": ["idem\u{7f}potent"]
+            }
+        });
+        let help = rendered(&meta);
+        assert!(!help.contains('\u{1b}') && !help.contains('\u{202e}') && !help.contains('\u{7f}'));
+        assert!(help.contains("|write[31m|`a\\|b c`|ran||"), "{help}");
+        assert!(
+            help.contains("grade `confirmed` · idempotent (stated)"),
+            "{help}"
+        );
     }
 
     #[test]

@@ -54,6 +54,10 @@ pub struct Function {
     pub request_format: Option<Value>,
     pub response_format: Option<Value>,
     pub metadata: Option<Value>,
+    /// What the function does outside its process, as its worker registered
+    /// it (iii fx). `None`: the function registered no effects; it is
+    /// `unknown`.
+    pub effects: Option<Arc<crate::fx::FunctionEffects>>,
 }
 
 impl AsRef<HandlerFn> for Function {
@@ -372,6 +376,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         }
     }
 
@@ -563,6 +568,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         };
         let func2 = Function {
             handler: Arc::new(|_, _, _, _| Box::pin(async { FunctionResult::Success(None) })),
@@ -572,6 +578,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         };
         reg.register_function("fn".to_string(), func1);
         reg.register_function("fn".to_string(), func2);
@@ -589,6 +596,7 @@ mod tests {
             request_format: Some(json!({"type": "object"})),
             response_format: Some(json!({"type": "string"})),
             metadata: Some(json!({"version": 1})),
+            effects: None,
         };
         assert!(func._description.is_none());
         assert_eq!(func.request_format, Some(json!({"type": "object"})));
@@ -631,6 +639,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         };
         let result = func
             .call_handler(Some(invocation_id), json!({}), None)
@@ -661,6 +670,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         };
         let result = func.call_handler(None, json!({}), None).await;
         match result {

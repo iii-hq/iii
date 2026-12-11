@@ -390,15 +390,36 @@ impl CallArgs {
 }
 
 /// Whether repeated `worker=` tokens become one `workers` list. `compose::add`,
-/// `compose::update` and `compose::remove` take that list in their JSON contract,
-/// while the shell form repeats the readable singular key: `worker=database
-/// worker=web`. The adaptation stays scoped to them so repeated keys for every
-/// other function keep their established last-value-wins behaviour.
+/// `compose::update`, `compose::remove` and `fx::generate` take that list in their
+/// JSON contract, while the shell form repeats the readable singular key:
+/// `worker=database worker=web`. The adaptation stays scoped to them so repeated
+/// keys for every other function keep their established last-value-wins behaviour.
 fn collects_workers(function_path: &str) -> bool {
     matches!(
         function_path,
-        "compose::add" | "compose::update" | "compose::remove"
+        "compose::add" | "compose::update" | "compose::remove" | "fx::generate"
     )
+}
+
+/// Whether each collected `worker=` value is a container key as written:
+/// `fx::generate` takes a list of strings, so `worker=123` is `"123"`.
+fn workers_are_keys(function_path: &str) -> bool {
+    function_path == "fx::generate"
+}
+
+/// The payload of a call from its `key=value` tokens and `--json`.
+fn payload_of(
+    function_path: &str,
+    kv: &[String],
+    json: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    if workers_are_keys(function_path) {
+        payload::parse_collecting_text(kv, json, "worker", "workers")
+    } else if collects_workers(function_path) {
+        payload::parse_collecting(kv, json, "worker", "workers")
+    } else {
+        payload::parse(kv, json)
+    }
 }
 
 pub async fn run_call(args: &CallArgs) -> Result<(), CallCliError> {
@@ -422,12 +443,8 @@ pub async fn run_call(args: &CallArgs) -> Result<(), CallCliError> {
             "iii call: missing FUNCTION_PATH. Try: `iii call <fn-path> [args]`"
         ))
     })?;
-    let payload = if collects_workers(function_path) {
-        payload::parse_collecting(&args.kv, args.json.as_deref(), "worker", "workers")
-    } else {
-        payload::parse(&args.kv, args.json.as_deref())
-    }
-    .map_err(CallCliError::Usage)?;
+    let payload =
+        payload_of(function_path, &args.kv, args.json.as_deref()).map_err(CallCliError::Usage)?;
     // A parent process (Compose, for a VM container's scripts) hands the call
     // fields it must not put in the arguments, where `ps` would show them: only
     // for the function in the namespace the call resolves in, `default` without
@@ -876,12 +893,46 @@ mod tests {
 
     #[test]
     fn repeated_workers_are_collected_for_the_compose_worker_mutations_only() {
-        for function in ["compose::add", "compose::update", "compose::remove"] {
+        for function in [
+            "compose::add",
+            "compose::update",
+            "compose::remove",
+            "fx::generate",
+        ] {
             assert!(collects_workers(function), "{function}");
         }
-        for function in ["compose::restart", "compose::build", "my::fn"] {
+        for function in ["compose::restart", "compose::build", "fx::check", "my::fn"] {
             assert!(!collects_workers(function), "{function}");
         }
+    }
+
+    #[test]
+    fn fx_generate_collects_worker_keys_as_strings() {
+        let kv = |tokens: &[&str]| tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let tokens = kv(&["target=javascript", "worker=123", "worker=web"]);
+        assert_eq!(
+            payload_of("fx::generate", &tokens, None).unwrap(),
+            serde_json::json!({ "target": "javascript", "workers": ["123", "web"] })
+        );
+        // The other compose commands keep their JSON values.
+        assert_eq!(
+            payload_of("compose::remove", &kv(&["worker=123"]), None).unwrap(),
+            serde_json::json!({ "workers": [123] })
+        );
+        // An explicit list stays as written.
+        assert_eq!(
+            payload_of(
+                "fx::generate",
+                &kv(&["target=javascript"]),
+                Some(r#"{"workers": ["123", "web"]}"#)
+            )
+            .unwrap(),
+            serde_json::json!({ "target": "javascript", "workers": ["123", "web"] })
+        );
+        assert_eq!(
+            payload_of("fx::generate", &kv(&[r#"workers=["123","web"]"#]), None).unwrap(),
+            serde_json::json!({ "workers": ["123", "web"] })
+        );
     }
 
     #[tokio::test]

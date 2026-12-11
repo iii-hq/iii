@@ -1,0 +1,5758 @@
+{
+  "worker": "state",
+  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run). grade of a function: confirmed (the cases ran each line of it), declared (a line did not run). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran.",
+  "functions": {
+    "start": {
+      "effects": [
+        {
+          "kind": "connect",
+          "config": "adapter.config.redis_url",
+          "default": "redis://localhost:6379",
+          "host": "localhost",
+          "port": 6379,
+          "name": "state:adapter.config.redis_url",
+          "type": "Connect<Redis>",
+          "at": "src/adapters.rs:731",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/functions.rs:291",
+          "grade": "in code"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:290",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/functions.rs:299",
+          "grade": "in code"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:1003",
+          "grade": "ran"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:1065",
+          "grade": "in code"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:1095",
+          "grade": "in code"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/store.rs:137",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/store.rs:154",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/store.rs:160",
+          "grade": "in code"
+        },
+        {
+          "kind": "delete",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Delete<Entry>",
+          "at": "src/store.rs:162",
+          "grade": "in code"
+        },
+        {
+          "kind": "delete",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Delete<Entry>",
+          "at": "src/store.rs:187",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/store.rs:267",
+          "grade": "seen"
+        },
+        {
+          "kind": "call",
+          "function": "configuration::register",
+          "type": "Call<ConfigurationRegister>",
+          "at": "src/configuration.rs:100",
+          "grade": "ran"
+        },
+        {
+          "kind": "unknown",
+          "function": "configuration::register",
+          "by": "configuration::register"
+        },
+        {
+          "kind": "call",
+          "function": "configuration::get",
+          "type": "Call<ConfigurationGet>",
+          "at": "src/configuration.rs:99",
+          "grade": "ran"
+        },
+        {
+          "kind": "unknown",
+          "function": "configuration::get",
+          "by": "configuration::get"
+        },
+        {
+          "kind": "call",
+          "function": "configuration::ensure",
+          "type": "Call<ConfigurationEnsure>",
+          "at": "src/configuration.rs:98",
+          "grade": "ran"
+        },
+        {
+          "kind": "unknown",
+          "function": "configuration::ensure",
+          "by": "configuration::ensure"
+        },
+        {
+          "kind": "call",
+          "function": "engine::workers::list",
+          "type": null,
+          "at": "src/boot.rs:84",
+          "grade": "ran"
+        },
+        {
+          "kind": "unknown",
+          "function": "engine::workers::list",
+          "by": "engine::workers::list"
+        },
+        {
+          "kind": "call",
+          "function": "configuration::set",
+          "type": null,
+          "at": "src/configuration.rs:132",
+          "grade": "in code"
+        },
+        {
+          "kind": "unknown",
+          "function": "configuration::set",
+          "by": "configuration::set"
+        }
+      ]
+    },
+    "state::set": {
+      "grade": "declared",
+      "laws": ["idempotent"],
+      "effects": [
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/functions.rs:434",
+          "grade": "seen"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:433",
+          "grade": "ran"
+        },
+        {
+          "kind": "call",
+          "function": "state::on-changed",
+          "type": null,
+          "at": "src/on_changed.rs:65",
+          "grade": "in code"
+        }
+      ],
+      "cases": 2,
+      "stopped": false,
+      "lines": {
+        "src/../../crates/config-client/src/initialization.rs": "",
+        "src/adapters.rs": "110,115",
+        "src/barrier.rs": "",
+        "src/boot.rs": "",
+        "src/config.rs": "",
+        "src/configuration.rs": "",
+        "src/disk_format.rs": "55-57,59-62,64-65,75,135-136,140-141,149-151,153-160",
+        "src/functions.rs": "88-90,184-186,193-195,214-215,219-221,339-341,343-351,353-354,366-367,416-420,428-432,438-439,443,445-448",
+        "src/json_budget.rs": "",
+        "src/main.rs": "",
+        "src/manifest.rs": "",
+        "src/on_changed.rs": "58-60,100-101,103-105,108",
+        "src/store.rs": "60-62,64,72-75,77,82-83,102-104,153-161,169-171,173,175-177,179-183,364-365,374,377,390-397,401,405-417,419-424,426-431,434,438,444,446-447,450,452,480,482-484,506,508-512,514-515,517-519,521",
+        "src/structs.rs": "",
+        "src/ui.rs": "",
+        "src/update_ops.rs": ""
+      },
+      "not_reached": {
+        "src/adapters.rs": "714-717,719-720,722,843,847,866,868",
+        "src/functions.rs": "102-103,188-189,216-217,352,355-361,391-396,398-404,421-425,435-437,441",
+        "src/json_budget.rs": "5-7,15-18,20-21,23-24,27-30,32-35",
+        "src/on_changed.rs": "62,107,113-117,119-126"
+      }
+    },
+    "state::get": {
+      "grade": "declared",
+      "laws": ["commutative", "idempotent"],
+      "effects": [
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:566",
+          "grade": "ran"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "src/../../crates/config-client/src/initialization.rs": "",
+        "src/adapters.rs": "116,118",
+        "src/barrier.rs": "",
+        "src/boot.rs": "",
+        "src/config.rs": "",
+        "src/configuration.rs": "",
+        "src/disk_format.rs": "",
+        "src/functions.rs": "88-90,184-186,193-195,214-215,219-221,559-563,565,568-569",
+        "src/json_budget.rs": "",
+        "src/main.rs": "",
+        "src/manifest.rs": "",
+        "src/on_changed.rs": "",
+        "src/store.rs": "364-365,374,377,390-397,401,405-406,417,525-526,528-532",
+        "src/structs.rs": "",
+        "src/ui.rs": "",
+        "src/update_ops.rs": ""
+      },
+      "not_reached": {
+        "src/adapters.rs": "876,885-886",
+        "src/functions.rs": "216-217,567",
+        "src/structs.rs": "59-60"
+      }
+    },
+    "state::update": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/functions.rs:643",
+          "grade": "seen"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:642",
+          "grade": "ran"
+        },
+        {
+          "kind": "call",
+          "function": "state::on-changed",
+          "type": null,
+          "at": "src/on_changed.rs:65",
+          "grade": "in code"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "src/../../crates/config-client/src/initialization.rs": "",
+        "src/adapters.rs": "130,135",
+        "src/barrier.rs": "",
+        "src/boot.rs": "",
+        "src/config.rs": "",
+        "src/configuration.rs": "",
+        "src/disk_format.rs": "55-57,59-62,64-65,75,135-136,140-141,149-151,153-160",
+        "src/functions.rs": "88-90,184-186,193-195,214-215,219-221,339-341,343-351,353-354,366-367,634-641,647,650,652-657,659-662",
+        "src/json_budget.rs": "",
+        "src/main.rs": "",
+        "src/manifest.rs": "",
+        "src/on_changed.rs": "58-60,100-101,103-105,108",
+        "src/store.rs": "60-62,64,72-75,77,82-83,102-104,153-161,169-171,173,175-177,179-183,364-365,374,377,390-397,401,405-417,419-424,426-431,434,438,444,446-447,450,452,480,482-484,660-666,669,674-676,678,680-681,683-684,687-690,692",
+        "src/structs.rs": "",
+        "src/ui.rs": "",
+        "src/update_ops.rs": "63-64,67,69,81-85,87,98-100,107-108,119-120,127,129-130,261-263,265,284,319-322,324-325,387-388,390-391,409-412,428,588-590"
+      },
+      "not_reached": {
+        "src/adapters.rs": "714-717,719-720,722,876,885-886,897,903,930-932,936,939-941",
+        "src/functions.rs": "102-103,188-189,216-217,352,355-361,391-396,398-404,644-646,648",
+        "src/json_budget.rs": "15-18,20-21",
+        "src/on_changed.rs": "62,107,113-117,119-126",
+        "src/structs.rs": "59-60",
+        "src/update_ops.rs": "37-42,49-51,53-54,56,59,65,71-77,88-94,97,101-104,106,109-115,118,121-124,126,132-135,137,140-144,148-150,152-155,157,160-167,170,172-179,182,185-192,195,197,205-207,210,213-216,219,222,224-225,228,230-232,236-243,247-248,251-253,257,268-270,272,274,277-278,280,283,286-288,290,293-295,297,299,302-303,305,308,311-313,315,327-329,331-336,338-344,350-352,354-355,357-358,360,362,364-366,368,370-371,374-376,378,380-382,389,392-395,397-403,406,408,414-420,423,426,430-436,442-444,446-450,452-458,461,463-466,469-475,478,481,483,485-491,502-504,506,511-512,514-515,517,519-525,528,532-535,537,539,545-548,551,553,555-557,563-565,567-572,574-580,592-597,599,601-602,605-607,609-615,618,623,626-632,635,640-642,644"
+      }
+    },
+    "state::compare-and-set": {
+      "grade": "declared",
+      "laws": ["idempotent"],
+      "effects": [
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/functions.rs:477",
+          "grade": "seen"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:476",
+          "grade": "ran"
+        },
+        {
+          "kind": "call",
+          "function": "state::on-changed",
+          "type": null,
+          "at": "src/on_changed.rs:65",
+          "grade": "in code"
+        }
+      ],
+      "cases": 2,
+      "stopped": false,
+      "lines": {
+        "src/../../crates/config-client/src/initialization.rs": "",
+        "src/adapters.rs": "29-32,35,142,147",
+        "src/barrier.rs": "",
+        "src/boot.rs": "",
+        "src/config.rs": "",
+        "src/configuration.rs": "",
+        "src/disk_format.rs": "55-57,59-62,64-65,75,135-136,140-141,149-151,153-160",
+        "src/functions.rs": "88-90,184-186,193-195,214-215,219-221,339-341,343-351,353-354,366-367,463-473,475,479,483-484,488-493,495-498,503-505,508-509",
+        "src/json_budget.rs": "",
+        "src/main.rs": "",
+        "src/manifest.rs": "",
+        "src/on_changed.rs": "58-60,100-101,103-105,108",
+        "src/store.rs": "60-62,64,72-75,77,82-83,102-104,153-161,169-171,173,175-177,179-183,364-365,374,377,390-397,401,405-417,419-424,426-431,434,438,444,446-447,450,452,480,482-484,584-592,594-595,600-602,604,606-610,612-613,615-616",
+        "src/structs.rs": "",
+        "src/ui.rs": "",
+        "src/update_ops.rs": ""
+      },
+      "not_reached": {
+        "src/adapters.rs": "33,757,760,769-771,773-774,797,813,876,885-886",
+        "src/functions.rs": "102-103,188-189,216-217,352,355-361,391-396,398-404,478,486",
+        "src/json_budget.rs": "15-18,20-21",
+        "src/on_changed.rs": "62,107,113-117,119-126",
+        "src/structs.rs": "59-60"
+      }
+    },
+    "state::list": {
+      "grade": "declared",
+      "laws": ["commutative", "idempotent"],
+      "effects": [
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:682",
+          "grade": "ran"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "src/../../crates/config-client/src/initialization.rs": "",
+        "src/adapters.rs": "161,163",
+        "src/barrier.rs": "",
+        "src/boot.rs": "",
+        "src/config.rs": "",
+        "src/configuration.rs": "",
+        "src/disk_format.rs": "",
+        "src/functions.rs": "88-90,184-186,193-195,214-215,219-221,674-679,681,686-688",
+        "src/json_budget.rs": "",
+        "src/main.rs": "",
+        "src/manifest.rs": "",
+        "src/on_changed.rs": "",
+        "src/store.rs": "364-365,374,377,390-397,401,405-406,417,696-697,699-702,704,706-707",
+        "src/structs.rs": "",
+        "src/ui.rs": "",
+        "src/update_ops.rs": ""
+      },
+      "not_reached": {
+        "src/adapters.rs": "876,885-886,976,984,990",
+        "src/functions.rs": "216-217,683-685",
+        "src/structs.rs": "59-60"
+      }
+    },
+    "state::list_keys": {
+      "grade": "declared",
+      "laws": ["commutative", "idempotent"],
+      "effects": [
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:715",
+          "grade": "ran"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "src/../../crates/config-client/src/initialization.rs": "",
+        "src/adapters.rs": "164,166",
+        "src/barrier.rs": "",
+        "src/boot.rs": "",
+        "src/config.rs": "",
+        "src/configuration.rs": "",
+        "src/disk_format.rs": "",
+        "src/functions.rs": "88-90,184-186,193-195,214-215,219-221,707-712,714,719-721",
+        "src/json_budget.rs": "",
+        "src/main.rs": "",
+        "src/manifest.rs": "",
+        "src/on_changed.rs": "",
+        "src/store.rs": "364-365,374,377,390-397,401,405-406,417,709-711,713-714",
+        "src/structs.rs": "",
+        "src/ui.rs": "",
+        "src/update_ops.rs": ""
+      },
+      "not_reached": {
+        "src/adapters.rs": "876,885-886,996,1001",
+        "src/functions.rs": "216-217,716-718",
+        "src/structs.rs": "59-60"
+      }
+    },
+    "state::list_groups": {
+      "grade": "declared",
+      "laws": ["commutative", "idempotent"],
+      "effects": [
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:740",
+          "grade": "ran"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "src/../../crates/config-client/src/initialization.rs": "",
+        "src/adapters.rs": "167,169",
+        "src/barrier.rs": "",
+        "src/boot.rs": "",
+        "src/config.rs": "",
+        "src/configuration.rs": "",
+        "src/disk_format.rs": "",
+        "src/functions.rs": "88-90,184-186,193-195,733-737,739,744,746,750-753",
+        "src/json_budget.rs": "",
+        "src/main.rs": "",
+        "src/manifest.rs": "",
+        "src/on_changed.rs": "",
+        "src/store.rs": "364-365,374,377,390-397,401,405-406,417,716-719",
+        "src/structs.rs": "",
+        "src/ui.rs": "",
+        "src/update_ops.rs": ""
+      },
+      "not_reached": {
+        "src/adapters.rs": "1004,1009-1011,1014-1019,1021,1023-1025,1029-1031,1034",
+        "src/functions.rs": "741-743"
+      }
+    },
+    "state::barrier": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/functions.rs:541",
+          "grade": "seen"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:540",
+          "grade": "ran"
+        }
+      ],
+      "cases": 2,
+      "stopped": false,
+      "lines": {
+        "src/../../crates/config-client/src/initialization.rs": "",
+        "src/adapters.rs": "155,160",
+        "src/barrier.rs": "40-42,47,58,60-62,66-68,71,98-100,130-133,135-136,140,148,150-152,156-158,171,178,180,191,193,195,199,201-208,210,212-215,223-225,233-234",
+        "src/boot.rs": "",
+        "src/config.rs": "",
+        "src/configuration.rs": "",
+        "src/disk_format.rs": "55-57,59-62,64-65,75,135-136,140-141,149-151,153-160",
+        "src/functions.rs": "525-528,536-539,543-545",
+        "src/json_budget.rs": "",
+        "src/main.rs": "",
+        "src/manifest.rs": "",
+        "src/on_changed.rs": "",
+        "src/store.rs": "60-62,64,72-75,77,82-83,102-104,153-161,169-171,173,175-177,179-183,364-365,374,377,390-397,401,405-417,419-424,426-431,434,438,444,446-447,450,452,480,482-484,625-633,635-636,638,640-643,645,647-652,654-655,657-658",
+        "src/structs.rs": "",
+        "src/ui.rs": "",
+        "src/update_ops.rs": ""
+      },
+      "not_reached": {
+        "src/adapters.rs": "159,834,876,885-886",
+        "src/barrier.rs": "43-44,48,50,52-53,56,59,69,138,141-145,153,159,161-164,172-175,181-187,194,216,218-219,228-230",
+        "src/functions.rs": "188-189,529-533,535,542",
+        "src/json_budget.rs": "15-18,20-21",
+        "src/store.rs": "646",
+        "src/structs.rs": "59-60"
+      }
+    },
+    "state::delete": {
+      "grade": "declared",
+      "laws": ["commutative", "idempotent"],
+      "effects": [
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:594",
+          "grade": "ran"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/functions.rs:604",
+          "grade": "seen"
+        },
+        {
+          "kind": "delete",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Delete<Entry>",
+          "at": "src/functions.rs:603",
+          "grade": "ran"
+        },
+        {
+          "kind": "call",
+          "function": "state::on-changed",
+          "type": null,
+          "at": "src/on_changed.rs:65",
+          "grade": "in code"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "src/../../crates/config-client/src/initialization.rs": "",
+        "src/adapters.rs": "116,118-119,124",
+        "src/barrier.rs": "",
+        "src/boot.rs": "",
+        "src/config.rs": "",
+        "src/configuration.rs": "",
+        "src/disk_format.rs": "55-57,59-62,64-65,75,135-136,140-141,149-151,153-160",
+        "src/functions.rs": "88-90,184-186,193-195,214-215,219-221,339-341,343-351,353-354,366-367,586-591,593,600,602,608-613,615-618",
+        "src/json_budget.rs": "",
+        "src/main.rs": "",
+        "src/manifest.rs": "",
+        "src/on_changed.rs": "58-60,100-101,103-105,108",
+        "src/store.rs": "60-62,64,72-75,77,82-83,102-104,153-161,169-171,173,175-177,179-183,364-365,374,377,390-397,401,405-417,419-424,426-431,434,438,444,446-447,450,452,480,482-484,525-526,528-532,534,536-537,539-542,549,554,560-562,564,567-568",
+        "src/structs.rs": "65-67,72-74",
+        "src/ui.rs": "",
+        "src/update_ops.rs": ""
+      },
+      "not_reached": {
+        "src/adapters.rs": "714-717,719-720,722,876,885-886,965,972",
+        "src/functions.rs": "102-103,188-189,216-217,352,355-361,391-396,398-404,595-597,599,605-607",
+        "src/json_budget.rs": "15-18,20-21",
+        "src/on_changed.rs": "62,107,113-117,119-126",
+        "src/store.rs": "546-547,552,556,570-573",
+        "src/structs.rs": "59-60"
+      }
+    },
+    "state::claim-namespace": {
+      "grade": "declared",
+      "laws": ["idempotent"],
+      "effects": [
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/functions.rs:291",
+          "grade": "in code"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:290",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/functions.rs:299",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/functions.rs:984",
+          "grade": "ran"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:1065",
+          "grade": "in code"
+        },
+        {
+          "kind": "read",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Read<Entry>",
+          "at": "src/functions.rs:1095",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/store.rs:154",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/store.rs:160",
+          "grade": "in code"
+        },
+        {
+          "kind": "delete",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Delete<Entry>",
+          "at": "src/store.rs:162",
+          "grade": "in code"
+        },
+        {
+          "kind": "delete",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Delete<Entry>",
+          "at": "src/store.rs:187",
+          "grade": "in code"
+        },
+        {
+          "kind": "call",
+          "function": "engine::workers::list",
+          "type": null,
+          "at": "src/functions.rs:817",
+          "grade": "in code"
+        },
+        {
+          "kind": "unknown",
+          "function": "engine::workers::list",
+          "by": "engine::workers::list"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "src/../../crates/config-client/src/initialization.rs": "",
+        "src/adapters.rs": "",
+        "src/barrier.rs": "",
+        "src/boot.rs": "",
+        "src/config.rs": "",
+        "src/configuration.rs": "",
+        "src/disk_format.rs": "",
+        "src/functions.rs": "193-195,198-200,202-203,798-800,802-804,810,815-821,823,825-828,830-832,839,849-853,858-859,863-865,867,872-875,882-887,919-920",
+        "src/json_budget.rs": "",
+        "src/main.rs": "",
+        "src/manifest.rs": "",
+        "src/on_changed.rs": "",
+        "src/store.rs": "364-365,374,377,390-397,401,405-406,417",
+        "src/structs.rs": "",
+        "src/ui.rs": "",
+        "src/update_ops.rs": ""
+      },
+      "not_reached": {
+        "src/adapters.rs": "33,90,174,714-717,719-720,722,757,760,769-771,773-774,797,813,843,847,866,868,876,885-886,976,984,990",
+        "src/disk_format.rs": "67-74,77-81,137-139,142-146",
+        "src/functions.rs": "93-95,97-98,109-112,115-120,122-123,125-127,130,132,134-135,137-138,140-141,143,146-147,150-152,154,157-159,167-170,172-173,175,177,179,181,188-189,206-210,223-226,228-230,233,274-287,289,292-293,296,298,300-302,304-308,310-313,801,805-808,824,834-836,854-856,860-861,869-870,877-879,881,892-893,897-903,907-908,910,913-917,935-940,942,947-948,951-955,957-958,964-966,969,972-981,983,986,1043-1046,1048-1050,1053-1062,1064,1066,1069,1071,1073-1076,1082-1092,1094,1096-1097,1100,1102,1104-1107,1113-1119,1121,1123,1125",
+        "src/json_budget.rs": "15-18,20-21,23-24",
+        "src/store.rs": "53-56,79,162-164,166,185-190,199-200,433,436-437,448,456-459,461-464,466-468,470-471,473,476,481,489-490,492-498,500,502",
+        "src/structs.rs": "59-60"
+      }
+    },
+    "state::on-config-change": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/store.rs:154",
+          "grade": "in code"
+        },
+        {
+          "kind": "write",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Write<Entry>",
+          "at": "src/store.rs:160",
+          "grade": "in code"
+        },
+        {
+          "kind": "delete",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Delete<Entry>",
+          "at": "src/store.rs:162",
+          "grade": "in code"
+        },
+        {
+          "kind": "delete",
+          "folder": "data/state",
+          "config": "adapter.config.file_path",
+          "default": "data/state",
+          "name": "state:Entry",
+          "type": "Delete<Entry>",
+          "at": "src/store.rs:187",
+          "grade": "in code"
+        },
+        {
+          "kind": "call",
+          "function": "configuration::get",
+          "type": null,
+          "at": "src/configuration.rs:199",
+          "grade": "in code"
+        },
+        {
+          "kind": "unknown",
+          "function": "configuration::get",
+          "by": "configuration::get"
+        }
+      ]
+    }
+  },
+  "coverage": {
+    "tool": "llvm",
+    "files": {
+      "src/../../crates/config-client/src/initialization.rs": {
+        "lines": 60,
+        "ran": 6,
+        "partly": [],
+        "not_run": [
+          {
+            "line": 20,
+            "code": "Err(error) if remote_code(&error, \"configuration::ensure\", \"function_not_found\") => {}"
+          },
+          {
+            "line": 21,
+            "code": "Err(error) => return Err(error),"
+          },
+          {
+            "line": 23,
+            "code": "let id = payload"
+          },
+          {
+            "line": 24,
+            "code": ".get(\"id\")"
+          },
+          {
+            "line": 25,
+            "code": ".and_then(Value::as_str)"
+          },
+          {
+            "line": 26,
+            "code": ".ok_or(\"configuration initialization requires an id\")?"
+          },
+          {
+            "line": 28,
+            "code": "warn_legacy_once(&id);"
+          },
+          {
+            "line": 29,
+            "code": "let existing = match call("
+          },
+          {
+            "line": 30,
+            "code": "\"configuration::get\","
+          },
+          {
+            "line": 31,
+            "code": "serde_json::json!({ \"id\": id, \"raw\": true }),"
+          },
+          {
+            "line": 33,
+            "code": ".await"
+          },
+          {
+            "line": 35,
+            "code": "Ok(response) => response"
+          },
+          {
+            "line": 37,
+            "code": ".and_then(|object| object.get(\"value\"))"
+          },
+          {
+            "line": 39,
+            "code": ".ok_or(\"configuration::get returned no `value` field\")?,"
+          },
+          {
+            "line": 40,
+            "code": "Err(error) if remote_code(&error, \"configuration::get\", \"NOT_FOUND\") => Value::Null,"
+          },
+          {
+            "line": 41,
+            "code": "Err(error) => return Err(error),"
+          },
+          {
+            "line": 43,
+            "code": "if !existing.is_null() {"
+          },
+          {
+            "line": 46,
+            "code": "if let Some(object) = payload.as_object_mut() {"
+          },
+          {
+            "line": 47,
+            "code": "object.remove(\"initial_value\");"
+          },
+          {
+            "line": 52,
+            "code": "call(\"configuration::register\", payload).await.map(|_| ())"
+          },
+          {
+            "line": 69,
+            "code": "pub async fn get_value_with<F, Fut>(id: &str, mut call: F) -> Result<Option<Value>, String>"
+          },
+          {
+            "line": 70,
+            "code": "where"
+          },
+          {
+            "line": 71,
+            "code": "F: FnMut(&'static str, Value) -> Fut,"
+          },
+          {
+            "line": 73,
+            "code": "{"
+          },
+          {
+            "line": 74,
+            "code": "let error = match call(\"configuration::get\", serde_json::json!({ \"id\": id })).await {"
+          },
+          {
+            "line": 75,
+            "code": "Ok(response) => return Ok(response.get(\"value\").cloned()),"
+          },
+          {
+            "line": 76,
+            "code": "Err(error) => error,"
+          },
+          {
+            "line": 78,
+            "code": "if remote_code(&error, \"configuration::get\", \"NOT_FOUND\") {"
+          },
+          {
+            "line": 79,
+            "code": "return Ok(None);"
+          },
+          {
+            "line": 81,
+            "code": "if !remote_code(&error, \"configuration::get\", \"SCHEMA_INVALID\") {"
+          },
+          {
+            "line": 82,
+            "code": "return Err(error);"
+          },
+          {
+            "line": 84,
+            "code": "let raw = call("
+          },
+          {
+            "line": 85,
+            "code": "\"configuration::get\","
+          },
+          {
+            "line": 86,
+            "code": "serde_json::json!({ \"id\": id, \"raw\": true }),"
+          },
+          {
+            "line": 88,
+            "code": ".await;"
+          },
+          {
+            "line": 89,
+            "code": "match raw {"
+          },
+          {
+            "line": 90,
+            "code": "Ok(response) if response.get(\"value\").is_some_and(Value::is_null) => {"
+          },
+          {
+            "line": 91,
+            "code": "tracing::warn!("
+          },
+          {
+            "line": 93,
+            "code": "\"stored configuration value is null; treating it as absent\""
+          },
+          {
+            "line": 95,
+            "code": "Ok(None)"
+          },
+          {
+            "line": 97,
+            "code": "_ => Err(error),"
+          },
+          {
+            "line": 103,
+            "code": "fn remote_code(error: &str, function: &str, code: &str) -> bool {"
+          },
+          {
+            "line": 104,
+            "code": "let raw = error.trim();"
+          },
+          {
+            "line": 105,
+            "code": "let wrapper = format!(\"{function} failed after 3 attempts: \");"
+          },
+          {
+            "line": 106,
+            "code": "let raw = raw.strip_prefix(&wrapper).unwrap_or(raw);"
+          },
+          {
+            "line": 107,
+            "code": "let envelope = format!(\"remote error ({code}):\");"
+          },
+          {
+            "line": 108,
+            "code": "raw == code || raw == envelope || raw.starts_with(&format!(\"{envelope} \"))"
+          },
+          {
+            "line": 111,
+            "code": "fn warn_legacy_once(id: &str) {"
+          },
+          {
+            "line": 113,
+            "code": "let first = WARNED"
+          },
+          {
+            "line": 114,
+            "code": ".get_or_init(Mutex::default)"
+          },
+          {
+            "line": 116,
+            "code": ".unwrap_or_else(|poisoned| poisoned.into_inner())"
+          },
+          {
+            "line": 117,
+            "code": ".insert(id.to_owned());"
+          },
+          {
+            "line": 118,
+            "code": "if first {"
+          },
+          {
+            "line": 120,
+            "code": "tracing::warn!(id, \"{WARNING}\");"
+          }
+        ]
+      },
+      "src/adapters.rs": {
+        "lines": 107,
+        "ran": 19,
+        "partly": [],
+        "not_run": [
+          {
+            "line": 33,
+            "code": "_ => false,"
+          },
+          {
+            "line": 85,
+            "code": "async fn reconfigure(&self, _config: &Value) -> anyhow::Result<()> {"
+          },
+          {
+            "line": 90,
+            "code": "async fn flush(&self) -> anyhow::Result<()> {"
+          },
+          {
+            "line": 159,
+            "code": ".map_err(|e| anyhow::anyhow!(e))"
+          },
+          {
+            "line": 170,
+            "code": "async fn reconfigure(&self, config: &Value) -> anyhow::Result<()> {"
+          },
+          {
+            "line": 174,
+            "code": "async fn flush(&self) -> anyhow::Result<()> {"
+          },
+          {
+            "line": 177,
+            "code": "async fn destroy(&self) -> anyhow::Result<()> {"
+          },
+          {
+            "line": 704,
+            "code": "fn dropped(error: &RedisError) -> bool {"
+          },
+          {
+            "line": 705,
+            "code": "error.is_connection_dropped() && !error.is_connection_refusal()"
+          },
+          {
+            "line": 714,
+            "code": "async fn ready(conn: &mut ConnectionManager) -> anyhow::Result<()> {"
+          },
+          {
+            "line": 715,
+            "code": "match retry_once!("
+          },
+          {
+            "line": 716,
+            "code": "dropped,"
+          },
+          {
+            "line": 717,
+            "code": "redis::cmd(\"PING\").query_async::<()>(&mut *conn).await"
+          },
+          {
+            "line": 719,
+            "code": "Err(error) if error.is_io_error() => Err(anyhow::anyhow!("
+          },
+          {
+            "line": 720,
+            "code": "\"Redis did not answer, nothing was written: {error}\""
+          },
+          {
+            "line": 722,
+            "code": "_ => Ok(()),"
+          },
+          {
+            "line": 727,
+            "code": "pub async fn new(redis_url: String) -> anyhow::Result<Self> {"
+          },
+          {
+            "line": 728,
+            "code": "let client = Client::open(redis_url.as_str())?;"
+          },
+          {
+            "line": 729,
+            "code": "let manager = timeout(REDIS_CONNECTION_TIMEOUT, client.get_connection_manager())"
+          },
+          {
+            "line": 730,
+            "code": ".await"
+          },
+          {
+            "line": 732,
+            "code": ".map_err(|_| {"
+          },
+          {
+            "line": 733,
+            "code": "anyhow::anyhow!("
+          },
+          {
+            "line": 735,
+            "code": "REDIS_CONNECTION_TIMEOUT,"
+          },
+          {
+            "line": 736,
+            "code": "redis_url"
+          },
+          {
+            "line": 738,
+            "code": "})?"
+          },
+          {
+            "line": 739,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to connect to Redis at {}: {}\", redis_url, e))?;"
+          },
+          {
+            "line": 741,
+            "code": "let publisher = Arc::new(Mutex::new(manager));"
+          },
+          {
+            "line": 742,
+            "code": "Ok(Self { publisher })"
+          },
+          {
+            "line": 757,
+            "code": ") -> anyhow::Result<CompareAndSetOutcome> {"
+          },
+          {
+            "line": 760,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to serialize value: {}\", e))?;"
+          },
+          {
+            "line": 769,
+            "code": "async {"
+          },
+          {
+            "line": 770,
+            "code": "redis::cmd(\"WATCH\")"
+          },
+          {
+            "line": 771,
+            "code": ".arg(&scope_key)"
+          },
+          {
+            "line": 773,
+            "code": ".await?;"
+          },
+          {
+            "line": 774,
+            "code": "conn.hget(&scope_key, key).await"
+          },
+          {
+            "line": 797,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to unwatch Redis CAS value: {e}\"))?;"
+          },
+          {
+            "line": 813,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to compare-and-set value in Redis: {e}\"))?;"
+          },
+          {
+            "line": 834,
+            "code": ") -> anyhow::Result<crate::barrier::Decision> {"
+          },
+          {
+            "line": 843,
+            "code": "async fn set(&self, scope: &str, key: &str, value: Value) -> anyhow::Result<StreamSetResult> {"
+          },
+          {
+            "line": 847,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to serialize value: {}\", e))?;"
+          },
+          {
+            "line": 866,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to atomically set value in Redis: {}\", e))?;"
+          },
+          {
+            "line": 868,
+            "code": "let old_value = old_value_str.map(|s| serde_json::from_str(&s).unwrap_or(Value::Null));"
+          },
+          {
+            "line": 876,
+            "code": "async fn get(&self, scope: &str, key: &str) -> anyhow::Result<Option<StateValue>> {"
+          },
+          {
+            "line": 885,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to deserialize value from Redis: {}\", e))"
+          },
+          {
+            "line": 886,
+            "code": ".map(|value| Some(StateValue::from(value))),"
+          },
+          {
+            "line": 897,
+            "code": ") -> anyhow::Result<StreamUpdateResult> {"
+          },
+          {
+            "line": 903,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to serialize update operations: {}\", e))?;"
+          },
+          {
+            "line": 930,
+            "code": "serde_json::from_str(&values[1]).map_err(|e| {"
+          },
+          {
+            "line": 931,
+            "code": "anyhow::anyhow!(\"Failed to deserialize old value: {}\", e)"
+          },
+          {
+            "line": 932,
+            "code": "})?"
+          },
+          {
+            "line": 936,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to deserialize new value: {}\", e))?;"
+          },
+          {
+            "line": 939,
+            "code": "serde_json::from_str(&values[3]).map_err(|e| {"
+          },
+          {
+            "line": 940,
+            "code": "anyhow::anyhow!(\"Failed to deserialize update errors: {}\", e)"
+          },
+          {
+            "line": 941,
+            "code": "})?"
+          },
+          {
+            "line": 965,
+            "code": "async fn delete(&self, scope: &str, key: &str) -> anyhow::Result<()> {"
+          },
+          {
+            "line": 972,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to delete value from Redis: {}\", e))?;"
+          },
+          {
+            "line": 976,
+            "code": "async fn list(&self, scope: &str) -> anyhow::Result<Vec<StateValue>> {"
+          },
+          {
+            "line": 984,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to get group from Redis: {}\", e))?;"
+          },
+          {
+            "line": 990,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to deserialize value: {}\", e))?,"
+          },
+          {
+            "line": 996,
+            "code": "async fn list_keys(&self, scope: &str) -> anyhow::Result<Vec<String>> {"
+          },
+          {
+            "line": 1001,
+            "code": ".map_err(|e| anyhow::anyhow!(\"Failed to list keys from Redis: {}\", e))"
+          },
+          {
+            "line": 1004,
+            "code": "async fn list_groups(&self) -> anyhow::Result<Vec<String>> {"
+          },
+          {
+            "line": 1009,
+            "code": "async {"
+          },
+          {
+            "line": 1010,
+            "code": "let mut cursor = 0u64;"
+          },
+          {
+            "line": 1011,
+            "code": "let mut groups = Vec::new();"
+          },
+          {
+            "line": 1014,
+            "code": "let (new_cursor, keys): (u64, Vec<String>) = redis::cmd(\"SCAN\")"
+          },
+          {
+            "line": 1015,
+            "code": ".arg(cursor)"
+          },
+          {
+            "line": 1016,
+            "code": ".arg(\"MATCH\")"
+          },
+          {
+            "line": 1017,
+            "code": ".arg(\"state:*\")"
+          },
+          {
+            "line": 1018,
+            "code": ".arg(\"COUNT\")"
+          },
+          {
+            "line": 1019,
+            "code": ".arg(100)"
+          },
+          {
+            "line": 1021,
+            "code": ".await?;"
+          },
+          {
+            "line": 1023,
+            "code": "for key in keys {"
+          },
+          {
+            "line": 1024,
+            "code": "if let Some(scope) = key.strip_prefix(\"state:\") {"
+          },
+          {
+            "line": 1025,
+            "code": "groups.push(scope.to_string());"
+          },
+          {
+            "line": 1029,
+            "code": "cursor = new_cursor;"
+          },
+          {
+            "line": 1030,
+            "code": "if cursor == 0 {"
+          },
+          {
+            "line": 1031,
+            "code": "break;"
+          },
+          {
+            "line": 1034,
+            "code": "Ok(groups)"
+          },
+          {
+            "line": 1042,
+            "code": "async fn destroy(&self) -> anyhow::Result<()> {"
+          },
+          {
+            "line": 1054,
+            "code": "let url = config"
+          },
+          {
+            "line": 1055,
+            "code": ".adapter"
+          },
+          {
+            "line": 1057,
+            "code": ".and_then(|a| a.config.as_ref())"
+          },
+          {
+            "line": 1058,
+            "code": ".and_then(|c| c.get(\"redis_url\"))"
+          },
+          {
+            "line": 1059,
+            "code": ".and_then(|v| v.as_str())"
+          },
+          {
+            "line": 1060,
+            "code": ".unwrap_or(DEFAULT_REDIS_URL)"
+          },
+          {
+            "line": 1062,
+            "code": "Ok(Arc::new(RedisAdapter::new(url).await?))"
+          },
+          {
+            "line": 1064,
+            "code": "other => anyhow::bail!(\"unknown state adapter '{other}' (expected 'kv' or 'redis')\"),"
+          }
+        ]
+      },
+      "src/barrier.rs": {
+        "lines": 83,
+        "ran": 44,
+        "partly": [],
+        "not_run": [
+          {
+            "line": 43,
+            "code": "return Err(format!("
+          },
+          {
+            "line": 44,
+            "code": "\"`expect` cannot exceed {MAX_BARRIER_ARRIVALS} arrivals\""
+          },
+          {
+            "line": 48,
+            "code": ".map_err(|_| \"`expect` count does not fit this platform\".to_string())?,"
+          },
+          {
+            "line": 50,
+            "code": "if u64::try_from(keys.len()).unwrap_or(u64::MAX) > MAX_BARRIER_ARRIVALS =>"
+          },
+          {
+            "line": 52,
+            "code": "return Err(format!("
+          },
+          {
+            "line": 53,
+            "code": "\"`expect` cannot exceed {MAX_BARRIER_ARRIVALS} arrivals\""
+          },
+          {
+            "line": 56,
+            "code": "Expect::Keys(keys) => keys.len(),"
+          },
+          {
+            "line": 59,
+            "code": "return Err(\"`expect` must contain at least one arrival\".to_string());"
+          },
+          {
+            "line": 69,
+            "code": "Expect::Keys(keys) => keys.iter().any(|k| k == key),"
+          },
+          {
+            "line": 138,
+            "code": ".map_err(|e| format!(\"barrier `{}`: {e}\", cfg.id))?;"
+          },
+          {
+            "line": 141,
+            "code": "let mut seen = HashSet::with_capacity(keys.len());"
+          },
+          {
+            "line": 142,
+            "code": "if let Some(duplicate) = keys.iter().find(|key| !seen.insert(key.as_str())) {"
+          },
+          {
+            "line": 143,
+            "code": "return Err(format!("
+          },
+          {
+            "line": 144,
+            "code": "\"barrier `{}`: duplicate expected arrival key `{duplicate}`\","
+          },
+          {
+            "line": 145,
+            "code": "cfg.id"
+          },
+          {
+            "line": 153,
+            "code": ".map_err(|e| format!(\"barrier `{}` state is unreadable: {e}\", cfg.id))?,"
+          },
+          {
+            "line": 159,
+            "code": "Some(other) if !other.is_null() => other.to_string(),"
+          },
+          {
+            "line": 161,
+            "code": "return Err(format!("
+          },
+          {
+            "line": 162,
+            "code": "\"barrier `{}`: no arrival key at `{pointer}` in the event \u2014 set `key_from` to a \\"
+          },
+          {
+            "line": 163,
+            "code": "pointer that resolves, or arrivals cannot be told apart\","
+          },
+          {
+            "line": 164,
+            "code": "cfg.id"
+          },
+          {
+            "line": 172,
+            "code": "return Ok(("
+          },
+          {
+            "line": 173,
+            "code": "state,"
+          },
+          {
+            "line": 174,
+            "code": "Decision::Skip {"
+          },
+          {
+            "line": 175,
+            "code": "reason: format!(\"barrier `{}` already complete\", cfg.id),"
+          },
+          {
+            "line": 181,
+            "code": "return Ok(("
+          },
+          {
+            "line": 182,
+            "code": "state,"
+          },
+          {
+            "line": 183,
+            "code": "Decision::Skip {"
+          },
+          {
+            "line": 184,
+            "code": "reason: format!("
+          },
+          {
+            "line": 185,
+            "code": "\"barrier `{}`: `{key}` is not one of the expected arrivals \u2014 check the \\"
+          },
+          {
+            "line": 186,
+            "code": "producer's key against `expect`\","
+          },
+          {
+            "line": 187,
+            "code": "cfg.id"
+          },
+          {
+            "line": 194,
+            "code": "Some(p) => event.pointer(p).cloned().unwrap_or(Value::Null),"
+          },
+          {
+            "line": 216,
+            "code": "Expect::Keys(keys) => format!("
+          },
+          {
+            "line": 218,
+            "code": "keys.iter()"
+          },
+          {
+            "line": 219,
+            "code": ".filter(|key| !state.arrived.contains_key(*key))"
+          },
+          {
+            "line": 228,
+            "code": "format!("
+          },
+          {
+            "line": 229,
+            "code": "\"barrier `{}`: `{key}` already counted, still {n}/{total}\","
+          },
+          {
+            "line": 230,
+            "code": "cfg.id"
+          }
+        ]
+      },
+      "src/boot.rs": {
+        "lines": 49,
+        "ran": 36,
+        "partly": [
+          {
+            "line": 39,
+            "code": "guard_against_builtin_state(&iii).await?;"
+          },
+          {
+            "line": 42,
+            "code": "let adapter: Arc<dyn StateAdapter> = adapters::build_adapter(&config).await?;"
+          },
+          {
+            "line": 66,
+            "code": "functions::restore_persisted_claims(&iii, &ctx).await?;"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 27,
+            "code": "pub async fn shutdown(&self) {"
+          },
+          {
+            "line": 31,
+            "code": "if let Err(err) = self.ctx.adapter.flush().await {"
+          },
+          {
+            "line": 32,
+            "code": "tracing::warn!(error = ?err, \"state adapter flush on shutdown failed\");"
+          },
+          {
+            "line": 34,
+            "code": "let _ = self.ctx.adapter.destroy().await;"
+          },
+          {
+            "line": 91,
+            "code": ".map_err(|e| anyhow::anyhow!(\"failed to query {LIST_WORKERS_FUNCTION_ID}: {e}\"))?;"
+          },
+          {
+            "line": 94,
+            "code": "anyhow::bail!("
+          },
+          {
+            "line": 95,
+            "code": "\"cannot start the state worker: the built-in iii-state worker is active and owns the \\"
+          },
+          {
+            "line": 96,
+            "code": "state::* functions. Remove iii-state from the engine \\"
+          },
+          {
+            "line": 97,
+            "code": "config (a config.yaml that doesn't list it won't run it), then start this worker. \\"
+          },
+          {
+            "line": 98,
+            "code": "If the builtin used a file_based kv store, point this worker's adapter at the same \\"
+          }
+        ]
+      },
+      "src/config.rs": {
+        "lines": 66,
+        "ran": 57,
+        "partly": [
+          {
+            "line": 70,
+            "code": "self.max_value_bytes = self.max_value_bytes.filter(|&n| n > 0);"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 73,
+            "code": ".filter(|&n| (100..=3_600_000).contains(&n));"
+          },
+          {
+            "line": 90,
+            "code": "let entry = blob.get_or_insert_with(|| Value::Object(Default::default()));"
+          },
+          {
+            "line": 91,
+            "code": "if let Some(obj) = entry.as_object_mut() {"
+          },
+          {
+            "line": 92,
+            "code": "obj.insert(\"save_interval_ms\".to_string(), Value::from(interval));"
+          },
+          {
+            "line": 109,
+            "code": ".map_err(|e| format!(\"invalid state configuration: {e}\"))"
+          },
+          {
+            "line": 119,
+            "code": "return false;"
+          },
+          {
+            "line": 124,
+            "code": "object.entry(EVENTS_KEY).or_insert(earlier);"
+          },
+          {
+            "line": 125,
+            "code": "true"
+          }
+        ]
+      },
+      "src/configuration.rs": {
+        "lines": 150,
+        "ran": 85,
+        "partly": [
+          {
+            "line": 102,
+            "code": ".await?;"
+          },
+          {
+            "line": 157,
+            "code": "match try_get_config_value(iii, id).await? {"
+          },
+          {
+            "line": 243,
+            "code": "RegisterFunction::new_async(move |_payload: ConfigChangeRequest| {"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 53,
+            "code": ".unwrap_or_else(|| DEFAULT_CONFIG_ID.to_string())"
+          },
+          {
+            "line": 126,
+            "code": "Err(e) if is_not_found(&e) => return Ok(()),"
+          },
+          {
+            "line": 127,
+            "code": "Err(e) => return Err(e),"
+          },
+          {
+            "line": 132,
+            "code": "call_configuration_with_retry("
+          },
+          {
+            "line": 133,
+            "code": "iii,"
+          },
+          {
+            "line": 134,
+            "code": "\"configuration::set\","
+          },
+          {
+            "line": 135,
+            "code": "json!({ \"id\": id, \"value\": value }),"
+          },
+          {
+            "line": 136,
+            "code": "CONFIG_BUS_TIMEOUT_MS,"
+          },
+          {
+            "line": 138,
+            "code": ".await"
+          },
+          {
+            "line": 139,
+            "code": ".map_err(|e| format!(\"migrating the stored `{id}` configuration entry: {e}\"))?;"
+          },
+          {
+            "line": 140,
+            "code": "tracing::info!("
+          },
+          {
+            "line": 141,
+            "code": "config_entry = id,"
+          },
+          {
+            "line": 143,
+            "code": "crate::config::EARLIER_EVENTS_KEY"
+          },
+          {
+            "line": 145,
+            "code": "Ok(())"
+          },
+          {
+            "line": 160,
+            "code": "tracing::info!("
+          },
+          {
+            "line": 162,
+            "code": "config_entry = id"
+          },
+          {
+            "line": 164,
+            "code": "Ok(StateConfig::default().normalized())"
+          },
+          {
+            "line": 179,
+            "code": "fn is_not_found(error: &str) -> bool {"
+          },
+          {
+            "line": 190,
+            "code": "let raw = error.trim();"
+          },
+          {
+            "line": 191,
+            "code": "let raw = raw.strip_prefix(RETRY_WRAPPER).unwrap_or(raw);"
+          },
+          {
+            "line": 192,
+            "code": "raw == \"NOT_FOUND\""
+          },
+          {
+            "line": 193,
+            "code": "|| raw == \"remote error (NOT_FOUND):\""
+          },
+          {
+            "line": 194,
+            "code": "|| raw.starts_with(\"remote error (NOT_FOUND): \")"
+          },
+          {
+            "line": 208,
+            "code": "Err(e) if is_not_found(&e) => Ok(None),"
+          },
+          {
+            "line": 209,
+            "code": "Err(e) => Err(e),"
+          },
+          {
+            "line": 215,
+            "code": "fn cadence_changed(current: &StateConfig, next: &StateConfig) -> bool {"
+          },
+          {
+            "line": 216,
+            "code": "current.save_interval_ms != next.save_interval_ms"
+          },
+          {
+            "line": 222,
+            "code": "fn adapter_changed(current: &StateConfig, next: &StateConfig) -> bool {"
+          },
+          {
+            "line": 223,
+            "code": "current.adapter != next.adapter"
+          },
+          {
+            "line": 244,
+            "code": "let ctx = ctx_for_fn.clone();"
+          },
+          {
+            "line": 245,
+            "code": "let apply_lock = apply_lock_for_fn.clone();"
+          },
+          {
+            "line": 246,
+            "code": "let engine = engine.clone();"
+          },
+          {
+            "line": 247,
+            "code": "async move {"
+          },
+          {
+            "line": 248,
+            "code": "on_config_change(&engine, &ctx, &apply_lock).await;"
+          },
+          {
+            "line": 249,
+            "code": "Ok::<_, Error>(ConfigChangeAck { ok: true })"
+          },
+          {
+            "line": 272,
+            "code": "async fn on_config_change(iii: &IIIClient, ctx: &Arc<StateCtx>, apply_lock: &ApplyLock) {"
+          },
+          {
+            "line": 278,
+            "code": "let _guard = apply_lock.lock().await;"
+          },
+          {
+            "line": 282,
+            "code": "let new = match fetch_config(iii).await {"
+          },
+          {
+            "line": 283,
+            "code": "Ok(cfg) => cfg,"
+          },
+          {
+            "line": 285,
+            "code": "tracing::error!(error = %e, \"config-change: fetch failed; keeping previous configuration\");"
+          },
+          {
+            "line": 286,
+            "code": "return;"
+          },
+          {
+            "line": 290,
+            "code": "let old = ctx.config.read().await.clone();"
+          },
+          {
+            "line": 297,
+            "code": "if cadence_changed(&old, &new)"
+          },
+          {
+            "line": 298,
+            "code": "&& let Err(e) = ctx"
+          },
+          {
+            "line": 299,
+            "code": ".adapter"
+          },
+          {
+            "line": 300,
+            "code": ".reconfigure(&json!({ \"save_interval_ms\": new.save_interval_ms }))"
+          },
+          {
+            "line": 301,
+            "code": ".await"
+          },
+          {
+            "line": 303,
+            "code": "tracing::warn!("
+          },
+          {
+            "line": 304,
+            "code": "error = %e,"
+          },
+          {
+            "line": 305,
+            "code": "\"state: save_interval_ms reconfigure failed; cadence unchanged\""
+          },
+          {
+            "line": 311,
+            "code": "if adapter_changed(&old, &new) {"
+          },
+          {
+            "line": 312,
+            "code": "tracing::warn!(\"state: `adapter` changed; restart-tier \u2014 applies at the next worker start\");"
+          },
+          {
+            "line": 315,
+            "code": "tracing::info!(\"state configuration reloaded\");"
+          },
+          {
+            "line": 340,
+            "code": "last_err = e.to_string();"
+          },
+          {
+            "line": 341,
+            "code": "if matches!(&e, iii_sdk::errors::Error::Remote { code, .. } if code == \"function_not_found\" || code == \"NOT_FOUND\")"
+          },
+          {
+            "line": 343,
+            "code": "return Err(last_err);"
+          },
+          {
+            "line": 345,
+            "code": "if attempt < CONFIG_RETRIES {"
+          },
+          {
+            "line": 346,
+            "code": "tokio::time::sleep(Duration::from_millis("
+          },
+          {
+            "line": 347,
+            "code": "CONFIG_RETRY_BACKOFF_MS * u64::from(attempt),"
+          },
+          {
+            "line": 349,
+            "code": ".await;"
+          },
+          {
+            "line": 354,
+            "code": "Err(format!("
+          },
+          {
+            "line": 355,
+            "code": "\"{function_id} failed after {CONFIG_RETRIES} attempts: {last_err}\""
+          }
+        ]
+      },
+      "src/disk_format.rs": {
+        "lines": 97,
+        "ran": 17,
+        "partly": [
+          {
+            "line": 156,
+            "code": "out.write_all(json)?;"
+          },
+          {
+            "line": 157,
+            "code": "out.write_all(&[0u8; 3][..padding])?;"
+          },
+          {
+            "line": 158,
+            "code": "out.write_all(&tagged_len.to_le_bytes())?;"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 67,
+            "code": "let len = json.len();"
+          },
+          {
+            "line": 68,
+            "code": "out.write_all(&large_header())"
+          },
+          {
+            "line": 69,
+            "code": ".context(\"failed to write the large-format header\")?;"
+          },
+          {
+            "line": 70,
+            "code": "let writer = rkyv::ser::writer::IoWriter::new(&mut *out);"
+          },
+          {
+            "line": 71,
+            "code": "rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(&KeyStorage(json), writer).map_err("
+          },
+          {
+            "line": 72,
+            "code": "|error| anyhow!(\"rkyv could not archive the {len}-byte scope JSON (large format v{LARGE_FORMAT_VERSION}): {error}\"),"
+          },
+          {
+            "line": 73,
+            "code": ")?;"
+          },
+          {
+            "line": 74,
+            "code": "Ok(())"
+          },
+          {
+            "line": 77,
+            "code": "fn large_header() -> [u8; HEADER_LEN] {"
+          },
+          {
+            "line": 78,
+            "code": "let mut header = [0u8; HEADER_LEN];"
+          },
+          {
+            "line": 79,
+            "code": "header[..8].copy_from_slice(&MAGIC);"
+          },
+          {
+            "line": 80,
+            "code": "header[8..12].copy_from_slice(&LARGE_FORMAT_VERSION.to_le_bytes());"
+          },
+          {
+            "line": 81,
+            "code": "header"
+          },
+          {
+            "line": 90,
+            "code": "pub(crate) fn read_scope<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {"
+          },
+          {
+            "line": 91,
+            "code": "let mut file = std::fs::File::open(path).context(\"failed to open the scope file\")?;"
+          },
+          {
+            "line": 92,
+            "code": "let size = usize::try_from(file.metadata()?.len()).context(\"scope file too large\")?;"
+          },
+          {
+            "line": 93,
+            "code": "let mut head = [0u8; HEADER_LEN];"
+          },
+          {
+            "line": 94,
+            "code": "let head_len = read_up_to(&mut file, &mut head)?;"
+          },
+          {
+            "line": 96,
+            "code": "if head_len == HEADER_LEN && head[..8] == MAGIC {"
+          },
+          {
+            "line": 97,
+            "code": "let version = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);"
+          },
+          {
+            "line": 98,
+            "code": "ensure!("
+          },
+          {
+            "line": 99,
+            "code": "version == LARGE_FORMAT_VERSION,"
+          },
+          {
+            "line": 100,
+            "code": "\"unsupported large-format version {version}; this worker reads v{LARGE_FORMAT_VERSION}\""
+          },
+          {
+            "line": 102,
+            "code": "let mut body = rkyv::util::AlignedVec::<16>::with_capacity(size - HEADER_LEN);"
+          },
+          {
+            "line": 103,
+            "code": "body.extend_from_reader(&mut file)"
+          },
+          {
+            "line": 104,
+            "code": ".context(\"failed to read the large-format body\")?;"
+          },
+          {
+            "line": 105,
+            "code": "let storage = rkyv::access::<ArchivedKeyStorage, rkyv::rancor::Error>(&body)"
+          },
+          {
+            "line": 106,
+            "code": ".map_err(|error| anyhow!(\"invalid large-format archive: {error}\"))?;"
+          },
+          {
+            "line": 107,
+            "code": "return serde_json::from_str(storage.0.as_str()).context(\"failed to decode the scope JSON\");"
+          },
+          {
+            "line": 110,
+            "code": "let mut bytes = Vec::with_capacity(size);"
+          },
+          {
+            "line": 111,
+            "code": "bytes.extend_from_slice(&head[..head_len]);"
+          },
+          {
+            "line": 112,
+            "code": "file.read_to_end(&mut bytes)"
+          },
+          {
+            "line": 113,
+            "code": ".context(\"failed to read the scope file\")?;"
+          },
+          {
+            "line": 114,
+            "code": "let json = decode_legacy(&bytes)?;"
+          },
+          {
+            "line": 115,
+            "code": "serde_json::from_str(json).context(\"failed to decode the scope JSON\")"
+          },
+          {
+            "line": 118,
+            "code": "fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {"
+          },
+          {
+            "line": 119,
+            "code": "let mut filled = 0;"
+          },
+          {
+            "line": 120,
+            "code": "while filled < buf.len() {"
+          },
+          {
+            "line": 121,
+            "code": "match reader.read(&mut buf[filled..]) {"
+          },
+          {
+            "line": 122,
+            "code": "Ok(0) => break,"
+          },
+          {
+            "line": 123,
+            "code": "Ok(n) => filled += n,"
+          },
+          {
+            "line": 124,
+            "code": "Err(error) if error.kind() == io::ErrorKind::Interrupted => {}"
+          },
+          {
+            "line": 125,
+            "code": "Err(error) => return Err(error),"
+          },
+          {
+            "line": 128,
+            "code": "Ok(filled)"
+          },
+          {
+            "line": 137,
+            "code": "let mut root = [0xff; LEGACY_ROOT_LEN];"
+          },
+          {
+            "line": 138,
+            "code": "root[..json.len()].copy_from_slice(json);"
+          },
+          {
+            "line": 139,
+            "code": "return out.write_all(&root);"
+          },
+          {
+            "line": 142,
+            "code": "return Err(io::Error::new("
+          },
+          {
+            "line": 143,
+            "code": "io::ErrorKind::InvalidInput,"
+          },
+          {
+            "line": 144,
+            "code": "format!("
+          },
+          {
+            "line": 145,
+            "code": "\"{}-byte JSON exceeds the legacy format limit of {LEGACY_MAX_JSON_BYTES} bytes\","
+          },
+          {
+            "line": 146,
+            "code": "json.len()"
+          },
+          {
+            "line": 164,
+            "code": "pub(crate) fn decode_legacy(bytes: &[u8]) -> anyhow::Result<&str> {"
+          },
+          {
+            "line": 165,
+            "code": "let Some(root_position) = bytes.len().checked_sub(LEGACY_ROOT_LEN) else {"
+          },
+          {
+            "line": 166,
+            "code": "bail!("
+          },
+          {
+            "line": 168,
+            "code": "bytes.len()"
+          },
+          {
+            "line": 171,
+            "code": "ensure!("
+          },
+          {
+            "line": 172,
+            "code": "root_position % 4 == 0,"
+          },
+          {
+            "line": 173,
+            "code": "\"legacy archive root at byte {root_position} is not 4-byte aligned\""
+          },
+          {
+            "line": 175,
+            "code": "let root = &bytes[root_position..];"
+          },
+          {
+            "line": 176,
+            "code": "let text = if root[0] & 0xc0 != 0x80 {"
+          },
+          {
+            "line": 177,
+            "code": "let len = root"
+          },
+          {
+            "line": 179,
+            "code": ".position(|byte| *byte == 0xff)"
+          },
+          {
+            "line": 180,
+            "code": ".unwrap_or(LEGACY_ROOT_LEN);"
+          },
+          {
+            "line": 181,
+            "code": "&root[..len]"
+          },
+          {
+            "line": 183,
+            "code": "let tagged_len = u32::from_le_bytes([root[0], root[1], root[2], root[3]]);"
+          },
+          {
+            "line": 184,
+            "code": "let len = ((tagged_len & 0x3f) | ((tagged_len & !0xff) >> 2)) as usize;"
+          },
+          {
+            "line": 185,
+            "code": "let offset = i32::from_le_bytes([root[4], root[5], root[6], root[7]]);"
+          },
+          {
+            "line": 186,
+            "code": "let start = isize::try_from(root_position)"
+          },
+          {
+            "line": 188,
+            "code": ".and_then(|position| position.checked_add(offset as isize))"
+          },
+          {
+            "line": 189,
+            "code": ".and_then(|start| usize::try_from(start).ok());"
+          },
+          {
+            "line": 190,
+            "code": "match start {"
+          },
+          {
+            "line": 192,
+            "code": "if start"
+          },
+          {
+            "line": 194,
+            "code": ".is_some_and(|end| end <= root_position) =>"
+          },
+          {
+            "line": 196,
+            "code": "&bytes[start..start + len]"
+          },
+          {
+            "line": 198,
+            "code": "_ => bail!(\"legacy archive string ({len} bytes at offset {offset}) is out of bounds\"),"
+          },
+          {
+            "line": 201,
+            "code": "std::str::from_utf8(text).context(\"legacy archive string is not UTF-8\")"
+          }
+        ]
+      },
+      "src/functions.rs": {
+        "lines": 553,
+        "ran": 244,
+        "partly": [
+          {
+            "line": 185,
+            "code": "self.inner.read().unwrap_or_else(|p| p.into_inner())"
+          },
+          {
+            "line": 202,
+            "code": ".all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')"
+          },
+          {
+            "line": 419,
+            "code": "reject_reserved_scope(&ctx.private, &input.scope)?;"
+          },
+          {
+            "line": 466,
+            "code": "reject_reserved_scope(&ctx.private, &input.scope)?;"
+          },
+          {
+            "line": 528,
+            "code": "let cfg = input.condition_config.ok_or_else(|| {"
+          },
+          {
+            "line": 562,
+            "code": "reject_reserved_scope(&ctx.private, &input.scope)?;"
+          },
+          {
+            "line": 589,
+            "code": "reject_reserved_scope(&ctx.private, &input.scope)?;"
+          },
+          {
+            "line": 637,
+            "code": "reject_reserved_scope(&ctx.private, &input.scope)?;"
+          },
+          {
+            "line": 677,
+            "code": "reject_reserved_scope(&ctx.private, &input.scope)?;"
+          },
+          {
+            "line": 710,
+            "code": "reject_reserved_scope(&ctx.private, &input.scope)?;"
+          },
+          {
+            "line": 882,
+            "code": "let caller = caller_worker_name(&client, &caller_worker_id).await?;"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 93,
+            "code": "pub fn owned_scopes(&self, functions_prefix: &str) -> std::collections::HashSet<String> {"
+          },
+          {
+            "line": 94,
+            "code": "self.read()"
+          },
+          {
+            "line": 95,
+            "code": ".namespaces"
+          },
+          {
+            "line": 97,
+            "code": ".filter(|n| n.functions_prefix == functions_prefix)"
+          },
+          {
+            "line": 98,
+            "code": ".flat_map(|n| n.scopes.iter().cloned())"
+          },
+          {
+            "line": 102,
+            "code": "pub fn snapshot(&self) -> Vec<PrivateNamespace> {"
+          },
+          {
+            "line": 103,
+            "code": "self.read().namespaces.clone()"
+          },
+          {
+            "line": 109,
+            "code": "pub fn claim(&self, functions_prefix: &str, scopes: &[String]) -> ClaimOutcome {"
+          },
+          {
+            "line": 110,
+            "code": "if let Some(scope) = scopes.iter().find(|scope| is_builtin_reserved_scope(scope)) {"
+          },
+          {
+            "line": 111,
+            "code": "return ClaimOutcome::Conflict(format!("
+          },
+          {
+            "line": 112,
+            "code": "\"scope `{scope}` is reserved by the state worker\""
+          },
+          {
+            "line": 115,
+            "code": "let mut claims = self.write();"
+          },
+          {
+            "line": 116,
+            "code": "let mut fresh = Vec::new();"
+          },
+          {
+            "line": 117,
+            "code": "for scope in scopes {"
+          },
+          {
+            "line": 118,
+            "code": "if claims.reserved.contains(scope) {"
+          },
+          {
+            "line": 119,
+            "code": "let owner = claims"
+          },
+          {
+            "line": 120,
+            "code": ".namespaces"
+          },
+          {
+            "line": 122,
+            "code": ".find(|n| n.scopes.iter().any(|s| s == scope))"
+          },
+          {
+            "line": 123,
+            "code": ".map(|n| n.functions_prefix.as_str())"
+          },
+          {
+            "line": 125,
+            "code": "if owner != functions_prefix {"
+          },
+          {
+            "line": 126,
+            "code": "return ClaimOutcome::Conflict(format!("
+          },
+          {
+            "line": 127,
+            "code": "\"scope `{scope}` is already claimed by namespace `{owner}`\""
+          },
+          {
+            "line": 130,
+            "code": "continue; // already ours"
+          },
+          {
+            "line": 132,
+            "code": "fresh.push(scope.clone());"
+          },
+          {
+            "line": 134,
+            "code": "if fresh.is_empty() {"
+          },
+          {
+            "line": 135,
+            "code": "return ClaimOutcome::AlreadyOwned;"
+          },
+          {
+            "line": 137,
+            "code": "for scope in &fresh {"
+          },
+          {
+            "line": 138,
+            "code": "claims.reserved.insert(scope.clone());"
+          },
+          {
+            "line": 140,
+            "code": "let namespace_is_new = match claims"
+          },
+          {
+            "line": 141,
+            "code": ".namespaces"
+          },
+          {
+            "line": 143,
+            "code": ".find(|n| n.functions_prefix == functions_prefix)"
+          },
+          {
+            "line": 146,
+            "code": "existing.scopes.extend(fresh.iter().cloned());"
+          },
+          {
+            "line": 147,
+            "code": "false"
+          },
+          {
+            "line": 150,
+            "code": "claims.namespaces.push(PrivateNamespace {"
+          },
+          {
+            "line": 151,
+            "code": "functions_prefix: functions_prefix.to_string(),"
+          },
+          {
+            "line": 152,
+            "code": "scopes: fresh.clone(),"
+          },
+          {
+            "line": 154,
+            "code": "true"
+          },
+          {
+            "line": 157,
+            "code": "ClaimOutcome::Claimed {"
+          },
+          {
+            "line": 158,
+            "code": "fresh,"
+          },
+          {
+            "line": 159,
+            "code": "namespace_is_new,"
+          },
+          {
+            "line": 167,
+            "code": "fn release(&self, functions_prefix: &str, scopes: &[String]) {"
+          },
+          {
+            "line": 168,
+            "code": "let mut claims = self.write();"
+          },
+          {
+            "line": 169,
+            "code": "for scope in scopes {"
+          },
+          {
+            "line": 170,
+            "code": "claims.reserved.remove(scope);"
+          },
+          {
+            "line": 172,
+            "code": "if let Some(namespace) = claims"
+          },
+          {
+            "line": 173,
+            "code": ".namespaces"
+          },
+          {
+            "line": 175,
+            "code": ".find(|n| n.functions_prefix == functions_prefix)"
+          },
+          {
+            "line": 177,
+            "code": "namespace.scopes.retain(|s| !scopes.contains(s));"
+          },
+          {
+            "line": 179,
+            "code": "claims"
+          },
+          {
+            "line": 181,
+            "code": ".retain(|n| n.functions_prefix != functions_prefix || !n.scopes.is_empty());"
+          },
+          {
+            "line": 188,
+            "code": "fn write(&self) -> std::sync::RwLockWriteGuard<'_, Claims> {"
+          },
+          {
+            "line": 189,
+            "code": "self.inner.write().unwrap_or_else(|p| p.into_inner())"
+          },
+          {
+            "line": 206,
+            "code": "pub fn internal_ids(functions_prefix: &str) -> (String, String, String) {"
+          },
+          {
+            "line": 207,
+            "code": "("
+          },
+          {
+            "line": 208,
+            "code": "format!(\"{functions_prefix}::state::get\"),"
+          },
+          {
+            "line": 209,
+            "code": "format!(\"{functions_prefix}::state::list\"),"
+          },
+          {
+            "line": 210,
+            "code": "format!(\"{functions_prefix}::state::compare-and-set\"),"
+          },
+          {
+            "line": 216,
+            "code": "return Err(Error::Handler(format!("
+          },
+          {
+            "line": 217,
+            "code": "\"RESERVED_SCOPE: `{scope}` is private worker bookkeeping\""
+          },
+          {
+            "line": 223,
+            "code": "fn require_owned_scope("
+          },
+          {
+            "line": 224,
+            "code": "owned: &std::collections::HashSet<String>,"
+          },
+          {
+            "line": 225,
+            "code": "prefix: &str,"
+          },
+          {
+            "line": 226,
+            "code": "scope: &str,"
+          },
+          {
+            "line": 228,
+            "code": "if !owned.contains(scope) {"
+          },
+          {
+            "line": 229,
+            "code": "return Err(Error::Handler(format!("
+          },
+          {
+            "line": 230,
+            "code": "\"INVALID_SCOPE: `{scope}` is not private state of namespace `{prefix}`\""
+          },
+          {
+            "line": 233,
+            "code": "Ok(())"
+          },
+          {
+            "line": 274,
+            "code": "async fn private_compare_and_set("
+          },
+          {
+            "line": 275,
+            "code": "ctx: &StateCtx,"
+          },
+          {
+            "line": 276,
+            "code": "prefix: &str,"
+          },
+          {
+            "line": 277,
+            "code": "input: PrivateCompareAndSetInput,"
+          },
+          {
+            "line": 278,
+            "code": ") -> Result<PrivateCompareAndSetResult, Error> {"
+          },
+          {
+            "line": 279,
+            "code": "let update = input.update;"
+          },
+          {
+            "line": 280,
+            "code": "require_owned_scope(&ctx.private.owned_scopes(prefix), prefix, &update.scope)?;"
+          },
+          {
+            "line": 281,
+            "code": "let outcome = ctx"
+          },
+          {
+            "line": 282,
+            "code": ".adapter"
+          },
+          {
+            "line": 283,
+            "code": ".compare_and_set("
+          },
+          {
+            "line": 284,
+            "code": "&update.scope,"
+          },
+          {
+            "line": 285,
+            "code": "&update.key,"
+          },
+          {
+            "line": 286,
+            "code": "update.expected.as_ref(),"
+          },
+          {
+            "line": 287,
+            "code": "update.value,"
+          },
+          {
+            "line": 289,
+            "code": ".await"
+          },
+          {
+            "line": 292,
+            "code": ".map_err(|_| Error::Handler(\"CAS_ERROR: private state update failed\".into()))?;"
+          },
+          {
+            "line": 293,
+            "code": "if input.durable {"
+          },
+          {
+            "line": 296,
+            "code": "ctx.adapter"
+          },
+          {
+            "line": 298,
+            "code": ".await"
+          },
+          {
+            "line": 300,
+            "code": ".map_err(|_| {"
+          },
+          {
+            "line": 301,
+            "code": "Error::Handler(\"FLUSH_ERROR: private state could not be persisted\".into())"
+          },
+          {
+            "line": 302,
+            "code": "})?;"
+          },
+          {
+            "line": 304,
+            "code": "Ok(match outcome {"
+          },
+          {
+            "line": 305,
+            "code": "CompareAndSetOutcome::Swapped { .. } => PrivateCompareAndSetResult {"
+          },
+          {
+            "line": 306,
+            "code": "swapped: true,"
+          },
+          {
+            "line": 307,
+            "code": "current: None,"
+          },
+          {
+            "line": 308,
+            "code": "durable: input.durable,"
+          },
+          {
+            "line": 310,
+            "code": "CompareAndSetOutcome::NotSwapped { current } => PrivateCompareAndSetResult {"
+          },
+          {
+            "line": 311,
+            "code": "swapped: false,"
+          },
+          {
+            "line": 312,
+            "code": "current: Some(current),"
+          },
+          {
+            "line": 313,
+            "code": "durable: input.durable,"
+          },
+          {
+            "line": 352,
+            "code": "return;"
+          },
+          {
+            "line": 355,
+            "code": "let build = || {"
+          },
+          {
+            "line": 356,
+            "code": "event("
+          },
+          {
+            "line": 357,
+            "code": "kind.clone(),"
+          },
+          {
+            "line": 358,
+            "code": "scope.to_owned(),"
+          },
+          {
+            "line": 359,
+            "code": "key.to_owned(),"
+          },
+          {
+            "line": 360,
+            "code": "old_value.cloned(),"
+          },
+          {
+            "line": 361,
+            "code": "new_value.clone(),"
+          },
+          {
+            "line": 391,
+            "code": "fn event("
+          },
+          {
+            "line": 392,
+            "code": "event_type: StateEventType,"
+          },
+          {
+            "line": 393,
+            "code": "scope: String,"
+          },
+          {
+            "line": 394,
+            "code": "key: String,"
+          },
+          {
+            "line": 395,
+            "code": "old_value: Option<Value>,"
+          },
+          {
+            "line": 396,
+            "code": "new_value: Value,"
+          },
+          {
+            "line": 398,
+            "code": "StateEventData {"
+          },
+          {
+            "line": 399,
+            "code": "message_type: \"state\".to_string(),"
+          },
+          {
+            "line": 400,
+            "code": "event_type,"
+          },
+          {
+            "line": 401,
+            "code": "scope,"
+          },
+          {
+            "line": 402,
+            "code": "key,"
+          },
+          {
+            "line": 403,
+            "code": "old_value,"
+          },
+          {
+            "line": 404,
+            "code": "new_value,"
+          },
+          {
+            "line": 421,
+            "code": "let size = crate::json_budget::size_within(&input.value, limit)"
+          },
+          {
+            "line": 422,
+            "code": ".map_err(|error| Error::Handler(format!(\"VALUE_SERIALIZATION_ERROR: {error}\")))?;"
+          },
+          {
+            "line": 423,
+            "code": "if size.is_none() {"
+          },
+          {
+            "line": 424,
+            "code": "return Err(Error::Handler(format!("
+          },
+          {
+            "line": 425,
+            "code": "\"VALUE_TOO_LARGE: value exceeds the configured max_value_bytes limit of {limit}\""
+          },
+          {
+            "line": 435,
+            "code": ".map_err(|e| {"
+          },
+          {
+            "line": 436,
+            "code": "Error::Handler(format!(\"SET_ERROR: Failed to set value: {e}\"))"
+          },
+          {
+            "line": 437,
+            "code": "})?;"
+          },
+          {
+            "line": 441,
+            "code": "StateEventType::Updated"
+          },
+          {
+            "line": 478,
+            "code": ".map_err(|e| Error::Handler(format!(\"CAS_ERROR: {e}\")))?;"
+          },
+          {
+            "line": 486,
+            "code": "StateEventType::Updated"
+          },
+          {
+            "line": 529,
+            "code": "Error::Handler("
+          },
+          {
+            "line": 530,
+            "code": "\"BARRIER_CONFIG: state::barrier needs `condition_config` \\"
+          },
+          {
+            "line": 531,
+            "code": "{ id, expect, key_from?, carry? } \u2014 on a harness::observe \\"
+          },
+          {
+            "line": 532,
+            "code": "observer it goes in `conditions: [{ function_id, config }]`\""
+          },
+          {
+            "line": 533,
+            "code": ".to_string(),"
+          },
+          {
+            "line": 535,
+            "code": "})?;"
+          },
+          {
+            "line": 542,
+            "code": ".map_err(|e| Error::Handler(format!(\"BARRIER_ERROR: {e}\")))?;"
+          },
+          {
+            "line": 567,
+            "code": ".map_err(|e| Error::Handler(format!(\"GET_ERROR: Failed to get value: {e}\")))"
+          },
+          {
+            "line": 595,
+            "code": ".map_err(|e| {"
+          },
+          {
+            "line": 596,
+            "code": "Error::Handler(format!("
+          },
+          {
+            "line": 597,
+            "code": "\"GET_ERROR: Failed to get value before delete: {e}\""
+          },
+          {
+            "line": 599,
+            "code": "})?;"
+          },
+          {
+            "line": 605,
+            "code": ".map_err(|e| {"
+          },
+          {
+            "line": 606,
+            "code": "Error::Handler(format!(\"DELETE_ERROR: Failed to delete value: {e}\"))"
+          },
+          {
+            "line": 607,
+            "code": "})?;"
+          },
+          {
+            "line": 644,
+            "code": ".map_err(|e| {"
+          },
+          {
+            "line": 645,
+            "code": "Error::Handler(format!(\"UPDATE_ERROR: Failed to update value: {e}\"))"
+          },
+          {
+            "line": 646,
+            "code": "})?;"
+          },
+          {
+            "line": 648,
+            "code": "StateEventType::Created"
+          },
+          {
+            "line": 683,
+            "code": ".map_err(|e| {"
+          },
+          {
+            "line": 684,
+            "code": "Error::Handler(format!(\"LIST_ERROR: Failed to list values: {e}\"))"
+          },
+          {
+            "line": 685,
+            "code": "})?;"
+          },
+          {
+            "line": 716,
+            "code": ".map_err(|e| {"
+          },
+          {
+            "line": 717,
+            "code": "Error::Handler(format!(\"LIST_KEYS_ERROR: Failed to list keys: {e}\"))"
+          },
+          {
+            "line": 718,
+            "code": "})?;"
+          },
+          {
+            "line": 741,
+            "code": ".map_err(|e| {"
+          },
+          {
+            "line": 742,
+            "code": "Error::Handler(format!(\"LIST_GROUPS_ERROR: Failed to list groups: {e}\"))"
+          },
+          {
+            "line": 743,
+            "code": "})?;"
+          },
+          {
+            "line": 801,
+            "code": "return None;"
+          },
+          {
+            "line": 805,
+            "code": ".or_else(|| {"
+          },
+          {
+            "line": 806,
+            "code": "stamped"
+          },
+          {
+            "line": 807,
+            "code": ".filter(|_| engine_observes == Some(false))"
+          },
+          {
+            "line": 808,
+            "code": ".map(str::to_string)"
+          },
+          {
+            "line": 824,
+            "code": ".map_err(|e| Error::Handler(format!(\"CALLER_LOOKUP_ERROR: {e}\")))?;"
+          },
+          {
+            "line": 834,
+            "code": ".ok_or_else(|| {"
+          },
+          {
+            "line": 835,
+            "code": "Error::Handler(format!("
+          },
+          {
+            "line": 836,
+            "code": "\"UNKNOWN_CALLER: worker id `{caller_worker_id}` is not registered\""
+          },
+          {
+            "line": 854,
+            "code": "return Err(Error::Handler("
+          },
+          {
+            "line": 855,
+            "code": "\"INVALID_PREFIX: functions_prefix must be non-empty [A-Za-z0-9_-]\""
+          },
+          {
+            "line": 856,
+            "code": ".to_string(),"
+          },
+          {
+            "line": 860,
+            "code": "return Err(Error::Handler("
+          },
+          {
+            "line": 861,
+            "code": "\"INVALID_SCOPE: scopes must be non-empty\".to_string(),"
+          },
+          {
+            "line": 869,
+            "code": "return Err(Error::Handler(format!("
+          },
+          {
+            "line": 870,
+            "code": "\"RESERVED_SCOPE: `{scope}` is state worker bookkeeping\""
+          },
+          {
+            "line": 877,
+            "code": ".ok_or_else(|| {"
+          },
+          {
+            "line": 878,
+            "code": "Error::Handler("
+          },
+          {
+            "line": 879,
+            "code": "\"UNKNOWN_CALLER: the engine did not identify the caller\".to_string(),"
+          },
+          {
+            "line": 881,
+            "code": "})?;"
+          },
+          {
+            "line": 892,
+            "code": "claim_and_persist(&ctx, &input.functions_prefix, &input.scopes).await?;"
+          },
+          {
+            "line": 893,
+            "code": "if claimed {"
+          },
+          {
+            "line": 897,
+            "code": "if namespace_is_new {"
+          },
+          {
+            "line": 898,
+            "code": "register_private_namespace_functions("
+          },
+          {
+            "line": 899,
+            "code": "&client,"
+          },
+          {
+            "line": 900,
+            "code": "&ctx,"
+          },
+          {
+            "line": 901,
+            "code": "&PrivateNamespace {"
+          },
+          {
+            "line": 902,
+            "code": "functions_prefix: input.functions_prefix.clone(),"
+          },
+          {
+            "line": 903,
+            "code": "scopes: scopes.clone(),"
+          },
+          {
+            "line": 907,
+            "code": "tracing::info!("
+          },
+          {
+            "line": 908,
+            "code": "prefix = %input.functions_prefix,"
+          },
+          {
+            "line": 910,
+            "code": "\"private namespace claimed\""
+          },
+          {
+            "line": 913,
+            "code": "let (get_id, list_id, cas_id) = internal_ids(&input.functions_prefix);"
+          },
+          {
+            "line": 914,
+            "code": "Ok(ClaimNamespaceResult {"
+          },
+          {
+            "line": 915,
+            "code": "claimed,"
+          },
+          {
+            "line": 916,
+            "code": "scopes,"
+          },
+          {
+            "line": 917,
+            "code": "functions: vec![get_id, list_id, cas_id],"
+          },
+          {
+            "line": 935,
+            "code": "async fn claim_and_persist("
+          },
+          {
+            "line": 936,
+            "code": "ctx: &Arc<StateCtx>,"
+          },
+          {
+            "line": 937,
+            "code": "functions_prefix: &str,"
+          },
+          {
+            "line": 938,
+            "code": "requested: &[String],"
+          },
+          {
+            "line": 939,
+            "code": ") -> Result<(bool, bool, Vec<String>), Error> {"
+          },
+          {
+            "line": 940,
+            "code": "let (fresh, namespace_is_new) = match ctx.private.claim(functions_prefix, requested) {"
+          },
+          {
+            "line": 942,
+            "code": "return Err(Error::Handler(format!(\"SCOPE_CONFLICT: {reason}\")));"
+          },
+          {
+            "line": 947,
+            "code": "} => (fresh, namespace_is_new),"
+          },
+          {
+            "line": 948,
+            "code": "ClaimOutcome::AlreadyOwned => (Vec::new(), false),"
+          },
+          {
+            "line": 951,
+            "code": "let claimed = !fresh.is_empty();"
+          },
+          {
+            "line": 952,
+            "code": "let mut scopes: Vec<String> = ctx"
+          },
+          {
+            "line": 953,
+            "code": ".private"
+          },
+          {
+            "line": 954,
+            "code": ".owned_scopes(functions_prefix)"
+          },
+          {
+            "line": 955,
+            "code": ".into_iter()"
+          },
+          {
+            "line": 957,
+            "code": "scopes.sort();"
+          },
+          {
+            "line": 958,
+            "code": "if claimed {"
+          },
+          {
+            "line": 964,
+            "code": "if let Err(error) = persist_claim(ctx, functions_prefix, &scopes).await {"
+          },
+          {
+            "line": 965,
+            "code": "ctx.private.release(functions_prefix, &fresh);"
+          },
+          {
+            "line": 966,
+            "code": "return Err(error);"
+          },
+          {
+            "line": 969,
+            "code": "Ok((claimed, namespace_is_new, scopes))"
+          },
+          {
+            "line": 972,
+            "code": "async fn persist_claim("
+          },
+          {
+            "line": 973,
+            "code": "ctx: &Arc<StateCtx>,"
+          },
+          {
+            "line": 974,
+            "code": "functions_prefix: &str,"
+          },
+          {
+            "line": 975,
+            "code": "scopes: &[String],"
+          },
+          {
+            "line": 976,
+            "code": ") -> Result<(), Error> {"
+          },
+          {
+            "line": 977,
+            "code": "ctx.adapter"
+          },
+          {
+            "line": 978,
+            "code": ".set("
+          },
+          {
+            "line": 979,
+            "code": "CLAIMS_SCOPE,"
+          },
+          {
+            "line": 980,
+            "code": "functions_prefix,"
+          },
+          {
+            "line": 981,
+            "code": "serde_json::json!({ \"functions_prefix\": functions_prefix, \"scopes\": scopes }),"
+          },
+          {
+            "line": 983,
+            "code": ".await"
+          },
+          {
+            "line": 986,
+            "code": ".map_err(|e| Error::Handler(format!(\"CLAIM_PERSIST_ERROR: {e}\")))"
+          },
+          {
+            "line": 1004,
+            "code": ".map_err(|error| {"
+          },
+          {
+            "line": 1005,
+            "code": "anyhow::anyhow!(\"could not read persisted private-namespace claims: {error}\")"
+          },
+          {
+            "line": 1006,
+            "code": "})?;"
+          },
+          {
+            "line": 1008,
+            "code": "let Ok(namespace) = <PrivateNamespace as serde::Deserialize>::deserialize(value.as_ref())"
+          },
+          {
+            "line": 1010,
+            "code": "tracing::error!(?value, \"skipping unreadable private-namespace claim\");"
+          },
+          {
+            "line": 1011,
+            "code": "continue;"
+          },
+          {
+            "line": 1013,
+            "code": "match ctx"
+          },
+          {
+            "line": 1014,
+            "code": ".private"
+          },
+          {
+            "line": 1018,
+            "code": "tracing::error!("
+          },
+          {
+            "line": 1019,
+            "code": "prefix = %namespace.functions_prefix,"
+          },
+          {
+            "line": 1021,
+            "code": "\"persisted claim conflicts; skipped\""
+          },
+          {
+            "line": 1025,
+            "code": "register_private_namespace_functions(iii, ctx, &namespace);"
+          },
+          {
+            "line": 1026,
+            "code": "tracing::info!("
+          },
+          {
+            "line": 1027,
+            "code": "prefix = %namespace.functions_prefix,"
+          },
+          {
+            "line": 1028,
+            "code": "scopes = ?namespace.scopes,"
+          },
+          {
+            "line": 1029,
+            "code": "\"private namespace restored\""
+          },
+          {
+            "line": 1043,
+            "code": "fn register_private_namespace_functions("
+          },
+          {
+            "line": 1044,
+            "code": "iii: &Arc<IIIClient>,"
+          },
+          {
+            "line": 1045,
+            "code": "ctx: &Arc<StateCtx>,"
+          },
+          {
+            "line": 1046,
+            "code": "namespace: &PrivateNamespace,"
+          },
+          {
+            "line": 1048,
+            "code": "let internal = serde_json::json!({ \"internal\": true, \"trace_hidden\": true });"
+          },
+          {
+            "line": 1049,
+            "code": "let prefix = namespace.functions_prefix.clone();"
+          },
+          {
+            "line": 1050,
+            "code": "let (get_id, list_id, cas_id) = internal_ids(&prefix);"
+          },
+          {
+            "line": 1053,
+            "code": "let ctx = ctx.clone();"
+          },
+          {
+            "line": 1054,
+            "code": "let prefix = prefix.clone();"
+          },
+          {
+            "line": 1055,
+            "code": "iii.register_function("
+          },
+          {
+            "line": 1056,
+            "code": "&get_id,"
+          },
+          {
+            "line": 1057,
+            "code": "RegisterFunction::new_async(move |input: StateGetInput| {"
+          },
+          {
+            "line": 1058,
+            "code": "let ctx = ctx.clone();"
+          },
+          {
+            "line": 1059,
+            "code": "let prefix = prefix.clone();"
+          },
+          {
+            "line": 1060,
+            "code": "async move {"
+          },
+          {
+            "line": 1061,
+            "code": "require_owned_scope(&ctx.private.owned_scopes(&prefix), &prefix, &input.scope)?;"
+          },
+          {
+            "line": 1062,
+            "code": "ctx.adapter"
+          },
+          {
+            "line": 1064,
+            "code": ".await"
+          },
+          {
+            "line": 1066,
+            "code": ".map_err(|e| Error::Handler(format!(\"GET_ERROR: {e}\")))"
+          },
+          {
+            "line": 1069,
+            "code": ".description(format!("
+          },
+          {
+            "line": 1071,
+            "code": "namespace.functions_prefix"
+          },
+          {
+            "line": 1073,
+            "code": ".metadata(internal.clone())"
+          },
+          {
+            "line": 1074,
+            "code": ".response_format(json_value_or_null_schema("
+          },
+          {
+            "line": 1075,
+            "code": "\"PrivateStateGetResponse\","
+          },
+          {
+            "line": 1076,
+            "code": "\"The raw private value, or null if absent.\","
+          },
+          {
+            "line": 1082,
+            "code": "let ctx = ctx.clone();"
+          },
+          {
+            "line": 1083,
+            "code": "let prefix = prefix.clone();"
+          },
+          {
+            "line": 1084,
+            "code": "iii.register_function("
+          },
+          {
+            "line": 1085,
+            "code": "&list_id,"
+          },
+          {
+            "line": 1086,
+            "code": "RegisterFunction::new_async(move |input: StateGetGroupInput| {"
+          },
+          {
+            "line": 1087,
+            "code": "let ctx = ctx.clone();"
+          },
+          {
+            "line": 1088,
+            "code": "let prefix = prefix.clone();"
+          },
+          {
+            "line": 1089,
+            "code": "async move {"
+          },
+          {
+            "line": 1090,
+            "code": "require_owned_scope(&ctx.private.owned_scopes(&prefix), &prefix, &input.scope)?;"
+          },
+          {
+            "line": 1091,
+            "code": "let values = ctx"
+          },
+          {
+            "line": 1092,
+            "code": ".adapter"
+          },
+          {
+            "line": 1094,
+            "code": ".await"
+          },
+          {
+            "line": 1096,
+            "code": ".map_err(|e| Error::Handler(format!(\"LIST_ERROR: {e}\")))?;"
+          },
+          {
+            "line": 1097,
+            "code": "Ok(Some(values))"
+          },
+          {
+            "line": 1100,
+            "code": ".description(format!("
+          },
+          {
+            "line": 1102,
+            "code": "namespace.functions_prefix"
+          },
+          {
+            "line": 1104,
+            "code": ".metadata(internal.clone())"
+          },
+          {
+            "line": 1105,
+            "code": ".response_format(json_value_or_null_schema("
+          },
+          {
+            "line": 1106,
+            "code": "\"PrivateStateListResponse\","
+          },
+          {
+            "line": 1107,
+            "code": "\"Private values in the given scope.\","
+          },
+          {
+            "line": 1113,
+            "code": "let ctx = ctx.clone();"
+          },
+          {
+            "line": 1114,
+            "code": "iii.register_function("
+          },
+          {
+            "line": 1115,
+            "code": "&cas_id,"
+          },
+          {
+            "line": 1116,
+            "code": "RegisterFunction::new_async(move |input: PrivateCompareAndSetInput| {"
+          },
+          {
+            "line": 1117,
+            "code": "let ctx = ctx.clone();"
+          },
+          {
+            "line": 1118,
+            "code": "let prefix = prefix.clone();"
+          },
+          {
+            "line": 1119,
+            "code": "async move { private_compare_and_set(&ctx, &prefix, input).await }"
+          },
+          {
+            "line": 1121,
+            "code": ".description(format!("
+          },
+          {
+            "line": 1123,
+            "code": "namespace.functions_prefix"
+          },
+          {
+            "line": 1125,
+            "code": ".metadata(internal),"
+          }
+        ]
+      },
+      "src/json_budget.rs": {
+        "lines": 19,
+        "ran": 0,
+        "partly": [],
+        "not_run": [
+          {
+            "line": 5,
+            "code": "pub(crate) fn size_within("
+          },
+          {
+            "line": 6,
+            "code": "value: &impl Serialize,"
+          },
+          {
+            "line": 7,
+            "code": "limit: usize,"
+          },
+          {
+            "line": 15,
+            "code": "fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {"
+          },
+          {
+            "line": 16,
+            "code": "if bytes.len() > self.limit.saturating_sub(self.used) {"
+          },
+          {
+            "line": 17,
+            "code": "self.exceeded = true;"
+          },
+          {
+            "line": 18,
+            "code": "return Err(io::Error::other(\"JSON byte budget exceeded\"));"
+          },
+          {
+            "line": 20,
+            "code": "self.used += bytes.len();"
+          },
+          {
+            "line": 21,
+            "code": "Ok(bytes.len())"
+          },
+          {
+            "line": 23,
+            "code": "fn flush(&mut self) -> io::Result<()> {"
+          },
+          {
+            "line": 24,
+            "code": "Ok(())"
+          },
+          {
+            "line": 27,
+            "code": "let mut counter = Counter {"
+          },
+          {
+            "line": 28,
+            "code": "used: 0,"
+          },
+          {
+            "line": 29,
+            "code": "limit,"
+          },
+          {
+            "line": 30,
+            "code": "exceeded: false,"
+          },
+          {
+            "line": 32,
+            "code": "match serde_json::to_writer(&mut counter, value) {"
+          },
+          {
+            "line": 33,
+            "code": "Ok(()) => Ok(Some(counter.used)),"
+          },
+          {
+            "line": 34,
+            "code": "Err(_) if counter.exceeded => Ok(None),"
+          },
+          {
+            "line": 35,
+            "code": "Err(error) => Err(error),"
+          }
+        ]
+      },
+      "src/main.rs": {
+        "lines": 58,
+        "ran": 33,
+        "partly": [
+          {
+            "line": 100,
+            "code": ".context(\"registering state configuration schema\")?;"
+          },
+          {
+            "line": 104,
+            "code": ".context(\"loading state configuration\")?;"
+          },
+          {
+            "line": 106,
+            "code": "let boot = iii_state::boot::start(iii.clone(), config.clone()).await?;"
+          },
+          {
+            "line": 114,
+            "code": "wait_for_shutdown_signal().await?;"
+          },
+          {
+            "line": 135,
+            "code": "let mut sigterm = signal(SignalKind::terminate())?;"
+          },
+          {
+            "line": 137,
+            "code": "r = tokio::signal::ctrl_c() => r,"
+          },
+          {
+            "line": 138,
+            "code": "_ = sigterm.recv() => Ok(()),"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 54,
+            "code": "println!("
+          },
+          {
+            "line": 56,
+            "code": "serde_json::to_string_pretty(&iii_state::manifest::build_manifest()).unwrap()"
+          },
+          {
+            "line": 58,
+            "code": "return Ok(());"
+          },
+          {
+            "line": 66,
+            "code": "Some(path) => match std::fs::read_to_string(path)"
+          },
+          {
+            "line": 67,
+            "code": ".map_err(|e| e.to_string())"
+          },
+          {
+            "line": 68,
+            "code": ".and_then(|s| {"
+          },
+          {
+            "line": 69,
+            "code": "serde_yaml_ng::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string())"
+          },
+          {
+            "line": 71,
+            "code": ".and_then(|mut seed| {"
+          },
+          {
+            "line": 72,
+            "code": "StateConfig::migrate_stored(&mut seed);"
+          },
+          {
+            "line": 73,
+            "code": "StateConfig::from_json(&seed)"
+          },
+          {
+            "line": 74,
+            "code": "}) {"
+          },
+          {
+            "line": 76,
+            "code": "tracing::info!(path = %path, \"loaded seed config\");"
+          },
+          {
+            "line": 77,
+            "code": "Some(c.normalized())"
+          },
+          {
+            "line": 80,
+            "code": "tracing::warn!(path = %path, error = %e, \"failed to load --config seed; continuing without seed\");"
+          },
+          {
+            "line": 81,
+            "code": "None"
+          },
+          {
+            "line": 115,
+            "code": "tracing::info!(\"iii-state shutting down\");"
+          },
+          {
+            "line": 124,
+            "code": "iii.shutdown_async().await;"
+          },
+          {
+            "line": 125,
+            "code": "boot.shutdown().await;"
+          }
+        ]
+      },
+      "src/manifest.rs": {
+        "lines": 8,
+        "ran": 0,
+        "partly": [],
+        "not_run": [
+          {
+            "line": 12,
+            "code": "pub fn build_manifest() -> ModuleManifest {"
+          },
+          {
+            "line": 13,
+            "code": "ModuleManifest {"
+          },
+          {
+            "line": 14,
+            "code": "name: env!(\"CARGO_PKG_NAME\").to_string(),"
+          },
+          {
+            "line": 15,
+            "code": "version: env!(\"CARGO_PKG_VERSION\").to_string(),"
+          },
+          {
+            "line": 16,
+            "code": "description: \"Key-value state with an observable change event (state::on-changed).\""
+          },
+          {
+            "line": 17,
+            "code": ".to_string(),"
+          },
+          {
+            "line": 18,
+            "code": "default_config: crate::config::StateConfig::default().to_json(),"
+          },
+          {
+            "line": 19,
+            "code": "supported_targets: vec![env!(\"TARGET\").to_string()],"
+          }
+        ]
+      },
+      "src/on_changed.rs": {
+        "lines": 31,
+        "ran": 15,
+        "partly": [
+          {
+            "line": 90,
+            "code": "RegisterFunction::new(|event: Value| Ok::<_, Error>(event))"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 62,
+            "code": "async fn emit(&self, event: Value) {"
+          },
+          {
+            "line": 107,
+            "code": "emitter.emit(event_json(build())).await;"
+          },
+          {
+            "line": 113,
+            "code": "pub(crate) fn event_json(event: StateEventData) -> Value {"
+          },
+          {
+            "line": 114,
+            "code": "let kind = match event.event_type {"
+          },
+          {
+            "line": 115,
+            "code": "StateEventType::Created => \"state:created\","
+          },
+          {
+            "line": 116,
+            "code": "StateEventType::Updated => \"state:updated\","
+          },
+          {
+            "line": 117,
+            "code": "StateEventType::Deleted => \"state:deleted\","
+          },
+          {
+            "line": 119,
+            "code": "let mut object = serde_json::Map::new();"
+          },
+          {
+            "line": 120,
+            "code": "object.insert(\"type\".into(), Value::String(event.message_type));"
+          },
+          {
+            "line": 121,
+            "code": "object.insert(\"event_type\".into(), Value::String(kind.into()));"
+          },
+          {
+            "line": 122,
+            "code": "object.insert(\"scope\".into(), Value::String(event.scope));"
+          },
+          {
+            "line": 123,
+            "code": "object.insert(\"key\".into(), Value::String(event.key));"
+          },
+          {
+            "line": 124,
+            "code": "object.insert(\"old_value\".into(), event.old_value.unwrap_or(Value::Null));"
+          },
+          {
+            "line": 125,
+            "code": "object.insert(\"new_value\".into(), event.new_value);"
+          },
+          {
+            "line": 126,
+            "code": "Value::Object(object)"
+          }
+        ]
+      },
+      "src/store.rs": {
+        "lines": 365,
+        "ran": 238,
+        "partly": [
+          {
+            "line": 154,
+            "code": "std::fs::create_dir_all(dir).fx::<Write<Entry>>()?;"
+          },
+          {
+            "line": 158,
+            "code": "let json = serde_json::to_string(value)?;"
+          },
+          {
+            "line": 170,
+            "code": "result.with_context(|| format!(\"failed to persist {json_len}-byte scope JSON\"))"
+          },
+          {
+            "line": 175,
+            "code": "let file = std::fs::File::create(temp_path)?;"
+          },
+          {
+            "line": 177,
+            "code": "disk_format::write_scope(&mut buffered, json)?;"
+          },
+          {
+            "line": 179,
+            "code": "buffered.flush()?;"
+          },
+          {
+            "line": 181,
+            "code": "std::fs::rename(temp_path, path)?;"
+          },
+          {
+            "line": 231,
+            "code": "tracing::debug!(\"Initializing KvStore with config: {:?}\", config);"
+          },
+          {
+            "line": 416,
+            "code": ".await?"
+          },
+          {
+            "line": 638,
+            "code": "let (next, decision) = crate::barrier::arrive(current.as_ref(), cfg, event)?;"
+          },
+          {
+            "line": 640,
+            "code": "serde_json::to_value(&next).map_err(|e| format!(\"barrier state serialize: {e}\"))?;"
+          },
+          {
+            "line": 642,
+            "code": "None | Some(Value::Null) => next.arrived.is_empty() && !next.complete,"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 53,
+            "code": "fn retry_delay(failures: u32) -> std::time::Duration {"
+          },
+          {
+            "line": 54,
+            "code": "let doublings = failures.saturating_sub(1).min(16);"
+          },
+          {
+            "line": 55,
+            "code": "RETRY_BASE_DELAY"
+          },
+          {
+            "line": 56,
+            "code": ".saturating_mul(1 << doublings)"
+          },
+          {
+            "line": 79,
+            "code": "_ => out.push_str(&format!(\"%{:02X}\", byte)),"
+          },
+          {
+            "line": 85,
+            "code": "fn decode_index(encoded: &str) -> Option<String> {"
+          },
+          {
+            "line": 86,
+            "code": "let mut bytes = Vec::with_capacity(encoded.len());"
+          },
+          {
+            "line": 87,
+            "code": "let mut iter = encoded.as_bytes().iter().copied();"
+          },
+          {
+            "line": 88,
+            "code": "while let Some(byte) = iter.next() {"
+          },
+          {
+            "line": 89,
+            "code": "if byte == b'%' {"
+          },
+          {
+            "line": 90,
+            "code": "let high = iter.next()?;"
+          },
+          {
+            "line": 91,
+            "code": "let low = iter.next()?;"
+          },
+          {
+            "line": 92,
+            "code": "let high = (high as char).to_digit(16)? as u8;"
+          },
+          {
+            "line": 93,
+            "code": "let low = (low as char).to_digit(16)? as u8;"
+          },
+          {
+            "line": 94,
+            "code": "bytes.push((high << 4) | low);"
+          },
+          {
+            "line": 96,
+            "code": "bytes.push(byte);"
+          },
+          {
+            "line": 99,
+            "code": "String::from_utf8(bytes).ok()"
+          },
+          {
+            "line": 106,
+            "code": "fn index_from_path(path: &Path) -> Option<String> {"
+          },
+          {
+            "line": 107,
+            "code": "let file_name = path.file_name()?.to_string_lossy();"
+          },
+          {
+            "line": 108,
+            "code": "let file_name = file_name.strip_suffix(&format!(\".{}\", KEY_FILE_EXTENSION))?;"
+          },
+          {
+            "line": 109,
+            "code": "decode_index(file_name)"
+          },
+          {
+            "line": 117,
+            "code": "tracing::info!(error = ?err, \"storage directory not found, starting empty\");"
+          },
+          {
+            "line": 118,
+            "code": "return store;"
+          },
+          {
+            "line": 123,
+            "code": "let path = entry.path();"
+          },
+          {
+            "line": 124,
+            "code": "if !path.is_file() {"
+          },
+          {
+            "line": 125,
+            "code": "continue;"
+          },
+          {
+            "line": 127,
+            "code": "if path.extension() != Some(OsStr::new(KEY_FILE_EXTENSION)) {"
+          },
+          {
+            "line": 128,
+            "code": "continue;"
+          },
+          {
+            "line": 130,
+            "code": "let index = match index_from_path(&path) {"
+          },
+          {
+            "line": 131,
+            "code": "Some(index) => index,"
+          },
+          {
+            "line": 133,
+            "code": "tracing::warn!(path = %path.display(), \"invalid index filename, skipping\");"
+          },
+          {
+            "line": 134,
+            "code": "continue;"
+          },
+          {
+            "line": 137,
+            "code": "let value = match disk_format::read_scope::<Scope>(&path).fx::<Read<Entry>>() {"
+          },
+          {
+            "line": 138,
+            "code": "Ok(value) => value,"
+          },
+          {
+            "line": 140,
+            "code": "tracing::warn!(error = format!(\"{err:#}\"), path = %path.display(), \"failed to load index file\");"
+          },
+          {
+            "line": 141,
+            "code": "continue;"
+          },
+          {
+            "line": 144,
+            "code": "store.insert(index, value);"
+          },
+          {
+            "line": 162,
+            "code": "match std::fs::remove_file(&temp_path).fx::<Delete<Entry>>() {"
+          },
+          {
+            "line": 163,
+            "code": "Ok(()) => {}"
+          },
+          {
+            "line": 164,
+            "code": "Err(err) if err.kind() == ErrorKind::NotFound => {}"
+          },
+          {
+            "line": 166,
+            "code": "tracing::warn!(error = %err, path = %temp_path.display(), \"failed to remove temporary scope file\");"
+          },
+          {
+            "line": 185,
+            "code": "fn delete_index_from_disk(dir: &Path, index: &str) -> anyhow::Result<()> {"
+          },
+          {
+            "line": 186,
+            "code": "let path = dir.join(index_file_name(index));"
+          },
+          {
+            "line": 187,
+            "code": "match std::fs::remove_file(&path).fx::<Delete<Entry>>() {"
+          },
+          {
+            "line": 188,
+            "code": "Ok(()) => Ok(()),"
+          },
+          {
+            "line": 189,
+            "code": "Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),"
+          },
+          {
+            "line": 190,
+            "code": "Err(err) => Err(err.into()),"
+          },
+          {
+            "line": 199,
+            "code": "fn requeue(dirty: &Arc<RwLock<HashMap<String, DirtyOp>>>, index: String, op: DirtyOp) {"
+          },
+          {
+            "line": 200,
+            "code": "dirty.blocking_write().entry(index).or_insert(op);"
+          },
+          {
+            "line": 239,
+            "code": ".unwrap_or_else(|| \"file_based\".to_string());"
+          },
+          {
+            "line": 242,
+            "code": "tracing::warn!("
+          },
+          {
+            "line": 243,
+            "code": "\"DO NOT USE IN_MEMORY STORE_METHOD IN PRODUCTION - DATA WILL BE LOST ON SHUTDOWN\""
+          },
+          {
+            "line": 254,
+            "code": ".unwrap_or_else(|| iii_worker_paths::default_path(\"data/state\"));"
+          },
+          {
+            "line": 268,
+            "code": "tracing::error!(error = ?err, path = %dir.display(), \"failed to create storage directory\");"
+          },
+          {
+            "line": 272,
+            "code": "\"in_memory\" => None,"
+          },
+          {
+            "line": 274,
+            "code": "tracing::warn!(store_method = %other, \"Unknown store_method, defaulting to in_memory\");"
+          },
+          {
+            "line": 275,
+            "code": "None"
+          },
+          {
+            "line": 281,
+            "code": "None => HashMap::new(),"
+          },
+          {
+            "line": 308,
+            "code": "return;"
+          },
+          {
+            "line": 318,
+            "code": "let _ = previous.send(true);"
+          },
+          {
+            "line": 335,
+            "code": "pub fn reconfigure(&self, config: &Value) {"
+          },
+          {
+            "line": 336,
+            "code": "if self.file_store_dir.is_none() {"
+          },
+          {
+            "line": 337,
+            "code": "return;"
+          },
+          {
+            "line": 339,
+            "code": "let interval = config"
+          },
+          {
+            "line": 341,
+            "code": ".and_then(|v| v.as_u64())"
+          },
+          {
+            "line": 342,
+            "code": ".filter(|&n| n > 0)"
+          },
+          {
+            "line": 343,
+            "code": ".unwrap_or(self.default_interval)"
+          },
+          {
+            "line": 344,
+            "code": ".max(MIN_SAVE_INTERVAL_MS);"
+          },
+          {
+            "line": 345,
+            "code": "tracing::info!("
+          },
+          {
+            "line": 346,
+            "code": "save_interval_ms = interval,"
+          },
+          {
+            "line": 347,
+            "code": "\"[KvStore] respawning save loop at new cadence\""
+          },
+          {
+            "line": 349,
+            "code": "self.spawn_save_loop(interval);"
+          },
+          {
+            "line": 369,
+            "code": "if changed.is_err() || *stop_rx.borrow() {"
+          },
+          {
+            "line": 370,
+            "code": "tracing::debug!(\"[KvStore] save loop stopped\");"
+          },
+          {
+            "line": 371,
+            "code": "break;"
+          },
+          {
+            "line": 433,
+            "code": ".is_some_and(|retry| retry.next_attempt > now);"
+          },
+          {
+            "line": 436,
+            "code": "requeue(dirty, index, op);"
+          },
+          {
+            "line": 437,
+            "code": "continue;"
+          },
+          {
+            "line": 448,
+            "code": "_ => delete_index_from_disk(dir, &index),"
+          },
+          {
+            "line": 456,
+            "code": "let mut retries = lock_backoff(backoff);"
+          },
+          {
+            "line": 457,
+            "code": "let retry = retries.entry(index.clone()).or_insert(RetryBackoff {"
+          },
+          {
+            "line": 458,
+            "code": "failures: 0,"
+          },
+          {
+            "line": 459,
+            "code": "next_attempt: std::time::Instant::now(),"
+          },
+          {
+            "line": 461,
+            "code": "retry.failures = retry.failures.saturating_add(1);"
+          },
+          {
+            "line": 462,
+            "code": "let delay = retry_delay(retry.failures);"
+          },
+          {
+            "line": 463,
+            "code": "retry.next_attempt = std::time::Instant::now() + delay;"
+          },
+          {
+            "line": 464,
+            "code": "(retry.failures, delay)"
+          },
+          {
+            "line": 466,
+            "code": "tracing::error!("
+          },
+          {
+            "line": 467,
+            "code": "error = format!(\"{error:#}\"),"
+          },
+          {
+            "line": 468,
+            "code": "index = %index,"
+          },
+          {
+            "line": 470,
+            "code": "retry_in_secs = delay.as_secs(),"
+          },
+          {
+            "line": 471,
+            "code": "\"failed to persist index\""
+          },
+          {
+            "line": 473,
+            "code": "failed += 1;"
+          },
+          {
+            "line": 476,
+            "code": "requeue(dirty, index, op);"
+          },
+          {
+            "line": 481,
+            "code": "anyhow::bail!(\"{failed} scope(s) failed to persist and were requeued\");"
+          },
+          {
+            "line": 489,
+            "code": "pub async fn flush(&self) -> anyhow::Result<()> {"
+          },
+          {
+            "line": 490,
+            "code": "match &self.file_store_dir {"
+          },
+          {
+            "line": 492,
+            "code": "Self::flush_dirty("
+          },
+          {
+            "line": 493,
+            "code": "&self.store,"
+          },
+          {
+            "line": 494,
+            "code": "&self.dirty,"
+          },
+          {
+            "line": 495,
+            "code": "&self.flush_lock,"
+          },
+          {
+            "line": 496,
+            "code": "&self.backoff,"
+          },
+          {
+            "line": 497,
+            "code": "dir,"
+          },
+          {
+            "line": 498,
+            "code": "true,"
+          },
+          {
+            "line": 500,
+            "code": ".await"
+          },
+          {
+            "line": 502,
+            "code": "None => Ok(()),"
+          },
+          {
+            "line": 546,
+            "code": "store.remove(&index);"
+          },
+          {
+            "line": 547,
+            "code": "Some(DirtyOp::Delete)"
+          },
+          {
+            "line": 552,
+            "code": "None"
+          },
+          {
+            "line": 556,
+            "code": "(None, None)"
+          },
+          {
+            "line": 570,
+            "code": "pub async fn delete(&self, index: String, key: String) -> StreamDeleteResult {"
+          },
+          {
+            "line": 571,
+            "code": "let removed = self.remove_shared(index, key).await;"
+          },
+          {
+            "line": 572,
+            "code": "StreamDeleteResult {"
+          },
+          {
+            "line": 573,
+            "code": "old_value: removed.map(Arc::unwrap_or_clone),"
+          },
+          {
+            "line": 646,
+            "code": "return Ok(decision);"
+          }
+        ]
+      },
+      "src/structs.rs": {
+        "lines": 12,
+        "ran": 10,
+        "partly": [],
+        "not_run": [
+          {
+            "line": 59,
+            "code": "fn from(value: Value) -> Self {"
+          },
+          {
+            "line": 60,
+            "code": "Self(std::sync::Arc::new(value))"
+          }
+        ]
+      },
+      "src/ui.rs": {
+        "lines": 5,
+        "ran": 5,
+        "partly": [],
+        "not_run": []
+      },
+      "src/update_ops.rs": {
+        "lines": 368,
+        "ran": 32,
+        "partly": [
+          {
+            "line": 321,
+            "code": "let mut current = old_value.unwrap_or_else(|| Value::Object(Map::new()));"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 37,
+            "code": "fn err(op_index: usize, code: &str, message: String) -> UpdateOpError {"
+          },
+          {
+            "line": 38,
+            "code": "UpdateOpError {"
+          },
+          {
+            "line": 39,
+            "code": "op_index,"
+          },
+          {
+            "line": 40,
+            "code": "code: code.to_string(),"
+          },
+          {
+            "line": 41,
+            "code": "message,"
+          },
+          {
+            "line": 42,
+            "code": "doc_url: Some(DOC_URL_BASE.to_string()),"
+          },
+          {
+            "line": 49,
+            "code": "fn merge_path_segments(path: &Option<MergePath>) -> &[String] {"
+          },
+          {
+            "line": 50,
+            "code": "match path {"
+          },
+          {
+            "line": 51,
+            "code": "None => &[],"
+          },
+          {
+            "line": 53,
+            "code": "if s.is_empty() {"
+          },
+          {
+            "line": 54,
+            "code": "&[]"
+          },
+          {
+            "line": 56,
+            "code": "std::slice::from_ref(s)"
+          },
+          {
+            "line": 59,
+            "code": "Some(MergePath::Segments(v)) => v.as_slice(),"
+          },
+          {
+            "line": 65,
+            "code": "&[]"
+          },
+          {
+            "line": 71,
+            "code": "fn path_error_code(op_name: &str, reason: &str) -> String {"
+          },
+          {
+            "line": 72,
+            "code": "match (op_name, reason) {"
+          },
+          {
+            "line": 73,
+            "code": "(\"merge\", \"too_deep\") => ERR_PATH_TOO_DEEP.to_string(),"
+          },
+          {
+            "line": 74,
+            "code": "(\"merge\", \"segment_too_long\") => ERR_SEGMENT_TOO_LONG.to_string(),"
+          },
+          {
+            "line": 75,
+            "code": "(\"merge\", \"empty_segment\") => ERR_EMPTY_SEGMENT.to_string(),"
+          },
+          {
+            "line": 76,
+            "code": "(\"merge\", \"proto_polluted\") => ERR_PATH_PROTO.to_string(),"
+          },
+          {
+            "line": 77,
+            "code": "_ => format!(\"{op_name}.path.{reason}\"),"
+          },
+          {
+            "line": 88,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 89,
+            "code": "op_index,"
+          },
+          {
+            "line": 90,
+            "code": "&path_error_code(op_name, \"too_deep\"),"
+          },
+          {
+            "line": 91,
+            "code": "format!("
+          },
+          {
+            "line": 92,
+            "code": "\"Path depth {} exceeds maximum of {}\","
+          },
+          {
+            "line": 93,
+            "code": "segments.len(),"
+          },
+          {
+            "line": 94,
+            "code": "MAX_PATH_DEPTH"
+          },
+          {
+            "line": 97,
+            "code": "return false;"
+          },
+          {
+            "line": 101,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 102,
+            "code": "op_index,"
+          },
+          {
+            "line": 103,
+            "code": "&path_error_code(op_name, \"empty_segment\"),"
+          },
+          {
+            "line": 104,
+            "code": "\"Path contains an empty segment\".to_string(),"
+          },
+          {
+            "line": 106,
+            "code": "return false;"
+          },
+          {
+            "line": 109,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 110,
+            "code": "op_index,"
+          },
+          {
+            "line": 111,
+            "code": "&path_error_code(op_name, \"segment_too_long\"),"
+          },
+          {
+            "line": 112,
+            "code": "format!("
+          },
+          {
+            "line": 113,
+            "code": "\"Path segment of {} bytes exceeds maximum of {}\","
+          },
+          {
+            "line": 114,
+            "code": "seg.len(),"
+          },
+          {
+            "line": 115,
+            "code": "MAX_SEGMENT_BYTES"
+          },
+          {
+            "line": 118,
+            "code": "return false;"
+          },
+          {
+            "line": 121,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 122,
+            "code": "op_index,"
+          },
+          {
+            "line": 123,
+            "code": "&path_error_code(op_name, \"proto_polluted\"),"
+          },
+          {
+            "line": 124,
+            "code": "format!(\"Path segment '{seg}' is not allowed (prototype pollution).\"),"
+          },
+          {
+            "line": 126,
+            "code": "return false;"
+          },
+          {
+            "line": 132,
+            "code": "fn validate_merge_path("
+          },
+          {
+            "line": 133,
+            "code": "op_index: usize,"
+          },
+          {
+            "line": 134,
+            "code": "segments: &[String],"
+          },
+          {
+            "line": 135,
+            "code": "errors: &mut Vec<UpdateOpError>,"
+          },
+          {
+            "line": 137,
+            "code": "validate_op_path(\"merge\", op_index, segments, errors)"
+          },
+          {
+            "line": 140,
+            "code": "fn json_depth(value: &Value) -> usize {"
+          },
+          {
+            "line": 141,
+            "code": "match value {"
+          },
+          {
+            "line": 142,
+            "code": "Value::Object(map) => 1 + map.values().map(json_depth).max().unwrap_or(0),"
+          },
+          {
+            "line": 143,
+            "code": "Value::Array(items) => 1 + items.iter().map(json_depth).max().unwrap_or(0),"
+          },
+          {
+            "line": 144,
+            "code": "_ => 0,"
+          },
+          {
+            "line": 148,
+            "code": "fn validate_merge_value(op_index: usize, value: &Value, errors: &mut Vec<UpdateOpError>) -> bool {"
+          },
+          {
+            "line": 149,
+            "code": "let map = match value {"
+          },
+          {
+            "line": 150,
+            "code": "Value::Object(map) => map,"
+          },
+          {
+            "line": 152,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 153,
+            "code": "op_index,"
+          },
+          {
+            "line": 154,
+            "code": "ERR_VALUE_NOT_OBJECT,"
+          },
+          {
+            "line": 155,
+            "code": "\"Merge value must be a JSON object\".to_string(),"
+          },
+          {
+            "line": 157,
+            "code": "return false;"
+          },
+          {
+            "line": 160,
+            "code": "if map.len() > MAX_VALUE_KEYS {"
+          },
+          {
+            "line": 161,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 162,
+            "code": "op_index,"
+          },
+          {
+            "line": 163,
+            "code": "ERR_VALUE_TOO_MANY_KEYS,"
+          },
+          {
+            "line": 164,
+            "code": "format!("
+          },
+          {
+            "line": 165,
+            "code": "\"Merge value has {} top-level keys, exceeds maximum of {}\","
+          },
+          {
+            "line": 166,
+            "code": "map.len(),"
+          },
+          {
+            "line": 167,
+            "code": "MAX_VALUE_KEYS"
+          },
+          {
+            "line": 170,
+            "code": "return false;"
+          },
+          {
+            "line": 172,
+            "code": "for k in map.keys() {"
+          },
+          {
+            "line": 173,
+            "code": "if PROTO_POLLUTION_KEYS.contains(&k.as_str()) {"
+          },
+          {
+            "line": 174,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 175,
+            "code": "op_index,"
+          },
+          {
+            "line": 176,
+            "code": "ERR_VALUE_PROTO,"
+          },
+          {
+            "line": 177,
+            "code": "format!("
+          },
+          {
+            "line": 178,
+            "code": "\"Merge value top-level key {:?} is a prototype-pollution sink\","
+          },
+          {
+            "line": 179,
+            "code": "k"
+          },
+          {
+            "line": 182,
+            "code": "return false;"
+          },
+          {
+            "line": 185,
+            "code": "let depth = json_depth(value);"
+          },
+          {
+            "line": 186,
+            "code": "if depth > MAX_VALUE_DEPTH {"
+          },
+          {
+            "line": 187,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 188,
+            "code": "op_index,"
+          },
+          {
+            "line": 189,
+            "code": "ERR_VALUE_TOO_DEEP,"
+          },
+          {
+            "line": 190,
+            "code": "format!("
+          },
+          {
+            "line": 191,
+            "code": "\"Merge value JSON nesting depth {} exceeds maximum of {}\","
+          },
+          {
+            "line": 192,
+            "code": "depth, MAX_VALUE_DEPTH"
+          },
+          {
+            "line": 195,
+            "code": "return false;"
+          },
+          {
+            "line": 197,
+            "code": "true"
+          },
+          {
+            "line": 205,
+            "code": "fn walk_or_create<'a>("
+          },
+          {
+            "line": 206,
+            "code": "current: &'a mut Value,"
+          },
+          {
+            "line": 207,
+            "code": "segments: &[String],"
+          },
+          {
+            "line": 210,
+            "code": "if !matches!(current, Value::Object(_)) {"
+          },
+          {
+            "line": 213,
+            "code": "let mut node = current;"
+          },
+          {
+            "line": 214,
+            "code": "for seg in segments {"
+          },
+          {
+            "line": 215,
+            "code": "let map = match node {"
+          },
+          {
+            "line": 216,
+            "code": "Value::Object(m) => m,"
+          },
+          {
+            "line": 219,
+            "code": "_ => return None,"
+          },
+          {
+            "line": 222,
+            "code": "let entry = map"
+          },
+          {
+            "line": 224,
+            "code": ".or_insert_with(|| Value::Object(Map::new()));"
+          },
+          {
+            "line": 225,
+            "code": "if !matches!(entry, Value::Object(_)) {"
+          },
+          {
+            "line": 228,
+            "code": "node = entry;"
+          },
+          {
+            "line": 230,
+            "code": "match node {"
+          },
+          {
+            "line": 231,
+            "code": "Value::Object(m) => Some(m),"
+          },
+          {
+            "line": 232,
+            "code": "_ => None,"
+          },
+          {
+            "line": 236,
+            "code": "fn json_type_name(value: &Value) -> &'static str {"
+          },
+          {
+            "line": 237,
+            "code": "match value {"
+          },
+          {
+            "line": 238,
+            "code": "Value::Null => \"null\","
+          },
+          {
+            "line": 239,
+            "code": "Value::Bool(_) => \"boolean\","
+          },
+          {
+            "line": 240,
+            "code": "Value::Number(_) => \"number\","
+          },
+          {
+            "line": 241,
+            "code": "Value::String(_) => \"string\","
+          },
+          {
+            "line": 242,
+            "code": "Value::Array(_) => \"array\","
+          },
+          {
+            "line": 243,
+            "code": "Value::Object(_) => \"object\","
+          },
+          {
+            "line": 247,
+            "code": "fn path_label(path: &str) -> &str {"
+          },
+          {
+            "line": 248,
+            "code": "if path.is_empty() { \"root\" } else { path }"
+          },
+          {
+            "line": 251,
+            "code": "fn path_label_segments(segments: &[String]) -> String {"
+          },
+          {
+            "line": 252,
+            "code": "if segments.is_empty() {"
+          },
+          {
+            "line": 253,
+            "code": "\"root\".to_string()"
+          },
+          {
+            "line": 257,
+            "code": "format!(\"[{}]\", segments.join(\", \"))"
+          },
+          {
+            "line": 268,
+            "code": "if let Some(num) = value.as_u64() {"
+          },
+          {
+            "line": 269,
+            "code": "let sum = if by >= 0 {"
+          },
+          {
+            "line": 270,
+            "code": "num.checked_add(by as u64)?"
+          },
+          {
+            "line": 272,
+            "code": "num.checked_sub(by.unsigned_abs())?"
+          },
+          {
+            "line": 274,
+            "code": "return Some(Value::Number(Number::from(sum)));"
+          },
+          {
+            "line": 277,
+            "code": "if let Value::Number(number) = value"
+          },
+          {
+            "line": 278,
+            "code": "&& number.is_f64()"
+          },
+          {
+            "line": 280,
+            "code": "return Number::from_f64(number.as_f64()? + by as f64).map(Value::Number);"
+          },
+          {
+            "line": 283,
+            "code": "None"
+          },
+          {
+            "line": 286,
+            "code": "fn decrement_number(value: &Value, by: i64) -> Option<Value> {"
+          },
+          {
+            "line": 287,
+            "code": "if let Some(num) = value.as_i64()"
+          },
+          {
+            "line": 288,
+            "code": "&& let Some(diff) = num.checked_sub(by)"
+          },
+          {
+            "line": 290,
+            "code": "return Some(Value::Number(Number::from(diff)));"
+          },
+          {
+            "line": 293,
+            "code": "if let Some(num) = value.as_u64() {"
+          },
+          {
+            "line": 294,
+            "code": "let diff = if by >= 0 {"
+          },
+          {
+            "line": 295,
+            "code": "num.checked_sub(by as u64)?"
+          },
+          {
+            "line": 297,
+            "code": "num.checked_add(by.unsigned_abs())?"
+          },
+          {
+            "line": 299,
+            "code": "return Some(Value::Number(Number::from(diff)));"
+          },
+          {
+            "line": 302,
+            "code": "if let Value::Number(number) = value"
+          },
+          {
+            "line": 303,
+            "code": "&& number.is_f64()"
+          },
+          {
+            "line": 305,
+            "code": "return Number::from_f64(number.as_f64()? - by as f64).map(Value::Number);"
+          },
+          {
+            "line": 308,
+            "code": "None"
+          },
+          {
+            "line": 311,
+            "code": "fn missing_decrement_value(by: i64) -> Value {"
+          },
+          {
+            "line": 312,
+            "code": "if let Some(negated) = by.checked_neg() {"
+          },
+          {
+            "line": 313,
+            "code": "Value::Number(Number::from(negated))"
+          },
+          {
+            "line": 315,
+            "code": "Value::Number(Number::from(by.unsigned_abs()))"
+          },
+          {
+            "line": 327,
+            "code": "let segments = field_path_segments(path);"
+          },
+          {
+            "line": 328,
+            "code": "if !validate_op_path(\"set\", op_index, segments, &mut errors) {"
+          },
+          {
+            "line": 329,
+            "code": "continue;"
+          },
+          {
+            "line": 331,
+            "code": "if path.is_empty() {"
+          },
+          {
+            "line": 332,
+            "code": "current = value.clone().unwrap_or(Value::Null);"
+          },
+          {
+            "line": 333,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 334,
+            "code": "} else if let Value::Object(ref mut map) = current {"
+          },
+          {
+            "line": 335,
+            "code": "map.insert(path.clone(), value.clone().unwrap_or(Value::Null));"
+          },
+          {
+            "line": 336,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 338,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 339,
+            "code": "op_index,"
+          },
+          {
+            "line": 340,
+            "code": "ERR_SET_TARGET_NOT_OBJECT,"
+          },
+          {
+            "line": 341,
+            "code": "format!("
+          },
+          {
+            "line": 342,
+            "code": "\"Cannot set at path '{}': target is {}, expected object.\","
+          },
+          {
+            "line": 343,
+            "code": "path_label(path),"
+          },
+          {
+            "line": 344,
+            "code": "json_type_name(&current)"
+          },
+          {
+            "line": 350,
+            "code": "let segments = merge_path_segments(path);"
+          },
+          {
+            "line": 351,
+            "code": "if !validate_merge_path(op_index, segments, &mut errors) {"
+          },
+          {
+            "line": 352,
+            "code": "continue;"
+          },
+          {
+            "line": 354,
+            "code": "if !validate_merge_value(op_index, value, &mut errors) {"
+          },
+          {
+            "line": 355,
+            "code": "continue;"
+          },
+          {
+            "line": 357,
+            "code": "let new_map = match value {"
+          },
+          {
+            "line": 358,
+            "code": "Value::Object(m) => m,"
+          },
+          {
+            "line": 360,
+            "code": "_ => continue,"
+          },
+          {
+            "line": 362,
+            "code": "if segments.is_empty() {"
+          },
+          {
+            "line": 364,
+            "code": "if let Value::Object(existing_map) = &mut current {"
+          },
+          {
+            "line": 365,
+            "code": "for (k, v) in new_map {"
+          },
+          {
+            "line": 366,
+            "code": "existing_map.insert(k.clone(), v.clone());"
+          },
+          {
+            "line": 368,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 370,
+            "code": "tracing::warn!("
+          },
+          {
+            "line": 371,
+            "code": "\"Merge operation requires existing root to be a JSON object\""
+          },
+          {
+            "line": 374,
+            "code": "} else if let Some(target) = walk_or_create(&mut current, segments) {"
+          },
+          {
+            "line": 375,
+            "code": "for (k, v) in new_map {"
+          },
+          {
+            "line": 376,
+            "code": "target.insert(k.clone(), v.clone());"
+          },
+          {
+            "line": 378,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 380,
+            "code": "tracing::warn!("
+          },
+          {
+            "line": 381,
+            "code": "path = ?segments,"
+          },
+          {
+            "line": 382,
+            "code": "\"Merge operation could not resolve target path\""
+          },
+          {
+            "line": 389,
+            "code": "continue;"
+          },
+          {
+            "line": 392,
+            "code": "if using_missing_default {"
+          },
+          {
+            "line": 393,
+            "code": "current = Value::Number(Number::from(*by));"
+          },
+          {
+            "line": 394,
+            "code": "} else if let Some(updated) = increment_number(&current, *by) {"
+          },
+          {
+            "line": 395,
+            "code": "current = updated;"
+          },
+          {
+            "line": 397,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 398,
+            "code": "op_index,"
+          },
+          {
+            "line": 399,
+            "code": "ERR_INCREMENT_NOT_NUMBER,"
+          },
+          {
+            "line": 400,
+            "code": "format!("
+          },
+          {
+            "line": 401,
+            "code": "\"Expected number at path '{}', got {}.\","
+          },
+          {
+            "line": 402,
+            "code": "path_label(path),"
+          },
+          {
+            "line": 403,
+            "code": "json_type_name(&current)"
+          },
+          {
+            "line": 406,
+            "code": "continue;"
+          },
+          {
+            "line": 408,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 414,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 415,
+            "code": "op_index,"
+          },
+          {
+            "line": 416,
+            "code": "ERR_INCREMENT_NOT_NUMBER,"
+          },
+          {
+            "line": 417,
+            "code": "format!("
+          },
+          {
+            "line": 418,
+            "code": "\"Expected number at path '{}', got {}.\","
+          },
+          {
+            "line": 419,
+            "code": "path_label(path),"
+          },
+          {
+            "line": 420,
+            "code": "json_type_name(existing_val)"
+          },
+          {
+            "line": 423,
+            "code": "continue;"
+          },
+          {
+            "line": 426,
+            "code": "map.insert(path.clone(), Value::Number(Number::from(*by)));"
+          },
+          {
+            "line": 430,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 431,
+            "code": "op_index,"
+          },
+          {
+            "line": 432,
+            "code": "ERR_INCREMENT_TARGET_NOT_OBJECT,"
+          },
+          {
+            "line": 433,
+            "code": "format!("
+          },
+          {
+            "line": 434,
+            "code": "\"Cannot increment at path '{}': target is {}, expected object.\","
+          },
+          {
+            "line": 435,
+            "code": "path_label(path),"
+          },
+          {
+            "line": 436,
+            "code": "json_type_name(&current)"
+          },
+          {
+            "line": 442,
+            "code": "let segments = field_path_segments(path);"
+          },
+          {
+            "line": 443,
+            "code": "if !validate_op_path(\"decrement\", op_index, segments, &mut errors) {"
+          },
+          {
+            "line": 444,
+            "code": "continue;"
+          },
+          {
+            "line": 446,
+            "code": "if path.is_empty() {"
+          },
+          {
+            "line": 447,
+            "code": "if using_missing_default {"
+          },
+          {
+            "line": 448,
+            "code": "current = missing_decrement_value(*by);"
+          },
+          {
+            "line": 449,
+            "code": "} else if let Some(updated) = decrement_number(&current, *by) {"
+          },
+          {
+            "line": 450,
+            "code": "current = updated;"
+          },
+          {
+            "line": 452,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 453,
+            "code": "op_index,"
+          },
+          {
+            "line": 454,
+            "code": "ERR_DECREMENT_NOT_NUMBER,"
+          },
+          {
+            "line": 455,
+            "code": "format!("
+          },
+          {
+            "line": 456,
+            "code": "\"Expected number at path '{}', got {}.\","
+          },
+          {
+            "line": 457,
+            "code": "path_label(path),"
+          },
+          {
+            "line": 458,
+            "code": "json_type_name(&current)"
+          },
+          {
+            "line": 461,
+            "code": "continue;"
+          },
+          {
+            "line": 463,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 464,
+            "code": "} else if let Value::Object(ref mut map) = current {"
+          },
+          {
+            "line": 465,
+            "code": "if let Some(existing_val) = map.get_mut(path) {"
+          },
+          {
+            "line": 466,
+            "code": "if let Some(updated) = decrement_number(existing_val, *by) {"
+          },
+          {
+            "line": 469,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 470,
+            "code": "op_index,"
+          },
+          {
+            "line": 471,
+            "code": "ERR_DECREMENT_NOT_NUMBER,"
+          },
+          {
+            "line": 472,
+            "code": "format!("
+          },
+          {
+            "line": 473,
+            "code": "\"Expected number at path '{}', got {}.\","
+          },
+          {
+            "line": 474,
+            "code": "path_label(path),"
+          },
+          {
+            "line": 475,
+            "code": "json_type_name(existing_val)"
+          },
+          {
+            "line": 478,
+            "code": "continue;"
+          },
+          {
+            "line": 481,
+            "code": "map.insert(path.clone(), missing_decrement_value(*by));"
+          },
+          {
+            "line": 483,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 485,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 486,
+            "code": "op_index,"
+          },
+          {
+            "line": 487,
+            "code": "ERR_DECREMENT_TARGET_NOT_OBJECT,"
+          },
+          {
+            "line": 488,
+            "code": "format!("
+          },
+          {
+            "line": 489,
+            "code": "\"Cannot decrement at path '{}': target is {}, expected object.\","
+          },
+          {
+            "line": 490,
+            "code": "path_label(path),"
+          },
+          {
+            "line": 491,
+            "code": "json_type_name(&current)"
+          },
+          {
+            "line": 502,
+            "code": "let segments = merge_path_segments(path);"
+          },
+          {
+            "line": 503,
+            "code": "if !validate_op_path(\"append\", op_index, segments, &mut errors) {"
+          },
+          {
+            "line": 504,
+            "code": "continue;"
+          },
+          {
+            "line": 506,
+            "code": "if segments.is_empty() {"
+          },
+          {
+            "line": 511,
+            "code": "if using_missing_default {"
+          },
+          {
+            "line": 512,
+            "code": "current = Value::Null;"
+          },
+          {
+            "line": 514,
+            "code": "if append_to_target(&mut current, value, \"root\", op_index, &mut errors) {"
+          },
+          {
+            "line": 515,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 517,
+            "code": "} else if !matches!(current, Value::Object(_)) {"
+          },
+          {
+            "line": 519,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 520,
+            "code": "op_index,"
+          },
+          {
+            "line": 521,
+            "code": "ERR_APPEND_TARGET_NOT_OBJECT,"
+          },
+          {
+            "line": 522,
+            "code": "format!("
+          },
+          {
+            "line": 523,
+            "code": "\"Cannot append at path '{}': target is {}, expected object.\","
+          },
+          {
+            "line": 524,
+            "code": "path_label_segments(segments),"
+          },
+          {
+            "line": 525,
+            "code": "json_type_name(&current)"
+          },
+          {
+            "line": 528,
+            "code": "} else if segments.len() == 1 {"
+          },
+          {
+            "line": 532,
+            "code": "let leaf_key = &segments[0];"
+          },
+          {
+            "line": 533,
+            "code": "if let Value::Object(ref mut map) = current {"
+          },
+          {
+            "line": 534,
+            "code": "if let Some(existing_val) = map.get_mut(leaf_key) {"
+          },
+          {
+            "line": 535,
+            "code": "append_to_target(existing_val, value, leaf_key, op_index, &mut errors);"
+          },
+          {
+            "line": 537,
+            "code": "map.insert(leaf_key.clone(), initial_append_value(value));"
+          },
+          {
+            "line": 539,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 545,
+            "code": "let (leaf_key, parent_segments) = segments.split_last().unwrap();"
+          },
+          {
+            "line": 546,
+            "code": "if let Some(parent_map) = walk_or_create(&mut current, parent_segments) {"
+          },
+          {
+            "line": 547,
+            "code": "if let Some(existing_val) = parent_map.get_mut(leaf_key) {"
+          },
+          {
+            "line": 548,
+            "code": "append_to_target(existing_val, value, leaf_key, op_index, &mut errors);"
+          },
+          {
+            "line": 551,
+            "code": "parent_map.insert(leaf_key.clone(), Value::Array(vec![value.clone()]));"
+          },
+          {
+            "line": 553,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 555,
+            "code": "tracing::warn!("
+          },
+          {
+            "line": 556,
+            "code": "path = ?segments,"
+          },
+          {
+            "line": 557,
+            "code": "\"Append operation could not resolve parent path\""
+          },
+          {
+            "line": 563,
+            "code": "let segments = field_path_segments(path);"
+          },
+          {
+            "line": 564,
+            "code": "if !validate_op_path(\"remove\", op_index, segments, &mut errors) {"
+          },
+          {
+            "line": 565,
+            "code": "continue;"
+          },
+          {
+            "line": 567,
+            "code": "if path.is_empty() {"
+          },
+          {
+            "line": 568,
+            "code": "current = Value::Null;"
+          },
+          {
+            "line": 569,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 570,
+            "code": "} else if let Value::Object(ref mut map) = current {"
+          },
+          {
+            "line": 571,
+            "code": "map.remove(path);"
+          },
+          {
+            "line": 572,
+            "code": "using_missing_default = false;"
+          },
+          {
+            "line": 574,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 575,
+            "code": "op_index,"
+          },
+          {
+            "line": 576,
+            "code": "ERR_REMOVE_TARGET_NOT_OBJECT,"
+          },
+          {
+            "line": 577,
+            "code": "format!("
+          },
+          {
+            "line": 578,
+            "code": "\"Cannot remove at path '{}': target is {}, expected object.\","
+          },
+          {
+            "line": 579,
+            "code": "path_label(path),"
+          },
+          {
+            "line": 580,
+            "code": "json_type_name(&current)"
+          },
+          {
+            "line": 592,
+            "code": "fn append_to_target("
+          },
+          {
+            "line": 593,
+            "code": "target: &mut Value,"
+          },
+          {
+            "line": 594,
+            "code": "value: &Value,"
+          },
+          {
+            "line": 595,
+            "code": "path: &str,"
+          },
+          {
+            "line": 596,
+            "code": "op_index: usize,"
+          },
+          {
+            "line": 597,
+            "code": "errors: &mut Vec<UpdateOpError>,"
+          },
+          {
+            "line": 599,
+            "code": "match target {"
+          },
+          {
+            "line": 601,
+            "code": "items.push(value.clone());"
+          },
+          {
+            "line": 602,
+            "code": "true"
+          },
+          {
+            "line": 605,
+            "code": "if let Some(chunk) = value.as_str() {"
+          },
+          {
+            "line": 606,
+            "code": "existing.push_str(chunk);"
+          },
+          {
+            "line": 607,
+            "code": "true"
+          },
+          {
+            "line": 609,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 610,
+            "code": "op_index,"
+          },
+          {
+            "line": 611,
+            "code": "ERR_APPEND_TYPE_MISMATCH,"
+          },
+          {
+            "line": 612,
+            "code": "format!("
+          },
+          {
+            "line": 613,
+            "code": "\"Expected string append value at path '{}', got {}.\","
+          },
+          {
+            "line": 614,
+            "code": "path_label(path),"
+          },
+          {
+            "line": 615,
+            "code": "json_type_name(value)"
+          },
+          {
+            "line": 618,
+            "code": "false"
+          },
+          {
+            "line": 623,
+            "code": "true"
+          },
+          {
+            "line": 626,
+            "code": "errors.push(err("
+          },
+          {
+            "line": 627,
+            "code": "op_index,"
+          },
+          {
+            "line": 628,
+            "code": "ERR_APPEND_TYPE_MISMATCH,"
+          },
+          {
+            "line": 629,
+            "code": "format!("
+          },
+          {
+            "line": 630,
+            "code": "\"Cannot append at path '{}': target is {}, expected array, string, null, or missing field.\","
+          },
+          {
+            "line": 631,
+            "code": "path_label(path),"
+          },
+          {
+            "line": 632,
+            "code": "json_type_name(target)"
+          },
+          {
+            "line": 635,
+            "code": "false"
+          },
+          {
+            "line": 640,
+            "code": "fn initial_append_value(value: &Value) -> Value {"
+          },
+          {
+            "line": 641,
+            "code": "if value.is_string() {"
+          },
+          {
+            "line": 642,
+            "code": "value.clone()"
+          },
+          {
+            "line": 644,
+            "code": "Value::Array(vec![value.clone()])"
+          }
+        ]
+      }
+    }
+  }
+}

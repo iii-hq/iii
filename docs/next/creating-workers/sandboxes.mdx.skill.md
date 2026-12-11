@@ -806,18 +806,97 @@ the adapter's 1 MiB cap, and always returns `content`, a stream of the full byte
 binary file stays off the call payload. With the TypeScript, Python, and Rust SDKs, `content`
 arrives in the result as an `InputStream`.
 
+## Network
+
+A sandbox created with `network=true` reaches the network through its adapter.
+`sandbox::network::set` sets what that network lets through, and `sandbox::network::events` reads
+what the guest tried to reach. A test uses the two to list the hosts a program contacts, and to
+answer in place of one of them. Both need an adapter that announces the feature `network.policy`
+(contract 1.5); an older adapter answers [S304](#S304).
+
+```bash
+SB=$(iii call sandbox::create image=python network=true | jq -r .sandbox_id)
+
+# refuse every connection but port 49134 of the host,
+# and send feed.mock:8080 to port 49340 of the host
+iii call sandbox::network::set sandbox_id=$SB \
+  policy='{"mode": "observe", "open_ports": [49134], "forwards": [{"name": "feed.mock", "port": 8080, "to_port": 49340}]}'
+
+iii call sandbox::exec sandbox_id=$SB \
+  argv='["python", "-c", "import urllib.request as u; u.urlopen(\"http://api.example.com\", timeout=2)"]'
+
+# one line per DNS query, TCP connection and UDP flow
+iii call sandbox::network::events sandbox_id=$SB after=0 | jq -c '.events[]'
+
+iii call sandbox::stop sandbox_id=$SB
+```
+
+The `policy` object:
+
+| Field        | Description                                                                                                                                                                                                                                                                |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`       | `allow` lets every connection through. `observe` refuses every connection but `open_ports` and `forwards`, and no DNS query leaves the host: a query for an `A` record gets an address in 198.18.0.0/15, which no real host has, and any other query gets an empty answer. |
+| `open_ports` | Ports of the host that stay open in `observe`, such as the engine's port.                                                                                                                                                                                                  |
+| `forwards`   | TCP destinations that go to a port of the host instead, in both modes: `name` (a host name the guest resolves, or an IPv4 address), `port`, and `to_port` on the host's loopback.                                                                                          |
+
+- **Before the first `network::set`**, the network lets everything through and the adapter records
+  nothing, as with an older adapter. From the first call on, the adapter records until the sandbox
+  stops.
+- **A new policy** replaces the one before, and applies to the connections that start after it.
+- **No network.** A sandbox created without `network=true` has none, and `network::set` answers
+  [S001](#S001).
+
+`sandbox::network::events` returns the events after `after` in the order the adapter saw them, and
+`next`, the number of the last one (events are numbered from 1). Pass `next` as `after` to read only
+newer events. Each event has `kind`, `at_ms` (host time, milliseconds since the Unix epoch) and
+`mode` (the mode at that moment):
+
+| `kind`       | Fields                                                                                                                                                                                                                             |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dns`        | `name`, `record_type` (`A`, `AAAA`, ...) and `answers`, the addresses the guest got.                                                                                                                                               |
+| `tcp`, `udp` | `address` and `port`; `name`, the name the guest looked up to get `address`, when it did; `to`, `host` or `outside`; `action`, `allowed`, `refused` or `forwarded`. A UDP flow gives one event per destination and second at most. |
+
+The adapter keeps a bounded number of events per sandbox. The reply's `dropped` counts the events
+after `after` that it did not keep; a check that must see every event fails when it is not 0.
+
+## Boundaries
+
+A sandbox runs in a boundary that the adapter makes: `vm`, a microVM, or `jail`, Linux namespaces on
+the host's kernel. `sandbox::adapter::info` lists in `info.boundaries` the boundaries that the
+adapter makes on this host now, its default first. `sandbox::create` takes `boundary` to pick one,
+and its reply and each row of `sandbox::list` name it (contract 1.7).
+
+```bash
+# the boundaries of this host, the default first, such as ["vm","jail"]
+iii call sandbox::adapter::info | jq -c .info.boundaries
+
+SB=$(iii call sandbox::create image=python boundary=jail | jq -r .sandbox_id)
+iii call sandbox::list | jq -c '.sandboxes[] | {sandbox_id, boundary}'
+iii call sandbox::stop sandbox_id=$SB
+```
+
+- **The default.** A create without `boundary` gets the first item of `boundaries`.
+- **A boundary not made here.** A `boundary` that is not in the list gets [S305](#S305). The message
+  names the boundaries that the adapter makes. An empty list means that the host can make none.
+- **What a jail serves.** `exec`, `fs::read`, `fs::write`, `stop`, `network::set`, and
+  `network::events`, with the network policy and the events of a VM. Another `fs::*` function in a
+  jail may answer [S219](#S219). `sandbox::run` takes no `boundary`: it gets the default.
+- **An older adapter.** An adapter before contract 1.7 sends no `boundaries`, makes VMs only, and
+  ignores `boundary`, and its replies have no `boundary`. Read a missing `boundary` as `vm`, and
+  check `info.contract` before you ask for a jail.
+
 ## VM workers
 
 A Compose container runs in a VM when its compose file says so:
 
 ```yaml worker-compose.yaml
-  onboarding:
-    worker: package://api.workers.iii.dev/onboarding
-    version: "0.2.0"
-    start_after: [sandbox-libkrun]
-    scripts:
-      build: iii call sandbox::build worker=onboarding
-      run: iii call sandbox::start worker=onboarding
+onboarding:
+  worker: package://api.workers.iii.dev/onboarding
+  version: "0.2.0"
+  start_after: [sandbox-libkrun]
+  scripts:
+    build: iii call sandbox::build worker=onboarding
+    run: iii call sandbox::start worker=onboarding
 ```
 
 - `sandbox::build` asks the sandbox adapter to build an image of the worker, locally, and leaves it
@@ -859,19 +938,31 @@ indexer:
 containers may use these lines, the first build, rebuilds, and the project tree. On Windows, Compose
 refuses these lines when it loads the file, with `SANDBOX_UNSUPPORTED_PLATFORM`. Both functions fail
 with `SANDBOX_BUILD_UNSUPPORTED` when the adapter lacks one of `worker.build`, `worker.scoped_auth`,
-`worker.lease`, and `worker.logs_from_end`, with `SANDBOX_BINARY_UNSUPPORTED`
-for a binary package (and, for a build, a `runtime.base_image` of the container) when it does not
-advertise `worker.binary`, and with `SANDBOX_CONTRACT_UNSUPPORTED` when it implements another major
+`worker.lease`, and `worker.logs_from_end`, with `SANDBOX_BINARY_UNSUPPORTED` for a binary package
+(and, for a build, a `runtime.base_image` of the container) when it does not advertise
+`worker.binary`, with `SANDBOX_MOUNTS_UNSUPPORTED` for a request with `mounts` when it does not
+advertise `worker.mounts`, and with `SANDBOX_CONTRACT_UNSUPPORTED` when it implements another major
 version of the contract.
+
+When the project has a `worker-clients/` folder beside the compose file, Compose adds it to both
+requests as `mounts`, read-only: in the build VM, so `scripts.install` can install from it, and in
+the VM that runs. A worker in `<project>/workers/orders/` names the folder `../../worker-clients` on
+the host, and the same path from `/workspace` reaches `/worker-clients` in the VM. A worker in
+another folder gets the library at the place of its own path, and an npm worker with a linked
+`worker-clients` gets it at the place of the link's target too. A worker in the compose folder
+itself (`path://.`) gets no `mounts`: its VM reads the library in the copy of the folder, at
+`/workspace/worker-clients`. See [The library in a VM](../reference/vm-workers#the-library-in-a-vm).
+Without the folder, Compose sends no `mounts`, and an adapter without `worker.mounts` runs the
+container as before.
 
 ### Build the image
 
 As a container's `scripts.build`, `iii call sandbox::build worker=<container>` builds that
 container's image. It checks that the adapter advertises `worker.build`, calls `worker::build`, and
 writes the build's output to its `stdout` and `stderr` streams. `iii call` binds them to its own,
-and Compose writes each line into the container's logs with the `[build] ` prefix. The answer carries
-`build_id`, `base_image` (`reference` and `digest`), `built_at_ms`, `adapter`, `adapter_version`,
-and `contract`.
+and Compose writes each line into the container's logs with the `[build] ` prefix. The answer
+carries `build_id`, `base_image` (`reference` and `digest`), `built_at_ms`, `adapter`,
+`adapter_version`, and `contract`.
 
 The function writes no file, since the engine may run on another machine. Once the line exits `0`,
 Compose records `build.json` (see [`build.json`](../reference/vm-workers#buildjson)), with
@@ -881,8 +972,8 @@ build with `BUILD_INPUT_CHANGED`. Build again.
 
 A failed build fails the call: `iii call` prints the error on one `Error:` line and exits with `1`,
 and Compose reads the code and the message of `BUILD_FAILED` from that line. The code is the
-adapter's S-code, such as [S507](#S507), [S509](#S509), or [S501](#S501) for a source it refuses,
-or one of the [VM worker errors](#vm-worker-errors) below.
+adapter's S-code, such as [S507](#S507), [S509](#S509), or [S501](#S501) for a source it refuses, or
+one of the [VM worker errors](#vm-worker-errors) below.
 
 - Every call builds anew. Nothing is skipped on unchanged inputs, so a rebuild picks up a moved
   `:latest` base image.
@@ -901,9 +992,9 @@ iii call compose::build worker=link
 iii compose logs link --follow
 ```
 
-`compose::build` is an asynchronous operation: it answers at once, and `iii compose logs --follow` shows
-the build output. See [Compose / Building workers](../using-iii/compose#building-workers). Run by hand,
-outside Compose, `sandbox::build` takes every field of its request as an argument:
+`compose::build` is an asynchronous operation: it answers at once, and `iii compose logs --follow`
+shows the build output. See [Compose / Building workers](../using-iii/compose#building-workers). Run
+by hand, outside Compose, `sandbox::build` takes every field of its request as an argument:
 `iii call sandbox::build --help` lists them.
 
 ### Boot the image
@@ -922,11 +1013,11 @@ output to its `stdout` and `stderr` streams, which Compose writes into the conta
   stopped the same way: no VM outlives the call that runs it. When the adapter does not confirm the
   stop within `stop_grace_ms`, or `stop_grace_ms` is `0`, the call fails with `TIMED_OUT` instead,
   and the adapter's lease stops the VM.
-- **The VM it reattached to was being stopped.** After a caller died, the next start can find its
-  VM still stopping and reattach to it. When that VM ends as stopped, `sandbox::start` boots the
-  image again in the same call and writes
-  `sandbox::start: VM <vm_id> instance <n> was stopped by an earlier start; booting it again` to
-  its `stderr`, so a crash costs the `restart` policy one attempt.
+- **The VM it reattached to was being stopped.** After a caller died, the next start can find its VM
+  still stopping and reattach to it. When that VM ends as stopped, `sandbox::start` boots the image
+  again in the same call and writes
+  `sandbox::start: VM <vm_id> instance <n> was stopped by an earlier start; booting it again` to its
+  `stderr`, so a crash costs the `restart` policy one attempt.
 - **The VM exits by itself.** With code `0`, the call succeeds. Any other end fails it with
   `WORKER_EXITED`, the code or the signal in the message
   (`<container>: VM <vm_id> instance <n> exited with code 3`), and `iii call` exits with `1`.
@@ -935,10 +1026,10 @@ output to its `stdout` and `stderr` streams, which Compose writes into the conta
 - **The image changed.** A `build_id` that does not match `image.id` fails the start with
   [S508](#S508), and the message asks for `iii call compose::build worker=<container>`.
 
-`command=<cmd>` runs `<cmd>` inside the VM in place of the manifest's `scripts.start`. It is only for
-a `path://` worker: on a package, `sandbox::start` fails with `SANDBOX_INVALID_REQUEST`. Compose
-writes this form when it rewrites a 0.26 `path://` worker whose `scripts.run` ran inside the VM, with
-the whole argument single-quoted:
+`command=<cmd>` runs `<cmd>` inside the VM in place of the manifest's `scripts.start`. It is only
+for a `path://` worker: on a package, `sandbox::start` fails with `SANDBOX_INVALID_REQUEST`. Compose
+writes this form when it rewrites a 0.26 `path://` worker whose `scripts.run` ran inside the VM,
+with the whole argument single-quoted:
 
 ```yaml worker-compose.yaml
 link:
@@ -996,26 +1087,26 @@ are under `default`, the namespace the lines resolve in, as they name none. `iii
 entry of the function it calls as its base payload, and the line's own `key=value` arguments
 override its keys. Only `sandbox::build` and `sandbox::start` in `default` receive an entry: an
 `iii call state::get` in the same script, or a `sandbox::start` called in another namespace, gets
-nothing from it. The token and the worker's variables
-never appear in the process's arguments.
+nothing from it. The token and the worker's variables never appear in the process's arguments.
 
-| Field              | Used by | Value                                                                                                                         |
-| ------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `worker`           | both    | The container key, which the line sets too.                                                                                   |
-| `adapter`          | both    | The adapter's name, for example `sandbox-libkrun`.                                                                            |
-| `namespace`        | both    | The namespace the adapter's functions are registered in.                                                                      |
-| `auth`             | both    | The scoped `worker::*` token of the container's own VM.                                                                       |
-| `state_key`        | both    | The VM's state key: the same key boots the same persistent state.                                                             |
-| `source`           | both    | What the VM boots: a `path://` worker's directory (`local`), or the package in `.iii/workers/<container>/` (`bundle` or `binary`). |
-| `env`              | both    | The worker's own variables, the guest's whole environment.                                                                    |
-| `build_dir`        | both    | `<project>/.iii/build/<container>`.                                                                                           |
-| `base_image`       | build   | The container's `runtime.base_image`, when it sets one.                                                                       |
-| `timeout_ms`       | build   | `scripts.build_timeout` in milliseconds.                                                                                      |
-| `build_id`         | start   | The image `build.json` records. The `sandbox::start` entry is left out until the container has one.                         |
-| `engine_url`       | start   | The engine the guest connects to.                                                                                             |
-| `stop_grace_ms`    | start   | 9/10 of the compose file's `stop_timeout`, so the answer fits in it.                                                          |
-| `command`          | start   | Not set by Compose: the line's `command=` sets it.                                                                            |
-| `stdout`, `stderr` | both    | Not set by Compose: `iii call` binds them to its own output.                                                                  |
+| Field              | Used by | Value                                                                                                                                                                                                                                                                                                                                      |
+| ------------------ | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `worker`           | both    | The container key, which the line sets too.                                                                                                                                                                                                                                                                                                |
+| `adapter`          | both    | The adapter's name, for example `sandbox-libkrun`.                                                                                                                                                                                                                                                                                         |
+| `namespace`        | both    | The namespace the adapter's functions are registered in.                                                                                                                                                                                                                                                                                   |
+| `auth`             | both    | The scoped `worker::*` token of the container's own VM.                                                                                                                                                                                                                                                                                    |
+| `state_key`        | both    | The VM's state key: the same key boots the same persistent state.                                                                                                                                                                                                                                                                          |
+| `source`           | both    | What the VM boots: a `path://` worker's directory (`local`), or the package in `.iii/workers/<container>/` (`bundle` or `binary`).                                                                                                                                                                                                         |
+| `env`              | both    | The worker's own variables, the guest's whole environment.                                                                                                                                                                                                                                                                                 |
+| `build_dir`        | both    | `<project>/.iii/build/<container>`.                                                                                                                                                                                                                                                                                                        |
+| `mounts`           | both    | The folder of `<project>/worker-clients`, read-only, at its place from the worker folder (`/worker-clients` for `workers/<w>`), when the folder exists. Absent otherwise, and for a worker in the compose folder. See [The library in a VM](../reference/vm-workers#the-library-in-a-vm) and [Adapter contract 1.6](#adapter-contract-16). |
+| `base_image`       | build   | The container's `runtime.base_image`, when it sets one.                                                                                                                                                                                                                                                                                    |
+| `timeout_ms`       | build   | `scripts.build_timeout` in milliseconds.                                                                                                                                                                                                                                                                                                   |
+| `build_id`         | start   | The image `build.json` records. The `sandbox::start` entry is left out until the container has one.                                                                                                                                                                                                                                        |
+| `engine_url`       | start   | The engine the guest connects to.                                                                                                                                                                                                                                                                                                          |
+| `stop_grace_ms`    | start   | 9/10 of the compose file's `stop_timeout`, so the answer fits in it.                                                                                                                                                                                                                                                                       |
+| `command`          | start   | Not set by Compose: the line's `command=` sets it.                                                                                                                                                                                                                                                                                         |
+| `stdout`, `stderr` | both    | Not set by Compose: `iii call` binds them to its own output.                                                                                                                                                                                                                                                                               |
 
 The scripts of a VM container also get these reserved variables:
 
@@ -1030,25 +1121,26 @@ Compose puts the directory of its own `iii` first in their `PATH`, so the line r
 as Compose. `III_CALL_DEFAULTS` and these four variables never reach the guest and are not part of
 `env`. Declaring any of them in `environment` or an `env_file` fails with `RESERVED_ENV_OVERRIDE`.
 The guest still sees the compose file's path through `III_COMPOSE_FILE`. The guest, and the VM that
-builds its image, get the container's `environment` and `env_file` variables and the reserved `III_*`
-variables, never the host's environment.
+builds its image, get the container's `environment` and `env_file` variables and the reserved
+`III_*` variables, never the host's environment.
 
 ### VM worker errors
 
 `sandbox::build` and `sandbox::start` fail with these codes, and `iii call` prints them on its
 `Error:` line and exits with `1`:
 
-| Code                           | When                                                                                                                              |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| `SANDBOX_INVALID_REQUEST`      | The request does not read, such as a hand-run `sandbox::start` without `build_id`; `command` on a package; or a `stdout` or `stderr` that is not an open pipe. |
-| `SANDBOX_BUILD_UNSUPPORTED`    | The adapter lacks `worker.build`, or another feature a container's VM needs from contract 1.4.                                   |
-| `SANDBOX_BINARY_UNSUPPORTED`   | A binary package, or a build with `base_image`, and the adapter does not advertise `worker.binary`.                               |
-| `SANDBOX_CONTRACT_UNSUPPORTED` | The adapter implements another major version of the sandbox contract.                                                            |
-| `ENGINE_CALL_FAILED`           | The adapter was not reached, or did not answer as it should.                                                                      |
-| `TIMED_OUT`                    | A build ran past its `timeout_ms`. The previous image stays.                                                                      |
-| `OPERATION_CANCELLED`          | A build's caller left before it ended. The previous image stays.                                                                  |
-| `WORKER_EXITED`                | The VM that `sandbox::start` follows exited with another code than `0`, or on a signal.                                          |
-| S-codes                        | The adapter refused, such as [S501](#S501), [S505](#S505), [S507](#S507), [S508](#S508), or [S509](#S509). The S-code is the error's code. |
+| Code                           | When                                                                                                                                                                                                                                          |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SANDBOX_INVALID_REQUEST`      | The request does not read, such as a hand-run `sandbox::start` without `build_id`; `command` on a package; `mounts` that break the rules of [Adapter contract 1.6](#adapter-contract-16); or a `stdout` or `stderr` that is not an open pipe. |
+| `SANDBOX_BUILD_UNSUPPORTED`    | The adapter lacks `worker.build`, or another feature a container's VM needs from contract 1.4.                                                                                                                                                |
+| `SANDBOX_BINARY_UNSUPPORTED`   | A binary package, or a build with `base_image`, and the adapter does not advertise `worker.binary`.                                                                                                                                           |
+| `SANDBOX_MOUNTS_UNSUPPORTED`   | A request with `mounts`, such as the `worker-clients/` mount, and the adapter does not advertise `worker.mounts`. The message names each folder.                                                                                              |
+| `SANDBOX_CONTRACT_UNSUPPORTED` | The adapter implements another major version of the sandbox contract.                                                                                                                                                                         |
+| `ENGINE_CALL_FAILED`           | The adapter was not reached, or did not answer as it should.                                                                                                                                                                                  |
+| `TIMED_OUT`                    | A build ran past its `timeout_ms`. The previous image stays.                                                                                                                                                                                  |
+| `OPERATION_CANCELLED`          | A build's caller left before it ended. The previous image stays.                                                                                                                                                                              |
+| `WORKER_EXITED`                | The VM that `sandbox::start` follows exited with another code than `0`, or on a signal.                                                                                                                                                       |
+| S-codes                        | The adapter refused, such as [S501](#S501), [S505](#S505), [S507](#S507), [S508](#S508), or [S509](#S509). The S-code is the error's code.                                                                                                    |
 
 Compose refuses a file before any call: `SANDBOX_WORKER_MISMATCH` for a `worker=` that is not the
 container's own key, `SANDBOX_UNSUPPORTED_PLATFORM` on Windows, and the rules of
@@ -1150,13 +1242,47 @@ which advertises two more features:
   VM that held only data answers a destroy without `prune` with `destroyed: false` and `kept` naming
   the data.
 
+### Adapter contract 1.6
+
+Contract 1.6 adds host folders that a VM sees besides its own `/workspace`. It is additive: a 1.5
+adapter ignores the new field. An adapter that implements it advertises the feature `worker.mounts`.
+
+`worker::build` and `worker::start` take an optional `mounts`, a list of objects. The list is sent
+only when it is not empty. A caller sends it only to an adapter that advertises `worker.mounts`:
+`sandbox::build` and `sandbox::start` refuse a request with `mounts` and an adapter without the
+feature with `SANDBOX_MOUNTS_UNSUPPORTED`, before any `worker::*` call.
+
+| Field        | Type    | Description                                                                                                 |
+| ------------ | ------- | ----------------------------------------------------------------------------------------------------------- |
+| `host_path`  | string  | Absolute path of a folder on the adapter's host, with no `..` part. Must be under the adapter's host roots. |
+| `guest_path` | string  | Absolute path in the guest, in plain form: no `.`, `..`, or empty part, and no `/` at the end.              |
+| `read_only`  | boolean | `true`: the guest mounts the folder read-only. Required: there is no default.                               |
+
+```json
+{ "host_path": "/home/you/shop/worker-clients", "guest_path": "/worker-clients", "read_only": true }
+```
+
+The rules are the same for every adapter (`validate_mounts` in the `iii-sandbox-contract` crate):
+
+- **Reserved guest paths.** `guest_path` is not `/`, and not at or under `/workspace` or a system
+  folder: `/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/proc`, `/run`,
+  `/sbin`, `/sys`, `/tmp`, `/usr`, `/var`. Paths compare part by part: `/library` is not under
+  `/lib`. An adapter may reserve more, such as the folders it uses itself.
+- **No overlap.** No two items have the same `guest_path`, and no `guest_path` is under another. Two
+  items may share a `host_path`.
+- **Refusals.** An item that breaks these rules gets [S001](#S001), and the message names the item,
+  such as `mounts[1].guest_path`. A `host_path` outside the adapter's host roots gets [S501](#S501).
+- **Build and run.** A `worker::build` with `mounts` shows the folders to `scripts.setup` and
+  `scripts.install`. A `worker::start` with `mounts` shows them to the guest at every boot. Compose
+  sends the same list to both.
+
 ## Error codes
 
-A failed `sandbox::*` call returns the same error shape whichever sandbox adapter serves it: a stable
-`code` (S-code), a `type`, a `message`, a `retryable` flag, and a `docs_url` that links to the
-matching entry below. The codes belong to the engine's sandbox contract, not to any one worker: they
-are part of the public `sandbox::*` API that every caller sees. The router returns S301-S303, and
-every adapter returns the rest.
+A failed `sandbox::*` call returns the same error shape whichever sandbox adapter serves it: a
+stable `code` (S-code), a `type`, a `message`, a `retryable` flag, and a `docs_url` that links to
+the matching entry below. The codes belong to the engine's sandbox contract, not to any one worker:
+they are part of the public `sandbox::*` API that every caller sees. The router returns S301-S303,
+and every adapter returns the rest.
 
 - <a id="S001"></a>**S001** (validation): request payload failed validation (e.g. missing/malformed
   sandbox_id)
@@ -1190,10 +1316,12 @@ every adapter returns the rest.
   sandbox.adapter in its engine config
 - <a id="S304"></a>**S304** (platform): OperationUnsupported: the adapter does not implement this
   operation
+- <a id="S305"></a>**S305** (platform): BoundaryUnavailable: sandbox::create asked for a boundary
+  that the adapter does not make on this host; the message names the ones it makes
 - <a id="S400"></a>**S400** (config): resource limit exceeded (cpu/memory/concurrency cap)
 - <a id="S501"></a>**S501** (validation): SourceRejected: bad manifest, host_path outside the
-  allowed roots, an invalid binary executable, or a binary source outside a build
-  (worker::prepare, worker::start without build)
+  allowed roots, an invalid binary executable, or a binary source outside a build (worker::prepare,
+  worker::start without build)
 - <a id="S502"></a>**S502** (validation): StateBusy: a VM already holds this state key; fix carries
   the live vm_id and instance
 - <a id="S503"></a>**S503** (validation): InstanceMismatch: the request names a different instance

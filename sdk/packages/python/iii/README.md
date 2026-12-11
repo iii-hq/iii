@@ -34,6 +34,7 @@ print(result)  # {"message": "Hello, world!"}
 | ------------------------ | ------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
 | Initialize               | `register_worker(url, options?)`                                                           | Create an SDK instance and auto-connect                  |
 | Register function        | `iii.register_function(id, handler, **options)`                                            | Register a function that can be called by name           |
+| Define function          | `@fn` / `@fn(function_id=None, **options)` (`from iii import fn`)                          | Define at module level; every client registers it        |
 | Call (await result)      | `iii.call({"function_id": id, "payload": data})`                                           | Call a function and wait for the result                  |
 | Call (fire-and-forget)   | `iii.call({"function_id": id, ..., "action": CallAction.Void()})`                          | Fire-and-forget                                          |
 | Call (enqueue)           | `iii.call({"function_id": id, ..., "action": CallAction.Enqueue(queue="name")})`           | Route the call through a named queue                     |
@@ -42,6 +43,7 @@ print(result)  # {"message": "Hello, world!"}
 | Observe                  | `iii.observe("fn::id", target, options?)`                                                  | Run `target` when the function runs                      |
 | Observer hooks           | `iii.on_observer_added`, `on_observer_removed`, `on_observation_match`, `on_observation_deliver` | Decide what observing a function this worker hosts means |
 | Current invocation       | `iii.current_invocation()`                                                                 | The invocation the running handler serves                |
+| Current client           | `current_client()` (`from iii import current_client`)                                      | The client of the running handler, else the only client  |
 | Shutdown                 | `iii.shutdown()`                                                                           | Disconnect and stop background thread                    |
 
 `register_worker()` creates the SDK instance and auto-connects to the engine.
@@ -63,6 +65,27 @@ type hints when omitted), `args_format` (a JSON Schema or Pydantic model of
 the observers' `args`), `private=True` (only this worker may call it; its own
 calls pass the input and result by reference), `observable=False` (nobody may
 observe it) and `local_dispatch`.
+
+`@fn` defines a function at module level, before the client exists. Its id is
+`<name of iii.worker.yaml>::<function name>` (`orders::create` below), each
+part `[A-Za-z0-9_-]+`, or `function_id=` when given. Every client of the process registers each
+definition when it is made, and a definition made later registers on each
+live client. It takes the same options, and a handler whose first parameter
+is a Pydantic model gets the payload as that model:
+
+```python
+from iii import fn, register_worker
+
+@fn(description="Create an order")
+async def create(p: CreateOrder) -> Order:
+    return Order(id=p.id, total=p.qty * 3)
+
+iii = register_worker()
+```
+
+Each schema comes from the options, else the handler's type hints, else the
+`request` / `response` of the function's entry in `interface.json` (for
+`register_function` too).
 
 ### Calling Functions
 

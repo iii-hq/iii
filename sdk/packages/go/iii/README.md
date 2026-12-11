@@ -63,6 +63,7 @@ A complete, runnable version is in the [`iii-example`](../iii-example) module.
 | Initialize | `iii.RegisterWorker(url, opts...)` | Create a client and connect to the engine. Returns a `*Client` |
 | Register function | `client.RegisterFunction(id, handler, opts...)` | Register a function that can be called by id and observed |
 | Register function (typed) | `iii.RegisterFunctionTyped[Req, Resp](client, id, handler, opts...)` | Register a function with request and response schemas inferred from the types |
+| Define function | `iii.Fn(handler, opts...)` | Define a typed function at package level; its id is `<worker name>::<handler name>`, or `FunctionID`. Every client of the process registers it |
 | Call (await) | `client.Call(ctx, iii.CallRequest{FunctionID, Payload})` | Call a function and wait for the result |
 | Call (fire-and-forget) | `client.Call(ctx, iii.CallRequest{..., Action: iii.VoidAction()})` | Call without waiting |
 | Call (enqueue) | `client.Call(ctx, iii.CallRequest{..., Action: iii.EnqueueAction("queue")})` | Route the call through a named queue |
@@ -70,6 +71,7 @@ A complete, runnable version is in the [`iii-example`](../iii-example) module.
 | Observer hooks | `OnObserverAddedFor`, `OnObserverRemovedFor`, `OnObservationMatchFor`, `OnObservationDeliverFor` | Change what observing a function this worker hosts means |
 | Call through an observer | `client.Call(ctx, iii.CallRequest{Observer: obs, Payload: payload})` | Run an observer's target from a deliver hook |
 | Current invocation | `iii.InvocationFromContext(ctx)` | The invocation the running handler serves (caller, activation) |
+| Current client | `iii.CurrentClient(ctx)` | The client of the handler of ctx, else the only client of the process |
 | Stream bytes to a function | `iii.InputStreamFromReader(r)`, `iii.InputStreamFromBytes(b)` in a payload or result | The other side reads them as an `*iii.InputStream` |
 | Take a function's bytes | `iii.OutputStreamToWriter(w)` in a payload | The function writes an `*iii.OutputStream`; the call returns once `w` got the whole stream |
 | Pipe | `client.Pipe(ctx)` | Both ends of an engine pipe, for the cases a stream value does not cover |
@@ -92,6 +94,17 @@ client.RegisterFunction("orders::create", func(ctx context.Context, data json.Ra
 ```
 
 The handler's return value is what the function's observers observe.
+
+`iii.Fn` defines a function at package level, before the client exists. Its id is
+the `name` of the worker's `iii.worker.yaml`, `::`, and the handler's name, here
+`orders::create`; set `FunctionID` in the options to choose it. The schemas come from
+the types:
+
+```go
+func create(ctx context.Context, req CreateOrder) (Order, error) { ... }
+
+var _ = iii.Fn(create, iii.RegisterFunctionOptions{Description: "Create an order"})
+```
 
 ### Calling Functions
 

@@ -1,0 +1,31 @@
+{
+  "resolved": [
+    {
+      "effect": {
+        "kind": "write",
+        "memory": "stock"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "read",
+        "memory": "stock"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "post",
+        "config": "supplier.url",
+        "host": "api.supplier.example",
+        "port": 443,
+        "test_host": "supplier.mock",
+        "test_port": 8080
+      },
+      "why": ""
+    }
+  ],
+  "errors": [],
+  "warnings": []
+}

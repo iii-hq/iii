@@ -19,6 +19,11 @@ npm install iii-sdk
 Register the worker with a iii instance, returns a connected worker client.
 The WebSocket connection is established automatically.
 
+iii compose sets `III_FX` for each worker that it starts. This call reads it
+once and the worker sends it to the engine as its `fx`. It throws when
+`III_FX` is set and is not a JSON object with only a `ceiling` that is one of
+`unknown`, `self-declared`, `declared`, `confirmed`.
+
 **Signature**
 
 ```typescript
@@ -113,6 +118,10 @@ an `onObservationMatch` hook or an `onObservationDeliver` hook needs an engine
 with `observe.v2`: it is registered once the connection's engine
 advertised it, and against an older engine it stays unregistered (logged
 once, `UNSUPPORTED`).
+
+A function's request and response schemas are `request_format` and
+`response_format` of the options. Without one, the SDK sends the
+`request` or `response` of the function's entry in `interface.json`.
 
 **Signature**
 
@@ -748,7 +757,7 @@ The `iii-sdk` package provides additional entry points:
 | `iii-sdk/engine` | `EngineFunctions`, `EngineSources`, `RemoteFunctionHandler` |
 | `iii-sdk/errors` | `InvocationError`, `InvocationErrorInit`, `ObserveRejection`, `RegistrationRejectedError`, `RegistrationRejectedInit`, `StreamAbortedError`, `isErrorBody` |
 | `iii-sdk/helpers` | `createStream` |
-| `iii-sdk` | `AddedHook`, `Call`, `CallAction`, `CallRequest`, `Caller`, `CallerInfo`, `Capture`, `DEFAULT_ENGINE_URL`, `DeliverHook`, `EngineSources`, `EnqueueResult`, `Filter`, `FunctionRef`, `IIIClient`, `IIIConnectionState`, `InitOptions`, `InputStream`, `InputStreamSource`, `InvocationContext`, `InvocationError`, `InvocationErrorInit`, `JsonValue`, `Key`, `MatchHook`, `MatchKeys`, `MatchPredicate`, `MiddlewareFunctionInput`, `ObserveReason`, `ObserveRejection`, `ObserveSource`, `Observed`, `Observer`, `ObserverHandle`, `ObserverOptions`, `ObserverState`, `OutputStream`, `OutputStreamSink`, `Pipe`, `PipeOptions`, `RegisterFunctionOptions`, `RegistrationRejectedError`, `RemovedHook`, `StreamAbortedError`, `StreamFrame`, `StreamInfo`, `StreamRequest`, `StreamResponse`, `Target`, `TelemetryOptions`, `registerWorker` |
+| `iii-sdk` | `AddedHook`, `Call`, `CallAction`, `CallRequest`, `Caller`, `CallerInfo`, `Capture`, `DEFAULT_ENGINE_URL`, `DeliverHook`, `EngineSources`, `EnqueueResult`, `Filter`, `FnOptions`, `FunctionRef`, `IIIClient`, `IIIConnectionState`, `InitOptions`, `InputStream`, `InputStreamSource`, `InvocationContext`, `InvocationError`, `InvocationErrorInit`, `JsonValue`, `Key`, `MatchHook`, `MatchKeys`, `MatchPredicate`, `MiddlewareFunctionInput`, `ObserveReason`, `ObserveRejection`, `ObserveSource`, `Observed`, `Observer`, `ObserverHandle`, `ObserverOptions`, `ObserverState`, `OutputStream`, `OutputStreamSink`, `Pipe`, `PipeOptions`, `RegisterFunctionOptions`, `RegistrationRejectedError`, `RemovedHook`, `StreamAbortedError`, `StreamFrame`, `StreamInfo`, `StreamRequest`, `StreamResponse`, `Target`, `TelemetryOptions`, `currentClient`, `fn`, `registerWorker` |
 | `iii-sdk/protocol` | `ActivationWire`, `CallRequest`, `CallerWire`, `CaptureWire`, `ChannelDirection`, `ChannelItem`, `DroppedReportStatsWire`, `ErrorBody`, `FEATURE_LARGE_MESSAGES_V1`, `FEATURE_LOCAL_DISPATCH_V1`, `FEATURE_OBSERVE_V1`, `FEATURE_OBSERVE_V2`, `FunctionRegisteredMessage`, `InvocationResultMessage`, `InvocationsObservedMessage`, `LocalFunctionStatsWire`, `LocalInvocationStatsMessage`, `MessageType`, `ObserveMessage`, `ObserveResultMessage`, `ObserveSourceWire`, `ObservedItemWire`, `ObserverAckMessage`, `ObserverAddedMessage`, `ObserverInfoWire`, `ObserverRemovedMessage`, `ObserverStateChangedMessage`, `RegisterFunctionFormat`, `RegisterFunctionInput`, `RegisterFunctionMessage`, `RegisterFunctionOptions`, `RegistrationRejectedMessage`, `SDK_FEATURES`, `StreamChannelRef`, `TriggerRequest`, `UnobserveMessage`, `extractChannelRefs`, `isChannelRef` |
 | `iii-sdk/runtime` | `FunctionRef`, `IIIConnectionState` |
 | `iii-sdk/state` | `IState`, `StateDeleteInput`, `StateDeleteResult`, `StateEventData`, `StateEventType`, `StateGetInput`, `StateListInput`, `StateSetInput`, `StateSetResult`, `StateUpdateInput`, `StateUpdateResult` |
@@ -757,7 +766,7 @@ The `iii-sdk` package provides additional entry points:
 
 ### iii-sdk
 
-[`AddedHook`](#addedhook) · [`Call`](#call) · [`CallAction`](#callaction) · [`Caller`](#caller) · [`CallerInfo`](#callerinfo) · [`Capture`](#capture) · [`DeliverHook`](#deliverhook) · [`EnqueueResult`](#enqueueresult) · [`Filter`](#filter) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InputStreamSource`](#inputstreamsource) · [`InvocationContext`](#invocationcontext) · [`JsonValue`](#jsonvalue) · [`Key`](#key) · [`MatchHook`](#matchhook) · [`MatchKeys`](#matchkeys) · [`MatchPredicate`](#matchpredicate) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserveReason`](#observereason) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserverState`](#observerstate) · [`ObserveSource`](#observesource) · [`OutputStream`](#outputstream) · [`OutputStreamSink`](#outputstreamsink) · [`Pipe`](#pipe) · [`PipeOptions`](#pipeoptions) · [`RemovedHook`](#removedhook) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`StreamRequest`](#streamrequest) · [`StreamResponse`](#streamresponse) · [`Target`](#target) · [`TelemetryOptions`](#telemetryoptions)
+[`AddedHook`](#addedhook) · [`Call`](#call) · [`CallAction`](#callaction) · [`Caller`](#caller) · [`CallerInfo`](#callerinfo) · [`Capture`](#capture) · [`DeliverHook`](#deliverhook) · [`EnqueueResult`](#enqueueresult) · [`Filter`](#filter) · [`FnOptions`](#fnoptions) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InputStreamSource`](#inputstreamsource) · [`InvocationContext`](#invocationcontext) · [`JsonValue`](#jsonvalue) · [`Key`](#key) · [`MatchHook`](#matchhook) · [`MatchKeys`](#matchkeys) · [`MatchPredicate`](#matchpredicate) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserveReason`](#observereason) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserverState`](#observerstate) · [`ObserveSource`](#observesource) · [`OutputStream`](#outputstream) · [`OutputStreamSink`](#outputstreamsink) · [`Pipe`](#pipe) · [`PipeOptions`](#pipeoptions) · [`RemovedHook`](#removedhook) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`StreamRequest`](#streamrequest) · [`StreamResponse`](#streamresponse) · [`Target`](#target) · [`TelemetryOptions`](#telemetryoptions)
 
 #### AddedHook
 
@@ -874,6 +883,16 @@ A declarative filter over `input`, `output`, `error`, `caller` and
 
 ```typescript
 type Filter = Record<string, unknown>
+```
+
+---
+
+#### FnOptions
+
+Options of fn: the options of `registerFunction`, and the id of the function.
+
+```typescript
+type FnOptions = RegisterFunctionOptions & { function_id?: string }
 ```
 
 ---

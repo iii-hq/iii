@@ -1,0 +1,160 @@
+# Replay fixtures of `fx::check`
+
+Recorded runs of the boundary test of the demo (`validate.py check <worker>`).
+`tests/fx_replay.rs` gives each run to the `Replay` driver and checks that
+`fx::check` writes the same `effects.json` and `interface.json`, byte for byte.
+`effects.json` has the bytes of the demo. `interface.json` is in the plan
+format (`from` items, `build`, the wider `source`): see "The plan format" below.
+
+## Files
+
+One folder per worker:
+
+| File | What it has |
+|------|-------------|
+| `observed.json` | What the driver gives back: the cases, the start of the target, the engine catalog, each run of a case (flows, files, mock requests, calls, coverage snapshot), the refusal, the functions that the engine hosts (`hosted`). Also what compose and `cases.json` give to the target, its `source` and its `build`. |
+| `scan.json` | The scan of the target, before the places are resolved. None for `http` (no source). |
+| `project.json` | The other `path://` workers of the run (what compose gives to each, and its scan), and the `interface.json` of each dependency of the target: the file of the other fixture, and for `state` the file of the registry package. |
+| `check.json` | Each type of the target with its place resolved, and the errors and warnings of the list. |
+| `effects.json` | The list that the demo wrote. |
+| `interface.json` | The interface that `fx::check` writes, in the plan format. |
+
+No worker source is here.
+
+## Where the bytes come from
+
+- Demo: `iii-effects-design` at `819a285` (`demo-boundary/`).
+- Engine and sandbox adapter of the demo: `iii` at `fb11605` and `workers` at
+  `1abfe93` (branch `demo/effects-boundary` in each).
+- `orders`, `notes`, `stock`, `audit`: the source in the demo project. Their
+  `interface.json` and `effects.json` are the files committed in the demo.
+- `http`: the registry package `http` 0.23.6. Its `interface.json` and
+  `effects.json` are the files committed in the demo.
+- `state`: the source of `workers` at `26bcf11db` (with `crates/console-ui`,
+  `crates/worker-paths` and `crates/config-client` of that commit, and
+  `SKIP_UI_BUILD=1`), started as a `path://` worker in the demo project in
+  place of the package. Its `interface.json` is the golden file of that
+  commit. Nothing commits its `effects.json`: the file here is the one that
+  run wrote.
+
+Each run gave the expected `interface.json` and `effects.json` before its
+dump was kept.
+
+## The plan format
+
+A one-off step changed the files of the demo to the plan format, with the
+runs as they were:
+
+- `observed.json`: `source` with the files of the source rule (the code, the
+  manifests, the worker's lockfile, the Rust path crates), from the same
+  commits; `"build": {}` (no worker has a `build` block); for `state`,
+  `hosted`: `configuration::get` and `engine::workers::list`. Later, the
+  `source` of `state` got `../crates/config-client/src/initialization.rs`,
+  its `#[path]` module, with the hash of that file in the golden file of
+  `workers`.
+- `interface.json`: written by the replay. Against the demo's file: `by` became
+  `from` (the owner of the item and its grade), the `call` items of a called
+  function are there too, a call to an engine function has no `from` item, and
+  `source` and `build` are new.
+- `project.json`: the interface of each other fixture, as above.
+- `effects.json`, `check.json`, `scan.json`: no change.
+
+The live check of `state` writes the bytes of `state/interface.json`.
+
+## How to make them again
+
+A dump variant of the demo's `validate.py` made them. It changes no step of
+the check: it records what the check saw and writes the files above to a
+folder in place of the worker folder. The variant stays with the demo, in the
+design repository.
+
+Run one check at a time: the demo uses fixed ports.
+
+## The `fn` form
+
+`crates/iii-fx-scan/tests/fixtures/workers/fn/` has the demo workers with `fn`
+in place of the registration call. The forms of `orders` (TypeScript) and
+`stock` (Go) keep each handler and each type on its line. `tests/fx_replay.rs`
+reads each one as `fx::check` does (`read_target`, then `reads` with the
+`name` of its `iii.worker.yaml` and the bindings of `project.json`), checks
+that the scan is `scan.json`, and replays `observed.json` with it: the same
+`effects.json` and `interface.json`. A second test registers
+`orders::create2` in place of `orders::create`, as a build tool that renames
+the function does, and expects the warning of the check.
+
+## `typed`: schemas from TypeScript types
+
+`typed/source/` is the TypeScript source of a few `orders` functions with
+plain types (the types of the spec's example, one file importing another).
+`tests/fx_replay.rs` scans it, gives its schemas to the plan of the recorded
+`orders` run, and checks `typed/interface.json` byte for byte: each function
+that registered no schema in the run gets the schemas of its handler's types.
+`FX_TYPED_BLESS=1 cargo test -p iii-compose --test fx_replay` writes the file
+again.
+
+`typed/fn/` is the same functions in the `fn` form, for the worker `orders`:
+the scan gives the same schemas, and the replay writes the same
+`typed/interface.json`. Its last `fn`, an arrow with no `function_id`, has an
+id that the scan does not know: no schema, and no ERROR.
+
+`fn-e2e/orders/` is a worker for the end to end of the same chain with real
+processes: `engine/tests/fx_fn_e2e/`, in the `fx_generate_e2e` binary. It has
+`fn(create)` (the id comes from `name: "orders"`) and an arrow with
+`function_id`, plain types and no schema. Its `iii-sdk` is `link:../iii-sdk`:
+the test puts a link to the Node SDK of this tree there. The test runs
+`fx::check` on a copy with the worker on the host, then the worker on an
+engine of this build, with and without the `interface.json` that the check
+wrote.
+
+## `fx::generate`
+
+`tests/fx_generate.rs` makes a project of the six interfaces above (`http` as a
+package in `.iii/workers/http/`, the others as `path://` folders) and calls
+`fx::generate target=javascript` on it.
+
+| Folder | What it has |
+|--------|-------------|
+| `generate/javascript/` | The library that the call writes for the six workers, byte for byte. |
+| `generate/consumer/` | A TypeScript project that uses the library: `typed.ts` compiles, `wrong.ts` must not, `run.mjs` runs the calls in Node with a real client of the Node SDK of this tree, on a fake engine: no resolver of the test. The test adds `each.ts`, a call of each public function. |
+
+`FX_GENERATE_BLESS=1 cargo test -p iii-compose --test fx_generate` writes
+`generate/javascript/` again. The two tests that run `tsc` and `node` are
+ignored (the second one: calls named `calls` and `currentClient`, the names of
+module bindings); they need `pnpm install` at the root of the repository, and
+the first one builds the Node SDK (`pnpm --filter iii-sdk... run build`):
+`cargo test -p iii-compose --test fx_generate -- --ignored`.
+
+`engine/tests/fx_test_version_e2e/`, in the `fx_generate_e2e` binary, puts
+`state/interface.json` in the package of a test version of `state` on a stub
+registry. The `state.js` and `state.d.ts` that it generates from that package
+must have the bytes of `generate/javascript/`, but the header line with the
+path of the file.
+
+`tests/fx_generate_writers.rs` calls `fx::generate` with `target=rust`,
+`python` and `go` on the same six interfaces; its Rust workers take
+`iii-sdk = "0.28"` and its Go worker the Go SDK `v0.28.0-rc.4`, so the golden
+files do not change with the version of this tree.
+
+| Folder | What it has |
+|--------|-------------|
+| `generate/rust/` | The crate `worker-clients`, byte for byte. |
+| `generate/python/` | The package `worker_clients`, byte for byte. |
+| `generate/go/` | The module `worker-clients`, byte for byte. |
+
+`FX_GENERATE_BLESS=1 cargo test -p iii-compose --test fx_generate_writers`
+writes them again. Three tests are ignored: each builds a consumer of a library
+with the SDK of this tree (`rustfmt --check`, `cargo build`, `cargo clippy`;
+`uv`, `mypy --strict`; `gofmt -l`, `go vet`, `go build`). With
+`III_FX_ENGINE_URL=ws://127.0.0.1:49199` (the SDK test engine) each consumer
+also calls `state::set` and `state::get` through its library:
+`cargo test -p iii-compose --test fx_generate_writers -- --ignored`.
+`III_FX_SCRATCH` and `III_FX_CARGO_TARGET` keep the consumers and their build
+between the runs.
+
+`tests/fx_round_trip.rs` checks that the scan of `fx::check` reads each call of
+the library as its function id. For each target it calls `fx::generate` on
+fixture interfaces (multi-part ids, `-` and `_`, keyword parts, names that
+Python reads in NFKC), reads the name and the id of each call from the
+generated files, writes a worker that makes each call with the client of the
+code that runs and with a given client, and scans that worker as `fx::check`
+does. It also checks that the writers refuse the names that they must refuse.

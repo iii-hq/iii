@@ -67,6 +67,7 @@ Runs the full test suite across the monorepo. Cancels in-progress runs for PRs.
 | `unused-deps-python` | — | deptry in each uv project's locked environment (the `dev` extra counts as development dependencies). Warning only |
 | `unused-deps-go` | — | `go mod tidy -diff` in each Go module except `testdata/`. Warning only |
 | `engine-build-matrix` | — | Cross-platform build validation (macOS, Windows, Linux, musl) |
+| `fx-generate-e2e-linux` | — | Steps 1 to 4 of `engine/tests/fx_generate_e2e.rs` on the host, with iii-hq/workers `feat/effects` checked out and `III_FX_E2E_REQUIRED=1` (a missing input fails, not skips) |
 | `sdk-node-ci` | `engine-build` | Build + test `@iii-dev/helpers`, type check, build, start engines, run `iii-sdk` tests |
 | `sdk-node-browser-ci` | `engine-build` | Type check, build, unit tests, start engine, run `iii-browser-sdk` integration tests |
 | `sdk-python-ci` | `engine-build` | Lint (ruff), type check (mypy), start engine, run pytest. Matrix: Python 3.10/3.11/3.12 |

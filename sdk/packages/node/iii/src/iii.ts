@@ -31,6 +31,8 @@ import {
 import { streamInUseError } from './channels'
 import { InvocationError, isErrorBody, ObserveRejection, RegistrationRejectedError, StreamAbortedError } from './errors'
 import { compileFilter, FilterError } from './filter'
+import { forgetDefinitions, registerDefinitions } from './fn'
+import { FX_ENV, type FxRegistration, parseFxEnv } from './fx-env'
 import {
   DEFAULT_BRIDGE_RECONNECTION_CONFIG,
   DEFAULT_INVOCATION_TIMEOUT_MS,
@@ -87,11 +89,14 @@ import {
   SDK_FEATURES,
   type StreamChannelRef,
 } from './iii-types'
+import { Interface } from './interface'
 import {
   type ActiveInvocation,
+  addClient,
   currentContext,
   MAX_LOCAL_DEPTH,
   publicContext,
+  removeClient,
   runInContext,
 } from './invocation-context'
 import {
@@ -496,6 +501,10 @@ class Sdk implements IIIClient {
   // Decision 22: a call to a private function this worker hosts freezes its input and result.
   private readonly freezePrivate = process.env.NODE_ENV === 'development'
   private readonly reporter: Reporter
+  /** iii fx: the `interface.json` of the worker, read once at the start. */
+  private readonly interface: Interface
+  /** iii fx: the ceiling from `III_FX`, read once at the start. */
+  private readonly fx?: FxRegistration
   private readonly observeHost: ObserveHost
   private removeProcessMarker: () => void
 
@@ -505,6 +514,8 @@ class Sdk implements IIIClient {
   ) {
     this.workerName = resolveWorkerName(options?.workerName)
     this.namespace = resolveNamespace(options?.namespace)
+    // iii fx: a bad III_FX throws here, before anything starts.
+    this.fx = parseFxEnv(process.env[FX_ENV])
     this.workerDescription = options?.workerDescription
     this.metricsReportingEnabled = options?.enableMetricsReporting ?? true
     this.invocationTimeoutMs = options?.invocationTimeoutMs ?? DEFAULT_INVOCATION_TIMEOUT_MS
@@ -548,11 +559,23 @@ class Sdk implements IIIClient {
       engineWsHeaders: resolveHeaders(options?.headers),
     })
 
+    // iii fx: the `interface.json` of the worker, read once.
+    const { iface, warning } = Interface.fromEnv()
+    this.interface = iface
+    if (warning) this.logWarn(warning)
+
     // Lets `iii ps` find this worker however it was started.
     this.removeProcessMarker = announceProcess(this.address, this.workerName)
 
     this.reporter.start()
     this.connect()
+
+    // The functions that `fn` defined in the process, sent once the socket
+    // opens. A definition this client refuses is logged: the client is made.
+    registerDefinitions(this, (id, error) => this.logError(`fn: ${id} did not register on this client`, error))
+
+    // Last: a constructor that throws (a bad URL) leaves no client in the process.
+    addClient(this)
   }
 
   /**
@@ -604,21 +627,30 @@ class Sdk implements IIIClient {
     // `localDispatch` is this SDK's alone; `private: false` and
     // `observable: true` are the defaults and are not sent.
     const { localDispatch, private: isPrivate, observable, ...wireOptions } = options ?? {}
+    // iii fx: a schema of the options wins; else the one of `interface.json`.
+    const schemas = this.interface.schemas(functionId)
     const registration = {
       ...wireOptions,
+      ...(wireOptions.request_format == null && schemas.request ? { request_format: schemas.request } : {}),
+      ...(wireOptions.response_format == null && schemas.response ? { response_format: schemas.response } : {}),
       ...(isPrivate === true ? { private: true } : {}),
       ...(observable === false ? { observable: false } : {}),
     }
 
     const isHandler = typeof handlerOrInvocation === 'function'
+    // iii fx: the function's entry of `interface.json`, the only source of
+    // `effects`. A reconnect sends this same message again.
+    const { effects, warning } = this.interface.effects(functionId)
+    if (warning) this.logWarn(warning)
 
     const fullMessage: RegisterFunctionMessage = this.snapshotRegistration(
       isHandler
-        ? { ...registration, id: functionId, message_type: MessageType.RegisterFunction }
+        ? { ...registration, id: functionId, message_type: MessageType.RegisterFunction, effects }
         : {
             ...registration,
             id: functionId,
             message_type: MessageType.RegisterFunction,
+            effects,
             invocation: {
               url: handlerOrInvocation.url,
               method: handlerOrInvocation.method ?? 'POST',
@@ -1809,6 +1841,7 @@ class Sdk implements IIIClient {
       caller,
       observe_depth: parent?.observe_depth ?? 0,
       localDepth: (parent?.localDepth ?? 0) + 1,
+      client: this,
     }
 
     // The observers the call is delivered from: those active when it started.
@@ -2033,6 +2066,8 @@ class Sdk implements IIIClient {
         os: getOsInfo(),
         pid: process.pid,
         isolation: process.env.III_ISOLATION || null,
+        // iii fx: the ceiling that compose gave the worker. Absent with no III_FX.
+        ...(this.fx !== undefined ? { fx: this.fx } : {}),
         // Omit when absent so the engine falls back to its `default` namespace.
         ...(this.namespace !== undefined ? { namespace: this.namespace } : {}),
         telemetry: {
@@ -2093,6 +2128,8 @@ class Sdk implements IIIClient {
    * Gracefully shutdown the iii, cleaning up all resources.
    */
   shutdown = async (): Promise<void> => {
+    removeClient(this)
+    forgetDefinitions(this)
     this.isShuttingDown = true
     this.removeProcessMarker()
 
@@ -2657,6 +2694,7 @@ class Sdk implements IIIClient {
         function_id,
         invocation_id: invocation_id ?? crypto.randomUUID(),
         observe_depth: observeFields.observe_depth ?? 0,
+        client: this,
       }
       if (observeFields.caller) ctx.caller = observeFields.caller
       if (observeFields.activation) ctx.activation = observeFields.activation
@@ -3029,10 +3067,16 @@ export const TriggerAction = CallAction
  * Register the worker with a iii instance, returns a connected worker client.
  * The WebSocket connection is established automatically.
  *
+ * iii compose sets `III_FX` for each worker that it starts. This call reads it
+ * once and the worker sends it to the engine as its `fx`. It throws when
+ * `III_FX` is set and is not a JSON object with only a `ceiling` that is one of
+ * `unknown`, `self-declared`, `declared`, `confirmed`.
+ *
  * @param address - WebSocket URL of the III engine. Omit to resolve it from
  *   `process.env.III_URL`, falling back to {@link DEFAULT_ENGINE_URL}.
  * @param options - Optional {@link InitOptions} for worker name, timeouts, reconnection, and OTel.
  * @returns A connected {@link IIIClient} instance.
+ * @throws When `III_FX` is bad (see above).
  *
  * @example
  * ```typescript

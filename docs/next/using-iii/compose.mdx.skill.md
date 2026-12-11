@@ -384,6 +384,7 @@ A container object accepts these fields:
 | `environment`     | Environment variables with string values.                                                                                     |
 | `env_file`        | List of environment file paths, relative to the compose file.                                                                 |
 | `startup_timeout` | Maximum wait for worker registration, such as `30s`.                                                                          |
+| `fx`              | `stale`: over the file's `fx.stale`. See [A stale `interface.json`](#a-stale-interfacejson).                                  |
 
 The container key is the last part of the worker name or path: `ade` for the private worker
 `@acme/ade` (see [Private workers](./workers-registry#private-workers)). A selector such as
@@ -416,6 +417,16 @@ iii call compose::up frozen=true
 Commit the lock so development, CI, and deployments use the same package content. Files that differ
 only by extension share one lock; use different stems when you need independent locks. See
 [The package lock](../understanding-iii/compose#the-package-lock).
+
+For a package of the default registry, the lock also records `author`: the handle of the
+organization that owns the worker. A lock entry without an author gives the worker the ceiling
+`self-declared` (see [`fx` fields](#fx-fields)), and each start prints a warning. `--frozen` still
+starts from it. To record the author, update the worker, then restart it:
+
+```bash
+iii call compose::update worker=state
+iii call compose::restart worker=state
+```
 
 ### Removing a worker
 
@@ -1026,6 +1037,7 @@ containers:
 | `stop_timeout`     | string  | `10s`   | Grace between the polite stop and the forced kill.                                            |
 | `required_default` | boolean | `false` | Fallback for workers that omit `required`. An explicit worker value wins.                     |
 | `engine`           | map     | absent  | Present when this Compose invocation owns and configures the engine.                          |
+| `fx`               | map     | absent  | What Compose trusts and compares (iii fx). See [`fx` fields](#fx-fields).                     |
 | `containers`       | map     | empty   | Project workers. May be empty only when `engine:` is present.                                 |
 
 ### Engine fields
@@ -1071,6 +1083,76 @@ and starts no engine of its own, even with `--up`. Only the compose file can giv
 to own, and only `--up` takes it: an `engine:` section carries the engine's whole configuration, not
 only an address.
 
+### `fx` fields
+
+```yaml
+fx:
+  trust:
+    authors: [acme, mozilla]
+  stale: warn
+```
+
+| Field           | Type            | Default | Description                                                                                      |
+| --------------- | --------------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `trust.authors` | list of strings | empty   | Registry author handles, each matching `^[a-z0-9][a-z0-9-]{0,38}$`. `iii` is trusted without it. |
+| `stale`         | string          | `warn`  | `warn`, `refuse`, or `ignore`. See [A stale `interface.json`](#a-stale-interfacejson).           |
+
+Compose gives each worker it starts a ceiling: the highest grade (iii fx) that its functions can
+have. The engine uses the lower of a function's grade in `interface.json` and this ceiling. See
+[`interface.json`](../reference/fx-check#interfacejson) for the grades.
+
+| Worker                                                                    | Ceiling         |
+| ------------------------------------------------------------------------- | --------------- |
+| `path://`                                                                 | `confirmed`     |
+| `package://` of the default registry, lock author `iii`                   | `confirmed`     |
+| `package://` of the default registry, lock author in `fx.trust.authors`   | `confirmed`     |
+| `package://` of the default registry, another lock author or no author    | `self-declared` |
+| `package://` of another registry, any author                              | `self-declared` |
+
+The compare is exact: `anthony-iii` is not `iii`. The author is the one that the lock records. See
+[Package lock](#package-lock). A key under `fx` other than `trust.authors` and `stale`, a value of
+`trust.authors` that is not a handle, or a value of `stale` other than `warn`, `refuse`, and
+`ignore` fails with `INVALID_COMPOSE_FILE`.
+
+Compose sets the ceiling when the worker starts. After you change `fx.trust.authors`, restart the
+worker: `iii call compose::restart worker=<name>`.
+
+#### A stale `interface.json`
+
+At each start of a `path://` worker, Compose compares the [`source`](../reference/fx-check#source)
+of its `interface.json` with the files of the worker folder now. The compare runs after the build
+and `pre_run`, as they can write the file. The worker's `fx.stale`, else the file's `fx.stale`, says
+what happens when the file is older than its source, or when the compare cannot run (a file that is
+not JSON, for example):
+
+| `fx.stale` | Result                                                                                     |
+| ---------- | ------------------------------------------------------------------------------------------ |
+| `warn`     | The worker starts. The compose output shows a warning that names the changed files.        |
+| `refuse`   | The worker does not start: `INTERFACE_STALE`. When its `pre_run` ran, its `post_run` runs. |
+| `ignore`   | Compose does not compare.                                                                  |
+
+```yaml
+fx:
+  stale: refuse
+containers:
+  orders:
+    worker: path://./orders
+  notes:
+    worker: path://./notes
+    fx:
+      stale: warn
+```
+
+Here `orders` does not start with a stale file, and `notes` starts with a warning. The warning and
+`INTERFACE_STALE` give the command that writes the file again:
+`iii call fx::check file=<compose file> path=<worker folder>`. These workers are not compared:
+
+- A `package://` worker: the digest of its package is the proof of its files.
+- A `path://` worker with no `interface.json`, or with one that has no `source`.
+
+The engine gets no warning. The worker's `fx` group takes only `stale`: another key fails with
+`INVALID_COMPOSE_FILE`.
+
 ### Worker fields
 
 Each key under `containers` is the name the worker registers under. It also names the container's
@@ -1093,6 +1175,7 @@ key that is empty, holds `/` or `\`, starts with `.`, or holds a NUL fails with
 | `restart`         | string         | `no`                 | What happens after a failed start or a run-time exit. `no`, `on-failure`, or `always`.                     |
 | `scripts`         | mapping        | absent               | See below.                                                                                                 |
 | `runtime`         | mapping        | absent               | `base_image`: the image of the worker's VM. See [Binary packages in a VM](../reference/vm-workers#binary-packages).       |
+| `fx`              | mapping        | absent               | `stale`: over the file's `fx.stale`. See [A stale `interface.json`](#a-stale-interfacejson).               |
 
 A private package has a scoped name, `package://@acme/ade` or
 `package://api.workers.iii.dev/@acme/ade`, and needs a registry token. See
@@ -1284,6 +1367,15 @@ environment, credentials included. See
 | `III_COMPOSE_DIR`       | Canonical directory that contains the owning compose file.                      |
 | `III_WORKER_NAME`       | The key under `containers`.                                                     |
 | `III_CONFIG_NAME`       | The explicit configuration id or `<namespace>-<container-key>`, always present. |
+| `III_INTERFACE`         | The worker directory's `interface.json` (iii fx), empty when it has none.       |
+| `III_FX`                | The ceiling of the worker's grade (iii fx), such as `{"ceiling":"confirmed"}`.  |
+
+Compose sets `III_INTERFACE` for the worker's process only, after its build and `pre_run`, so a file
+they write counts. It does not set it for a VM container, or for a worker without a directory on
+this machine. Its SDK then looks for `interface.json` from the folder of its program.
+
+Compose sets `III_FX` for every worker, on the host and in the guest of a VM. Its `ceiling` is
+`confirmed` or `self-declared`, as [`fx` fields](#fx-fields) gives it.
 
 Declaring a reserved variable in `environment` or an `env_file` fails with `RESERVED_ENV_OVERRIDE`.
 
@@ -1584,7 +1676,7 @@ argument, answers `invocation_failed` with a message that starts `handler error:
 | Worker declaration  | `MISSING_VERSION_FOR_PACKAGE`, `INVALID_BASE_IMAGE`, `BASE_IMAGE_WITHOUT_VM`, `NOT_A_PACKAGE_CONTAINER`, `PRE_RUN_TIMEOUT_WITHOUT_PRE_RUN`, `RESERVED_ENV_OVERRIDE`, `MISSING_ENV_FILE`                                                                                                                                                                                                                                                                                                                                    |
 | Worker resolution   | `MISSING_WORKER_DIRECTORY`, `MISSING_START_COMMAND`, `INVALID_MANIFEST`, `INVALID_WORKER_SPEC`, `WORKER_SOURCE_CHANGED`, `ENGINE_WORKER_IS_BUILTIN`, `INCOMPATIBLE_ENGINE`                                                                                                                                                                                                                                                                                                                                                 |
 | Packages            | `REGISTRY_UNREACHABLE`, `PACKAGE_NOT_RESOLVED`, `PACKAGE_NOT_INSTALLED`, `PACKAGE_DOWNLOAD_FAILED`, `PACKAGE_DIGEST_MISMATCH`, `PACKAGE_ARTIFACT_EMPTY`, `REGISTRY_NAME_REFUSED`, `REGISTRY_AUTH_FAILED`, `REGISTRY_CREDENTIALS_INVALID`, `UNSUPPORTED_PACKAGE_KIND`, `UNSUPPORTED_PLATFORM`, `BUNDLE_NEEDS_A_VM`                                                                                                                                                                                                          |
-| Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`                                                                                                                                                                                       |
+| Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`, `INTERFACE_STALE`                                                                                                                                                                    |
 | Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                            |
 | Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `IO_ERROR`                                                                                                                                                                                                                                                                                    |
 | VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED` |

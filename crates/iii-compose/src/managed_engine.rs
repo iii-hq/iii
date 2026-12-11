@@ -82,11 +82,42 @@ impl ManagedEngine {
         Ok(engine)
     }
 
+    /// An engine that no compose project owns (`fx::check`'s): its config and
+    /// log in `isolated.state_dir`, with no namespace lock, since that
+    /// directory is the caller's own.
+    pub(crate) async fn start_isolated(
+        spec: &EngineSpec,
+        namespace: &str,
+        isolated: &Isolated,
+    ) -> Result<Self> {
+        ensure_listener_available(spec)?;
+        let config_path = materialize_engine_config(spec, &isolated.state_dir, namespace)?;
+        let log_path = engine_log_path(&isolated.state_dir);
+        Self::spawn_placed(
+            &isolated.executable,
+            &config_path,
+            &log_path,
+            namespace,
+            Some(isolated),
+        )
+        .await
+    }
+
     async fn spawn_with_materialized_config(
         executable: &Path,
         config_path: &Path,
         log_path: &Path,
         namespace: &str,
+    ) -> Result<Self> {
+        Self::spawn_placed(executable, config_path, log_path, namespace, None).await
+    }
+
+    async fn spawn_placed(
+        executable: &Path,
+        config_path: &Path,
+        log_path: &Path,
+        namespace: &str,
+        isolated: Option<&Isolated>,
     ) -> Result<Self> {
         // Cancellation before spawn must remove the materialized configuration.
         struct PendingConfig(Option<PathBuf>);
@@ -98,7 +129,7 @@ impl ManagedEngine {
             }
         }
         let mut pending = PendingConfig(Some(config_path.to_path_buf()));
-        match Self::spawn_with_paths(executable, config_path, log_path, namespace).await {
+        match Self::spawn_at(executable, config_path, log_path, namespace, isolated).await {
             Ok(mut engine) => {
                 pending.0 = None;
                 engine.remove_config_on_stop = true;
@@ -111,11 +142,22 @@ impl ManagedEngine {
         }
     }
 
+    #[cfg(test)]
     async fn spawn_with_paths(
         executable: &Path,
         config_path: &Path,
         log_path: &Path,
         namespace: &str,
+    ) -> Result<Self> {
+        Self::spawn_at(executable, config_path, log_path, namespace, None).await
+    }
+
+    async fn spawn_at(
+        executable: &Path,
+        config_path: &Path,
+        log_path: &Path,
+        namespace: &str,
+        isolated: Option<&Isolated>,
     ) -> Result<Self> {
         let parent = log_path.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent).map_err(|source| ComposeError::Io {
@@ -140,7 +182,12 @@ impl ManagedEngine {
             source,
         })?;
 
-        let command = engine_command(executable, config_path, namespace);
+        let mut command = engine_command(executable, config_path, namespace);
+        if let Some(isolated) = isolated {
+            command
+                .current_dir(&isolated.cwd)
+                .envs(isolated.env.iter().map(|(name, value)| (name, value)));
+        }
         let (process, output, lifeline) =
             spawn_managed_engine(command).map_err(|err| ComposeError::EngineSpawnFailed {
                 message: format!("could not start {}: {err}", executable.display()),
@@ -212,10 +259,41 @@ impl ManagedEngine {
         self.stop(DEFAULT_STOP_GRACE).await
     }
 
+    /// Stops it with no runtime, for a drop: closes its lifeline, on which it
+    /// exits, then stops its group as [`Supervised::stop_blocking`] does. Blocks.
+    pub(crate) fn stop_blocking(self, grace: Duration) {
+        let ManagedEngine {
+            process,
+            config_path,
+            remove_config_on_stop,
+            _lifeline: lifeline,
+            ..
+        } = self;
+        drop(lifeline);
+        process.stop_blocking(grace);
+        if remove_config_on_stop {
+            let _ = std::fs::remove_file(&config_path);
+        }
+    }
+
     /// Lets the output readers flush the final bytes after the child exits.
     pub async fn finish_logging(&self) {
         let _ = tokio::time::timeout(Duration::from_secs(2), self.logs.wait()).await;
     }
+}
+
+/// Where an engine that no compose project owns runs (see
+/// [`ManagedEngine::start_isolated`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Isolated {
+    /// The `iii` binary. Compose's own is the running executable; a test's is not.
+    pub executable: PathBuf,
+    /// The working directory: the engine writes `./data` there.
+    pub cwd: PathBuf,
+    /// Holds the engine's config and its log.
+    pub state_dir: PathBuf,
+    /// Set in its environment, over compose's.
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 /// The Compose-owned endpoint whose lifetime governs only the managed engine.

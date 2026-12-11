@@ -18,7 +18,19 @@ cargo add iii-sdk
 
 ### register_worker
 
+Register the worker with a iii instance, returns a connected worker client.
+The WebSocket connection is established automatically in a dedicated
+background thread with its own tokio runtime.
 
+Call `IIIClient::shutdown` before the end of `main` to cleanly stop the
+connection and join the background thread. In Rust the process exits
+when `main` returns, terminating all threads, so `shutdown()` must be
+called while `main` is still running.
+
+iii compose sets `III_FX` for each worker that it starts. This call reads
+it once and the worker sends it to the engine as its `fx`. It panics when
+`III_FX` is set and is not a JSON object with only a `ceiling` that is one
+of `unknown`, `self-declared`, `declared`, `confirmed`.
 
 **Signature**
 
@@ -993,7 +1005,10 @@ Shutdown the III client and wait for the connection thread to finish.
 
 This stops the connection loop, sends a shutdown signal, and joins
 the background connection thread. OpenTelemetry is flushed inside the
-connection thread before it exits.
+connection thread before it exits. The client leaves the clients of
+the process: out of a handler, `current_client`
+no longer gives it. A handler of it that still runs (or a task it
+spawned with `scope`) keeps it.
 
 **Signature**
 
@@ -1015,7 +1030,8 @@ worker.shutdown();
 Shutdown the III client.
 
 This stops the connection loop and sends a shutdown signal, but it
-does not join `connection_thread`.
+does not join `connection_thread`. The client leaves the clients of
+the process, as with `shutdown`.
 
 This method returns without waiting for `run_connection()` to finish,
 making it safe to call from an async context without stalling the
@@ -1098,6 +1114,38 @@ capture_fires(capture: &[Capture], success: bool) -> bool
 
 <ParamField body="success" type="bool" required>
 </ParamField>
+
+
+---
+
+### current_client
+
+The client of the place where the caller runs:
+
+1. In a handler (and in a task spawned from it with `scope`): the client
+   that runs the handler.
+2. Out of a handler, when the process has one client: that client.
+3. Else an error: the process has no client, or more than one and the SDK
+   does not pick one. Pass the client to the call.
+
+A client is of the process from the time it is made until its
+`shutdown` or
+`shutdown_async`. The shutdown takes it out
+of step 2 only: a handler of it that still runs keeps it in step 1.
+
+**Signature**
+
+```rust
+current_client() -> Result<IIIClient, Error>
+```
+
+#### Example
+
+```rust
+let worker = register_worker("ws://localhost:49134", InitOptions::default());
+let same = iii_sdk::current_client().expect("one client in this process");
+assert_eq!(same.address(), worker.address());
+```
 
 
 ---

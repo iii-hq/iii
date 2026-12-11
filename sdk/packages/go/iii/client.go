@@ -221,6 +221,11 @@ type Client struct {
 	connStateDelivering bool
 	// otel is the client's OpenTelemetry pipeline (otel_client.go).
 	otel otelState
+
+	// iface is the interface.json of the worker (iii fx), read once in New.
+	iface *fxInterface
+	// fx is the ceiling from III_FX (iii fx), read once in New; nil without it.
+	fx *workerFx
 }
 
 // Handler is a registered function's implementation. data is the raw JSON the engine
@@ -233,14 +238,19 @@ type Client struct {
 // signature (so adding it is non-breaking): read it with [MetadataFromContext].
 type Handler func(ctx context.Context, data json.RawMessage) (any, error)
 
-// RegisterFunctionOptions configures a function registration. The zero value preserves
-// the default registration shape. [FunctionOptions] is the same type.
+// RegisterFunctionOptions configures a function registration, and a function defined
+// with [Fn]. The zero value preserves the default registration shape. [FunctionOptions]
+// is the same type.
 //
 // ArgsFormat, Private and Observable false need an engine with observe.v2, as a match or
 // deliver hook does: against an older one the function stays unregistered, and the SDK
 // logs UNSUPPORTED once. What the worker does when the function is observed is set with
 // hooks ([FunctionRef.OnObserverAdded] and its siblings).
 type RegisterFunctionOptions struct {
+	// FunctionID sets the id of a function defined with [Fn], in place of the id that Fn
+	// infers. A registration call takes its id as an argument: there FunctionID must be
+	// empty or that id.
+	FunctionID string
 	// Metadata is arbitrary JSON attached to the function registration. It is stored
 	// with the function and is distinct from the per-invocation metadata passed to
 	// handlers.
@@ -255,13 +265,15 @@ type RegisterFunctionOptions struct {
 	// engine::functions::info. Empty omits it.
 	Description string
 	// RequestFormat is the JSON Schema of the function's request, sent as
-	// "request_format". It must be valid JSON; nil omits it. With
-	// [RegisterFunctionTyped] it replaces the schema inferred from Req.
+	// "request_format". It must be valid JSON. With [RegisterFunctionTyped] and [Fn] it
+	// replaces the schema inferred from Req. nil takes the schema inferred from Req, else
+	// the "request" of the function's entry in interface.json, else omits it.
 	RequestFormat json.RawMessage
 	// ResponseFormat is the JSON Schema of the function's response, sent as
 	// "response_format": the handler's return value, which is what observers observe.
-	// It must be valid JSON; nil omits it. With [RegisterFunctionTyped] it replaces the
-	// schema inferred from Resp.
+	// It must be valid JSON. With [RegisterFunctionTyped] and [Fn] it replaces the
+	// schema inferred from Resp. nil takes the schema inferred from Resp, else the
+	// "response" of the function's entry in interface.json, else omits it.
 	ResponseFormat json.RawMessage
 	// ArgsFormat is the JSON Schema of the observers' args, sent as "args_format": the
 	// engine validates every observer's args against it (INVALID_ARGS), and refuses a
@@ -284,6 +296,9 @@ func resolveRegisterFunctionOptions(name, id string, opts []RegisterFunctionOpti
 	}
 	if len(opts) > 1 {
 		return RegisterFunctionOptions{}, fmt.Errorf("iii: %s(%q): expected at most one RegisterFunctionOptions, got %d", name, id, len(opts))
+	}
+	if opts[0].FunctionID != "" && opts[0].FunctionID != id {
+		return RegisterFunctionOptions{}, fmt.Errorf("iii: %s(%q): FunctionID %q is not the id", name, id, opts[0].FunctionID)
 	}
 	return opts[0], nil
 }
@@ -385,6 +400,12 @@ func WithNamespace(namespace string) Option {
 // means [EngineURLFromEnv]: III_URL when set, else DefaultEngineURL. It does not
 // connect; call [Client.Connect] to start the connection lifecycle, or use
 // [RegisterWorker] to create and connect in one step.
+//
+// iii compose sets III_FX for each worker that it starts. New reads it once and the
+// client sends it to the engine as the worker's fx. When III_FX is set and is not a JSON
+// object with only a "ceiling" that is one of unknown, self-declared, declared,
+// confirmed, the client fails at once and never dials: [Client.Connect] returns the
+// reason and [Client.FatalError] reports it.
 func New(url string, opts ...Option) *Client {
 	if url == "" {
 		url = EngineURLFromEnv()
@@ -419,8 +440,6 @@ func New(url string, opts ...Option) *Client {
 	c.setupCtx, c.stopSetup = context.WithCancel(context.Background())
 	c.lifeCtx, c.lifeCancel = context.WithCancel(context.Background())
 	c.reporter = newReporter(c, defaultReporterLimits)
-	// A stream received outside any call binds to the only client alive (streams.go).
-	addLiveClient(c)
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -428,6 +447,19 @@ func New(url string, opts ...Option) *Client {
 	// name embedded in worker code cannot hide the process from the supervisor.
 	if managedName := os.Getenv("III_WORKER_NAME"); managedName != "" {
 		c.name = managedName
+	}
+	// iii fx: a bad III_FX stops the worker here, so nothing is dialled.
+	if fx, err := parseFxEnv(os.Getenv(fxEnv)); err != nil {
+		err = fmt.Errorf("iii: %w", err)
+		log.Print(err)
+		c.failFatally(err)
+	} else {
+		c.fx = fx
+	}
+	iface, warning := interfaceFromEnv()
+	c.iface = iface
+	if warning != "" {
+		log.Print("iii: " + warning)
 	}
 	if c.namespaceSet {
 		// Refused rather than read as absent, and refused here so nothing is
@@ -450,6 +482,10 @@ func New(url string, opts ...Option) *Client {
 			c.namespace = managed
 		}
 	}
+	// A stream received outside any call binds to the only client alive (streams.go).
+	// The client joins the process and takes the functions defined with Fn in one
+	// step, so a definition made meanwhile registers on it once (fn.go).
+	joinProcess(c)
 	return c
 }
 
@@ -593,6 +629,21 @@ func registerFunctionMessage(name, id string, cfg RegisterFunctionOptions) (*Reg
 func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, handler Handler, cfg RegisterFunctionOptions) (*FunctionRef, error) {
 	if strings.TrimSpace(id) == "" {
 		return nil, fmt.Errorf("iii: %s: id is required", name)
+	}
+	// iii fx: the function's entry of interface.json, the only source of
+	// Effects, and the last source of the schemas. A reconnect sends this same
+	// message again.
+	effects, warning := c.iface.effects(id)
+	if warning != "" {
+		log.Print("iii: " + warning)
+	}
+	msg.Effects = effects
+	request, response := c.iface.schemas(id)
+	if len(msg.RequestFormat) == 0 {
+		msg.RequestFormat = request
+	}
+	if len(msg.ResponseFormat) == 0 {
+		msg.ResponseFormat = response
 	}
 	if _, err := prepareJSON(msg); err != nil {
 		return nil, err
@@ -1101,6 +1152,11 @@ func (c *Client) enqueueOutbound(frame []byte) {
 // times Connect (or RegisterWorker) is called, so there is never more than one goroutine
 // driving the socket.
 func (c *Client) startSupervisor() {
+	// A client that failed in New (a bad III_FX, a blank namespace) starts nothing:
+	// no socket, no telemetry, no reporter.
+	if c.FatalError() != nil {
+		return
+	}
 	c.superviseOnce.Do(func() {
 		c.started.Store(true)
 		c.startTelemetry() // otel_client.go: OpenTelemetry starts with the lifecycle
@@ -1162,6 +1218,9 @@ func (c *Client) supervise() {
 	for {
 		select {
 		case <-c.shutdown:
+			return
+		case <-c.fatal:
+			// Failed in New (a bad III_FX, a blank namespace): nothing is dialled.
 			return
 		default:
 		}
@@ -1470,6 +1529,7 @@ func (c *Client) writeWorkerMetadata(ctx context.Context, conn *websocket.Conn) 
 		OS:          fmt.Sprintf("%s %s", runtime.GOOS, runtime.GOARCH),
 		PID:         &pid,
 		Isolation:   isolationFromEnv(),
+		FX:          c.fx,
 		Telemetry:   c.resolveTelemetry(),
 		// Opts this connection into the observe messages.
 		Features: sdkFeatures,
@@ -1492,7 +1552,8 @@ func (c *Client) writeWorkerMetadata(ctx context.Context, conn *websocket.Conn) 
 // workerMetadata is the payload sent to engine::workers::register, built like the Node
 // SDK's registerWorkerMetadata (sdk/packages/node/iii/src/iii.ts). Optional fields use
 // omitempty to match the engine's skip_serializing_if discipline, except isolation,
-// which Node always sends (null when III_ISOLATION is unset).
+// which Node always sends (null when III_ISOLATION is unset). fx is the ceiling from
+// III_FX (fx_env.go), absent without it.
 type workerMetadata struct {
 	Runtime     string          `json:"runtime"`
 	Version     string          `json:"version"`
@@ -1502,6 +1563,7 @@ type workerMetadata struct {
 	OS          string          `json:"os"`
 	PID         *int            `json:"pid,omitempty"`
 	Isolation   *string         `json:"isolation"`
+	FX          *workerFx       `json:"fx,omitempty"`
 	Telemetry   workerTelemetry `json:"telemetry"`
 	Features    []string        `json:"features,omitempty"`
 }
@@ -1791,6 +1853,7 @@ func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunc
 		observeDepth: msg.ObserveDepth,
 		metadata:     metadata,
 		trace:        tc,
+		client:       c,
 	}
 	if msg.InvocationID != nil {
 		inv.invocationID = msg.InvocationID.String()
@@ -1999,7 +2062,9 @@ func (c *Client) handleInvocationResult(msg *InvocationResultMessage) {
 //
 // Close is idempotent and implements io.Closer; it always returns nil. Called while a
 // Shutdown runs, it cuts that Shutdown short (as http.Server.Close does) and returns
-// once it has finished.
+// once it has finished. The client leaves the clients of the process: out of a handler,
+// [CurrentClient] no longer gives it. A handler of it that still runs (or work given the
+// handler's ctx) keeps it.
 func (c *Client) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), otelShutdownTimeout)
 	defer cancel()
@@ -2019,7 +2084,8 @@ func (c *Client) Close() error {
 // everything was delivered. A [Client.Close] called meanwhile cuts it short the same
 // way, and Shutdown then returns context.Canceled. Like Close it does not send
 // unregister frames. Shutdown is idempotent: a later Shutdown returns once the first
-// shutdown has finished, or ctx.Err() if its own ctx ends first.
+// shutdown has finished, or ctx.Err() if its own ctx ends first. The client leaves the
+// clients of the process, as with Close.
 func (c *Client) Shutdown(ctx context.Context) error {
 	return c.terminate(ctx, true)
 }
@@ -2065,6 +2131,8 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 		defer stop()
 	}
 	defer close(c.shutDone)
+	// CurrentClient and stream binding no longer give this client.
+	removeLiveClient(c)
 	c.mu.Lock()
 	c.terminating = true
 	c.stopSetup()
@@ -2096,7 +2164,6 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 	c.stopTelemetry(ctx) // otel_client.go: stop the worker gauges, flush and stop exporters
 	close(c.shutdown)
 	c.lifeCancel()
-	removeLiveClient(c)
 
 	// Cancel all pending invocations.
 	c.mu.Lock()

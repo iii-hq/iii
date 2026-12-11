@@ -268,6 +268,16 @@ pub struct FunctionDetail {
     pub response_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// What the function does outside its process (iii fx), as its worker
+    /// registered it. Absent: the function registered no effects, and its
+    /// grade is `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effects: Option<crate::fx::FunctionEffects>,
+    /// The grade that counts (iii fx): the grade of `effects`, at most the
+    /// ceiling of the worker that hosts the function (`fx.ceiling` of
+    /// `engine::workers::info`). Absent when `effects` is absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade: Option<crate::fx::Grade>,
     #[serde(flatten)]
     pub observe: FunctionObserveInfo,
 }
@@ -355,6 +365,10 @@ pub struct WorkerDetailEnvelope {
     /// Latest worker metrics snapshot. Engine-local extra.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_metrics: Option<WorkerMetrics>,
+    /// iii fx: the `fx` that the worker sent on `engine::workers::register`.
+    /// Absent: the worker has no ceiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fx: Option<crate::fx::WorkerFx>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -418,6 +432,22 @@ pub struct RegisterWorkerInput {
     /// of failing the registration.
     #[serde(default, deserialize_with = "crate::protocol::deserialize_features")]
     pub features: Vec<String>,
+    /// iii fx: `{ "ceiling": <grade> }`, which compose gives a worker that it
+    /// starts (env `III_FX`). Absent: no ceiling. Any other value, `null`
+    /// too, that the engine cannot read refuses the registration
+    /// (`INVALID_FX`).
+    #[serde(default, deserialize_with = "present_value")]
+    #[schemars(with = "Option<crate::fx::WorkerFx>")]
+    pub fx: Option<Value>,
+}
+
+/// A key that is there, `null` too, is `Some`; an absent key is `None`
+/// (`#[serde(default)]`).
+fn present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 // ── Worker ──────────────────────────────────────────────────────────────
@@ -858,6 +888,12 @@ impl EngineFunctionsWorker {
     ) -> Option<FunctionDetail> {
         let function = self.engine.functions.get(namespace, function_id)?;
         let worker_name = Self::worker_name_for_function_id(index, namespace, function_id);
+        let effects = function.effects.as_deref().cloned();
+        let grade = effects.as_ref().map(|effects| {
+            effects
+                .grade
+                .under(self.fx_ceiling_of_function(namespace, function_id))
+        });
 
         Some(FunctionDetail {
             function_id: function_id.to_string(),
@@ -867,8 +903,26 @@ impl EngineFunctionsWorker {
             request_schema: function.request_format,
             response_schema: function.response_format,
             metadata: function.metadata,
+            effects,
+            grade,
             observe: self.observe_info(namespace, function_id),
         })
+    }
+
+    /// The ceiling of the worker that hosts `(namespace, function_id)`, read
+    /// now: a ceiling that comes after the function applies to it too. A
+    /// function of the engine has no ceiling.
+    fn fx_ceiling_of_function(
+        &self,
+        namespace: &str,
+        function_id: &str,
+    ) -> Option<crate::fx::Grade> {
+        let owner = self
+            .engine
+            .function_owners
+            .get(&(namespace.to_string(), function_id.to_string()))?
+            .0;
+        self.engine.worker_registry.fx_ceiling(&owner)
     }
 
     fn worker_detail_envelope_from_connection(
@@ -897,6 +951,7 @@ impl EngineFunctionsWorker {
             pid: w.pid,
             internal: false,
             latest_metrics,
+            fx: w.fx,
         }
     }
 
@@ -923,6 +978,7 @@ impl EngineFunctionsWorker {
             pid: None,
             internal: w.internal,
             latest_metrics: None,
+            fx: None,
         }
     }
 
@@ -1040,6 +1096,15 @@ impl EngineFunctionsWorker {
         };
 
         let runtime = input.runtime.unwrap_or_else(|| "unknown".to_string());
+
+        // `register_worker` refused an `fx` that does not parse.
+        if let Some(fx) = input
+            .fx
+            .as_ref()
+            .and_then(|value| crate::fx::WorkerFx::parse(value).ok())
+        {
+            self.engine.worker_registry.set_worker_fx(&worker_id, fx);
+        }
 
         // Before the buffered registrations drain (the caller drains right
         // after this returns): what the engine sends for them depends on
@@ -1483,6 +1548,34 @@ impl EngineFunctionsWorker {
         let mut input = input;
         let worker_id = input.worker_id.clone();
 
+        // Checked first (a blank namespace must not hide a bad `fx`), before
+        // anything is stored, and the connection is closed: a worker that
+        // compose meant to cap must not serve without its ceiling. The SDK
+        // sends this call as void, so it never sees the failure; left open,
+        // its held registrations would drain into `default` at the end of the
+        // grace period, with no ceiling.
+        if let Some(Err(reason)) = input.fx.as_ref().map(crate::fx::WorkerFx::parse) {
+            let name = input.name.as_deref().unwrap_or("<unnamed>");
+            tracing::warn!(%worker_id, worker = %name, %reason, "fx: bad `fx`; registration refused, connection closed");
+            if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
+                self.engine.cancel_namespace_grace_timer(&uuid);
+                if let Some(worker) = self.engine.worker_registry.get_worker(&uuid) {
+                    self.engine.abort_namespace_resolution(&worker);
+                    worker.end_session();
+                }
+            }
+            return FunctionResult::Failure(ErrorBody {
+                code: "INVALID_FX".into(),
+                message: format!(
+                    "fx is not valid: worker '{name}' sent {}: {reason}. Send \
+                     {{\"ceiling\": <grade>}} with a grade of unknown, self-declared, declared \
+                     or confirmed, or omit the field.",
+                    input.fx.as_ref().map(Value::to_string).unwrap_or_default(),
+                ),
+                stacktrace: None,
+            });
+        }
+
         // Refused rather than read as absent. This is the namespace the whole
         // connection inherits -- its lease, its functions, and everything it
         // calls or binds afterwards -- so getting it wrong here is not a local
@@ -1786,6 +1879,35 @@ mod tests {
         assert!(input.name.is_none());
         assert!(input.os.is_none());
         assert!(input.telemetry.is_none());
+        assert!(input.fx.is_none(), "no `fx`: the worker has no ceiling");
+    }
+
+    /// An omitted `fx` is no ceiling; `"fx": null` is kept, so that the
+    /// engine refuses it as a bad value.
+    #[test]
+    fn register_worker_input_keeps_a_null_fx_apart_from_no_fx() {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let omitted: RegisterWorkerInput =
+            serde_json::from_value(serde_json::json!({ "_caller_worker_id": id })).unwrap();
+        assert_eq!(omitted.fx, None);
+        let null: RegisterWorkerInput =
+            serde_json::from_value(serde_json::json!({ "_caller_worker_id": id, "fx": null }))
+                .unwrap();
+        assert_eq!(null.fx, Some(Value::Null));
+    }
+
+    #[test]
+    fn register_worker_input_accepts_fx() {
+        let json = serde_json::json!({
+            "_caller_worker_id": "550e8400-e29b-41d4-a716-446655440000",
+            "isolation": "libkrun",
+            "fx": { "ceiling": "self-declared" }
+        });
+        let input: RegisterWorkerInput = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(
+            input.fx,
+            Some(serde_json::json!({ "ceiling": "self-declared" }))
+        );
     }
 
     /// Wire compatibility: a payload from an SDK that predates namespaces has
@@ -2007,6 +2129,7 @@ mod tests {
             isolation: None,
             namespace: None,
             features: Vec::new(),
+            fx: None,
         };
         module.register_worker_metadata(input).await;
     }
@@ -2031,6 +2154,7 @@ mod tests {
             isolation: Some("libkrun".to_string()),
             namespace: None,
             features: Vec::new(),
+            fx: None,
         };
 
         module.register_worker_metadata(input).await;
@@ -2149,6 +2273,7 @@ mod tests {
             isolation: None,
             namespace,
             features: Vec::new(),
+            fx: None,
         }
     }
 
@@ -2222,6 +2347,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -2269,6 +2395,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -2336,6 +2463,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -2995,6 +3123,329 @@ mod tests {
         }
     }
 
+    /// iii fx: the `effects` that a worker registers with a function are
+    /// part of its details. A function with none, or with malformed ones,
+    /// has no `effects` key: it is `unknown`.
+    #[tokio::test]
+    async fn functions_info_shows_the_effects_that_a_worker_registered() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        let effects = serde_json::json!({
+            "list": [
+                { "kind": "write", "name": "notes:Notes", "place": { "memory": "notes" }, "grade": "ran" },
+                { "kind": "call", "function": "state::get", "grade": "seen" },
+                { "kind": "read", "name": "state:adapter.config.file_path",
+                  "from": { "function": "state::get", "grade": "confirmed" } }
+            ],
+            "grade": "confirmed",
+            "laws": ["idempotent"]
+        });
+        let register =
+            |id: &str, effects: Option<Value>| crate::protocol::Message::RegisterFunction {
+                id: id.to_string(),
+                description: None,
+                request_format: Some(serde_json::json!({ "type": "object" })),
+                response_format: None,
+                metadata: None,
+                invocation: None,
+                args_format: None,
+                private: false,
+                observable: true,
+                observe: None,
+                effects,
+            };
+        let info = |id: &str| {
+            module.functions_info(
+                FunctionInfoInput {
+                    function_id: Some(id.to_string()),
+                    function_ids: None,
+                    namespace: None,
+                },
+                None,
+            )
+        };
+        let detail = |result| match result {
+            FunctionResult::Success(FunctionInfoOutput::Single(detail)) => {
+                serde_json::to_value(*detail).unwrap()
+            }
+            _ => panic!("expected one detail"),
+        };
+
+        for (id, sent) in [
+            ("notes::save", Some(effects.clone())),
+            ("notes::get", None),
+            (
+                "notes::bad",
+                Some(serde_json::json!({ "list": [], "grade": "enforced" })),
+            ),
+        ] {
+            engine
+                .router_msg(&worker, &register(id, sent))
+                .await
+                .unwrap();
+        }
+
+        let saved = detail(info("notes::save").await);
+        assert_eq!(saved["effects"], effects, "kept as the worker sent it");
+        assert_eq!(
+            saved["request_schema"],
+            serde_json::json!({ "type": "object" })
+        );
+        for id in ["notes::get", "notes::bad"] {
+            let shown = detail(info(id).await);
+            assert!(shown.get("effects").is_none(), "{id}: {shown}");
+            assert_eq!(
+                shown["request_schema"],
+                serde_json::json!({ "type": "object" })
+            );
+        }
+
+        // A new registration replaces the effects: here, with none.
+        engine
+            .router_msg(&worker, &register("notes::save", None))
+            .await
+            .unwrap();
+        assert!(detail(info("notes::save").await).get("effects").is_none());
+    }
+
+    fn register_with_grade(id: &str, grade: Option<&str>) -> crate::protocol::Message {
+        crate::protocol::Message::RegisterFunction {
+            id: id.to_string(),
+            description: None,
+            request_format: None,
+            response_format: None,
+            metadata: None,
+            invocation: None,
+            args_format: None,
+            private: false,
+            observable: true,
+            observe: None,
+            effects: grade.map(|grade| serde_json::json!({ "list": [], "grade": grade })),
+        }
+    }
+
+    async fn function_detail(module: &EngineFunctionsWorker, id: &str) -> Value {
+        let input = FunctionInfoInput {
+            function_id: Some(id.to_string()),
+            function_ids: None,
+            namespace: None,
+        };
+        match module.functions_info(input, None).await {
+            FunctionResult::Success(FunctionInfoOutput::Single(detail)) => {
+                serde_json::to_value(*detail).unwrap()
+            }
+            _ => panic!("expected one detail of {id}"),
+        }
+    }
+
+    async fn worker_detail(module: &EngineFunctionsWorker, name: &str) -> Value {
+        let input = WorkerInfoInput {
+            name: name.to_string(),
+            namespace: None,
+        };
+        match module.workers_info(input).await {
+            FunctionResult::Success(detail) => serde_json::to_value(detail.worker).unwrap(),
+            _ => panic!("expected the detail of {name}"),
+        }
+    }
+
+    /// iii fx: the grade that counts is the grade of the file, at most the
+    /// ceiling that the worker sent on `engine::workers::register`. The
+    /// engine computes it when it is read, so a function registered before
+    /// the register frame and one registered after it get the same rule.
+    /// `effects` stay as the worker sent them.
+    #[tokio::test]
+    async fn functions_info_shows_the_grade_under_the_ceiling_of_the_worker() {
+        let (engine, module) = setup_engine_and_module();
+
+        // `notes` sends its functions before and after its register frame,
+        // with a ceiling. Before the frame, they wait for the namespace.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let notes = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(notes.clone());
+        engine.begin_namespace_resolution(&notes);
+        for (id, grade) in [
+            ("notes::save", Some("confirmed")),
+            ("notes::draft", Some("unknown")),
+        ] {
+            engine
+                .router_msg(&notes, &register_with_grade(id, grade))
+                .await
+                .unwrap();
+        }
+        let mut input = register_worker_input_with_namespace(&notes.id.to_string(), None);
+        input.name = Some("notes".to_string());
+        input.fx = Some(serde_json::json!({ "ceiling": "self-declared" }));
+        assert!(matches!(
+            module.register_worker(input).await,
+            FunctionResult::Success(RegisterWorkerResult { success: true })
+        ));
+        for (id, grade) in [
+            ("notes::list", Some("declared")),
+            ("notes::count", Some("self-declared")),
+            ("notes::get", None),
+        ] {
+            engine
+                .router_msg(&notes, &register_with_grade(id, grade))
+                .await
+                .unwrap();
+        }
+
+        // `audit` has no ceiling, and registers its function before its
+        // register frame lands: the file grade counts.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let audit = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(audit.clone());
+        engine
+            .router_msg(
+                &audit,
+                &register_with_grade("audit::log", Some("confirmed")),
+            )
+            .await
+            .unwrap();
+        let mut input = register_worker_input_with_namespace(&audit.id.to_string(), None);
+        input.name = Some("audit".to_string());
+        module.register_worker(input).await;
+
+        for (id, file, counts) in [
+            ("notes::save", "confirmed", "self-declared"),
+            ("notes::draft", "unknown", "unknown"),
+            ("notes::list", "declared", "self-declared"),
+            ("notes::count", "self-declared", "self-declared"),
+            ("audit::log", "confirmed", "confirmed"),
+        ] {
+            let shown = function_detail(&module, id).await;
+            assert_eq!(shown["grade"], counts, "{id}: {shown}");
+            assert_eq!(shown["effects"]["grade"], file, "{id}: {shown}");
+        }
+        let get = function_detail(&module, "notes::get").await;
+        assert!(get.get("grade").is_none(), "no effects, no grade: {get}");
+
+        assert_eq!(
+            worker_detail(&module, "notes").await["fx"],
+            serde_json::json!({ "ceiling": "self-declared" })
+        );
+        let audit = worker_detail(&module, "audit").await;
+        assert!(audit.get("fx").is_none(), "{audit}");
+    }
+
+    /// A function with no source has `list: null` (nothing known): its
+    /// effects are kept as sent, and its grade is `unknown`, under any
+    /// ceiling.
+    #[tokio::test]
+    async fn functions_info_keeps_the_effects_of_a_function_with_no_source() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(worker.clone());
+        let effects = serde_json::json!({ "list": null, "grade": "unknown", "laws": null });
+        let mut message = register_with_grade("legacy::export", None);
+        if let crate::protocol::Message::RegisterFunction { effects: sent, .. } = &mut message {
+            *sent = Some(effects.clone());
+        }
+        engine.router_msg(&worker, &message).await.unwrap();
+        let mut input = register_worker_input_with_namespace(&worker.id.to_string(), None);
+        input.fx = Some(serde_json::json!({ "ceiling": "confirmed" }));
+        module.register_worker(input).await;
+
+        let shown = function_detail(&module, "legacy::export").await;
+        assert_eq!(shown["effects"], effects, "{shown}");
+        assert_eq!(shown["grade"], "unknown", "{shown}");
+    }
+
+    /// A ceiling that comes after a function is in the registry applies to
+    /// it from then on.
+    #[tokio::test]
+    async fn a_ceiling_applies_to_a_function_registered_before_it() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(worker.clone());
+        engine
+            .router_msg(
+                &worker,
+                &register_with_grade("notes::save", Some("declared")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            function_detail(&module, "notes::save").await["grade"],
+            "declared"
+        );
+
+        let mut input = register_worker_input_with_namespace(&worker.id.to_string(), None);
+        input.fx = Some(serde_json::json!({ "ceiling": "self-declared" }));
+        module.register_worker(input).await;
+        assert_eq!(
+            function_detail(&module, "notes::save").await["grade"],
+            "self-declared"
+        );
+    }
+
+    /// An `fx` that the engine cannot read refuses the registration: the
+    /// worker gets no name and no ceiling, and its connection closes, so the
+    /// functions that it sent ahead never register without the ceiling, even
+    /// after the grace period. `"fx": null` is a bad value, not an absent
+    /// one, and a blank namespace does not hide a bad `fx`.
+    #[tokio::test(start_paused = true)]
+    async fn register_worker_refuses_a_bad_fx() {
+        for frame in [
+            serde_json::json!({ "fx": "confirmed" }),
+            serde_json::json!({ "fx": {} }),
+            serde_json::json!({ "fx": { "ceiling": "enforced" } }),
+            serde_json::json!({ "fx": { "ceiling": "confirmed", "tiers": [] } }),
+            serde_json::json!({ "fx": null }),
+            serde_json::json!({ "namespace": "", "fx": {} }),
+        ] {
+            let (engine, module) = setup_engine_and_module();
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let worker = crate::worker_connections::WorkerConnection::new(tx);
+            engine.worker_registry.register_worker(worker.clone());
+            engine.begin_namespace_resolution(&worker);
+            engine
+                .router_msg(
+                    &worker,
+                    &register_with_grade("notes::save", Some("confirmed")),
+                )
+                .await
+                .unwrap();
+            let mut payload = frame.clone();
+            payload["_caller_worker_id"] = worker.id.to_string().into();
+            payload["name"] = "notes".into();
+            let input: RegisterWorkerInput = serde_json::from_value(payload).unwrap();
+
+            match module.register_worker(input).await {
+                FunctionResult::Failure(error) => {
+                    assert_eq!(error.code, "INVALID_FX", "{frame}");
+                    assert!(
+                        error.message.contains("notes"),
+                        "{frame}: {}",
+                        error.message
+                    );
+                }
+                _ => panic!("{frame}: expected a failure"),
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(1), worker.evict.notified())
+                .await
+                .expect("connection closed");
+            tokio::time::sleep(
+                crate::engine::REGISTRATION_NAMESPACE_GRACE + std::time::Duration::from_secs(1),
+            )
+            .await;
+            let stored = engine.worker_registry.get_worker(&worker.id).unwrap();
+            assert!(stored.name.is_none(), "{frame}");
+            assert!(stored.fx.is_none(), "{frame}");
+            assert!(
+                engine
+                    .functions
+                    .get(crate::protocol::DEFAULT_NAMESPACE, "notes::save")
+                    .is_none(),
+                "{frame}: the held function is not registered"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn functions_info_not_found_returns_failure() {
         let (_engine, module) = setup_engine_and_module();
@@ -3432,6 +3883,7 @@ mod tests {
                 isolation: None,
                 namespace: None,
                 features: Vec::new(),
+                fx: None,
             })
             .await;
         assert!(matches!(

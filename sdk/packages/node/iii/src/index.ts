@@ -14,6 +14,7 @@ export {
   RegistrationRejectedError,
   StreamAbortedError,
 } from './errors'
+export { type FnOptions, fn } from './fn'
 export {
   CallAction,
   DEFAULT_ENGINE_URL,
@@ -26,6 +27,7 @@ export type { IIIConnectionState } from './iii-constants'
 export { EngineSources } from './iii-constants'
 
 export type { CallRequest, JsonValue, MiddlewareFunctionInput, TriggerRequest } from './iii-types'
+export { currentClient } from './invocation-context'
 export type {
   AddedHook,
   Call,

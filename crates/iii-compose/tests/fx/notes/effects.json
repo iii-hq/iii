@@ -1,0 +1,159 @@
+{
+  "worker": "notes",
+  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run). grade of a function: confirmed (the cases ran each line of it), declared (a line did not run). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran.",
+  "functions": {
+    "start": {
+      "effects": []
+    },
+    "notes::save": {
+      "grade": "confirmed",
+      "laws": ["idempotent"],
+      "effects": [
+        {
+          "kind": "write",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "type": "Write<Notes>",
+          "at": "src/main.rs:69",
+          "grade": "ran"
+        },
+        {
+          "kind": "call",
+          "function": "state::get",
+          "type": null,
+          "at": "src/main.rs:62",
+          "grade": "seen"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::get",
+          "by": "state::get"
+        }
+      ],
+      "cases": 2,
+      "stopped": false,
+      "lines": {
+        "src/main.rs": "55-56,58-60,62-65,67-68,70-72,74,115,201-204,206"
+      }
+    },
+    "notes::get": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "type": "Read<Notes>",
+          "at": "src/main.rs:47",
+          "grade": "ran"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "src/main.rs": "41-42,44-45,48-51,53,106"
+      }
+    },
+    "notes::delete": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "delete",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "type": "Delete<Notes>",
+          "at": "src/main.rs:88",
+          "grade": "ran"
+        },
+        {
+          "kind": "call",
+          "function": "audit::record",
+          "type": null,
+          "at": "src/main.rs:90",
+          "grade": "seen"
+        },
+        {
+          "file": "/work/audit.log",
+          "kind": "write",
+          "name": "audit:AuditLog",
+          "by": "audit::record"
+        }
+      ],
+      "cases": 2,
+      "stopped": false,
+      "lines": {
+        "src/main.rs": "83-84,86-87,89-93,95,123"
+      }
+    },
+    "notes::pull": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "get",
+          "env": "FEED_URL",
+          "host": "feed.notes.example",
+          "port": 443,
+          "name": "notes:FEED_URL",
+          "type": "Get<Feed>",
+          "at": "src/main.rs:161",
+          "grade": "seen"
+        },
+        {
+          "kind": "write",
+          "file": "/work/pulled.txt",
+          "name": "notes:Pulled",
+          "type": "Write<Pulled>",
+          "at": "src/main.rs:174",
+          "grade": "seen"
+        }
+      ],
+      "cases": 2,
+      "stopped": true,
+      "lines": {
+        "src/main.rs": "129,157-160,162-166,168-169,171,173,176-178,180"
+      },
+      "mocks": {
+        "given": 2,
+        "used": 2,
+        "new_lines": {
+          "src/main.rs": "163-166,168-169,171,173,176-178"
+        }
+      },
+      "not_reached": {
+        "src/main.rs": "172,175"
+      }
+    }
+  },
+  "coverage": {
+    "tool": "llvm",
+    "files": {
+      "src/main.rs": {
+        "lines": 75,
+        "ran": 71,
+        "partly": [
+          {
+            "line": 62,
+            "code": "let kept = state::get(request).await?;"
+          },
+          {
+            "line": 90,
+            "code": "audit::record(event).await?;"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 172,
+            "code": ".map_err(|e| Error::Handler(e.to_string()))?;"
+          },
+          {
+            "line": 175,
+            "code": ".map_err(|e| Error::Handler(e.to_string()))?;"
+          }
+        ]
+      }
+    }
+  }
+}

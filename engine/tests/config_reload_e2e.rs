@@ -85,6 +85,7 @@ fn make_dummy_function(id: &str) -> Function {
         request_format: None,
         response_format: None,
         metadata: None,
+        effects: None,
     }
 }
 
