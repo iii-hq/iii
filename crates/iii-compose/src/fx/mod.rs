@@ -13,6 +13,7 @@
 //!
 //! ```text
 //! target  the worker folder, its manifest, its compose entry, its cases
+//! boundary where the workers run: a VM, or a jail on Linux without KVM
 //! clients the library worker-clients: the names that the scan reads, its stale files, its VM files
 //! mocks   the listeners of the http and tcp mocks, the function and file mocks
 //! build   the host build of a worker for the Linux of the VM
@@ -38,6 +39,7 @@
 //! writes the file and answers with its `errors`. With `verify=true` it
 //! writes nothing: it compares its bytes with the file (see [`verify`]).
 
+pub mod boundary;
 pub mod build;
 pub mod builder;
 pub mod clients;
@@ -73,6 +75,7 @@ use crate::caller_report::{CallerReport, CallerTerminal, Ending};
 use crate::daemon::Daemon;
 use crate::error::ComposeError;
 use crate::operation::{Operation, OperationStatus};
+use boundary::{Boundary, SandboxChoice};
 use error::FxError;
 use json::{Json, py_str};
 use list::Checked;
@@ -86,11 +89,12 @@ pub const FUNCTION_ID: &str = "fx::check";
 const TIMEOUT_MS: u64 = 3_600_000;
 
 const DESCRIPTION: &str = "Check the effects of a worker. It builds the worker, runs it and the \
-workers of its compose run, each in its own microVM on an engine of the check, calls each case of \
-its cases.json, and records each connection, disk write and call. It writes interface.json in the \
-worker folder. An ERROR makes its function `unknown` in the file, and the result lists it in `errors`. \
-With verify=true it writes nothing: it compares its bytes with interface.json, and a difference is \
-FX_STALE with the diff (fx.stale of iii.worker.yaml: refuse, warn or ignore).";
+workers of its compose run, each in its own microVM (or a jail on a Linux host without KVM) on an \
+engine of the check, calls each case of its cases.json, and records each connection, disk write and \
+call. It writes interface.json in the worker folder. An ERROR makes its function `unknown` in the \
+file, and the result lists it in `errors`. With verify=true it writes nothing: it compares its bytes \
+with interface.json, and a difference is FX_STALE with the diff (fx.stale of iii.worker.yaml: \
+refuse, warn or ignore).";
 
 /// The request of `fx::check`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -117,6 +121,9 @@ pub struct CheckRequest {
     pub stderr: Option<OutputStream>,
     /// What `iii call` says of its terminal.
     pub terminal: Option<CallerTerminal>,
+    /// Where the workers run: `vm`, `jail`, or `auto` (default): a VM when the host runs one,
+    /// else a jail when the sandbox adapter offers one.
+    pub sandbox: SandboxChoice,
 }
 
 /// What `fx::check` answers.
@@ -144,6 +151,8 @@ pub struct CheckResult {
     pub warnings: Vec<String>,
     /// The list of the worker: what the demo wrote to `effects.json`.
     pub list: Value,
+    /// `vm` or `jail`: where the workers of the check ran. `interface.json` does not name it.
+    pub boundary: Option<Boundary>,
     /// The `fx.stale` of a check with `verify`, for the end line.
     #[serde(skip)]
     #[schemars(skip)]
@@ -179,10 +188,12 @@ pub struct Place {
 
 /// What runs the check of a folder: the VMs, or a replay in a test.
 pub trait Bench: Send + Sync + 'static {
+    /// `sandbox`: where the request asks the workers to run.
     fn check(
         &self,
         folder: &Path,
         compose: Option<&Path>,
+        sandbox: SandboxChoice,
         progress: &Progress,
     ) -> impl Future<Output = Result<Checked, FxError>> + Send;
 }
@@ -196,9 +207,10 @@ impl Bench for LiveBench {
         &self,
         folder: &Path,
         compose: Option<&Path>,
+        sandbox: SandboxChoice,
         progress: &Progress,
     ) -> impl Future<Output = Result<Checked, FxError>> + Send {
-        live::check(folder, compose, &self.0, progress)
+        live::check(folder, compose, &self.0, sandbox, progress)
     }
 }
 
@@ -259,12 +271,11 @@ pub async fn check_request<B: Bench>(
     if request.verify {
         return verify_folder(request, folder, file, compose.as_deref(), bench, progress).await;
     }
-    let checked = bench.check(&folder, compose.as_deref(), progress).await?;
+    let checked = bench
+        .check(&folder, compose.as_deref(), request.sandbox, progress)
+        .await?;
     let worker = checked.list.get("worker").map(py_str).unwrap_or_default();
-    progress.lines(
-        &worker,
-        &report::report(&checked.list, &checked.errors, &checked.warnings),
-    );
+    progress.lines(&worker, &report_lines(&checked));
     let changed = write_new(&file, &checked.interface_text())?;
     Ok(result_of(worker, folder, file, changed, checked))
 }
@@ -313,15 +324,17 @@ async fn verify_folder<B: Bench>(
             progress.lines(&worker, &lines);
             (checked, Some(worker))
         }
-        None => (bench.check(&folder, compose, progress).await?, None),
+        None => (
+            bench
+                .check(&folder, compose, request.sandbox, progress)
+                .await?,
+            None,
+        ),
     };
     let relinked = worker.is_some();
     let worker = worker.unwrap_or_else(|| {
         let worker = checked.list.get("worker").map(py_str).unwrap_or_default();
-        progress.lines(
-            &worker,
-            &report::report(&checked.list, &checked.errors, &checked.warnings),
-        );
+        progress.lines(&worker, &report_lines(&checked));
         worker
     });
     let text = checked.interface_text();
@@ -356,6 +369,15 @@ async fn verify_folder<B: Bench>(
     result.diff = diff;
     result.verified = Some(manifest.stale);
     Ok(result)
+}
+
+/// The report of a run of the cases, and the line of its boundary.
+fn report_lines(checked: &Checked) -> Vec<String> {
+    let mut lines = report::report(&checked.list, &checked.errors, &checked.warnings);
+    if let Some(chosen) = &checked.boundary {
+        lines.extend([String::new(), chosen.line()]);
+    }
+    lines
 }
 
 /// Writes `text` to `file` when it differs from its bytes, through a temp file
@@ -456,6 +478,7 @@ fn result_of(
         coverage,
         warnings: checked.warnings,
         list: to_value(&Json::Object(checked.list)),
+        boundary: checked.boundary.map(|chosen| chosen.boundary),
         verified: None,
     }
 }

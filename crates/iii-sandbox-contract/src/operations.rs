@@ -86,7 +86,9 @@ pub const OPERATIONS: &[Operation] = &[
          (`\"python\"`, `\"node\"`) or a key from \
          the adapter's `custom_images` config; \
          OCI refs are NOT accepted unless they match a catalog key. \
-         `env` accepts both `Vec<\"K=V\">` and `{ K: V }` map shapes."
+         `env` accepts both `Vec<\"K=V\">` and `{ K: V }` map shapes. \
+         `boundary` picks one of the `boundaries` of `adapter::info` (`\"vm\"`, `\"jail\"`); \
+         the adapter's default when omitted."
     ),
     op!(
         "exec",

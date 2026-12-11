@@ -21,14 +21,16 @@
 //!   Default: none, the worker runs alone. For `state`: the demo project
 //!   with `state` as a `path://` worker, as its fixture was made
 //!   (`crates/iii-compose/tests/fx/README.md`).
+//! - `III_FX_E2E_SANDBOX`: `vm` or `jail`, given as `sandbox`, and the
+//!   `boundary` the result must name. Default: none (`auto`).
 //! - `III_FX_SANDBOX_ADAPTER`, `III_FX_SANDBOX_HOME`: as for `fx::check`.
 //!
 //! Run it with HOME set to a scratch folder: the engine and the daemon keep
 //! their files and packages in its `.iii`.
 //! `cargo test -p iii --test fx_check_e2e -- --ignored --nocapture`
 //!
-//! The second test runs `verify=true`: once with `full=true` (the VMs), once
-//! with the relink (no VM). Each must find the bytes of the file.
+//! The second test runs `verify=true`: once with `full=true` (the cases run),
+//! once with the relink (no worker runs). Each must find the bytes of the file.
 #![cfg(unix)]
 
 use std::net::{TcpListener, TcpStream};
@@ -199,6 +201,9 @@ impl Daemon {
         if let Some(file) = compose {
             call.arg(format!("file={}", file.display()));
         }
+        if let Some(sandbox) = sandbox() {
+            call.arg(format!("sandbox={sandbox}"));
+        }
         let began = Instant::now();
         let out = call
             .current_dir(&self.dir)
@@ -223,6 +228,7 @@ impl Daemon {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "worker": result["worker"],
+                "boundary": result["boundary"],
                 "changed": result["changed"],
                 "stale": result["stale"],
                 "relinked": result["relinked"],
@@ -251,6 +257,26 @@ fn worker_and_compose() -> (PathBuf, Option<PathBuf>) {
         .filter(|file| !file.is_empty())
         .map(|file| absolute(file, "III_FX_E2E_COMPOSE"));
     (worker, compose)
+}
+
+/// `III_FX_E2E_SANDBOX`: the `sandbox` of each check, if set.
+fn sandbox() -> Option<String> {
+    std::env::var("III_FX_E2E_SANDBOX")
+        .ok()
+        .filter(|sandbox| !sandbox.is_empty())
+}
+
+/// The `boundary` of a check that ran the cases: the `sandbox` asked for,
+/// else `vm` or `jail`.
+fn ran_in_the_boundary(result: &Value) {
+    let boundary = result["boundary"].as_str().unwrap_or_default();
+    match sandbox() {
+        Some(sandbox) => assert_eq!(boundary, sandbox, "the boundary of sandbox={sandbox}"),
+        None => assert!(
+            matches!(boundary, "vm" | "jail"),
+            "the boundary: {boundary}"
+        ),
+    }
 }
 
 /// Fails with the new bytes kept when the file is not `before` now.
@@ -288,6 +314,7 @@ fn fx_check_writes_the_interface_the_worker_has() {
     let result = daemon.check(&worker, compose.as_deref(), &[]);
     same_bytes(&interface, &before, restore);
     assert_eq!(result["changed"], Value::Bool(false));
+    ran_in_the_boundary(&result);
 }
 
 /// `verify=true` on the worker's own file: the run in VMs (`full=true`), then
@@ -313,6 +340,7 @@ fn fx_check_verify_finds_the_interface_the_worker_has() {
     assert_eq!(full["stale"], Value::Bool(false), "{}", full["diff"]);
     assert_eq!(full["relinked"], Value::Bool(false));
     assert_eq!(full["changed"], Value::Bool(false));
+    ran_in_the_boundary(&full);
     let began = Instant::now();
     let relinked = daemon.check(&worker, compose.as_deref(), &["verify=true"]);
     assert_eq!(
@@ -322,6 +350,7 @@ fn fx_check_verify_finds_the_interface_the_worker_has() {
         relinked["diff"]
     );
     assert_eq!(relinked["relinked"], Value::Bool(true));
+    assert_eq!(relinked["boundary"], Value::Null, "no worker ran");
     assert!(
         began.elapsed() < Duration::from_secs(60),
         "the relink starts no VM"

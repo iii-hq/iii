@@ -2,18 +2,18 @@
 
 # fx::check
 
-
 `fx::check` is a function of the Compose daemon, the process that serves `compose::*`. A bare daemon
 (`iii compose` with no compose file) serves it too. It runs one worker and the workers of its
-compose run, each in its own microVM on an engine of the check, calls each case of the worker's
-`cases.json`, and records each connection, disk write, and call. It writes `interface.json` in the
-worker folder. An ERROR of the check makes its function `unknown` in the file. With `verify=true` it
-writes nothing: it compares its bytes with the file. See [`verify`](#verify).
+compose run, each in its own microVM (a jail on a Linux host without KVM) on an engine of the check,
+calls each case of the worker's `cases.json`, and records each connection, disk write, and call. It
+writes `interface.json` in the worker folder. An ERROR of the check makes its function `unknown` in
+the file. With `verify=true` it writes nothing: it compares its bytes with the file. See
+[`verify`](#verify).
 
 ```text
 iii call fx::check path=./state
  │ read     iii.worker.yaml, the compose entry, cases.json; the source scan
- │ stack    an engine with iii-calls-record, a sandbox adapter
+ │ stack    an engine with iii-calls-record, a sandbox adapter; the boundary: VM or jail
  │ build    each path:// worker for the Linux of the VM, the worker under test with coverage:
  │          Rust in a builder VM, Go on the host; the mock listeners
  │ VMs      one per worker: upload (and worker-clients/), install (network open), start in order
@@ -32,6 +32,7 @@ iii call fx::check path=./state
 | `operation_id` | string  | no       | A new id                  | The id of the check's operation, for `compose::cancel`. An id in use fails with `OPERATION_ID_ALREADY_EXISTS`.                                                                                                              |
 | `stderr`       | stream  | no       | Bound by `iii call`       | The stream of the progress rows and of the report.                                                                                                                                                                          |
 | `terminal`     | object  | no       | Set by `iii call`         | What `iii call` says of its terminal, as for `compose::*`.                                                                                                                                                                  |
+| `sandbox`      | string  | no       | `auto`                    | Where the workers run: `vm`, `jail`, or `auto`. See [The boundary](#the-boundary). A relink runs no worker.                                                                                                                 |
 
 The function metadata sets `default_timeout_ms: 3600000`. With a `stderr` stream, `iii call` has no
 time limit unless `--timeout-ms` sets one. With or without a stream, the function answers once the
@@ -53,6 +54,7 @@ check ended.
 | `coverage`  | object or `null` | The lines of the worker and the lines that ran. `null` when the run measured no coverage.                              |
 | `warnings`  | array of strings | The warnings of the check.                                                                                             |
 | `list`      | object or `null` | What each function does: its effects, calls, grade, and coverage, as the report shows them. `null` when `relinked`.    |
+| `boundary`  | string or `null` | `vm` or `jail`: where the workers ran. `interface.json` does not name it. `null` when `relinked`.                      |
 
 `functions[]`:
 
@@ -76,7 +78,8 @@ A line of the function that ran only at the start counts as run.
 | `ran`   | integer | The lines that ran in the run.                                       |
 
 The `stderr` stream shows one row per worker while the check runs, then the report under the
-worker's label: the list of each function, the grade of each function, and the errors and warnings.
+worker's label: the list of each function, the grade of each function, the errors and warnings, and
+the boundary, such as `== boundary: jail (sandbox=auto: this host has no KVM ...)`.
 
 ## `verify`
 
@@ -84,7 +87,7 @@ worker's label: the list of each function, the grade of each function, and the e
 iii call fx::check path=./state verify=true
  │ read     iii.worker.yaml (fx.stale), interface.json
  │ source   the source and the build of the file are the folder now, and no full=true
- │            yes ─► the relink: the from items again, from the files of the other workers; no VM
+ │            yes ─► the relink: the from items again, from the files of the other workers; no sandbox
  │            no  ─► the run of the cases, as without verify
  ▼ compare  the bytes of the check with the bytes of the file; nothing is written
 ```
@@ -117,7 +120,7 @@ The relink keeps each key, each grade, and each own item of the file. It makes e
 again, as the run does (see [An item](#an-item)), from the `interface.json` of the other workers of
 the compose file and of the `package://` workers of the run. A call to a function that no file has,
 and that has no `from` item in the file, is a function that the engine hosts: no item. Each text of
-the `errors` of a function stays an ERROR. No engine, adapter, or VM starts.
+the `errors` of a function stays an ERROR. No engine, adapter, VM, or jail starts.
 
 ## The worker folder
 
@@ -671,25 +674,57 @@ The record of the check does not see the builder VM: it is not a worker of the r
 
 ## Host requirements
 
-| Host                    | VM                    | Rust worker under test | Other Rust worker | Go worker | Node, Python |
-| ----------------------- | --------------------- | ---------------------- | ----------------- | --------- | ------------ |
-| Linux x86_64 or aarch64 | KVM (`/dev/kvm`)      | None                   | None              | `go`      | None         |
-| macOS on Apple Silicon  | Hypervisor.framework  | None                   | None              | `go`      | None         |
-| Other                   | None: `FX_NO_SANDBOX` |                        |                   |           |              |
+| Host                    | VM                     | Rust worker under test | Other Rust worker | Go worker | Node, Python |
+| ----------------------- | ---------------------- | ---------------------- | ----------------- | --------- | ------------ |
+| Linux x86_64 or aarch64 | KVM (`/dev/kvm`)       | None                   | None              | `go`      | None         |
+| Linux without KVM       | A jail (the root step) | None                   | None              | `go`      | None         |
+| macOS on Apple Silicon  | Hypervisor.framework   | None                   | None              | `go`      | None         |
+| Other                   | None: `FX_NO_SANDBOX`  |                        |                   |           |              |
 
 - A Rust worker builds in the builder VM, and the VM of a Rust worker under test reads its coverage:
   the host needs no `cargo`, C compiler, target, or LLVM tools.
 - A missing tool fails with `FX_BUILD_FAILED`, with each missing tool named.
 
+### The boundary
+
+The check picks one boundary for each of its sandboxes, the Rust builder too, once the sandbox
+adapter is up: from the request's `sandbox`, the host, and the `boundaries` of the adapter's
+`adapter::info` (see [Boundaries](../creating-workers/sandboxes#boundaries)).
+
+```text
+sandbox=vm | jail ──────────────────────────────────────────► that one, or FX_NO_SANDBOX: the reason
+sandbox=auto
+  Linux: /dev/kvm opens read-write, the adapter makes VMs ──► vm
+         else the adapter offers a jail ────────────────────► jail
+         else ──────────────────────────────────────────────► FX_NO_SANDBOX: the reasons, the root step
+  macOS: Hypervisor.framework ──────────────────────────────► vm
+```
+
+| Adapter                                              | `jail`                                          |
+| ---------------------------------------------------- | ----------------------------------------------- |
+| Before contract 1.7 (`sandbox-libkrun` before 0.5.4) | Never: `FX_NO_SANDBOX` asks for 0.5.4 or later. |
+| Contract 1.7, `jail` in `boundaries`                 | Yes.                                            |
+| Contract 1.7, no `jail` in `boundaries`              | No: `FX_NO_SANDBOX` gives the root step.        |
+
+The root step installs the launcher of the jail once, as root. On Ubuntu 24.04 and later, a user
+cannot make the namespaces of a jail without it. The command is in the `FX_NO_SANDBOX` message, with
+the folder of the adapter:
+
+```bash
+sudo <folder of the adapter>/iii-jail install
+```
+
+The `interface.json` of a check in a jail has the same bytes as in a VM.
+
 ## Environment variables
 
 The daemon reads these from its own environment.
 
-| Variable                 | Default                                        | Description                                                                              |
-| ------------------------ | ---------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `III_FX_SANDBOX_ADAPTER` | The registry package `sandbox-libkrun`, `^0.5` | A `sandbox-libkrun` binary. The adapter must announce `network.policy` (0.5.2 or later). |
-| `III_FX_SANDBOX_HOME`    | The daemon's `HOME`                            | The `HOME` of the adapter process, where it keeps its images.                            |
-| `TMPDIR`                 | The system temp folder                         | The parent of the check's folder.                                                        |
+| Variable                 | Default                                        | Description                                                                                                           |
+| ------------------------ | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `III_FX_SANDBOX_ADAPTER` | The registry package `sandbox-libkrun`, `^0.5` | A `sandbox-libkrun` binary. The adapter must announce `network.policy` (0.5.2 or later). A jail needs 0.5.4 or later. |
+| `III_FX_SANDBOX_HOME`    | The daemon's `HOME`                            | The `HOME` of the adapter process, where it keeps its images.                                                         |
+| `TMPDIR`                 | The system temp folder                         | The parent of the check's folder.                                                                                     |
 
 ## Error codes
 
@@ -699,7 +734,7 @@ The daemon reads these from its own environment.
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `FX_BAD_REQUEST`      | No `path`; not a folder; no `iii.worker.yaml`; no `cases.json`, or one that does not read; an unknown mock type or a mock key of the wrong type; a `vm_command` case; a `file` that is not there; a `package://` bundle in the run; a worker under test with no source; a `bin` that is not a path in the worker folder; a `build` block that the check does not apply (see [`build`](#build)); a Rust path dependency that is not there, or a `Cargo.toml` that is not TOML; a linked `worker-clients` whose target has no free place in the VM of an npm worker (see [`/worker-clients` in a VM](#worker-clients-in-a-vm)). |
 | `FX_BUILD_FAILED`     | A tool is missing on the host, or the build of a worker failed. The message gives the log path and its last lines.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `FX_NO_SANDBOX`       | No KVM or Hypervisor.framework; no adapter binary; an adapter without `network.policy`; a builder image without `sh`, `tar`, `gzip`, `nohup`, `cc`, or `cargo`.                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `FX_NO_SANDBOX`       | No KVM or Hypervisor.framework and no jail, or a `sandbox` that the host or the adapter cannot give (see [The boundary](#the-boundary)); no adapter binary; an adapter without `network.policy`; a `sandbox::create` reply with another boundary; a builder image without `sh`, `tar`, `gzip`, `nohup`, `cc`, or `cargo`.                                                                                                                                                                                                                                                                                                     |
 | `FX_ENGINE_FAILED`    | The engine of the check did not start; `engine::functions::info` failed for a function of the worker under test, or for a function that it calls with another answer than `NOT_FOUND`; or the check stopped on a panic. The message gives the end of the engine log.                                                                                                                                                                                                                                                                                                                                                          |
 | `FX_WORKER_NOT_UP`    | A worker did not register its functions in 40 s. At its turn in the start, the worker under test must register each function of its cases that does not start with the name of a later worker and `::`. Before the first case, the run must have each function of the cases. The message gives the end of the log of the worker, or of the worker under test for a missing case function.                                                                                                                                                                                                                                     |
 | `FX_COVERAGE_LOST`    | A step of the run has no coverage snapshot.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -748,4 +783,6 @@ panic, and a failure before the first log remove the check's folder.
 | A `package://` worker that is not in the run                                                                                                                                                                                                                                        | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item.                                                                                                                                |
 | The scan of calls through the library reads a branch (`if`, `try`, a loop) as a step of the text                                                                                                                                                                                    | A name bound again in a branch is bound again after it on each path: a call through the library after it is not read. The VM run still records the call.                                                                |
 | One VM of 2048 MiB per worker of the run, and a builder VM of 8192 MiB during the Rust builds                                                                                                                                                                                       | A run of many workers needs that memory on the host.                                                                                                                                                                    |
+| A jail shares the kernel of the host, and has no CPU or memory cap                                                                                                                                                                                                                  | A worker can take the host's memory.                                                                                                                                                                                    |
+| A jail maps one user: the upload unpacks as the user of the guest                                                                                                                                                                                                                   | An install step that changes the owner of a file fails in a jail, and not in a VM.                                                                                                                                      |
 | Windows and Intel Macs                                                                                                                                                                                                                                                              | `FX_NO_SANDBOX`.                                                                                                                                                                                                        |
