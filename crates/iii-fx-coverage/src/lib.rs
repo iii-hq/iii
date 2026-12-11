@@ -120,10 +120,11 @@
 //!   regular files and the folders of a Go archive, each named in its
 //!   folder. Another archive is left out with a note, and nothing of it
 //!   stays on the host.
-//! - The host keeps at most [`LINES_BUDGET`] lines of an LLVM export, and of
-//!   the `last` or the total of a Go snapshot: it counts the lines of each
-//!   span before it adds them. The lines of a file stop at its end on the
-//!   host. More lines leave the data out with a note.
+//! - The host keeps at most [`LINES_BUDGET`] lines of each LLVM export (a
+//!   snapshot can join more exports), and of the `last` and of the total of
+//!   a Go snapshot, each: it counts the lines of each span before it adds
+//!   them. The lines of a file stop at its end on the host. More lines leave
+//!   the data out with a note.
 //! - The coverage may name a file of the worker folder (a link of the
 //!   developer is followed) or of its build
 //!   ([`HostCoverage::with_build_files`]). A name with a `..` part resolves
@@ -133,10 +134,14 @@
 //!   folders of the snapshot. The promise is per name: the host checks each
 //!   name before it opens that file. Go checks each name of a snapshot
 //!   first; in an LLVM export, a bad name can reject the archive after the
-//!   host read the files of the names before it (to count their lines).
+//!   host read the files of the names before it (to count their lines). At
+//!   each snapshot, Go checks again the names of its totals that the
+//!   snapshot does not name: one that fails now (a link changed) leaves the
+//!   totals, with a note.
 //! - The host opens only a regular file of the worker (after its links), to
-//!   count or show its lines: another one (a FIFO, a device) has no lines,
-//!   and a note.
+//!   count or show its lines, and an LLVM file only when a segment gives it
+//!   a count. Another file (a FIFO, a device), or one that the host cannot
+//!   read, has no lines, and a note. A file that is not there has no lines.
 //!
 //! The worker's code does not change: the preloads and the build additions are
 //! files of this crate (`shims/`). They started as the strings of the Python

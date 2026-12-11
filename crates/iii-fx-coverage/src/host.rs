@@ -34,9 +34,10 @@ pub const ARCHIVE_BUDGET: u64 = 64 * 1024 * 1024;
 
 /// The most lines that the host keeps from one LLVM export, or from the
 /// `last` or the total of one Go snapshot, over its files: the count of a
-/// span (or of a segment) adds to the sum before its lines are added. Each
-/// file stops at its last line on the host first; this is a backstop. An
-/// export of the `state` worker has 2392 lines.
+/// span (or of a segment) adds to the sum before its lines are added. An LLVM
+/// snapshot can join more exports, each with this budget. Each file stops at
+/// its last line on the host first; this is a backstop. An export of the
+/// `state` worker has 2392 lines.
 pub const LINES_BUDGET: usize = 1_000_000;
 
 /// Takes the archives of the snapshots of one worker, in order, and gives one
@@ -223,12 +224,17 @@ impl HostCoverage {
         self.note.as_deref()
     }
 
-    /// The snapshot of `last` and `total`, with the text of each file. A file
-    /// that the host does not open has no text, and a note.
+    /// The snapshot of `last` and `total`, with the text of each file that
+    /// has a line. A file that the host does not read has no text, and a note.
     fn render(&self, last: &Lines, total: &Lines, notes: &mut Vec<String>) -> Snapshot {
         result(last, total, |file| {
+            if total.get(file).is_none_or(BTreeMap::is_empty) {
+                return Vec::new();
+            }
             source_file(&self.folder, file).unwrap_or_else(|note| {
-                notes.push(note);
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
                 Vec::new()
             })
         })
@@ -322,6 +328,11 @@ impl HostCoverage {
         let total = read.total.ok_or_else(|| {
             Failure::Rejected(format!("archive {seq} has a last.json and no total.json"))
         })?;
+        for note in read.sources {
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
         let (pending, newest) = self.exports.get_or_insert_with(Default::default);
         for (file, counts) in last {
             let known = pending.entry(file).or_default();
@@ -356,7 +367,7 @@ impl HostCoverage {
         // The totals add the counters of the pending folders once, here. Bad
         // data is left out, with the folders: the next snapshot does not
         // read it again.
-        let lines = go_lines_in(&text, &self.module, &bounds, &mut self.go_totals);
+        let lines = go_lines_in(&text, &self.module, &bounds, &mut self.go_totals, notes);
         self.pending.clear();
         let (last, total) =
             lines.map_err(|error| format!("its Go coverage is left out: {error:#}"))?;
@@ -446,10 +457,12 @@ fn check(archive: &Archive, bytes: &[u8]) -> Result<(), String> {
 
 /// The lines of a file of the worker, for its line count and its text: none
 /// when it is not there. A file that is not a regular file after its links
-/// (a FIFO, a device) is not opened, as a read of it can wait for ever: an
-/// error with a note.
+/// (a FIFO, a device) is not opened, as a read of it can wait for ever. That,
+/// and another error of the host, is an error with a note.
 fn source_file(folder: &Path, file: &str) -> Result<Vec<String>, String> {
     let path = folder.join(file);
+    let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let cannot = |error: std::io::Error| format!("the host cannot read {file}: {error}");
     match fs::metadata(&path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => {
@@ -457,11 +470,14 @@ fn source_file(folder: &Path, file: &str) -> Result<Vec<String>, String> {
                 "{file} is not a regular file: the host does not read it"
             ));
         }
-        Err(_) => return Ok(Vec::new()),
+        Err(error) if gone(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(cannot(error)),
     }
-    Ok(fs::read(&path)
-        .map(|bytes| source_lines(&String::from_utf8_lossy(&bytes)))
-        .unwrap_or_default())
+    match fs::read(&path) {
+        Ok(bytes) => Ok(source_lines(&String::from_utf8_lossy(&bytes))),
+        Err(error) if gone(&error) => Ok(Vec::new()),
+        Err(error) => Err(cannot(error)),
+    }
 }
 
 /// The decoded bytes of an archive: one gzip member, or a plain tar.
@@ -583,6 +599,8 @@ struct Exports {
     notes: String,
     last: Option<Lines>,
     total: Option<Lines>,
+    /// The files of the worker that the host does not read.
+    sources: Vec<String>,
 }
 
 /// Reads an LLVM archive with at most `budget` decoded bytes: its `notes`,
@@ -592,16 +610,20 @@ struct Exports {
 fn read_exports(bytes: &[u8], budget: u64, bounds: &Bounds) -> Result<Exports, String> {
     let (tar, over) = budget_tar(bytes, budget);
     let mut read = Exports::default();
-    let done = read_entries(tar, bounds, &mut read);
+    // One cache for each export of the archive: a file is read once.
+    let mut ends = Ends::new(&bounds.folder.components().collect::<PathBuf>());
+    let done = read_entries(tar, bounds, &mut ends, &mut read);
     if over.get() {
         return Err(over_archive_budget(budget));
     }
+    read.sources = ends.notes;
     done.map(|()| read)
 }
 
 fn read_entries(
     mut tar: tar::Archive<Budget<Decoded<'_>>>,
     bounds: &Bounds,
+    ends: &mut Ends,
     read: &mut Exports,
 ) -> Result<(), String> {
     for entry in tar.entries().map_err(unread)? {
@@ -625,7 +647,7 @@ fn read_entries(
         };
         let json: Value = serde_json::from_reader(BufReader::new(&mut entry))
             .map_err(|error| format!("the llvm-cov export is not JSON: {error}"))?;
-        *slot = Some(export_lines(&json, bounds).map_err(|error| format!("{error:#}"))?);
+        *slot = Some(export_lines(&json, bounds, ends).map_err(|error| format!("{error:#}"))?);
     }
     read_rest(tar)
 }
@@ -674,9 +696,12 @@ fn write_all(mut tar: tar::Archive<impl Read>, folder: &Path) -> std::io::Result
 /// (`last`) and of the total since the start, for [`result`]. The files are
 /// relative to the module; a file out of the module, and the file of the
 /// coverage build, are left out. The lines of a file stop at its last line
-/// in `folder`. A file name with an empty or `.` part or a NUL, or with a
-/// `..` that does not resolve into the real `folder`, or more than
-/// [`LINES_BUDGET`] lines, is an error, and then `totals` does not change.
+/// in `folder`; a file that the host cannot read has none. A file name with
+/// an empty or `.` part or a NUL, or with a `..` that does not resolve into
+/// the real `folder`, or more than [`LINES_BUDGET`] lines, is an error, and
+/// then `totals` does not change. A name of `totals` that `profile` does not
+/// name is checked again: one that fails now (a link changed) leaves
+/// `totals`.
 pub fn go_lines(
     profile: &str,
     module: &str,
@@ -688,7 +713,7 @@ pub fn go_lines(
         outside: &BTreeSet::new(),
         lines: LINES_BUDGET,
     };
-    go_lines_in(profile, module, &bounds, totals)
+    go_lines_in(profile, module, &bounds, totals, &mut Vec::new())
 }
 
 fn go_lines_in(
@@ -696,6 +721,7 @@ fn go_lines_in(
     module: &str,
     bounds: &Bounds,
     totals: &mut GoTotals,
+    notes: &mut Vec<String>,
 ) -> Result<(Lines, Lines)> {
     let prefix = format!("{module}/");
     let blocks: Vec<(String, String, u64, (u32, u32))> = py_splitlines(profile)
@@ -709,9 +735,25 @@ fn go_lines_in(
         .collect();
     // Each name, before the host reads a file.
     let names: BTreeSet<&str> = blocks.iter().map(|block| block.0.as_str()).collect();
-    for name in names {
+    for name in &names {
         worker_file(bounds.folder, name, bounds.outside)
             .map_err(|why| anyhow::anyhow!("the Go coverage names {name:?}: {why}"))?;
+    }
+    // Each older name of the totals again, as a link can change since: a name
+    // that fails now leaves the totals, with a note.
+    let mut next = totals.clone();
+    let older: BTreeSet<String> = next
+        .keys()
+        .map(|(file, _)| file)
+        .filter(|file| !names.contains(file.as_str()))
+        .cloned()
+        .collect();
+    let mut dropped = Vec::new();
+    for name in older {
+        if let Err(why) = worker_file(bounds.folder, &name, bounds.outside) {
+            dropped.push(format!("the Go total leaves out {name:?}: {why}"));
+            next.retain(|(file, _), _| *file != name);
+        }
     }
     let mut ends = Ends::new(bounds.folder);
     let mut last = Lines::new();
@@ -724,7 +766,6 @@ fn go_lines_in(
             known.entry(n).or_default().push(*count);
         }
     }
-    let mut next = totals.clone();
     for (file, span, count, _) in blocks {
         *next.entry((file, span)).or_insert(0) += count;
     }
@@ -742,20 +783,25 @@ fn go_lines_in(
         }
     }
     *totals = next;
+    notes.extend(dropped);
+    notes.extend(ends.notes);
     Ok((last, total))
 }
 
-/// The number of lines of each file of a folder on the host, read once.
-struct Ends<'a> {
-    folder: &'a Path,
+/// The number of lines of each file of a folder on the host, read once, and
+/// a note for each file that the host does not read (it has no line).
+struct Ends {
+    folder: PathBuf,
     lines: BTreeMap<String, u32>,
+    notes: Vec<String>,
 }
 
-impl<'a> Ends<'a> {
-    fn new(folder: &'a Path) -> Self {
+impl Ends {
+    fn new(folder: &Path) -> Self {
         Ends {
-            folder,
+            folder: folder.to_path_buf(),
             lines: BTreeMap::new(),
+            notes: Vec::new(),
         }
     }
 
@@ -763,9 +809,13 @@ impl<'a> Ends<'a> {
         if let Some(&end) = self.lines.get(file) {
             return end;
         }
-        // A file that the host does not open has no line; its note is the
-        // one of its text.
-        let lines = source_file(self.folder, file).map_or(0, |lines| lines.len());
+        let lines = source_file(&self.folder, file).map_or_else(
+            |note| {
+                self.notes.push(note);
+                0
+            },
+            |lines| lines.len(),
+        );
         let end = u32::try_from(lines).unwrap_or(u32::MAX);
         self.lines.insert(file.to_string(), end);
         end
@@ -927,9 +977,10 @@ fn go_span(span: &str) -> Option<(u32, u32)> {
 /// A segment is `[line, column, count, has count, region entry, gap]`. A line
 /// gets the count of each segment that starts on it. A line inside a region,
 /// with no segment of its own, gets the count of the segment before it. The
-/// lines of a file stop at its last line in `folder`. An export that is not
-/// JSON, or has no `data[0].files`, is an error; one with no file is no
-/// error. So is a file name under `folder` with an empty or `.` part or a
+/// lines of a file stop at its last line in `folder`; the host reads a file
+/// only when a segment gives it a count, and a file that it cannot read has
+/// no line. An export that is not JSON, or has no `data[0].files`, is an
+/// error; one with no file is no error. So is a file name under `folder` with an empty or `.` part or a
 /// NUL, or with a `..` that does not resolve into the real `folder`, and an
 /// export of more than [`LINES_BUDGET`] lines.
 pub fn llvm_lines(export: &str, folder: &Path) -> Result<Lines> {
@@ -939,7 +990,11 @@ pub fn llvm_lines(export: &str, folder: &Path) -> Result<Lines> {
         outside: &BTreeSet::new(),
         lines: LINES_BUDGET,
     };
-    export_lines(&json, &bounds)
+    export_lines(
+        &json,
+        &bounds,
+        &mut Ends::new(&folder.components().collect::<PathBuf>()),
+    )
 }
 
 /// What an LLVM export may name, and how many lines it may give.
@@ -950,7 +1005,7 @@ struct Bounds<'a> {
 }
 
 /// [`llvm_lines`] of a parsed export.
-fn export_lines(json: &Value, bounds: &Bounds) -> Result<Lines> {
+fn export_lines(json: &Value, bounds: &Bounds, ends: &mut Ends) -> Result<Lines> {
     let mut out = Lines::new();
     let files = json
         .get("data")
@@ -961,7 +1016,6 @@ fn export_lines(json: &Value, bounds: &Bounds) -> Result<Lines> {
     // As Python's str(Path): no trailing slash.
     let folder: PathBuf = bounds.folder.components().collect();
     let prefix = format!("{}/", folder.display());
-    let mut ends = Ends::new(&folder);
     let mut kept = 0usize;
     for entry in files {
         let Some(name) = entry.get("filename").and_then(Value::as_str) else {
@@ -972,13 +1026,15 @@ fn export_lines(json: &Value, bounds: &Bounds) -> Result<Lines> {
         };
         worker_file(&folder, file, bounds.outside)
             .map_err(|why| anyhow::anyhow!("the export names {name:?}: {why}"))?;
-        let end = ends.of(file);
-        let lines = out.entry(file.to_string()).or_default();
         let segments: Vec<Segment> = entry
             .get("segments")
             .and_then(Value::as_array)
             .map(|list| list.iter().filter_map(segment).collect())
             .unwrap_or_default();
+        // The host reads a file only when a segment gives it a count.
+        let counted = segments.iter().any(|s| s.3 && !s.5);
+        let end = if counted { ends.of(file) } else { 0 };
+        let lines = out.entry(file.to_string()).or_default();
         // Each count counts toward the budget before it is added, a file
         // named again too.
         for &(line, _, count, has_count, _, gap) in &segments {
@@ -1419,6 +1475,7 @@ mod tests {
             "m",
             &bounds,
             &mut totals,
+            &mut Vec::new(),
         )
         .unwrap();
         let error = go_lines_in(
@@ -1426,6 +1483,7 @@ mod tests {
             "m",
             &bounds,
             &mut totals,
+            &mut Vec::new(),
         )
         .unwrap_err();
         assert_eq!(
@@ -1439,6 +1497,7 @@ mod tests {
             "m",
             &bounds,
             &mut GoTotals::new(),
+            &mut Vec::new(),
         )
         .unwrap_err();
         assert_eq!(
@@ -1744,6 +1803,134 @@ mod tests {
         );
     }
 
+    /// A file of the export with no segment that gives a count is not read,
+    /// to count its lines or to show its text.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_reads_no_file_with_no_count() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, _) = rust_worker(work.path());
+        let fifo = host.folder.join("src/pipe.rs");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let json = export(&[
+            (
+                &named(&host.folder, "src/main.rs"),
+                "[[1,1,1,true,true,false],[1,9,0,false,false,false]]",
+            ),
+            (
+                &named(&host.folder, "src/pipe.rs"),
+                "[[1,1,0,false,false,false],[2,1,5,true,true,true]]",
+            ),
+        ]);
+        let archive = exports(1, &[("./last.json", &json), ("./total.json", &json)]);
+        let snapshot = host.add(&[archive]).unwrap();
+        assert_eq!(host.note(), None);
+        assert_eq!(snapshot.total["src/pipe.rs"].lines, 0);
+        assert_eq!(snapshot.last["src/main.rs"], [1]);
+    }
+
+    /// A regular file that the host cannot read (no permission) has no line,
+    /// and one note, in a Go and an LLVM snapshot. One archive reads a file
+    /// once for all its exports.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_the_host_cannot_read_is_a_note() {
+        use std::os::unix::fs::PermissionsExt;
+        let lock = |path: &Path| {
+            fs::write(path, "package main\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads it: there is no error to test.
+            fs::read(path).is_err()
+        };
+        let work = tempfile::tempdir().unwrap();
+        let mut host = go_host(work.path());
+        if !lock(&host.folder.join("locked.go")) {
+            return;
+        }
+        let blocks = b"m/main.go:3.13,4.2 1 1\nm/locked.go:1.1,1.5 1 1\n";
+        let snapshot = host
+            .add(&next(&host, &[("./covcounters.x", blocks)]))
+            .unwrap();
+        assert_eq!(
+            host.note(),
+            Some("the host cannot read locked.go: Permission denied (os error 13)")
+        );
+        assert_eq!(snapshot.last["main.go"], [3, 4]);
+        assert_eq!(snapshot.total["locked.go"].lines, 0);
+
+        let (mut host, _) = rust_worker(&work.path().join("rust"));
+        assert!(lock(&host.folder.join("src/locked.rs")));
+        let json = export(&[(
+            &named(&host.folder, "src/locked.rs"),
+            "[[1,1,1,true,true,false],[1,9,0,false,false,false]]",
+        )]);
+        let files: &[(&str, &[u8])] = &[
+            ("./last.json", json.as_bytes()),
+            ("./total.json", json.as_bytes()),
+        ];
+        let bounds = Bounds {
+            folder: &host.folder,
+            outside: &host.outside,
+            lines: LINES_BUDGET,
+        };
+        let read = read_exports(&targz(files), ARCHIVE_BUDGET, &bounds).unwrap();
+        assert_eq!(
+            read.sources,
+            ["the host cannot read src/locked.rs: Permission denied (os error 13)"]
+        );
+        assert!(host.add(&[archive(1, &targz(files))]).is_some());
+        assert_eq!(
+            host.note(),
+            Some("the host cannot read src/locked.rs: Permission denied (os error 13)")
+        );
+    }
+
+    /// A Go name of the totals is checked again at each snapshot: when a
+    /// link changes and it goes out of the folder, it leaves the totals with
+    /// a note, and the new snapshot is good.
+    #[cfg(unix)]
+    #[test]
+    fn go_totals_leave_out_an_older_name_that_goes_out_of_the_folder() {
+        let work = tempfile::tempdir().unwrap();
+        let mut host = go_host(work.path());
+        let folder = host.folder.clone();
+        fs::create_dir_all(folder.join("pkg")).unwrap();
+        std::os::unix::fs::symlink("pkg", folder.join("link")).unwrap();
+        fs::write(folder.join("x.go"), "package main\n\nfunc x() {\n}\n").unwrap();
+        fs::create_dir_all(work.path().join("shared/a")).unwrap();
+        fs::write(work.path().join("shared/x.go"), "TOKEN\n\nTOKEN\n").unwrap();
+        let first = host
+            .add(&next(
+                &host,
+                &[("./covcounters.x", b"m/link/../x.go:3.13,4.2 1 1\n")],
+            ))
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(first.last["link/../x.go"], [3, 4]);
+        // link -> ../shared/a: link/../x.go is shared/x.go now.
+        fs::remove_file(folder.join("link")).unwrap();
+        std::os::unix::fs::symlink("../shared/a", folder.join("link")).unwrap();
+        let second = host
+            .add(&next(
+                &host,
+                &[("./covcounters.x", b"m/main.go:3.13,4.2 1 1\n")],
+            ))
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(
+            host.note(),
+            Some(
+                "the Go total leaves out \"link/../x.go\": out of the worker folder and of the files of its build"
+            )
+        );
+        assert_eq!(second.total.keys().collect::<Vec<_>>(), ["main.go"]);
+        assert!(host.go_totals.keys().all(|(file, _)| file == "main.go"));
+    }
+
     /// One file over the budget: its lines are counted before they are
     /// added.
     #[test]
@@ -1761,7 +1948,7 @@ mod tests {
             outside: &BTreeSet::new(),
             lines: 3,
         };
-        let error = export_lines(&json, &bounds).unwrap_err();
+        let error = export_lines(&json, &bounds, &mut Ends::new(work.path())).unwrap_err();
         assert_eq!(
             error.to_string(),
             "the llvm-cov export has more than LINES_BUDGET (3) lines"
