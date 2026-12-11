@@ -83,7 +83,7 @@ pub(crate) fn shell_word(word: &str) -> String {
 /// `value` as `iii call` must receive it in `name=value` to read the string `value`: as it is,
 /// unless it decodes as JSON (`123`, `true`, `"api"`), which `iii call` would take instead; that
 /// one is written as a JSON string.
-fn string_value(value: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn string_value(value: &str) -> std::borrow::Cow<'_, str> {
     match serde_json::from_str::<serde_json::Value>(value) {
         Ok(_) => serde_json::Value::from(value).to_string().into(),
         Err(_) => value.into(),
@@ -120,7 +120,7 @@ pub fn build_line(key: &str) -> String {
 /// backslashes taken away and comments left out; enough for the `key=value` arguments of an
 /// `iii call` line. An unquoted newline, `;`, `&` or `|` ends that command; the `&` of a
 /// redirection does not.
-fn shell_words(command: &str) -> Vec<String> {
+pub(crate) fn shell_words(command: &str) -> Vec<String> {
     // Each word, and whether any of it was quoted or escaped: only an unquoted word can be a
     // redirection.
     let mut tokens: Vec<(String, bool)> = Vec::new();

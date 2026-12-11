@@ -27,7 +27,7 @@ use super::source::{relative, source_of};
 use super::target::INTERFACE_FILE;
 use crate::config::{ComposeFile, Container, FxStale, WorkerSource};
 use crate::error::ComposeError;
-use crate::sandbox::shell_word;
+use crate::sandbox::{shell_word, string_value};
 
 /// The changed files that a message names; it counts the others.
 const NAMED: usize = 3;
@@ -107,6 +107,19 @@ fn changes(written: &Obj, now: &Obj) -> Option<String> {
     Some(named.join(", "))
 }
 
+/// The `iii call fx::check` that writes the `interface.json` of folder `dir` (from the folder of
+/// compose file `file`) again. It names the file: a daemon with several projects reads `path`
+/// against the one named. Each value stays a string for `iii call`, which reads `path=123` as a
+/// number, and each `name=value` is one `sh` word.
+fn rewrite_command(file: &Path, dir: &str) -> String {
+    let argument = |name: &str, value: &str| shell_word(&format!("{name}={}", string_value(value)));
+    format!(
+        "iii call fx::check {} {}",
+        argument("file", &file.display().to_string()),
+        argument("path", dir)
+    )
+}
+
 /// Compares container `key` of `file` before its start, as its `fx.stale` says: `warn` puts a
 /// warning in `operation`, else on the daemon's output, and starts it; `refuse` fails with
 /// `INTERFACE_STALE`.
@@ -137,12 +150,7 @@ pub(crate) async fn check(
     let Compared::Stale(reason) = compared else {
         return Ok(());
     };
-    // With its compose file: a daemon with several projects reads `path` against the one named.
-    let command = format!(
-        "iii call fx::check {} {}",
-        shell_word(&format!("file={}", file.path.display())),
-        shell_word(&format!("path={shown_dir}"))
-    );
+    let command = rewrite_command(&file.path, &shown_dir);
     match rule {
         FxStale::Refuse => Err(ComposeError::InterfaceStale {
             container: key.to_string(),
@@ -329,6 +337,47 @@ mod tests {
             assert!(result.is_ok(), "{key}");
             assert!(lines.is_empty(), "{key}: {lines:?}");
         }
+    }
+
+    /// `sh` and then `iii call` read the command back with `file` and `path` as strings: a
+    /// folder named `123` or `true`, one that looks like JSON, and one with a space too.
+    #[test]
+    fn the_command_keeps_each_value_a_string() {
+        // As `iii call` reads `name=value`: JSON when the value decodes, else the text.
+        let read = |word: &String| {
+            let (name, value) = word.split_once('=').unwrap();
+            let value = serde_json::from_str(value)
+                .unwrap_or_else(|_| serde_json::Value::String(value.into()));
+            (name.to_string(), value)
+        };
+        for (file, dir) in [
+            ("/srv/app/worker-compose.yaml", "api"),
+            ("/srv/app/worker-compose.yaml", "123"),
+            ("/srv/app/worker-compose.yaml", "true"),
+            ("/srv/app/worker-compose.yaml", r#""api""#),
+            ("/srv/my app/worker-compose.yaml", "../my api"),
+        ] {
+            let command = rewrite_command(Path::new(file), dir);
+            let words = crate::sandbox::shell_words(&command);
+            assert_eq!(words[..3], ["iii", "call", "fx::check"], "{command}");
+            assert_eq!(
+                words[3..].iter().map(read).collect::<Vec<_>>(),
+                [
+                    ("file".to_string(), serde_json::json!(file)),
+                    ("path".to_string(), serde_json::json!(dir)),
+                ],
+                "{command}"
+            );
+        }
+        let file = Path::new("/srv/app/worker-compose.yaml");
+        assert_eq!(
+            rewrite_command(file, "api"),
+            "iii call fx::check file=/srv/app/worker-compose.yaml path=api"
+        );
+        assert_eq!(
+            rewrite_command(file, "123"),
+            r#"iii call fx::check file=/srv/app/worker-compose.yaml 'path="123"'"#
+        );
     }
 
     /// In an operation, the warning is an event of the worker, once.
