@@ -1542,6 +1542,17 @@ async fn start_one_until_shutdown(
         })?;
     }
 
+    // iii fx: compared now, as the build or `pre_run` can write `interface.json`.
+    compare_before_spawn(
+        ctx,
+        &spawn_ctx,
+        key,
+        container,
+        shutdown.as_ref(),
+        operation_id,
+    )
+    .await?;
+
     // iii fx: chosen now, as the build or `pre_run` can write `interface.json`.
     let mut run_env = user_env.clone();
     if let Some(interface) = interface_env(&ctx.file.path, key, container) {
@@ -1971,6 +1982,34 @@ fn execution_value(value: Option<serde_yaml::Value>) -> Option<serde_yaml::Value
     value.filter(|value| !value.is_null())
 }
 
+/// iii fx: the compare of container `key` before its spawn ([`crate::fx::start`]), which
+/// `shutdown` stops. A start that it refuses or that a stop interrupts runs `post_run` when
+/// `pre_run` ran, as a failed readiness does: no child holds what `pre_run` made.
+async fn compare_before_spawn(
+    ctx: &LifecycleCtx<'_>,
+    spawn_ctx: &SpawnCtx<'_>,
+    key: &str,
+    container: &Container,
+    shutdown: Option<&crate::shutdown::ShutdownSignal>,
+    operation_id: Option<&str>,
+) -> std::result::Result<(), StartFailure> {
+    let operation = operation_id.and_then(crate::operation::active);
+    let check = crate::fx::start::check(ctx.file, key, container, operation.as_deref());
+    let compared = match shutdown {
+        Some(signal) => signal.run(check).await,
+        None => Some(check.await),
+    };
+    let failure = match compared {
+        Some(Ok(())) => return Ok(()),
+        Some(Err(error)) => StartFailure::Failed(error),
+        None => StartFailure::Interrupted,
+    };
+    if container.scripts.pre_run.is_some() {
+        fire_post_run(ctx, spawn_ctx, container).await;
+    }
+    Err(failure)
+}
+
 async fn fire_post_run(ctx: &LifecycleCtx<'_>, spawn_ctx: &SpawnCtx<'_>, container: &Container) {
     if let Some(script) = &container.scripts.post_run {
         ctx.post_runs
@@ -2111,6 +2150,104 @@ containers:
         assert_eq!(env("without"), Some(String::new()));
         assert_eq!(env("gone"), None);
         assert_eq!(env("vm"), None);
+    }
+
+    /// iii fx: a start that its compare refuses, or that a stop interrupts during the compare,
+    /// runs `post_run` once when its `pre_run` ran; a start that goes on runs none.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_refused_or_stopped_at_its_compare_runs_post_run() {
+        let dir = tempfile::tempdir().unwrap();
+        for worker in ["stale", "fresh", "plain"] {
+            crate::sandbox::tests::manifest(dir.path(), worker, "scripts: {start: sh run.sh}\n");
+        }
+        for worker in ["stale", "plain"] {
+            std::fs::write(
+                dir.path().join(worker).join("interface.json"),
+                r#"{"source": {"iii.worker.yaml": "sha256:00"}}"#,
+            )
+            .unwrap();
+        }
+        let file = ComposeFile::parse(
+            r#"
+fx: {stale: refuse}
+containers:
+  stale: {worker: path://./stale, scripts: {pre_run: 'true', post_run: 'echo x >> post_run'}}
+  fresh: {worker: path://./fresh, scripts: {pre_run: 'true', post_run: 'echo x >> post_run'}}
+  plain: {worker: path://./plain, scripts: {post_run: 'echo x >> post_run'}}
+"#,
+            dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let engine = EngineClient::connect("ws://127.0.0.1:1", "t", "t");
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: "ws://127.0.0.1:1",
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let stopped = crate::shutdown::ShutdownController::default();
+        stopped.cancel();
+        let running = crate::shutdown::ShutdownController::default();
+        let compare = |key: &'static str, signal: crate::shutdown::ShutdownSignal| {
+            let (ctx, dir) = (&ctx, dir.path());
+            async move {
+                let start = StartSpec::Shell("true".into());
+                let working_dir = dir.join(key);
+                let user_env = BTreeMap::new();
+                let spawn_ctx = SpawnCtx {
+                    engine_url: ctx.engine_url,
+                    namespace: ctx.project_namespace,
+                    compose_namespace: ctx.compose_namespace,
+                    compose_file: &ctx.file.path,
+                    container_key: key,
+                    start: &start,
+                    config_name: None,
+                    working_dir: &working_dir,
+                    user_env: &user_env,
+                };
+                let container = &ctx.file.containers[key];
+                match compare_before_spawn(ctx, &spawn_ctx, key, container, Some(&signal), None)
+                    .await
+                {
+                    Ok(()) => "started",
+                    Err(StartFailure::Interrupted) => "interrupted",
+                    Err(StartFailure::Failed(error)) => {
+                        assert_eq!(error.code(), "INTERFACE_STALE");
+                        "refused"
+                    }
+                }
+            }
+        };
+
+        assert_eq!(compare("stale", running.signal()).await, "refused");
+        assert_eq!(compare("fresh", running.signal()).await, "started");
+        assert_eq!(compare("fresh", stopped.signal()).await, "interrupted");
+        assert_eq!(compare("plain", running.signal()).await, "refused");
+        post_runs.shutdown().await;
+
+        let runs = |key: &str| {
+            std::fs::read_to_string(dir.path().join(key).join("post_run"))
+                .map_or(0, |text| text.lines().count())
+        };
+        assert_eq!(runs("stale"), 1, "refused after pre_run");
+        assert_eq!(
+            runs("fresh"),
+            1,
+            "interrupted after pre_run, not after the start"
+        );
+        assert_eq!(runs("plain"), 0, "refused with no pre_run");
     }
 
     /// iii fx: every container gets `III_FX` with its ceiling, the process on the host and the
