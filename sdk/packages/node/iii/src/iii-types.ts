@@ -357,8 +357,8 @@ export type RegisterFunctionMessage = {
 export type RegisterFunctionEffects = {
   /** One item per effect, as `{ kind: 'write', name: 'notes:Notes', ... }`. An item with `from` is inherited. */
   list: Record<string, unknown>[]
-  /** The grade that the check gave the function. */
-  grade: 'unknown' | 'declared' | 'confirmed'
+  /** The grade of the function in the file. From the lowest: `unknown`, `self-declared`, `declared`, `confirmed`. */
+  grade: 'unknown' | 'self-declared' | 'declared' | 'confirmed'
   /** The laws that the author states. No test proves a law. */
   laws?: ('idempotent' | 'commutative' | 'deterministic')[] | null
 }

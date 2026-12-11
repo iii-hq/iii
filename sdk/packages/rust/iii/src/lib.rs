@@ -10,6 +10,7 @@ pub mod error;
 #[path = "../../../../../crates/iii-filter/tests/support/gen.rs"]
 mod filter_gen;
 pub mod fx;
+mod fx_env;
 pub mod helpers;
 pub mod hooks;
 pub mod iii;
@@ -213,27 +214,6 @@ pub struct InitOptions {
     pub identity: WorkerIdentityMode,
 }
 
-/// Register the worker with a iii instance, returns a connected worker client.
-/// The WebSocket connection is established automatically in a dedicated
-/// background thread with its own tokio runtime.
-///
-/// Call [`IIIClient::shutdown`] before the end of `main` to cleanly stop the
-/// connection and join the background thread. In Rust the process exits
-/// when `main` returns, terminating all threads, so `shutdown()` must be
-/// called while `main` is still running.
-///
-/// # Arguments
-/// * `address` - WebSocket URL of the III engine (e.g. `ws://localhost:49134`).
-/// * `options` - Configuration for worker metadata and OTel.
-///
-/// # Examples
-/// ```rust,no_run
-/// use iii_sdk::{register_worker, InitOptions};
-///
-/// let worker = register_worker("ws://localhost:49134", InitOptions::default());
-/// // register functions, handle events, etc.
-/// worker.shutdown(); // cleanly stops the connection thread
-/// ```
 /// Engine address used when neither an explicit address nor `III_URL` is set.
 ///
 /// The IPv4 loopback is spelled out on purpose: `localhost` can resolve to
@@ -268,6 +248,36 @@ pub fn register_worker_from_env(options: InitOptions) -> IIIClient {
     register_worker(&engine_url_from_env(), options)
 }
 
+/// Register the worker with a iii instance, returns a connected worker client.
+/// The WebSocket connection is established automatically in a dedicated
+/// background thread with its own tokio runtime.
+///
+/// Call [`IIIClient::shutdown`] before the end of `main` to cleanly stop the
+/// connection and join the background thread. In Rust the process exits
+/// when `main` returns, terminating all threads, so `shutdown()` must be
+/// called while `main` is still running.
+///
+/// iii compose sets `III_FX` for each worker that it starts. This call reads
+/// it once and the worker sends it to the engine as its `fx`. It panics when
+/// `III_FX` is set and is not a JSON object with only a `ceiling` that is one
+/// of `unknown`, `self-declared`, `declared`, `confirmed`.
+///
+/// # Arguments
+/// * `address` - WebSocket URL of the III engine (e.g. `ws://localhost:49134`).
+/// * `options` - Configuration for worker metadata and OTel.
+///
+/// # Examples
+/// ```rust,no_run
+/// use iii_sdk::{register_worker, InitOptions};
+///
+/// let worker = register_worker("ws://localhost:49134", InitOptions::default());
+/// // register functions, handle events, etc.
+/// worker.shutdown(); // cleanly stops the connection thread
+/// ```
+///
+/// # Panics
+///
+/// When `III_FX` is bad (see above).
 pub fn register_worker(address: &str, options: InitOptions) -> IIIClient {
     let InitOptions {
         metadata,

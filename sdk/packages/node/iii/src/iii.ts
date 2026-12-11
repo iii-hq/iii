@@ -32,6 +32,7 @@ import { streamInUseError } from './channels'
 import { InvocationError, isErrorBody, ObserveRejection, RegistrationRejectedError, StreamAbortedError } from './errors'
 import { compileFilter, FilterError } from './filter'
 import { forgetDefinitions, registerDefinitions } from './fn'
+import { FX_ENV, type FxRegistration, parseFxEnv } from './fx-env'
 import {
   DEFAULT_BRIDGE_RECONNECTION_CONFIG,
   DEFAULT_INVOCATION_TIMEOUT_MS,
@@ -502,6 +503,8 @@ class Sdk implements IIIClient {
   private readonly reporter: Reporter
   /** iii fx: the `interface.json` of the worker, read once at the start. */
   private readonly interface: Interface
+  /** iii fx: the ceiling from `III_FX`, read once at the start. */
+  private readonly fx?: FxRegistration
   private readonly observeHost: ObserveHost
   private removeProcessMarker: () => void
 
@@ -511,6 +514,8 @@ class Sdk implements IIIClient {
   ) {
     this.workerName = resolveWorkerName(options?.workerName)
     this.namespace = resolveNamespace(options?.namespace)
+    // iii fx: a bad III_FX throws here, before anything starts.
+    this.fx = parseFxEnv(process.env[FX_ENV])
     this.workerDescription = options?.workerDescription
     this.metricsReportingEnabled = options?.enableMetricsReporting ?? true
     this.invocationTimeoutMs = options?.invocationTimeoutMs ?? DEFAULT_INVOCATION_TIMEOUT_MS
@@ -2061,6 +2066,8 @@ class Sdk implements IIIClient {
         os: getOsInfo(),
         pid: process.pid,
         isolation: process.env.III_ISOLATION || null,
+        // iii fx: the ceiling that compose gave the worker. Absent with no III_FX.
+        ...(this.fx !== undefined ? { fx: this.fx } : {}),
         // Omit when absent so the engine falls back to its `default` namespace.
         ...(this.namespace !== undefined ? { namespace: this.namespace } : {}),
         telemetry: {
@@ -3060,10 +3067,16 @@ export const TriggerAction = CallAction
  * Register the worker with a iii instance, returns a connected worker client.
  * The WebSocket connection is established automatically.
  *
+ * iii compose sets `III_FX` for each worker that it starts. This call reads it
+ * once and the worker sends it to the engine as its `fx`. It throws when
+ * `III_FX` is set and is not a JSON object with only a `ceiling` that is one of
+ * `unknown`, `self-declared`, `declared`, `confirmed`.
+ *
  * @param address - WebSocket URL of the III engine. Omit to resolve it from
  *   `process.env.III_URL`, falling back to {@link DEFAULT_ENGINE_URL}.
  * @param options - Optional {@link InitOptions} for worker name, timeouts, reconnection, and OTel.
  * @returns A connected {@link IIIClient} instance.
+ * @throws When `III_FX` is bad (see above).
  *
  * @example
  * ```typescript

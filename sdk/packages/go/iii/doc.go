@@ -74,8 +74,8 @@
 // [Client.WaitUntilRegistered] blocks until the engine has acknowledged the worker on the
 // current connection, or reports the terminal [Client.FatalError]; [Client.WorkerID] is
 // the id the engine assigned. On each connection the worker announces itself with
-// engine::workers::register, including its isolation (III_ISOLATION) and
-// [TelemetryOptions].
+// engine::workers::register, including its isolation (III_ISOLATION), its fx
+// (III_FX, set by iii compose; see [New]) and [TelemetryOptions].
 //
 // [Client.Shutdown] stops the worker gracefully within a ctx deadline: buffered reports
 // and telemetry are flushed and the socket is closed with a closing handshake.

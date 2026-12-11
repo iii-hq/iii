@@ -224,6 +224,8 @@ type Client struct {
 
 	// iface is the interface.json of the worker (iii fx), read once in New.
 	iface *fxInterface
+	// fx is the ceiling from III_FX (iii fx), read once in New; nil without it.
+	fx *workerFx
 }
 
 // Handler is a registered function's implementation. data is the raw JSON the engine
@@ -398,6 +400,12 @@ func WithNamespace(namespace string) Option {
 // means [EngineURLFromEnv]: III_URL when set, else DefaultEngineURL. It does not
 // connect; call [Client.Connect] to start the connection lifecycle, or use
 // [RegisterWorker] to create and connect in one step.
+//
+// iii compose sets III_FX for each worker that it starts. New reads it once and the
+// client sends it to the engine as the worker's fx. When III_FX is set and is not a JSON
+// object with only a "ceiling" that is one of unknown, self-declared, declared,
+// confirmed, the client fails at once and never dials: [Client.Connect] returns the
+// reason and [Client.FatalError] reports it.
 func New(url string, opts ...Option) *Client {
 	if url == "" {
 		url = EngineURLFromEnv()
@@ -439,6 +447,14 @@ func New(url string, opts ...Option) *Client {
 	// name embedded in worker code cannot hide the process from the supervisor.
 	if managedName := os.Getenv("III_WORKER_NAME"); managedName != "" {
 		c.name = managedName
+	}
+	// iii fx: a bad III_FX stops the worker here, so nothing is dialled.
+	if fx, err := parseFxEnv(os.Getenv(fxEnv)); err != nil {
+		err = fmt.Errorf("iii: %w", err)
+		log.Print(err)
+		c.failFatally(err)
+	} else {
+		c.fx = fx
 	}
 	iface, warning := interfaceFromEnv()
 	c.iface = iface
@@ -1136,6 +1152,11 @@ func (c *Client) enqueueOutbound(frame []byte) {
 // times Connect (or RegisterWorker) is called, so there is never more than one goroutine
 // driving the socket.
 func (c *Client) startSupervisor() {
+	// A client that failed in New (a bad III_FX, a blank namespace) starts nothing:
+	// no socket, no telemetry, no reporter.
+	if c.FatalError() != nil {
+		return
+	}
 	c.superviseOnce.Do(func() {
 		c.started.Store(true)
 		c.startTelemetry() // otel_client.go: OpenTelemetry starts with the lifecycle
@@ -1197,6 +1218,9 @@ func (c *Client) supervise() {
 	for {
 		select {
 		case <-c.shutdown:
+			return
+		case <-c.fatal:
+			// Failed in New (a bad III_FX, a blank namespace): nothing is dialled.
 			return
 		default:
 		}
@@ -1505,6 +1529,7 @@ func (c *Client) writeWorkerMetadata(ctx context.Context, conn *websocket.Conn) 
 		OS:          fmt.Sprintf("%s %s", runtime.GOOS, runtime.GOARCH),
 		PID:         &pid,
 		Isolation:   isolationFromEnv(),
+		FX:          c.fx,
 		Telemetry:   c.resolveTelemetry(),
 		// Opts this connection into the observe messages.
 		Features: sdkFeatures,
@@ -1527,7 +1552,8 @@ func (c *Client) writeWorkerMetadata(ctx context.Context, conn *websocket.Conn) 
 // workerMetadata is the payload sent to engine::workers::register, built like the Node
 // SDK's registerWorkerMetadata (sdk/packages/node/iii/src/iii.ts). Optional fields use
 // omitempty to match the engine's skip_serializing_if discipline, except isolation,
-// which Node always sends (null when III_ISOLATION is unset).
+// which Node always sends (null when III_ISOLATION is unset). fx is the ceiling from
+// III_FX (fx_env.go), absent without it.
 type workerMetadata struct {
 	Runtime     string          `json:"runtime"`
 	Version     string          `json:"version"`
@@ -1537,6 +1563,7 @@ type workerMetadata struct {
 	OS          string          `json:"os"`
 	PID         *int            `json:"pid,omitempty"`
 	Isolation   *string         `json:"isolation"`
+	FX          *workerFx       `json:"fx,omitempty"`
 	Telemetry   workerTelemetry `json:"telemetry"`
 	Features    []string        `json:"features,omitempty"`
 }

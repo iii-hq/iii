@@ -121,6 +121,7 @@ func workerRegisterFrame(t *testing.T, m *mockEngine) map[string]json.RawMessage
 // (sdk/packages/node/iii/src/iii.ts). Framework is trimmed, as in Node.
 func TestWorkerMetadataPayload(t *testing.T) {
 	t.Setenv("III_ISOLATION", "")
+	t.Setenv("III_FX", "")
 	t.Setenv("III_NAMESPACE", "")
 	t.Setenv("III_WORKER_NAME", "")
 	m := newMockEngine(t)
