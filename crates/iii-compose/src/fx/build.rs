@@ -4,11 +4,12 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The host build of a worker for the Linux of the VM.
+//! The build of a worker for the Linux of the VM: its plan, and the host build.
 //!
 //! ```text
-//!  worker                       host build                                     to /work
-//!  rust, deploy: binary         cargo rustc --release --bin <bin> + coverage    the binary
+//!  worker                       build                                          to /work
+//!  rust, deploy: binary         cargo rustc --release --bin <bin> + coverage,   the binary
+//!                               in the builder VM (super::builder)
 //!                               (no coverage: cargo build --release --bin <bin>)
 //!  go, deploy: binary           go build -cover, in a copy of the source        the binary
 //!                               (no coverage: go build, in the folder)
@@ -17,15 +18,13 @@
 //!  python
 //! ```
 //!
-//! Linux builds for its own arch with the host tools, as validate.py. A Mac
-//! (Apple Silicon) builds for aarch64 Linux: Rust with `cargo-zigbuild` and
-//! `zig cc`, Go with `GOOS` and `GOARCH`. The worker's folder does not change:
-//! the build writes under the folder of the check.
+//! Rust builds in a Linux VM of the arch of the host: the host needs no Rust
+//! build tool. Go builds on the host, for the Linux of the VM (`GOOS`,
+//! `GOARCH`). The worker's folder does not change: the build writes under the
+//! folder of the check, or in the builder VM.
 //!
 //! ```text
-//!  <temp>/build/<name>/            coverage.c, coverage.o, rustc-coverage, the Go binary
-//!                      target/     CARGO_TARGET_DIR
-//!                      profiles/   LLVM_PROFILE_FILE of the instrumented build scripts
+//!  <temp>/build/<name>/            the Go binary; the Rust binary from the builder VM
 //!                      src/        the copy of the Go source, with no library
 //!                      root/<path of the worker in the project>/  the copy of the Go
 //!                      root/worker-clients/go/                    source, and the
@@ -42,8 +41,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use iii_fx_coverage::{BuildAdditions, BuildFile, Cross, Tool, build_additions_for, llvm_tools};
+use iii_fx_coverage::{BuildAdditions, BuildFile, Tool, build_additions, llvm_tools};
 
+use super::builder::{GUEST_BUILD, GUEST_TARGET, guest_join, guest_path};
 use crate::process::{Outcome, Supervised, spawn_supervised};
 use crate::vm_call::WORKER_CLIENTS_DIR as LIBRARY;
 
@@ -62,10 +62,6 @@ pub const NOT_SOURCE: [&str; 8] = [
 
 /// The cargo option of its JSON messages, on stdout; the errors stay text, on stderr.
 const MESSAGE_FORMAT: &str = "--message-format=json-render-diagnostics";
-
-/// The oldest glibc that a Mac build links against. The `node` image (Debian)
-/// has a newer one; cargo-zigbuild alone would take 2.17.
-const GLIBC_FLOOR: &str = "2.28";
 
 /// The last lines of the log that an error carries.
 const TAIL_LINES: usize = 20;
@@ -112,20 +108,10 @@ impl Arch {
     }
 }
 
-/// How the host builds for the VM.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Toolchain {
-    /// Linux: the host's `cargo`, `cc` and `go`, for its own arch.
-    Native,
-    /// Mac: `cargo-zigbuild` and `zig cc` for Rust.
-    Zig,
-}
-
-/// The host of the build, and the arch of its VM.
+/// The host of the build, and the arch of its VMs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Host {
     pub guest: Arch,
-    pub toolchain: Toolchain,
 }
 
 impl Host {
@@ -136,36 +122,16 @@ impl Host {
 
     /// `os` and `arch` as in [`std::env::consts`]. An error: the host has no VM.
     pub fn of(os: &str, arch: &str) -> Result<Host, BuildError> {
-        let host = |guest, toolchain| Ok(Host { guest, toolchain });
+        let host = |guest| Ok(Host { guest });
         match (os, arch) {
-            ("linux", "x86_64") => host(Arch::X86_64, Toolchain::Native),
-            ("linux", "aarch64") => host(Arch::Aarch64, Toolchain::Native),
-            ("macos", "aarch64") => host(Arch::Aarch64, Toolchain::Zig),
+            ("linux", "x86_64") => host(Arch::X86_64),
+            ("linux", "aarch64") | ("macos", "aarch64") => host(Arch::Aarch64),
             ("macos", _) => Err(BuildError::no_guest(
                 "an Intel Mac has no VM for the check: the sandbox needs a Mac with Apple Silicon",
             )),
             _ => Err(BuildError::no_guest(&format!(
                 "{os} on {arch} has no VM for the check: the sandbox needs Linux with KVM, or a Mac with Apple Silicon"
             ))),
-        }
-    }
-
-    fn cross(self) -> Option<Cross> {
-        match self.toolchain {
-            Toolchain::Native => None,
-            // cargo-zigbuild gives cargo the triple without the floor, so the
-            // output stays in target/<triple>.
-            Toolchain::Zig => Some(Cross {
-                cargo: "cargo-zigbuild".to_string(),
-                target: format!("{}.{GLIBC_FLOOR}", self.guest.triple()),
-                triple: self.guest.triple().to_string(),
-                cc: vec![
-                    "zig".to_string(),
-                    "cc".to_string(),
-                    "-target".to_string(),
-                    format!("{}-linux-gnu.{GLIBC_FLOOR}", self.guest.as_str()),
-                ],
-            }),
         }
     }
 }
@@ -239,9 +205,8 @@ pub enum Kind {
 pub enum Need {
     /// A program on `PATH`.
     Program(&'static str),
-    /// The Rust std of a target, in the Rust of the worker.
-    Target(String),
-    /// The LLVM tools of the Rust of the worker.
+    /// The LLVM tools of the Rust of the worker: the host reads the coverage
+    /// of a Rust worker.
     LlvmTools,
 }
 
@@ -257,13 +222,17 @@ pub struct Command {
     pub stdout: Option<PathBuf>,
 }
 
-/// The build of one worker, before it runs.
+/// The build of one worker, before it runs. The `dirs`, `files`, `steps`,
+/// `binary` and `messages` of a Rust plan are paths of the builder VM
+/// ([`super::builder`]): the worker's folder is at its host path there
+/// ([`guest_path`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub kind: Kind,
     pub tool: Option<Tool>,
     pub needs: Vec<Need>,
-    /// The folder of this build, under the folder of the check.
+    /// The folder of this build, under the folder of the check: the Go build,
+    /// the program that the builder VM gives back.
     pub build: PathBuf,
     /// Folders to make, in order.
     pub dirs: Vec<PathBuf>,
@@ -298,6 +267,9 @@ pub struct Built {
     /// The worker under test.
     pub coverage: Option<Coverage>,
     pub log: PathBuf,
+    /// The image of the worker's VM, when the build gives one: the image of
+    /// the builder of a Rust worker.
+    pub image: Option<String>,
 }
 
 /// What the read of the coverage needs ([`iii_fx_coverage::HostCoverage::new`]).
@@ -352,7 +324,7 @@ pub fn plan(host: Host, request: &Request, temp: &Path) -> Result<Plan, String> 
     plan_with(host, request, temp, &|path| path.is_file())
 }
 
-fn plan_with(
+pub(crate) fn plan_with(
     host: Host,
     request: &Request,
     temp: &Path,
@@ -400,7 +372,7 @@ fn plan_with(
     match request.language.as_deref() {
         Some("rust") if exists(&folder.join("Cargo.toml")) => {
             compiled()?;
-            rust(&mut plan, host, request, bin)?;
+            rust(&mut plan, request, bin)?;
         }
         Some("go") if exists(&folder.join("go.mod")) => {
             compiled()?;
@@ -426,65 +398,48 @@ fn plan_with(
     Ok(plan)
 }
 
-fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(), String> {
-    let cross = host.cross();
+/// The steps of a Rust build in the builder VM. Its program comes back to
+/// `<temp>/build/<name>/<bin>` (`plan.build`).
+fn rust(plan: &mut Plan, request: &Request, bin: &str) -> Result<(), String> {
     plan.kind = Kind::Rust;
-    plan.needs.push(Need::Program("cargo"));
-    if let Some(cross) = &cross {
-        plan.needs.extend([
-            Need::Program("cargo-zigbuild"),
-            Need::Program("zig"),
-            Need::Target(cross.triple.clone()),
-        ]);
-    }
-    let build = plan.build.clone();
+    // Paths of the Linux of the VM: `/` on each host.
+    let build = guest_join(Path::new(GUEST_BUILD), &request.name);
+    let target = guest_join(Path::new(GUEST_TARGET), &request.name);
+    let folder = guest_path(&request.folder);
     plan.dirs.push(build.clone());
     // A `build.target` in the worker's cargo config moves the program: cargo names its place.
-    let messages = build.join("cargo-messages.json");
+    let messages = guest_join(&build, "cargo-messages.json");
     plan.messages = Some(messages.clone());
+    plan.binary = Some(guest_join(&target, &format!("release/{bin}")));
+    let target_dir = ("CARGO_TARGET_DIR".to_string(), path_text(&target));
     // Known limit: the target folder is new for each check, so each build is cold.
     if !request.coverage {
-        let target = build.join("target");
-        let mut args = vec![
-            cross.as_ref().map_or("cargo", |c| &c.cargo).to_string(),
-            "build".to_string(),
-            "--release".to_string(),
-        ];
-        let mut release = target.clone();
-        if let Some(cross) = &cross {
-            args.extend(["--target".to_string(), cross.target.clone()]);
-            release.push(&cross.triple);
-        }
-        args.extend(["--locked", MESSAGE_FORMAT].map(str::to_string));
+        let mut args = ["cargo", "build", "--release", "--locked", MESSAGE_FORMAT]
+            .map(str::to_string)
+            .to_vec();
         args.extend(request.feature_options());
         args.extend(["--bin", bin].map(str::to_string));
         plan.steps.push(Command {
             args,
-            cwd: request.folder.clone(),
-            env: vec![("CARGO_TARGET_DIR".to_string(), path_text(&target))],
+            cwd: folder,
+            env: vec![target_dir],
             stdout: Some(messages),
         });
-        plan.binary = Some(release.join("release").join(bin));
         return Ok(());
     }
     // LLVM_PROFILE_FILE reads `%` as a pattern.
-    if build.to_string_lossy().contains('%') {
+    if request.name.contains('%') {
         return Err(format!(
-            "the folder of the check {} holds a `%`, which LLVM_PROFILE_FILE reads as a pattern.",
-            build.display()
+            "the name `{}` holds a `%`, which LLVM_PROFILE_FILE reads as a pattern.",
+            request.name
         ));
-    }
-    if cross.is_none() {
-        plan.needs.push(Need::Program("cc"));
     }
     plan.needs.push(Need::LlvmTools);
     plan.tool = Some(Tool::Llvm);
-    let Some(BuildAdditions::Rust(additions)) =
-        build_additions_for(Tool::Llvm, &build, bin, cross.as_ref())
-    else {
+    let Some(BuildAdditions::Rust(additions)) = build_additions(Tool::Llvm, &build, bin) else {
         return Err("no Rust build additions".to_string());
     };
-    let profiles = build.join("profiles");
+    let profiles = guest_join(&build, "profiles");
     plan.dirs.push(profiles.clone());
     plan.files = additions
         .files
@@ -499,20 +454,26 @@ fn rust(plan: &mut Plan, host: Host, request: &Request, bin: &str) -> Result<(),
     });
     // The wrapper instruments the build scripts of the worker too: their
     // profiles go here, not into the worker's folder.
-    let mut env = additions.env.clone();
+    let mut env: Vec<(String, String)> = additions
+        .env
+        .iter()
+        .map(|(key, value)| match key.as_str() {
+            "CARGO_TARGET_DIR" => target_dir.clone(),
+            _ => (key.clone(), value.clone()),
+        })
+        .collect();
     env.push((
         "LLVM_PROFILE_FILE".to_string(),
-        path_text(&profiles.join("%p.profraw")),
+        path_text(&guest_join(&profiles, "%p.profraw")),
     ));
     let mut options = vec!["--locked".to_string(), MESSAGE_FORMAT.to_string()];
     options.extend(request.feature_options());
     plan.steps.push(Command {
         args: additions.command(&options),
-        cwd: request.folder.clone(),
+        cwd: folder,
         env,
         stdout: Some(messages),
     });
-    plan.binary = Some(additions.binary);
     Ok(())
 }
 
@@ -529,7 +490,7 @@ fn go(plan: &mut Plan, host: Host, request: &Request, bin: &str) {
     ];
     let additions = request
         .coverage
-        .then(|| build_additions_for(Tool::GoCover, &build, bin, None))
+        .then(|| build_additions(Tool::GoCover, &build, bin))
         .flatten();
     if let Some(BuildAdditions::Go(additions)) = additions {
         // A copy of the source with one more file: the worker's folder does not change.
@@ -624,9 +585,17 @@ fn path_text(path: &Path) -> String {
 
 /// Builds the worker of `request` for the VM of `host`. `temp` is the folder
 /// of the check: the build writes under it only.
+/// A Rust worker builds in the builder VM ([`super::builder::build_rust`]).
 pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, BuildError> {
     let log = Log::create(temp, &request.name)?;
     let plan = plan(host, request, temp).map_err(|m| log.error(BuildErrorKind::Worker, m))?;
+    if plan.kind == Kind::Rust {
+        let message = format!(
+            "`{}` is a Rust worker: it builds in the builder VM.",
+            request.name
+        );
+        return Err(log.error(BuildErrorKind::Worker, message));
+    }
     let llvm = preflight(&plan, request)
         .await
         .map_err(|m| log.error(BuildErrorKind::Tools, m))?;
@@ -685,6 +654,7 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         binary,
         coverage,
         log: log.path,
+        image: None,
     })
 }
 
@@ -702,7 +672,7 @@ fn reported(messages: &Path, bin: &str) -> Result<PathBuf, String> {
 
 /// The `executable` of the `compiler-artifact` of the binary `bin`, in the
 /// JSON lines of cargo. A line that is not JSON is skipped.
-fn executable_of(messages: &str, bin: &str) -> Option<PathBuf> {
+pub(crate) fn executable_of(messages: &str, bin: &str) -> Option<PathBuf> {
     messages
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -717,9 +687,9 @@ fn executable_of(messages: &str, bin: &str) -> Option<PathBuf> {
         .next_back()
 }
 
-/// Checks each tool of `plan` on the host; the LLVM tools are added when the
-/// worker's Rust has none. Gives the LLVM tools folder.
-async fn preflight(plan: &Plan, request: &Request) -> Result<Option<PathBuf>, String> {
+/// Checks each tool of `plan` on the host; the LLVM tools (of the Rust of the
+/// builder VM) are added when that Rust has none. Gives the LLVM tools folder.
+pub(crate) async fn preflight(plan: &Plan, request: &Request) -> Result<Option<PathBuf>, String> {
     let mut missing = Vec::new();
     let mut llvm = None;
     let path = std::env::var_os("PATH");
@@ -730,19 +700,15 @@ async fn preflight(plan: &Plan, request: &Request) -> Result<Option<PathBuf>, St
                     missing.push(format!("`{program}`: {}", hint(program)));
                 }
             }
-            Need::Target(triple) => {
-                if !has_target(&request.folder, triple).await {
-                    missing.push(format!(
-                        "the Rust target `{triple}`: run `rustup target add {triple}` in {}",
-                        request.folder.display()
-                    ));
-                }
-            }
             Need::LlvmTools => {
                 let folder = request.folder.clone();
-                match tokio::task::spawn_blocking(move || llvm_tools(&folder)).await {
+                let tools = move || {
+                    let image = super::builder::rust_image(&folder).map_err(|e| e.to_string())?;
+                    llvm_tools(&folder, Some(image.toolchain())).map_err(|e| format!("{e:#}"))
+                };
+                match tokio::task::spawn_blocking(tools).await {
                     Ok(Ok(tools)) => llvm = Some(tools),
-                    Ok(Err(error)) => missing.push(format!("{error:#}")),
+                    Ok(Err(error)) => missing.push(error),
                     Err(error) => missing.push(format!("the LLVM tools: {error}")),
                 }
             }
@@ -765,13 +731,7 @@ fn tools_message(name: &str, missing: &[String]) -> String {
 
 fn hint(program: &str) -> &'static str {
     match program {
-        "cargo" => "Rust, from https://rustup.rs",
-        "cc" => "a C compiler, for the coverage object of a Rust worker",
         "go" => "Go, from https://go.dev/dl",
-        "zig" => "the C compiler and linker of the Linux build on a Mac (`brew install zig`)",
-        "cargo-zigbuild" => {
-            "the Linux build of Rust on a Mac (`cargo install --locked cargo-zigbuild`)"
-        }
         _ => "a tool of the build",
     }
 }
@@ -792,22 +752,6 @@ fn is_executable(file: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(file: &Path) -> bool {
     file.is_file()
-}
-
-/// The worker's Rust has the std of `triple`.
-async fn has_target(folder: &Path, triple: &str) -> bool {
-    let out = tokio::process::Command::new("rustc")
-        .args(["--print", "target-libdir", "--target", triple])
-        .current_dir(folder)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await;
-    let Ok(out) = out else {
-        return false;
-    };
-    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    out.status.success() && fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 /// Makes the folders, the Go copy and the added files.
@@ -902,7 +846,7 @@ pub fn elf_arch(head: &[u8]) -> Option<Arch> {
         .find(|arch| arch.elf_machine() == machine)
 }
 
-fn is_program_for(binary: &Path, arch: Arch) -> Result<(), String> {
+pub(crate) fn is_program_for(binary: &Path, arch: Arch) -> Result<(), String> {
     let mut head = [0u8; 20];
     let read = fs::File::open(binary).and_then(|mut file| file.read_exact(&mut head));
     if let Err(error) = read {
@@ -919,12 +863,12 @@ fn is_program_for(binary: &Path, arch: Arch) -> Result<(), String> {
 }
 
 /// The log of one build.
-struct Log {
-    path: PathBuf,
+pub(crate) struct Log {
+    pub(crate) path: PathBuf,
 }
 
 impl Log {
-    fn create(temp: &Path, name: &str) -> Result<Log, BuildError> {
+    pub(crate) fn create(temp: &Path, name: &str) -> Result<Log, BuildError> {
         let failed = |message: String| BuildError {
             kind: BuildErrorKind::Worker,
             message,
@@ -949,8 +893,15 @@ impl Log {
         fs::OpenOptions::new().append(true).open(&self.path)
     }
 
+    /// `bytes` at the end of the log; a failed write is left out.
+    pub(crate) fn write(&self, bytes: &[u8]) {
+        if let Ok(mut file) = self.append() {
+            let _ = file.write_all(bytes);
+        }
+    }
+
     /// The error, written at the end of the log.
-    fn error(&self, kind: BuildErrorKind, message: String) -> BuildError {
+    pub(crate) fn error(&self, kind: BuildErrorKind, message: String) -> BuildError {
         if let Ok(mut file) = self.append() {
             let _ = writeln!(file, "{message}");
         }
@@ -1013,7 +964,7 @@ impl Drop for Running {
 }
 
 /// The command for the log: `cd <cwd> && K=V ... program args`.
-fn shown(step: &Command) -> String {
+pub(crate) fn shown(step: &Command) -> String {
     let mut text = format!("cd {} &&", step.cwd.display());
     for (key, value) in &step.env {
         text.push_str(&format!(" {key}={value}"));
@@ -1030,7 +981,7 @@ fn shown(step: &Command) -> String {
 
 /// The message of a cargo step that `--locked` stopped: the worker's folder
 /// does not change, so cargo cannot write its Cargo.lock.
-fn lock_message(step: &Command, tail: &str) -> Option<String> {
+pub(crate) fn lock_message(step: &Command, tail: &str) -> Option<String> {
     let locked = step.args.iter().any(|arg| arg == "--locked");
     if !locked || !tail.contains("--locked was passed") {
         return None;
@@ -1053,7 +1004,7 @@ fn short(step: &Command) -> String {
 }
 
 /// The last [`TAIL_LINES`] lines of a log.
-fn tail(path: &Path) -> String {
+pub(crate) fn tail(path: &Path) -> String {
     let mut bytes = Vec::new();
     if let Ok(mut file) = fs::File::open(path) {
         let start = file
@@ -1077,15 +1028,9 @@ mod tests {
 
     const LINUX_X86: Host = Host {
         guest: Arch::X86_64,
-        toolchain: Toolchain::Native,
     };
-    const LINUX_ARM: Host = Host {
+    const ARM: Host = Host {
         guest: Arch::Aarch64,
-        toolchain: Toolchain::Native,
-    };
-    const MAC: Host = Host {
-        guest: Arch::Aarch64,
-        toolchain: Toolchain::Zig,
     };
 
     fn request(name: &str, language: &str, deploy: Option<&str>, coverage: bool) -> Request {
@@ -1123,10 +1068,10 @@ mod tests {
     }
 
     #[test]
-    fn the_host_gives_the_arch_of_the_vm_and_the_toolchain() {
+    fn the_host_gives_the_arch_of_the_vm() {
         assert_eq!(Host::of("linux", "x86_64"), Ok(LINUX_X86));
-        assert_eq!(Host::of("linux", "aarch64"), Ok(LINUX_ARM));
-        assert_eq!(Host::of("macos", "aarch64"), Ok(MAC));
+        assert_eq!(Host::of("linux", "aarch64"), Ok(ARM));
+        assert_eq!(Host::of("macos", "aarch64"), Ok(ARM));
         let intel = Host::of("macos", "x86_64").unwrap_err();
         assert_eq!(intel.kind, BuildErrorKind::NoGuest);
         assert!(intel.message.contains("Intel Mac"), "{}", intel.message);
@@ -1146,28 +1091,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rust_with_coverage_on_linux_builds_for_the_host_with_cc() {
+    fn rust_with_coverage_builds_in_the_builder_vm_with_cc() {
         let req = request("state", "rust", Some("binary"), true);
-        for host in [LINUX_X86, LINUX_ARM] {
+        // The same plan on each host: the build runs in a Linux VM.
+        for host in [LINUX_X86, ARM] {
             let plan = plan_of(host, &req, &["/w/state/Cargo.toml"]).unwrap();
             assert_eq!((plan.kind, plan.tool), (Kind::Rust, Some(Tool::Llvm)));
-            assert_eq!(
-                plan.needs,
-                [Need::Program("cargo"), Need::Program("cc"), Need::LlvmTools]
-            );
+            assert_eq!(plan.needs, [Need::LlvmTools]);
+            assert_eq!(plan.build, PathBuf::from("/t/build/state"));
             assert_eq!(
                 plan.dirs,
                 [
-                    PathBuf::from("/t/build/state"),
-                    PathBuf::from("/t/build/state/profiles")
+                    PathBuf::from("/fx/build/state"),
+                    PathBuf::from("/fx/build/state/profiles")
                 ]
             );
             assert_eq!(plan.copy, None);
             assert_eq!(
                 file_names(&plan),
                 [
-                    (PathBuf::from("/t/build/state"), "coverage.c"),
-                    (PathBuf::from("/t/build/state"), "rustc-coverage")
+                    (PathBuf::from("/fx/build/state"), "coverage.c"),
+                    (PathBuf::from("/fx/build/state"), "rustc-coverage")
                 ]
             );
             assert_eq!(
@@ -1180,10 +1124,10 @@ mod tests {
                             "-fPIC",
                             "-O2",
                             "-o",
-                            "/t/build/state/coverage.o",
-                            "/t/build/state/coverage.c"
+                            "/fx/build/state/coverage.o",
+                            "/fx/build/state/coverage.c"
                         ]),
-                        cwd: PathBuf::from("/t/build/state"),
+                        cwd: PathBuf::from("/fx/build/state"),
                         env: Vec::new(),
                         stdout: None,
                     },
@@ -1198,163 +1142,85 @@ mod tests {
                             "state",
                             "--",
                             "-C",
-                            "link-arg=/t/build/state/coverage.o"
+                            "link-arg=/fx/build/state/coverage.o"
                         ]),
                         cwd: PathBuf::from("/w/state"),
                         env: env(&[
-                            ("CARGO_TARGET_DIR", "/t/build/state/target"),
-                            ("RUSTC_WORKSPACE_WRAPPER", "/t/build/state/rustc-coverage"),
-                            ("LLVM_PROFILE_FILE", "/t/build/state/profiles/%p.profraw"),
+                            ("CARGO_TARGET_DIR", "/fx/target/state"),
+                            ("RUSTC_WORKSPACE_WRAPPER", "/fx/build/state/rustc-coverage"),
+                            ("LLVM_PROFILE_FILE", "/fx/build/state/profiles/%p.profraw"),
                         ]),
-                        stdout: Some(PathBuf::from("/t/build/state/cargo-messages.json")),
+                        stdout: Some(PathBuf::from("/fx/build/state/cargo-messages.json")),
                     },
                 ]
             );
             assert_eq!(
                 plan.binary,
-                Some(PathBuf::from("/t/build/state/target/release/state"))
+                Some(PathBuf::from("/fx/target/state/release/state"))
             );
             assert_eq!(
                 plan.messages,
-                Some(PathBuf::from("/t/build/state/cargo-messages.json"))
+                Some(PathBuf::from("/fx/build/state/cargo-messages.json"))
             );
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn rust_with_coverage_on_a_mac_builds_for_aarch64_linux_with_zig() {
-        let req = request("state", "rust", Some("binary"), true);
-        let plan = plan_of(MAC, &req, &["/w/state/Cargo.toml"]).unwrap();
-        assert_eq!(
-            plan.needs,
-            [
-                Need::Program("cargo"),
-                Need::Program("cargo-zigbuild"),
-                Need::Program("zig"),
-                Need::Target("aarch64-unknown-linux-gnu".to_string()),
-                Need::LlvmTools
-            ]
-        );
-        assert_eq!(
-            plan.steps,
-            [
-                Command {
+    fn a_rust_dependency_builds_without_coverage() {
+        let req = request("notes", "rust", Some("binary"), false);
+        for host in [LINUX_X86, ARM] {
+            let plan = plan_of(host, &req, &["/w/notes/Cargo.toml"]).unwrap();
+            assert_eq!((plan.kind, plan.tool), (Kind::Rust, None));
+            assert!(plan.needs.is_empty());
+            assert!(plan.files.is_empty());
+            assert_eq!(plan.dirs, [PathBuf::from("/fx/build/notes")]);
+            assert_eq!(
+                plan.steps,
+                [Command {
                     args: strings(&[
-                        "zig",
-                        "cc",
-                        "-target",
-                        "aarch64-linux-gnu.2.28",
-                        "-c",
-                        "-fPIC",
-                        "-O2",
-                        "-o",
-                        "/t/build/state/coverage.o",
-                        "/t/build/state/coverage.c"
-                    ]),
-                    cwd: PathBuf::from("/t/build/state"),
-                    env: Vec::new(),
-                    stdout: None,
-                },
-                Command {
-                    args: strings(&[
-                        "cargo-zigbuild",
-                        "rustc",
+                        "cargo",
+                        "build",
                         "--release",
-                        "--target",
-                        "aarch64-unknown-linux-gnu.2.28",
                         "--locked",
                         "--message-format=json-render-diagnostics",
                         "--bin",
-                        "state",
-                        "--",
-                        "-C",
-                        "link-arg=/t/build/state/coverage.o"
+                        "notes"
                     ]),
-                    cwd: PathBuf::from("/w/state"),
-                    env: env(&[
-                        ("CARGO_TARGET_DIR", "/t/build/state/target"),
-                        ("RUSTC_WORKSPACE_WRAPPER", "/t/build/state/rustc-coverage"),
-                        ("LLVM_PROFILE_FILE", "/t/build/state/profiles/%p.profraw"),
-                    ]),
-                    stdout: Some(PathBuf::from("/t/build/state/cargo-messages.json")),
-                },
-            ]
-        );
-        assert_eq!(
-            plan.binary,
-            Some(PathBuf::from(
-                "/t/build/state/target/aarch64-unknown-linux-gnu/release/state"
-            ))
-        );
+                    cwd: PathBuf::from("/w/notes"),
+                    env: env(&[("CARGO_TARGET_DIR", "/fx/target/notes")]),
+                    stdout: Some(PathBuf::from("/fx/build/notes/cargo-messages.json")),
+                }]
+            );
+            assert_eq!(
+                plan.binary,
+                Some(PathBuf::from("/fx/target/notes/release/notes"))
+            );
+        }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_rust_dependency_builds_without_coverage() {
-        let req = request("notes", "rust", Some("binary"), false);
-        let linux = plan_of(LINUX_X86, &req, &["/w/notes/Cargo.toml"]).unwrap();
-        assert_eq!((linux.kind, linux.tool), (Kind::Rust, None));
-        assert_eq!(linux.needs, [Need::Program("cargo")]);
-        assert!(linux.files.is_empty());
-        assert_eq!(
-            linux.steps,
-            [Command {
-                args: strings(&[
-                    "cargo",
-                    "build",
-                    "--release",
-                    "--locked",
-                    "--message-format=json-render-diagnostics",
-                    "--bin",
-                    "notes"
-                ]),
-                cwd: PathBuf::from("/w/notes"),
-                env: env(&[("CARGO_TARGET_DIR", "/t/build/notes/target")]),
-                stdout: Some(PathBuf::from("/t/build/notes/cargo-messages.json")),
-            }]
-        );
-        assert_eq!(
-            linux.binary,
-            Some(PathBuf::from("/t/build/notes/target/release/notes"))
-        );
-        let mac = plan_of(MAC, &req, &["/w/notes/Cargo.toml"]).unwrap();
-        assert_eq!(
-            mac.needs,
-            [
-                Need::Program("cargo"),
-                Need::Program("cargo-zigbuild"),
-                Need::Program("zig"),
-                Need::Target("aarch64-unknown-linux-gnu".to_string())
-            ]
-        );
-        assert_eq!(
-            mac.steps[0].args,
-            strings(&[
-                "cargo-zigbuild",
-                "build",
-                "--release",
-                "--target",
-                "aarch64-unknown-linux-gnu.2.28",
-                "--locked",
-                "--message-format=json-render-diagnostics",
-                "--bin",
-                "notes"
-            ])
-        );
-        assert_eq!(
-            mac.binary,
-            Some(PathBuf::from(
-                "/t/build/notes/target/aarch64-unknown-linux-gnu/release/notes"
-            ))
-        );
+    #[tokio::test]
+    async fn a_rust_worker_does_not_build_on_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("w");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Cargo.toml"), "[package]\nname = \"w\"\n").unwrap();
+        let req = Request {
+            folder,
+            ..request("w", "rust", Some("binary"), false)
+        };
+        let error = build(LINUX_X86, &req, &dir.path().join("check"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, BuildErrorKind::Worker);
+        assert!(error.message.contains("builder VM"), "{}", error.message);
     }
 
     #[cfg(unix)]
     #[test]
     fn go_with_coverage_builds_a_copy_for_linux() {
         let req = request("stock", "go", Some("binary"), true);
-        for (host, goarch) in [(LINUX_X86, "amd64"), (LINUX_ARM, "arm64"), (MAC, "arm64")] {
+        for (host, goarch) in [(LINUX_X86, "amd64"), (ARM, "arm64")] {
             let plan = plan_of(host, &req, &["/w/stock/go.mod"]).unwrap();
             assert_eq!((plan.kind, plan.tool), (Kind::Go, Some(Tool::GoCover)));
             assert_eq!(plan.needs, [Need::Program("go")]);
@@ -1454,7 +1320,7 @@ mod tests {
     #[test]
     fn a_go_dependency_builds_in_its_folder() {
         let req = request("stock", "go", Some("binary"), false);
-        let plan = plan_of(MAC, &req, &["/w/stock/go.mod"]).unwrap();
+        let plan = plan_of(ARM, &req, &["/w/stock/go.mod"]).unwrap();
         assert_eq!((plan.copy, plan.tool), (None, None));
         assert!(plan.files.is_empty());
         assert_eq!(
@@ -1688,10 +1554,10 @@ mod tests {
             ("", &["/w/x/package.json"][..], Tool::V8),
             ("", &[][..], Tool::CoveragePy),
         ] {
-            let target = plan_of(MAC, &request("x", language, None, true), files).unwrap();
+            let target = plan_of(ARM, &request("x", language, None, true), files).unwrap();
             assert_eq!((target.kind, target.tool), (Kind::Source, Some(tool)));
             assert!(target.steps.is_empty() && target.needs.is_empty() && target.dirs.is_empty());
-            let dep = plan_of(MAC, &request("x", language, None, false), files).unwrap();
+            let dep = plan_of(ARM, &request("x", language, None, false), files).unwrap();
             assert_eq!(dep.tool, None);
         }
         let ruby = plan_of(LINUX_X86, &request("x", "ruby", None, true), &[]).unwrap_err();
@@ -1717,18 +1583,23 @@ mod tests {
     }
 
     #[test]
-    fn a_percent_in_the_folder_of_the_check_is_refused_for_rust_coverage() {
+    fn a_percent_in_the_name_is_refused_for_rust_coverage() {
+        let req = request("st%te", "rust", Some("binary"), true);
+        let exists = |path: &Path| path == Path::new("/w/st%te/Cargo.toml");
+        let error = plan_with(LINUX_X86, &req, Path::new("/t"), &exists).unwrap_err();
+        assert!(error.contains("`%`"), "{error}");
+        // The folder of the check is the host's: the build is in the VM.
         let req = request("state", "rust", Some("binary"), true);
         let exists = |path: &Path| path == Path::new("/w/state/Cargo.toml");
-        let error = plan_with(LINUX_X86, &req, Path::new("/t/50%"), &exists).unwrap_err();
-        assert!(error.contains("`%`"), "{error}");
-        let dep = request("state", "rust", Some("binary"), false);
-        assert!(plan_with(LINUX_X86, &dep, Path::new("/t/50%"), &exists).is_ok());
+        assert!(plan_with(LINUX_X86, &req, Path::new("/t/50%"), &exists).is_ok());
+        let dep = request("st%te", "rust", Some("binary"), false);
+        let exists = |path: &Path| path == Path::new("/w/st%te/Cargo.toml");
+        assert!(plan_with(LINUX_X86, &dep, Path::new("/t"), &exists).is_ok());
     }
 
     #[test]
     fn every_cargo_step_is_locked() {
-        for host in [LINUX_X86, LINUX_ARM, MAC] {
+        for host in [LINUX_X86, ARM] {
             for coverage in [true, false] {
                 let req = request("state", "rust", Some("binary"), coverage);
                 let plan = plan_of(host, &req, &["/w/state/Cargo.toml"]).unwrap();
@@ -1806,19 +1677,19 @@ not json: a line of a tool
     fn the_message_of_missing_tools_names_each_one() {
         let empty = tempfile::tempdir().unwrap();
         let path = empty.path().as_os_str();
-        let missing: Vec<String> = ["cargo-zigbuild", "zig"]
+        let missing: Vec<String> = ["go", "make"]
             .iter()
             .filter(|program| on_path(program, Some(path)).is_none())
             .map(|program| format!("`{program}`: {}", hint(program)))
             .collect();
-        let message = tools_message("state", &missing);
+        let message = tools_message("stock", &missing);
         assert_eq!(
             message,
-            "cannot build `state` for the VM. Missing on the host:\n  \
-             - `cargo-zigbuild`: the Linux build of Rust on a Mac (`cargo install --locked cargo-zigbuild`)\n  \
-             - `zig`: the C compiler and linker of the Linux build on a Mac (`brew install zig`)"
+            "cannot build `stock` for the VM. Missing on the host:\n  \
+             - `go`: Go, from https://go.dev/dl\n  \
+             - `make`: a tool of the build"
         );
-        assert_eq!(on_path("zig", None), None);
+        assert_eq!(on_path("go", None), None);
     }
 
     #[cfg(unix)]

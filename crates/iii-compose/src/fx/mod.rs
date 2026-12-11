@@ -37,6 +37,7 @@
 //! writes the file and answers with its `errors`.
 
 pub mod build;
+pub mod builder;
 pub mod clients;
 pub mod error;
 pub mod generate;

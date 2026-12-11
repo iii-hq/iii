@@ -19,6 +19,9 @@
 //!                          does not read: `../crates/config-client/src/initialization.rs`
 //! ```
 //!
+//! [`build_closure`] is the other list of this module: each host file that the
+//! build of a Rust worker reads, for its upload to the builder VM.
+//!
 //! A key is a path from the worker folder. A local path dependency of Go,
 //! JavaScript or Python is a warning: its code is not in `source`. A path
 //! dependency on a package of the library `worker-clients` (its manifest has
@@ -31,6 +34,7 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use super::build::source_files;
 use super::clients::generated_package;
 use super::error::FxError;
 use super::json::{Json, Obj};
@@ -66,6 +70,26 @@ pub const FILES: [&str; 22] = [
 /// The tables of a `Cargo.toml` whose path dependencies go into the build:
 /// not `dev-dependencies`, which only the tests use.
 const CARGO_TABLES: [&str; 3] = ["dependencies", "build-dependencies", "build_dependencies"];
+
+/// The tables of the `Cargo.toml` of a worker whose path dependencies its
+/// build reads: cargo resolves the `dev-dependencies` of a workspace member
+/// too, so their folders must be there.
+const BUILD_TABLES: [&str; 5] = [
+    "dependencies",
+    "build-dependencies",
+    "build_dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+];
+
+/// The files of cargo and rustup that the build reads in the worker folder and
+/// in each folder above it.
+const CONFIG_FILES: [&str; 4] = [
+    ".cargo/config",
+    ".cargo/config.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+];
 
 /// The suffixes of a packed dependency: its lockfile, not a folder, says what it is.
 const ARCHIVES: [&str; 5] = [".tgz", ".tar.gz", ".tar", ".whl", ".zip"];
@@ -245,20 +269,142 @@ fn path_dependencies(
     seen: &mut BTreeSet<PathBuf>,
     roots: &mut BTreeSet<PathBuf>,
 ) -> Result<Vec<PathBuf>, FxError> {
+    let mut links = BTreeSet::new();
+    let crates = path_crates(folder, folder, seen, roots, &mut links, &CARGO_TABLES, None)?;
+    Ok(crates
+        .into_iter()
+        .map(|(_, crate_folder)| crate_folder)
+        .collect())
+}
+
+/// Where cargo reads the path `declared` of a manifest in `from`: joined with
+/// no `.` or `..`, as cargo does, and not through the links of the host.
+fn cargo_join(from: &Path, declared: &str) -> PathBuf {
+    lexical(&from.join(declared))
+}
+
+/// `path` with no `.` and with each `..` taken out with the name before it.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// A link of the host on the way to a place that cargo reads (a path through
+/// `alias -> real/m`): the builder VM gets it as it is.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Symlink {
+    /// The link, in its canonical folder.
+    pub path: PathBuf,
+    /// What the link has: a relative or an absolute path.
+    pub target: PathBuf,
+}
+
+/// The upload of a Rust worker to the builder VM: each file at its host path.
+#[derive(Clone, Debug, Default)]
+pub struct BuildClosure {
+    /// Each host file that the build reads, in its canonical folder, sorted.
+    /// A link to a file is a file.
+    pub files: Vec<PathBuf>,
+    /// The links of the host on the way to them.
+    pub links: Vec<Symlink>,
+}
+
+/// The most links on the way to one place, as in Linux.
+const MOST_LINKS: usize = 40;
+
+/// The canonical path of the folder `path`, and each link on the way to it
+/// in `links`: a link is followed from the folder that has it, a `..` from
+/// the real folder, as the kernel does.
+fn follow(path: &Path, links: &mut BTreeSet<Symlink>) -> std::io::Result<PathBuf> {
+    fn walk(
+        mut real: PathBuf,
+        path: &Path,
+        links: &mut BTreeSet<Symlink>,
+        hops: &mut usize,
+    ) -> std::io::Result<PathBuf> {
+        for part in path.components() {
+            match part {
+                Component::Prefix(_) | Component::RootDir => real.push(part.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    real.pop();
+                }
+                Component::Normal(name) => {
+                    let next = real.join(name);
+                    if !fs::symlink_metadata(&next)?.file_type().is_symlink() {
+                        real = next;
+                        continue;
+                    }
+                    *hops += 1;
+                    if *hops > MOST_LINKS {
+                        return Err(std::io::Error::other("too many levels of links"));
+                    }
+                    let target = fs::read_link(&next)?;
+                    links.insert(Symlink {
+                        path: next,
+                        target: target.clone(),
+                    });
+                    real = walk(real, &target, links, hops)?;
+                }
+            }
+        }
+        Ok(real)
+    }
+    walk(PathBuf::new(), path, links, &mut 0)
+}
+
+/// The workspace of a build: its root, and the folders that its `exclude` names.
+struct Workspace {
+    root: PathBuf,
+    exclude: Vec<PathBuf>,
+}
+
+impl Workspace {
+    /// Cargo makes a path dependency in the root a member: it resolves its
+    /// dev-dependencies too.
+    fn has(&self, place: &Path) -> bool {
+        place.starts_with(&self.root) && !self.exclude.iter().any(|out| place.starts_with(out))
+    }
+}
+
+/// [`path_dependencies`] of the dependency `tables` of `folder`, and of
+/// [`CARGO_TABLES`] below it (of [`BUILD_TABLES`] for a member of the
+/// workspace of the `build`): where cargo reads each one ([`cargo_join`]),
+/// and its canonical folder. `place`: where cargo reads `folder`; `links`
+/// gets the links of the host on the way to each place. In a `build`, a
+/// package of the library `worker-clients` is in the list too.
+fn path_crates(
+    folder: &Path,
+    place: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+    roots: &mut BTreeSet<PathBuf>,
+    links: &mut BTreeSet<Symlink>,
+    keys: &[&str],
+    build: Option<&Workspace>,
+) -> Result<Vec<(PathBuf, PathBuf)>, FxError> {
+    let library = build.is_some();
     let manifest = folder.join("Cargo.toml");
     if !manifest.is_file() {
         return Ok(Vec::new());
     }
     let table = read_toml(&manifest)?;
-    let mut tables: Vec<&toml::Table> = CARGO_TABLES
+    let mut tables: Vec<&toml::Table> = keys
         .iter()
         .filter_map(|key| table.get(*key).and_then(toml::Value::as_table))
         .collect();
     let targets = table.get("target").and_then(toml::Value::as_table);
     for target in targets.into_iter().flat_map(|t| t.values()) {
         tables.extend(
-            CARGO_TABLES
-                .iter()
+            keys.iter()
                 .filter_map(|key| target.get(*key).and_then(toml::Value::as_table)),
         );
     }
@@ -269,38 +415,365 @@ fn path_dependencies(
         let Some(spec) = spec.as_table() else {
             continue; // a version
         };
-        let path = match spec.get("path").and_then(toml::Value::as_str) {
-            Some(path) => folder.join(path),
+        // The place that the path is from, as cargo reads it: the workspace
+        // root is the first one above the place of the crate.
+        let (from, declared) = match spec.get("path").and_then(toml::Value::as_str) {
+            Some(path) => (place.to_path_buf(), path),
             None if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
                 if workspace.is_none() {
-                    workspace = Some(workspace_root(folder, &table)?);
+                    workspace = Some(workspace_root(place, &table)?);
                 }
                 let Some(Some((root, root_table))) = &workspace else {
                     continue;
                 };
                 roots.insert(root.clone());
-                match workspace_path(root, root_table, name) {
-                    Some(path) => path,
+                match workspace_path(root_table, name) {
+                    Some(path) => (root.clone(), path),
                     None => continue,
                 }
             }
             None => continue,
         };
-        let dependency = fs::canonicalize(&path).map_err(|e| {
+        let at = cargo_join(&from, declared);
+        let dependency = follow(&at, links).map_err(|e| {
             bad(format!(
                 "the path dependency `{name}` of {}: {}: {e}",
                 manifest.display(),
-                path.display()
+                at.display()
             ))
         })?;
-        if generated_package(&dependency) || !seen.insert(dependency.clone()) {
+        if !library && generated_package(&dependency) {
             continue;
         }
-        let more = path_dependencies(&dependency, seen, roots)?;
-        out.push(dependency);
+        if !seen.insert(dependency.clone()) {
+            continue;
+        }
+        let tables: &[&str] = match build {
+            Some(build) if build.has(&at) => &BUILD_TABLES,
+            _ => &CARGO_TABLES,
+        };
+        let more = path_crates(&dependency, &at, seen, roots, links, tables, build)?;
+        out.push((at, dependency));
         out.extend(more);
     }
     Ok(out)
+}
+
+/// The host files that the build of the Rust worker in `folder` (a canonical
+/// path) reads, sorted, and the links of the host on the way to them: the
+/// upload to the builder VM, where each one is at its host path. So cargo
+/// reads the same paths as on the host.
+///
+/// ```text
+/// folders   the worker folder; the folder of its workspace and each member of
+///           it; each Rust path dependency of them, a package of the library
+///           `worker-clients` too, and the dev-dependencies of each member (a
+///           path dependency in the root too); a target folder of them through
+///           a link ([`target_folders`]): each file of them, as `source_files`
+///           lists it
+/// roots     the Cargo.toml of the workspace root of each path dependency
+/// #[path]   each module file that a `#[path]` of their code names, at the
+///           path that rustc opens
+/// config    .cargo/config(.toml) and rust-toolchain(.toml) of `folder` and of
+///           each folder above it
+/// not       the config of `cargo_home` (the build in the VM has its own)
+/// links     each link of the host on the way to a member, a dependency, a
+///           workspace root, a target folder or a file, from where cargo or
+///           rustc reads it; not another link to a folder (`data -> ...`)
+/// ```
+///
+/// A path that is not UTF-8 is refused: the VM gets its files by name.
+pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildClosure, FxError> {
+    let manifest = read_toml(&folder.join("Cargo.toml"))?;
+    let mut folders = vec![folder.to_path_buf()];
+    let mut links = BTreeSet::new();
+    // A member of a workspace: cargo loads each member of it, and its lockfile.
+    let mut members = vec![(folder.to_path_buf(), folder.to_path_buf())];
+    let mut workspace = None;
+    if let Some((root, root_table)) = workspace_root(folder, &manifest)? {
+        workspace = Some(Workspace {
+            root: root.clone(),
+            exclude: excluded(&root, &root_table),
+        });
+        if root != folder {
+            folders.push(root.clone());
+        }
+        for (place, member) in workspace_members(&root, &root_table) {
+            follow(&place, &mut links)
+                .map_err(|e| bad(format!("the member {}: {e}", place.display())))?;
+            if !members.iter().any(|(_, known)| *known == member) {
+                if !member.starts_with(&root) {
+                    folders.push(member.clone());
+                }
+                members.push((place, member));
+            }
+        }
+    }
+    let mut seen: BTreeSet<PathBuf> = members.iter().map(|(_, member)| member.clone()).collect();
+    let mut roots = BTreeSet::new();
+    let mut crates = Vec::new();
+    for (place, member) in &members {
+        crates.extend(path_crates(
+            member,
+            place,
+            &mut seen,
+            &mut roots,
+            &mut links,
+            &BUILD_TABLES,
+            // With no workspace, the worker is its own.
+            Some(workspace.as_ref().unwrap_or(&Workspace {
+                root: folder.to_path_buf(),
+                exclude: Vec::new(),
+            })),
+        )?);
+    }
+    // A path dependency reads the fields that it inherits from its workspace.
+    for (place, dependency) in &crates {
+        let table = read_toml(&dependency.join("Cargo.toml"))?;
+        if let Some((root, _)) = workspace_root(place, &table)?
+            && root != *place
+        {
+            roots.insert(root);
+        }
+    }
+    folders.extend(crates.into_iter().map(|(_, dependency)| dependency));
+    // Each package: a member in the root too.
+    let mut packages = folders.clone();
+    for (_, member) in &members {
+        if !packages.contains(member) {
+            packages.push(member.clone());
+        }
+    }
+    let mut found = BTreeSet::new();
+    for dir in &packages {
+        let failed = |error: &dyn std::fmt::Display| {
+            bad(format!("the build files of {}: {error:#}", dir.display()))
+        };
+        // Where rustc opens it: the links on the way go into the upload, and
+        // a module folder through a link is uploaded whole (`include_str!`).
+        let modules = iii_fx_scan::path_modules_declared(dir, &crate_roots(dir)?);
+        for (declared, _) in modules.map_err(|error| failed(&error))? {
+            let mut on_the_way = BTreeSet::new();
+            let parent = declared.parent().unwrap_or(dir);
+            let real = follow(parent, &mut on_the_way).map_err(|error| failed(&error))?;
+            if !on_the_way.is_empty() {
+                links.extend(on_the_way);
+                folders.push(real);
+            }
+            found.insert(declared);
+        }
+    }
+    // A target folder through a link (`src -> ../shared-src`): the link, and
+    // the folder that it reaches.
+    for dir in &packages {
+        for target in target_folders(dir)? {
+            if fs::symlink_metadata(&target).is_err() {
+                continue;
+            }
+            let mut on_the_way = BTreeSet::new();
+            let real = follow(&target, &mut on_the_way)
+                .map_err(|e| bad(format!("the build files of {}: {e}", target.display())))?;
+            if !on_the_way.is_empty() {
+                links.extend(on_the_way);
+                folders.push(real);
+            }
+        }
+    }
+    let mut walked = BTreeSet::new();
+    for dir in &folders {
+        let failed = |e: std::io::Error| bad(format!("the build files of {}: {e}", dir.display()));
+        let real = fs::canonicalize(dir).map_err(failed)?;
+        if walked.insert(real.clone()) {
+            found.extend(source_files(&real).map_err(failed)?);
+        }
+    }
+    found.extend(roots.iter().map(|root| root.join("Cargo.toml")));
+    found.extend(config_files(folder));
+    // The config of the host's cargo home, wherever the walks found it.
+    let home = cargo_home.map(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()));
+    let mut files = BTreeSet::new();
+    for file in found {
+        let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+            continue;
+        };
+        let mut on_the_way = BTreeSet::new();
+        let dir = follow(dir, &mut on_the_way)
+            .map_err(|e| bad(format!("the build file {}: {e}", file.display())))?;
+        let config = name == "config" || name == "config.toml";
+        if config && home.as_deref() == Some(dir.as_path()) {
+            continue;
+        }
+        let file = dir.join(name);
+        if file.is_file() {
+            files.insert(file);
+            links.extend(on_the_way);
+        }
+    }
+    let names = files
+        .iter()
+        .chain(links.iter().flat_map(|link| [&link.path, &link.target]));
+    if let Some(path) = names.into_iter().find(|path| path.to_str().is_none()) {
+        return Err(bad(format!(
+            "{} has a name that is not UTF-8: the builder VM gets each file by its name.",
+            path.display()
+        )));
+    }
+    Ok(BuildClosure {
+        files: files.into_iter().collect(),
+        links: links.into_iter().collect(),
+    })
+}
+
+/// The folders of the targets of the package in `dir` that the compiler
+/// reads, from `dir`: `src`, the folder of each `path` of `[lib]`, `[[bin]]`,
+/// `[[example]]`, `[[test]]`, `[[bench]]`, and of the build script.
+fn target_folders(dir: &Path) -> Result<Vec<PathBuf>, FxError> {
+    let manifest = dir.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Ok(Vec::new());
+    }
+    let table = read_toml(&manifest)?;
+    fn path(target: &toml::Value) -> Option<&str> {
+        target.get("path").and_then(toml::Value::as_str)
+    }
+    let lists = ["bin", "example", "test", "bench"]
+        .into_iter()
+        .filter_map(|key| table.get(key).and_then(toml::Value::as_array))
+        .flatten();
+    let build = table
+        .get("package")
+        .and_then(|p| p.get("build"))
+        .and_then(toml::Value::as_str);
+    let files = table
+        .get("lib")
+        .and_then(path)
+        .into_iter()
+        .chain(lists.filter_map(path));
+    let mut folders = vec![dir.join("src")];
+    for file in files.chain(build) {
+        if let Some(parent) = Path::new(file).parent()
+            && parent != Path::new("")
+        {
+            folders.push(dir.join(parent));
+        }
+    }
+    folders.dedup();
+    Ok(folders)
+}
+
+/// The folders that the `exclude` of the workspace in `root` names.
+fn excluded(root: &Path, table: &toml::Table) -> Vec<PathBuf> {
+    table
+        .get("workspace")
+        .and_then(|w| w.get("exclude"))
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .map(|path| lexical(&root.join(path)))
+        .collect()
+}
+
+/// The [`CONFIG_FILES`] of `folder` and of each folder above it.
+fn config_files(folder: &Path) -> Vec<PathBuf> {
+    folder
+        .ancestors()
+        .flat_map(|dir| CONFIG_FILES.map(|name| dir.join(name)))
+        .filter(|file| file.is_file())
+        .collect()
+}
+
+/// The members of the workspace in `root` (its manifest is `table`), each
+/// with a `Cargo.toml`: where cargo reads it, and its canonical folder. The
+/// root when it has a `[package]`, and each folder of `members` that
+/// `exclude` does not name. A `members` entry may have `*` and `?` in its
+/// names (one folder each).
+fn workspace_members(root: &Path, table: &toml::Table) -> Vec<(PathBuf, PathBuf)> {
+    let list = |key: &str| -> Vec<&str> {
+        table
+            .get("workspace")
+            .and_then(|w| w.get(key))
+            .and_then(toml::Value::as_array)
+            .map(|items| items.iter().filter_map(toml::Value::as_str).collect())
+            .unwrap_or_default()
+    };
+    let exclude = excluded(root, table);
+    let mut members: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if table.contains_key("package") {
+        members.push((root.to_path_buf(), root.to_path_buf()));
+    }
+    for pattern in list("members") {
+        for dir in matching_folders(root, pattern) {
+            let place = lexical(&dir);
+            if exclude.iter().any(|out| place.starts_with(out)) {
+                continue;
+            }
+            if place.join("Cargo.toml").is_file()
+                && let Ok(dir) = fs::canonicalize(&place)
+                && !members.iter().any(|(_, known)| *known == dir)
+            {
+                members.push((place, dir));
+            }
+        }
+    }
+    members
+}
+
+/// The folders under `root` that the path `pattern` names: a name with `*`
+/// or `?` matches each folder of that name.
+fn matching_folders(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    let mut found = vec![root.to_path_buf()];
+    for component in Path::new(pattern).components() {
+        // A drive or a `/` takes the place of the root, as in `Path::join`.
+        let part = component.as_os_str().to_string_lossy();
+        if !matches!(component, Component::Normal(_)) || !part.contains(['*', '?']) {
+            found = found
+                .into_iter()
+                .map(|dir| dir.join(component.as_os_str()))
+                .collect();
+            continue;
+        }
+        let mut next = Vec::new();
+        for dir in found {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut names: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .filter(|entry| wildcard(&part, &entry.file_name().to_string_lossy()))
+                .map(|entry| entry.path())
+                .collect();
+            names.sort();
+            next.extend(names);
+        }
+        found = next;
+    }
+    found
+}
+
+/// `name` matches `pattern`: `*` is any text, `?` one character.
+fn wildcard(pattern: &str, name: &str) -> bool {
+    let (pattern, name): (Vec<char>, Vec<char>) =
+        (pattern.chars().collect(), name.chars().collect());
+    let (mut p, mut n, mut star, mut mark) = (0, 0, None, 0);
+    while n < name.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            mark = n;
+            p += 1;
+        } else if let Some(at) = star {
+            p = at + 1;
+            mark += 1;
+            n = mark;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
 }
 
 /// The root of the workspace of the crate in `folder` (its manifest is
@@ -320,7 +793,9 @@ pub(crate) fn workspace_root(
         .and_then(toml::Value::as_str);
     if let Some(named) = named {
         let manifest = folder.join("Cargo.toml");
-        let root = fs::canonicalize(folder.join(named)).map_err(|e| {
+        // Cargo joins it with no `.` or `..`, from the place of the crate.
+        let root = cargo_join(folder, named);
+        fs::canonicalize(&root).map_err(|e| {
             bad(format!(
                 "the workspace `{named}` of {}: {e}",
                 manifest.display()
@@ -350,16 +825,15 @@ pub(crate) fn workspace_root(
     Ok(None)
 }
 
-/// The path that the workspace in `root` gives to the dependency `name`
-/// (`[workspace.dependencies]`), or None: a version.
-fn workspace_path(root: &Path, table: &toml::Table, name: &str) -> Option<PathBuf> {
+/// The path that a workspace root manifest gives to the dependency `name`
+/// (`[workspace.dependencies]`), as written, or None: a version.
+fn workspace_path<'a>(table: &'a toml::Table, name: &str) -> Option<&'a str> {
     table
         .get("workspace")
         .and_then(|w| w.get("dependencies"))
         .and_then(|d| d.get(name))
         .and_then(|d| d.get("path"))
         .and_then(toml::Value::as_str)
-        .map(|path| root.join(path))
 }
 
 fn is_archive(path: &str) -> bool {
@@ -1090,6 +1564,544 @@ mod tests {
                 "package.json: `lib` (`file:../../lib`) is a local path dependency: its code is not in `source`.",
                 "requirements.txt: `../../lib` is a local path dependency: its code is not in `source`.",
             ]
+        );
+    }
+
+    /// The files of [`build_closure`] under the root of `tree`, from it.
+    fn closure(tree: &Tree, folder: &str, cargo_home: Option<&Path>) -> Vec<String> {
+        let root = tree.path("");
+        build_closure(&tree.path(folder), cargo_home)
+            .expect("closure")
+            .files
+            .into_iter()
+            .filter_map(|file| {
+                file.strip_prefix(&root)
+                    .ok()
+                    .map(crate::fx::builder::slash_path)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_build_closure_has_whole_folders_and_the_config_above() {
+        let tree = workers();
+        tree.write("rust-toolchain.toml", "[toolchain]\nchannel = \"1.97.1\"\n")
+            .write(".cargo/config.toml", "[env]\nX = \"1\"\n")
+            .write("state/.cargo/config", "[build]\n")
+            .write("state/rust-toolchain", "1.97.1\n")
+            .write("state/interface.json", "{}")
+            .write("state/target/release/state", "")
+            .write("crates/console-ui/ui/node_modules/x/index.js", "")
+            .write("crates/console-ui/ui/dist/index.html", "")
+            .write("crates/console-ui/README.md", "")
+            .write("other/src/lib.rs", "pub fn o() {}\n");
+        let files = closure(&tree, "state", None);
+        assert_eq!(
+            files,
+            [
+                ".cargo/config.toml",
+                "crates/builder/Cargo.toml",
+                "crates/builder/src/lib.rs",
+                "crates/console-ui/Cargo.toml",
+                "crates/console-ui/README.md",
+                "crates/console-ui/src/lib.rs",
+                "crates/console-ui/tests/ui.rs",
+                "crates/console-ui/ui/dist/index.html",
+                "crates/shared/Cargo.toml",
+                "crates/shared/src/lib.rs",
+                // A dev-dependency: cargo resolves it for the worker.
+                "crates/testing/Cargo.toml",
+                "crates/testing/src/lib.rs",
+                "crates/worker-paths/Cargo.lock",
+                "crates/worker-paths/Cargo.toml",
+                "crates/worker-paths/src/lib.rs",
+                "rust-toolchain.toml",
+                "state/.cargo/config",
+                "state/Cargo.lock",
+                "state/Cargo.toml",
+                "state/README.md",
+                "state/build.rs",
+                "state/iii.worker.yaml",
+                "state/rust-toolchain",
+                "state/src/main.rs",
+                "state/tests/it.rs",
+                "state/ui/package.json",
+            ]
+        );
+        // The config of the host's cargo home is not the build's.
+        let files = closure(&tree, "state", Some(&tree.path(".cargo")));
+        assert!(
+            !files.contains(&".cargo/config.toml".to_string()),
+            "{files:?}"
+        );
+        assert!(
+            files.contains(&"rust-toolchain.toml".to_string()),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn the_build_closure_has_the_library_and_the_path_modules() {
+        let tree = with_library();
+        tree.write(
+            "workers/notes/Cargo.toml",
+            "[package]\nname = \"notes\"\n[dependencies]\n\
+             worker-clients = { path = \"../../worker-clients/rust\" }\n",
+        )
+        .write("workers/notes/src/main.rs", "mod configuration;\nfn main() {}\n")
+        .write(
+            "workers/notes/src/configuration.rs",
+            "#[path = \"../../../crates/config-client/src/initialization.rs\"]\nmod initialization;\n",
+        )
+        .write("crates/config-client/Cargo.toml", "[package]\nname = \"cc\"\n")
+        .write(
+            "crates/config-client/src/initialization.rs",
+            "pub fn ensure() {}\n",
+        );
+        assert_eq!(
+            closure(&tree, "workers/notes", None),
+            [
+                // One file of the crate: the module, not the crate.
+                "crates/config-client/src/initialization.rs",
+                "worker-clients/rust/Cargo.toml",
+                "worker-clients/rust/src/lib.rs",
+                "workers/notes/Cargo.toml",
+                "workers/notes/src/configuration.rs",
+                "workers/notes/src/main.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_build_closure_of_a_workspace_member_has_the_whole_workspace() {
+        let tree = Tree::new();
+        tree.write(
+            "ws/Cargo.toml",
+            "[workspace]\nmembers = [\"w\", \"other\"]\n\
+             [workspace.package]\nversion = \"1.0.0\"\n",
+        )
+        .write("ws/Cargo.lock", "lock")
+        .write(
+            "ws/w/Cargo.toml",
+            "[package]\nname = \"w\"\nversion.workspace = true\n\
+             [dependencies]\ndep = { path = \"../../dep\" }\n",
+        )
+        .write("ws/w/src/main.rs", "fn main() {}\n")
+        .write("ws/other/Cargo.toml", "[package]\nname = \"other\"\n")
+        .write("ws/other/src/lib.rs", "pub fn o() {}\n")
+        // A path dependency that inherits from its own workspace.
+        .write(
+            "dep/Cargo.toml",
+            "[package]\nname = \"dep\"\nversion.workspace = true\n",
+        )
+        .write("dep/src/lib.rs", "pub fn d() {}\n")
+        .write("Cargo.toml", "[workspace]\nmembers = [\"dep\"]\n")
+        .write("README.md", "");
+        assert_eq!(
+            closure(&tree, "ws/w", None),
+            [
+                "Cargo.toml",
+                "dep/Cargo.toml",
+                "dep/src/lib.rs",
+                "ws/Cargo.lock",
+                "ws/Cargo.toml",
+                "ws/other/Cargo.toml",
+                "ws/other/src/lib.rs",
+                "ws/w/Cargo.toml",
+                "ws/w/src/main.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_build_closure_has_the_path_dependencies_of_each_member() {
+        let tree = Tree::new();
+        tree.write(
+            "ws/Cargo.toml",
+            "[workspace]\nmembers = [\"w\", \"other\", \"tools/*\", \"../far\"]\n\
+             exclude = [\"tools/old\"]\n",
+        )
+        .write("ws/w/Cargo.toml", "[package]\nname = \"w\"\n")
+        .write("ws/w/src/main.rs", "fn main() {}\n")
+        .write(
+            "ws/other/Cargo.toml",
+            "[package]\nname = \"other\"\n[dev-dependencies]\next = { path = \"../../ext\" }\n",
+        )
+        .write(
+            "ws/tools/gen/Cargo.toml",
+            "[package]\nname = \"gen\"\n[dependencies]\nkit = { path = \"../../../kit\" }\n",
+        )
+        .write(
+            "ws/tools/old/Cargo.toml",
+            "[package]\nname = \"old\"\n[dependencies]\ngone = { path = \"../../../gone\" }\n",
+        )
+        .write("ws/tools/notes.txt", "")
+        .write(
+            "far/Cargo.toml",
+            "[package]\nname = \"far\"\nworkspace = \"../ws\"\n",
+        )
+        .write("far/src/lib.rs", "")
+        .write("ext/Cargo.toml", "[package]\nname = \"ext\"\n")
+        .write("ext/src/lib.rs", "")
+        .write("kit/Cargo.toml", "[package]\nname = \"kit\"\n")
+        .write("unused/Cargo.toml", "[package]\nname = \"unused\"\n");
+        let files = closure(&tree, "ws/w", None);
+        for file in [
+            "ext/Cargo.toml",
+            "ext/src/lib.rs",
+            "kit/Cargo.toml",
+            "far/Cargo.toml",
+            "far/src/lib.rs",
+            "ws/tools/old/Cargo.toml",
+        ] {
+            assert!(files.contains(&file.to_string()), "{file}: {files:?}");
+        }
+        assert!(
+            !files.iter().any(|file| file.starts_with("unused")),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn a_member_pattern_matches_with_star_and_question_mark() {
+        assert!(wildcard("*", "gen"));
+        assert!(wildcard("tool?", "tools"));
+        assert!(wildcard("*-x*", "a-xb"));
+        assert!(wildcard("a*b*c", "aXbYbc"));
+        assert!(!wildcard("a*", "ba"));
+        assert!(!wildcard("tool?", "tool"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_build_closure_keeps_the_links_and_the_absolute_paths_of_the_host() {
+        let tree = Tree::new();
+        let abs = tree.path("abs/lib");
+        tree.write(
+            "w/Cargo.toml",
+            &format!(
+                "[package]\nname = \"w\"\n[dependencies]\n\
+                 alias = {{ path = \"../alias\" }}\nabs = {{ path = \"{}\" }}\n",
+                abs.display()
+            ),
+        )
+        .write("w/src/main.rs", "fn main() {}\n")
+        .write("real/lib/Cargo.toml", "[package]\nname = \"alias\"\n")
+        .write("real/lib/src/lib.rs", "")
+        .write(
+            "abs/Cargo.toml",
+            "[workspace]\n[workspace.package]\nversion = \"1.0.0\"\n",
+        )
+        // An absolute crate with a relative path dependency.
+        .write(
+            "abs/lib/Cargo.toml",
+            "[package]\nname = \"abs\"\nversion.workspace = true\n\
+             [dependencies]\nchild = { path = \"../child\" }\n",
+        )
+        .write("abs/lib/src/lib.rs", "")
+        .write("abs/child/Cargo.toml", "[package]\nname = \"child\"\n")
+        .write("abs/child/src/lib.rs", "");
+        std::os::unix::fs::symlink("real/lib", tree.path("alias")).expect("link");
+        let built = build_closure(&tree.path("w"), None).expect("closure");
+        for file in [
+            "real/lib/src/lib.rs",
+            "abs/lib/src/lib.rs",
+            "abs/child/src/lib.rs",
+            "abs/Cargo.toml",
+        ] {
+            assert!(built.files.contains(&tree.path(file)), "{file}");
+        }
+        // The files are at their own paths: only the link of the host, as it is.
+        assert_eq!(
+            built.links,
+            [Symlink {
+                path: tree.path("alias"),
+                target: PathBuf::from("real/lib"),
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_build_closure_reads_a_member_from_where_the_root_names_it() {
+        let tree = Tree::new();
+        let absolute = tree.path("absm");
+        tree.write(
+            "ws/Cargo.toml",
+            &format!(
+                "[workspace]\nmembers = [\"w\", \"alias\", \"{}\"]\n\
+                 [workspace.package]\nversion = \"1.0.0\"\n\
+                 [workspace.dependencies]\next = {{ path = \"../ext\" }}\n",
+                absolute.display()
+            ),
+        )
+        .write("ws/w/Cargo.toml", "[package]\nname = \"w\"\n")
+        .write("ws/w/src/main.rs", "fn main() {}\n")
+        // Through `ws/alias`: its workspace is `ws`, which gives it `ext`.
+        .write(
+            "outside/m/Cargo.toml",
+            "[package]\nname = \"m\"\n[dependencies]\next = { workspace = true }\n",
+        )
+        .write("outside/m/src/lib.rs", "")
+        .write("ext/Cargo.toml", "[package]\nname = \"ext\"\n")
+        .write("ext/src/lib.rs", "")
+        // An absolute member with an absolute `package.workspace`.
+        .write(
+            "absm/Cargo.toml",
+            &format!(
+                "[package]\nname = \"absm\"\nworkspace = \"{}\"\nversion.workspace = true\n",
+                tree.path("ws").display()
+            ),
+        )
+        .write("absm/src/lib.rs", "");
+        std::os::unix::fs::symlink("../outside/m", tree.path("ws/alias")).expect("link");
+        let built = build_closure(&tree.path("ws/w"), None).expect("closure");
+        for file in [
+            "ws/Cargo.toml",
+            "outside/m/src/lib.rs",
+            "ext/src/lib.rs",
+            "absm/Cargo.toml",
+            "absm/src/lib.rs",
+        ] {
+            assert!(built.files.contains(&tree.path(file)), "{file}");
+        }
+        assert_eq!(
+            built.links,
+            [Symlink {
+                path: tree.path("ws/alias"),
+                target: PathBuf::from("../outside/m"),
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_is_a_file_in_its_canonical_folder() {
+        let tree = Tree::new();
+        tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("w/src/main.rs", "fn main() {}\n")
+            .write("shared/notes.md", "x");
+        std::os::unix::fs::symlink(tree.path("shared/notes.md"), tree.path("w/notes.md"))
+            .expect("link");
+        std::os::unix::fs::symlink("w", tree.path("view")).expect("link");
+        let mut links = BTreeSet::new();
+        assert_eq!(
+            follow(&tree.path("view/src"), &mut links).expect("follow"),
+            tree.path("w/src")
+        );
+        assert_eq!(links.len(), 1);
+        let built = build_closure(&tree.path("w"), None).expect("closure");
+        assert!(built.files.contains(&tree.path("w/notes.md")));
+        assert!(built.links.is_empty(), "{:?}", built.links);
+    }
+
+    #[test]
+    fn the_build_closure_has_the_dev_dependencies_of_a_path_dependency_in_the_root() {
+        let tree = Tree::new();
+        let dev = |name: &str, path: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\n[dev-dependencies]\n{name}-dev = {{ path = \"{path}\" }}\n"
+            )
+        };
+        tree.write(
+            "ws/Cargo.toml",
+            "[workspace]\nmembers = [\"w\"]\nexclude = [\"out\"]\n",
+        )
+        .write(
+            "ws/w/Cargo.toml",
+            "[package]\nname = \"w\"\n[dependencies]\ninner = { path = \"../inner\" }\n\
+             kept = { path = \"../out\" }\nouter = { path = \"../../outer\" }\n",
+        )
+        .write("ws/w/src/main.rs", "fn main() {}\n")
+        // In the root: a member, whose dev-dependencies cargo resolves.
+        .write("ws/inner/Cargo.toml", &dev("inner", "../../tool"))
+        .write("tool/Cargo.toml", "[package]\nname = \"inner-dev\"\n")
+        // Excluded, or out of the root: cargo does not read them.
+        .write("ws/out/Cargo.toml", &dev("kept", "../../skip1"))
+        .write("skip1/Cargo.toml", "[package]\nname = \"kept-dev\"\n")
+        .write("outer/Cargo.toml", &dev("outer", "../skip2"))
+        .write("skip2/Cargo.toml", "[package]\nname = \"outer-dev\"\n");
+        let files = closure(&tree, "ws/w", None);
+        assert!(files.contains(&"tool/Cargo.toml".to_string()), "{files:?}");
+        assert!(
+            !files.iter().any(|file| file.starts_with("skip")),
+            "{files:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_build_closure_follows_a_link_to_a_target_folder_only() {
+        let tree = Tree::new();
+        tree.write(
+            "w/Cargo.toml",
+            "[package]\nname = \"w\"\n[[bin]]\nname = \"tool\"\npath = \"tools/main.rs\"\n",
+        )
+        .write("shared-src/main.rs", "mod util;\nfn main() {}\n")
+        .write("shared-src/util.rs", "")
+        .write("shared-src/data.txt", "x")
+        .write("shared-tools/main.rs", "fn main() {}\n")
+        .write("datasets/big.bin", &"0".repeat(1 << 16));
+        std::os::unix::fs::symlink("../shared-src", tree.path("w/src")).expect("link");
+        std::os::unix::fs::symlink("../shared-tools", tree.path("w/tools")).expect("link");
+        // Not on the way to a target: left out.
+        std::os::unix::fs::symlink("../datasets", tree.path("w/data")).expect("link");
+        std::os::unix::fs::symlink("..", tree.path("w/up")).expect("link");
+        std::os::unix::fs::symlink(tree.path("shared-src"), tree.path("w/again")).expect("link");
+        let built = build_closure(&tree.path("w"), None).expect("closure");
+        for file in [
+            "shared-src/main.rs",
+            "shared-src/util.rs",
+            "shared-src/data.txt",
+            "shared-tools/main.rs",
+        ] {
+            assert!(built.files.contains(&tree.path(file)), "{file}");
+        }
+        assert!(
+            !built
+                .files
+                .iter()
+                .any(|file| file.starts_with(tree.path("datasets"))),
+            "{:?}",
+            built.files
+        );
+        assert_eq!(
+            built.links,
+            [
+                Symlink {
+                    path: tree.path("w/src"),
+                    target: PathBuf::from("../shared-src"),
+                },
+                Symlink {
+                    path: tree.path("w/tools"),
+                    target: PathBuf::from("../shared-tools"),
+                },
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_build_closure_follows_a_target_link_of_a_member_in_the_root() {
+        let tree = Tree::new();
+        tree.write(
+            "ws/Cargo.toml",
+            "[workspace]\nmembers = [\"w\", \"other\"]\n",
+        )
+        .write("ws/w/Cargo.toml", "[package]\nname = \"w\"\n")
+        .write("ws/w/src/main.rs", "fn main() {}\n")
+        .write("ws/other/Cargo.toml", "[package]\nname = \"other\"\n")
+        .write("shared/lib.rs", "");
+        std::os::unix::fs::symlink("../../shared", tree.path("ws/other/src")).expect("link");
+        let built = build_closure(&tree.path("ws/w"), None).expect("closure");
+        assert!(built.files.contains(&tree.path("shared/lib.rs")));
+        assert_eq!(
+            built.links,
+            [Symlink {
+                path: tree.path("ws/other/src"),
+                target: PathBuf::from("../../shared"),
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_build_closure_follows_a_link_to_a_module_folder() {
+        let tree = Tree::new();
+        tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("w/src/main.rs", "mod util;\nfn main() {}\n")
+            .write(
+                "ext-util/mod.rs",
+                "mod helper;\nconst DATA: &str = include_str!(\"data.txt\");\n",
+            )
+            .write("ext-util/helper.rs", "")
+            .write("ext-util/data.txt", "x")
+            .write("junk/big.bin", "x");
+        std::os::unix::fs::symlink("../../ext-util", tree.path("w/src/util")).expect("link");
+        // No `mod` reads it: left out.
+        std::os::unix::fs::symlink("../../junk", tree.path("w/src/junk")).expect("link");
+        let built = build_closure(&tree.path("w"), None).expect("closure");
+        for file in ["ext-util/mod.rs", "ext-util/helper.rs", "ext-util/data.txt"] {
+            assert!(built.files.contains(&tree.path(file)), "{file}");
+        }
+        assert!(!built.files.contains(&tree.path("junk/big.bin")));
+        assert_eq!(
+            built.links,
+            [Symlink {
+                path: tree.path("w/src/util"),
+                target: PathBuf::from("../../ext-util"),
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_build_closure_has_the_links_on_the_way_to_a_path_module() {
+        let tree = Tree::new();
+        tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write(
+                "w/src/main.rs",
+                "#[path = \"../../alias/x.rs\"]\nmod x;\nfn main() {}\n",
+            )
+            .write("real/x.rs", "");
+        std::os::unix::fs::symlink("real", tree.path("alias")).expect("link");
+        let built = build_closure(&tree.path("w"), None).expect("closure");
+        assert!(built.files.contains(&tree.path("real/x.rs")));
+        assert_eq!(
+            built.links,
+            [Symlink {
+                path: tree.path("alias"),
+                target: PathBuf::from("real"),
+            }]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_build_closure_refuses_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let tree = Tree::new();
+        tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("w/src/main.rs", "fn main() {}\n");
+        let name = std::ffi::OsStr::from_bytes(b"data\xff");
+        fs::write(tree.path("w/src").join(name), "").expect("a file");
+        let error = build_closure(&tree.path("w"), None).expect_err("not UTF-8");
+        assert_eq!(error.code(), "FX_BAD_REQUEST");
+        assert!(error.to_string().contains("not UTF-8"), "{error}");
+    }
+
+    #[test]
+    fn the_build_closure_leaves_out_the_config_of_a_cargo_home_in_the_workspace() {
+        let tree = Tree::new();
+        tree.write("ws/Cargo.toml", "[workspace]\nmembers = [\"w\"]\n")
+            .write("ws/.cargo/config.toml", "[build]\n")
+            .write("ws/w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("ws/w/src/main.rs", "fn main() {}\n");
+        let files = closure(&tree, "ws/w", Some(&tree.path("ws/.cargo")));
+        assert!(
+            !files.contains(&"ws/.cargo/config.toml".to_string()),
+            "{files:?}"
+        );
+        let files = closure(&tree, "ws/w", Some(&tree.path("home/.cargo")));
+        assert!(
+            files.contains(&"ws/.cargo/config.toml".to_string()),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn the_build_closure_names_a_path_dependency_that_is_gone() {
+        let tree = Tree::new();
+        tree.write(
+            "w/Cargo.toml",
+            "[package]\nname = \"w\"\n[dev-dependencies]\ngone = { path = \"../gone\" }\n",
+        )
+        .write("w/src/main.rs", "fn main() {}\n");
+        let error = build_closure(&tree.path("w"), None).expect_err("gone");
+        assert_eq!(error.code(), "FX_BAD_REQUEST");
+        assert!(
+            error.to_string().contains("the path dependency `gone`"),
+            "{error}"
         );
     }
 }

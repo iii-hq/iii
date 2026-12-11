@@ -9,8 +9,10 @@
 //!
 //! ```text
 //! read      the target, its run, its cases; the packages; the scan, the plan
-//! build     each path:// worker, the target with its coverage
-//! stack     the engine with iii-calls-record, the adapter, the mocks
+//! stack     the engine with iii-calls-record, the adapter (with the image of
+//!           each Rust worker)
+//! build     each path:// worker, the target with its coverage: Rust in the
+//!           builder VM, the others on the host at the same time; the mocks
 //! VMs       create each; upload (and worker-clients/ at /worker-clients), then
 //!           install, all at once (network open)
 //! start     one at a time, in the order of the run (network observed);
@@ -19,7 +21,7 @@
 //! cleanup   stop the VMs, the adapter, the engine (always: the stack's guard)
 //! ```
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,7 +29,8 @@ use iii_sandbox_contract::NetworkMode;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
-use super::build::{self, Host, ProjectLibrary};
+use super::build::{self, Built, Host, Kind, ProjectLibrary, Request};
+use super::builder::{self, Job};
 use super::clients::{self, Alias, Library};
 use super::error::FxError;
 use super::json::{Json, py_str};
@@ -41,7 +44,7 @@ use super::stack::{
     set_mocks,
 };
 use super::target::{self, BINARY_IMAGE, Member, Run, Target};
-use super::vm::{Measure, STATE, Vm, archive};
+use super::vm::{Measure, STATE, Size, Vm, archive};
 use crate::spawn::INTERFACE_ENV;
 use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
 
@@ -197,7 +200,7 @@ async fn check_in(
 
     progress.phase("reading the source").await;
     target.read_library(compose.as_ref());
-    let mut aliases = aliases(&target, &binaries)?;
+    let aliases = aliases(&target, &binaries)?;
     let interfaces = target.interfaces(&folders)?;
     let (files, unread) = target.files(&folders);
     let (target, plan) = tokio::task::spawn_blocking(move || {
@@ -210,48 +213,35 @@ async fn check_in(
     .await
     .map_err(|error| FxError::bad(format!("the scan stopped: {error}")))??;
 
-    progress.phase("building the workers").await;
-    let mut workers = Vec::new();
-    let mut coverage = None;
+    // Which worker builds where: a Rust worker in the builder VM of its image.
+    let library = target.library.as_ref().map(|library| ProjectLibrary {
+        project: library.base.clone(),
+        folder: library.folder.clone(),
+    });
+    let mut on_host = Vec::new();
+    let mut jobs = Vec::new();
     for member in &target.members {
-        let is_target = member.name == target.name;
-        let worker = match binaries.get(&member.name) {
-            Some(binary) => Worker::package(member, binary),
-            None => {
-                progress.working(&member.name, "building").await;
-                let library = target.library.as_ref().map(|library| ProjectLibrary {
-                    project: library.base.clone(),
-                    folder: library.folder.clone(),
-                });
-                let built = build_member(host, member, is_target, library, scratch.dir()).await;
-                let built = match built {
-                    Ok(built) => built,
-                    Err(error) => {
-                        progress.failed(&member.name, "the build failed").await;
-                        return Err(error);
-                    }
-                };
-                progress.done(&member.name, "built").await;
-                if is_target {
-                    coverage = built.coverage.clone();
-                }
-                let alias = aliases.remove(&member.name);
-                Worker::built(member, &built, target.library.as_ref(), alias)
-            }
-        };
-        workers.push(worker);
+        if binaries.contains_key(&member.name) {
+            continue;
+        }
+        let mut request = member_request(member, member.name == target.name)?;
+        request.library = library.clone();
+        let rust =
+            build::plan(host, &request, scratch.dir()).is_ok_and(|plan| plan.kind == Kind::Rust);
+        if rust {
+            let (job_host, dir) = (host, scratch.dir().to_path_buf());
+            let job = tokio::task::spawn_blocking(move || Job::new(job_host, request, &dir))
+                .await
+                .map_err(|error| FxError::bad(format!("the build files stopped: {error}")))??;
+            jobs.push(job);
+        } else {
+            on_host.push(request);
+        }
     }
-
-    let mocks = Mocks::start(target.cases.destinations.clone())
-        .await
-        .map_err(|error| FxError::EngineFailed {
-            message: format!("the listeners of the mocks: {error}"),
-            log: None,
-        })?;
-    let measure = match &coverage {
-        Some(coverage) => Some(Measure::new(coverage, &scratch.dir().join("coverage")).await?),
-        None => None,
-    };
+    let images: BTreeMap<String, String> = builder::images(&jobs)
+        .iter()
+        .map(|image| (image.key(), image.reference()))
+        .collect();
 
     progress.phase("starting the engine of the check").await;
     let mut options = match &settings.iii {
@@ -261,12 +251,25 @@ async fn check_in(
     options.temp_root = scratch.dir().to_path_buf();
     let mut stack = Stack::start(&options).await?;
     progress.phase("starting the sandbox").await;
-    if let Err(error) = start_sandbox(&mut stack, &cache).await {
-        save_logs(&stack, &[], &scratch.logs()).await;
-        let error = noted(error, &scratch.logs());
-        stack.close().await;
-        return Err(error);
-    }
+    let ready = match start_sandbox(&mut stack, &cache, images).await {
+        Ok(()) => {
+            let built = build_all(&stack, host, &on_host, &jobs, scratch.dir(), progress).await;
+            match built {
+                Ok(built) => ready(&target, &binaries, built, aliases, scratch.dir()).await,
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    };
+    let (workers, measure, mocks) = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            save_logs(&stack, &[], &scratch.logs()).await;
+            let error = noted(error, &scratch.logs());
+            stack.close().await;
+            return Err(error);
+        }
+    };
     let mut live = Live::new(stack, &target, workers, measure, mocks, progress.clone());
     let result = match run::check(&plan, &mut live).await {
         Ok(checked) => Ok(checked),
@@ -280,14 +283,100 @@ async fn check_in(
     result
 }
 
-/// The adapter of the check, with the images of its VMs.
-async fn start_sandbox(stack: &mut Stack, cache: &Path) -> Result<(), FxError> {
+/// The adapter of the check, with the images of its VMs: the presets, and
+/// `custom_images`, the image of each Rust builder.
+async fn start_sandbox(
+    stack: &mut Stack,
+    cache: &Path,
+    custom_images: BTreeMap<String, String>,
+) -> Result<(), FxError> {
     let mut sandbox = Sandbox::new(stack::adapter_binary(cache).await?);
     sandbox.home = std::env::var_os(SANDBOX_HOME_ENV)
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
     sandbox.images = IMAGES.iter().map(|image| image.to_string()).collect();
+    sandbox.custom_images = custom_images;
     stack.start_sandbox(&sandbox).await.map(drop)
+}
+
+/// What each path:// worker of the run built, by its name.
+type BuiltWorkers = HashMap<String, Built>;
+
+/// The builds of a check: the Rust workers in the builder VM, and the others
+/// on the host at the same time.
+async fn build_all(
+    stack: &Stack,
+    host: Host,
+    on_host: &[Request],
+    jobs: &[Job],
+    temp: &Path,
+    progress: &Progress,
+) -> Result<BuiltWorkers, FxError> {
+    progress.phase("building the workers").await;
+    let host_builds = async {
+        let mut out = Vec::new();
+        for request in on_host {
+            progress.working(&request.name, "building").await;
+            match build::build(host, request, temp).await {
+                Ok(built) => {
+                    progress.done(&request.name, "built").await;
+                    out.push((request.name.clone(), built));
+                }
+                Err(error) => {
+                    progress.failed(&request.name, "the build failed").await;
+                    return Err(FxError::from(error));
+                }
+            }
+        }
+        Ok(out)
+    };
+    let rust_builds = builder::build_rust(stack, host, jobs, temp, progress);
+    let (host_built, rust_built) = tokio::try_join!(host_builds, rust_builds)?;
+    let names = jobs.iter().map(|job| job.request.name.clone());
+    Ok(host_built
+        .into_iter()
+        .chain(names.zip(rust_built))
+        .collect())
+}
+
+/// The workers of the run in their order, the coverage of the target, and the
+/// listeners of the mocks.
+async fn ready(
+    target: &Target,
+    binaries: &HashMap<String, PathBuf>,
+    mut built: BuiltWorkers,
+    mut aliases: HashMap<String, Alias>,
+    temp: &Path,
+) -> Result<(Vec<Worker>, Option<Measure>, Mocks), FxError> {
+    let mut workers = Vec::new();
+    let mut coverage = None;
+    for member in &target.members {
+        let worker = match binaries.get(&member.name) {
+            Some(binary) => Worker::package(member, binary),
+            None => {
+                let built = built
+                    .remove(&member.name)
+                    .ok_or_else(|| FxError::bad(format!("`{}` has no build.", member.name)))?;
+                if member.name == target.name {
+                    coverage = built.coverage.clone();
+                }
+                let alias = aliases.remove(&member.name);
+                Worker::built(member, &built, target.library.as_ref(), alias)
+            }
+        };
+        workers.push(worker);
+    }
+    let mocks = Mocks::start(target.cases.destinations.clone())
+        .await
+        .map_err(|error| FxError::EngineFailed {
+            message: format!("the listeners of the mocks: {error}"),
+            log: None,
+        })?;
+    let measure = match &coverage {
+        Some(coverage) => Some(Measure::new(coverage, &temp.join("coverage")).await?),
+        None => None,
+    };
+    Ok((workers, measure, mocks))
 }
 
 /// The end of each worker's log, and the logs of the engine and of the
@@ -312,22 +401,13 @@ async fn save_logs(stack: &Stack, vms: &[Vm], logs: &Path) {
     let _ = std::fs::copy(stack.adapter_log(), logs.join("adapter.log"));
 }
 
-/// What the build of a path:// worker gives. `library`: the library of the
-/// project, when it is there.
-async fn build_member(
-    host: Host,
-    member: &Member,
-    is_target: bool,
-    library: Option<ProjectLibrary>,
-    temp: &Path,
-) -> Result<build::Built, FxError> {
+/// The build of a path:// worker: the target with its coverage.
+fn member_request(member: &Member, is_target: bool) -> Result<Request, FxError> {
     let folder = member
         .folder
         .clone()
         .ok_or_else(|| FxError::bad(format!("`{}` has no folder.", member.name)))?;
-    let mut request = build_request(&member.name, folder, is_target)?;
-    request.library = library;
-    Ok(build::build(host, &request, temp).await?)
+    build_request(&member.name, folder, is_target)
 }
 
 /// The build of the worker in `folder`, as its `iii.worker.yaml` says: with
@@ -381,7 +461,7 @@ fn aliases(
 /// A worker of the run, ready for its VM.
 struct Worker {
     name: String,
-    image: &'static str,
+    image: String,
     /// Each file and its name in `/work`.
     files: Vec<(PathBuf, String)>,
     /// Where its VM has the library (see [`clients::guest_place`]).
@@ -401,7 +481,7 @@ impl Worker {
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         Worker {
             name: member.name.clone(),
-            image: BINARY_IMAGE,
+            image: BINARY_IMAGE.to_string(),
             files: vec![(binary.to_path_buf(), name.clone())],
             library: WORKER_CLIENTS_GUEST_PATH.to_string(),
             alias: None,
@@ -416,7 +496,7 @@ impl Worker {
     /// compose folder) is not its own: the VM gets it with the library.
     fn built(
         member: &Member,
-        built: &build::Built,
+        built: &Built,
         library: Option<&Library>,
         alias: Option<Alias>,
     ) -> Worker {
@@ -442,9 +522,14 @@ impl Worker {
             (Some(library), Some(folder)) => clients::guest_place(library, folder),
             _ => WORKER_CLIENTS_GUEST_PATH.to_string(),
         };
+        // A Rust worker runs in the image of its build.
+        let image = built
+            .image
+            .clone()
+            .unwrap_or_else(|| member.run.image().to_string());
         Worker {
             name: member.name.clone(),
-            image: member.run.image(),
+            image,
             files,
             library,
             alias,
@@ -561,8 +646,8 @@ impl Live {
         progress.phase("starting the VMs").await;
         for worker in &self.workers {
             progress.working(&worker.name, "starting its VM").await;
-            let vm = Vm::create(stack, &worker.name, worker.image).await?;
-            vm.check_tools(stack, worker.image).await?;
+            let vm = Vm::create(stack, &worker.name, &worker.image, Size::WORKER).await?;
+            vm.check_tools(stack, &worker.image).await?;
             self.vms.push(vm);
         }
 
@@ -1123,6 +1208,7 @@ mod tests {
                     binary: None,
                     coverage: None,
                     log: root.join("build.log"),
+                    image: None,
                 };
                 assert!(checked.library.is_some(), "the library of the project");
                 let alias = aliases(&checked, &HashMap::new())
@@ -1241,6 +1327,7 @@ mod tests {
                 binary: None,
                 coverage: None,
                 log: root.join("build.log"),
+                image: None,
             };
             Worker::built(member, &built, None, None)
         };

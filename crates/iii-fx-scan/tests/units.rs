@@ -1230,6 +1230,80 @@ fn rust_path_modules() {
     );
 }
 
+/// For a build: each module with the path that rustc opens, through the links
+/// of the host, and the crate root behind a link to a folder. The interface
+/// keeps the canonical list.
+#[cfg(unix)]
+#[test]
+fn rust_path_modules_for_a_build_keep_the_declared_paths() {
+    let root = worker(
+        "path-modules-declared",
+        &[
+            ("w/Cargo.toml", "[package]\nname = \"w\"\n"),
+            (
+                "shared-src/main.rs",
+                "mod util;\n#[path = \"../alias/x.rs\"]\nmod x;\nfn main() {}\n",
+            ),
+            ("shared-src/util.rs", ""),
+            ("real/x.rs", ""),
+        ],
+    );
+    let root = fs::canonicalize(&root).expect("canonical");
+    std::os::unix::fs::symlink("../shared-src", root.join("w/src")).expect("a link");
+    std::os::unix::fs::symlink("real", root.join("alias")).expect("a link");
+    let found = iii_fx_scan::path_modules_declared(&root.join("w"), &[]).expect("the modules");
+    let src = root.join("w/src");
+    assert_eq!(
+        found,
+        [
+            (src.join("../alias/x.rs"), root.join("real/x.rs")),
+            (src.join("main.rs"), root.join("shared-src/main.rs")),
+            (src.join("util.rs"), root.join("shared-src/util.rs")),
+        ]
+    );
+    // The interface does not follow the link to the folder.
+    assert!(
+        iii_fx_scan::path_modules(&root.join("w"), &[])
+            .expect("the path modules")
+            .is_empty()
+    );
+}
+
+/// For a build, a `mod x;` whose folder is a link (`src/util -> ../ext-util`)
+/// is read through it; a link that no `mod` names is not. The interface keeps
+/// its list.
+#[cfg(unix)]
+#[test]
+fn rust_mod_files_for_a_build_go_through_a_link_to_a_folder() {
+    let root = worker(
+        "path-modules-mod-link",
+        &[
+            ("w/Cargo.toml", "[package]\nname = \"w\"\n"),
+            ("w/src/main.rs", "mod util;\nfn main() {}\n"),
+            ("ext-util/mod.rs", "mod helper;\n"),
+            ("ext-util/helper.rs", ""),
+            ("junk/x.rs", ""),
+        ],
+    );
+    let root = fs::canonicalize(&root).expect("canonical");
+    std::os::unix::fs::symlink("../../ext-util", root.join("w/src/util")).expect("a link");
+    std::os::unix::fs::symlink("../../junk", root.join("w/src/junk")).expect("a link");
+    let found = iii_fx_scan::path_modules_declared(&root.join("w"), &[]).expect("the modules");
+    let util = root.join("w/src/util");
+    assert_eq!(
+        found,
+        [
+            (util.join("helper.rs"), root.join("ext-util/helper.rs")),
+            (util.join("mod.rs"), root.join("ext-util/mod.rs")),
+        ]
+    );
+    assert!(
+        iii_fx_scan::path_modules(&root.join("w"), &[])
+            .expect("the path modules")
+            .is_empty()
+    );
+}
+
 /// The paths that rustc reads (its dep-info gives the same files): a
 /// `main.rs` that is a module and not a crate root keeps its inline modules in
 /// `main/`; a raw or escaped string; a `mod` in a function body, from the

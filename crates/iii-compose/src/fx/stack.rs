@@ -24,7 +24,7 @@
 //! engine and removes the directory. When the engine does not start, the
 //! directory stays, for its log.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -120,6 +120,9 @@ pub struct Sandbox {
     pub home: Option<PathBuf>,
     /// The images a VM may boot.
     pub images: Vec<String>,
+    /// More images: the key that a VM boots, and its OCI reference (the
+    /// adapter's `custom_images`). Each key may boot too.
+    pub custom_images: BTreeMap<String, String>,
 }
 
 impl Sandbox {
@@ -128,7 +131,26 @@ impl Sandbox {
             binary: binary.into(),
             home: None,
             images: IMAGES.iter().map(|image| image.to_string()).collect(),
+            custom_images: BTreeMap::new(),
         }
+    }
+
+    /// The configuration of the adapter.
+    pub fn configuration(&self) -> Value {
+        let mut images: Vec<&String> = self
+            .images
+            .iter()
+            .chain(self.custom_images.keys())
+            .collect();
+        images.sort();
+        images.dedup();
+        json!({
+            "auto_install": true,
+            "image_allowlist": images,
+            "custom_images": self.custom_images,
+            "default_idle_timeout_secs": 1800,
+            "max_exec_timeout_ms": 300000,
+        })
     }
 }
 
@@ -373,9 +395,6 @@ impl Stack {
                 "the adapter of the check is already started".into(),
             ));
         }
-        let mut images = sandbox.images.clone();
-        images.sort();
-        images.dedup();
         self.call(
             "configuration::register",
             json!({
@@ -383,12 +402,7 @@ impl Stack {
                 "name": ADAPTER,
                 "description": "adapter configuration of fx::check",
                 "schema": { "type": "object" },
-                "initial_value": {
-                    "auto_install": true,
-                    "image_allowlist": images,
-                    "default_idle_timeout_secs": 1800,
-                    "max_exec_timeout_ms": 300000,
-                },
+                "initial_value": sandbox.configuration(),
             }),
             SHORT,
         )
@@ -1474,6 +1488,35 @@ mod tests {
             "the sandbox adapter sandbox-libkrun 0.5.1 (contract 1.4) does not announce \
              `network.policy`. fx::check needs sandbox-libkrun 0.5.2 or later; set \
              III_FX_SANDBOX_ADAPTER to such a build."
+        );
+    }
+
+    #[test]
+    fn the_adapter_may_boot_each_custom_image() {
+        let mut sandbox = Sandbox::new("/bin/adapter");
+        assert_eq!(
+            sandbox.configuration(),
+            json!({
+                "auto_install": true,
+                "image_allowlist": ["node", "python"],
+                "custom_images": {},
+                "default_idle_timeout_secs": 1800,
+                "max_exec_timeout_ms": 300000,
+            })
+        );
+        sandbox.custom_images.insert(
+            "rust-1.97.1".into(),
+            "docker.io/library/rust:1.97.1-slim-bookworm".into(),
+        );
+        sandbox.images.push("node".into());
+        let configuration = sandbox.configuration();
+        assert_eq!(
+            configuration["image_allowlist"],
+            json!(["node", "python", "rust-1.97.1"])
+        );
+        assert_eq!(
+            configuration["custom_images"],
+            json!({ "rust-1.97.1": "docker.io/library/rust:1.97.1-slim-bookworm" })
         );
     }
 

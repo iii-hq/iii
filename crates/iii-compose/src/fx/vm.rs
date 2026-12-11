@@ -8,7 +8,7 @@
 //! ephemeral `sandbox::*` calls of the stack's adapter.
 //!
 //! ```text
-//! create    sandbox::create {image, network: true, memory_mb}, 3 tries
+//! create    sandbox::create {image, network: true, memory_mb, cpus}, 3 tries
 //! upload    one tar.gz (sandbox::fs::write, a stream), then tar -xzf in /work;
 //!           the library worker-clients the same way, read-only, at its place from
 //!           the worker folder: /worker-clients, or /work/worker-clients at the compose folder
@@ -51,6 +51,22 @@ pub const WORK: &str = "/work";
 
 /// The guest RAM cap: the root is a tmpfs, so uploads and installs use it.
 pub const MEMORY_MB: u32 = 2048;
+
+/// The vCPUs and the memory of a VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    /// None: the adapter's default.
+    pub cpus: Option<u32>,
+    pub memory_mb: u32,
+}
+
+impl Size {
+    /// The VM of a worker of the run.
+    pub const WORKER: Size = Size {
+        cpus: None,
+        memory_mb: MEMORY_MB,
+    };
+}
 const CREATE_TRIES: u32 = 3;
 /// The first create pulls the image.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -158,12 +174,15 @@ fn sandbox_error(what: String) -> FxError {
 
 impl Vm {
     /// A VM with a network, for `name`. The stack stops it on its cleanup.
-    pub async fn create(stack: &Stack, name: &str, image: &str) -> Result<Vm, FxError> {
-        let request = json!({
+    pub async fn create(stack: &Stack, name: &str, image: &str, size: Size) -> Result<Vm, FxError> {
+        let mut request = json!({
             "image": image,
             "network": true,
-            "memory_mb": MEMORY_MB,
+            "memory_mb": size.memory_mb,
         });
+        if let Some(cpus) = size.cpus {
+            request["cpus"] = json!(cpus);
+        }
         let mut last = String::new();
         for _ in 0..CREATE_TRIES {
             match stack
@@ -309,19 +328,33 @@ impl Vm {
         )))
     }
 
-    /// Puts the files of the worker in `/work`, and reads the address of the host.
-    pub async fn upload(&mut self, stack: &Stack, archive: Vec<u8>) -> Result<(), FxError> {
-        let staged = format!("{STATE}/worker.tar.gz");
+    /// Puts the files of a tar.gz in `dir`; `what` names it in an error.
+    pub async fn upload_to(
+        &self,
+        stack: &Stack,
+        archive: Vec<u8>,
+        dir: &str,
+        what: &str,
+    ) -> Result<(), FxError> {
+        let staged = format!("{STATE}/upload.tar.gz");
         self.write(stack, &staged, Content::Bytes(archive)).await?;
         self.must(
             stack,
             &format!(
-                "mkdir -p {WORK} && cd {WORK} && tar -xzf {staged} && rm {staged}",
+                "mkdir -p {dir} && cd {dir} && tar -xzf {staged} && rm {staged}",
+                dir = quote(dir),
                 staged = quote(&staged)
             ),
-            "the upload of the worker",
+            what,
         )
-        .await?;
+        .await
+        .map(drop)
+    }
+
+    /// Puts the files of the worker in `/work`, and reads the address of the host.
+    pub async fn upload(&mut self, stack: &Stack, archive: Vec<u8>) -> Result<(), FxError> {
+        self.upload_to(stack, archive, WORK, "the upload of the worker")
+            .await?;
         let found = self
             .must(
                 stack,
@@ -427,10 +460,23 @@ impl Vm {
         script: &str,
         limit: Duration,
     ) -> Result<Exec, FxError> {
+        self.run_long_in(stack, name, WORK, script, limit).await
+    }
+
+    /// [`Vm::run_long`] in `dir`. Its output is in `<STATE>/<name>.log`.
+    pub async fn run_long_in(
+        &self,
+        stack: &Stack,
+        name: &str,
+        dir: &str,
+        script: &str,
+        limit: Duration,
+    ) -> Result<Exec, FxError> {
         let log = format!("{STATE}/{name}.log");
         let exit = format!("{STATE}/{name}.exit");
         let inner = format!(
-            "cd {WORK} && sh -c {script} > {log} 2>&1 < /dev/null; echo $? > {exit}.tmp && mv {exit}.tmp {exit}",
+            "cd {dir} && sh -c {script} > {log} 2>&1 < /dev/null; echo $? > {exit}.tmp && mv {exit}.tmp {exit}",
+            dir = quote(dir),
             script = quote(script),
             log = quote(&log),
             exit = quote(&exit),
@@ -555,18 +601,19 @@ impl Vm {
         }
     }
 
-    /// Stops the VM. One that does not stop is left to the stack's cleanup.
-    pub async fn stop(&self, stack: &Stack) {
-        let stopped = stack
+    /// Stops the VM. One that does not stop stays for the stack's cleanup,
+    /// and the error says why.
+    pub async fn stop(&self, stack: &Stack) -> Result<(), FxError> {
+        stack
             .call(
                 "sandbox::stop",
                 json!({ "sandbox_id": self.id, "wait": true }),
                 STOP,
             )
-            .await;
-        if stopped.is_ok() {
-            stack.vms().remove(&self.id);
-        }
+            .await
+            .map_err(|error| sandbox_error(format!("`{}` did not stop: {error}", self.name)))?;
+        stack.vms().remove(&self.id);
+        Ok(())
     }
 }
 
@@ -586,11 +633,18 @@ impl Measure {
             coverage.binary.clone(),
             dir.to_path_buf(),
         );
-        let host =
-            tokio::task::spawn_blocking(move || HostCoverage::new(tool, &folder, &dir, binary))
-                .await
-                .map_err(|error| FxError::CoverageLost(format!("the coverage: {error}")))?
-                .map_err(|error| FxError::CoverageLost(format!("the coverage: {error:#}")))?;
+        // A Rust build in the builder VM: the LLVM tools of its Rust.
+        let vm_build = match (&coverage.llvm_tools, &coverage.binary) {
+            (Some(tools), Some(binary)) => Some((tools.clone(), binary.clone())),
+            _ => None,
+        };
+        let host = tokio::task::spawn_blocking(move || match vm_build {
+            Some((tools, binary)) => HostCoverage::for_rust_build(&folder, tools, &dir, binary),
+            None => HostCoverage::new(tool, &folder, &dir, binary),
+        })
+        .await
+        .map_err(|error| FxError::CoverageLost(format!("the coverage: {error}")))?
+        .map_err(|error| FxError::CoverageLost(format!("the coverage: {error:#}")))?;
         Ok(Measure {
             tool,
             host: Some(host),
@@ -834,11 +888,26 @@ pub fn start_script(env: &[(String, String)], command: &str) -> String {
 /// The files of a worker as one tar.gz: `(file on the host, name in /work)`.
 /// It follows a link to a file and keeps the mode, as Python's `tarfile`.
 pub fn archive(files: &[(PathBuf, String)]) -> std::io::Result<Vec<u8>> {
+    archive_with_links(files, &[])
+}
+
+/// [`archive`], and each link of `links` (its name, then its target) as a link.
+pub fn archive_with_links(
+    files: &[(PathBuf, String)],
+    links: &[(String, String)],
+) -> std::io::Result<Vec<u8>> {
     let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut tar = tar::Builder::new(encoder);
     tar.follow_symlinks(true);
     for (path, name) in files {
         tar.append_path_with_name(path, name)?;
+    }
+    for (name, target) in links {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        tar.append_link(&mut header, name, target)?;
     }
     let mut encoder = tar.into_inner()?;
     encoder.flush()?;

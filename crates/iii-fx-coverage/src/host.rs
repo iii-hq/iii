@@ -79,11 +79,30 @@ impl HostCoverage {
                 if binary.is_none() {
                     bail!("the coverage of a Rust worker needs its binary");
                 }
-                (llvm_tools(worker_folder)?, String::new())
+                (llvm_tools(worker_folder, None)?, String::new())
             }
             Tool::V8 | Tool::CoveragePy => (PathBuf::new(), String::new()),
         };
         Self::from_parts(tool, worker_folder, dir, binary, program, module)
+    }
+
+    /// For a Rust worker in `worker_folder` whose build ran with another Rust
+    /// (the builder VM, at the same paths): `llvm_tools` is the LLVM tools
+    /// folder of that Rust.
+    pub fn for_rust_build(
+        worker_folder: &Path,
+        llvm_tools: PathBuf,
+        dir: &Path,
+        binary: PathBuf,
+    ) -> Result<Self> {
+        Self::from_parts(
+            Tool::Llvm,
+            worker_folder,
+            dir,
+            Some(binary),
+            llvm_tools,
+            String::new(),
+        )
     }
 
     fn from_parts(
@@ -1033,6 +1052,43 @@ mod tests {
                 raw(2)
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rust_build_in_a_vm_has_the_tools_of_its_rust() {
+        let work = tempfile::tempdir().unwrap();
+        let tools = work.path().join("tools");
+        let folder = work.path().join("worker");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(folder.join("src/main.rs"), "fn main() {\n    a();\n}\n").unwrap();
+        script(
+            &tools.join("llvm-profdata"),
+            "out=''; for a; do out=$a; done\ntouch \"$out\"\n",
+        );
+        script(
+            &tools.join("llvm-cov"),
+            &format!(
+                "cat <<'EOF'\n{}\nEOF\n",
+                export(&[(
+                    &format!("{}/src/main.rs", folder.display()),
+                    "[[1,11,1,true,true,false],[3,2,0,false,false,false]]"
+                )])
+            ),
+        );
+        let mut host = HostCoverage::for_rust_build(
+            &folder,
+            tools.clone(),
+            &work.path().join("data"),
+            work.path().join("bin"),
+        )
+        .unwrap();
+        assert_eq!((host.tool, &host.program), (Tool::Llvm, &tools));
+        let snapshot = host
+            .add(&next(&host, &[("./worker.profraw", b"one")]))
+            .unwrap();
+        assert_eq!(snapshot.last["src/main.rs"], [1, 2]);
     }
 
     /// Fake LLVM tools: llvm-profdata logs its raws, rejects a raw that says

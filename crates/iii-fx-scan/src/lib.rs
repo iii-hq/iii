@@ -102,7 +102,8 @@ use serde::{Deserialize, Serialize};
 
 pub use schema::{Derived, Schemas};
 pub use source::{
-    LANGUAGES, Source, language_of, path_modules, source_files, sources, syntax_error,
+    LANGUAGES, Source, language_of, path_modules, path_modules_declared, source_files, sources,
+    syntax_error,
 };
 pub use value::{EFFECT, Effect, Value};
 

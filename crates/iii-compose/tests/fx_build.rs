@@ -4,15 +4,16 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! Live builds of `fx::build` (ignored: they need the host tools).
+//! Live host builds of `fx::build` (ignored: they need the host tools). A Rust
+//! worker builds in the builder VM: `engine/tests/fx_check_builder.rs`.
 //!
 //! ```text
 //! cargo test -p iii-compose --test fx_build -- --ignored --nocapture --skip a_real_worker
-//! III_FX_BUILD_WORKER=<workers>/state cargo test -p iii-compose --test fx_build \
+//! III_FX_BUILD_WORKER=<workers>/<a go worker> cargo test -p iii-compose --test fx_build \
 //!     a_real_worker -- --ignored --nocapture
 //! ```
 //!
-//! `III_FX_BUILD_TEMP`: the folder of the temp folders (a Rust build is large).
+//! `III_FX_BUILD_TEMP`: the folder of the temp folders.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -93,12 +94,6 @@ fn assert_program(built: &Built) -> PathBuf {
     binary
 }
 
-/// The binary has the LLVM coverage map (`-C instrument-coverage`).
-fn has_coverage_map(binary: &Path) -> bool {
-    let bytes = fs::read(binary).unwrap();
-    bytes.windows(13).any(|w| w == b"__llvm_covmap")
-}
-
 /// Runs the binary on the host when the host is the guest (Linux).
 fn run_here(binary: &Path, env: &[(&str, &Path)]) -> Option<String> {
     if !cfg!(target_os = "linux") {
@@ -110,46 +105,6 @@ fn run_here(binary: &Path, env: &[(&str, &Path)]) -> Option<String> {
         .unwrap();
     assert!(out.status.success(), "{binary:?}: {out:?}");
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn rust_fixture(root: &Path) -> PathBuf {
-    let folder = rust_source(root);
-    // The build is `--locked`: the worker has an up-to-date lock.
-    let status = Command::new("cargo")
-        .arg("generate-lockfile")
-        .current_dir(&folder)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    folder
-}
-
-fn rust_source(root: &Path) -> PathBuf {
-    let folder = root.join("hello");
-    write(
-        &folder,
-        &[
-            (
-                "Cargo.toml",
-                "[workspace]\n\n[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-                 [lib]\nname = \"hello\"\npath = \"src/lib.rs\"\n\n[[bin]]\nname = \"hello\"\npath = \"src/main.rs\"\n",
-            ),
-            (
-                "build.rs",
-                "fn main() {\n    println!(\"cargo:rustc-env=HELLO=hello\");\n}\n",
-            ),
-            (
-                "src/lib.rs",
-                "pub fn greet() -> &'static str {\n    env!(\"HELLO\")\n}\n",
-            ),
-            (
-                "src/main.rs",
-                "fn main() {\n    println!(\"{}\", hello::greet());\n}\n",
-            ),
-            ("cases.json", "{}"),
-        ],
-    );
-    folder
 }
 
 fn go_fixture(root: &Path) -> PathBuf {
@@ -178,150 +133,6 @@ fn request(name: &str, folder: &Path, language: &str, coverage: bool) -> Request
         coverage,
         ..Request::default()
     }
-}
-
-fn profiles(dir: &Path) -> usize {
-    fs::read_dir(dir).map_or(0, |entries| {
-        entries
-            .filter(|e| {
-                e.as_ref()
-                    .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "profraw"))
-            })
-            .count()
-    })
-}
-
-#[tokio::test]
-#[ignore = "needs cargo, cc and the llvm-tools of rustup"]
-async fn a_rust_worker_builds_with_coverage_for_the_vm() {
-    let dir = temp();
-    let folder = rust_fixture(dir.path());
-    let before = listing(&folder);
-    let check = dir.path().join("check");
-    let built = build(
-        Host::current().unwrap(),
-        &request("hello", &folder, "rust", true),
-        &check,
-    )
-    .await
-    .unwrap_or_else(|e| panic!("{e}\n{}", e.tail));
-    assert_eq!(built.kind, Kind::Rust);
-    let binary = assert_program(&built);
-    let coverage = built.coverage.clone().unwrap();
-    assert_eq!(coverage.tool, Tool::Llvm);
-    assert_eq!(coverage.folder, folder);
-    assert_eq!(coverage.binary, Some(binary.clone()));
-    assert!(coverage.llvm_tools.unwrap().join("llvm-cov").exists());
-    assert!(has_coverage_map(&binary));
-    // The instrumented build script wrote its profile into the check, not the folder.
-    assert!(profiles(&check.join("build/hello/profiles")) >= 1);
-    assert_same(&before, &folder);
-
-    // The coverage object is linked: it writes the pid, and LLVM its profile at exit.
-    let run = dir.path().join("run");
-    let output = run_here(
-        &binary,
-        &[
-            ("III_FX_COVERAGE_PIDS", &run.join("pids")),
-            ("LLVM_PROFILE_FILE", &run.join("worker.profraw")),
-        ],
-    );
-    if let Some(output) = output {
-        assert_eq!(output, "hello\n");
-        assert_eq!(fs::read_dir(run.join("pids")).unwrap().count(), 1);
-        assert!(run.join("worker.profraw").is_file());
-    }
-}
-
-#[tokio::test]
-#[ignore = "needs cargo"]
-async fn a_rust_dependency_builds_without_coverage() {
-    let dir = temp();
-    let folder = rust_fixture(dir.path());
-    let before = listing(&folder);
-    let check = dir.path().join("check");
-    let built = build(
-        Host::current().unwrap(),
-        &request("hello", &folder, "rust", false),
-        &check,
-    )
-    .await
-    .unwrap_or_else(|e| panic!("{e}\n{}", e.tail));
-    let binary = assert_program(&built);
-    assert_eq!(built.coverage, None);
-    assert!(!has_coverage_map(&binary));
-    assert!(!check.join("build/hello/profiles").exists());
-    assert_same(&before, &folder);
-    if let Some(output) = run_here(&binary, &[]) {
-        assert_eq!(output, "hello\n");
-    }
-}
-
-/// A `build.target` in the worker's cargo config: the program is in
-/// `target/<triple>/release`, where cargo says it is.
-#[tokio::test]
-#[ignore = "needs cargo, cc and the llvm-tools of rustup"]
-async fn a_rust_worker_with_a_build_target_is_found_where_cargo_puts_it() {
-    let Some(triple) = native_triple() else {
-        return;
-    };
-    for coverage in [false, true] {
-        let dir = temp();
-        let folder = rust_fixture(dir.path());
-        write(
-            &folder,
-            &[(
-                ".cargo/config.toml",
-                &format!("[build]\ntarget = \"{triple}\"\n"),
-            )],
-        );
-        let check = dir.path().join("check");
-        let built = build(
-            Host::current().unwrap(),
-            &request("hello", &folder, "rust", coverage),
-            &check,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{e}\n{}", e.tail));
-        let binary = assert_program(&built);
-        assert_eq!(
-            binary,
-            check.join(format!("build/hello/target/{triple}/release/hello"))
-        );
-        if coverage {
-            assert_eq!(built.coverage.unwrap().binary, Some(binary));
-        }
-    }
-}
-
-/// The Rust target of the VM when the host builds with its own tools (Linux).
-fn native_triple() -> Option<&'static str> {
-    let host = Host::current().ok()?;
-    (host.toolchain == iii_compose::fx::build::Toolchain::Native).then(|| host.guest.triple())
-}
-
-#[tokio::test]
-#[ignore = "needs cargo"]
-async fn a_rust_worker_with_no_lock_is_refused_and_left_as_it_is() {
-    let dir = temp();
-    let folder = rust_source(dir.path());
-    let before = listing(&folder);
-    let error = build(
-        Host::current().unwrap(),
-        &request("hello", &folder, "rust", false),
-        &dir.path().join("check"),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.kind, BuildErrorKind::Failed);
-    assert!(
-        error.message.contains("Commit an up-to-date Cargo.lock"),
-        "{}",
-        error.message
-    );
-    assert!(error.tail.contains("--locked was passed"), "{}", error.tail);
-    assert!(!folder.join("Cargo.lock").exists());
-    assert_same(&before, &folder);
 }
 
 #[tokio::test]
@@ -525,7 +336,7 @@ fn git_status(folder: &Path) -> String {
 }
 
 #[tokio::test]
-#[ignore = "needs III_FX_BUILD_WORKER=<a worker folder> and its build tools"]
+#[ignore = "needs III_FX_BUILD_WORKER=<a worker folder that builds on the host> and its build tools"]
 async fn a_real_worker_builds_with_coverage_and_its_folder_does_not_change() {
     let folder = PathBuf::from(
         std::env::var_os("III_FX_BUILD_WORKER").expect("III_FX_BUILD_WORKER: a worker folder"),
@@ -551,16 +362,11 @@ async fn a_real_worker_builds_with_coverage_and_its_folder_does_not_change() {
         .binary
         .as_ref()
         .map(|binary| fs::metadata(binary).unwrap().len());
-    if built.binary.is_some() {
-        let binary = assert_program(&built);
-        if built.kind == Kind::Rust {
-            assert!(has_coverage_map(&binary));
-        }
+    if built.binary.is_some() && built.kind != Kind::Binary {
+        assert_program(&built);
     }
-    let build_scripts = profiles(&dir.path().join("build").join(&name).join("profiles"));
     println!(
-        "{name}: {:?} in {:.0?}, binary {size:?} bytes, {} files, coverage {:?}, \
-         {build_scripts} build script profiles, log {}",
+        "{name}: {:?} in {:.0?}, binary {size:?} bytes, {} files, coverage {:?}, log {}",
         built.kind,
         took,
         built.files.len(),

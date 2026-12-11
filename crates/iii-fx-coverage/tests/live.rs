@@ -387,7 +387,7 @@ fn build_rust(run: &Run, bin: &str, link: &[String]) -> RustBuild {
         panic!("no Rust additions");
     };
     // Before the build: the coverage needs them.
-    llvm_tools(&run.path("work")).unwrap();
+    llvm_tools(&run.path("work"), None).unwrap();
     fs::create_dir_all(&build).unwrap();
     for file in &rust.files {
         file.write(&build).unwrap();
