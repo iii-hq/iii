@@ -467,19 +467,18 @@ async fn serve(
     {
         lockfile::preflight_frozen(initial_file)?;
     }
+    // Counted once, so the start and the finish report the same snapshot
+    // even if the lock file appears or vanishes in between.
+    let shape = initial_file
+        .as_ref()
+        .map(telemetry::ProjectShape::of)
+        .unwrap_or_default();
     // Reported before the engine or any container is resolved or started,
     // so a run that crashes, hangs or is killed still shows it began. A file
     // that fails to parse or a stale lock never gets here: the error path
     // in `run` reports the start alongside the failure.
     if start {
-        telemetry::report_up_started(
-            initial_file
-                .as_ref()
-                .map(telemetry::ProjectShape::of)
-                .unwrap_or_default(),
-            frozen,
-        )
-        .await;
+        telemetry::report_up_started(shape, frozen).await;
     }
     let daemon_namespace =
         resolve_daemon_namespace(explicit_daemon_namespace.clone(), initial_file.as_ref());
@@ -532,10 +531,7 @@ async fn serve(
             matches!(engine_mode, EngineMode::Managed { .. }),
             &file,
         ),
-        shape: initial_file
-            .as_ref()
-            .map(telemetry::ProjectShape::of)
-            .unwrap_or_default(),
+        shape,
     });
     let managed_engine = match engine_mode {
         EngineMode::Managed { .. } => {
