@@ -234,10 +234,11 @@ def _handler_error_body(error: BaseException) -> dict[str, Any]:
     """The error a handler's failure becomes, the same on the local and the remote path:
     an :class:`InvocationError` (raised by the handler, or a call it made that
     failed, re-raised) keeps its code, message and stacktrace; anything else is
-    ``invocation_failed``. The Go and Rust SDKs do the same."""
-    if isinstance(error, InvocationError):
+    ``invocation_failed``. The Go and Rust SDKs do the same. A code or message
+    that is not a string is not kept: the engine could not decode the answer."""
+    if isinstance(error, InvocationError) and isinstance(error.code, str) and isinstance(error.message, str):
         body: dict[str, Any] = {"code": error.code, "message": error.message}
-        if error.stacktrace is not None:
+        if isinstance(error.stacktrace, str):
             body["stacktrace"] = error.stacktrace
         return body
     return {
