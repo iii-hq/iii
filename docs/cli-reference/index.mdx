@@ -21,19 +21,41 @@ iii [OPTIONS] [COMMAND]
 | ------ | ----------- |
 | `-c, --config <CONFIG>` | Path to the config file [default: config.yaml]. When the file does not exist, `iii` offers to create it with an empty workers list (and creates it without asking in non-interactive sessions) |
 | `-v, --version` | Print version and exit |
-| `--no-update-check` | Disable background update and security advisory checks |
 
 **Subcommands:**
 
 | Command | Description |
 | ------- | ----------- |
+| [`build`](#iii-build) | Build the `path://` containers of a compose file as bundles, and publish them |
 | [`call`](#iii-call) | Call a function on a running iii engine |
-| `cloud` | Manage iii Cloud deployments. Dispatches to the external `iii-cloud` binary, which is temporarily maintained outside this repository; run `iii cloud --help` for its current surface. |
+| [`cloud`](#iii-cloud) | iii cloud: sign in, deploy and roll back (`iii cloud login \| logout \| whoami \| deploy \| rollback`) |
 | [`compose`](#iii-compose) | Serve worker-compose projects or prepare their registry packages |
 | [`kill`](#iii-kill) | Stop iii processes by engine port, by compose project, or every orphaned worker |
+| [`observe`](#iii-observe) | Observe a function on a running iii engine, printing each call as JSON |
 | [`project`](#iii-project) | Manage iii projects (init, generate-docker) |
 | [`ps`](#iii-ps) | List iii processes on this machine: engines, compose daemons and workers, with the compose project each belongs to |
-| [`update`](#iii-update) | Update iii and managed binaries to their latest versions |
+| [`registry`](#iii-registry) | Sign in to a worker registry, so Compose can install its private workers |
+| [`update`](#iii-update) | Update iii to its latest version |
+
+### `iii build`
+
+Build the `path://` containers of a compose file as bundles, and publish them
+
+Each container's `scripts.build` runs on this machine, then its directory is packed (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and `.iii/`) into `.iii/build/<container>.tar.gz`. With `--publish` they are published as the team's private workers, signed in with iii cloud, and `.iii/cloud/` gets the compose file and lock `iii cloud deploy` sends.
+
+`--publish` signs in with the credential `iii cloud` uses: `III_TOKEN` (an API key with the `publish` permission), else in GitHub Actions the environment's GitHub Actions key, else the `iii cloud login` session. A registry publish key still works: `REGISTRY_API_KEY`, when set, comes first, and `~/.iii/registry-api-key` last, or in place of an iii cloud that can't publish workers on its server yet.
+
+```text
+iii build [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `-f, --file <COMPOSE>` | The compose file. Default: `worker-compose.yaml` |
+| `--publish` | Publish each bundle as one of the team's private workers, signed in with iii cloud, and write the compose file and lock iii cloud deploys to `.iii/cloud/` |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+| `--team <SLUG\|ID>` | With `--publish` and the `iii cloud login` session: the team whose private workers to publish, by slug or id. Default: your only team |
+| `--env <NAME>` | With `--publish` in GitHub Actions: the environment whose GitHub Actions key signs in, when several environments trust the branch |
 
 ### `iii call`
 
@@ -70,6 +92,111 @@ iii call [OPTIONS] [FUNCTION_PATH] [KV]...
 <Note>
   `iii call <function> --help` also queries a running engine for the function's description, request schema and observer args, and says when the function is private (observed, not called). That output depends on which workers are registered and is not part of this page; see [Creating Workers / Functions](../creating-workers/functions#attach-request-and-response-schemas).
 </Note>
+
+### `iii cloud`
+
+iii cloud: sign in, deploy and roll back (`iii cloud login | logout | whoami | deploy | rollback`)
+
+```text
+iii cloud <COMMAND>
+```
+
+#### `iii cloud deploy`
+
+Send the folder's code and deploy it to an iii cloud environment, or deploy a commit
+
+Without `--commit`, the code of the folder (`--dir`, else the current one) is sent and deployed: its files but `.git/`, `.iii/` and what its `.gitignore` files or a `.iiicloudignore` at its root (gitignore syntax) leave out, at most 100 MB packed. The compose file and lock `iii build --publish` wrote to `.iii/cloud/` are sent in place of the ones they were built from. With `--commit <sha>`, iii cloud deploys that commit of the project's GitHub repository instead. In a CI, the run that asks (GitHub Actions, GitLab CI, Bitbucket Pipelines, Jenkins, Azure DevOps or another) goes with it.
+
+An environment built by its CI (Built by your CI, in its settings) builds nothing: only that compose file and lock are sent, at the path of the environment's compose file, and the rest of the folder stays here. Run `iii build --publish` first, in the folder of the compose file; in a git checkout, git must be installed, to check that they were built from that compose file. Without its files, with files built from another compose file, or with `--commit`, the deploy is refused before anything is sent. An iii cloud that doesn't say how the environment deploys gets the whole folder, with a warning.
+
+`III_TOKEN` (an API key, `iii_…`) names the environment, or, for a key of several environments, `--env` picks one of them. In GitHub Actions without it, a job with `permissions: id-token: write` signs in with GitHub's OIDC token, which the environment's GitHub Actions key (created in the console) trusts; `--env` picks one when several environments deploy the branch. Otherwise, sign in with `iii cloud login` and pass `--env`.
+
+Exit codes: 0 live (without `--wait`: created), 1 failed, canceled or replaced, or the API failed, 2 bad usage, code iii cloud can't take, or a credential that is missing, not valid or lacks a permission, 3 needs your action (the console URL is printed), 4 `--wait` timed out.
+
+```text
+iii cloud deploy [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+| `--env <NAME>` | The environment to deploy, by name (`production`, `staging`...). With an API key, only for a key of several environments: a key of one names it |
+| `--project <NAME>` | The project, by name. Default: the project of this repository's `origin` remote |
+| `--team <SLUG\|ID>` | The team, by slug or id. Default: your only team |
+| `--dir <PATH>` | The folder to send and deploy: its files but what .gitignore and .iiicloudignore leave out [default: the current folder] |
+| `--commit <SHA>` | Deploy this commit of the project's GitHub repository (7 to 40 hexadecimal characters, on the environment's branch) instead of sending a folder |
+| `--wait` | Follow the deployment, one line per stage, until it is live, fails or needs your action |
+| `--timeout <DURATION>` | How long `--wait` follows the deployment, such as 90s, 30m or 1h30m [default: 30m] |
+| `--confirm` | Approve a plan that creates resources or overrides settings changed in the console |
+| `--json` | Print the result as JSON on stdout (`url`, `deployment`, the code sent as `upload`, and `timed_out` on a timeout); the progress lines go to stderr |
+
+#### `iii cloud login`
+
+Sign in to iii cloud: prints a code to approve in the console
+
+In CI, set `III_TOKEN` to an iii cloud API key (`iii_…`) instead, or, in GitHub Actions, give the job `permissions: id-token: write` to sign in with GitHub's OIDC token. The session lasts 90 days and is saved in `~/.iii/cloud.toml`, readable only by you.
+
+```text
+iii cloud login [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+
+#### `iii cloud logout`
+
+Sign out of iii cloud: ends the saved session and forgets it
+
+```text
+iii cloud logout [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+
+#### `iii cloud rollback`
+
+Roll an iii cloud environment back to an earlier deployment
+
+The rollback is a new deployment that runs that deployment's code, worker images, config version and machine groups again; data, secrets, resources created since, group sizes and the environment's settings stay as they are. Without a number, it goes back to the newest deployment before the current one that iii cloud can roll back to (one that was Ready and kept its images). It first prints what returns, what stays, the side effects and the queue, then asks to confirm on a terminal; without one (in CI), or with `--json`, pass `--yes`.
+
+Where, as for `iii cloud deploy`: an API key (`III_TOKEN`, with the `deploy` and `read` permissions) names its environment, or `--env` picks one of a key's several; in GitHub Actions, GitHub's OIDC token; otherwise the saved session and `--env`.
+
+Exit codes: 0 live (without `--wait`: started), 1 failed, canceled or replaced, the API failed, or not confirmed, 2 bad usage, no deployment to roll back to, or a credential that is missing, not valid or lacks a permission, 3 needs your action (the console URL is printed), 4 `--wait` timed out.
+
+```text
+iii cloud rollback [OPTIONS] [DEPLOYMENT]
+```
+
+| Argument | Description |
+| -------- | ----------- |
+| `[DEPLOYMENT]` | The deployment to roll back to, by its number (45 or #45) [default: the newest deployment before the current one that iii cloud can roll back to] |
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+| `--env <NAME>` | The environment to roll back, by name (`production`, `staging`...). With an API key, only for a key of several environments: a key of one names it |
+| `--project <NAME>` | The project, by name. Default: the project of this repository's `origin` remote |
+| `--team <SLUG\|ID>` | The team, by slug or id. Default: your only team |
+| `--wait` | Follow the rollback, one line per stage, until it is live, fails or needs your action |
+| `--timeout <DURATION>` | How long `--wait` follows the rollback, such as 90s, 30m or 1h30m [default: 30m] |
+| `--json` | Print the result as JSON on stdout (`url`, `deployment`, `target`, and `timed_out` on a timeout); the preview and the progress lines go to stderr. Needs `--yes` |
+| `--yes` | Roll back without asking: needed without a terminal (in CI) and with `--json` |
+
+#### `iii cloud whoami`
+
+Show who is signed in to iii cloud, or what the API key in `III_TOKEN` is for
+
+```text
+iii cloud whoami [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--cloud-url <URL>` | The iii cloud to use [default: https://cloud.iii.dev] [env: III_CLOUD_URL] |
+| `--json` | Print the answer as JSON on stdout; the lines go to stderr |
 
 ### `iii compose`
 
@@ -143,6 +270,37 @@ iii kill [OPTIONS] <--port <PORT>|--compose [<PATH>]|--orphans>
 | `--orphans` | Stop every compose worker whose compose daemon is gone |
 | `--force` | Send SIGKILL at once instead of letting processes shut down |
 
+### `iii observe`
+
+Observe a function on a running iii engine, printing each call as JSON
+
+The engine delivers an observation for each successful call of FUNCTION_PATH that `--filter` matches. Each delivered observation is printed to stdout as one line of compact JSON: the call's input, output and caller, its ids and timings. Each line is flushed at once, and messages go to stderr, so a pipe reads observations only. While no worker hosts the function, the command says so on stderr and waits for one to register it.
+
+Delivery is best effort. When stdout is not read fast enough, an observation that waits 10 s for room is dropped, and the command says so once on stderr. Under load the engine can drop observations too.
+
+It runs until Ctrl+C or SIGTERM (exit 128 plus the signal's number), until `--timeout-ms` runs out (exit 0), or with `--once` until the first observation is printed (exit 0). With `--once`, it exits 124 when `--timeout-ms` ran out and no observation was written before the command ended. These timeout codes apply once the engine was reached. An engine that cannot be reached exits 1, also when `--timeout-ms` runs out first. An observer the engine refuses, such as one with an invalid filter, exits 1. The observer is removed on every way out. On the way out, lines already observed are still written for up to 2 s. A reader that stopped reading can lose them, and the last line can be cut off.
+
+`iii observe state::on-changed --filter '{"input.scope":{"$eq":"run"}}'` prints each change of a state scope.
+
+`iii observe cron::on-tick --args '{"expression":"0 */5 * * * * *"}' --once` waits for the next five-minute tick and exits.
+
+```text
+iii observe [OPTIONS] <FUNCTION_PATH>
+```
+
+| Argument | Description |
+| -------- | ----------- |
+| `<FUNCTION_PATH>` | Function to observe (e.g. `state::on-changed`, `cron::on-tick`) |
+
+| Option | Description |
+| ------ | ----------- |
+| `--args <JSON>` | Observer args, a JSON object for the worker that hosts the function (`--args '{"expression":"0 */5 * * * * *"}'` for `cron::on-tick`). `iii call <FUNCTION_PATH> --help` lists what the function takes |
+| `--filter <JSON>` | Which calls are printed, a JSON object of explicit operators on the call's `input`, `output`, `caller` and `metadata` (`--filter '{"input.scope":{"$eq":"run"}}'`). Omit to print every call |
+| `--once` | Exit 0 once the first observation is printed |
+| `--timeout-ms <MS>` | Stop after this many milliseconds. Without `--once` that is a normal end (exit 0); with `--once` and no observation written by the end it exits 124. An engine not reached by then exits 1 |
+| `--engine <URL>` | Engine WebSocket address (`ws://host:port`). Overrides `III_URL` and the working directory's compose file. The local default is used when none of them supplies a URL. Encrypted (`wss://`) connections are not supported |
+| `-n, --namespace <NS>` | Namespace the function is hosted in. Omit for the engine's `default` namespace, also in a process with `III_NAMESPACE` set, as `iii call` resolves |
+
 ### `iii project`
 
 Manage iii projects (init, generate-docker)
@@ -198,9 +356,60 @@ iii ps [OPTIONS]
 | ------ | ----------- |
 | `--json` | Print JSON instead of a table |
 
+### `iii registry`
+
+Sign in to a worker registry, so Compose can install its private workers
+
+`login` saves a token for a registry in `~/.iii/credentials.toml` once the registry confirms it, `whoami` shows who the token belongs to, and `logout` removes it. Compose reads the saved tokens on every operation, so a running daemon needs no restart. `III_REGISTRY_TOKEN`, set on the process that runs Compose (the `iii compose` daemon, or `iii compose build`), wins over the saved token for the default registry.
+
+```text
+iii registry <COMMAND>
+```
+
+#### `iii registry login`
+
+Save a token for a worker registry on this machine, after the registry confirms it.
+
+The token is read from a hidden prompt, or from standard input with `--token-stdin`; it is never taken as an argument. It is saved in `~/.iii/credentials.toml`, readable only by you, and a running Compose daemon uses it from its next operation on. The `III_REGISTRY_TOKEN` environment variable, when it is set on the process that runs Compose (the `iii compose` daemon, or `iii compose build`), wins over the saved token for the default registry.
+
+```text
+iii registry login [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--registry <URL>` | The registry: scheme, host and port, such as `https://api.workers.iii.dev`. A bare host means https [default: https://api.workers.iii.dev] |
+| `--token-stdin` | Read the token from standard input instead of prompting for it, for scripts: `printf '%s' "$TOKEN" \| iii registry login --token-stdin` |
+
+#### `iii registry logout`
+
+Remove the token saved for a worker registry
+
+```text
+iii registry logout [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--registry <URL>` | The registry: scheme, host and port, such as `https://api.workers.iii.dev`. A bare host means https [default: https://api.workers.iii.dev] |
+
+#### `iii registry whoami`
+
+Show the organization, kind, access and expiry of the token this shell selects for a worker registry.
+
+For the default registry, that is `III_REGISTRY_TOKEN` when it is set here, and the saved token otherwise. Compose selects its own the same way, from its own environment.
+
+```text
+iii registry whoami [OPTIONS]
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--registry <URL>` | The registry: scheme, host and port, such as `https://api.workers.iii.dev`. A bare host means https [default: https://api.workers.iii.dev] |
+
 ### `iii update`
 
-Update iii and managed binaries to their latest versions
+Update iii to its latest version
 
 ```text
 iii update [OPTIONS] [COMMAND]
@@ -208,7 +417,7 @@ iii update [OPTIONS] [COMMAND]
 
 | Argument | Description |
 | -------- | ----------- |
-| `[COMMAND]` | Specific command or binary to update (e.g., "cloud", "self"). Use "self" or "iii" to update only iii. If omitted, updates iii and all installed binaries |
+| `[COMMAND]` | What to update: "self" or "iii". Omitted, iii is updated |
 
 | Option | Description |
 | ------ | ----------- |
