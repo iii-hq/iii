@@ -154,6 +154,7 @@ fn request(target: &str, workers: &[&str]) -> GenerateRequest {
         file: None,
         target: target.into(),
         workers: workers.iter().map(|w| w.to_string()).collect(),
+        ..GenerateRequest::default()
     }
 }
 

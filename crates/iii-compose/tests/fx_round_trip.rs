@@ -237,6 +237,7 @@ fn request(fixture: &[(&str, bool, &[&str])], target: &str) -> GenerateRequest {
         file: None,
         target: target.into(),
         workers: fixture.iter().map(|(key, _, _)| key.to_string()).collect(),
+        ..GenerateRequest::default()
     }
 }
 

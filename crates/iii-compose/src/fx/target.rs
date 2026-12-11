@@ -33,6 +33,7 @@ use super::json::{Json, Obj, py_str};
 use super::mocks::{Destination, Kind, check_mock, destinations};
 use super::places::{Given, yaml_to_json};
 use super::run::{Case, Plan, Read};
+use super::verify::Stale;
 use crate::config::{ComposeFile, Container, WorkerSource};
 use crate::registry::{Payload, Platform};
 
@@ -153,6 +154,8 @@ pub struct WorkerManifest {
     /// The keys of `dependencies` (or its items, when it is a list).
     pub dependencies: Vec<String>,
     pub build: Build,
+    /// `fx.stale`: what a check with `verify` does with a stale `interface.json`.
+    pub stale: Stale,
 }
 
 /// The manifest in `folder`, or None when there is none.
@@ -251,6 +254,7 @@ fn manifest_of(value: &serde_yaml::Value, path: &Path) -> Result<WorkerManifest,
     let dependencies = dependencies_of(map, path)?;
     let language = text(map, "language")?;
     let build = build_of(map.get("build"), language.as_deref(), path)?;
+    let stale = stale_of(map.get("fx"), path)?;
     Ok(WorkerManifest {
         name: text(map, "name")?,
         language,
@@ -260,7 +264,62 @@ fn manifest_of(value: &serde_yaml::Value, path: &Path) -> Result<WorkerManifest,
         start: text(scripts, "start")?,
         dependencies,
         build,
+        stale,
     })
+}
+
+/// The `fx` group: `stale`, one of [`Stale::NAMES`]. Any other key or value is
+/// refused: the check would not do what it says.
+fn stale_of(value: Option<&serde_yaml::Value>, path: &Path) -> Result<Stale, FxError> {
+    use serde_yaml::Value;
+    let map = match value {
+        None | Some(Value::Null) => return Ok(Stale::default()),
+        Some(Value::Mapping(map)) => map,
+        Some(_) => {
+            return Err(bad(format!(
+                "`fx` in {} must be a mapping.",
+                path.display()
+            )));
+        }
+    };
+    let mut stale = Stale::default();
+    for (key, value) in map {
+        let key = key.as_str().unwrap_or_default();
+        if key != "stale" {
+            return Err(bad(format!(
+                "`fx.{key}` in {}: fx::check reads `stale` of `fx`.",
+                path.display()
+            )));
+        }
+        stale = match value {
+            Value::Null => Stale::default(),
+            Value::String(text) => Stale::parse(text).ok_or_else(|| {
+                bad(format!(
+                    "`fx.stale` in {} is `{text}`: it takes {}.",
+                    path.display(),
+                    names(&Stale::NAMES)
+                ))
+            })?,
+            _ => {
+                return Err(bad(format!(
+                    "`fx.stale` in {} must be one of {}.",
+                    path.display(),
+                    names(&Stale::NAMES)
+                )));
+            }
+        };
+    }
+    Ok(stale)
+}
+
+/// `a`, `b` or `c`.
+fn names(names: &[&str]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    match quoted.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => String::new(),
+    }
 }
 
 /// The `build` block: `features` (Rust) and `tags` (Go), each a list of names.
@@ -1382,6 +1441,7 @@ mod tests {
                 start: Some("./state".into()),
                 dependencies: vec!["configuration".into(), "http".into()],
                 build: Build::default(),
+                stale: Stale::Refuse,
             })
         );
         tree.write("l/iii.worker.yaml", "dependencies: [a, b]\n");
@@ -1394,6 +1454,62 @@ mod tests {
         assert_eq!(read_manifest(&tree.path("none")).expect("no file"), None);
         tree.write("bad/iii.worker.yaml", "bin: [1]\n");
         assert!(refused(read_manifest(&tree.path("bad"))).starts_with("`bin` in "));
+    }
+
+    #[test]
+    fn the_fx_group_gives_what_a_stale_file_does() {
+        let tree = Tree::new();
+        let stale = |text: &str| {
+            tree.write("w/iii.worker.yaml", text);
+            read_manifest(&tree.path("w")).map(|m| m.expect("a manifest").stale)
+        };
+        for (text, wanted) in [
+            ("name: w\n", Stale::Refuse),
+            ("fx:\n", Stale::Refuse),
+            ("fx:\n  stale:\n", Stale::Refuse),
+            ("fx:\n  stale: refuse\n", Stale::Refuse),
+            ("fx:\n  stale: warn\n", Stale::Warn),
+            ("fx: {stale: ignore}\n", Stale::Ignore),
+        ] {
+            assert_eq!(stale(text).expect(text), wanted, "{text}");
+        }
+        let path = tree.path("w/iii.worker.yaml");
+        for (text, message) in [
+            (
+                "fx:\n  stale: maybe\n",
+                format!(
+                    "`fx.stale` in {} is `maybe`: it takes `refuse`, `warn` or `ignore`.",
+                    path.display()
+                ),
+            ),
+            (
+                "fx:\n  stale: Warn\n",
+                format!(
+                    "`fx.stale` in {} is `Warn`: it takes `refuse`, `warn` or `ignore`.",
+                    path.display()
+                ),
+            ),
+            (
+                "fx:\n  stale: [warn]\n",
+                format!(
+                    "`fx.stale` in {} must be one of `refuse`, `warn` or `ignore`.",
+                    path.display()
+                ),
+            ),
+            (
+                "fx:\n  tiers: [a]\n",
+                format!(
+                    "`fx.tiers` in {}: fx::check reads `stale` of `fx`.",
+                    path.display()
+                ),
+            ),
+            (
+                "fx: warn\n",
+                format!("`fx` in {} must be a mapping.", path.display()),
+            ),
+        ] {
+            assert_eq!(refused(stale(text)), message, "{text}");
+        }
     }
 
     #[test]
