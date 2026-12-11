@@ -1,0 +1,3 @@
+#!/bin/sh
+# The program of the package: the Node worker beside it.
+exec node "$(dirname "$0")/worker.mjs"

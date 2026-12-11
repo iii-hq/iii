@@ -43,6 +43,9 @@
 // The end to end of the `fn` step: in this binary, as CI runs it with Node and
 // the Node SDK.
 mod fx_fn_e2e;
+// The end to end of trust: the source of a worker gives the ceiling of its
+// grades. In this binary for the same reason.
+mod fx_trust_e2e;
 
 use std::ffi::OsString;
 use std::net::{TcpListener, TcpStream};
