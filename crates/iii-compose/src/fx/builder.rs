@@ -54,10 +54,34 @@ pub const BUILDER_MAX_CPUS: u32 = 16;
 pub const BUILD_LIMIT: Duration = Duration::from_secs(1800);
 const SHORT: Duration = Duration::from_secs(30);
 /// The folders of the builder image, and of the builder (`/fx`): no file of
-/// the upload goes in them.
-pub const SYSTEM_FOLDERS: [&str; 15] = [
-    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/proc", "/sys",
-    "/dev", "/run", "/var", "/boot", "/fx",
+/// the upload goes in them. Of `/var`, only the folders that the image has:
+/// `/var/home` (a Fedora Atomic home) is free.
+pub const SYSTEM_FOLDERS: [&str; 25] = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/boot",
+    "/fx",
+    "/var/backups",
+    "/var/cache",
+    "/var/lib",
+    "/var/local",
+    "/var/lock",
+    "/var/log",
+    "/var/mail",
+    "/var/opt",
+    "/var/run",
+    "/var/spool",
+    "/var/tmp",
 ];
 
 /// The env of each build in the VM, over the daemon's: the Rust of the image.
@@ -953,7 +977,8 @@ mod tests {
         for place in [
             "/usr/src/lib/Cargo.toml",
             "/lib",
-            "/var/home/u/w/src/main.rs",
+            "/var/lib/x",
+            "/var/tmp/w/Cargo.toml",
             "/fx/build/x",
             "/run/x",
         ] {
@@ -969,6 +994,8 @@ mod tests {
             "/root/w/x",
             "/usrx/w/x",
             "/Cargo.toml",
+            "/var/home/u/w/src/main.rs",
+            "/var/library/x",
         ] {
             check_place(Path::new(place), false).expect(place);
         }
