@@ -66,7 +66,7 @@ pub struct BuildArgs {
     #[arg(long, value_name = "NAME", requires = "publish")]
     pub env: Option<String>,
 
-    /// A target to build Rust and Go containers for, `x86_64-unknown-linux-musl` (what iii cloud
+    /// A target to build Rust and Go containers for, `x86_64-unknown-linux-gnu` (what iii cloud
     /// runs) by default; repeat it for several. Bundles ignore it
     ///
     /// With `--publish` a binary needs `x86_64-unknown-linux-musl` or `x86_64-unknown-linux-gnu`
@@ -1021,7 +1021,7 @@ containers:
         .await
         .unwrap_err();
         assert_eq!(error.code, 2);
-        assert!(error.message.contains("--target x86_64-unknown-linux-musl"));
+        assert!(error.message.contains("--target x86_64-unknown-linux-gnu"));
         assert!(server.received_requests().await.unwrap().is_empty());
         let bad = build(&binary_args(&dir, false, &["linux"]), None, fake_compile)
             .await
@@ -1047,7 +1047,7 @@ containers:
             .unwrap();
         assert!(
             dir.path()
-                .join(".iii/build/calc-x86_64-unknown-linux-musl.tar.gz")
+                .join(".iii/build/calc-x86_64-unknown-linux-gnu.tar.gz")
                 .is_file()
         );
     }
