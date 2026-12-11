@@ -626,15 +626,24 @@ pub struct Measure {
 impl Measure {
     /// Its host side; `dir` is a folder of the check for the raw data.
     pub async fn new(coverage: &build::Coverage, dir: &Path) -> Result<Measure, FxError> {
-        let (tool, folder, map_folder, binary, dir) = (
+        let (tool, folder, binary, dir) = (
             coverage.tool,
             coverage.folder.clone(),
-            coverage.map_folder.clone(),
             coverage.binary.clone(),
             dir.to_path_buf(),
         );
-        let host = tokio::task::spawn_blocking(move || {
-            HostCoverage::new(tool, &folder, map_folder.as_deref(), &dir, binary)
+        // A Rust build in the builder VM: its map paths, and the LLVM tools of its Rust.
+        let vm_build = match (&coverage.map_folder, &coverage.llvm_tools, &coverage.binary) {
+            (Some(map), Some(tools), Some(binary)) => {
+                Some((map.clone(), tools.clone(), binary.clone()))
+            }
+            _ => None,
+        };
+        let host = tokio::task::spawn_blocking(move || match vm_build {
+            Some((map, tools, binary)) => {
+                HostCoverage::for_rust_build(&folder, &map, tools, &dir, binary)
+            }
+            None => HostCoverage::new(tool, &folder, &dir, binary),
         })
         .await
         .map_err(|error| FxError::CoverageLost(format!("the coverage: {error}")))?

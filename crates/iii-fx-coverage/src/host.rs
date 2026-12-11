@@ -58,17 +58,14 @@ pub struct HostCoverage {
 }
 
 impl HostCoverage {
-    /// For the worker in `worker_folder` (the folder of its source on the
-    /// host). `map_folder`: the worker's folder as its build saw it, when the
-    /// build ran in another place (a Rust build in a VM); the paths of the
-    /// coverage map are under it. `dir` is a folder of the check for the raw
-    /// data: it is removed and made again, as validate.py does. `binary` is
-    /// the Rust binary that the build made with [`crate::build_additions`].
-    /// V8 and coverage.py need no tool on the host.
+    /// For the worker in `worker_folder` (the folder of its source, as its
+    /// build saw it). `dir` is a folder of the check for the raw data: it is
+    /// removed and made again, as validate.py does. `binary` is the Rust
+    /// binary that the build made with [`crate::build_additions`]. V8 and
+    /// coverage.py need no tool on the host.
     pub fn new(
         tool: Tool,
         worker_folder: &Path,
-        map_folder: Option<&Path>,
         dir: &Path,
         binary: Option<PathBuf>,
     ) -> Result<Self> {
@@ -85,14 +82,32 @@ impl HostCoverage {
                 if binary.is_none() {
                     bail!("the coverage of a Rust worker needs its binary");
                 }
-                (llvm_tools(worker_folder)?, String::new())
+                (llvm_tools(worker_folder, None)?, String::new())
             }
             Tool::V8 | Tool::CoveragePy => (PathBuf::new(), String::new()),
         };
-        let mut coverage = Self::from_parts(tool, worker_folder, dir, binary, program, module)?;
-        if let Some(map_folder) = map_folder {
-            coverage.map_folder = map_folder.to_path_buf();
-        }
+        Self::from_parts(tool, worker_folder, dir, binary, program, module)
+    }
+
+    /// For a Rust worker in `worker_folder` whose build ran in another place
+    /// (the builder VM): the paths of its coverage map are under `map_folder`,
+    /// and `llvm_tools` is the LLVM tools folder of the Rust of that build.
+    pub fn for_rust_build(
+        worker_folder: &Path,
+        map_folder: &Path,
+        llvm_tools: PathBuf,
+        dir: &Path,
+        binary: PathBuf,
+    ) -> Result<Self> {
+        let mut coverage = Self::from_parts(
+            Tool::Llvm,
+            worker_folder,
+            dir,
+            Some(binary),
+            llvm_tools,
+            String::new(),
+        )?;
+        coverage.map_folder = map_folder.to_path_buf();
         Ok(coverage)
     }
 
@@ -1046,6 +1061,45 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_rust_build_in_a_vm_has_its_tools_and_the_paths_of_the_vm() {
+        let work = tempfile::tempdir().unwrap();
+        let tools = work.path().join("tools");
+        let folder = work.path().join("worker");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(folder.join("src/main.rs"), "fn main() {\n    a();\n}\n").unwrap();
+        script(
+            &tools.join("llvm-profdata"),
+            "out=''; for a; do out=$a; done\ntouch \"$out\"\n",
+        );
+        let guest = Path::new("/fx/src").join(folder.strip_prefix("/").unwrap());
+        script(
+            &tools.join("llvm-cov"),
+            &format!(
+                "cat <<'EOF'\n{}\nEOF\n",
+                export(&[(
+                    &format!("{}/src/main.rs", guest.display()),
+                    "[[1,11,1,true,true,false],[3,2,0,false,false,false]]"
+                )])
+            ),
+        );
+        let mut host = HostCoverage::for_rust_build(
+            &folder,
+            &guest,
+            tools.clone(),
+            &work.path().join("data"),
+            work.path().join("bin"),
+        )
+        .unwrap();
+        assert_eq!((host.tool, &host.program), (Tool::Llvm, &tools));
+        let snapshot = host
+            .add(&next(&host, &[("./worker.profraw", b"one")]))
+            .unwrap();
+        assert_eq!(snapshot.last["src/main.rs"], [1, 2]);
+    }
+
     /// Fake LLVM tools: llvm-profdata logs its raws, rejects a raw that says
     /// `bad`, and writes the others into its output; llvm-cov prints
     /// `export`, or fails when `cov_fails`.
@@ -1178,7 +1232,7 @@ mod tests {
     fn add_takes_the_new_archives_and_stops_at_a_bad_one() {
         let work = tempfile::tempdir().unwrap();
         let data = work.path().join("data");
-        let mut host = HostCoverage::new(Tool::V8, work.path(), None, &data, None).unwrap();
+        let mut host = HostCoverage::new(Tool::V8, work.path(), &data, None).unwrap();
         let summary = |last: &str, ran: u32| {
             format!(
                 r#"{{"last":{{"main.js":{last}}},"total":{{"main.js":{{"lines":4,"ran":{ran},"partly":[],"not_run":[]}}}}}}"#
@@ -1394,16 +1448,16 @@ mod tests {
     fn new_refuses_a_go_worker_with_no_go_mod_and_a_rust_worker_with_no_binary() {
         let work = tempfile::tempdir().unwrap();
         let data = work.path().join("data");
-        assert!(HostCoverage::new(Tool::V8, work.path(), None, &data, None).is_ok());
-        assert!(HostCoverage::new(Tool::CoveragePy, work.path(), None, &data, None).is_ok());
-        assert!(HostCoverage::new(Tool::Llvm, work.path(), None, &data, None).is_err());
-        assert!(HostCoverage::new(Tool::GoCover, work.path(), None, &data, None).is_err());
+        assert!(HostCoverage::new(Tool::V8, work.path(), &data, None).is_ok());
+        assert!(HostCoverage::new(Tool::CoveragePy, work.path(), &data, None).is_ok());
+        assert!(HostCoverage::new(Tool::Llvm, work.path(), &data, None).is_err());
+        assert!(HostCoverage::new(Tool::GoCover, work.path(), &data, None).is_err());
         fs::write(
             work.path().join("go.mod"),
             "// x\nmodule example.com/w\n\ngo 1.24\n",
         )
         .unwrap();
-        let host = HostCoverage::new(Tool::GoCover, work.path(), None, &data, None).unwrap();
+        let host = HostCoverage::new(Tool::GoCover, work.path(), &data, None).unwrap();
         assert_eq!(host.module, "example.com/w");
     }
 

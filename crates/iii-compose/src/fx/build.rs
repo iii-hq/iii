@@ -689,8 +689,8 @@ pub(crate) fn executable_of(messages: &str, bin: &str) -> Option<PathBuf> {
         .next_back()
 }
 
-/// Checks each tool of `plan` on the host; the LLVM tools are added when the
-/// worker's Rust has none. Gives the LLVM tools folder.
+/// Checks each tool of `plan` on the host; the LLVM tools (of the Rust of the
+/// builder VM) are added when that Rust has none. Gives the LLVM tools folder.
 pub(crate) async fn preflight(plan: &Plan, request: &Request) -> Result<Option<PathBuf>, String> {
     let mut missing = Vec::new();
     let mut llvm = None;
@@ -704,9 +704,13 @@ pub(crate) async fn preflight(plan: &Plan, request: &Request) -> Result<Option<P
             }
             Need::LlvmTools => {
                 let folder = request.folder.clone();
-                match tokio::task::spawn_blocking(move || llvm_tools(&folder)).await {
+                let tools = move || {
+                    let image = super::builder::rust_image(&folder).map_err(|e| e.to_string())?;
+                    llvm_tools(&folder, Some(image.toolchain())).map_err(|e| format!("{e:#}"))
+                };
+                match tokio::task::spawn_blocking(tools).await {
                     Ok(Ok(tools)) => llvm = Some(tools),
-                    Ok(Err(error)) => missing.push(format!("{error:#}")),
+                    Ok(Err(error)) => missing.push(error),
                     Err(error) => missing.push(format!("the LLVM tools: {error}")),
                 }
             }

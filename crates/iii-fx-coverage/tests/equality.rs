@@ -78,7 +78,7 @@ fn assert_same(snapshot: &Option<Snapshot>, expected_file: &str) {
 fn vm_snapshots(tool: Tool, name: &str) {
     let work = tempfile::tempdir().unwrap();
     let mut host =
-        HostCoverage::new(tool, &fixture(name), None, &work.path().join("host"), None).unwrap();
+        HostCoverage::new(tool, &fixture(name), &work.path().join("host"), None).unwrap();
     for n in 1..=SNAPSHOTS {
         let bytes = read(&format!("{name}/s{n}.out")).into_bytes();
         let archive = Archive {

@@ -111,6 +111,12 @@ impl RustImage {
     pub fn reference(&self) -> String {
         format!("docker.io/library/rust:{}-slim-bookworm", self.tag)
     }
+
+    /// The Rust that builds in the VM: the channel of the toolchain file, else
+    /// the Rust of the image.
+    pub fn toolchain(&self) -> &str {
+        self.channel.as_deref().unwrap_or(DEFAULT_RUST)
+    }
 }
 
 /// `1.97.1` or `1.97`: a channel that names a Rust release.
@@ -620,6 +626,8 @@ mod tests {
             let image = RustImage::of(Some(channel));
             assert_eq!(image.tag, DEFAULT_RUST, "{channel}");
             assert_eq!(image.channel.as_deref(), Some(channel));
+            // The host reads the coverage with the LLVM tools of this Rust.
+            assert_eq!(image.toolchain(), channel);
         }
     }
 
@@ -638,6 +646,8 @@ mod tests {
             );
         }
         assert_eq!(DEFAULT_RUST, "1.97.1");
+        assert_eq!(RustImage::of(None).toolchain(), DEFAULT_RUST);
+        assert_eq!(RustImage::of(Some("1.95.0")).toolchain(), "1.95.0");
     }
 
     #[test]

@@ -166,13 +166,22 @@ pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAddit
 
 /// The LLVM tools of the Rust that builds in `folder`. A worker can pin its own
 /// Rust (rust-toolchain.toml), and its coverage data is readable only by the
-/// LLVM of that Rust. When that Rust has no tools, this adds them with
-/// `rustup component add llvm-tools`.
-pub fn llvm_tools(folder: &Path) -> Result<PathBuf> {
+/// LLVM of that Rust. `toolchain`: the Rust of a build in another place, as
+/// `RUSTUP_TOOLCHAIN` (it also wins over an inherited one); `None`: the Rust
+/// that rustup picks in `folder`. When that Rust has no tools, this adds them
+/// with `rustup component add llvm-tools`.
+pub fn llvm_tools(folder: &Path, toolchain: Option<&str>) -> Result<PathBuf> {
+    let command = |program: &str| {
+        let mut command = Command::new(program);
+        command.current_dir(folder);
+        if let Some(toolchain) = toolchain {
+            command.env("RUSTUP_TOOLCHAIN", toolchain);
+        }
+        command
+    };
     let rustc = |args: &[&str]| -> Result<String> {
-        let out = Command::new("rustc")
+        let out = command("rustc")
             .args(args)
-            .current_dir(folder)
             .output()
             .with_context(|| format!("cannot run rustc in {}", folder.display()))?;
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -189,16 +198,20 @@ pub fn llvm_tools(folder: &Path) -> Result<PathBuf> {
         .join("bin");
     if !tools.join("llvm-cov").exists() {
         // The output is of no use: the check below says what is missing.
-        let _ = Command::new("rustup")
+        let _ = command("rustup")
             .args(["component", "add", "llvm-tools"])
-            .current_dir(folder)
             .output();
     }
     if !tools.join("llvm-cov").exists() {
-        bail!(
-            "the LLVM tools of the Rust of {} are not there. Run `rustup component add llvm-tools` in it.",
-            folder.display()
-        );
+        match toolchain {
+            Some(toolchain) => bail!(
+                "the LLVM tools of Rust {toolchain} are not there. Run `rustup toolchain install {toolchain} --component llvm-tools`."
+            ),
+            None => bail!(
+                "the LLVM tools of the Rust of {} are not there. Run `rustup component add llvm-tools` in it.",
+                folder.display()
+            ),
+        }
     }
     Ok(tools)
 }

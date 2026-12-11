@@ -286,6 +286,16 @@ fn rust_workers_build_in_the_builder_vm() {
         assert_eq!(output, "hello\n");
         assert_eq!(fs::read_dir(run.join("pids")).expect("pids").count(), 1);
         assert!(run.join("worker.profraw").is_file());
+        // The host LLVM tools of the worker's Rust read the profile of the VM build.
+        let tools = coverage.llvm_tools.clone().expect("the LLVM tools");
+        let merged = Command::new(tools.join("llvm-profdata"))
+            .args(["merge", "-sparse"])
+            .arg(run.join("worker.profraw"))
+            .arg("-o")
+            .arg(run.join("worker.profdata"))
+            .output()
+            .expect("llvm-profdata");
+        assert!(merged.status.success(), "{merged:?}");
     }
 
     let binary = assert_program(&built[1], &temp, "plain");
