@@ -137,12 +137,15 @@ a string. Pass `raw: true` to `configuration::get` to read the stored template f
 
 ## Registration namespace timeout
 
-When a WebSocket connection opens, the engine starts a namespace resolution timer. Until
-`engine::workers::register` resolves the connection namespace, the engine holds registration-related
-messages from that connection. If the worker registration arrives before the timeout, the engine
-assigns its `namespace` value, or `default` when the value is absent, and processes the held messages.
-If the timeout expires first, the engine assigns `default`. A later worker registration cannot change
-the assigned namespace.
+The timeout applies only to legacy WebSocket connections that omit both the `x-iii-worker-namespace`
+header and the `iii_worker_namespace` query parameter. The engine holds registration messages until
+`engine::workers::register` supplies the namespace (`default` if omitted) or the timer expires.
+If the timer expires first, the engine fixes the namespace at `default` and processes the queue.
+A later announcement of a different namespace closes the connection and removes its registrations.
+
+If the connection declares a namespace in the header or query parameter, registrations wait until
+`engine::workers::register` confirms the same authorized namespace and the engine admits the worker
+name. There is no timed fallback to `default`; increasing the timeout cannot unblock this connection.
 
 `registration_namespace_grace_ms` is a global engine setting. Set it at the root of `config.yaml`.
 The engine reads it when it starts:
@@ -152,8 +155,7 @@ registration_namespace_grace_ms: 10000
 ```
 
 The default is `5000 ms`. Set `III_NAMESPACE_GRACE_MS` in the engine process environment, not in a
-worker environment. It applies to namespace resolution for all new worker connections and overrides
-`registration_namespace_grace_ms`.
+worker environment. It overrides `registration_namespace_grace_ms` for legacy connections only.
 
 ## Observers
 

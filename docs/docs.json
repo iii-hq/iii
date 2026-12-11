@@ -158,7 +158,7 @@
   "navigation": {
     "versions": [
       {
-        "version": "0.28.x",
+        "version": "0.29.x",
         "tag": "Next",
         "tabs": [
           {
@@ -320,7 +320,7 @@
         ]
       },
       {
-        "version": "0.27.x",
+        "version": "0.28.x",
         "tag": "Latest",
         "default": true,
         "tabs": [
@@ -470,6 +470,167 @@
                 "group": "CLI reference",
                 "pages": [
                   "cli-reference/index"
+                ]
+              }
+            ]
+          },
+          {
+            "tab": "Changelog",
+            "pages": [
+              "changelog/index"
+            ]
+          }
+        ]
+      },
+      {
+        "version": "0.27.x",
+        "tabs": [
+          {
+            "tab": "Docs",
+            "groups": [
+              {
+                "group": "Getting Started",
+                "pages": [
+                  "0-27-0/index",
+                  "0-27-0/install",
+                  "0-27-0/quickstart",
+                  "0-27-0/troubleshooting"
+                ]
+              },
+              {
+                "group": "Using iii",
+                "pages": [
+                  "0-27-0/using-iii/workers",
+                  "0-27-0/using-iii/functions",
+                  "0-27-0/using-iii/observers",
+                  "0-27-0/using-iii/workers-registry",
+                  "0-27-0/using-iii/namespaces",
+                  "0-27-0/using-iii/engine",
+                  "0-27-0/using-iii/compose",
+                  "0-27-0/using-iii/configuration",
+                  "0-27-0/using-iii/ade",
+                  "0-27-0/using-iii/cli",
+                  "0-27-0/using-iii/deployment",
+                  "0-27-0/using-iii/streaming"
+                ]
+              },
+              {
+                "group": "Understanding iii",
+                "expanded": false,
+                "pages": [
+                  "0-27-0/understanding-iii/index",
+                  "0-27-0/understanding-iii/engine",
+                  "0-27-0/understanding-iii/compose",
+                  "0-27-0/understanding-iii/namespaces",
+                  "0-27-0/understanding-iii/streaming"
+                ]
+              },
+              {
+                "group": "Creating Workers",
+                "pages": [
+                  "0-27-0/creating-workers/index",
+                  {
+                    "group": "Common Workers",
+                    "pages": [
+                      "0-27-0/creating-workers/database",
+                      "0-27-0/creating-workers/http",
+                      "0-27-0/creating-workers/queues",
+                      "0-27-0/how-to/schedule-cron-task",
+                      "0-27-0/creating-workers/observability",
+                      "0-27-0/creating-workers/sandboxes",
+                      "0-27-0/creating-workers/worker-manager"
+                    ]
+                  },
+                  "0-27-0/creating-workers/workers",
+                  "0-27-0/creating-workers/functions",
+                  "0-27-0/creating-workers/observable-functions",
+                  "0-27-0/creating-workers/worker-manifest",
+                  "0-27-0/creating-workers/streaming",
+                  {
+                    "group": "Patterns",
+                    "pages": [
+                      "0-27-0/patterns/reactive-state-pattern",
+                      "0-27-0/patterns/adapter-pattern"
+                    ]
+                  }
+                ]
+              },
+              {
+                "group": "Upgrading",
+                "pages": [
+                  "0-27-0/upgrading/from-0-26-x",
+                  "0-27-0/upgrading/explicit-vm-workers",
+                  "0-27-0/upgrading/from-0-25-x",
+                  "0-27-0/upgrading/sandbox-worker",
+                  "0-27-0/upgrading/from-0-24-x",
+                  "0-27-0/upgrading/migrate-from-streams",
+                  "0-27-0/upgrading/migrate-from-http-functions",
+                  "0-27-0/upgrading/workers-to-compose",
+                  "0-27-0/upgrading/from-0-22-x"
+                ]
+              }
+            ]
+          },
+          {
+            "tab": "Tutorials",
+            "groups": [
+              {
+                "group": "Linkly",
+                "pages": [
+                  "0-27-0/tutorials/linkly/overview",
+                  "0-27-0/tutorials/linkly/agentic",
+                  "0-27-0/tutorials/linkly/foundations",
+                  "0-27-0/tutorials/linkly/observability",
+                  "0-27-0/tutorials/linkly/persistence",
+                  "0-27-0/tutorials/linkly/durable-execution",
+                  "0-27-0/tutorials/linkly/streaming",
+                  "0-27-0/tutorials/linkly/channels",
+                  "0-27-0/tutorials/linkly/frontend"
+                ]
+              }
+            ]
+          },
+          {
+            "tab": "SDK & Engine Reference",
+            "groups": [
+              {
+                "group": "Engine protocol",
+                "pages": [
+                  "0-27-0/reference/engine-protocol",
+                  "0-27-0/reference/filters"
+                ]
+              },
+              {
+                "group": "Compose",
+                "pages": [
+                  "0-27-0/reference/vm-workers"
+                ]
+              },
+              {
+                "group": "Language SDKs",
+                "expanded": true,
+                "pages": [
+                  "0-27-0/reference/sdk-node",
+                  "0-27-0/reference/sdk-python",
+                  "0-27-0/reference/sdk-rust",
+                  "0-27-0/reference/sdk-go",
+                  "0-27-0/reference/sdk-browser"
+                ]
+              },
+              {
+                "group": "Helpers",
+                "expanded": true,
+                "pages": [
+                  "0-27-0/reference/helpers-node",
+                  "0-27-0/reference/helpers-python",
+                  "0-27-0/reference/helpers-rust",
+                  "0-27-0/reference/helpers-go"
+                ]
+              },
+              {
+                "group": "CLI reference",
+                "pages": [
+                  "0-27-0/cli-reference/index"
                 ]
               }
             ]
