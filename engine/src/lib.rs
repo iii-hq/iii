@@ -21,6 +21,7 @@ pub mod services;
 pub mod telemetry;
 pub mod timestamps;
 pub(crate) mod update_ops;
+pub mod version;
 pub mod worker_connections;
 
 pub mod workers {

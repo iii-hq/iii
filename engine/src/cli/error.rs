@@ -102,6 +102,12 @@ pub enum RegistryError {
 
     #[error("No releases found for {binary}. This binary may not yet be available for download.")]
     NoReleasesAvailable { binary: String },
+
+    #[error(
+        "{binary} has more releases than the {read} newest that were read, so its latest one \
+         cannot be told. Name the version to install."
+    )]
+    ReleaseListTooLong { binary: String, read: usize },
 }
 
 #[derive(Error, Debug)]

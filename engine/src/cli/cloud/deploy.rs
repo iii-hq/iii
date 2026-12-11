@@ -7,8 +7,12 @@
 //! `iii cloud deploy`: sends the code of the folder (`uploads.create`, the archive `pack` makes)
 //! and creates a deployment of it (`cloud::deployments::create` with `upload`), or, with
 //! `--commit`, a deployment of that commit of the project's GitHub repository; either with the CI
-//! run that asks for it (`ci`). With `--wait`, the deployment's events until it ends. The same
-//! contract as `iii-cloud deploy` (iii-cloud's `crates/cli`).
+//! run that asks for it (`ci`). To an environment built by its CI (`deploy_trigger: prebuilt`),
+//! only the compose file and lock `iii build --publish` wrote are sent ([`built_by_ci`]), and a
+//! commit is refused; an iii cloud that doesn't say how the environment deploys gets the folder,
+//! with a warning. With `--wait`, the deployment's events until it ends. The same
+//! contract as `iii-cloud deploy` (iii-cloud's `crates/cli`). Where it goes ([`resolve`]) and how a
+//! deployment is followed once created ([`started`]) are `iii cloud rollback`'s too.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,8 +33,8 @@ pub struct DeployArgs {
     #[command(flatten)]
     pub cloud: CloudUrlArgs,
 
-    /// The environment to deploy, by name (`production`, `staging`...). Not needed with an API
-    /// key: the key is for one environment.
+    /// The environment to deploy, by name (`production`, `staging`...). With an API key, only for
+    /// a key of several environments: a key of one names it.
     #[arg(long, value_name = "NAME")]
     pub env: Option<String>,
 
@@ -76,6 +80,24 @@ pub struct DeployArgs {
     pub json: bool,
 }
 
+impl DeployArgs {
+    /// Where the deployment goes, as the command line asks, and what an API key needs for it.
+    fn ask(&self) -> Ask<'_> {
+        let mut needs = vec![("deploy", "to start a deployment")];
+        // Following a deployment reads it: a key with `deploy` alone can start one, not watch it.
+        if self.wait {
+            needs.push(("read", "to follow the deployment with --wait"));
+        }
+        Ask {
+            env: self.env.as_deref(),
+            project: self.project.as_deref(),
+            team: self.team.as_deref(),
+            action: "deploy",
+            needs,
+        }
+    }
+}
+
 /// A commit as `deployments.create` takes it: `^[0-9a-f]{7,40}$`, lowercased.
 fn commit(raw: &str) -> Result<String, String> {
     let sha = raw.trim().to_ascii_lowercase();
@@ -91,7 +113,7 @@ const LONGEST: u64 = 7 * 24 * 3600;
 
 /// `90s`, `30m`, `1h30m`, `2h`, or seconds alone (`600`): hours, minutes and seconds in that
 /// order, each once. The grammar of the `iii-cloud` CLI.
-fn duration(raw: &str) -> Result<Duration, String> {
+pub(super) fn duration(raw: &str) -> Result<Duration, String> {
     let text = raw.trim();
     let bad = || format!("`{text}` is not a duration: use h, m and s, such as 90s, 30m or 1h30m");
     if text.is_empty() {
@@ -179,7 +201,7 @@ struct Repository {
     full_name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Environment {
     pub id: String,
     pub name: String,
@@ -188,6 +210,27 @@ pub struct Environment {
     /// `None`: an environment without a branch, which deploys only the code its CI sends.
     #[serde(default)]
     pub branch: Option<String>,
+    /// What starts a deployment and who builds it: `push`, `ci` or `prebuilt` (built by its CI,
+    /// which sends only the compose file and the lock). `None` where iii cloud does not say it,
+    /// which deploys as `push` and `ci` do.
+    #[serde(default)]
+    pub deploy_trigger: Option<String>,
+    /// The compose file iii cloud deploys, from the repository root (inside the environment's
+    /// root directory). `None` where iii cloud does not say it.
+    #[serde(default)]
+    pub manifest: Option<String>,
+    /// The directory it deploys from, from the repository root, as `keys.current` says it.
+    #[serde(default)]
+    pub root_directory: Option<String>,
+    /// Its settings, as `environments.list` says them: the root directory is there.
+    #[serde(default)]
+    settings: Option<EnvironmentSettings>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct EnvironmentSettings {
+    #[serde(default)]
+    root_directory: Option<String>,
 }
 
 impl Environment {
@@ -203,13 +246,28 @@ impl Environment {
     }
 }
 
-/// What `keys.current` answers: the key, and the one environment it acts in.
-#[derive(Debug, Deserialize)]
+/// What `keys.current` answers: the key, and the environments it acts in.
+#[derive(Debug)]
 pub struct KeyInfo {
     pub key: KeyMeta,
     pub team: Team,
     pub project: Project,
-    pub environment: Environment,
+    /// Every environment of the key, in the key's order (never empty).
+    pub environments: Vec<Environment>,
+}
+
+/// The answer of `keys.current` as iii cloud sends it. A key of several environments lists them in
+/// `environments` and has `environment: null`, so that an older CLI fails rather than act in one
+/// of them; an older iii cloud sends only `environment`.
+#[derive(Deserialize)]
+struct KeyAnswer {
+    key: KeyMeta,
+    team: Team,
+    project: Project,
+    #[serde(default)]
+    environment: Option<Environment>,
+    #[serde(default)]
+    environments: Option<Vec<Environment>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,10 +282,28 @@ pub struct KeyMeta {
 
 impl KeyInfo {
     pub fn read(answer: &Value) -> Result<Self, CliError> {
-        serde_json::from_value(answer.clone()).map_err(|e| {
+        let unexpected = |why: String| {
             CliError::failed(format!(
-                "iii cloud sent an unexpected `keys::current` answer ({e}): check --cloud-url, it is the address of iii cloud"
+                "iii cloud sent an unexpected `keys::current` answer ({why}): check --cloud-url, it is the address of iii cloud"
             ))
+        };
+        let KeyAnswer {
+            key,
+            team,
+            project,
+            environment,
+            environments,
+        } = serde_json::from_value(answer.clone()).map_err(|e| unexpected(e.to_string()))?;
+        let environments = match (environments, environment) {
+            (Some(all), _) if !all.is_empty() => all,
+            (_, Some(one)) => vec![one],
+            _ => return Err(unexpected("no environment".to_owned())),
+        };
+        Ok(Self {
+            key,
+            team,
+            project,
+            environments,
         })
     }
 }
@@ -258,7 +334,8 @@ fn list<T: for<'de> Deserialize<'de>>(answer: &Value, key: &str) -> Result<Vec<T
         .map_err(|_| CliError::failed(format!("iii cloud sent an unexpected `{key}` answer")))
 }
 
-fn pick_team<'a>(teams: &'a [Team], wanted: Option<&str>) -> Result<&'a Team, CliError> {
+/// The team `wanted` names, by slug or id; without one, the only team.
+pub fn pick_team<'a>(teams: &'a [Team], wanted: Option<&str>) -> Result<&'a Team, CliError> {
     match (wanted, teams) {
         (Some(w), _) => teams
             .iter()
@@ -448,13 +525,18 @@ fn check_fresh(dir: &Path, compose: &str) -> Result<BuiltFrom, CliError> {
 
 /// What `iii build --publish` wrote to `.iii/cloud/` of `dir`, as (path from `dir`, bytes): the
 /// compose file and lock sent in place of the ones they were built from. None written, none sent;
-/// written, they must still be fresh.
-fn built_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, CliError> {
+/// written, they must still be fresh. `prebuilt`: for an environment built by its CI, which takes
+/// nothing else, so deleting them is no way out.
+fn built_files(dir: &Path, prebuilt: bool) -> Result<Vec<(String, Vec<u8>)>, CliError> {
     let compose = dir.join(".iii/cloud/worker-compose.yaml");
     if !compose.is_file() {
         return Ok(vec![]);
     }
-    let again = "run `iii build --publish` again, or delete .iii/cloud/";
+    let again = if prebuilt {
+        "run `iii build --publish` again"
+    } else {
+        "run `iii build --publish` again, or delete .iii/cloud/"
+    };
     let read = |path: &Path| {
         std::fs::read(path)
             .map_err(|e| CliError::usage(format!("cannot read {}: {e}: {again}", path.display())))
@@ -469,23 +551,206 @@ fn built_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, CliError> {
     Ok(vec![(source, text), (source_lock, lock)])
 }
 
-/// What the deployment runs.
+/// What the deployment runs, as the command line asks.
 enum Code {
-    /// The folder's code, sent: the folder, how it is named, and the built files in place of
-    /// their sources.
+    /// The folder's code: the folder, and how it is named.
+    Folder { dir: PathBuf, shown: String },
+    /// That commit of the project's repository.
+    Commit(String),
+}
+
+/// What is sent, once the environment says how it deploys.
+enum Sent {
+    /// Nothing: iii cloud deploys that commit.
+    Commit(String),
+    /// The folder (how it is named), with the built files in place of their sources.
     Folder {
         dir: PathBuf,
         shown: String,
         built: Vec<(String, Vec<u8>)>,
     },
-    /// That commit of the project's repository.
-    Commit(String),
+    /// The compose file and lock `iii build --publish` wrote, alone, for an environment built by
+    /// its CI: how the folder is named, and the files at the paths iii cloud reads them from.
+    Built {
+        shown: String,
+        files: Vec<(String, Vec<u8>)>,
+    },
+}
+
+/// A path inside the repository as iii cloud keeps one: `/` separated, with no empty, `.` or `..`
+/// segment.
+fn repository_path(path: &str) -> bool {
+    !path.contains('\\') && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
+}
+
+/// Where a folder is in its git repository.
+#[derive(Debug, PartialEq)]
+enum Place {
+    /// In none: no `.git` in it or in a folder above it.
+    Outside,
+    /// In one, at this path from its top: empty at the top, `services/a/` in a folder of it.
+    At(String),
+}
+
+/// Where `dir` is in its git repository. Outside one when no `.git` (a folder, or a worktree's
+/// file) is in `dir` or a folder above it, below `ceiling` (as git's `GIT_CEILING_DIRECTORIES`: a
+/// test's folder, which may sit in a checkout); else as `git` (the program) says, without the
+/// `GIT_DIR` and `GIT_WORK_TREE` of the environment, so that the folder's own repository answers.
+/// A `.git` git can't read (no git installed, a checkout of another user that git does not trust)
+/// is refused: which compose file the folder holds would be a guess.
+fn place_in_repository(dir: &Path, git: &str, ceiling: Option<&Path>) -> Result<Place, CliError> {
+    let dir = std::fs::canonicalize(dir)
+        .map_err(|e| CliError::usage(format!("cannot read {}: {e}", dir.display())))?;
+    let ceiling = ceiling.and_then(|c| std::fs::canonicalize(c).ok());
+    let Some(top) = dir
+        .ancestors()
+        .take_while(|a| Some(*a) != ceiling.as_deref())
+        .find(|a| a.join(".git").exists())
+    else {
+        return Ok(Place::Outside);
+    };
+    let mut command = std::process::Command::new(git);
+    command
+        .arg("-C")
+        .arg(&dir)
+        .args(["rev-parse", "--is-inside-work-tree", "--show-prefix"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE");
+    if let Some(ceiling) = &ceiling {
+        command.env("GIT_CEILING_DIRECTORIES", ceiling);
+    }
+    let top = top.display().to_string();
+    let out = match command.output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CliError::usage(format!(
+                "{top} is a git repository, but git is not installed here: install git (in the CI's image), {AGAIN_WITH_GIT}"
+            )));
+        }
+        Err(e) => {
+            return Err(CliError::usage(format!(
+                "git can't run in the repository at {top} ({e}): {AGAIN_WITH_GIT}"
+            )));
+        }
+    };
+    if !out.status.success() {
+        return Err(git_refused(&top, &String::from_utf8_lossy(&out.stderr)));
+    }
+    let said = String::from_utf8_lossy(&out.stdout);
+    let mut lines = said.lines();
+    Ok(match lines.next() {
+        // As git writes it: a folder's name may start with a space.
+        Some("true") => Place::At(lines.next().unwrap_or("").to_owned()),
+        _ => Place::Outside,
+    })
+}
+
+/// How a refusal for want of git ends.
+const AGAIN_WITH_GIT: &str = "then run `iii cloud deploy` again: git tells which compose file of the repository the folder holds";
+
+/// git failed in the repository at `top`, saying `stderr`: why, and the way out.
+fn git_refused(top: &str, stderr: &str) -> CliError {
+    CliError::usage(if stderr.contains("dubious ownership") {
+        format!(
+            "git refuses the repository at {top}, which another user owns (\"dubious ownership\"): run `git config --global --add safe.directory {top}`, {AGAIN_WITH_GIT}"
+        )
+    } else {
+        let why = stderr
+            .lines()
+            .map(|l| l.trim().trim_start_matches("fatal: "))
+            .find(|l| !l.is_empty())
+            .unwrap_or("it failed");
+        format!("git can't read the repository at {top} ({why}): fix it, {AGAIN_WITH_GIT}")
+    })
+}
+
+/// What an environment built by its CI (`deploy_trigger: prebuilt`) deploys of the folder: the
+/// compose file and lock `iii build --publish` wrote to `.iii/cloud/` (`built`), and nothing else.
+/// They go where iii cloud reads the environment's manifest and its lock (paths from the
+/// repository root, so inside the root directory); where it names no manifest, in its root
+/// directory, where iii cloud finds the one compose file; with neither, at the paths of their
+/// sources in the folder. A folder without those files, or files built from another compose file
+/// than the one iii cloud reads, is refused here, before anything is sent.
+fn built_by_ci(
+    target: &Target,
+    dir: &Path,
+    shown: String,
+    built: Vec<(String, Vec<u8>)>,
+) -> Result<Sent, CliError> {
+    let name = &target.environment_name;
+    let Ok([(source, compose), (source_lock, lock)]) = <[_; 2]>::try_from(built) else {
+        return Err(CliError::usage(format!(
+            "environment `{name}` is built by its CI, and {shown} has no files from `iii build --publish` in .iii/cloud/: run `iii build --publish` first, then `iii cloud deploy` (in the folder of the compose file, or name it with --dir)"
+        )));
+    };
+    let unexpected = |what: &str| {
+        CliError::failed(format!(
+            "iii cloud names `{what}` as where environment `{name}` deploys from, which is not a path of a repository: check --cloud-url, it is the address of iii cloud"
+        ))
+    };
+    // Where iii cloud reads the compose file and its lock, and how the environment says it.
+    let (at, lock_at, deploys) = match (&target.manifest, &target.root_directory) {
+        (Some(manifest), _) => {
+            if !repository_path(manifest) {
+                return Err(unexpected(manifest));
+            }
+            // As iii cloud names a manifest's lock.
+            let lock = format!(
+                "{}.lock",
+                manifest.strip_suffix(".yaml").unwrap_or(manifest)
+            );
+            (manifest.clone(), lock, format!("deploys {manifest}"))
+        }
+        (None, Some(root)) => {
+            if !repository_path(root) {
+                return Err(unexpected(root));
+            }
+            (
+                format!("{root}/{source}"),
+                format!("{root}/{source_lock}"),
+                format!("deploys the compose file in {root}/"),
+            )
+        }
+        (None, None) => {
+            return Ok(Sent::Built {
+                shown,
+                files: vec![(source, compose), (source_lock, lock)],
+            });
+        }
+    };
+    let file = at.rsplit('/').next().unwrap_or(&at);
+    // The source's path from the top of its repository, in one.
+    let from_top = match place_in_repository(dir, "git", None)? {
+        Place::At(prefix) => Some(format!("{prefix}{source}")),
+        Place::Outside => None,
+    };
+    let fits = match &from_top {
+        // From the top of the repository; or, for an environment without a branch, which never
+        // reads a repository (its project has none, or its branch isn't chosen yet), from the
+        // folder as the root of what is sent, as a folder is sent to `push` and `ci`.
+        Some(from_top) => at == *from_top || (target.branch.is_none() && at == source),
+        // Outside a repository, where the folder sits is unknown: the file's name must match.
+        None => file == source,
+    };
+    if !fits {
+        let built_from = from_top.as_deref().unwrap_or(&source);
+        let folder = at
+            .rsplit_once('/')
+            .map_or("the top of the repository", |(folder, _)| folder);
+        return Err(CliError::usage(format!(
+            "environment `{name}` {deploys}, but the files in .iii/cloud/ were built from {built_from}: run `iii build --publish -f {file}` in {folder}, then `iii cloud deploy` there"
+        )));
+    }
+    Ok(Sent::Built {
+        shown,
+        files: vec![(at, compose), (lock_at, lock)],
+    })
 }
 
 pub async fn run(args: &DeployArgs) -> Result<i32, CliError> {
     let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
     let out = Out::from_env(args.json);
-    // Read and refuse before the first call to iii cloud.
+    // The folder is read once the environment says how it deploys (`execute`).
     let code = match &args.commit {
         Some(sha) => {
             if dir.join(".iii/cloud/worker-compose.yaml").is_file() {
@@ -496,7 +761,6 @@ pub async fn run(args: &DeployArgs) -> Result<i32, CliError> {
             Code::Commit(sha.clone())
         }
         None => Code::Folder {
-            built: built_files(&dir)?,
             shown: args
                 .dir
                 .as_ref()
@@ -516,88 +780,163 @@ pub async fn run(args: &DeployArgs) -> Result<i32, CliError> {
     execute(&cloud, &out, args, code, run, remote.as_deref(), PACE).await
 }
 
-/// Where a deployment goes, and the names its console URL is made of.
-struct Target {
-    team_id: String,
-    team_slug: String,
-    project_slug: String,
-    environment_id: String,
-    environment_name: String,
+/// Where a command acts, as its command line asks (`--env`, `--project`, `--team`), and what an
+/// API key needs for it.
+pub(super) struct Ask<'a> {
+    pub env: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub team: Option<&'a str>,
+    /// What the command does to the environment, for a session that names none: `deploy`.
+    pub action: &'static str,
+    /// The permissions an API key needs, each with what it needs it for.
+    pub needs: Vec<(&'static str, &'static str)>,
+}
+
+/// Where a command acts, and the names its console URL is made of.
+pub(super) struct Target {
+    pub team_id: String,
+    pub team_slug: String,
+    pub project_slug: String,
+    pub environment_id: String,
+    pub environment_name: String,
     /// `None` for an environment without a branch.
-    branch: Option<String>,
+    pub branch: Option<String>,
+    pub production: bool,
+    /// What starts its deployments and who builds them (`push`, `ci`, `prebuilt`), when iii cloud
+    /// says it.
+    pub deploy_trigger: Option<String>,
+    /// The compose file it deploys, from the repository root, when iii cloud says it.
+    pub manifest: Option<String>,
+    /// The directory it deploys from, from the repository root; `None` for the root.
+    pub root_directory: Option<String>,
     /// `Acme / web / production`.
-    path: String,
+    pub path: String,
 }
 
-fn path(team: &Team, project: &Project, environment: &Environment) -> String {
-    let team = if team.name.is_empty() {
-        &team.slug
-    } else {
-        &team.name
-    };
-    format!("{team} / {} / {}", project.name, environment.name)
-}
+impl Target {
+    fn of(team: &Team, project: &Project, environment: &Environment) -> Self {
+        let shown = if team.name.is_empty() {
+            &team.slug
+        } else {
+            &team.name
+        };
+        Self {
+            team_id: team.id.clone(),
+            team_slug: team.slug.clone(),
+            project_slug: project.endpoint_slug.clone(),
+            environment_id: environment.id.clone(),
+            environment_name: environment.name.clone(),
+            branch: environment.branch.clone(),
+            production: environment.production,
+            deploy_trigger: environment.deploy_trigger.clone(),
+            manifest: environment.manifest.clone(),
+            root_directory: environment.root_directory.clone().or_else(|| {
+                environment
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.root_directory.clone())
+            }),
+            path: format!("{shown} / {} / {}", project.name, environment.name),
+        }
+    }
 
-/// An API key is for one environment: `--team/--project/--env`, when given, must name it, and the
-/// key must hold what the command needs.
-fn key_target(args: &DeployArgs, key: KeyInfo) -> Result<Target, CliError> {
-    let differs = |given: &Option<String>, names: &[&str]| {
-        given.as_deref().is_some_and(|g| !names.contains(&g))
-    };
-    let (team, project, environment) = (&key.team, &key.project, &key.environment);
-    if differs(&args.team, &[&team.slug, &team.id])
-        || differs(
-            &args.project,
-            &[&project.name, &project.endpoint_slug, &project.id],
+    /// Built by its CI (`deploy_trigger: prebuilt`): it deploys only the compose file and lock
+    /// `iii build --publish` wrote, and builds nothing.
+    pub fn prebuilt(&self) -> bool {
+        self.deploy_trigger.as_deref() == Some("prebuilt")
+    }
+
+    /// The environment's Deployments page in the console of `cloud_url`.
+    pub fn deployments_url(&self, cloud_url: &str) -> String {
+        format!(
+            "{cloud_url}/{}/{}/{}/deployments",
+            self.team_slug, self.project_slug, self.environment_name
         )
-        || differs(&args.env, &[&environment.name, &environment.id])
-    {
-        return Err(CliError::usage(format!(
-            "this API key is for environment `{}` of project `{}` in team `{}`: drop --team/--project/--env, or use a key for the environment you mean",
-            environment.name, project.name, team.slug
-        )));
     }
-    key.key.needs("deploy", "to start a deployment")?;
-    // Following a deployment reads it: a key with `deploy` alone can start one, not watch it.
-    if args.wait {
-        key.key
-            .needs("read", "to follow the deployment with --wait")?;
-    }
-    Ok(Target {
-        path: path(&key.team, &key.project, &key.environment),
-        team_id: key.team.id,
-        team_slug: key.team.slug,
-        project_slug: key.project.endpoint_slug,
-        environment_id: key.environment.id,
-        environment_name: key.environment.name,
-        branch: key.environment.branch,
-    })
 }
 
-/// With an API key, the key says it. With a session, the team, project and environment are
-/// chosen from what the person can see.
-async fn resolve(
+/// An API key names its environment, or, for a key of several, `--env` picks one of them:
+/// without it, or with one that is not the key's, the command is refused. `--team/--project`,
+/// when given, must name the key's, as `--env` must for a key of one environment. The key must
+/// hold what the command needs.
+fn key_target(ask: &Ask, key: KeyInfo) -> Result<Target, CliError> {
+    let differs = |given: Option<&str>, names: &[&str]| given.is_some_and(|g| !names.contains(&g));
+    let (team, project) = (&key.team, &key.project);
+    let elsewhere = differs(ask.team, &[&team.slug, &team.id])
+        || differs(
+            ask.project,
+            &[&project.name, &project.endpoint_slug, &project.id],
+        );
+    let environment = match key.environments.as_slice() {
+        [one] => {
+            if elsewhere || differs(ask.env, &[&one.name, &one.id]) {
+                return Err(CliError::usage(format!(
+                    "this API key is for environment `{}` of project `{}` in team `{}`: drop --team/--project/--env, or use a key for the environment you mean",
+                    one.name, project.name, team.slug
+                )));
+            }
+            one
+        }
+        several => {
+            let names = several
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if elsewhere {
+                return Err(CliError::usage(format!(
+                    "this API key is for environments {names} of project `{}` in team `{}`: drop --team/--project, or use a key for the project you mean",
+                    project.name, team.slug
+                )));
+            }
+            let Some(wanted) = ask.env else {
+                return Err(CliError::usage(format!(
+                    "This key is for several environments ({names}): pass --env <name>."
+                )));
+            };
+            several
+                .iter()
+                .find(|e| e.name == wanted || e.id == wanted)
+                .ok_or_else(|| {
+                    CliError::usage(format!(
+                        "This key is for several environments ({names}), not `{wanted}`: pass --env with one of them."
+                    ))
+                })?
+        }
+    };
+    for (permission, purpose) in &ask.needs {
+        key.key.needs(permission, purpose)?;
+    }
+    Ok(Target::of(team, project, environment))
+}
+
+/// With an API key, the key says it (`--env` picks one of a key's several). With a session, the
+/// team, project and environment are chosen from what the person can see.
+pub(super) async fn resolve(
     cloud: &Cloud,
-    args: &DeployArgs,
+    ask: &Ask<'_>,
     remote: Option<&str>,
 ) -> Result<Target, CliError> {
     if cloud.source == Source::Env {
         let key = cloud.call("keys::current", json!({})).await?;
-        return key_target(args, KeyInfo::read(&key)?);
+        return key_target(ask, KeyInfo::read(&key)?);
     }
-    let wanted = args.env.as_deref().ok_or_else(|| {
-        CliError::usage("pass --env with the environment to deploy (production, staging...)")
+    let wanted = ask.env.ok_or_else(|| {
+        CliError::usage(format!(
+            "pass --env with the environment to {} (production, staging...)",
+            ask.action
+        ))
     })?;
     let me = cloud.call("identity::me", json!({})).await?;
     let teams: Vec<Team> = list(&me, "teams")?;
-    let team = pick_team(&teams, args.team.as_deref())?;
+    let team = pick_team(&teams, ask.team)?;
     let projects: Vec<Project> = list(
         &cloud
             .call("projects::list", json!({ "team_id": team.id }))
             .await?,
         "projects",
     )?;
-    let project = pick_project(&projects, args.project.as_deref(), remote)?;
+    let project = pick_project(&projects, ask.project, remote)?;
     let environments: Vec<Environment> = list(
         &cloud
             .call(
@@ -608,25 +947,17 @@ async fn resolve(
         "environments",
     )?;
     let environment = pick_environment(&environments, wanted)?;
-    Ok(Target {
-        team_id: team.id.clone(),
-        team_slug: team.slug.clone(),
-        project_slug: project.endpoint_slug.clone(),
-        environment_id: environment.id.clone(),
-        environment_name: environment.name.clone(),
-        branch: environment.branch.clone(),
-        path: path(team, project, environment),
-    })
+    Ok(Target::of(team, project, environment))
 }
 
 /// How long to wait: with no event, and between polls once the stream is given up.
 #[derive(Clone, Copy)]
-struct Pace {
-    idle: Duration,
-    poll: Duration,
+pub(super) struct Pace {
+    pub idle: Duration,
+    pub poll: Duration,
 }
 
-const PACE: Pace = Pace {
+pub(super) const PACE: Pace = Pace {
     idle: Duration::from_secs(60),
     poll: Duration::from_secs(5),
 };
@@ -642,23 +973,53 @@ async fn execute(
     remote: Option<&str>,
     pace: Pace,
 ) -> Result<i32, CliError> {
-    let target = resolve(cloud, args, remote).await?;
-    out.line(&match (&code, &target.branch) {
-        (Code::Commit(sha), Some(branch)) => {
+    let target = resolve(cloud, &args.ask(), remote).await?;
+    let name = &target.environment_name;
+    // What is sent follows how the environment deploys; refused here, before anything is sent.
+    let sent = match code {
+        Code::Commit(_) if target.prebuilt() => {
+            return Err(CliError::usage(format!(
+                "environment `{name}` is built by its CI and deploys what the CI sends, not a commit: drop --commit, and run `iii cloud deploy` after `iii build --publish`"
+            )));
+        }
+        Code::Commit(sha) => Sent::Commit(sha),
+        Code::Folder { dir, shown } => {
+            let built = built_files(&dir, target.prebuilt())?;
+            if target.prebuilt() {
+                built_by_ci(&target, &dir, shown, built)?
+            } else {
+                Sent::Folder { dir, shown, built }
+            }
+        }
+    };
+    out.line(&match (&sent, &target.branch) {
+        (Sent::Commit(sha), Some(branch)) => {
             format!("Deploying {sha} of {branch} to {}", target.path)
         }
-        (Code::Commit(sha), None) => format!("Deploying {sha} to {}", target.path),
-        (Code::Folder { shown, .. }, _) => format!("Deploying {shown} to {}", target.path),
+        (Sent::Commit(sha), None) => format!("Deploying {sha} to {}", target.path),
+        (Sent::Folder { shown, .. }, _) => format!("Deploying {shown} to {}", target.path),
+        (Sent::Built { shown, .. }, _) => {
+            format!("Deploying the build of {shown} to {}", target.path)
+        }
     });
+    // An older iii cloud: an environment built by its CI would get the folder too.
+    if matches!(sent, Sent::Folder { .. }) && target.deploy_trigger.is_none() {
+        out.warn(&format!(
+            "iii cloud didn't say how environment `{name}` deploys, so the whole folder is sent, as to an environment iii cloud builds"
+        ));
+    }
     if let Some(run) = &run {
         out.line(&run.line());
     }
     let mut body = json!({});
     // What --json prints beside the deployment.
     let mut result = json!({});
-    match code {
-        Code::Commit(sha) => body["commit"] = json!(sha),
-        Code::Folder { dir, shown, built } => {
+    let packed = match sent {
+        Sent::Commit(sha) => {
+            body["commit"] = json!(sha);
+            None
+        }
+        Sent::Folder { dir, shown, built } => {
             let packed = pack::pack(&dir, &shown, pack::MAX_ARCHIVE, built)?;
             out.line(&format!(
                 "Sending {} file{} ({})",
@@ -666,27 +1027,43 @@ async fn execute(
                 if packed.files == 1 { "" } else { "s" },
                 pack::size(packed.archive.len() as u64)
             ));
-            let upload = cloud
-                .upload(
-                    &target.team_id,
-                    &target.environment_id,
-                    packed.archive.into(),
-                    || {
-                        out.line(&format!(
-                            "iii cloud is busy receiving code (or another upload of this team is in progress): sending it again, for up to {} minutes",
-                            BUSY.as_secs() / 60
-                        ))
-                    },
-                )
-                .await?;
-            let Some(id) = upload["id"].as_str() else {
-                return Err(CliError::failed(
-                    "iii cloud stored the code but did not say its id: run it again",
-                ));
-            };
-            body["upload"] = json!(id);
-            result["upload"] = upload;
+            Some(packed)
         }
+        Sent::Built { files, .. } => {
+            let paths = files
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>()
+                .join(" and ");
+            let packed = pack::pack_files(files, pack::MAX_ARCHIVE)?;
+            out.line(&format!(
+                "Sending the compose file and the lock built by `iii build --publish` (your source stays here): {paths}, {}",
+                pack::size(packed.archive.len() as u64)
+            ));
+            Some(packed)
+        }
+    };
+    if let Some(packed) = packed {
+        let upload = cloud
+            .upload(
+                &target.team_id,
+                &target.environment_id,
+                packed.archive.into(),
+                || {
+                    out.line(&format!(
+                        "iii cloud is busy receiving code (or another upload of this team is in progress): sending it again, for up to {} minutes",
+                        BUSY.as_secs() / 60
+                    ))
+                },
+            )
+            .await?;
+        let Some(id) = upload["id"].as_str() else {
+            return Err(CliError::failed(
+                "iii cloud stored the code but did not say its id: run it again",
+            ));
+        };
+        body["upload"] = json!(id);
+        result["upload"] = upload;
     }
     if let Some(run) = &run {
         body["ci"] = run.json();
@@ -708,6 +1085,37 @@ async fn execute(
             Duration::from_secs(330),
         )
         .await?;
+    let follow = Follow {
+        wait: args.wait.then_some(args.timeout),
+        confirmed: args.confirm,
+        pace,
+    };
+    started(cloud, out, &target, created, None, result, follow).await
+}
+
+/// How a created deployment is seen to its end.
+pub(super) struct Follow {
+    /// `--wait`, for at most this long (`--timeout`); `None` without `--wait`.
+    pub wait: Option<Duration>,
+    /// Whatever the deployment creates or overrides was approved when it was asked for
+    /// (`--confirm`), so the console is the only place left to approve it.
+    pub confirmed: bool,
+    pub pace: Pace,
+}
+
+/// What follows the creation of a deployment, `deploy`'s or `rollback`'s: its console link, then,
+/// without `--wait`, the answer of the create decides; with it, the deployment is followed until
+/// it settles, for at most the timeout. `rollback_to` is the number of the deployment a rollback
+/// goes back to; `result` is what `--json` prints beside the deployment.
+pub(super) async fn started(
+    cloud: &Cloud,
+    out: &Out,
+    target: &Target,
+    created: Value,
+    rollback_to: Option<u64>,
+    mut result: Value,
+    follow_it: Follow,
+) -> Result<i32, CliError> {
     let (Some(id), Some(number)) = (
         created["id"].as_str().map(str::to_owned),
         created["number"].as_u64(),
@@ -716,16 +1124,17 @@ async fn execute(
             "iii cloud created a deployment but did not say its id and number: look for it on the environment's Deployments page",
         ));
     };
-    let url = format!(
-        "{}/{}/{}/{}/deployments/{number}",
-        cloud.url, target.team_slug, target.project_slug, target.environment_name
-    );
-    out.line(&format!("Deployment #{number} started: {url}"));
+    let url = format!("{}/{number}", target.deployments_url(&cloud.url));
+    out.line(&match rollback_to {
+        Some(to) => format!("Rollback #{number} to #{to} started: {url}"),
+        None => format!("Deployment #{number} started: {url}"),
+    });
     result["url"] = json!(url);
-    if !args.wait {
+    let confirmed = follow_it.confirmed;
+    let Some(timeout) = follow_it.wait else {
         // The answer of the create decides: a plan with blocking issues, or resources to approve, already waits.
-        return Ok(conclude(out, &created, number, &url, args.confirm, &result));
-    }
+        return Ok(conclude(out, &created, number, &url, confirmed, &result));
+    };
     if let Some(detail) = waiting(&created) {
         out.line(&format!("  Queued: {detail}"));
     }
@@ -735,17 +1144,24 @@ async fn execute(
         target.environment_id.as_str(),
         id.as_str(),
     );
-    match tokio::time::timeout(args.timeout, follow(cloud, out, ids, &mut latest, pace)).await {
-        Ok(followed) => {
-            followed?;
-            Ok(conclude(out, &latest, number, &url, args.confirm, &result))
+    match tokio::time::timeout(
+        timeout,
+        follow(cloud, out, ids, &mut latest, follow_it.pace),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(conclude(out, &latest, number, &url, confirmed, &result)),
+        Ok(Err(error)) => {
+            // The deployment goes on without the CLI: `--json` still says which one, as last read.
+            out.json(&result_json(&result, &latest, false));
+            Err(error)
         }
         Err(_) => {
             out.json(&result_json(&result, &latest, true));
             out.fail(
                 &format!(
                     "Stopped waiting after {}: deployment #{number} is still {}. It goes on without the CLI.",
-                    show_duration(args.timeout),
+                    show_duration(timeout),
                     still(&latest)
                 ),
                 &[format!("  {url}")],
@@ -1080,6 +1496,10 @@ mod tests {
             name: "production".into(),
             production: true,
             branch: Some("main".into()),
+            deploy_trigger: None,
+            manifest: None,
+            root_directory: None,
+            settings: None,
         }];
         assert_eq!(pick_environment(&envs, "production").unwrap().id, "1");
         assert!(
@@ -1243,7 +1663,7 @@ mod tests {
     fn a_key_without_deploy_is_refused_before_anything_is_created() {
         let mut reader = key("staging");
         reader.key.permissions = vec!["read".into()];
-        let error = key_target(&args(None), reader).err().unwrap();
+        let error = key_target(&args(None).ask(), reader).err().unwrap();
         assert_eq!(error.code, 2);
         assert!(
             error.message.contains("`deploy`") && error.message.contains("it has read"),
@@ -1254,7 +1674,7 @@ mod tests {
 
     #[test]
     fn an_api_key_names_its_environment_and_a_different_flag_is_a_usage_error() {
-        let target = key_target(&args(None), key("staging")).unwrap();
+        let target = key_target(&args(None).ask(), key("staging")).unwrap();
         assert_eq!(
             (
                 target.team_id.as_str(),
@@ -1264,10 +1684,10 @@ mod tests {
             ("t1", "web-x1", "e1")
         );
         // The same environment, by name or id, is fine.
-        assert!(key_target(&args(Some("staging")), key("staging")).is_ok());
-        assert!(key_target(&args(Some("e1")), key("staging")).is_ok());
+        assert!(key_target(&args(Some("staging")).ask(), key("staging")).is_ok());
+        assert!(key_target(&args(Some("e1")).ask(), key("staging")).is_ok());
         let mut other = args(Some("production"));
-        let error = key_target(&other, key("staging")).err().unwrap();
+        let error = key_target(&other.ask(), key("staging")).err().unwrap();
         assert_eq!(error.code, 2);
         assert!(
             error.message.contains("environment `staging`"),
@@ -1276,28 +1696,51 @@ mod tests {
         );
         other.env = None;
         other.team = Some("other".into());
-        assert!(key_target(&other, key("staging")).is_err());
+        assert!(key_target(&other.ask(), key("staging")).is_err());
         other.team = Some("acme".into());
         other.project = Some("nope".into());
-        assert!(key_target(&other, key("staging")).is_err());
+        assert!(key_target(&other.ask(), key("staging")).is_err());
     }
 
     #[test]
     fn wait_with_a_key_that_cannot_read_is_refused_before_anything_is_created() {
         let mut wait = args(None);
         wait.wait = true;
-        let error = key_target(&wait, key("staging")).err().unwrap();
+        let error = key_target(&wait.ask(), key("staging")).err().unwrap();
         assert_eq!(error.code, 2);
         assert!(error.message.contains("`read`"), "{}", error.message);
         let mut reader = key("staging");
         reader.key.permissions.push("read".into());
-        assert!(key_target(&wait, reader).is_ok());
+        assert!(key_target(&wait.ask(), reader).is_ok());
+    }
+
+    #[test]
+    fn a_key_lists_its_environments_or_the_one_an_older_iii_cloud_names() {
+        use crate::cli::cloud::fake::{Key, key_answer};
+        let names = |key: Key| {
+            KeyInfo::read(&key_answer(key, &["deploy"]))
+                .unwrap()
+                .environments
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(Key::Older), ["staging"]);
+        assert_eq!(names(Key::One), ["staging"]);
+        assert_eq!(names(Key::Two), ["staging", "production"]);
+        // Neither: not an answer of iii cloud.
+        let mut neither = key_answer(Key::Two, &["deploy"]);
+        neither["environments"] = json!([]);
+        assert_eq!(KeyInfo::read(&neither).unwrap_err().code, 1);
     }
 
     fn git_in(dir: &Path, args: &[&str]) {
+        // The repository of `dir`, whatever repository the tests run in (a hook sets `GIT_DIR`).
         let ok = Command::new("git")
             .arg("-C")
             .arg(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
             .args(["-c", "user.email=a@b.c", "-c", "user.name=a"])
             .args(args)
             .output()
@@ -1328,7 +1771,7 @@ mod tests {
         assert_eq!(BuiltFrom::parse(&header), Some(built));
 
         // Fresh: sent in place of the compose file and lock they were built from.
-        let files = built_files(root).unwrap();
+        let files = built_files(root, false).unwrap();
         assert_eq!(
             files
                 .iter()
@@ -1346,19 +1789,19 @@ mod tests {
             "worker-compose.yaml",
             &format!("{PUBLISHED}# edited\n"),
         );
-        let error = built_files(root).err().unwrap();
+        let error = built_files(root, false).err().unwrap();
         assert!(error.message.contains("changed") && error.message.contains("iii build --publish"));
         write(root, "worker-compose.yaml", PUBLISHED);
-        assert!(built_files(root).is_ok());
+        assert!(built_files(root, false).is_ok());
 
         // The source lock changed.
         write(root, "worker-compose.lock", "other lock");
-        assert!(built_files(root).is_err());
+        assert!(built_files(root, false).is_err());
         write(root, "worker-compose.lock", "lock");
 
         // HEAD moved: the message names both commits.
         git_in(root, &["commit", "-q", "--allow-empty", "-m", "two"]);
-        let error = built_files(root).err().unwrap();
+        let error = built_files(root, false).err().unwrap();
         assert_eq!(error.code, 2);
         assert!(
             error.message.contains("built from ") && error.message.contains(", now at "),
@@ -1374,7 +1817,7 @@ mod tests {
             &format!("{outside}{PUBLISHED}"),
         );
         assert!(
-            built_files(root)
+            built_files(root, false)
                 .err()
                 .unwrap()
                 .message
@@ -1384,136 +1827,125 @@ mod tests {
         // Files with no header are not ours.
         write(root, ".iii/cloud/worker-compose.yaml", PUBLISHED);
         assert!(
-            built_files(root)
+            built_files(root, false)
                 .err()
                 .unwrap()
                 .message
                 .contains("iii build --publish")
         );
 
+        // A lock that can't be read: deleting `.iii/cloud/` is a way out, but not to an
+        // environment built by its CI, which takes nothing else.
+        write(
+            root,
+            ".iii/cloud/worker-compose.yaml",
+            &format!("{header}{PUBLISHED}"),
+        );
+        std::fs::remove_file(root.join(".iii/cloud/worker-compose.lock")).unwrap();
+        let hint = |prebuilt| {
+            let message = built_files(root, prebuilt).err().unwrap().message;
+            message.rsplit(": ").next().unwrap().to_owned()
+        };
+        assert_eq!(
+            hint(false),
+            "run `iii build --publish` again, or delete .iii/cloud/"
+        );
+        assert_eq!(hint(true), "run `iii build --publish` again");
+
         // None written, none sent.
         std::fs::remove_dir_all(root.join(".iii")).unwrap();
-        assert!(built_files(root).unwrap().is_empty());
+        assert!(built_files(root, false).unwrap().is_empty());
     }
 
-    /// The real client against an in-process engine that registers fake `cloud::*` functions.
-    /// The engine serves its workers at `/`, iii cloud under `/_iii/ws` (channels at
-    /// `/_iii/ws/ws/channels/..`): a small proxy drops the prefix, and answers `uploads.create`
-    /// (plain HTTP) itself.
+    #[test]
+    fn a_folder_is_outside_a_repository_at_its_top_or_in_a_folder_of_it_as_git_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Nothing above the test's folder counts: it may sit in a checkout.
+        let ceiling = root.parent();
+        assert_eq!(
+            place_in_repository(root, "git", ceiling).unwrap(),
+            Place::Outside
+        );
+        write(root, "services/a/worker-compose.yaml", "containers: {}\n");
+        git_in(root, &["init", "-q"]);
+        assert_eq!(
+            place_in_repository(root, "git", ceiling).unwrap(),
+            Place::At(String::new())
+        );
+        assert_eq!(
+            place_in_repository(&root.join("services/a"), "git", ceiling).unwrap(),
+            Place::At("services/a/".into())
+        );
+        std::fs::create_dir(root.join(" lead")).unwrap();
+        assert_eq!(
+            place_in_repository(&root.join(" lead"), "git", ceiling).unwrap(),
+            Place::At(" lead/".into())
+        );
+    }
+
+    #[test]
+    fn a_repository_git_cannot_read_is_refused_with_why_and_the_way_out() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let top = top.display();
+        // No git installed.
+        let error = place_in_repository(dir.path(), "iii-test-no-such-git", None).unwrap_err();
+        assert_eq!(
+            (error.code, error.message),
+            (
+                2,
+                format!(
+                    "{top} is a git repository, but git is not installed here: install git (in the CI's image), then run `iii cloud deploy` again: git tells which compose file of the repository the folder holds"
+                )
+            )
+        );
+        // Another user's checkout, which git does not trust.
+        let error = git_refused(
+            "/work/app",
+            "fatal: detected dubious ownership in repository at '/work/app'\nTo add an exception for this directory, call:\n",
+        );
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (
+                2,
+                "git refuses the repository at /work/app, which another user owns (\"dubious ownership\"): run `git config --global --add safe.directory /work/app`, then run `iii cloud deploy` again: git tells which compose file of the repository the folder holds"
+            )
+        );
+        // Anything else, in git's words.
+        let error = git_refused("/work/app", "fatal: not a git repository: /gone\n");
+        assert_eq!(
+            error.message,
+            "git can't read the repository at /work/app (not a git repository: /gone): fix it, then run `iii cloud deploy` again: git tells which compose file of the repository the folder holds"
+        );
+    }
+
+    /// The real client against an in-process engine that registers fake `cloud::*` functions
+    /// ([`crate::cli::cloud::fake`]).
     mod against_a_fake_cloud {
         use super::super::*;
-        use super::{args, write};
+        use super::{PUBLISHED, args, git_in, write};
+        use crate::cli::cloud::fake::{FakeCloud, Key, Received, Uploads, key_answer};
         use crate::cli::cloud::out::Out;
         use crate::cli::cloud::session::{Session, Source};
         use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        /// An upload as the fake received it.
-        #[derive(Debug, Clone)]
-        struct Received {
-            head: String,
-            size: usize,
-        }
-
-        /// Answers an `uploads.create` whose first bytes are `first`: 429 while `busy` says so,
-        /// then 201 with the stored upload.
-        async fn upload(
-            client: &mut tokio::net::TcpStream,
-            mut first: Vec<u8>,
-            uploads: &Mutex<Vec<Received>>,
-            busy: &Mutex<u8>,
-        ) {
-            let end = loop {
-                if let Some(at) = first.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break at + 4;
-                }
-                let mut more = vec![0; 8192];
-                let n = client.read(&mut more).await.unwrap();
-                first.extend_from_slice(&more[..n]);
-            };
-            let head = String::from_utf8_lossy(&first[..end]).to_ascii_lowercase();
-            let length: usize = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .map_or(0, |v| v.trim().parse().unwrap());
-            let mut body = first[end..].to_vec();
-            while body.len() < length {
-                let mut more = vec![0; 65536];
-                let n = client.read(&mut more).await.unwrap();
-                body.extend_from_slice(&more[..n]);
-            }
-            uploads.lock().unwrap().push(Received {
-                head: head.clone(),
-                size: body.len(),
-            });
-            let busy_now = {
-                let mut left = busy.lock().unwrap();
-                let now = *left > 0;
-                *left = left.saturating_sub(1);
-                now
-            };
-            let (status, extra, answer) = if busy_now {
-                (
-                    "429 Too Many Requests",
-                    "Retry-After: 1\r\n",
-                    json!({"code": "RATE_LIMITED", "message": "iii cloud is receiving other archives."}),
-                )
-            } else {
-                (
-                    "201 Created",
-                    "",
-                    json!({"id": "u1", "size": body.len(), "files": 1, "expires_at": "2026-12-05T12:00:00Z"}),
-                )
-            };
-            let answer = answer.to_string();
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                answer.len()
-            );
-            client.write_all(response.as_bytes()).await.unwrap();
-            let _ = client.shutdown().await;
-        }
-
-        async fn proxy(engine_port: u16, uploads: Arc<Mutex<Vec<Received>>>, busy: u8) -> u16 {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let busy = Arc::new(Mutex::new(busy));
-            tokio::spawn(async move {
-                while let Ok((mut client, _)) = listener.accept().await {
-                    let (uploads, busy) = (uploads.clone(), busy.clone());
-                    tokio::spawn(async move {
-                        let mut first = vec![0; 8192];
-                        let n = client.read(&mut first).await.unwrap();
-                        if first[..n].starts_with(b"POST /api/v1/") {
-                            first.truncate(n);
-                            upload(&mut client, first, &uploads, &busy).await;
-                            return;
-                        }
-                        let head = String::from_utf8_lossy(&first[..n]).replacen(
-                            "GET /_iii/ws",
-                            "GET ",
-                            1,
-                        );
-                        let head = head.replacen("GET  ", "GET / ", 1);
-                        let mut engine = tokio::net::TcpStream::connect(("127.0.0.1", engine_port))
-                            .await
-                            .unwrap();
-                        tokio::io::AsyncWriteExt::write_all(&mut engine, head.as_bytes())
-                            .await
-                            .unwrap();
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut engine).await;
-                    });
-                }
-            });
-            port
-        }
 
         struct Fake {
             cloud: Cloud,
-            created: Arc<Mutex<Vec<Value>>>,
-            called: Arc<Mutex<Vec<String>>>,
-            uploads: Arc<Mutex<Vec<Received>>>,
-            _alive: Vec<Box<dyn std::any::Any>>,
+            uploads: Uploads,
+            fake: FakeCloud,
+        }
+
+        impl Fake {
+            /// The inputs of `deployments.create`.
+            fn created(&self) -> Vec<Value> {
+                self.fake.inputs("cloud::deployments::create")
+            }
+
+            fn called(&self) -> Vec<String> {
+                self.fake.called()
+            }
         }
 
         /// What the fake cloud does.
@@ -1530,6 +1962,17 @@ mod tests {
             revoked: bool,
             /// How many uploads are answered 429 before one is stored.
             busy: u8,
+            /// The key `keys.current` describes.
+            key: Key,
+            /// The environment's `deploy_trigger`, where iii cloud says it.
+            trigger: Option<&'static str>,
+            /// The environment's `manifest`, where iii cloud says it.
+            manifest: Option<&'static str>,
+            /// The environment's root directory: `root_directory` in `keys.current`,
+            /// `settings.root_directory` in `environments.list`.
+            root_directory: Option<&'static str>,
+            /// The environment has no branch (`branch: null`).
+            no_branch: bool,
         }
 
         const NORMAL: Behavior = Behavior {
@@ -1538,6 +1981,11 @@ mod tests {
             status: "ready",
             revoked: false,
             busy: 0,
+            key: Key::Older,
+            trigger: None,
+            manifest: None,
+            root_directory: None,
+            no_branch: false,
         };
 
         async fn fake(dir: &Path, source: Source, behavior: Behavior) -> Fake {
@@ -1547,162 +1995,112 @@ mod tests {
                 status: final_status,
                 revoked,
                 busy,
+                key,
+                trigger,
+                manifest,
+                root_directory,
+                no_branch,
             } = behavior;
-            let engine_port = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let engine = iii::EngineBuilder::new()
-                .add_worker(
-                    "configuration",
-                    Some(json!({"adapter":{"name":"fs","config":{"directory":dir}}})),
-                )
-                .add_worker(
-                    "iii-worker-manager",
-                    Some(json!({"host":"127.0.0.1","port":engine_port})),
-                )
-                .build()
-                .await
-                .unwrap();
-            for worker in engine.running() {
-                worker
-                    .worker
-                    .start_background_tasks(
-                        worker.shutdown_tx.subscribe(),
-                        worker.shutdown_tx.clone(),
-                    )
-                    .await
-                    .unwrap();
-            }
-
-            let fake = iii_sdk::register_worker(
-                &format!("ws://127.0.0.1:{engine_port}"),
-                iii_sdk::InitOptions {
-                    identity: iii_sdk::WorkerIdentityMode::Explicit,
-                    ..Default::default()
-                },
-            );
-            let created = Arc::new(Mutex::new(Vec::<Value>::new()));
-            let called = Arc::new(Mutex::new(Vec::<String>::new()));
-            let mut alive: Vec<Box<dyn std::any::Any>> = vec![Box::new(engine)];
-            let mut answer = |id: &'static str, value: Value| {
-                let called = called.clone();
-                alive.push(Box::new(fake.register_function(
-                    id,
-                    iii_sdk::RegisterFunction::new_async(move |_: Value| {
-                        let (value, called) = (value.clone(), called.clone());
-                        async move {
-                            called.lock().unwrap().push(id.to_string());
-                            Ok::<_, iii_sdk::Error>(value)
-                        }
-                    }),
-                )));
+            // The environment as `environments.list` (`listed`) and `keys.current` describe it.
+            let described = |environment: &mut Value, listed: bool| {
+                if let Some(trigger) = trigger {
+                    environment["deploy_trigger"] = json!(trigger);
+                }
+                if let Some(manifest) = manifest {
+                    environment["manifest"] = json!(manifest);
+                }
+                if let Some(root) = root_directory {
+                    if listed {
+                        environment["settings"] = json!({"root_directory": root});
+                    } else {
+                        environment["root_directory"] = json!(root);
+                    }
+                }
+                if no_branch {
+                    environment["branch"] = Value::Null;
+                }
             };
-            answer(
+            let mut fake = FakeCloud::start(dir).await;
+            fake.answer(
                 "cloud::identity::me",
                 json!({"user": {"email": "a@b.c"}, "teams": [{"id": "t1", "slug": "acme", "name": "Acme", "role": "owner"}]}),
             );
-            answer(
+            fake.answer(
                 "cloud::projects::list",
                 json!({"projects": [{"id": "p1", "name": "web", "endpoint_slug": "web-x1", "repository": {"full_name": "acme/web"}}]}),
             );
-            answer(
+            let mut staging = json!({"id": "e1", "name": "staging", "branch": "main"});
+            described(&mut staging, true);
+            fake.answer(
                 "cloud::environments::list",
-                json!({"environments": [{"id": "e1", "name": "staging"}]}),
+                json!({"environments": [staging]}),
             );
             if revoked {
-                alive.push(Box::new(fake.register_function(
-                    "cloud::keys::current",
-                    iii_sdk::RegisterFunction::new_async(move |_: Value| async move {
-                        Err::<Value, _>(iii_sdk::Error::Remote {
-                            code: "UNAUTHENTICATED".into(),
-                            message: "This API key was revoked.".into(),
-                            stacktrace: Some(r#"{"status":401,"body":{}}"#.into()),
-                        })
-                    }),
-                )));
+                fake.function("cloud::keys::current", |_| async {
+                    Err(iii_sdk::Error::Remote {
+                        code: "UNAUTHENTICATED".into(),
+                        message: "This API key was revoked.".into(),
+                        stacktrace: Some(r#"{"status":401,"body":{}}"#.into()),
+                    })
+                });
             } else {
-                answer(
-                    "cloud::keys::current",
-                    json!({"key": {"key_id": "k1", "name": "ci", "permissions": ["deploy", "read"], "expires_at": null}, "team": {"id": "t1", "name": "Acme", "slug": "acme"}, "project": {"id": "p1", "name": "web", "endpoint_slug": "web-x1"}, "environment": {"id": "e1", "name": "staging", "production": false, "branch": "main"}}),
-                );
+                let mut answer = key_answer(key, &["deploy", "read"]);
+                if answer["environment"].is_object() {
+                    described(&mut answer["environment"], false);
+                }
+                let listed = answer.get_mut("environments").and_then(Value::as_array_mut);
+                for environment in listed.into_iter().flatten() {
+                    described(environment, false);
+                }
+                fake.answer("cloud::keys::current", answer);
             }
             let gets = Arc::new(Mutex::new(0));
-            let (get_called, seen_gets) = (called.clone(), gets.clone());
-            alive.push(Box::new(fake.register_function(
-                "cloud::deployments::get",
-                iii_sdk::RegisterFunction::new_async(move |_: Value| {
-                    let (called, gets) = (get_called.clone(), seen_gets.clone());
-                    async move {
-                        called
-                            .lock()
-                            .unwrap()
-                            .push("cloud::deployments::get".into());
-                        let mut n = gets.lock().unwrap();
-                        *n += 1;
-                        let status = if stuck || (quiet && *n == 1) {
-                            "in_progress"
-                        } else {
-                            final_status
-                        };
-                        Ok::<_, iii_sdk::Error>(json!({"status": status, "error": null}))
-                    }
-                }),
-            )));
-            let seen = created.clone();
-            alive.push(Box::new(fake.register_function(
+            fake.function("cloud::deployments::get", move |_| {
+                let gets = gets.clone();
+                async move {
+                    let mut n = gets.lock().unwrap();
+                    *n += 1;
+                    let status = if stuck || (quiet && *n == 1) {
+                        "in_progress"
+                    } else {
+                        final_status
+                    };
+                    Ok(json!({"status": status, "error": null}))
+                }
+            });
+            fake.answer(
                 "cloud::deployments::create",
-                iii_sdk::RegisterFunction::new_async(move |input: Value| {
-                    let seen = seen.clone();
-                    async move {
-                        seen.lock().unwrap().push(input);
-                        Ok::<_, iii_sdk::Error>(json!({"id": "d1", "number": 7}))
-                    }
-                }),
-            )));
-            let writer = fake.clone();
-            alive.push(Box::new(fake.register_function(
-                "cloud::deployments::events",
-                iii_sdk::RegisterFunction::new_async(move |_: Value| {
-                    let writer = writer.clone();
-                    async move {
-                        let pipe = writer.pipe().await?;
-                        tokio::spawn(async move {
-                            if quiet {
-                                // Open and silent, longer than the test lasts.
-                                tokio::time::sleep(Duration::from_secs(30)).await;
-                                let _ = pipe.output.close().await;
-                                return;
-                            }
-                            for (id, data) in [
-                                ("1", json!({"type": "stage", "stage": {"name": "build", "status": "running", "detail": null}})),
-                                ("2", json!({"type": "stage", "stage": {"name": "build", "status": "passed", "detail": null}})),
-                                ("3", json!({"type": "status", "status": "ready"})),
-                            ] {
-                                let _ = pipe.output.send(&json!({"event": data["type"], "id": id, "data": data})).await;
-                            }
+                json!({"id": "d1", "number": 7}),
+            );
+            let writer = fake.worker.clone();
+            fake.function("cloud::deployments::events", move |_| {
+                let writer = writer.clone();
+                async move {
+                    let pipe = writer.pipe().await?;
+                    tokio::spawn(async move {
+                        if quiet {
+                            // Open and silent, longer than the test lasts.
+                            tokio::time::sleep(Duration::from_secs(30)).await;
                             let _ = pipe.output.close().await;
-                        });
-                        Ok::<_, iii_sdk::Error>(json!({"events": pipe.input}))
-                    }
-                }),
-            )));
-            alive.push(Box::new(fake));
-            tokio::time::sleep(Duration::from_millis(300)).await;
-
-            let uploads = Arc::new(Mutex::new(Vec::new()));
-            let port = proxy(engine_port, uploads.clone(), busy).await;
-            let cloud = Cloud::connect_with(format!("http://127.0.0.1:{port}"), source, "a-key")
-                .await
-                .unwrap();
-            called.lock().unwrap().clear();
+                            return;
+                        }
+                        for (id, data) in [
+                            ("1", json!({"type": "stage", "stage": {"name": "build", "status": "running", "detail": null}})),
+                            ("2", json!({"type": "stage", "stage": {"name": "build", "status": "passed", "detail": null}})),
+                            ("3", json!({"type": "status", "status": "ready"})),
+                        ] {
+                            let _ = pipe.output.send(&json!({"event": data["type"], "id": id, "data": data})).await;
+                        }
+                        let _ = pipe.output.close().await;
+                    });
+                    Ok(json!({"events": pipe.input}))
+                }
+            });
+            let (cloud, uploads) = fake.connect(source, busy).await;
             Fake {
                 cloud,
-                created,
-                called,
                 uploads,
-                _alive: alive,
+                fake,
             }
         }
 
@@ -1717,8 +2115,74 @@ mod tests {
             Code::Folder {
                 dir: dir.to_owned(),
                 shown: "the current folder".into(),
-                built: vec![],
             }
+        }
+
+        /// A project's compose file, lock and code in `dir`.
+        fn project_files(dir: &Path) {
+            write(
+                dir,
+                "worker-compose.yaml",
+                "containers:\n  api:\n    worker: path://.\n",
+            );
+            write(dir, "worker-compose.lock", "source-lock");
+            write(dir, "lib/main.ts", "export {}\n");
+        }
+
+        /// What `iii build --publish` writes in `dir`: the built compose file (with its header)
+        /// and lock in `.iii/cloud/`. The folder to deploy, and the built compose file.
+        fn build(dir: &Path) -> (Code, String) {
+            let built = format!(
+                "{}{PUBLISHED}",
+                BuiltFrom::of(dir, Path::new("worker-compose.yaml"))
+                    .unwrap()
+                    .header()
+            );
+            write(dir, ".iii/cloud/worker-compose.yaml", &built);
+            write(dir, ".iii/cloud/worker-compose.lock", "cloud-lock");
+            let code = Code::Folder {
+                dir: dir.to_owned(),
+                shown: "the current folder".into(),
+            };
+            (code, built)
+        }
+
+        /// A project folder that `iii build --publish` built, in no repository of its own.
+        fn built_folder(dir: &Path) -> (Code, String) {
+            project_files(dir);
+            build(dir)
+        }
+
+        /// `root` as a git repository of its own, with what it holds committed: the folders in it
+        /// are where the test says, whatever checkout the test's folder sits in.
+        fn repository(root: &Path) {
+            git_in(root, &["init", "-q"]);
+            git_in(root, &["add", "."]);
+            git_in(root, &["commit", "-qm", "one"]);
+        }
+
+        /// A repository whose project, built, is in its folder `at` (`""` for the top).
+        fn built_in_repository(root: &Path, at: &str) -> (Code, String) {
+            project_files(&root.join(at));
+            repository(root);
+            build(&root.join(at))
+        }
+
+        /// The entries of the last archive sent, with the text of each.
+        fn sent(fake: &Fake) -> Vec<(String, String)> {
+            use std::io::Read;
+            let uploads = fake.uploads.lock().unwrap();
+            let body = uploads.last().expect("an upload").body.as_slice();
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(body));
+            tar.entries()
+                .unwrap()
+                .map(|entry| {
+                    let mut entry = entry.unwrap();
+                    let mut text = String::new();
+                    entry.read_to_string(&mut text).unwrap();
+                    (entry.path().unwrap().to_str().unwrap().to_owned(), text)
+                })
+                .collect()
         }
 
         fn saved() -> Source {
@@ -1761,7 +2225,7 @@ mod tests {
             assert!(head.contains("authorization: bearer a-key"), "{head}");
             assert!(head.contains("idempotency-key: "), "{head}");
             assert!(uploads[0].size > 0);
-            let sent = fake.created.lock().unwrap();
+            let sent = fake.created();
             assert_eq!(sent[0]["team_id"], "t1");
             assert_eq!(sent[0]["environment_id"], "e1");
             assert!(sent[0]["idempotency_key"].as_str().unwrap().len() >= 32);
@@ -1770,13 +2234,7 @@ mod tests {
             assert!(sent[0]["body"].get("ci").is_none(), "outside a CI");
             assert_eq!(sent[0]["body"]["confirm_resources"], true);
             assert_eq!(sent[0]["body"]["confirm_overrides"], true);
-            assert!(
-                !fake
-                    .called
-                    .lock()
-                    .unwrap()
-                    .contains(&"cloud::keys::current".into())
-            );
+            assert!(!fake.called().contains(&"cloud::keys::current".into()));
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -1796,14 +2254,14 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(code, 0);
-            assert_eq!(fake.created.lock().unwrap()[0]["environment_id"], "e1");
+            assert_eq!(fake.created()[0]["environment_id"], "e1");
             assert_eq!(
-                *fake.called.lock().unwrap(),
-                ["cloud::keys::current"],
+                fake.called(),
+                ["cloud::keys::current", "cloud::deployments::create"],
                 "only keys::current before create"
             );
             // A different --env is refused before create.
-            let before = fake.created.lock().unwrap().len();
+            let before = fake.created().len();
             let error = execute(
                 &fake.cloud,
                 &Out::plain(),
@@ -1816,7 +2274,80 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(error.code, 2);
-            assert_eq!(fake.created.lock().unwrap().len(), before);
+            assert_eq!(fake.created().len(), before);
+        }
+
+        async fn deploy_to(fake: &Fake, env: Option<&str>) -> Result<i32, CliError> {
+            execute(
+                &fake.cloud,
+                &Out::plain(),
+                &args(env),
+                commit(),
+                None,
+                None,
+                PACE,
+            )
+            .await
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_key_of_several_environments_deploys_only_to_the_one_env_names() {
+            let dir = tempfile::tempdir().unwrap();
+            let two = Behavior {
+                key: Key::Two,
+                ..NORMAL
+            };
+            let fake = fake(dir.path(), Source::Env, two).await;
+            let error = deploy_to(&fake, None).await.unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "This key is for several environments (staging, production): pass --env <name>."
+                )
+            );
+            let error = deploy_to(&fake, Some("qa")).await.unwrap_err();
+            assert_eq!(error.code, 2);
+            assert!(
+                error.message.contains("(staging, production), not `qa`"),
+                "{}",
+                error.message
+            );
+            assert!(fake.created().is_empty(), "nothing without a right --env");
+            // By name or id, the environment named, and nothing else is asked for.
+            assert_eq!(deploy_to(&fake, Some("production")).await, Ok(0));
+            assert_eq!(deploy_to(&fake, Some("e1")).await, Ok(0));
+            let created = fake.created();
+            assert_eq!(
+                (&created[0]["team_id"], &created[0]["environment_id"]),
+                (&json!("t1"), &json!("e2"))
+            );
+            assert_eq!(created[1]["environment_id"], "e1");
+            assert!(
+                fake.called()
+                    .iter()
+                    .all(|c| c == "cloud::keys::current" || c == "cloud::deployments::create"),
+                "{:?}",
+                fake.called()
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_key_of_one_environment_is_the_same_whether_iii_cloud_lists_it_or_not() {
+            for key in [Key::Older, Key::One] {
+                let dir = tempfile::tempdir().unwrap();
+                let fake = fake(dir.path(), Source::Env, Behavior { key, ..NORMAL }).await;
+                assert_eq!(deploy_to(&fake, None).await, Ok(0), "{key:?}");
+                assert_eq!(deploy_to(&fake, Some("staging")).await, Ok(0), "{key:?}");
+                let error = deploy_to(&fake, Some("production")).await.unwrap_err();
+                assert_eq!(error.code, 2, "{key:?}");
+                assert!(
+                    error.message.contains("environment `staging`"),
+                    "{}",
+                    error.message
+                );
+                assert_eq!(fake.created().len(), 2);
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -1854,9 +2385,7 @@ mod tests {
             .unwrap();
             assert_eq!(code, 0);
             let gets = fake
-                .called
-                .lock()
-                .unwrap()
+                .called()
                 .iter()
                 .filter(|c| *c == "cloud::deployments::get")
                 .count();
@@ -1907,7 +2436,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(code, 0);
-            let sent = fake.created.lock().unwrap();
+            let sent = fake.created();
             assert_eq!(
                 sent[0]["body"],
                 json!({"commit": "abc1234", "ci": {"provider": "gitlab", "run_id": "4512", "commit": "abc1234", "message": "Add billing"}})
@@ -1939,7 +2468,7 @@ mod tests {
             };
             assert_eq!(key(&uploads[0]), key(&uploads[1]), "one upload at most");
             assert_eq!(uploads[0].size, uploads[1].size);
-            assert_eq!(fake.created.lock().unwrap()[0]["body"]["upload"], "u1");
+            assert_eq!(fake.created()[0]["body"]["upload"], "u1");
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -2000,7 +2529,430 @@ mod tests {
                 (error.code, error.message.as_str()),
                 (2, "This API key was revoked.")
             );
-            assert!(fake.created.lock().unwrap().is_empty());
+            assert!(fake.created().is_empty());
+        }
+
+        /// An environment built by its CI, as iii cloud describes it.
+        fn built_by_ci(manifest: Option<&'static str>) -> Behavior {
+            Behavior {
+                trigger: Some("prebuilt"),
+                manifest,
+                ..NORMAL
+            }
+        }
+
+        async fn deploy(
+            fake: &Fake,
+            out: &Out,
+            env: Option<&str>,
+            code: Code,
+        ) -> Result<i32, CliError> {
+            execute(
+                &fake.cloud,
+                out,
+                &args(env),
+                code,
+                None,
+                Some("git@github.com:acme/web.git"),
+                PACE,
+            )
+            .await
+        }
+
+        /// What a refusal leaves: no upload, no deployment.
+        fn nothing_sent(fake: &Fake) {
+            assert!(fake.uploads.lock().unwrap().is_empty());
+            assert!(fake.created().is_empty());
+        }
+
+        /// The paths of the archive sent.
+        fn paths(fake: &Fake) -> Vec<String> {
+            sent(fake).into_iter().map(|(path, _)| path).collect()
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_environment_built_by_its_ci_gets_the_compose_file_and_lock_alone_where_it_reads_its_manifest()
+         {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = tempfile::tempdir().unwrap();
+            // The environment's root directory is `api`: its manifest is `api/worker-compose.yaml`,
+            // from the repository root, and the folder is `api`.
+            let fake = fake(
+                dir.path(),
+                saved(),
+                Behavior {
+                    root_directory: Some("api"),
+                    ..built_by_ci(Some("api/worker-compose.yaml"))
+                },
+            )
+            .await;
+            let (code, built) = built_in_repository(repo.path(), "api");
+            let out = Out::plain();
+            assert_eq!(deploy(&fake, &out, Some("staging"), code).await.unwrap(), 0);
+            assert_eq!(
+                sent(&fake),
+                [
+                    ("src/".to_owned(), String::new()),
+                    ("src/api/".to_owned(), String::new()),
+                    (
+                        "src/api/worker-compose.lock".to_owned(),
+                        "cloud-lock".to_owned()
+                    ),
+                    ("src/api/worker-compose.yaml".to_owned(), built),
+                ]
+            );
+            let created = fake.created();
+            assert_eq!(created[0]["body"]["upload"], "u1");
+            assert!(created[0]["body"].get("commit").is_none());
+            let lines = out.lines.lock().unwrap();
+            assert_eq!(
+                lines[0],
+                "Deploying the build of the current folder to Acme / web / staging"
+            );
+            assert!(
+                lines[1].starts_with(
+                    "Sending the compose file and the lock built by `iii build --publish` (your source stays here): api/worker-compose.yaml and api/worker-compose.lock, "
+                ),
+                "{}",
+                lines[1]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn where_iii_cloud_names_no_manifest_the_two_files_go_in_the_root_directory_else_at_their_sources_paths()
+         {
+            // Neither a manifest nor a root directory: at the sources' paths, wherever the folder is.
+            let dir = tempfile::tempdir().unwrap();
+            let project = tempfile::tempdir().unwrap();
+            let fake_any = fake(
+                dir.path(),
+                Source::Env,
+                Behavior {
+                    key: Key::One,
+                    ..built_by_ci(None)
+                },
+            )
+            .await;
+            let (code, built) = built_folder(project.path());
+            assert_eq!(
+                deploy(&fake_any, &Out::plain(), None, code).await.unwrap(),
+                0
+            );
+            assert_eq!(
+                sent(&fake_any),
+                [
+                    ("src/".to_owned(), String::new()),
+                    (
+                        "src/worker-compose.lock".to_owned(),
+                        "cloud-lock".to_owned()
+                    ),
+                    ("src/worker-compose.yaml".to_owned(), built),
+                ]
+            );
+            assert_eq!(fake_any.created()[0]["body"]["upload"], "u1");
+
+            // A root directory and no manifest (an older environment): in the root directory,
+            // where iii cloud finds the one compose file; said by `keys.current` or by the
+            // environment's settings.
+            for source in [Source::Env, saved()] {
+                let dir = tempfile::tempdir().unwrap();
+                let repo = tempfile::tempdir().unwrap();
+                let fake = fake(
+                    dir.path(),
+                    source,
+                    Behavior {
+                        root_directory: Some("api"),
+                        ..built_by_ci(None)
+                    },
+                )
+                .await;
+                let (code, _) = built_in_repository(repo.path(), "api");
+                assert_eq!(
+                    deploy(&fake, &Out::plain(), Some("staging"), code)
+                        .await
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    paths(&fake),
+                    [
+                        "src/",
+                        "src/api/",
+                        "src/api/worker-compose.lock",
+                        "src/api/worker-compose.yaml"
+                    ]
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_environment_built_by_its_ci_refuses_a_commit_or_a_folder_not_built_before_sending_anything()
+         {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = fake(
+                dir.path(),
+                Source::Env,
+                built_by_ci(Some("worker-compose.yaml")),
+            )
+            .await;
+
+            let error = deploy(&fake, &Out::plain(), None, commit())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "environment `staging` is built by its CI and deploys what the CI sends, not a commit: drop --commit, and run `iii cloud deploy` after `iii build --publish`"
+                )
+            );
+            nothing_sent(&fake);
+
+            // A folder with no `.iii/cloud/` files.
+            let project = tempfile::tempdir().unwrap();
+            let error = deploy(&fake, &Out::plain(), None, folder(project.path()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "environment `staging` is built by its CI, and the current folder has no files from `iii build --publish` in .iii/cloud/: run `iii build --publish` first, then `iii cloud deploy` (in the folder of the compose file, or name it with --dir)"
+                )
+            );
+            nothing_sent(&fake);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn files_built_from_another_compose_file_than_the_environments_are_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = tempfile::tempdir().unwrap();
+            let fake = fake(
+                dir.path(),
+                saved(),
+                built_by_ci(Some("api/worker-compose-prod.yaml")),
+            )
+            .await;
+            let (code, _) = built_in_repository(repo.path(), "");
+            let error = deploy(&fake, &Out::plain(), Some("staging"), code)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "environment `staging` deploys api/worker-compose-prod.yaml, but the files in .iii/cloud/ were built from worker-compose.yaml: run `iii build --publish -f worker-compose-prod.yaml` in api, then `iii cloud deploy` there"
+                )
+            );
+            nothing_sent(&fake);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn in_a_repository_the_build_must_be_of_the_compose_file_at_the_manifests_path() {
+            let repo = tempfile::tempdir().unwrap();
+            let b = repo.path().join("services/b");
+            project_files(&b);
+            let (code, built) = built_in_repository(repo.path(), "services/a");
+            // Another service's compose file of the same name.
+            let dir = tempfile::tempdir().unwrap();
+            let fake_b = fake(
+                dir.path(),
+                Source::Env,
+                built_by_ci(Some("services/b/worker-compose.yaml")),
+            )
+            .await;
+            let error = deploy(&fake_b, &Out::plain(), None, code)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "environment `staging` deploys services/b/worker-compose.yaml, but the files in .iii/cloud/ were built from services/a/worker-compose.yaml: run `iii build --publish -f worker-compose.yaml` in services/b, then `iii cloud deploy` there"
+                )
+            );
+            nothing_sent(&fake_b);
+            // Its own.
+            let dir = tempfile::tempdir().unwrap();
+            let fake_a = fake(
+                dir.path(),
+                Source::Env,
+                built_by_ci(Some("services/a/worker-compose.yaml")),
+            )
+            .await;
+            let code = Code::Folder {
+                dir: repo.path().join("services/a"),
+                shown: "services/a".into(),
+            };
+            assert_eq!(deploy(&fake_a, &Out::plain(), None, code).await.unwrap(), 0);
+            assert_eq!(
+                sent(&fake_a),
+                [
+                    ("src/".to_owned(), String::new()),
+                    ("src/services/".to_owned(), String::new()),
+                    ("src/services/a/".to_owned(), String::new()),
+                    (
+                        "src/services/a/worker-compose.lock".to_owned(),
+                        "cloud-lock".to_owned()
+                    ),
+                    ("src/services/a/worker-compose.yaml".to_owned(), built),
+                ]
+            );
+        }
+
+        /// A monorepo: environment X deploys the compose file at the repository's top, Y
+        /// `services/a/worker-compose.yaml`. A CI step builds and deploys in `services/a` with X's
+        /// key.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_build_in_a_folder_of_the_repository_never_replaces_the_app_at_its_top() {
+            let repo = tempfile::tempdir().unwrap();
+            project_files(repo.path());
+            let (code, _) = built_in_repository(repo.path(), "services/a");
+            let dir = tempfile::tempdir().unwrap();
+            let x = fake(
+                dir.path(),
+                Source::Env,
+                built_by_ci(Some("worker-compose.yaml")),
+            )
+            .await;
+            let error = deploy(&x, &Out::plain(), None, code).await.unwrap_err();
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (
+                    2,
+                    "environment `staging` deploys worker-compose.yaml, but the files in .iii/cloud/ were built from services/a/worker-compose.yaml: run `iii build --publish -f worker-compose.yaml` in the top of the repository, then `iii cloud deploy` there"
+                )
+            );
+            nothing_sent(&x);
+
+            // An environment without a branch never reads the repository: the folder is the root
+            // of what it deploys, as a folder sent to `push` or `ci` is.
+            let dir = tempfile::tempdir().unwrap();
+            let without_branch = fake(
+                dir.path(),
+                Source::Env,
+                Behavior {
+                    no_branch: true,
+                    ..built_by_ci(Some("worker-compose.yaml"))
+                },
+            )
+            .await;
+            let code = Code::Folder {
+                dir: repo.path().join("services/a"),
+                shown: "services/a".into(),
+            };
+            assert_eq!(
+                deploy(&without_branch, &Out::plain(), None, code)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                paths(&without_branch),
+                ["src/", "src/worker-compose.lock", "src/worker-compose.yaml"]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_checkout_git_cannot_read_is_refused_before_anything_is_sent() {
+            let dir = tempfile::tempdir().unwrap();
+            let project = tempfile::tempdir().unwrap();
+            // A worktree's `.git` file whose repository is gone.
+            let missing = project.path().join("gone");
+            write(
+                project.path(),
+                ".git",
+                &format!("gitdir: {}\n", missing.display()),
+            );
+            let (code, _) = built_folder(project.path());
+            let fake = fake(
+                dir.path(),
+                Source::Env,
+                built_by_ci(Some("worker-compose.yaml")),
+            )
+            .await;
+            let error = deploy(&fake, &Out::plain(), None, code).await.unwrap_err();
+            assert_eq!(error.code, 2);
+            let top = std::fs::canonicalize(project.path()).unwrap();
+            assert!(
+                error.message.starts_with(&format!(
+                    "git can't read the repository at {} (",
+                    top.display()
+                )) && error.message.ends_with(
+                    "): fix it, then run `iii cloud deploy` again: git tells which compose file of the repository the folder holds"
+                ),
+                "{}",
+                error.message
+            );
+            nothing_sent(&fake);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn push_and_ci_send_the_whole_folder_and_take_a_commit_as_before() {
+            for trigger in [None, Some("push"), Some("ci")] {
+                let dir = tempfile::tempdir().unwrap();
+                let project = tempfile::tempdir().unwrap();
+                let behavior = Behavior {
+                    trigger,
+                    manifest: Some("worker-compose.yaml"),
+                    ..NORMAL
+                };
+                let fake = fake(dir.path(), Source::Env, behavior).await;
+                let (code, built) = built_folder(project.path());
+                let out = Out::plain();
+                assert_eq!(
+                    deploy(&fake, &out, None, code).await.unwrap(),
+                    0,
+                    "{trigger:?}"
+                );
+                assert_eq!(
+                    sent(&fake),
+                    [
+                        ("src/".to_owned(), String::new()),
+                        ("src/lib/".to_owned(), String::new()),
+                        ("src/lib/main.ts".to_owned(), "export {}\n".to_owned()),
+                        (
+                            "src/worker-compose.lock".to_owned(),
+                            "cloud-lock".to_owned()
+                        ),
+                        ("src/worker-compose.yaml".to_owned(), built),
+                    ],
+                    "{trigger:?}"
+                );
+                // An iii cloud that doesn't say how the environment deploys gets the folder,
+                // with a warning.
+                let mut expected =
+                    vec!["Deploying the current folder to Acme / web / staging".to_owned()];
+                if trigger.is_none() {
+                    expected.push(
+                        "warning: iii cloud didn't say how environment `staging` deploys, so the whole folder is sent, as to an environment iii cloud builds".to_owned(),
+                    );
+                }
+                expected.push(format!(
+                    "Sending 3 files ({})",
+                    pack::size(fake.uploads.lock().unwrap()[0].size as u64)
+                ));
+                let lines = out.lines.lock().unwrap().clone();
+                assert_eq!(lines[..expected.len()], expected, "{trigger:?}");
+                let out = Out::plain();
+                assert_eq!(deploy(&fake, &out, None, commit()).await.unwrap(), 0);
+                let created = fake.created();
+                assert_eq!(
+                    created[1]["body"],
+                    json!({"commit": "abc1234"}),
+                    "{trigger:?}"
+                );
+                assert_eq!(fake.uploads.lock().unwrap().len(), 1, "{trigger:?}");
+                // A commit sends nothing: no warning.
+                assert!(
+                    out.lines
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|l| !l.starts_with("warning:")),
+                    "{trigger:?}"
+                );
+            }
         }
     }
 }

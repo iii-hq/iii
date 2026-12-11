@@ -23,7 +23,8 @@
 //!
 //! Two things differ from `iii-cloud deploy`: `.iii/` at the root of the folder (the iii CLI's own
 //! files: build bundles, the cloud files) is never sent, and the files `iii build --publish` wrote
-//! there are sent in place of the compose file and lock they were built from (`built`).
+//! there are sent in place of the compose file and lock they were built from (`built`). To an
+//! environment built by its CI, those two files go alone ([`pack_files`]), in the same archive.
 
 use super::CliError;
 use flate2::Compression;
@@ -127,6 +128,25 @@ pub fn pack(
         ));
     }
     let archive = archive(&root, &entries, max)?;
+    Ok(Packed { archive, files })
+}
+
+/// Packs `files` (path from the root, bytes) alone, with the folders they are in, as [`pack`] packs
+/// a folder: what `iii cloud deploy` sends to an environment built by its CI.
+pub fn pack_files(files: Vec<(String, Vec<u8>)>, max: u64) -> Result<Packed, CliError> {
+    let mut entries = Entries::new();
+    for (path, bytes) in files {
+        for (at, _) in path.match_indices('/') {
+            entries.insert(path[..=at].to_owned(), Kind::Dir);
+        }
+        entries.insert(path, Kind::Data(bytes));
+    }
+    let files = entries
+        .values()
+        .filter(|kind| matches!(kind, Kind::Data(_)))
+        .count();
+    // Nothing is read from a folder: every file is `Data`.
+    let archive = archive(Path::new(""), &entries, max)?;
     Ok(Packed { archive, files })
 }
 
@@ -994,6 +1014,53 @@ mod tests {
         assert_eq!(text("src/worker-compose.yaml"), "published");
         assert_eq!(text("src/worker-compose.lock"), "pinned");
         assert_eq!(packed.files, 3);
+    }
+
+    #[test]
+    fn files_alone_go_under_src_with_their_folders_and_make_the_same_bytes() {
+        let files = || {
+            vec![
+                (
+                    "apps/api/worker-compose.yaml".to_owned(),
+                    b"published".to_vec(),
+                ),
+                (
+                    "apps/api/worker-compose.lock".to_owned(),
+                    b"pinned".to_vec(),
+                ),
+            ]
+        };
+        let packed = pack_files(files(), MAX_ARCHIVE).unwrap();
+        assert_eq!(packed.files, 2);
+        let entries = read(&packed.archive);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| (e.path.as_str(), e.kind, e.mode, e.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("src/", EntryType::Directory, 0o755, ""),
+                ("src/apps/", EntryType::Directory, 0o755, ""),
+                ("src/apps/api/", EntryType::Directory, 0o755, ""),
+                (
+                    "src/apps/api/worker-compose.lock",
+                    EntryType::Regular,
+                    0o644,
+                    "pinned"
+                ),
+                (
+                    "src/apps/api/worker-compose.yaml",
+                    EntryType::Regular,
+                    0o644,
+                    "published"
+                ),
+            ]
+        );
+        assert!(entries.iter().all(|e| e.mtime == 0 && e.owner == (0, 0)));
+        assert_eq!(
+            pack_files(files(), MAX_ARCHIVE).unwrap().archive,
+            packed.archive
+        );
     }
 
     #[test]

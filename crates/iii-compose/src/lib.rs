@@ -30,6 +30,7 @@ mod dependencies;
 pub mod edit;
 pub mod engine;
 pub mod engine_compat;
+pub mod engine_update;
 pub mod error;
 pub mod hooks;
 pub mod interpolate;
@@ -192,6 +193,7 @@ pub(crate) fn host_version() -> Option<&'static str> {
 /// Entry point behind `iii compose`. Returns the process exit code, matching
 /// the other `iii` subcommands.
 pub async fn run(cli: ComposeCli) -> i32 {
+    engine_update::remember_running_binary();
     let command = match cli.plan() {
         Ok(command) => command,
         Err(err) => return report_error(&err),
@@ -448,12 +450,63 @@ fn print_worker_logs(
 ///
 /// `file` configures the daemon when it exists. `start` controls only whether
 /// that file is also brought up before the first remote call.
+///
+/// An engine update in progress is read first, before anything starts: this
+/// may be the new binary on trial, or the old one back after a rollback. When
+/// the daemon stops, a restart the update asked for `exec`s the next binary
+/// instead of returning.
 async fn serve(
     explicit_engine_url: Option<String>,
     explicit_daemon_namespace: Option<String>,
     file: std::path::PathBuf,
     start: bool,
     frozen: bool,
+) -> Result<()> {
+    // An engine update checking this binary before it swaps it in: read what a start reads,
+    // say so, and touch nothing.
+    if std::env::var_os(engine_update::SELFTEST_ENV).is_some() {
+        return serve_project(
+            explicit_engine_url,
+            explicit_daemon_namespace,
+            file,
+            start,
+            frozen,
+            None,
+            None,
+        )
+        .await;
+    }
+    // The stop handlers come first: a stop while the hook below puts an old binary back is
+    // marked for the update rather than killing this process half way, and ends it.
+    let shutdown = shutdown::ShutdownSignal::install()?;
+    // An engine update's `exec` holds the stop signals back until the handlers above exist.
+    engine_update::release_stop_signals();
+    let resume = engine_update::on_startup(&file, start, || shutdown.requested())?;
+    // Stopped as it restarted onto a new engine: rolled back, and nothing to serve.
+    if matches!(resume, Some(engine_update::Resume::Stopped)) {
+        return Ok(());
+    }
+    let result = serve_project(
+        explicit_engine_url,
+        explicit_daemon_namespace,
+        file,
+        start,
+        frozen,
+        resume.as_ref(),
+        Some(shutdown),
+    )
+    .await;
+    engine_update::after_serve(resume.as_ref(), result)
+}
+
+async fn serve_project(
+    explicit_engine_url: Option<String>,
+    explicit_daemon_namespace: Option<String>,
+    file: std::path::PathBuf,
+    start: bool,
+    frozen: bool,
+    resume: Option<&engine_update::Resume>,
+    shutdown: Option<shutdown::ShutdownSignal>,
 ) -> Result<()> {
     use colored::Colorize;
 
@@ -473,13 +526,6 @@ async fn serve(
         .as_ref()
         .map(telemetry::ProjectShape::of)
         .unwrap_or_default();
-    // Reported before the engine or any container is resolved or started,
-    // so a run that crashes, hangs or is killed still shows it began. A file
-    // that fails to parse or a stale lock never gets here: the error path
-    // in `run` reports the start alongside the failure.
-    if start {
-        telemetry::report_up_started(shape, frozen).await;
-    }
     let daemon_namespace =
         resolve_daemon_namespace(explicit_daemon_namespace.clone(), initial_file.as_ref());
     let environment_engine_url = std::env::var("III_URL")
@@ -519,10 +565,34 @@ async fn serve(
         }
     };
 
-    // Install this before the first owned process starts. Signal delivery uses
-    // separate process groups, so compose must stay alive long enough to stop
-    // each child itself.
-    let shutdown = shutdown::ShutdownSignal::install()?;
+    if std::env::var_os(engine_update::SELFTEST_ENV).is_some() {
+        println!(
+            "{}: iii {} reads {} (namespace {daemon_namespace}, engine {engine_url})",
+            engine_update::SELFTEST_OK,
+            host_version().unwrap_or(env!("CARGO_PKG_VERSION")),
+            file.display(),
+        );
+        return Ok(());
+    }
+
+    // Reported before the engine or any container is started, so a run
+    // that crashes, hangs or is killed still shows it began. Placed after
+    // the engine update self-test above, which only reads the file and must
+    // report nothing. A file that fails to parse or a stale lock never gets
+    // here: the error path in `run` reports the start alongside the failure.
+    if start {
+        telemetry::report_up_started(shape, frozen).await;
+    }
+
+    // Installed before the first owned process starts (by `serve`, before an engine update's
+    // startup hook). Signal delivery uses separate process groups, so compose must stay alive
+    // long enough to stop each child itself.
+    let shutdown = match shutdown {
+        Some(shutdown) => shutdown,
+        None => shutdown::ShutdownSignal::install()?,
+    };
+    // An engine update's `exec` holds the stop signals back until the handlers above exist.
+    engine_update::release_stop_signals();
 
     let mut start_project = start.then(|| InitialProject {
         file: file.clone(),
@@ -532,6 +602,7 @@ async fn serve(
             &file,
         ),
         shape,
+        resume: resume.cloned(),
     });
     let managed_engine = match engine_mode {
         EngineMode::Managed { .. } => {
@@ -690,6 +761,8 @@ struct InitialProject {
     /// Counted from the file before anything starts, so a startup that fails
     /// on its first container still reports what the project declared.
     shape: telemetry::ProjectShape,
+    /// The engine update this start belongs to, if any.
+    resume: Option<engine_update::Resume>,
 }
 
 async fn serve_daemon(
@@ -703,6 +776,9 @@ async fn serve_daemon(
 ) -> Result<()> {
     use colored::Colorize;
 
+    let resume = start.as_mut().and_then(|project| project.resume.take());
+    let resume = resume.as_ref();
+    let on_trial = matches!(resume, Some(engine_update::Resume::Trial { .. }));
     // Times the whole foreground startup, connection included: what an
     // operator waits through is the number worth reporting.
     let started = std::time::Instant::now();
@@ -809,6 +885,22 @@ async fn serve_daemon(
         ));
     }
 
+    // The engine update this start belongs to answers `compose::operation` from here, under
+    // the id it was accepted with.
+    let update_operation = match resume {
+        Some(resume) => match engine_update::resume(&daemon, resume).await {
+            Ok(operation) => Some(operation),
+            Err(error) => {
+                if let Some(project) = &mut start {
+                    project.progress.finish(false, "Failed");
+                }
+                daemon.shutdown().await;
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+
     let startup_operation = if start.is_some() {
         Some(daemon.operations.create(1).await)
     } else {
@@ -818,6 +910,9 @@ async fn serve_daemon(
     // foreground renderer owns the initial startup tree.
     remote::register_controls(&daemon);
 
+    // The workers the initial up saw register with the engine: on a new engine, those the
+    // update's verification takes for connected even if they have exited cleanly since.
+    let mut ready_in_up = std::collections::BTreeSet::new();
     // A failed initial project still ends the command. Cancellation rolls its
     // partial startup back but leaves the daemon available for later calls.
     if let (Some(project), Some(operation)) = (&mut start, startup_operation) {
@@ -870,6 +965,10 @@ async fn serve_daemon(
         };
         if engine_exit.is_none() {
             engine_exit = note_engine_exit();
+        }
+        // The old engine is back and its project has started: a rollback ends here.
+        if let (Some(resume), Some(update)) = (resume, &update_operation) {
+            engine_update::finish_rolled_back(&daemon, update, resume).await;
         }
         if daemon.engine().is_connected() {
             project.progress.engine_ready();
@@ -927,6 +1026,42 @@ async fn serve_daemon(
                 }
                 println!("{}", "startup cancelled; daemon remains available".dimmed());
             }
+            // On a new engine, only a worker that ran before the update decides: the
+            // verification rolls back when one of those failed, and nothing else does. The
+            // startup is not the one to settle, so it does not end as failed: the update does.
+            Ok(Some(result)) if result.status == lifecycle::OpStatus::Failed && on_trial => {
+                ready_in_up = engine_update::ready_in(&result);
+                project.progress.finish(false, "Failed");
+                let error = ComposeError::ProjectDidNotStart { path: file.clone() };
+                report_up(
+                    project,
+                    telemetry::UpOutcome::Failed,
+                    &daemon,
+                    started,
+                    Some(&result),
+                    Some(
+                        result
+                            .primary_error
+                            .as_ref()
+                            .map_or(error.code(), |failure| failure.code.as_str()),
+                    ),
+                    false,
+                )
+                .await;
+                let update = update_operation
+                    .as_ref()
+                    .map(|update| update.id().to_string())
+                    .unwrap_or_default();
+                operation
+                    .finish(
+                        operation::OperationStatus::Succeeded,
+                        format!(
+                            "initial project started with failures; engine update {update} \
+                             decides whether they matter"
+                        ),
+                    )
+                    .await;
+            }
             Ok(Some(result)) if result.status == lifecycle::OpStatus::Failed => {
                 project.progress.finish(false, "Failed");
                 let error = ComposeError::ProjectDidNotStart { path: file.clone() };
@@ -952,6 +1087,7 @@ async fn serve_daemon(
                 return Err(error);
             }
             Ok(Some(result)) => {
+                ready_in_up = engine_update::ready_in(&result);
                 project.progress.finish(true, "Ready");
                 report_up(
                     project,
@@ -989,6 +1125,9 @@ async fn serve_daemon(
                 return Err(err);
             }
         }
+    }
+    if let (Some(resume), Some(update)) = (resume, update_operation) {
+        engine_update::spawn_verification(&daemon, update, resume, ready_in_up);
     }
     // Publish project mutations only after the foreground startup tree is complete.
     // The renderer intentionally owns one global in-place block; admitting a

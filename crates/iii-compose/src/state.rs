@@ -298,15 +298,22 @@ impl StateStore {
     /// the same directory. A shared external root needs a slug to keep projects
     /// apart, while the default is already scoped to the project directory.
     pub fn for_project(daemon_namespace: &str, compose_path: &Path) -> Result<Self> {
-        let project_dir = match std::env::var_os("III_COMPOSE_STATE_DIR") {
+        Ok(Self::at(
+            Self::project_dir(compose_path).join(daemon_namespace),
+        ))
+    }
+
+    /// What every daemon namespace of one project shares: `<compose-dir>/.iii/compose`, or
+    /// `$III_COMPOSE_STATE_DIR/<project-slug>`. Known from the file alone, before it is read.
+    pub fn project_dir(compose_path: &Path) -> PathBuf {
+        match std::env::var_os("III_COMPOSE_STATE_DIR") {
             Some(root) => PathBuf::from(root).join(project_slug(compose_path)),
             None => compose_path
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join(".iii")
                 .join("compose"),
-        };
-        Ok(Self::at(project_dir.join(daemon_namespace)))
+        }
     }
 
     pub fn at(dir: impl Into<PathBuf>) -> Self {

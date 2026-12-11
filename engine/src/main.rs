@@ -195,12 +195,18 @@ enum Commands {
     ///
     /// Each container's `scripts.build` runs on this machine, then its directory is packed
     /// (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and `.iii/`) into
-    /// `.iii/build/<container>.tar.gz`. With `--publish` the bundles go to the registry as
-    /// private workers and `.iii/cloud/` gets the compose file and lock `iii cloud deploy`
-    /// sends.
+    /// `.iii/build/<container>.tar.gz`. With `--publish` they are published as the team's
+    /// private workers, signed in with iii cloud, and `.iii/cloud/` gets the compose file and
+    /// lock `iii cloud deploy` sends.
+    ///
+    /// `--publish` signs in with the credential `iii cloud` uses: `III_TOKEN` (an API key with
+    /// the `publish` permission), else in GitHub Actions the environment's GitHub Actions key,
+    /// else the `iii cloud login` session. A registry publish key still works:
+    /// `REGISTRY_API_KEY`, when set, comes first, and `~/.iii/registry-api-key` last, or in
+    /// place of an iii cloud that can't publish workers on its server yet.
     Build(cli::build::BuildArgs),
 
-    /// iii cloud: sign in, and deploy (`iii cloud login | logout | whoami | deploy`)
+    /// iii cloud: sign in, deploy and roll back (`iii cloud login | logout | whoami | deploy | rollback`)
     Cloud(cli::cloud::CloudArgs),
 
     /// Manage iii projects (init, generate-docker)
@@ -280,6 +286,7 @@ fn cli_usage_command_path(cli: &Cli) -> String {
             cli::cloud::CloudCommand::Logout(_) => "cloud logout".to_string(),
             cli::cloud::CloudCommand::Whoami(_) => "cloud whoami".to_string(),
             cli::cloud::CloudCommand::Deploy(_) => "cloud deploy".to_string(),
+            cli::cloud::CloudCommand::Rollback(_) => "cloud rollback".to_string(),
         },
         Some(Commands::Project(args)) => match args.action {
             cli::project::ProjectAction::Init(_) => "project init".to_string(),
@@ -484,6 +491,12 @@ fn main() -> anyhow::Result<()> {
     if iii_compose::process::reaper::requested() {
         iii_compose::process::reaper::run();
     }
+    // Started by compose's engine update to roll back a new binary that cannot; never a CLI
+    // call either.
+    #[cfg(unix)]
+    if let Some(record) = iii_compose::engine_update::guard_requested() {
+        std::process::exit(iii_compose::engine_update::run_guard(&record));
+    }
 
     let argv: Vec<String> = std::env::args().collect();
     let cli_args = match Cli::try_parse_from(&argv) {
@@ -542,7 +555,7 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
     cli::telemetry::record_cli_usage(&cli_usage_command_path(&cli_args));
 
     if cli_args.version {
-        println!("{}", env!("CARGO_PKG_VERSION"));
+        println!("{}", iii::version::current());
         return Ok(());
     }
 
@@ -593,7 +606,8 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
                 );
             }
             cli::telemetry::install_compose_reporter();
-            iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
+            iii_compose::set_host_version(iii::version::current());
+            iii_compose::engine_update::set_release_source(cli::engine_release::GithubReleases);
             #[cfg(unix)]
             if let Ok(exe) = std::env::current_exe() {
                 iii_compose::process::reaper::set_program(exe, Vec::new());
@@ -602,7 +616,7 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
             std::process::exit(exit_code);
         }
         Some(Commands::Registry(args)) => {
-            iii_registry::set_host_version(env!("CARGO_PKG_VERSION"));
+            iii_registry::set_host_version(iii::version::current());
             let exit_code = iii_registry::cli::run(args.clone()).await;
             std::process::exit(exit_code);
         }
@@ -861,7 +875,7 @@ mod tests {
         let cli = Cli::try_parse_from(["iii", "cloud", "deploy", "--env", "production"])
             .expect("should parse cloud deploy");
         assert_eq!(cli_usage_command_path(&cli), "cloud deploy");
-        for command in ["login", "logout", "whoami"] {
+        for command in ["login", "logout", "whoami", "rollback"] {
             let cli = Cli::try_parse_from(["iii", "cloud", command]).expect("should parse");
             assert_eq!(cli_usage_command_path(&cli), format!("cloud {command}"));
         }
@@ -1038,6 +1052,38 @@ mod tests {
                 "iii", "cloud", "deploy", "--env", "x", "--commit", "abc1234", "--dir", "."
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn cloud_rollback_parses_its_flags() {
+        let cli = Cli::try_parse_from([
+            "iii",
+            "cloud",
+            "rollback",
+            "#45",
+            "--env",
+            "production",
+            "--wait",
+            "--timeout",
+            "10m",
+            "--json",
+            "--yes",
+        ])
+        .expect("should parse cloud rollback");
+        let Some(Commands::Cloud(args)) = cli.command else {
+            panic!("expected Cloud subcommand")
+        };
+        let cli::cloud::CloudCommand::Rollback(rollback) = args.command else {
+            panic!("expected rollback")
+        };
+        assert_eq!(rollback.deployment, Some(45));
+        assert_eq!(rollback.env.as_deref(), Some("production"));
+        assert!(rollback.wait && rollback.json && rollback.yes);
+        assert_eq!(rollback.timeout, std::time::Duration::from_secs(600));
+        assert!(
+            Cli::try_parse_from(["iii", "cloud", "rollback"]).is_ok(),
+            "the deployment is optional: the newest earlier one"
         );
     }
 

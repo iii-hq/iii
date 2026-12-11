@@ -779,7 +779,7 @@ impl EngineFunctionsWorker {
             worker_summaries.push(WorkerSummary {
                 name: Some(runtime_worker.name.clone()),
                 description: runtime_worker.description.clone(),
-                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                version: Some(crate::version::current().to_string()),
                 id: runtime_worker.id.clone(),
                 // In-process workers never declare a namespace; they always
                 // register into the default one.
@@ -909,7 +909,7 @@ impl EngineFunctionsWorker {
         WorkerDetailEnvelope {
             name: Some(w.name.clone()),
             description: w.description.clone(),
-            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            version: Some(crate::version::current().to_string()),
             id: w.id.clone(),
             namespace,
             runtime: Some("engine".to_string()),

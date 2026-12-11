@@ -251,7 +251,10 @@ const REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_millis(200)
 // teardown; the reaper stops the children this process leaves behind.
 fn request_shutdown(sender: &watch::Sender<bool>, exit_code: i32) {
     static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // An engine update in progress restarts nothing the operator stopped, even when a second
+    // signal ends this process at once: its stop marker says so from the first signal on.
     if !sender.send_replace(true) {
+        crate::engine_update::note_user_stop();
         let _ = FIRST.set(std::time::Instant::now());
         return;
     }
@@ -261,6 +264,9 @@ fn request_shutdown(sender: &watch::Sender<bool>, exit_code: i32) {
     {
         return;
     }
+    // Marked beside the update's record before the exit, with no lock to wait for; a mark that
+    // cannot be written leaves an exit the update's guard takes for a crash.
+    crate::engine_update::note_forced_exit();
     std::process::exit(exit_code);
 }
 
