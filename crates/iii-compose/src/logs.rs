@@ -165,6 +165,156 @@ pub struct LogStore {
     changed: tokio::sync::watch::Sender<u64>,
     io_lock: Arc<Mutex<()>>,
     archives: usize,
+    /// The project namespace stdout lines tagged [`STDOUT_TAG`] are surfaced
+    /// under on the CLI, as `[namespace/worker] message`. `None`: not surfaced.
+    cli_namespace: Option<Arc<str>>,
+}
+
+/// A worker stdout line starting with exactly this tag is also printed on the
+/// CLI's stdout, without the tag, as `[namespace/worker] message`.
+pub const STDOUT_TAG: &[u8] = b"[stdout]";
+
+/// The message of a line tagged [`STDOUT_TAG`]: the tag and one following
+/// space removed. `None` when the line does not start with the tag.
+pub(crate) fn tagged_stdout(line: &[u8]) -> Option<&[u8]> {
+    let rest = line.strip_prefix(STDOUT_TAG)?;
+    Some(rest.strip_prefix(b" ").unwrap_or(rest))
+}
+
+/// Comma-separated container names whose [`STDOUT_TAG`] lines are not shown
+/// on the CLI (still logged). `iii project init --learn-iii` sets it for the
+/// ADE, whose URL line the tour already prints itself.
+pub const MUTE_STDOUT_ENV: &str = "III_COMPOSE_MUTE_STDOUT";
+
+fn is_muted(container: &str) -> bool {
+    static MUTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    MUTED
+        .get_or_init(|| muted_from(std::env::var(MUTE_STDOUT_ENV).ok().as_deref()))
+        .iter()
+        .any(|name| name == container)
+}
+
+fn muted_from(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(decode_mute_name)
+        .collect()
+}
+
+/// The [`MUTE_STDOUT_ENV`] value naming `containers`. `%`, `,` and spaces
+/// inside a name are escaped as `%25`, `%2C` and `%20`, so a name holding a
+/// comma or surrounding spaces survives the list's splitting and trimming;
+/// plain names are written as-is.
+pub fn encode_mute_list<S: AsRef<str>>(containers: &[S]) -> String {
+    containers
+        .iter()
+        .map(|name| {
+            name.as_ref()
+                .replace('%', "%25")
+                .replace(',', "%2C")
+                .replace(' ', "%20")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_mute_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(index) = rest.find('%') {
+        out.push_str(&rest[..index]);
+        let escape = &rest[index..];
+        if let Some(after) = escape
+            .strip_prefix("%2C")
+            .or_else(|| escape.strip_prefix("%2c"))
+        {
+            out.push(',');
+            rest = after;
+        } else if let Some(after) = escape.strip_prefix("%25") {
+            out.push('%');
+            rest = after;
+        } else if let Some(after) = escape.strip_prefix("%20") {
+            out.push(' ');
+            rest = after;
+        } else {
+            out.push('%');
+            rest = &escape[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Decides, per logical stdout line, whether it carries [`STDOUT_TAG`]. A line
+/// longer than the log's chunk limit reaches it in several pieces: only the
+/// first piece of a line can start with the tag, and a tagged line is
+/// surfaced whole (up to [`MAX_LINE_BYTES`]) once its newline arrives.
+struct StdoutSurfacer {
+    namespace: Arc<str>,
+    container: String,
+    at_line_start: bool,
+    pending: Option<Vec<u8>>,
+}
+
+impl StdoutSurfacer {
+    fn new(namespace: Arc<str>, container: &str) -> Self {
+        Self {
+            namespace,
+            container: container.to_string(),
+            at_line_start: true,
+            pending: None,
+        }
+    }
+
+    /// One piece of the current logical line and print it when it closes a
+    /// tagged line.
+    fn feed(&mut self, bytes: &[u8], ends_line: bool) {
+        if let Some(line) = self.piece(bytes, ends_line) {
+            surface_stdout(&self.namespace, &self.container, &line);
+        }
+    }
+
+    /// One piece of the current logical line; `ends_line` when it closes it.
+    /// Returns the whole tagged line (bounded) once it is closed.
+    fn piece(&mut self, bytes: &[u8], ends_line: bool) -> Option<Vec<u8>> {
+        if self.at_line_start {
+            self.at_line_start = false;
+            if bytes.starts_with(STDOUT_TAG) {
+                self.pending = Some(Vec::new());
+            }
+        }
+        if let Some(pending) = &mut self.pending {
+            let room = MAX_LINE_BYTES.saturating_sub(pending.len());
+            pending.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        }
+        if ends_line {
+            self.at_line_start = true;
+            return self.pending.take();
+        }
+        None
+    }
+}
+
+/// Print a tagged line on the CLI. The console lock keeps it from interleaving
+/// with the startup renderer's own writes.
+fn surface_stdout(namespace: &str, container: &str, line: &[u8]) {
+    let mut message = line;
+    while let [rest @ .., b'\n' | b'\r'] = message {
+        message = rest;
+    }
+    let Some(message) = tagged_stdout(message) else {
+        return;
+    };
+    if is_muted(container) {
+        return;
+    }
+    crate::report::stdout_line(&format!(
+        "[{namespace}/{container}] {}",
+        String::from_utf8_lossy(message)
+    ));
 }
 
 impl LogStore {
@@ -241,7 +391,15 @@ impl LogStore {
             changed,
             io_lock,
             archives,
+            cli_namespace: None,
         })
+    }
+
+    /// Surface worker stdout lines tagged [`STDOUT_TAG`] on the CLI under
+    /// `namespace`.
+    pub fn with_cli_namespace(mut self, namespace: impl Into<Arc<str>>) -> Self {
+        self.cli_namespace = Some(namespace.into());
+        self
     }
 
     pub fn path(&self, container: &str) -> PathBuf {
@@ -329,8 +487,12 @@ impl LogStore {
         {
             let sender = self.sender.clone();
             let container = container.to_string();
+            let surface = match stream {
+                LogStream::Stdout => self.cli_namespace.clone(),
+                LogStream::Stderr => None,
+            };
             tokio::spawn(async move {
-                pump_stream(reader, container, stream, sender).await;
+                pump_stream(reader, container, stream, sender, surface).await;
             });
         }
     }
@@ -396,10 +558,12 @@ async fn pump_stream(
     container: String,
     stream: LogStream,
     sender: tokio::sync::mpsc::Sender<LogMessage>,
+    surface: Option<Arc<str>>,
 ) {
     let mut sanitizer = TerminalSanitizer::default();
     let mut read_buffer = vec![0_u8; 8 * 1024];
     let mut line = Vec::new();
+    let mut surfacer = surface.map(|namespace| StdoutSurfacer::new(namespace, &container));
 
     while let Ok(count) = reader.read(&mut read_buffer).await {
         if count == 0 {
@@ -417,6 +581,9 @@ async fn pump_stream(
             while line.len() >= MAX_LINE_BYTES {
                 let rest = line.split_off(MAX_LINE_BYTES);
                 let chunk = std::mem::replace(&mut line, rest);
+                if let Some(surfacer) = &mut surfacer {
+                    surfacer.feed(&chunk, false);
+                }
                 if send_line(&sender, &container, stream, chunk).await.is_err() {
                     return;
                 }
@@ -424,6 +591,9 @@ async fn pump_stream(
 
             if newline.is_some() {
                 let complete = std::mem::take(&mut line);
+                if let Some(surfacer) = &mut surfacer {
+                    surfacer.feed(&complete, true);
+                }
                 if send_line(&sender, &container, stream, complete)
                     .await
                     .is_err()
@@ -434,6 +604,11 @@ async fn pump_stream(
         }
     }
 
+    // EOF closes the last line even when the log buffer is empty: a tagged
+    // line of exactly one chunk is still pending in the surfacer.
+    if let Some(surfacer) = &mut surfacer {
+        surfacer.feed(&line, true);
+    }
     if !line.is_empty() {
         let _ = send_line(&sender, &container, stream, line).await;
     }
@@ -948,6 +1123,7 @@ pub(crate) mod tests {
                 "queue".to_string(),
                 LogStream::Stdout,
                 sender,
+                None,
             )
             .await;
         });
@@ -1096,5 +1272,71 @@ pub(crate) mod tests {
             [messages(&first), messages(&second)],
             [["line-0", "line-1"], ["line-2", "line-3"]]
         );
+    }
+}
+
+#[cfg(test)]
+mod stdout_tag_tests {
+    use super::{MAX_LINE_BYTES, StdoutSurfacer, encode_mute_list, muted_from, tagged_stdout};
+
+    #[test]
+    fn a_tag_after_a_chunk_split_is_mid_line_and_not_surfaced() {
+        let mut surfacer = StdoutSurfacer::new("ns".into(), "w");
+        let filler = vec![b'x'; MAX_LINE_BYTES];
+        assert_eq!(surfacer.piece(&filler, false), None);
+        assert_eq!(surfacer.piece(b"[stdout] hello\n", true), None);
+        // The next line starts fresh.
+        assert_eq!(
+            surfacer.piece(b"[stdout] next\n", true),
+            Some(b"[stdout] next\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_tagged_line_longer_than_a_chunk_is_surfaced_once_bounded() {
+        let mut surfacer = StdoutSurfacer::new("ns".into(), "w");
+        let mut first = b"[stdout] ".to_vec();
+        first.resize(MAX_LINE_BYTES, b'a');
+        assert_eq!(surfacer.piece(&first, false), None);
+        let line = surfacer.piece(b"tail\n", true).unwrap();
+        assert!(line.starts_with(b"[stdout] "));
+        assert_eq!(line.len(), MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn a_tagged_line_of_exactly_one_chunk_closed_by_eof_is_surfaced() {
+        let mut surfacer = StdoutSurfacer::new("ns".into(), "w");
+        let mut chunk = b"[stdout] ".to_vec();
+        chunk.resize(MAX_LINE_BYTES, b'a');
+        assert_eq!(surfacer.piece(&chunk, false), None);
+        // EOF with an empty remainder still closes the line.
+        assert_eq!(surfacer.piece(b"", true), Some(chunk));
+    }
+
+    #[test]
+    fn mute_names_holding_commas_round_trip() {
+        let encoded = encode_mute_list(&["ade,web", "50%", "plain"]);
+        assert_eq!(encoded, "ade%2Cweb,50%25,plain");
+        assert_eq!(muted_from(Some(&encoded)), vec!["ade,web", "50%", "plain"]);
+        assert_eq!(muted_from(Some("ade,web")), vec!["ade", "web"]);
+        let spaced = encode_mute_list(&[" ade ", "web"]);
+        assert_eq!(spaced, "%20ade%20,web");
+        assert_eq!(muted_from(Some(&spaced)), vec![" ade ", "web"]);
+        assert_eq!(muted_from(Some("ade, web")), vec!["ade", "web"]);
+    }
+
+    #[test]
+    fn the_mute_list_is_comma_separated_container_names() {
+        assert_eq!(muted_from(Some(" ade, web ,,")), vec!["ade", "web"]);
+        assert!(muted_from(None).is_empty());
+    }
+
+    #[test]
+    fn only_lines_starting_with_the_exact_tag_are_surfaced() {
+        assert_eq!(tagged_stdout(b"[stdout] hello"), Some(&b"hello"[..]));
+        assert_eq!(tagged_stdout(b"[stdout]hello"), Some(&b"hello"[..]));
+        assert_eq!(tagged_stdout(b" [stdout] hello"), None);
+        assert_eq!(tagged_stdout(b"[STDOUT] hello"), None);
+        assert_eq!(tagged_stdout(b"hello [stdout]"), None);
     }
 }

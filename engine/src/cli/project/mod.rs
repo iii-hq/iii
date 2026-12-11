@@ -425,6 +425,12 @@ async fn run_tour(dir: &Path) -> i32 {
 
     let code = match tokio::process::Command::new(exe)
         .args(["compose", "--up"])
+        // The tour announces the console URL itself; keep the ADE's own
+        // `[stdout]` URL line off the terminal.
+        .env(
+            iii_compose::logs::MUTE_STDOUT_ENV,
+            iii_compose::logs::encode_mute_list(&ade_containers(&dir.join("worker-compose.yaml"))),
+        )
         .current_dir(dir)
         .status()
         .await
@@ -689,6 +695,30 @@ async fn open_console_after_countdown(url: &str, state: &std::sync::Arc<OpenStat
     }
 }
 
+/// Whether a container runs the `ade` package (or its `console` alias).
+fn runs_ade(container: &iii_compose::config::Container) -> bool {
+    match &container.worker {
+        iii_compose::config::WorkerSource::Package { reference } => {
+            matches!(reference.rsplit('/').next(), Some("ade") | Some("console"))
+        }
+        iii_compose::config::WorkerSource::Path { .. } => false,
+    }
+}
+
+/// The compose names of the containers running the ADE in `compose_path`;
+/// `ade` when the file cannot be read.
+fn ade_containers(compose_path: &Path) -> Vec<String> {
+    match iii_compose::config::ComposeFile::load(compose_path) {
+        Ok(file) => file
+            .containers
+            .iter()
+            .filter(|(_, container)| runs_ade(container))
+            .map(|(key, _)| key.to_string())
+            .collect(),
+        Err(_) => vec!["ade".to_string()],
+    }
+}
+
 /// The configuration entry the project's console reads.
 ///
 /// Compose gives every container its own entry and hands it over as
@@ -700,12 +730,7 @@ async fn open_console_after_countdown(url: &str, state: &std::sync::Arc<OpenStat
 fn console_config_name(file: &iii_compose::config::ComposeFile, namespace: &str) -> String {
     file.containers
         .iter()
-        .find(|(_, container)| match &container.worker {
-            iii_compose::config::WorkerSource::Package { reference } => {
-                matches!(reference.rsplit('/').next(), Some("ade") | Some("console"))
-            }
-            iii_compose::config::WorkerSource::Path { .. } => false,
-        })
+        .find(|(_, container)| runs_ade(container))
         .and_then(|(key, container)| container.resolved_config_name(namespace, key).ok())
         .unwrap_or_else(|| CONSOLE_CONFIG.to_string())
 }
@@ -1368,6 +1393,22 @@ mod tests {
 
     /// Under Compose the console reads its own container's entry, not
     /// `console`, so the announcer has to look up the same name.
+    #[test]
+    fn ade_containers_names_every_container_running_the_ade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  state:\n    worker: package://state\n    version: \"latest\"\n  web:\n    worker: package://ade\n    version: \"latest\"\n  legacy:\n    worker: package://console\n    version: \"latest\"\n",
+        )
+        .unwrap();
+        assert_eq!(ade_containers(&path), vec!["web", "legacy"]);
+        assert_eq!(
+            ade_containers(&dir.path().join("missing.yaml")),
+            vec!["ade"]
+        );
+    }
+
     #[test]
     fn the_console_entry_is_the_ade_containers_compose_name() {
         let parse = |text: &str| {

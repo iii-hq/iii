@@ -1301,6 +1301,16 @@ impl Console {
         self.size = size;
     }
 
+    /// Startup has finished and no mutation is in progress: nothing in the
+    /// panel will change again.
+    fn panel_settled(&self) -> bool {
+        self.startup_finished
+            && !self.updates.values().any(|rows| {
+                rows.values()
+                    .any(|row| matches!(row.state, UpdateState::Active(_)))
+            })
+    }
+
     fn clear_block(&mut self, out: &mut String) {
         if self.drawn == 0 {
             return;
@@ -1624,6 +1634,47 @@ pub fn line(text: &str) {
     let mut stderr = std::io::stderr().lock();
     let _ = write!(stderr, "{out}");
     let _ = stderr.flush();
+}
+
+/// One line on stdout, serialized with the console's own writes. When stdout
+/// shares the terminal with the live panel on stderr, the panel is cleared
+/// first and redrawn below the line, so its cursor bookkeeping stays right;
+/// redirected stdout gets the plain line and the panel is left alone.
+pub fn stdout_line(text: &str) {
+    let console = console();
+    let mut state = console
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let size = terminal_size();
+    let shares_terminal = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    if shares_terminal && state.drawn > 0 && state.panel_settled() {
+        // A settled panel is history, and another process (the
+        // `--learn-iii` parent) may have written below it since, so its
+        // cursor offset is unsafe: leave it on screen and stop tracking it,
+        // as a resize does.
+        state.static_output = true;
+        state.drawn = 0;
+    }
+    let shares_terminal = shares_terminal && state.drawn > 0;
+    if shares_terminal {
+        state.observe_size(size);
+        let mut cleared = String::new();
+        state.clear_block(&mut cleared);
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(stderr, "{cleared}");
+        let _ = stderr.flush();
+    }
+    {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{text}");
+        let _ = stdout.flush();
+    }
+    if shares_terminal {
+        let out = state.render(size);
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(stderr, "{out}");
+        let _ = stderr.flush();
+    }
 }
 
 /// Turns the frame for the whole block. One task, not one per container: the
