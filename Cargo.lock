@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "iii"
-version = "0.28.0-rc.5"
+version = "0.27.1-alpha.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1859,7 +1859,7 @@ dependencies = [
 
 [[package]]
 name = "iii-filter"
-version = "0.28.0-rc.5"
+version = "0.27.1-alpha.3"
 dependencies = [
  "criterion",
  "serde",
@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "iii-fx-coverage"
-version = "0.28.0-rc.5"
+version = "0.27.1-alpha.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "iii-fx-scan"
-version = "0.28.0-rc.5"
+version = "0.27.1-alpha.3"
 dependencies = [
  "anyhow",
  "icu_normalizer",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "iii-helpers"
-version = "0.28.0-rc.5"
+version = "0.27.1-alpha.3"
 dependencies = [
  "futures-util",
  "opentelemetry",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "iii-observability"
-version = "0.28.0-rc.5"
+version = "0.27.1-alpha.3"
 dependencies = [
  "iii-helpers",
 ]
@@ -1953,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "iii-sandbox-contract"
-version = "0.28.0-rc.5"
+version = "0.27.1-alpha.3"
 dependencies = [
  "hex",
  "hmac",
@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "iii-sdk"
-version = "0.28.0-rc.5"
+version = "0.27.1-alpha.3"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1998,7 +1998,7 @@ dependencies = [
 
 [[package]]
 name = "iii-sdk-macros"
-version = "0.28.0-rc.5"
+version = "0.27.1-alpha.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3628,7 +3628,7 @@ dependencies = [
 
 [[package]]
 name = "scaffolder-core"
-version = "0.28.0-rc.5"
+version = "0.27.1-alpha.3"
 dependencies = [
  "anyhow",
  "cliclack",
