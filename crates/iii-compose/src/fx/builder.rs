@@ -173,10 +173,12 @@ impl RustImage {
         format!("docker.io/library/rust:{}-slim-bookworm", self.tag)
     }
 
-    /// The Rust that builds in the VM: the channel of the toolchain file, else
-    /// the Rust of the image.
-    pub fn toolchain(&self) -> &str {
-        self.channel.as_deref().unwrap_or(DEFAULT_RUST)
+    /// A channel that is not a version (`stable`, `nightly-<date>`): rustup
+    /// installs it in the VM. `None`: the Rust of the image builds.
+    pub fn named_channel(&self) -> Option<&str> {
+        self.channel
+            .as_deref()
+            .filter(|channel| !is_version(channel))
     }
 }
 
@@ -523,17 +525,10 @@ async fn build_group(
     temp: &Path,
     progress: &Progress,
 ) -> Result<Vec<Built>, FxError> {
-    // The logs, and the tools that the host still needs, before the VM.
+    // The logs, before the VM. The host needs no tool.
     let mut logs = Vec::new();
-    let mut tools = Vec::new();
     for &index in group {
-        let job = &jobs[index];
-        let log = Log::create(temp, &job.request.name)?;
-        let llvm = build::preflight(&job.plan, &job.request)
-            .await
-            .map_err(|message| log.error(BuildErrorKind::Tools, message))?;
-        logs.push(log);
-        tools.push(llvm);
+        logs.push(Log::create(temp, &jobs[index].request.name)?);
     }
     let size = Size {
         cpus: Some(builder_cpus()),
@@ -586,17 +581,7 @@ async fn build_group(
             progress
                 .working(&job.request.name, format!("building in {}", image.key()))
                 .await;
-            match build_one(
-                stack,
-                &vm,
-                host.guest,
-                job,
-                &env,
-                log,
-                tools[position].clone(),
-            )
-            .await
-            {
+            match build_one(stack, &vm, host.guest, job, &env, log).await {
                 Ok(one) => {
                     progress.done(&job.request.name, "built").await;
                     built.push(one);
@@ -625,7 +610,6 @@ async fn build_one(
     job: &Job,
     env: &[(String, String)],
     log: &Log,
-    llvm_tools: Option<PathBuf>,
 ) -> Result<Built, FxError> {
     let (request, plan) = (&job.request, &job.plan);
     let name = &request.name;
@@ -704,11 +688,12 @@ async fn build_one(
     let binary = plan.build.join(bin);
     write_program(&binary, &program).map_err(&failed)?;
     build::is_program_for(&binary, guest).map_err(&failed)?;
+    // Its VM reads the coverage with the LLVM tools of the Rust of the build.
     let coverage = plan.tool.map(|tool| Coverage {
         tool,
         folder: request.folder.clone(),
         binary: Some(binary.clone()),
-        llvm_tools,
+        toolchain: job.image.named_channel().map(str::to_string),
     });
     Ok(Built {
         kind: Kind::Rust,
@@ -807,8 +792,8 @@ mod tests {
             let image = RustImage::of(Some(channel));
             assert_eq!(image.tag, DEFAULT_RUST, "{channel}");
             assert_eq!(image.channel.as_deref(), Some(channel));
-            // The host reads the coverage with the LLVM tools of this Rust.
-            assert_eq!(image.toolchain(), channel);
+            // The VM of the worker adds the LLVM tools of this Rust.
+            assert_eq!(image.named_channel(), Some(channel));
         }
     }
 
@@ -827,8 +812,10 @@ mod tests {
             );
         }
         assert_eq!(DEFAULT_RUST, "1.97.1");
-        assert_eq!(RustImage::of(None).toolchain(), DEFAULT_RUST);
-        assert_eq!(RustImage::of(Some("1.95.0")).toolchain(), "1.95.0");
+        // The Rust of the image builds, and its LLVM tools read the coverage.
+        for channel in [None, Some("1.95.0"), Some("1.97")] {
+            assert_eq!(RustImage::of(channel).named_channel(), None, "{channel:?}");
+        }
     }
 
     #[test]

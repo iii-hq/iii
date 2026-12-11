@@ -601,6 +601,12 @@ A case:
   configuration applies. The `bin` of a Rust or Go build is a file name.
 - A worker under test with no source fails with `FX_BAD_REQUEST`.
 - The install runs with the network open, before the record starts.
+- The VM of a Rust worker under test reads its coverage. Its install adds the `llvm-tools` of the
+  Rust of its build: `rustup component add llvm-tools`, or for a named channel
+  `rustup toolchain install <channel> --profile minimal --component llvm-tools`. Each snapshot
+  merges the raw profiles with `llvm-profdata merge -sparse` and gives the host the
+  `llvm-cov export -format=text` of the snapshot and of the whole run. A raw profile that
+  `llvm-profdata` rejects is left out.
 - Each VM of a worker has 2048 MiB of memory and the network on.
 
 ### Rust builds
@@ -625,14 +631,12 @@ The record of the check does not see the builder VM: it is not a worker of the r
 
 | Host                    | VM                    | Rust worker under test | Other Rust worker | Go worker | Node, Python |
 | ----------------------- | --------------------- | ---------------------- | ----------------- | --------- | ------------ |
-| Linux x86_64 or aarch64 | KVM (`/dev/kvm`)      | LLVM tools             | None              | `go`      | None         |
-| macOS on Apple Silicon  | Hypervisor.framework  | LLVM tools             | None              | `go`      | None         |
+| Linux x86_64 or aarch64 | KVM (`/dev/kvm`)      | None                   | None              | `go`      | None         |
+| macOS on Apple Silicon  | Hypervisor.framework  | None                   | None              | `go`      | None         |
 | Other                   | None: `FX_NO_SANDBOX` |                        |                   |           |              |
 
-- A Rust worker builds in the builder VM: the host needs no `cargo`, C compiler, or target.
-- The LLVM tools read the coverage of the Rust worker under test on the host. They are the
-  `llvm-tools` component of the Rust of its build (rustup): the channel of the toolchain file, else
-  `1.97.1`. The check adds the component with `rustup` when the toolchain has none.
+- A Rust worker builds in the builder VM, and the VM of a Rust worker under test reads its coverage:
+  the host needs no `cargo`, C compiler, target, or LLVM tools.
 - A missing tool fails with `FX_BUILD_FAILED`, with each missing tool named.
 
 ## Environment variables
@@ -680,21 +684,22 @@ panic, and a failure before the first log remove the check's folder.
 
 ## Limits
 
-| Limit                                                                                                  | Effect                                                                                                                                                           |
-| ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `env_file` of a container is not read                                                                  | Only `environment` reaches the worker.                                                                                                                           |
-| A `package://` bundle in the run                                                                       | `FX_BAD_REQUEST`.                                                                                                                                                |
-| A Go `replace` directive with a relative path to a folder other than `worker-clients/go`               | The Go build of the worker under test runs in a copy, where the path does not resolve.                                                                           |
-| Each Rust build starts with no target folder and no crates                                             | Each check downloads the crates and builds from scratch.                                                                                                         |
-| A named channel in the toolchain file                                                                  | rustup installs it in the builder VM in each check. The host reads the coverage with its own toolchain of that name: another LLVM fails with `FX_COVERAGE_LOST`. |
-| The first check with a Rust version                                                                    | The adapter pulls its image (about 320 MB) once.                                                                                                                 |
-| A file that a Rust build reads out of its upload (`include_str!` out of the folders, a `[patch]` path) | It is not in the builder VM: the build fails.                                                                                                                    |
-| A workspace `members` name with `**` or `[...]`                                                        | The check reads `*` and `?` (one folder each): a member that it does not find is not in the builder VM, and the build fails.                                     |
-| The cargo config of the host's `CARGO_HOME`                                                            | The build in the VM does not read it.                                                                                                                            |
-| `vm_command` cases                                                                                     | `FX_BAD_REQUEST`.                                                                                                                                                |
-| `build.prebuild` in a manifest                                                                         | `FX_BAD_REQUEST`.                                                                                                                                                |
-| A local path dependency of Go, JavaScript, Python                                                      | A warning. Its code is not in `source`.                                                                                                                          |
-| A `package://` worker that is not in the run                                                           | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item.                                                                         |
-| The scan of calls through the library reads a branch (`if`, `try`, a loop) as a step of the text       | A name bound again in a branch is bound again after it on each path: a call through the library after it is not read. The VM run still records the call.         |
-| One VM of 2048 MiB per worker of the run, and a builder VM of 8192 MiB during the Rust builds          | A run of many workers needs that memory on the host.                                                                                                             |
-| Windows and Intel Macs                                                                                 | `FX_NO_SANDBOX`.                                                                                                                                                 |
+| Limit                                                                                                  | Effect                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env_file` of a container is not read                                                                  | Only `environment` reaches the worker.                                                                                                                   |
+| A `package://` bundle in the run                                                                       | `FX_BAD_REQUEST`.                                                                                                                                        |
+| A Go `replace` directive with a relative path to a folder other than `worker-clients/go`               | The Go build of the worker under test runs in a copy, where the path does not resolve.                                                                   |
+| Each Rust build starts with no target folder and no crates                                             | Each check downloads the crates and builds from scratch.                                                                                                 |
+| A named channel in the toolchain file                                                                  | rustup installs it in the builder VM, and with its `llvm-tools` in the VM of the worker under test, in each check.                                       |
+| The first check with a Rust version                                                                    | The adapter pulls its image (about 320 MB) once.                                                                                                         |
+| The `llvm-tools` of a Rust worker under test                                                           | Each check downloads them in its VM (about 40 MB).                                                                                                       |
+| A file that a Rust build reads out of its upload (`include_str!` out of the folders, a `[patch]` path) | It is not in the builder VM: the build fails.                                                                                                            |
+| A workspace `members` name with `**` or `[...]`                                                        | The check reads `*` and `?` (one folder each): a member that it does not find is not in the builder VM, and the build fails.                             |
+| The cargo config of the host's `CARGO_HOME`                                                            | The build in the VM does not read it.                                                                                                                    |
+| `vm_command` cases                                                                                     | `FX_BAD_REQUEST`.                                                                                                                                        |
+| `build.prebuild` in a manifest                                                                         | `FX_BAD_REQUEST`.                                                                                                                                        |
+| A local path dependency of Go, JavaScript, Python                                                      | A warning. Its code is not in `source`.                                                                                                                  |
+| A `package://` worker that is not in the run                                                           | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item.                                                                 |
+| The scan of calls through the library reads a branch (`if`, `try`, a loop) as a step of the text       | A name bound again in a branch is bound again after it on each path: a call through the library after it is not read. The VM run still records the call. |
+| One VM of 2048 MiB per worker of the run, and a builder VM of 8192 MiB during the Rust builds          | A run of many workers needs that memory on the host.                                                                                                     |
+| Windows and Intel Macs                                                                                 | `FX_NO_SANDBOX`.                                                                                                                                         |

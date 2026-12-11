@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use iii_fx_coverage::{
     Archive, BuildAdditions, HostCoverage, READ_CHUNK, RustBuild, Snapshot, Tool, build_additions,
-    confirm_command, decode_read, install_command, llvm_tools, prepare_command, read_commands,
-    read_manifest, snapshot_command, snapshot_failure, start_env, vm_files, without_fx,
+    confirm_command, decode_read, install_command, prepare_command, read_commands, read_manifest,
+    snapshot_command, snapshot_failure, start_env, vm_files, without_fx,
 };
 
 fn fixtures() -> PathBuf {
@@ -56,6 +56,8 @@ fn copy_dir(from: &Path, to: &Path) {
 struct Run {
     name: &'static str,
     dir: tempfile::TempDir,
+    /// The Rust binary, whose coverage map the snapshot exports.
+    program: std::cell::OnceCell<String>,
 }
 
 impl Run {
@@ -81,7 +83,11 @@ impl Run {
         let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
         fs::create_dir_all(dir.path().join("work")).unwrap();
         fs::create_dir_all(dir.path().join("state")).unwrap();
-        Run { name, dir }
+        Run {
+            name,
+            dir,
+            program: std::cell::OnceCell::new(),
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -102,6 +108,12 @@ impl Run {
             fs::write(self.path("state").join(name), content).unwrap();
         }
         assert!(shell(&prepare_command(&self.state()), &[]).0);
+        // LLVM: the install links the tools of the Rust of this machine.
+        if tool == Tool::Llvm {
+            let install = install_command(tool, &self.state(), None).unwrap();
+            let (ok, output) = shell(&install, &[]);
+            assert!(ok, "the LLVM install failed: {output}");
+        }
     }
 
     /// Starts the worker in the work folder, with the env of the tool.
@@ -138,7 +150,11 @@ impl Run {
 
     /// Runs the snapshot command: did it succeed, and its output.
     fn snapshot(&self, tool: Tool, env: &[(String, String)]) -> (bool, String) {
-        shell(&snapshot_command(tool, &self.state(), &self.root()), env)
+        let program = self.program.get().map(String::as_str);
+        shell(
+            &snapshot_command(tool, &self.state(), &self.root(), program),
+            env,
+        )
     }
 
     /// Reads each archive of the manifest of `output` that `host` did not take:
@@ -204,7 +220,7 @@ impl Run {
             assert!(ok, "{}: the snapshot failed: {output}", self.name);
             let (snapshot, bytes, n) = self.take(host, &output, chunk);
             assert!(snapshot.is_some(), "{}: {:?}", self.name, host.note());
-            outputs.push(if tool.on_host() {
+            outputs.push(if matches!(tool, Tool::GoCover | Tool::Llvm) {
                 base64::engine::general_purpose::STANDARD.encode(bytes)
             } else {
                 String::from_utf8(bytes).unwrap()
@@ -353,7 +369,7 @@ fn python_env(run: &Run) -> (PathBuf, Vec<(String, String)>) {
         }
     };
     let env = path_with(&venv.join("bin"));
-    let install = install_command(Tool::CoveragePy).unwrap();
+    let install = install_command(Tool::CoveragePy, &run.state(), None).unwrap();
     exec(
         &["/bin/sh".into(), "-c".into(), install],
         &run.path("work"),
@@ -386,8 +402,6 @@ fn build_rust(run: &Run, bin: &str, link: &[String]) -> RustBuild {
     let Some(BuildAdditions::Rust(rust)) = build_additions(Tool::Llvm, &build, bin) else {
         panic!("no Rust additions");
     };
-    // Before the build: the coverage needs them.
-    llvm_tools(&run.path("work"), None).unwrap();
     fs::create_dir_all(&build).unwrap();
     for file in &rust.files {
         file.write(&build).unwrap();
@@ -400,6 +414,7 @@ fn build_rust(run: &Run, bin: &str, link: &[String]) -> RustBuild {
         command.extend(["-C".to_string(), format!("link-arg={object}")]);
     }
     exec(&command, &run.path("work"), &env);
+    let _ = run.program.set(rust.binary.display().to_string());
     rust
 }
 
@@ -434,7 +449,7 @@ fn v8_lines_of_each_call_in(prefix: &str) {
     run.prepare(Tool::V8);
     let mut node = Command::new("node");
     node.arg("main.js");
-    let mut host = HostCoverage::new(Tool::V8, &run.path("work"), &run.path("host"), None).unwrap();
+    let mut host = HostCoverage::new(Tool::V8, &run.path("work"), &run.path("host")).unwrap();
     let (outputs, snapshots, _) = run.calls(Tool::V8, node, &[], &mut host, Some(READ_CHUNK));
     run.finish(&outputs, &snapshots, serde_json::Value::Null);
 }
@@ -448,7 +463,7 @@ fn coverage_py_lines_of_each_call() {
     let mut python = Command::new(venv.join("bin/python"));
     python.args(["-I", "-B", "main.py"]);
     let mut host =
-        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
     let (outputs, snapshots, _) = run.calls(Tool::CoveragePy, python, &env, &mut host, None);
     run.finish(&outputs, &snapshots, serde_json::Value::Null);
 }
@@ -459,8 +474,7 @@ fn go_lines_of_each_call() {
     let run = Run::new("go");
     let binary = build_go(&run);
     run.prepare(Tool::GoCover);
-    let mut host =
-        HostCoverage::new(Tool::GoCover, &run.path("work"), &run.path("host"), None).unwrap();
+    let mut host = HostCoverage::new(Tool::GoCover, &run.path("work"), &run.path("host")).unwrap();
     // Parts of 256 bytes: several reads for each archive.
     let (outputs, snapshots, reads) = run.calls(
         Tool::GoCover,
@@ -479,13 +493,7 @@ fn llvm_lines_of_each_call() {
     let run = Run::new("llvm");
     let rust = build_rust(&run, "fxrust", &[]);
     run.prepare(Tool::Llvm);
-    let mut host = HostCoverage::new(
-        Tool::Llvm,
-        &run.path("work"),
-        &run.path("host"),
-        Some(rust.binary.clone()),
-    )
-    .unwrap();
+    let mut host = HostCoverage::new(Tool::Llvm, &run.path("work"), &run.path("host")).unwrap();
     let (outputs, snapshots, _) = run.calls(
         Tool::Llvm,
         Command::new(&rust.binary),
@@ -556,8 +564,7 @@ fn write_failure_keeps_the_counters(
 fn go_write_failure_keeps_the_counters() {
     let run = Run::new("go");
     let binary = build_go(&run);
-    let mut host =
-        HostCoverage::new(Tool::GoCover, &run.path("work"), &run.path("host"), None).unwrap();
+    let mut host = HostCoverage::new(Tool::GoCover, &run.path("work"), &run.path("host")).unwrap();
     let main = run.path("work/main.go");
     let a_lines = [
         lines_with(&main, "total := 0")[0],
@@ -571,13 +578,7 @@ fn go_write_failure_keeps_the_counters() {
 fn llvm_write_failure_keeps_the_counters() {
     let run = Run::new("llvm");
     let rust = build_rust(&run, "fxrust", &[]);
-    let mut host = HostCoverage::new(
-        Tool::Llvm,
-        &run.path("work"),
-        &run.path("host"),
-        Some(rust.binary.clone()),
-    )
-    .unwrap();
+    let mut host = HostCoverage::new(Tool::Llvm, &run.path("work"), &run.path("host")).unwrap();
     let main = run.path("work/src/main.rs");
     let a_lines = [
         lines_with(&main, "let mut total = 0;")[0],
@@ -630,13 +631,7 @@ fn llvm_snapshot_thread_reads_again_after_eintr() {
     );
     let rust = build_rust(&run, "fxeintr", &[object.display().to_string()]);
     run.prepare(Tool::Llvm);
-    let mut host = HostCoverage::new(
-        Tool::Llvm,
-        &work,
-        &run.path("host"),
-        Some(rust.binary.clone()),
-    )
-    .unwrap();
+    let mut host = HostCoverage::new(Tool::Llvm, &work, &run.path("host")).unwrap();
     let mut worker = run.start(Tool::Llvm, Command::new(&rust.binary), &[]);
     for call in [None, Some("a")] {
         if let Some(call) = call {
@@ -672,7 +667,7 @@ fn coverage_py_late_answer_is_in_the_next_snapshot() {
     let mut python = Command::new(venv.join("bin/python"));
     python.args(["-I", "-B", "late.py"]);
     let mut host =
-        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
     let mut worker = run.start(Tool::CoveragePy, python, &env);
     let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
     assert!(
@@ -1075,7 +1070,7 @@ fn coverage_py_summary_leaves_out_a_removed_source() {
     let (venv, env) = python_env(&run);
     run.prepare(Tool::CoveragePy);
     let mut host =
-        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
     let mut python = Command::new(venv.join("bin/python"));
     python.args(["-I", "-B", "main.py"]);
     let mut worker = run.start(Tool::CoveragePy, python, &env);
@@ -1116,7 +1111,7 @@ fn coverage_py_summary_reads_each_source_in_its_encoding() {
     let (venv, env) = python_env(&run);
     run.prepare(Tool::CoveragePy);
     let mut host =
-        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
     let mut python = Command::new(venv.join("bin/python"));
     python.args(["-I", "-B", "main.py"]);
     let mut worker = run.start(Tool::CoveragePy, python, &env);
@@ -1152,7 +1147,7 @@ fn coverage_py_summary_puts_out_its_archive_before_it_commits() {
     let (venv, env) = python_env(&run);
     run.prepare(Tool::CoveragePy);
     let mut host =
-        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
     let mut python = Command::new(venv.join("bin/python"));
     python.args(["-I", "-B", "main.py"]);
     let mut worker = run.start(Tool::CoveragePy, python, &env);
@@ -1244,7 +1239,7 @@ fn coverage_py_summary_drops_its_temp_archive_last() {
     hooked[0].1 = format!("{}:{}", bin.display(), env[0].1);
     hooked.push(("HOOK".to_string(), hook.to_string()));
     let mut host =
-        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host"), None).unwrap();
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
     let mut python = Command::new(venv.join("bin/python"));
     python.args(["-I", "-B", "main.py"]);
     let mut worker = run.start(Tool::CoveragePy, python, &env);
@@ -1302,7 +1297,7 @@ fn coverage_py_summary_drops_its_temp_archive_last() {
 fn v8_archive_cut_in_transfer_is_in_the_next_snapshot() {
     let run = Run::new("v8");
     run.prepare(Tool::V8);
-    let mut host = HostCoverage::new(Tool::V8, &run.path("work"), &run.path("host"), None).unwrap();
+    let mut host = HostCoverage::new(Tool::V8, &run.path("work"), &run.path("host")).unwrap();
     let mut node = Command::new("node");
     node.arg("main.js");
     let mut worker = run.start(Tool::V8, node, &[]);

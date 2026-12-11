@@ -349,7 +349,7 @@ fn build(jobs: &[Job], temp: &Path) -> Result<Vec<Built>, FxError> {
 fn rust_workers_build_in_the_builder_vm() {
     let dir = tempfile::tempdir().expect("a temp folder");
     let root = fs::canonicalize(dir.path()).expect("canonical");
-    // As rustup reads it: the image of the builder, and the host LLVM tools of the coverage.
+    // As rustup reads it: the image of the builder.
     write(
         &root,
         &[(
@@ -401,6 +401,8 @@ fn rust_workers_build_in_the_builder_vm() {
     assert_eq!(coverage.tool.as_str(), "llvm");
     assert_eq!(coverage.folder, covered);
     assert_eq!(coverage.binary, Some(binary.clone()));
+    // A version channel: the LLVM tools of the image read the coverage.
+    assert_eq!(coverage.toolchain, None);
     assert!(has_coverage_map(&binary));
     let log = fs::read_to_string(&built[0].log).expect("the log");
     assert!(log.contains("$ cd /fx/build/hello && cc -c"), "{log}");
@@ -418,16 +420,6 @@ fn rust_workers_build_in_the_builder_vm() {
         assert_eq!(output, "hello\n");
         assert_eq!(fs::read_dir(run.join("pids")).expect("pids").count(), 1);
         assert!(run.join("worker.profraw").is_file());
-        // The host LLVM tools of the worker's Rust read the profile of the VM build.
-        let tools = coverage.llvm_tools.clone().expect("the LLVM tools");
-        let merged = Command::new(tools.join("llvm-profdata"))
-            .args(["merge", "-sparse"])
-            .arg(run.join("worker.profraw"))
-            .arg("-o")
-            .arg(run.join("worker.profdata"))
-            .output()
-            .expect("llvm-profdata");
-        assert!(merged.status.success(), "{merged:?}");
     }
 
     let binary = assert_program(&built[1], &temp, "plain");

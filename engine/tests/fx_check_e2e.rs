@@ -10,10 +10,11 @@
 //! test puts the bytes back at its end, whatever the check wrote.
 //!
 //! Ignored: it needs KVM (or HVF), a `sandbox-libkrun` with `network.policy`,
-//! the network, `go` for a Go worker of the run, and the LLVM tools of the
-//! Rust toolchain of a Rust worker under test. Rust builds run in the builder
-//! VM: `SKIP_UI_BUILD=1` reaches the build of `state`, which then needs its
-//! `ui/dist/page.js` and `ui/dist/styles.css` (empty files do).
+//! the network, and `go` for a Go worker of the run. Rust builds run in the
+//! builder VM, and a Rust worker under test reads its coverage in its own VM:
+//! the host needs no Rust tool. `SKIP_UI_BUILD=1` reaches the build of
+//! `state`, which then needs its `ui/dist/page.js` and `ui/dist/styles.css`
+//! (empty files do).
 //!
 //! - `III_FX_E2E_WORKER`: the worker folder, such as `<workers>/state`.
 //! - `III_FX_E2E_COMPOSE`: the compose file of the run, given as `file`.

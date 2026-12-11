@@ -21,7 +21,9 @@
 //!
 //! [`Measure`] is the coverage of the worker under test: the files and the
 //! env of its tool in the VM, and a snapshot after each step, whose archives
-//! come back with `sandbox::fs::read`.
+//! come back with `sandbox::fs::read`. A Rust worker reads its own coverage:
+//! its install adds the LLVM tools of its Rust, and each snapshot sends the
+//! `llvm-cov export` of its binary.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -38,6 +40,7 @@ use iii_sdk::protocol::StreamChannelRef;
 use serde_json::{Value, json};
 
 use super::build;
+use super::builder::VM_ENV;
 use super::clients::Alias;
 use super::error::FxError;
 use super::mocks::FileMock;
@@ -620,6 +623,11 @@ impl Vm {
 /// The coverage of the worker under test.
 pub struct Measure {
     pub tool: Tool,
+    /// Rust: its binary in the VM, whose coverage map `llvm-cov` reads.
+    program: Option<String>,
+    /// Rust: the channel whose LLVM tools the install adds; `None`: the Rust
+    /// of the image.
+    toolchain: Option<String>,
     /// None only while a snapshot runs on its blocking thread.
     host: Option<HostCoverage>,
 }
@@ -627,26 +635,15 @@ pub struct Measure {
 impl Measure {
     /// Its host side; `dir` is a folder of the check for the raw data.
     pub async fn new(coverage: &build::Coverage, dir: &Path) -> Result<Measure, FxError> {
-        let (tool, folder, binary, dir) = (
-            coverage.tool,
-            coverage.folder.clone(),
-            coverage.binary.clone(),
-            dir.to_path_buf(),
-        );
-        // A Rust build in the builder VM: the LLVM tools of its Rust.
-        let vm_build = match (&coverage.llvm_tools, &coverage.binary) {
-            (Some(tools), Some(binary)) => Some((tools.clone(), binary.clone())),
-            _ => None,
-        };
-        let host = tokio::task::spawn_blocking(move || match vm_build {
-            Some((tools, binary)) => HostCoverage::for_rust_build(&folder, tools, &dir, binary),
-            None => HostCoverage::new(tool, &folder, &dir, binary),
-        })
-        .await
-        .map_err(|error| FxError::CoverageLost(format!("the coverage: {error}")))?
-        .map_err(|error| FxError::CoverageLost(format!("the coverage: {error:#}")))?;
+        let (tool, folder, dir) = (coverage.tool, coverage.folder.clone(), dir.to_path_buf());
+        let host = tokio::task::spawn_blocking(move || HostCoverage::new(tool, &folder, &dir))
+            .await
+            .map_err(|error| FxError::CoverageLost(format!("the coverage: {error}")))?
+            .map_err(|error| FxError::CoverageLost(format!("the coverage: {error:#}")))?;
         Ok(Measure {
             tool,
+            program: program_in_vm(coverage),
+            toolchain: coverage.toolchain.clone(),
             host: Some(host),
         })
     }
@@ -670,11 +667,15 @@ impl Measure {
         .map(drop)
     }
 
-    /// After the worker's install: coverage.py.
+    /// After the worker's install: coverage.py, or the LLVM tools of a Rust
+    /// worker (with the env of the Rust of its image).
     pub async fn install(&self, vm: &Vm, stack: &Stack) -> Result<(), FxError> {
-        let Some(command) = install_command(self.tool) else {
+        let Some(mut command) = install_command(self.tool, STATE, self.toolchain.as_deref()) else {
             return Ok(());
         };
+        if self.tool == Tool::Llvm {
+            command = format!("{}{command}", rust_env());
+        }
         let done = vm
             .run_long(stack, "coverage-install", &command, INSTALL_LIMIT)
             .await?;
@@ -729,7 +730,7 @@ impl Measure {
         let done = vm
             .exec(
                 stack,
-                &snapshot_command(self.tool, STATE, WORK),
+                &snapshot_command(self.tool, STATE, WORK, self.program.as_deref()),
                 EXEC_TIMEOUT,
             )
             .await?;
@@ -775,6 +776,25 @@ impl Measure {
             None => Err(note.unwrap_or_else(|| "no snapshot".into())),
         })
     }
+}
+
+/// The binary of a Rust worker in its VM: `/work/<its name>`, as the run
+/// puts it there.
+fn program_in_vm(coverage: &build::Coverage) -> Option<String> {
+    if coverage.tool != Tool::Llvm {
+        return None;
+    }
+    let name = coverage.binary.as_ref()?.file_name()?.to_string_lossy();
+    Some(format!("{WORK}/{name}"))
+}
+
+/// The exports of the env of the Rust of a builder image, for a script: the
+/// VM may not apply the env of the image.
+pub fn rust_env() -> String {
+    VM_ENV
+        .iter()
+        .map(|(key, value)| format!("export {key}={}\n", quote(value)))
+        .collect()
 }
 
 /// The disk changes of a listing: `C\t/path` and the like.
@@ -1224,6 +1244,27 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn a_rust_worker_reads_its_coverage_in_its_vm() {
+        let coverage = |tool, binary: Option<&str>| build::Coverage {
+            tool,
+            folder: PathBuf::from("/w"),
+            binary: binary.map(PathBuf::from),
+            toolchain: None,
+        };
+        let state = coverage(Tool::Llvm, Some("/t/build/state/state"));
+        assert_eq!(program_in_vm(&state).as_deref(), Some("/work/state"));
+        let stock = coverage(Tool::GoCover, Some("/t/build/stock/stock"));
+        assert_eq!(program_in_vm(&stock), None);
+        assert_eq!(program_in_vm(&coverage(Tool::Llvm, None)), None);
+        // The install runs with the Rust of the image.
+        assert_eq!(
+            rust_env(),
+            "export PATH='/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'\n\
+             export HOME='/root'\nexport RUSTUP_HOME='/usr/local/rustup'\nexport CARGO_HOME='/usr/local/cargo'\n"
+        );
     }
 
     /// The listing script on this host: two runs, a write, a change and a delete.
