@@ -5233,6 +5233,54 @@ fn strip_ansi_from_log(log: &mut StoredLog) {
     }
 }
 
+/// What `engine::logs::list` selects records by. Every field that is set
+/// must match; unset fields match everything.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LogsFilter<'a> {
+    pub trace_id: Option<&'a str>,
+    pub span_id: Option<&'a str>,
+    /// Minimum severity number.
+    pub severity_min: Option<i32>,
+    /// Severity text, case-insensitive.
+    pub severity_text: Option<&'a str>,
+    /// Unix milliseconds, inclusive.
+    pub start_time: Option<u64>,
+    /// Unix milliseconds, inclusive.
+    pub end_time: Option<u64>,
+    /// Case-insensitive substring of the record's service name.
+    pub service_name: Option<&'a str>,
+    /// `[key, value]` pairs that must all match (exact).
+    pub attributes: Option<&'a [Vec<String>]>,
+    /// `[key, value]` pairs of which any match leaves the record out (exact).
+    pub exclude_attributes: Option<&'a [Vec<String>]>,
+}
+
+/// Whether the record's attribute `key` equals `value`. A string attribute is
+/// compared as it is; any other value by its JSON text (`42`, `true`).
+fn log_attribute_matches(log: &StoredLog, key: &str, value: &str) -> bool {
+    match log_attribute(log, key) {
+        Some(serde_json::Value::String(s)) => s == value,
+        Some(other) => serde_json::to_string(other).is_ok_and(|text| text == value),
+        None => false,
+    }
+}
+
+/// The record's attribute `key`. When no attribute has that exact name, a
+/// dotted key reaches into an object attribute: `log.data.order_id` is
+/// `order_id` inside the `log.data` attribute that the SDKs' `Logger`
+/// writes. The longest attribute name that prefixes the key is tried first.
+fn log_attribute<'a>(log: &'a StoredLog, key: &str) -> Option<&'a serde_json::Value> {
+    if let Some(value) = log.attributes.get(key) {
+        return Some(value);
+    }
+    key.match_indices('.').rev().find_map(|(at, _)| {
+        let root = log.attributes.get(&key[..at])?;
+        key[at + 1..]
+            .split('.')
+            .try_fold(root, |value, segment| value.as_object()?.get(segment))
+    })
+}
+
 impl InMemoryLogStorage {
     pub fn new(max_logs: usize) -> Self {
         let (tx, _) = broadcast::channel(1024);
@@ -5312,6 +5360,8 @@ impl InMemoryLogStorage {
             .collect()
     }
 
+    /// [`Self::get_logs_where`] with positional filters, for tests.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn get_logs_filtered(
         &self,
@@ -5324,8 +5374,31 @@ impl InMemoryLogStorage {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> (usize, Vec<StoredLog>) {
+        self.get_logs_where(
+            &LogsFilter {
+                trace_id,
+                span_id,
+                severity_min,
+                severity_text,
+                start_time,
+                end_time,
+                ..LogsFilter::default()
+            },
+            offset,
+            limit,
+        )
+    }
+
+    /// The records matching `filter`, newest first, and how many matched
+    /// before `offset` and `limit`.
+    pub fn get_logs_where(
+        &self,
+        filter: &LogsFilter<'_>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> (usize, Vec<StoredLog>) {
         // Convert time values with overflow checking before filtering
-        let start_time_ns = if let Some(start) = start_time {
+        let start_time_ns = if let Some(start) = filter.start_time {
             match start.checked_mul(1_000_000) {
                 Some(ns) => Some(ns),
                 None => {
@@ -5339,7 +5412,7 @@ impl InMemoryLogStorage {
             None
         };
 
-        let end_time_ns = if let Some(end) = end_time {
+        let end_time_ns = if let Some(end) = filter.end_time {
             match end.checked_mul(1_000_000) {
                 Some(ns) => Some(ns),
                 None => {
@@ -5353,30 +5426,31 @@ impl InMemoryLogStorage {
             None
         };
 
+        let service_name = filter.service_name.map(str::to_lowercase);
         let logs = self.logs.read().unwrap();
         let mut result: Vec<StoredLog> = logs
             .iter()
             .filter(|log| {
                 // Filter by trace_id
-                if let Some(tid) = trace_id
+                if let Some(tid) = filter.trace_id
                     && log.trace_id.as_deref() != Some(tid)
                 {
                     return false;
                 }
                 // Filter by span_id
-                if let Some(sid) = span_id
+                if let Some(sid) = filter.span_id
                     && log.span_id.as_deref() != Some(sid)
                 {
                     return false;
                 }
                 // Filter by severity number (minimum threshold)
-                if let Some(min_sev) = severity_min
+                if let Some(min_sev) = filter.severity_min
                     && log.severity_number < min_sev
                 {
                     return false;
                 }
                 // Filter by severity text (exact match, case-insensitive)
-                if let Some(sev_text) = severity_text
+                if let Some(sev_text) = filter.severity_text
                     && !log.severity_text.eq_ignore_ascii_case(sev_text)
                 {
                     return false;
@@ -5389,6 +5463,31 @@ impl InMemoryLogStorage {
                 }
                 if let Some(end_ns) = end_time_ns
                     && log.timestamp_unix_nano > end_ns
+                {
+                    return false;
+                }
+                // Filter by service name (case-insensitive substring)
+                if let Some(ref sn) = service_name
+                    && !log.service_name.to_lowercase().contains(sn.as_str())
+                {
+                    return false;
+                }
+                // Every [key, value] pair must match (AND, exact); a
+                // malformed pair matches nothing, as on traces
+                if let Some(pairs) = filter.attributes
+                    && !pairs.iter().all(|pair| {
+                        pair.len() == 2 && log_attribute_matches(log, &pair[0], &pair[1])
+                    })
+                {
+                    return false;
+                }
+                // Any matching [key, value] pair leaves the record out (OR,
+                // exact); malformed pairs are skipped, as on traces
+                if let Some(pairs) = filter.exclude_attributes
+                    && pairs
+                        .iter()
+                        .filter(|pair| pair.len() == 2)
+                        .any(|pair| log_attribute_matches(log, &pair[0], &pair[1]))
                 {
                     return false;
                 }

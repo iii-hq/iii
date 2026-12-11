@@ -250,6 +250,28 @@ iii call engine::log::info --json '{"message":"processing link"}'
 iii call engine::logs::list | grep -C 10 "processing link"
 ```
 
+To find a record by what it holds, filter on its attributes: each `[key, value]` pair must match
+exactly, and an attribute that is not a string matches its JSON text (`"200"`, `"true"`).
+`engine::log::*` stores the keys of its `data` as attributes. `Logger` stores its data in one
+`log.data` attribute, which a dotted key reaches into: `log.data.slug`. `exclude_attributes` leaves
+out records that match any of its pairs.
+
+`service_name` matches a case-insensitive part of the record's service name: the worker's
+OpenTelemetry service name (`OTEL_SERVICE_NAME`) for `Logger`, and the `service_name` argument for
+`engine::log::*` (`unknown` when it is left out). A service name given to `Logger` itself is stored
+as the `service.name` attribute: find it with `attributes`.
+
+```bash
+# emit a log line with data
+iii call engine::log::info --json '{"message":"processing link","data":{"slug":"abc"}}'
+
+# find it by its data
+iii call engine::logs::list --json '{"attributes":[["slug","abc"]]}'
+
+# find what Logger logged with { slug: "abc" }
+iii call engine::logs::list --json '{"attributes":[["log.data.slug","abc"]]}'
+```
+
 <Note>
   `Logger` does not write to your worker's own output. To print a line in the worker's terminal, use
   the print function of the language.
