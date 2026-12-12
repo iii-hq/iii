@@ -458,6 +458,9 @@ iii.observe(
 Log record fields: `timestamp_unix_nano`, `observed_timestamp_unix_nano`, `severity_number`,
 `severity_text`, `body`, `attributes`, `trace_id`, `span_id`, `resource`, `service_name`,
 `instrumentation_scope_name`, `instrumentation_scope_version`.
+`trace_id` and `span_id` are `null` on records logged outside a trace.
+`instrumentation_scope_name` and `instrumentation_scope_version` are each `null` when the sender
+left them empty; the engine's own lines have a scope name and no version.
 
 Records logged in the trace of an `observability::on-log` activation are its targets' own activity
 and do not call it again, so a target that logs does not feed itself.
