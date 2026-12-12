@@ -1,0 +1,409 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The mutable side of a namespace graph: registrations, learned calls, ceilings,
+//! hosted marks and disconnects. Writes mark changed roots; readers rebuild only affected views.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use iii_fx_policy::{EarnedGrade, FunctionId};
+use sha2::{Digest, Sha256};
+
+use super::view::Enc;
+use super::{
+    FunctionView, GraphError, Namespace, Outcome, OwnItems, Registration, Snapshot, Source,
+};
+
+/// What the graph keeps of one registered function.
+#[derive(Debug)]
+pub(super) struct Node {
+    pub(super) owner: String,
+    pub(super) live: bool,
+    pub(super) grade: EarnedGrade,
+    pub(super) ceiling: EarnedGrade,
+    pub(super) items: OwnItems,
+    /// Local calls the engine learned from this function. Owned by this caller only.
+    pub(super) learned: BTreeSet<FunctionId>,
+    /// Calls to other namespaces, as evidence of an unknown target.
+    pub(super) foreign: BTreeSet<(Namespace, FunctionId)>,
+    /// A routed worker target had no representable policy id. No raw legacy ids are retained.
+    pub(super) opaque_target: bool,
+}
+
+impl Node {
+    /// The functions this node calls: its `call` items and its learned calls.
+    pub(super) fn targets(&self) -> BTreeSet<FunctionId> {
+        self.items.calls.union(&self.learned).cloned().collect()
+    }
+
+    /// Everything whose state changes this node's view: its targets and the
+    /// `from` of its copies (a copy is proven or not by the presence of `from`).
+    pub(super) fn dependencies(&self) -> BTreeSet<FunctionId> {
+        let mut deps = self.targets();
+        for copy in &self.items.copies {
+            deps.insert(copy.from.clone());
+            // The guard for a copied call also reads the target's presence and capped grade.
+            if let super::Fact::Call(target) = &copy.fact {
+                deps.insert(target.clone());
+            }
+        }
+        deps
+    }
+}
+
+#[derive(Debug, Default)]
+struct ViewCache {
+    views: BTreeMap<FunctionId, Arc<FunctionView>>,
+    dirty: BTreeSet<FunctionId>,
+}
+
+/// The call graph of one namespace. It never reads another namespace.
+#[derive(Debug)]
+pub struct NamespaceGraph {
+    pub(super) namespace: Namespace,
+    pub(super) nodes: BTreeMap<FunctionId, Node>,
+    /// Functions whose origin is proven to be the engine.
+    pub(super) hosted: BTreeSet<FunctionId>,
+    reverse: BTreeMap<FunctionId, BTreeSet<FunctionId>>,
+    cache: Mutex<ViewCache>,
+    current: OnceLock<Arc<Snapshot>>,
+}
+
+impl NamespaceGraph {
+    /// An empty graph of `namespace`.
+    pub fn new(namespace: Namespace) -> Self {
+        Self {
+            namespace,
+            nodes: BTreeMap::new(),
+            hosted: BTreeSet::new(),
+            reverse: BTreeMap::new(),
+            cache: Mutex::default(),
+            current: OnceLock::new(),
+        }
+    }
+
+    /// The namespace of the graph.
+    pub fn namespace(&self) -> &Namespace {
+        &self.namespace
+    }
+
+    /// The first reader after a change derives affected views under the namespace read guard.
+    /// Unaffected views are shared with earlier snapshots; an acquired snapshot never changes.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(self.current.get_or_init(|| self.build_snapshot()))
+    }
+
+    pub(crate) fn is_live_worker(&self, id: &FunctionId) -> bool {
+        !self.hosted.contains(id) && self.nodes.get(id).is_some_and(|node| node.live)
+    }
+
+    pub(crate) fn has_learned(&self, caller: &FunctionId, callee: &FunctionId) -> bool {
+        self.nodes
+            .get(caller)
+            .is_some_and(|node| node.learned.contains(callee))
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot_is_cached(&self) -> bool {
+        self.current.get().is_some()
+    }
+
+    /// Registers a function, replacing the entry of the same id. The learned and
+    /// foreign calls of the replaced function are dropped; the calls of other
+    /// callers stay. An engine-hosted registration is ignored by its source mark.
+    pub fn register(&mut self, registration: Registration) -> Result<Outcome, GraphError> {
+        if registration.source == Source::EngineHosted {
+            return Ok(Outcome::Ignored);
+        }
+        if registration.owner.is_empty() {
+            return Err(GraphError::InvalidName {
+                kind: "owner",
+                value: registration.owner,
+            });
+        }
+        let id = registration.function_id;
+        let outcome = if self.nodes.contains_key(&id) {
+            Outcome::Replaced
+        } else {
+            Outcome::Registered
+        };
+        let node = Node {
+            owner: registration.owner,
+            live: true,
+            grade: registration.grade,
+            ceiling: registration.ceiling,
+            items: registration.items,
+            learned: BTreeSet::new(),
+            foreign: BTreeSet::new(),
+            opaque_target: false,
+        };
+        let new_deps = node.dependencies();
+        let old_deps = self
+            .nodes
+            .insert(id.clone(), node)
+            .map(|old| old.dependencies())
+            .unwrap_or_default();
+        for dep in old_deps.difference(&new_deps) {
+            self.unlink(dep, &id);
+        }
+        for dep in new_deps.difference(&old_deps) {
+            self.reverse
+                .entry(dep.clone())
+                .or_default()
+                .insert(id.clone());
+        }
+        if old_deps
+            .difference(&new_deps)
+            .any(|dep| self.nodes.get(dep).is_some_and(|n| !n.live))
+        {
+            self.collect_orphans();
+        }
+        self.invalidate(&id);
+        Ok(outcome)
+    }
+
+    /// Changes the ceiling of a function without registering it again.
+    pub fn set_ceiling(&mut self, id: &FunctionId, ceiling: EarnedGrade) -> Result<(), GraphError> {
+        let node = self
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| GraphError::UnknownFunction(id.clone()))?;
+        node.ceiling = ceiling;
+        self.invalidate(id);
+        Ok(())
+    }
+
+    /// Changes the ceiling of every live registration of `owner`, and publishes
+    /// once. Registrations of other owners and disconnected ones keep theirs.
+    pub fn set_owner_ceiling(&mut self, owner: &str, ceiling: EarnedGrade) {
+        let mut changed = Vec::new();
+        for (id, node) in &mut self.nodes {
+            if node.live && node.owner == owner && node.ceiling != ceiling {
+                node.ceiling = ceiling;
+                changed.push(id.clone());
+            }
+        }
+        for id in changed {
+            self.invalidate(&id);
+        }
+    }
+
+    /// Records that `caller` called `callee`. Idempotent: `Ok(false)` when the
+    /// edge is already there. The edge is kept even when the call was refused.
+    pub fn learn(&mut self, caller: &FunctionId, callee: &FunctionId) -> Result<bool, GraphError> {
+        if !self.nodes.contains_key(caller) {
+            return Err(GraphError::UnknownFunction(caller.clone()));
+        }
+        Ok(self.add_learned(caller, callee.clone()))
+    }
+
+    /// Records a call seen by the engine, from `caller` of `owner` only. Does
+    /// nothing (`false`) when the caller is not live or not of that owner, when
+    /// the foreign namespace is invalid, or when the edge is already known.
+    /// `None` is a local callee. `Some(ns)` is evidence of a target in another
+    /// namespace: it stays `Unknown` and never resolves to a local function.
+    pub fn learn_owned(
+        &mut self,
+        owner: &str,
+        caller: &FunctionId,
+        callee: &FunctionId,
+        foreign_namespace: Option<&str>,
+    ) -> bool {
+        match self.nodes.get(caller) {
+            Some(node) if node.live && node.owner == owner => {}
+            _ => return false,
+        }
+        match foreign_namespace {
+            None => self.add_learned(caller, callee.clone()),
+            Some(value) => {
+                let Ok(foreign) = Namespace::new(value) else {
+                    return false;
+                };
+                let Some(node) = self.nodes.get_mut(caller) else {
+                    return false;
+                };
+                if !node.foreign.insert((foreign, callee.clone())) {
+                    return false;
+                }
+                self.invalidate(caller);
+                true
+            }
+        }
+    }
+
+    /// Keep one conservative marker for all observed legacy targets of a caller.
+    /// Like a learned edge, it expires when the caller re-registers.
+    pub(crate) fn learn_opaque_owned(&mut self, owner: &str, caller: &FunctionId) {
+        let Some(node) = self.nodes.get_mut(caller) else {
+            return;
+        };
+        if node.live && node.owner == owner && !node.opaque_target {
+            node.opaque_target = true;
+            self.invalidate(caller);
+        }
+    }
+
+    /// Marks `id` as hosted by the engine, or clears the mark. The caller proves
+    /// the origin. A hosted function joins no sum, even when it is called.
+    pub fn set_hosted(&mut self, id: &FunctionId, hosted: bool) {
+        let changed = if hosted {
+            self.hosted.insert(id.clone())
+        } else {
+            self.hosted.remove(id)
+        };
+        if changed {
+            self.invalidate(id);
+        }
+    }
+
+    /// Marks `id` as not routable when `owner` is its current owner. The facts
+    /// stay in the graph, so callers keep the last contribution until the
+    /// function registers again. A stale owner changes nothing: `Ok(false)`.
+    pub fn disconnect(&mut self, id: &FunctionId, owner: &str) -> Result<bool, GraphError> {
+        let node = self
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| GraphError::UnknownFunction(id.clone()))?;
+        if node.owner != owner || !node.live {
+            return Ok(false);
+        }
+        node.live = false;
+        self.collect_orphans();
+        self.invalidate(id);
+        Ok(true)
+    }
+
+    /// Adds a local learned edge. `false` when it is already there.
+    fn add_learned(&mut self, caller: &FunctionId, callee: FunctionId) -> bool {
+        let Some(node) = self.nodes.get_mut(caller) else {
+            return false;
+        };
+        if !node.learned.insert(callee.clone()) {
+            return false;
+        }
+        self.reverse
+            .entry(callee)
+            .or_default()
+            .insert(caller.clone());
+        self.invalidate(caller);
+        true
+    }
+
+    fn invalidate(&mut self, id: &FunctionId) {
+        self.current.take();
+        let cache = self.cache.get_mut().unwrap_or_else(|p| p.into_inner());
+        if self.nodes.contains_key(id)
+            || self.reverse.contains_key(id)
+            || cache.views.contains_key(id)
+        {
+            cache.dirty.insert(id.clone());
+        }
+    }
+
+    fn unlink(&mut self, dependency: &FunctionId, caller: &FunctionId) {
+        if let Some(callers) = self.reverse.get_mut(dependency) {
+            callers.remove(caller);
+            if callers.is_empty() {
+                self.reverse.remove(dependency);
+            }
+        }
+    }
+
+    /// A disconnected cycle is not its own root. Follow the same declared,
+    /// learned and copy dependencies that can supply evidence to a live node.
+    fn collect_orphans(&mut self) {
+        let mut pending: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.live)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut keep = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if keep.insert(id.clone())
+                && let Some(node) = self.nodes.get(&id)
+            {
+                pending.extend(node.dependencies());
+            }
+        }
+        let discarded: Vec<_> = self
+            .nodes
+            .extract_if(.., |id, _| !keep.contains(id))
+            .collect();
+        for (id, node) in discarded {
+            for dep in node.dependencies() {
+                self.unlink(&dep, &id);
+            }
+            let cache = self.cache.get_mut().unwrap_or_else(|p| p.into_inner());
+            cache.views.remove(&id);
+            cache.dirty.remove(&id);
+        }
+    }
+
+    fn build_snapshot(&self) -> Arc<Snapshot> {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pending: Vec<_> = std::mem::take(&mut cache.dirty).into_iter().collect();
+        let mut affected = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if affected.insert(id.clone())
+                && let Some(callers) = self.reverse.get(&id)
+            {
+                pending.extend(callers.iter().cloned());
+            }
+        }
+        for id in affected {
+            match self.view_of(&id) {
+                Some(view) => {
+                    cache.views.insert(id, Arc::new(view));
+                }
+                None => {
+                    cache.views.remove(&id);
+                }
+            }
+        }
+        let functions = cache.views.clone();
+        let mut enc = Enc::default();
+        enc.str("namespace");
+        enc.str(self.namespace.as_str());
+        enc.len(self.hosted.len());
+        for id in &self.hosted {
+            enc.str(id.as_str());
+        }
+        enc.len(functions.len());
+        for (id, view) in &functions {
+            enc.str(id.as_str());
+            enc.str(&view.version);
+        }
+        let version = format!("sha256:{}", hex::encode(Sha256::digest(enc.finish())));
+        Arc::new(Snapshot {
+            namespace: self.namespace.clone(),
+            version,
+            functions,
+            hosted: self.hosted.clone(),
+        })
+    }
+}
+
+/// The graphs of all namespaces. A lookup always names its namespace.
+#[derive(Debug, Default)]
+pub struct NamespaceGraphs {
+    graphs: BTreeMap<Namespace, NamespaceGraph>,
+}
+
+impl NamespaceGraphs {
+    /// The graph of `namespace`, created empty when it is new.
+    pub fn get_or_create(&mut self, namespace: &Namespace) -> &mut NamespaceGraph {
+        self.graphs
+            .entry(namespace.clone())
+            .or_insert_with(|| NamespaceGraph::new(namespace.clone()))
+    }
+
+    /// The graph of `namespace`, if it exists. No fallback to another namespace.
+    pub fn get(&self, namespace: &Namespace) -> Option<&NamespaceGraph> {
+        self.graphs.get(namespace)
+    }
+}
