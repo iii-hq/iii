@@ -295,6 +295,23 @@ fn incremental_views_equal_a_full_rebuild_after_every_kind_of_change() {
 }
 
 #[test]
+fn disconnecting_independent_exports_does_not_scan_the_namespace() {
+    let mut graph = graph_of("shop");
+    let ids: Vec<_> = (0..500).map(|i| format!("leaf::f{i}")).collect();
+    for id in &ids {
+        graph.register(reg(id, "leaf", G::Declared)).unwrap();
+    }
+    let before = graph.snapshot();
+    for id in &ids {
+        assert_eq!(graph.disconnect(&f(id), "leaf"), Ok(true));
+    }
+    assert!(graph.is_empty());
+    assert_eq!(graph.snapshot().functions().count(), 0);
+    assert_eq!(before.functions().count(), 500);
+    assert_eq!(graph.orphan_sweeps, 0);
+}
+
+#[test]
 fn graph_order_local_learning_and_disconnect() {
     for learn_first in [false, true] {
         let mut graph = graph_of("shop");
@@ -311,11 +328,15 @@ fn graph_order_local_learning_and_disconnect() {
         assert!(!graph.learn_owned("x", &caller, &target, None));
         assert_eq!(view(&graph, "x::a").learned.contains(&target), learn_first);
         assert_eq!(graph.snapshot().function(&target).is_some(), learn_first);
-        let reads = names(&view(&graph, "x::a").entry, Access::Read);
         if learn_first {
-            assert_eq!(reads, ["t:T"]);
+            graph
+                .register(reg("other::run", "other", G::Confirmed))
+                .unwrap();
+            assert!(!graph.learn_owned("other", &f("other::run"), &target, None));
+            assert!(view(&graph, "other::run").learned.is_empty());
+            assert_eq!(names(&view(&graph, "x::a").entry, Access::Read), ["t:T"]);
         } else {
-            assert!(reads.is_empty());
+            assert!(names(&view(&graph, "x::a").entry, Access::Read).is_empty());
         }
     }
 }

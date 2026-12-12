@@ -71,6 +71,8 @@ pub struct NamespaceGraph {
     reverse: BTreeMap<FunctionId, BTreeSet<FunctionId>>,
     cache: Mutex<ViewCache>,
     current: OnceLock<Arc<Snapshot>>,
+    #[cfg(test)]
+    pub(super) orphan_sweeps: usize,
 }
 
 impl NamespaceGraph {
@@ -83,6 +85,8 @@ impl NamespaceGraph {
             reverse: BTreeMap::new(),
             cache: Mutex::default(),
             current: OnceLock::new(),
+            #[cfg(test)]
+            orphan_sweeps: 0,
         }
     }
 
@@ -276,7 +280,17 @@ impl NamespaceGraph {
             return Ok(false);
         }
         node.live = false;
-        self.collect_orphans();
+        // No caller can observe this node, and no other node can be retained by it.
+        if !self.reverse.contains_key(id)
+            && node.items.calls.is_empty()
+            && node.learned.is_empty()
+            && node.items.copies.is_empty()
+        {
+            self.nodes.remove(id);
+            self.forget_view(id);
+        } else {
+            self.collect_orphans();
+        }
         self.invalidate(id);
         Ok(true)
     }
@@ -320,6 +334,10 @@ impl NamespaceGraph {
     /// A disconnected cycle is not its own root. Follow the same declared,
     /// learned and copy dependencies that can supply evidence to a live node.
     fn collect_orphans(&mut self) {
+        #[cfg(test)]
+        {
+            self.orphan_sweeps += 1;
+        }
         let mut pending: Vec<_> = self
             .nodes
             .iter()
@@ -342,10 +360,14 @@ impl NamespaceGraph {
             for dep in node.dependencies() {
                 self.unlink(&dep, &id);
             }
-            let cache = self.cache.get_mut().unwrap_or_else(|p| p.into_inner());
-            cache.views.remove(&id);
-            cache.dirty.remove(&id);
+            self.forget_view(&id);
         }
+    }
+
+    fn forget_view(&mut self, id: &FunctionId) {
+        let cache = self.cache.get_mut().unwrap_or_else(|p| p.into_inner());
+        cache.views.remove(id);
+        cache.dirty.remove(id);
     }
 
     fn build_snapshot(&self) -> Arc<Snapshot> {
