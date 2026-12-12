@@ -1882,6 +1882,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iii-fx-policy"
+version = "0.28.0-rc.5"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "iii-fx-scan"
 version = "0.28.0-rc.5"
 dependencies = [

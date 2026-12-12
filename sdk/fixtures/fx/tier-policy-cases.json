@@ -1,0 +1,280 @@
+{
+  "description": "iii fx R6 PR 1: black-box cases for the pure tier evaluator (crates/iii-fx-policy). A case gives a path (ordered scopes, outermost first), a call summary, and the expected outcome: {\"allow\": true} or {\"deny\": Denial}. A Denial is compared as the JSON of the crate's Denial struct. validation_cases give one input that the crate must refuse (target: named_tier, scope or call). Every SDK or language that evaluates tiers runs these cases with the same meaning; field names follow earned-effects.md 11.4 (Limit, Tier, NamedTier, Allowed, FunctionId, EffectName, Grade, Refusal). Omitted limit keys are closed, and a known empty list also allows nothing. Earned grades reachable in R6: unknown, self-declared, declared, confirmed. Policy grades: self-declared, declared, confirmed, enforced, proven.",
+  "cases": [
+    {
+      "name": "an unnamed connection still needs the grade of a block that allows all connections",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "open", "effects": {"connects": "all"}, "grade": "enforced"}]}],
+      "call": {"function_id": "files::get", "read": [], "write": [], "delete": [], "connects": [], "unnamed_connections": 1, "io": false, "grade": "confirmed", "unknown": []},
+      "expect": {"deny": {"function_id": "files::get", "origin": {"worker": "support"}, "tier": "open", "reason": {"kind": "grade", "required": "enforced", "found": "confirmed", "source": {"kind": "unnamed_connection"}}}}
+    },
+    {
+      "name": "explicitly admitting the unknown target is not a claim that it earned declared",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "legacy", "effects": {"connects": "all"}, "grade": "declared", "unknown": ["legacy::sync"]}]}],
+      "call": {"function_id": "legacy::sync", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "unknown", "unknown": ["legacy::sync"]},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "explicit unknown target still needs admission from the next scope",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "legacy", "effects": {"connects": "all"}, "grade": "declared", "unknown": ["legacy::sync"]}]}, {"origin": {"worker": "helper"}, "tiers": [{"name": "strict", "effects": {"connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "legacy::sync", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "unknown", "unknown": ["legacy::sync"]},
+      "expect": {"deny": {"function_id": "legacy::sync", "origin": {"worker": "helper"}, "tier": "strict", "reason": {"kind": "unknown_function", "function_id": "legacy::sync"}}}
+    },
+    {
+      "name": "a high-grade unrestricted connection grant is not proof of absence at a lower grade",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "reads", "effects": {"read": "all"}, "grade": "declared"}, {"name": "network", "effects": {"connects": "all"}, "grade": "enforced"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "reads", "reason": {"kind": "grade", "required": "confirmed", "found": "declared", "source": {"kind": "connection_absence"}}}}
+    },
+    {
+      "name": "no scope restricts the call: allowed",
+      "path": [],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "confirmed", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "union across two blocks of one worker: neither block alone covers the call",
+      "path": [{"origin": {"worker": "support"}, "tiers": [
+        {"name": "reads", "effects": {"read": "all", "connects": "all"}, "grade": "declared"},
+        {"name": "stock-writes", "effects": {"write": ["stock:Stock"], "connects": "all"}, "grade": "declared"}
+      ]}],
+      "call": {"function_id": "orders::review", "read": ["orders:Orders"], "write": ["stock:Stock"], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "union: the write block lacks the read, so the read item is refused by name",
+      "path": [{"origin": {"worker": "support"}, "tiers": [
+        {"name": "stock-writes", "effects": {"write": ["stock:Stock"], "connects": "all"}, "grade": "declared"}
+      ]}],
+      "call": {"function_id": "orders::review", "read": ["orders:Orders"], "write": ["stock:Stock"], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::review", "origin": {"worker": "support"}, "tier": "stock-writes", "reason": {"kind": "effect", "level": "read", "name": "orders:Orders"}}}
+    },
+    {
+      "name": "intersection with a downstream worker that has no tier: the ancestor limit stays",
+      "path": [{"origin": {"worker": "support"}, "tiers": [
+        {"name": "read-only", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}
+      ]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "intersection: a write through a no-tier helper is refused by the ancestor",
+      "path": [{"origin": {"worker": "support"}, "tiers": [
+        {"name": "read-only", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}
+      ]}],
+      "call": {"function_id": "orders::create", "read": [], "write": ["orders:Orders"], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::create", "origin": {"worker": "support"}, "tier": "read-only", "reason": {"kind": "effect", "level": "write", "name": "orders:Orders"}}}
+    },
+    {
+      "name": "intersection across scopes: the entry point is the first blocking scope",
+      "path": [
+        {"origin": {"worker": "support"}, "tiers": [{"name": "writer", "effects": {"write": "all", "connects": "all"}, "grade": "declared"}]},
+        {"origin": {"entry_point": "http::on-request"}, "tiers": [{"name": "read-only", "effects": {"read": ["orders:Orders"], "connects": "all"}, "grade": "declared"}]}
+      ],
+      "call": {"function_id": "orders::create", "read": [], "write": ["orders:Orders"], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::create", "origin": {"entry_point": "http::on-request"}, "tier": "read-only", "reason": {"kind": "effect", "level": "write", "name": "orders:Orders"}}}
+    },
+    {
+      "name": "overlap with distinct grades: the lower grade of the applicable tier is used",
+      "path": [{"origin": {"worker": "support"}, "tiers": [
+        {"name": "strict", "effects": {"read": "all", "connects": "all"}, "grade": "confirmed"},
+        {"name": "loose", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}
+      ]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "overlap: a low grade in one dimension does not lower the requirement of another",
+      "path": [{"origin": {"worker": "support"}, "tiers": [
+        {"name": "reader", "effects": {"read": "all", "connects": "all"}, "grade": "confirmed"},
+        {"name": "writer", "effects": {"write": ["stock:Stock"], "connects": "all"}, "grade": "declared"}
+      ]}],
+      "call": {"function_id": "orders::update", "read": ["orders:Orders"], "write": ["stock:Stock"], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::update", "origin": {"worker": "support"}, "tier": "reader", "reason": {"kind": "grade", "required": "confirmed", "found": "declared", "source": {"kind": "effect", "level": "read", "name": "orders:Orders"}}}}
+    },
+    {
+      "name": "collapse by the ceiling: a chain capped to self-declared does not meet declared",
+      "path": [{"origin": {"worker": "support"}, "tiers": [
+        {"name": "read-only", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}
+      ]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "self-declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "read-only", "reason": {"kind": "grade", "required": "declared", "found": "self-declared", "source": {"kind": "effect", "level": "read", "name": "orders:Orders"}}}}
+    },
+    {
+      "name": "a policy grade enforced is never reached by an R6 chain",
+      "path": [{"origin": {"worker": "agent"}, "tiers": [
+        {"name": "sealed-only", "effects": {"read": "all", "write": "all", "delete": "all", "io": true, "connects": "all"}, "grade": "enforced", "unknown": "all"}
+      ]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "confirmed", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "agent"}, "tier": "sealed-only", "reason": {"kind": "grade", "required": "enforced", "found": "confirmed", "source": {"kind": "effect", "level": "read", "name": "orders:Orders"}}}}
+    },
+    {
+      "name": "hierarchy: a write block covers a read",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "editor", "effects": {"write": ["orders:Orders"], "connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "hierarchy: a read block does not cover a write",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "viewer", "effects": {"read": ["orders:Orders"], "connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::update", "read": [], "write": ["orders:Orders"], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::update", "origin": {"worker": "support"}, "tier": "viewer", "reason": {"kind": "effect", "level": "write", "name": "orders:Orders"}}}
+    },
+    {
+      "name": "hierarchy: a delete block covers a write and a read",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "janitor", "effects": {"delete": ["orders:Orders"], "connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::purge", "read": ["orders:Orders"], "write": ["orders:Orders"], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "hierarchy: a write block does not cover a delete",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "editor", "effects": {"write": ["orders:Orders"], "connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::purge", "read": [], "write": [], "delete": ["orders:Orders"], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::purge", "origin": {"worker": "support"}, "tier": "editor", "reason": {"kind": "effect", "level": "delete", "name": "orders:Orders"}}}
+    },
+    {
+      "name": "similar names: a worker name covers its types, a type name does not cover another type",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "orders-reader", "effects": {"read": ["orders"], "connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders", "orders:Orders2"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "similar names: an exact type does not cover a longer type name",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "one-type", "effects": {"read": ["orders:Orders"], "connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders2"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "one-type", "reason": {"kind": "effect", "level": "read", "name": "orders:Orders2"}}}
+    },
+    {
+      "name": "io is separate from connects: connections allowed, io refused",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "db", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "files::save", "read": [], "write": [], "delete": [], "connects": ["orders:DATABASE_URL"], "io": true, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "files::save", "origin": {"worker": "support"}, "tier": "db", "reason": {"kind": "io"}}}
+    },
+    {
+      "name": "io allowed by io true, but a restricted connects limit still needs proof of absence",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "disk", "effects": {"io": true, "connects": ["orders:DATABASE_URL"]}, "grade": "declared"}]}],
+      "call": {"function_id": "files::save", "read": [], "write": [], "delete": [], "connects": [], "io": true, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "files::save", "origin": {"worker": "support"}, "tier": "disk", "reason": {"kind": "grade", "required": "confirmed", "found": "declared", "source": {"kind": "connection_absence"}}}}
+    },
+    {
+      "name": "io omitted and call io false: allowed",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "plain", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "connections: a limit that lists the connection allows it at confirmed",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "no-carrier", "effects": {"read": "all", "connects": ["orders:DATABASE_URL"]}, "grade": "confirmed"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": ["orders:DATABASE_URL"], "io": false, "grade": "confirmed", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "connections: a connection named by no limit is refused",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "no-carrier", "effects": {"read": "all", "connects": ["orders:DATABASE_URL"]}, "grade": "confirmed"}]}],
+      "call": {"function_id": "pricing::quote", "read": [], "write": [], "delete": [], "connects": ["pricing:DATABASE_URL"], "io": false, "grade": "confirmed", "unknown": []},
+      "expect": {"deny": {"function_id": "pricing::quote", "origin": {"worker": "support"}, "tier": "no-carrier", "reason": {"kind": "connection", "name": "pricing:DATABASE_URL"}}}
+    },
+    {
+      "name": "connections: a limited list needs a confirmed chain",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "no-carrier", "effects": {"read": "all", "connects": ["orders:DATABASE_URL"]}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": ["orders:DATABASE_URL"], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "no-carrier", "reason": {"kind": "grade", "required": "confirmed", "found": "declared", "source": {"kind": "connection", "name": "orders:DATABASE_URL"}}}}
+    },
+    {
+      "name": "connections: an omitted connects key is closed, not unrestricted",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "no-key", "effects": {"read": "all"}, "grade": "confirmed"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": ["orders:DATABASE_URL"], "io": false, "grade": "confirmed", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "no-key", "reason": {"kind": "connection", "name": "orders:DATABASE_URL"}}}
+    },
+    {
+      "name": "connections: an empty known list allows no connection, like an omitted key",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "empty-list", "effects": {"read": "all", "connects": []}, "grade": "confirmed"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": ["orders:DATABASE_URL"], "io": false, "grade": "confirmed", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "empty-list", "reason": {"kind": "connection", "name": "orders:DATABASE_URL"}}}
+    },
+    {
+      "name": "an unknown admitted by one scope still needs a grade: unknown never raises it",
+      "path": [
+        {"origin": {"worker": "support"}, "tiers": [{"name": "lenient", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "unknown": ["legacy::sync"]}]},
+        {"origin": {"bound": "orders::get"}, "tiers": [{"name": "strict", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}
+      ],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": ["legacy::sync"]},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "lenient", "reason": {"kind": "grade", "required": "declared", "found": "unknown", "source": {"kind": "effect", "level": "read", "name": "orders:Orders"}}}}
+    },
+    {
+      "name": "unknown all admits every unknown function, and known effects are still checked",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "any-unknown", "effects": {"read": ["orders:Orders"], "connects": "all"}, "grade": "declared", "unknown": "all"}]}],
+      "call": {"function_id": "orders::get", "read": ["stock:Stock"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": ["legacy::sync"]},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "any-unknown", "reason": {"kind": "effect", "level": "read", "name": "stock:Stock"}}}
+    },
+    {
+      "name": "unknown listed ids admit only those ids",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "some-unknown", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "unknown": ["legacy::sync"]}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": ["legacy::sync", "legacy::other"]},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "some-unknown", "reason": {"kind": "unknown_function", "function_id": "legacy::other"}}}
+    },
+    {
+      "name": "unknown omitted admits nothing",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "no-unknown-key", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": ["legacy::sync"]},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "no-unknown-key", "reason": {"kind": "unknown_function", "function_id": "legacy::sync"}}}
+    },
+    {
+      "name": "unknown empty list and omitted key both admit nothing",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "empty-unknown", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "unknown": []}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": ["legacy::sync"]},
+      "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "empty-unknown", "reason": {"kind": "unknown_function", "function_id": "legacy::sync"}}}
+    },
+    {
+      "name": "a write block covers a read of the same type",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "no-read", "effects": {"write": "all", "connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "deterministic refusal: two missing items, the first in sorted order is named",
+      "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "none", "effects": {"connects": "all"}, "grade": "declared"}]}],
+      "call": {"function_id": "orders::create", "read": ["stock:Stock"], "write": ["orders:Orders"], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
+      "expect": {"deny": {"function_id": "orders::create", "origin": {"worker": "support"}, "tier": "none", "reason": {"kind": "effect", "level": "read", "name": "stock:Stock"}}}
+    },
+    {"name": "io: a read-only block at declared does not grant io that a confirmed io block gives", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "reader", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}, {"name": "disk", "effects": {"io": true, "connects": "all"}, "grade": "confirmed"}]}], "call": {"function_id": "files::save", "read": [], "write": [], "delete": [], "connects": [], "io": true, "grade": "declared", "unknown": []}, "expect": {"deny": {"function_id": "files::save", "origin": {"worker": "support"}, "tier": "disk", "reason": {"kind": "grade", "required": "confirmed", "found": "declared", "source": {"kind": "io"}}}}},
+    {"name": "io: the lowest grade among the blocks that give io is the requirement", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "disk-strict", "effects": {"io": true, "connects": "all"}, "grade": "confirmed"}, {"name": "disk-loose", "effects": {"io": true, "connects": "all"}, "grade": "declared"}]}], "call": {"function_id": "files::save", "read": [], "write": [], "delete": [], "connects": [], "io": true, "grade": "declared", "unknown": []}, "expect": {"allow": true}},
+    {"name": "connections: an all of high grade does not turn a low-grade list into all", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "open", "effects": {"read": "all", "connects": "all"}, "grade": "confirmed"}, {"name": "listed", "effects": {"read": "all", "connects": ["orders:DATABASE_URL"]}, "grade": "declared"}]}], "call": {"function_id": "pricing::quote", "read": ["orders:Orders"], "write": [], "delete": [], "connects": ["pricing:DATABASE_URL"], "io": false, "grade": "declared", "unknown": []}, "expect": {"deny": {"function_id": "pricing::quote", "origin": {"worker": "support"}, "tier": "open", "reason": {"kind": "grade", "required": "confirmed", "found": "declared", "source": {"kind": "connection", "name": "pricing:DATABASE_URL"}}}}},
+    {"name": "connections: an all block keeps its permission when another block lists connections", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "open", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}, {"name": "listed", "effects": {"read": "all", "connects": ["orders:DATABASE_URL"]}, "grade": "confirmed"}]}], "call": {"function_id": "pricing::quote", "read": ["orders:Orders"], "write": [], "delete": [], "connects": ["pricing:DATABASE_URL"], "io": false, "grade": "declared", "unknown": []}, "expect": {"allow": true}},
+    {"name": "connections: a restricted list needs confirmed even with zero connections reported", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "listed", "effects": {"read": "all", "connects": ["orders:DATABASE_URL"]}, "grade": "declared"}]}], "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []}, "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "listed", "reason": {"kind": "grade", "required": "confirmed", "found": "declared", "source": {"kind": "connection_absence"}}}}},
+    {"name": "no-connection proof does not apply to an all connects block", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "open", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}], "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []}, "expect": {"allow": true}},
+    {"name": "vacuity: a call with no effects does not satisfy enforced", "path": [{"origin": {"worker": "agent"}, "tiers": [{"name": "sealed-only", "effects": {"read": "all", "connects": "all"}, "grade": "enforced"}]}], "call": {"function_id": "orders::ping", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "confirmed", "unknown": []}, "expect": {"deny": {"function_id": "orders::ping", "origin": {"worker": "agent"}, "tier": "sealed-only", "reason": {"kind": "grade", "required": "enforced", "found": "confirmed", "source": {"kind": "chain_floor"}}}}},
+    {"name": "unknown: a grade-unknown call with unknown empty is not a known pure function", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "open", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}], "call": {"function_id": "legacy::sync", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "unknown", "unknown": []}, "expect": {"deny": {"function_id": "legacy::sync", "origin": {"worker": "support"}, "tier": "open", "reason": {"kind": "grade", "required": "declared", "found": "unknown", "source": {"kind": "chain_floor"}}}}},
+    {"name": "unknown: admitting the target does not grant a missing effect", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "any-unknown", "effects": {"read": ["orders:Orders"], "connects": "all"}, "grade": "declared", "unknown": "all"}]}], "call": {"function_id": "legacy::sync", "read": ["stock:Stock"], "write": [], "delete": [], "connects": [], "io": false, "grade": "unknown", "unknown": ["legacy::sync"]}, "expect": {"deny": {"function_id": "legacy::sync", "origin": {"worker": "support"}, "tier": "any-unknown", "reason": {"kind": "effect", "level": "read", "name": "stock:Stock"}}}},
+    {"name": "unknown: admitting the target does not raise its grade for a covered effect", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "any-unknown", "effects": {"read": ["orders:Orders"], "connects": "all"}, "grade": "declared", "unknown": "all"}]}], "call": {"function_id": "legacy::sync", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "unknown", "unknown": ["legacy::sync"]}, "expect": {"deny": {"function_id": "legacy::sync", "origin": {"worker": "support"}, "tier": "any-unknown", "reason": {"kind": "grade", "required": "declared", "found": "unknown", "source": {"kind": "effect", "level": "read", "name": "orders:Orders"}}}}},
+    {"name": "absence: a restricted limit with no connection reported is allowed at confirmed", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "listed", "effects": {"read": "all", "connects": ["orders:DATABASE_URL"]}, "grade": "confirmed"}]}], "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "confirmed", "unknown": []}, "expect": {"allow": true}},
+    {"name": "effect names accept a slash in the type: files:/tmp is a valid effect", "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "fs", "effects": {"read": ["files:/tmp"], "connects": "all"}, "grade": "declared"}]}], "call": {"function_id": "files::list", "read": ["files:/tmp"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []}, "expect": {"allow": true}}
+  ],
+  "validation_cases": [
+    {"name": "an object is not the all grant", "target": "named_tier", "input": {"name": "reader", "effects": {"read": {"all": null}}, "grade": "declared"}},
+    {"name": "duplicate tier name in one scope", "target": "scope", "input": {"origin": {"worker": "support"}, "tiers": [{"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}, {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}},
+    {"name": "empty tiers list", "target": "scope", "input": {"origin": {"worker": "support"}, "tiers": []}},
+    {"name": "unknown key in a tier", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "sealed": true}},
+    {"name": "unknown key in a limit", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all", "tiers": 1}, "grade": "declared"}},
+    {"name": "tier name in capitals", "target": "named_tier", "input": {"name": "Read-Only", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}},
+    {"name": "effect name with an empty type", "target": "named_tier", "input": {"name": "a", "effects": {"write": ["orders:"], "connects": "all"}, "grade": "declared"}},
+    {"name": "effect name with two colons", "target": "named_tier", "input": {"name": "a", "effects": {"write": ["orders:Orders:x"], "connects": "all"}, "grade": "declared"}},
+    {"name": "repeated name in a list", "target": "named_tier", "input": {"name": "a", "effects": {"read": ["orders:Orders", "orders:Orders"], "connects": "all"}, "grade": "declared"}},
+    {"name": "null is not a list or all", "target": "named_tier", "input": {"name": "a", "effects": {"read": null, "connects": "all"}, "grade": "declared"}},
+    {"name": "upper-case ALL is not all", "target": "named_tier", "input": {"name": "a", "effects": {"read": "ALL", "connects": "all"}, "grade": "declared"}},
+    {"name": "io false is not written", "target": "named_tier", "input": {"name": "a", "effects": {"io": false, "connects": "all"}, "grade": "declared"}},
+    {"name": "connection without a variable", "target": "named_tier", "input": {"name": "a", "effects": {"connects": ["orders"]}, "grade": "declared"}},
+    {"name": "tier grade unknown is not a policy grade", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "unknown"}},
+    {"name": "tier grade in capitals", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "Confirmed"}},
+    {"name": "tier grade missing", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}}},
+    {"name": "unknown lists a name, not a function id", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "unknown": ["legacy"]}},
+    {"name": "unknown list repeats a function", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "unknown": ["legacy::sync", "legacy::sync"]}},
+    {"name": "call grade enforced is not an earned grade", "target": "call", "input": {"function_id": "orders::get", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "enforced", "unknown": []}},
+    {"name": "call grade proven is not an earned grade", "target": "call", "input": {"function_id": "orders::get", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "proven", "unknown": []}},
+    {"name": "call without its grade", "target": "call", "input": {"function_id": "orders::get", "read": [], "write": [], "delete": [], "connects": [], "io": false, "unknown": []}},
+    {"name": "call function id without ::", "target": "call", "input": {"function_id": "orders", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []}},
+    {"name": "call with a null effect list", "target": "call", "input": {"function_id": "orders::get", "read": null, "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []}},
+    {"name": "call with an unknown key", "target": "call", "input": {"function_id": "orders::get", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": [], "tier": "x"}},
+    {"name": "session origin with an empty id", "target": "scope", "input": {"origin": {"session": ""}, "tiers": [{"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}},
+    {"name": "origin with two kinds", "target": "scope", "input": {"origin": {"worker": "support", "session": "s1"}, "tiers": [{"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}}
+  ]
+}
