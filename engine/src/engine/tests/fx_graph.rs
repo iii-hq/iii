@@ -4,6 +4,8 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+mod dispatch_timing;
+
 use super::*;
 use crate::{fx::graph::FunctionView, protocol::Caller};
 use iii_fx_policy::{EarnedGrade, FunctionId, Level};
