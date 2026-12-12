@@ -1730,6 +1730,7 @@ dependencies = [
  "iii-clap-docs",
  "iii-compose",
  "iii-filter",
+ "iii-fx-policy",
  "iii-helpers",
  "iii-registry",
  "iii-sandbox-contract",

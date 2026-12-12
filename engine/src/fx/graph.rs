@@ -1,0 +1,259 @@
+//! The call graph of one namespace (R6, PR 2).
+//!
+//! Each namespace has its own `NamespaceGraph`, identified by its `Namespace`.
+//! A function's entry is the closure of its effects over the calls it makes
+//! and the calls the engine learned, so the effects of a chain are current when
+//! a function changes. Nothing here authorizes a call: the graph gives each
+//! function its own items, its current hop, its entry and its liveness. The
+//! evaluator of `iii_fx_policy` decides on the summaries built from them.
+//!
+//! Snapshots are immutable and versioned by SHA-256 over a length-prefixed
+//! binary encoding. No timestamp, counter or random hasher takes part in a version.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+use iii_fx_policy::{
+    CallSummary, Connection, Denial, EarnedGrade, EffectName, FunctionId, Level, ScopeLimit,
+};
+
+/// The namespace an iii graph belongs to. It is always given explicitly: the
+/// graph never looks another namespace up.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Namespace(String);
+
+impl Namespace {
+    /// Builds a namespace. Empty text and control characters are refused.
+    pub fn new(value: &str) -> Result<Self, GraphError> {
+        if value.is_empty() || value.chars().any(char::is_control) {
+            return Err(GraphError::InvalidName {
+                kind: "namespace",
+                value: value.to_owned(),
+            });
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// The text of the namespace.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why the graph refused a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphError {
+    /// A name that the graph cannot hold.
+    InvalidName { kind: &'static str, value: String },
+    /// The change names a function that the namespace does not have.
+    UnknownFunction(FunctionId),
+}
+
+impl fmt::Display for GraphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GraphError::InvalidName { kind, value } => write!(f, "invalid {kind}: {value:?}"),
+            GraphError::UnknownFunction(id) => write!(f, "unknown function {id}"),
+        }
+    }
+}
+
+/// The access of an effect, ordered and usable in sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Access {
+    Read,
+    Write,
+    Delete,
+}
+
+impl Access {
+    /// Every access, in order.
+    pub const ALL: [Access; 3] = [Access::Read, Access::Write, Access::Delete];
+
+    /// The level that `iii_fx_policy` reads.
+    pub fn level(self) -> Level {
+        match self {
+            Access::Read => Level::Read,
+            Access::Write => Level::Write,
+            Access::Delete => Level::Delete,
+        }
+    }
+
+    /// The word that the canonical encoding uses.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Write => "write",
+            Access::Delete => "delete",
+        }
+    }
+}
+
+/// Normalized effect evidence. A connection never stores a literal address.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Fact {
+    Resource(Access, EffectName),
+    Connection(Connection),
+    UnnamedConnection,
+    Io,
+    Call(FunctionId),
+    Unknown(FunctionId),
+}
+
+/// A `from` item: inherited evidence. It can only add restrictions at entry,
+/// at the grade the file declares for `from`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CopyItem {
+    pub from: FunctionId,
+    pub grade: EarnedGrade,
+    pub fact: Fact,
+}
+
+/// The own items of a function, as its declaration gives them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnItems {
+    pub effects: BTreeSet<(Access, EffectName)>,
+    pub connections: BTreeSet<Connection>,
+    /// Connections without a name. Only their count is kept: the value of a
+    /// literal or a config entry is never recorded.
+    pub unnamed_connections: u32,
+    pub io: bool,
+    pub calls: BTreeSet<FunctionId>,
+    pub unknown: BTreeSet<FunctionId>,
+    pub copies: BTreeSet<CopyItem>,
+}
+
+/// Where a registration comes from. Engine-hosted functions join nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Worker,
+    EngineHosted,
+}
+
+/// A registration of one function, as the worker that owns it sent it.
+#[derive(Debug, Clone)]
+pub struct Registration {
+    pub function_id: FunctionId,
+    pub source: Source,
+    /// The worker that registers the function.
+    pub owner: String,
+    /// The grade of the entry the worker sent.
+    pub grade: EarnedGrade,
+    /// The ceiling of the worker that registers it (`fx.ceiling`).
+    pub ceiling: EarnedGrade,
+    pub items: OwnItems,
+}
+
+/// What a registration or a change did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Registered,
+    Replaced,
+    /// An engine-hosted function, which the graph does not hold.
+    Ignored,
+}
+
+/// A copy that a function's entry carries as a restriction, with the function
+/// whose own items carry it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Restriction {
+    /// The function that supplied this inherited evidence.
+    pub function: FunctionId,
+    pub copy: CopyItem,
+}
+
+/// The facts of one function in one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionView {
+    pub function_id: FunctionId,
+    pub owner: String,
+    /// `false` after a disconnect: the facts stay for callers, but the function
+    /// is not routable.
+    pub live: bool,
+    /// The declaration as registered.
+    pub own: OwnItems,
+    pub grade: EarnedGrade,
+    pub ceiling: EarnedGrade,
+    /// The local calls the engine learned from this function's routed calls.
+    pub learned: BTreeSet<FunctionId>,
+    /// Calls to other namespaces, kept as evidence of an unknown target. They
+    /// never resolve to a local function with the same id.
+    pub foreign: BTreeSet<(Namespace, FunctionId)>,
+    /// This caller reached a worker function outside the policy id grammar.
+    pub opaque_target: bool,
+    /// Hosted functions reached by the closure. They join no sum.
+    pub hosted: BTreeSet<FunctionId>,
+    /// Own items and own grade only: no grade of a downstream target.
+    pub hop: CallSummary,
+    /// The closure over calls and learned edges, with the lowest grade on it.
+    pub entry: CallSummary,
+    /// Each effect of the entry, with the functions whose own items give it.
+    pub provenance: BTreeMap<EffectName, BTreeSet<FunctionId>>,
+    /// The functions of the closure that are not live.
+    pub retained: BTreeSet<FunctionId>,
+    pub restrictions: BTreeSet<Restriction>,
+    /// The entry with every copy added. It can only deny: see `evaluate_entry`.
+    guard: CallSummary,
+    /// `sha256:` of the canonical encoding of this view.
+    pub version: String,
+}
+
+impl FunctionView {
+    /// Decides the entry of this function. The first answer is the real entry
+    /// summary; the copies then add restrictions only. The call is allowed only
+    /// when both allow it, so no copy can grant, and no grant is merged in.
+    pub fn evaluate_entry(&self, path: &[ScopeLimit]) -> Result<(), Denial> {
+        iii_fx_policy::evaluate(path, &self.entry)?;
+        iii_fx_policy::evaluate(path, &self.guard)
+    }
+}
+
+mod state;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_entry;
+#[cfg(test)]
+mod tests_flow;
+mod view;
+mod wire;
+
+pub use state::{NamespaceGraph, NamespaceGraphs};
+
+/// An immutable picture of one namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    namespace: Namespace,
+    version: String,
+    functions: BTreeMap<FunctionId, Arc<FunctionView>>,
+    hosted: BTreeSet<FunctionId>,
+}
+
+impl Snapshot {
+    /// The namespace of the snapshot.
+    pub fn namespace(&self) -> &Namespace {
+        &self.namespace
+    }
+
+    /// `sha256:` of the namespace, the hosted marks and each function version.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// The view of one function, if the namespace holds it.
+    pub fn function(&self, id: &FunctionId) -> Option<&Arc<FunctionView>> {
+        self.functions.get(id)
+    }
+
+    /// Whether the origin of `id` is proven to be the engine. A missing id is
+    /// not hosted: it is unknown.
+    pub fn is_hosted(&self, id: &FunctionId) -> bool {
+        self.hosted.contains(id)
+    }
+
+    /// Every function of the snapshot, in id order.
+    pub fn functions(&self) -> impl Iterator<Item = (&FunctionId, &Arc<FunctionView>)> {
+        self.functions.iter()
+    }
+}

@@ -4,6 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+mod fx_graph;
 use std::{borrow::Cow, collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
@@ -483,6 +484,7 @@ pub struct Engine {
     /// other. The `kind` records how the current owner registered so a release
     /// can branch on it if needed; the CAS key for release is the owner id.
     pub(crate) function_owners: Arc<DashMap<(String, String), (Uuid, InvocationKind)>>,
+    fx_graphs: Arc<fx_graph::FxGraphs>,
     /// Striped by (namespace, id): one regular owner publishes its handler and
     /// options before a restarting successor can claim the same function.
     /// Independent of `function_owners`, which publication callbacks read.
@@ -618,8 +620,15 @@ impl Engine {
         invocations.set_observers(observers.clone());
         // Weak: the registry is owned by this engine through `observers`.
         let listener = Arc::downgrade(&observers);
+        let fx_graphs = Arc::new(fx_graph::FxGraphs::default());
+        let graph_listener = fx_graphs.clone();
+        let owners = function_owners.clone();
+        let workers = Arc::downgrade(&worker_registry);
         functions.set_observer_listener(Arc::new(
             move |change: crate::function::FunctionChange, namespace: &str, function_id: &str| {
+                if let Some(workers) = workers.upgrade() {
+                    graph_listener.on_change(change, namespace, function_id, &owners, &workers);
+                }
                 if let Some(observers) = listener.upgrade() {
                     observers.on_function_change(change, namespace, function_id);
                 }
@@ -635,6 +644,7 @@ impl Engine {
             observers,
             configuration_listeners: Arc::new(Default::default()),
             function_owners,
+            fx_graphs,
             publication_gates: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             #[cfg(test)]
             pause_after_claim: None,
@@ -684,7 +694,10 @@ impl Engine {
     /// registers an id the engine hosts does.
     pub(crate) fn release_to_engine(&self, namespace: &str, function_id: &str) {
         let key = (namespace.to_string(), function_id.to_string());
-        let Some((_, (owner, _))) = self.function_owners.remove(&key) else {
+        let Some((_, (owner, _))) = self.function_owners.remove_if(&key, |_, (owner, _)| {
+            self.fx_graphs.disconnect(namespace, function_id, owner);
+            true
+        }) else {
             return;
         };
         tracing::warn!(
@@ -2008,6 +2021,15 @@ impl Engine {
                     return Ok(());
                 }
 
+                if let Some(caller_id) = caller.as_deref().and_then(|c| c.function_id.as_deref()) {
+                    self.learn_fx_call(
+                        worker,
+                        caller_id,
+                        effective_namespace(namespace),
+                        function_id,
+                    );
+                }
+
                 if let Some(session) = &worker.session {
                     // Resolve strictly in the requested namespace first: RBAC is
                     // still keyed by function id, but the `Function` it inspects
@@ -2825,6 +2847,29 @@ impl Engine {
                 // that registration activates must see these options.
                 self.observers.set_options(&namespace, &reg_id, options);
 
+                // Parse once for both invocation kinds. Bad effects make the
+                // function unknown, not a failed registration.
+                let effects = effects.as_ref().and_then(|value| {
+                    crate::fx::FunctionEffects::parse(value)
+                        .inspect_err(|reason| {
+                            tracing::warn!(worker_id = %worker.id, function_id = %reg_id, %reason,
+                                "fx: malformed `effects`; the function registers as unknown");
+                        })
+                        .ok()
+                        .map(Arc::new)
+                });
+                let publication = fx_graph::WorkerPublication {
+                    owner: worker.id,
+                    namespace: namespace.clone(),
+                    function_id: reg_id.clone(),
+                    kind: if invocation.is_some() {
+                        InvocationKind::External
+                    } else {
+                        InvocationKind::Regular
+                    },
+                    effects: effects.clone(),
+                };
+
                 if let Some(invocation) = invocation {
                     let Some(http_module) = self
                         .service_registry
@@ -2862,7 +2907,13 @@ impl Engine {
 
                     http_module.warn_deprecated_registration(worker.id);
 
-                    if let Err(err) = http_module.register_http_function(&namespace, config).await {
+                    if let Err(err) = fx_graph::PUBLICATION
+                        .scope(
+                            publication,
+                            http_module.register_http_function(&namespace, config),
+                        )
+                        .await
+                    {
                         tracing::error!(
                             worker_id = %worker.id,
                             function_id = %reg_id,
@@ -2879,40 +2930,33 @@ impl Engine {
                     }
 
                     worker.include_external_function_id(&reg_id).await;
+                    // Cleanup can take its id snapshot during HTTP validation.
+                    if worker
+                        .cleanup_claimed
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.fx_graphs.disconnect(&namespace, &reg_id, &worker.id);
+                    }
                     self.record_registration(worker, &namespace, &reg_id);
                     return Ok(());
                 }
 
-                // A malformed `effects` costs the function its effects, not its
-                // registration: it registers as `unknown`, with a warning.
-                let effects = effects.as_ref().and_then(|value| {
-                    crate::fx::FunctionEffects::parse(value)
-                        .inspect_err(|reason| {
-                            tracing::warn!(
-                                worker_id = %worker.id,
-                                function_id = %reg_id,
-                                reason = %reason,
-                                "fx: malformed `effects`; the function registers as unknown"
-                            );
-                        })
-                        .ok()
-                        .map(Arc::new)
-                });
-
                 // Must match the namespace used for the service above, and the
                 // one the unregister/cleanup paths resolve from the connection.
-                self.register_function_with_effects(
-                    &namespace,
-                    RegisterFunctionRequest {
-                        function_id: reg_id.clone(),
-                        description: reg_description,
-                        request_format: req.clone(),
-                        response_format: res.clone(),
-                        metadata: reg_metadata,
-                    },
-                    Box::new(worker.clone()),
-                    effects,
-                );
+                fx_graph::PUBLICATION.sync_scope(publication, || {
+                    self.register_function_with_effects(
+                        &namespace,
+                        RegisterFunctionRequest {
+                            function_id: reg_id.clone(),
+                            description: reg_description,
+                            request_format: req.clone(),
+                            response_format: res.clone(),
+                            metadata: reg_metadata,
+                        },
+                        Box::new(worker.clone()),
+                        effects,
+                    )
+                });
 
                 if let Some(mut ids) = function_ids_guard {
                     ids.insert(reg_id.clone());
@@ -4309,6 +4353,9 @@ impl Engine {
                         previous,
                     ));
                 }
+                if previous != worker_id {
+                    self.fx_graphs.disconnect(namespace, function_id, &previous);
+                }
                 occupied.insert((worker_id, kind));
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
@@ -4417,6 +4464,7 @@ impl Engine {
             .entry((namespace.to_string(), function_id.to_string()))
         {
             dashmap::mapref::entry::Entry::Occupied(entry) if entry.get().0 == *worker_id => {
+                self.fx_graphs.disconnect(namespace, function_id, worker_id);
                 self.remove_function_from_engine(namespace, function_id);
                 entry.remove();
                 true
@@ -4442,6 +4490,7 @@ impl Engine {
             .entry((namespace.to_string(), function_id.to_string()))
         {
             dashmap::mapref::entry::Entry::Occupied(entry) if entry.get().0 == *worker_id => {
+                self.fx_graphs.disconnect(namespace, function_id, worker_id);
                 match http_module {
                     Some(module) => {
                         module
@@ -4474,7 +4523,13 @@ impl Engine {
         self.function_owners
             .remove_if(
                 &(namespace.to_string(), function_id.to_string()),
-                |_, (owner, _kind)| owner == worker_id,
+                |_, (owner, _kind)| {
+                    if owner != worker_id {
+                        return false;
+                    }
+                    self.fx_graphs.disconnect(namespace, function_id, owner);
+                    true
+                },
             )
             .is_some()
     }
@@ -4645,6 +4700,8 @@ fn protocol_message_type(message: &Message) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    mod fx_graph;
+
     use std::{
         collections::HashMap,
         sync::{
