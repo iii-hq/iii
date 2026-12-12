@@ -107,6 +107,54 @@ async fn restricted_deliveries_follow_the_live_executor_not_the_request_id() {
 }
 
 #[tokio::test]
+async fn internal_forwarder_preserves_the_restricted_path() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (caller, _) = connect(&engine, "shop").await;
+    let (leaf, mut rx) = connect(&engine, "stock").await;
+    leaf.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    register(&engine, &leaf, "stock::get", None).await;
+    let forwarder = engine.clone();
+    engine.register_function_handler_ns(
+        "shop",
+        make_request("shop::forward"),
+        crate::engine::Handler::new(move |_| {
+            let engine = forwarder.clone();
+            async move {
+                let result = engine
+                    .call_value_with_metadata_ns("stock", "stock::get", Value::Null, None)
+                    .await
+                    .expect("forwarded call");
+                FunctionResult::Success(result)
+            }
+        }),
+    );
+    let mut root = Box::pin(engine.remember_invocation(
+        &caller,
+        None,
+        "shop::forward",
+        Some("shop"),
+        Value::Null,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(path("alpha")),
+    ));
+    assert!(futures::poll!(&mut root).is_pending());
+    let (id, reference) = frame(&mut rx).await;
+    assert_eq!(
+        leaf.fx_bindings.resolve(Some(reference), "stock").unwrap(),
+        Some(path("alpha"))
+    );
+    assert!(leaf.fx_bindings.resolve(Some(reference), "shop").is_err());
+    answer(&engine, &leaf, id, "stock::get").await;
+    assert_eq!(root.await.unwrap().unwrap(), Some(json!(true)));
+    assert!(leaf.fx_bindings.resolve(Some(reference), "stock").is_err());
+}
+
+#[tokio::test]
 async fn an_old_executor_is_refused_before_restricted_delivery() {
     ensure_default_meter();
     let engine = Engine::new();

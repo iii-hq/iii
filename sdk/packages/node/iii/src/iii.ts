@@ -2815,12 +2815,18 @@ class Sdk implements IIIClient {
       // Streams in the result travel as refs: their pipes first, their pumps once the answer is out.
       let outbound: OutboundStreams | undefined
       if (outcome.ok && containsStreams(outcome.value)) {
+        // Handler continuations retain their expired guard. Only result preparation gets a new
+        // guard, pinned to the original socket and expired before any background pump starts.
+        const preparation = fx && { ...fx, active: true }
         try {
-          outbound = await this.prepareOutbound(outcome.value)
+          const value = outcome.value
+          outbound = await fxStorage.run(preparation, () => runInContext(ctx, () => this.prepareOutbound(value)))
           outcome = { ok: true, value: outbound.value }
         } catch (error) {
           this.discardStreams(outcome.value)
           outcome = { ok: false, error }
+        } finally {
+          if (preparation) preparation.active = false
         }
       }
       // The guard starts its closes and cancels before the answer goes out (R2, R3).
@@ -2849,7 +2855,7 @@ class Sdk implements IIIClient {
         answer({ ok: false, error })
         return
       }
-      for (const sink of outbound?.start() ?? []) {
+      for (const sink of fxStorage.run(fx, () => outbound?.start()) ?? []) {
         sink.catch((error) => this.logError(`Stream sink returned by ${function_id} failed`, error))
       }
     } else {

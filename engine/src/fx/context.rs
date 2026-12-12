@@ -188,6 +188,10 @@ impl FxDelivery {
             state: Mutex::new(DeliveryState::Pending),
         }))
     }
+    pub(crate) fn for_destination(&self, namespace: &str) -> Self {
+        Self::new(self.0.path.clone(), namespace)
+    }
+
     /// Bind only under the real worker's send guard, immediately before issuing the frame.
     pub(crate) fn attach(
         &self,

@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import errorCases from '../../../../fixtures/fx/error-details-cases.json'
 import fxCases from '../../../../fixtures/fx/invocation-context-cases.json'
@@ -39,6 +40,41 @@ const invokes = (socket: ReturnType<typeof fake.lastSocket>) =>
 
 describe('negotiated FX invocation frames', () => {
   const [, a, b] = fxCases.deliveries.map(({ frame }) => frame)
+  it.each(['handler', 'hook', 'unrestricted'])('prepares a stream returned by %s', async (kind) => {
+    const { sdk, socket } = worker()
+    const frame = kind === 'unrestricted' ? fxCases.deliveries[0].frame : a
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let detached!: Promise<unknown>
+    const stream = () => {
+      if (kind !== 'unrestricted') detached = gate.then(() => sdk.call({ function_id: 'remote::late', payload: {} }))
+      return Readable.from(['ok'])
+    }
+    const ref = sdk.registerFunction(frame.function_id, () => kind === 'hook' ? null : stream())
+    if (kind === 'hook') ref.onObservationDeliver(stream)
+    socket.open(features)
+    socket.deliver(frame)
+    await settle()
+    const [pipe] = invokes(socket)
+    expect(pipe.function_id).toBe('engine::channels::create')
+    if (kind === 'unrestricted') expect(pipe).not.toHaveProperty('fx_context')
+    else {
+      expect(pipe.fx_context).toBe(a.fx_context)
+      release()
+      await expect(detached).rejects.toThrow('Restricted invocation context')
+    }
+    const reader = { channel_id: 'c', access_key: 'r', direction: 'read' }
+    socket.deliver({ type: 'invocationresult', invocation_id: pipe.invocation_id, result: {
+      reader, writer: { ...reader, access_key: 'w', direction: 'write' },
+    } })
+    await settle()
+    const [reply] = socket.framesOf('invocationresult')
+    expect(reply.result).toEqual(reader)
+    expect(reply).not.toHaveProperty('fx_context')
+    expect(JSON.stringify(reply)).not.toContain(a.fx_context!)
+    expect(invokes(socket)).toHaveLength(1)
+  })
+
   const features = [...fake.ENGINE_FEATURES, fxCases.feature]
 
   it('keeps interleaved executions of the same handler separate across two local hops', async () => {

@@ -201,6 +201,109 @@ async fn answer_to(mock: &MockEngine, invocation_id: &str) -> Value {
 }
 
 // ───────────────────────────── features ──────────────────────────────────
+#[tokio::test]
+async fn restricted_response_streams_use_the_handler_binding() {
+    let mock = MockEngine::start().await;
+    let iii = worker(&mock, "streams");
+    connected(&mock, &iii, true).await;
+    hello_with(
+        &mock,
+        json!(["observe.v2", "local-dispatch.v1", "fx.context.v1"]),
+    );
+    let result = || json!({"source":iii_sdk::InputStream::from_bytes("result")});
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    hosted(
+        &mock,
+        &iii,
+        "fx::source",
+        RegisterFunction::new(move |_: Value| {
+            let value = result();
+            tx.send(value["source"].clone()).unwrap();
+            Ok::<_, Error>(value)
+        }),
+        json!([]),
+    )
+    .await;
+    iii.on_observation_deliver_for("fx::hook", move |_: Call, _: Vec<Observer>| async move {
+        Ok(result())
+    });
+    hosted(&mock, &iii, "fx::hook", echo(), json!([])).await;
+    let reference = "10000000-0000-4000-8000-000000000001";
+    for target in ["fx::source", "fx::hook"] {
+        mock.clear();
+        let id = uuid::Uuid::new_v4().to_string();
+        mock.send_to_client(json!({"type":"invokefunction","function_id":target,"invocation_id":id,"data":{},"fx_context":reference}));
+        let pipe = frame(&mock, |f| f["function_id"] == "engine::channels::create").await;
+        assert_eq!(pipe["fx_context"], reference);
+        mock.send_to_client(json!({"type":"invocationresult","function_id":"engine::channels::create","invocation_id":pipe["invocation_id"],"error":{"code":"TEST","message":"no pipe"}}));
+        let answer = answer_to(&mock, &id).await;
+        assert_eq!(answer["error"]["code"], "TEST");
+        assert!(answer.get("fx_context").is_none());
+    }
+    rx.recv().await.unwrap();
+    mock.clear();
+    mock.send_to_client(json!({"type":"invokefunction","function_id":"fx::source","data":{},"fx_context":reference}));
+    let token = tokio::time::timeout(WAIT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // A marker round trip lets the void invocation finish before inspecting it.
+    let marker = uuid::Uuid::new_v4().to_string();
+    mock.send_to_client(json!({"type":"invokefunction","function_id":"fx::missing","invocation_id":marker,"data":{}}));
+    answer_to(&mock, &marker).await;
+    assert!(serde_json::from_value::<iii_sdk::InputStream>(token).is_err());
+    assert_eq!(invocations(&mock), 0);
+    iii.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn deliver_hook_forwards_or_replaces_the_complete_error() {
+    let mock = MockEngine::start().await;
+    let iii = worker(&mock, "errors");
+    connected(&mock, &iii, true).await;
+    iii.on_observation_deliver_for("fx::error", |call: Call, _: Vec<Observer>| async move {
+        let mut body = call.handler_error.unwrap();
+        if call.input["replace"] == true {
+            body.details = Some(serde_json::from_value(json!({"origin": "hook"})).unwrap());
+            body.stacktrace = Some("hook trace".into());
+        }
+        Err(body.into())
+    });
+    hosted(
+        &mock,
+        &iii,
+        "fx::error",
+        RegisterFunction::new(|v: Value| {
+            let body: iii_sdk::protocol::ErrorBody =
+                serde_json::from_value(v["error"].clone()).unwrap();
+            Err::<Value, Error>(body.into())
+        }),
+        json!([]),
+    )
+    .await;
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/fx/error-details-cases.json"
+    ))
+    .unwrap();
+    for case in cases["cases"].as_array().unwrap() {
+        for replace in [false, true] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut expected = case["error"].clone();
+            route_call(
+                &mock,
+                "fx::error",
+                &id,
+                json!({"error":expected,"replace":replace}),
+            );
+            if replace {
+                expected["details"] = json!({"origin":"hook"});
+                expected["stacktrace"] = json!("hook trace");
+            }
+            assert_eq!(answer_to(&mock, &id).await["error"], expected);
+        }
+    }
+    iii.shutdown_async().await;
+}
 
 #[tokio::test]
 async fn restricted_continuations_are_private_and_socket_bound() {
@@ -219,6 +322,7 @@ async fn restricted_continuations_are_private_and_socket_bound() {
         ]),
     );
     connected(&other_mock, &other, true).await;
+    hosted(&other_mock, &other, "fx::local", echo(), json!([])).await;
     let gate = Arc::new(tokio::sync::Barrier::new(2));
     let entered = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
@@ -245,7 +349,14 @@ async fn restricted_continuations_are_private_and_socket_bound() {
                     resume.notified().await;
                 } else if input != "unrestricted" {
                     gate.wait().await;
-                    assert!(other.call(req()).await.is_err());
+                    for target in ["fx::local", "fx::remote"] {
+                        let source = iii_sdk::InputStream::from_bytes("still owned");
+                        let payload = json!({"body": source});
+                        let token = payload["body"].clone();
+                        assert!(other.call(CallRequest::new(target, payload)).await.is_err());
+                        assert!(serde_json::from_value::<iii_sdk::InputStream>(token).is_err());
+                        assert_eq!(source.read_all().await.unwrap(), b"still owned");
+                    }
                 }
                 scope(current_invocation(), iii.call(req())).await
             }

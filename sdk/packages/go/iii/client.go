@@ -893,14 +893,17 @@ const maxLocalDepth = 64
 // still counted and delivered. A handler that can block for long should honor its ctx
 // (cancelled on Close), or opt out with [RegisterFunctionOptions].LocalDispatch.
 func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, error) {
+	deadline := time.Now().Add(c.callTimeout(req.Timeout))
 	if inv := invocationFrom(ctx); inv != nil && inv.fx != nil {
 		c.mu.Lock()
 		valid := inv.fx.owner == c && inv.fx.epoch == c.epoch && c.registeredOnConnection && c.engineFeatures[featureFXContext]
 		c.mu.Unlock()
 		if !valid {
+			release(req.payload())
 			return nil, errFXConnection
 		}
 		if err := ctx.Err(); err != nil {
+			release(req.payload())
 			return nil, err
 		}
 	}
@@ -918,8 +921,6 @@ func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, er
 	// Received refs the payload passes on as raw JSON are the callee's now: their guards
 	// leave them alone. Only a call that passed every check gets them.
 	markTransferred(req.payload())
-	// The call's timeout bounds its wait for the sinks it passes, too.
-	deadline := time.Now().Add(c.callTimeout(req.Timeout))
 	if req.Observer != nil {
 		return c.callThroughObserver(ctx, req, deadline)
 	}
@@ -939,15 +940,17 @@ func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, er
 // deadline. A void call does not wait: its pumps run on their own. The refs in the
 // result are tracked, so a stream unmarshalled from it is bound to c.
 func (c *Client) callRemote(ctx context.Context, req CallRequest, namespace string, activation *Activation, deadline time.Time) (json.RawMessage, error) {
+	sendCtx, cancel := context.WithDeadlineCause(ctx, deadline, ErrTimeout)
+	defer cancel()
 	detach := req.Action != nil && req.Action.Type == "void"
-	payload, started, err := c.prepareStreams(ctx, req.payload())
+	payload, started, err := c.prepareStreams(sendCtx, req.payload())
 	if err != nil {
 		return nil, err
 	}
 	if started != nil {
 		req.Payload, req.Data = payload, nil
 	}
-	res, err := c.invokeRemote(ctx, req, namespace, activation)
+	res, err := c.invokeRemote(sendCtx, req, namespace, activation)
 	if res, err = started.settle(ctx, res, err, detach, deadline); err != nil {
 		return nil, err
 	}
@@ -1024,13 +1027,13 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 	}
 	if activation != nil {
 		epoch := c.currentEpoch()
-		send = func(frame []byte) bool { return c.sendOnEpoch(epoch, frame) }
+		send = func(frame []byte) bool { return c.sendOnEpochContext(ctx, epoch, frame) }
 	}
 
 	var fx *string
 	if inv := invocationFrom(ctx); inv != nil && inv.fx != nil {
 		fx = &inv.fx.ref
-		send = func(frame []byte) bool { return inv.fx.owner == c && c.sendOnEpoch(inv.fx.epoch, frame) }
+		send = func(frame []byte) bool { return inv.fx.owner == c && c.sendOnEpochContext(ctx, inv.fx.epoch, frame) }
 	}
 	// Void: fire-and-forget, no invocation_id, no pending entry, return immediately.
 	if req.Action != nil && req.Action.Type == "void" {
@@ -1051,6 +1054,9 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 			return nil, err
 		}
 		if !send(frame) {
+			if err := remoteContextError(ctx); err != nil {
+				return nil, err
+			}
 			return nil, ErrNotConnected
 		}
 		return nil, nil
@@ -1090,25 +1096,30 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 	}
 	if !send(frame) {
 		c.clearPending(id)
+		if err := remoteContextError(ctx); err != nil {
+			return nil, err
+		}
 		return nil, ErrNotConnected
 	}
-
-	timer := time.NewTimer(c.callTimeout(req.Timeout))
-	defer timer.Stop()
 
 	select {
 	case outcome := <-resultCh:
 		return outcome.result, outcome.err
-	case <-timer.C:
-		c.clearPending(id)
-		return nil, ErrTimeout
 	case <-ctx.Done():
 		c.clearPending(id)
-		return nil, ctx.Err()
+		return nil, remoteContextError(ctx)
 	case <-c.shutdown:
 		c.clearPending(id)
 		return nil, ErrNotConnected
 	}
+}
+
+// Preserve the caller's context error, distinguishing the SDK's own timeout.
+func remoteContextError(ctx context.Context) error {
+	if ctx.Err() == context.DeadlineExceeded && context.Cause(ctx) == ErrTimeout {
+		return ErrTimeout
+	}
+	return ctx.Err()
 }
 
 func (c *Client) clearPending(id uuid.UUID) {

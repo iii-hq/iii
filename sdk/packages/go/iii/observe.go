@@ -796,6 +796,10 @@ func (c *Client) observeHookTimeout() time.Duration {
 // localinvocationstats) on connection epoch, and drops it when that connection is
 // gone: an ack or a report means nothing on the next one.
 func (c *Client) sendOnEpoch(epoch uint64, frame []byte) bool {
+	return c.sendOnEpochContext(context.Background(), epoch, frame)
+}
+
+func (c *Client) sendOnEpochContext(ctx context.Context, epoch uint64, frame []byte) bool {
 	checked, err := prepareFrame(frame)
 	if err != nil {
 		c.rejectFrame(frame, err)
@@ -805,10 +809,12 @@ func (c *Client) sendOnEpoch(epoch uint64, frame []byte) bool {
 	reply, done := c.reply, c.replyDone
 	ok := reply != nil && c.replyEpoch == epoch
 	c.replyMu.Unlock()
-	if !ok {
+	if !ok || ctx.Err() != nil {
 		return false
 	}
 	select {
+	case <-ctx.Done():
+		return false
 	case reply <- checked:
 		return true
 	case <-done:

@@ -170,12 +170,20 @@ impl WorkerConnection {
                 },
             };
             if let Some(id) = invocation_id {
+                let mut executions = self.executions.lock();
+                if executions.contains_key(&id) {
+                    return FunctionResult::Failure(ErrorBody::new(
+                        "invocation_id_in_use",
+                        "Executor is still running this invocation ID",
+                    ));
+                }
                 let generation = crate::invocation::DELIVERY_INDEX
                     .try_with(|index| {
                         index.executor.get_or_init(|| self.clone());
                         index.generation
                     })
                     .ok();
+                executions.insert(id, generation);
                 invocations.insert(id, generation);
             }
             // The caller, depth and activation of this invocation (D9): only a

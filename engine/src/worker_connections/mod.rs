@@ -410,6 +410,9 @@ pub struct WorkerConnection {
     pub function_ids: Arc<RwLock<HashSet<String>>>,
     pub external_function_ids: Arc<RwLock<HashSet<String>>>,
     pub invocations: Arc<InvocationIndex>,
+    /// Deliveries actually sent to this connection, including calls whose caller left.
+    /// Mutate under the pending index lock, always acquired first.
+    pub(crate) executions: Arc<InvocationIndex>,
     pub runtime: Option<String>,
     pub version: Option<String>,
     pub connected_at: Timestamp,
@@ -519,6 +522,7 @@ impl WorkerConnection {
             id,
             channel,
             invocations: Arc::default(),
+            executions: Arc::default(),
             function_ids: Arc::new(RwLock::new(HashSet::new())),
             external_function_ids: Arc::new(RwLock::new(HashSet::new())),
             runtime: None,
@@ -564,6 +568,7 @@ impl WorkerConnection {
             id,
             channel,
             invocations: Arc::default(),
+            executions: Arc::default(),
             function_ids: Arc::new(RwLock::new(HashSet::new())),
             external_function_ids: Arc::new(RwLock::new(HashSet::new())),
             runtime: None,
@@ -662,13 +667,16 @@ impl WorkerConnection {
     }
 
     pub async fn add_invocation(&self, invocation_id: Uuid) {
-        self.invocations.lock().insert(invocation_id, None);
+        let mut pending = self.invocations.lock();
+        pending.insert(invocation_id, None);
+        self.executions.lock().insert(invocation_id, None);
     }
 
     /// Forgets `invocation_id`; `true` when it was this connection's.
     pub async fn remove_invocation(&self, invocation_id: &Uuid) -> bool {
         let mut ids = self.invocations.lock();
-        let removed = ids.remove(invocation_id).is_some();
+        let removed = self.executions.lock().remove(invocation_id).is_some();
+        ids.remove(invocation_id);
         self.forget_inflight_depth(invocation_id);
         removed
     }
@@ -677,7 +685,6 @@ impl WorkerConnection {
         let mut ids = self.invocations.lock();
         if ids.get(id) == Some(&Some(generation)) {
             ids.remove(id);
-            self.forget_inflight_depth(id);
         }
     }
 

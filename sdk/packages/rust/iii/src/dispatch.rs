@@ -190,7 +190,7 @@ pub(crate) async fn execute(
     // first, so the guard leaves them alone. Nobody reads a void call's.
     if let Ok(value) = &mut result {
         if answered {
-            match crate::streams::prepare(client, value).await {
+            match scope_frame(frame.clone(), crate::streams::prepare(client, value)).await {
                 Ok(pumps) => drop(pumps),
                 Err(error) => result = Err(error),
             }
@@ -663,8 +663,9 @@ impl IIIClient {
         entry: Arc<FunctionEntry>,
         mut request: CallRequest,
         metadata: Option<Value>,
+        fx: Option<crate::context::FxBinding>,
     ) -> Result<Value, Error> {
-        let fx = crate::context::continuation(self)?;
+        crate::streams::mark_transferred(&request.payload);
         let ctx = self.local_ctx(&request.function_id, metadata);
         let is_void = matches!(request.action, Some(CallAction::Void));
         // The sources the caller passes are the handler's now: sending one
@@ -900,6 +901,7 @@ impl IIIClient {
             input: input.unwrap_or(Value::Null),
             output,
             error: handler_error.as_ref().map(observed_error),
+            handler_error,
             caller: invocation.caller.clone(),
             metadata: invocation.metadata.clone(),
         };
@@ -924,7 +926,7 @@ impl IIIClient {
             } else {
                 Delivery::Matched(matched.iter().map(|obs| obs.id().to_string()).collect())
             };
-            let result = match handler_error {
+            let result = match call.handler_error {
                 Some(body) => Err(body),
                 None => Ok(call.output.take().unwrap_or(Value::Null)),
             };
@@ -936,16 +938,17 @@ impl IIIClient {
         };
 
         // The hook delivers the call itself: iii delivers nothing for it.
-        let answer = run_deliver_hook(hook, call, matched, frame.clone(), &otel_cx).await;
-        let result = answer.map_err(|error| match (&handler_error, &error) {
-            // the handler's own error, rethrown: its body, stacktrace included
-            (Some(body), Error::Remote { code, message, .. })
-                if body.code == *code && body.message == *message =>
-            {
-                body.clone()
+        let mut answer = run_deliver_hook(hook, call, matched, frame.clone(), &otel_cx).await;
+        if let Ok(value) = &mut answer {
+            if answered {
+                if let Err(error) = scope_frame(frame, crate::streams::prepare(self, value)).await {
+                    answer = Err(error);
+                }
+            } else {
+                crate::streams::release(value);
             }
-            _ => deliver_error_body(error),
-        });
+        }
+        let result = answer.map_err(deliver_error_body);
         Answer {
             result,
             delivery: Delivery::Delivered,

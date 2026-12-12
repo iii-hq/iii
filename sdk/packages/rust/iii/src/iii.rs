@@ -2927,9 +2927,22 @@ impl IIIClient {
                 }
             },
         };
-        // Received refs passed on as raw JSON are the callee's now: the
-        // handler guard leaves them alone.
-        crate::streams::mark_transferred(&req.payload);
+        // Validate before claiming a source or allocating its remote pipe.
+        let fx = match crate::context::continuation(self) {
+            Ok(fx) => fx,
+            Err(error) => {
+                crate::streams::release(&req.payload);
+                return Err(error);
+            }
+        };
+        if let Some(error) = self.fatal_error() {
+            crate::streams::release(&req.payload);
+            return Err(error);
+        }
+        if !self.is_connected() && crate::streams::contains_stream(&req.payload) {
+            crate::streams::release(&req.payload);
+            return Err(Error::NotConnected);
+        }
         // The call's timeout bounds its wait for the sinks it passes, too.
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(req.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
@@ -2971,7 +2984,7 @@ impl IIIClient {
             if let Some((handler, entry)) =
                 self.local_target(&req.function_id, namespace.as_deref())
             {
-                return self.invoke_local(handler, entry, req, metadata).await;
+                return self.invoke_local(handler, entry, req, metadata, fx).await;
             }
         }
 
@@ -3039,7 +3052,7 @@ impl IIIClient {
     /// Sends an invocation through the engine and waits for its result (or
     /// its queue receipt), or returns at once for a `void` one.
     pub(crate) async fn invoke_remote(&self, call: RemoteCall) -> Result<Value, Error> {
-        let fx_context = crate::context::continuation(self)?.map(|binding| binding.0);
+        let fx_context = crate::context::continuation(self)?.map(|binding| binding.reference);
         let RemoteCall {
             function_id,
             payload,
@@ -3381,10 +3394,16 @@ impl IIIClient {
             ..
         } = message
         {
-            let (_, epoch) = crate::context::continuation(self)?.ok_or(Error::NotConnected)?;
+            let epoch = crate::context::continuation(self)?
+                .ok_or(Error::NotConnected)?
+                .epoch;
             envelope.restricted = Some((epoch, invocation_id));
         }
-        self.send_prepared(envelope)
+        self.send_prepared(envelope)?;
+        if let Message::InvokeFunction { data, .. } = &message {
+            crate::streams::mark_transferred(data);
+        }
+        Ok(())
     }
 
     pub(crate) fn send_prepared(&self, envelope: PreparedEnvelope) -> Result<(), Error> {
@@ -4285,7 +4304,15 @@ impl IIIClient {
         // An observer activation, or the target's call of a call through an
         // observer, is answered like any call: the answer frees the
         // observer's in-flight slot.
-        let fx = fx_context.map(|reference| (reference, self.connection_epoch()));
+        let lifetime = fx_context.as_ref().map(|_| Arc::new(()));
+        let fx =
+            fx_context
+                .zip(lifetime.as_ref())
+                .map(|(reference, owner)| crate::context::FxBinding {
+                    reference,
+                    epoch: self.connection_epoch(),
+                    invocation: Arc::downgrade(owner),
+                });
         let reply_to = invocation_id;
 
         // Preserve HTTP-only registrations without copying their descriptors.
@@ -4382,6 +4409,7 @@ impl IIIClient {
                 })
                 .await;
 
+            drop(lifetime);
             if let Some(invocation_id) = reply_to {
                 // Inject trace context from our span into the response.
                 // We briefly attach the otel context (no .await crossing)
@@ -4390,16 +4418,7 @@ impl IIIClient {
                     let _guard = answer.otel_cx.attach();
                     inject_trace_headers()
                 };
-                // Streams in the result: pipes replace them, and their pumps
-                // start now, while the caller reads.
-                let mut result = answer.result;
-                if let Ok(value) = &mut result {
-                    match crate::streams::prepare(&iii, value).await {
-                        Ok(pumps) => drop(pumps),
-                        Err(error) => result = Err(crate::dispatch::error_body(error, None)),
-                    }
-                }
-                let (result, error) = match result {
+                let (result, error) = match answer.result {
                     Ok(value) => (Some(value), None),
                     Err(body) => (None, Some(body)),
                 };

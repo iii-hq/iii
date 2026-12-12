@@ -175,9 +175,17 @@ impl InvocationHandler {
 
     /// A restricted worker delivery can only be completed by its actual executor.
     /// `Err` denotes a different executor, not a late reply to an absent call.
-    pub(crate) fn take_reply(&self, id: &Uuid, worker: Uuid) -> Result<Option<Invocation>, ()> {
+    pub(crate) fn take_reply(
+        &self,
+        id: &Uuid,
+        worker: Uuid,
+        generation: Option<u64>,
+    ) -> Result<Option<Invocation>, ()> {
         let mut allowed = true;
         let pending = self.take_if(id, |p| {
+            if generation.is_some_and(|g| g != p.generation) {
+                return false;
+            }
             allowed = p.fx.as_ref().is_none_or(|fx| fx.owned_by(worker));
             allowed
         });

@@ -57,7 +57,12 @@ pub struct InvocationCtx {
 }
 
 /// The current invocation plus what the SDK tracks per task.
-pub(crate) type FxBinding = (crate::protocol::FxReference, u64);
+#[derive(Debug, Clone)]
+pub(crate) struct FxBinding {
+    pub reference: crate::protocol::FxReference,
+    pub epoch: u64,
+    pub invocation: std::sync::Weak<()>,
+}
 
 pub(crate) fn continuation(client: &IIIClient) -> Result<Option<FxBinding>, Error> {
     CURRENT
@@ -66,7 +71,9 @@ pub(crate) fn continuation(client: &IIIClient) -> Result<Option<FxBinding>, Erro
             let Some(binding) = &frame.fx else {
                 return Ok(None);
             };
-            if binding.1 != client.connection_epoch()
+            if binding.invocation.strong_count() == 0
+                || !client.is_connected()
+                || binding.epoch != client.connection_epoch()
                 || !client
                     .inner
                     .engine_fx_context

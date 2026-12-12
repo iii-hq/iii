@@ -70,6 +70,17 @@ impl InvocationCtx {
         Self::with_origin(CallerOrigin::None, observe_depth, None)
     }
 
+    /// Internal forwarding keeps depth and restrictions, not the parent's delivery lease.
+    pub(crate) fn internal_forward(namespace: &str) -> Self {
+        CURRENT
+            .try_with(|parent| {
+                let mut child = Self::engine_internal_at(parent.observe_depth);
+                child.fx_delivery = parent.fx_delivery().map(|fx| fx.for_destination(namespace));
+                child
+            })
+            .unwrap_or_else(|_| Self::engine_internal())
+    }
+
     /// A call of an engine-hosted source: the engine is the caller
     /// (`{ worker_name: "iii-engine" }`), at the depth of what caused it.
     pub fn engine_source(observe_depth: u32) -> Self {

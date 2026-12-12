@@ -1065,9 +1065,12 @@ impl Engine {
     ) {
         let pending = {
             let mut ids = worker.invocations.lock();
-            let Some(generation) = ids.remove(&invocation_id) else {
+            let Some(generation) = worker.executions.lock().remove(&invocation_id) else {
                 return;
             };
+            if ids.get(&invocation_id) == Some(&generation) {
+                ids.remove(&invocation_id);
+            }
             worker.forget_inflight_depth(&invocation_id);
             self.invocations.take_generation(&invocation_id, generation)
         };
@@ -2590,10 +2593,21 @@ impl Engine {
                 // also be the caller and need its index for disconnect cleanup.
                 let pending = {
                     let mut ids = worker.invocations.lock();
-                    let Ok(pending) = self.invocations.take_reply(invocation_id, worker.id) else {
+                    let mut executions = worker.executions.lock();
+                    let Some(&generation) = executions.get(invocation_id) else {
                         return Ok(());
                     };
-                    if ids.remove(invocation_id).is_some() && worker.features.observe_v2() {
+                    let Ok(pending) =
+                        self.invocations
+                            .take_reply(invocation_id, worker.id, generation)
+                    else {
+                        return Ok(());
+                    };
+                    executions.remove(invocation_id);
+                    if ids.get(invocation_id) == Some(&generation) {
+                        ids.remove(invocation_id);
+                    }
+                    if worker.features.observe_v2() {
                         worker.routed_answers.record(*invocation_id);
                     }
                     worker.forget_inflight_depth(invocation_id);
@@ -3448,11 +3462,7 @@ impl Engine {
         let ctx = tracing::Span::current().context();
         let traceparent = inject_traceparent_from_context(&ctx);
         let baggage = inject_baggage_from_context(&ctx);
-        // An engine-internal call made inside an observed chain keeps the
-        // chain's depth.
-        let invocation_ctx = crate::observer::InvocationCtx::engine_internal_at(
-            crate::observer::InvocationCtx::current_depth(),
-        );
+        let invocation_ctx = crate::observer::InvocationCtx::internal_forward(namespace);
 
         let invocation = self.invocations.handle_invocation_with_handler(
             None,
@@ -4193,6 +4203,9 @@ impl Engine {
         {
             let mut worker_invocations = worker.invocations.lock();
             tracing::debug!(worker_id = %worker.id, invocations = ?worker_invocations, "Worker invocations");
+            for (id, _) in worker.executions.lock().drain() {
+                worker.forget_inflight_depth(&id);
+            }
             for (invocation_id, generation) in worker_invocations.drain() {
                 tracing::debug!(invocation_id = %invocation_id, "Halting invocation");
                 self.invocations.halt_generation(&invocation_id, generation);

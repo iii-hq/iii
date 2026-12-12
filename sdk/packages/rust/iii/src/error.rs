@@ -2,6 +2,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+impl From<crate::protocol::ErrorBody> for Error {
+    fn from(body: crate::protocol::ErrorBody) -> Self {
+        Self::Remote {
+            code: body.code,
+            message: body.message,
+            stacktrace: body.stacktrace,
+            details: body.details.map(Box::new),
+        }
+    }
+}
+
 /// Errors returned by the III SDK.
 #[derive(Debug, Error, Clone, Serialize, JsonSchema)]
 pub enum Error {
