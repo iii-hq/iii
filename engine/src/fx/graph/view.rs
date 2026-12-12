@@ -218,9 +218,7 @@ fn own_into(mut builder: CallBuilder, id: &FunctionId, node: &Node) -> CallBuild
     for connection in &node.items.connections {
         builder = builder.connection(connection.clone());
     }
-    if node.items.unnamed_connections > 0 {
-        builder = builder.unnamed_connection();
-    }
+    builder = builder.unnamed_connections(node.items.unnamed_connections);
     if node.items.io {
         builder = builder.io();
     }

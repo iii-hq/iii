@@ -5,11 +5,10 @@
 // See LICENSE and PATENTS files for details.
 
 //! The mutable side of a namespace graph: registrations, learned calls, ceilings,
-//! hosted marks and disconnects. Each change recomputes the views it can reach
-//! through the reverse edges, once, then publishes a new immutable snapshot.
+//! hosted marks and disconnects. Writes mark changed roots; readers rebuild only affected views.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use iii_fx_policy::{EarnedGrade, FunctionId};
 use sha2::{Digest, Sha256};
@@ -56,6 +55,12 @@ impl Node {
     }
 }
 
+#[derive(Debug, Default)]
+struct ViewCache {
+    views: BTreeMap<FunctionId, Arc<FunctionView>>,
+    dirty: BTreeSet<FunctionId>,
+}
+
 /// The call graph of one namespace. It never reads another namespace.
 #[derive(Debug)]
 pub struct NamespaceGraph {
@@ -63,32 +68,22 @@ pub struct NamespaceGraph {
     pub(super) nodes: BTreeMap<FunctionId, Node>,
     /// Functions whose origin is proven to be the engine.
     pub(super) hosted: BTreeSet<FunctionId>,
-    /// Dependency to its dependents, for every edge, including edges to functions
-    /// the namespace does not hold yet.
-    pub(super) reverse: BTreeMap<FunctionId, BTreeSet<FunctionId>>,
-    pub(super) views: BTreeMap<FunctionId, Arc<FunctionView>>,
-    current: Arc<Snapshot>,
+    reverse: BTreeMap<FunctionId, BTreeSet<FunctionId>>,
+    cache: Mutex<ViewCache>,
+    current: OnceLock<Arc<Snapshot>>,
 }
 
 impl NamespaceGraph {
     /// An empty graph of `namespace`.
     pub fn new(namespace: Namespace) -> Self {
-        let current = Arc::new(Snapshot {
-            namespace: namespace.clone(),
-            version: String::new(),
-            functions: BTreeMap::new(),
-            hosted: BTreeSet::new(),
-        });
-        let mut graph = NamespaceGraph {
+        Self {
             namespace,
             nodes: BTreeMap::new(),
             hosted: BTreeSet::new(),
             reverse: BTreeMap::new(),
-            views: BTreeMap::new(),
-            current,
-        };
-        graph.publish();
-        graph
+            cache: Mutex::default(),
+            current: OnceLock::new(),
+        }
     }
 
     /// The namespace of the graph.
@@ -96,9 +91,25 @@ impl NamespaceGraph {
         &self.namespace
     }
 
-    /// The current snapshot. It never changes after it is returned.
+    /// The first reader after a change derives affected views under the namespace read guard.
+    /// Unaffected views are shared with earlier snapshots; an acquired snapshot never changes.
     pub fn snapshot(&self) -> Arc<Snapshot> {
-        Arc::clone(&self.current)
+        Arc::clone(self.current.get_or_init(|| self.build_snapshot()))
+    }
+
+    pub(crate) fn is_live_worker(&self, id: &FunctionId) -> bool {
+        !self.hosted.contains(id) && self.nodes.get(id).is_some_and(|node| node.live)
+    }
+
+    pub(crate) fn has_learned(&self, caller: &FunctionId, callee: &FunctionId) -> bool {
+        self.nodes
+            .get(caller)
+            .is_some_and(|node| node.learned.contains(callee))
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot_is_cached(&self) -> bool {
+        self.current.get().is_some()
     }
 
     /// Registers a function, replacing the entry of the same id. The learned and
@@ -130,11 +141,28 @@ impl NamespaceGraph {
             foreign: BTreeSet::new(),
             opaque_target: false,
         };
-        let old = self.deps_of(&id);
-        let new = node.dependencies();
-        self.set_deps(&id, &old, &new);
-        self.nodes.insert(id.clone(), node);
-        self.refresh(&BTreeSet::from([id]));
+        let new_deps = node.dependencies();
+        let old_deps = self
+            .nodes
+            .insert(id.clone(), node)
+            .map(|old| old.dependencies())
+            .unwrap_or_default();
+        for dep in old_deps.difference(&new_deps) {
+            self.unlink(dep, &id);
+        }
+        for dep in new_deps.difference(&old_deps) {
+            self.reverse
+                .entry(dep.clone())
+                .or_default()
+                .insert(id.clone());
+        }
+        if old_deps
+            .difference(&new_deps)
+            .any(|dep| self.nodes.get(dep).is_some_and(|n| !n.live))
+        {
+            self.collect_orphans();
+        }
+        self.invalidate(&id);
         Ok(outcome)
     }
 
@@ -145,22 +173,22 @@ impl NamespaceGraph {
             .get_mut(id)
             .ok_or_else(|| GraphError::UnknownFunction(id.clone()))?;
         node.ceiling = ceiling;
-        self.refresh(&BTreeSet::from([id.clone()]));
+        self.invalidate(id);
         Ok(())
     }
 
     /// Changes the ceiling of every live registration of `owner`, and publishes
     /// once. Registrations of other owners and disconnected ones keep theirs.
     pub fn set_owner_ceiling(&mut self, owner: &str, ceiling: EarnedGrade) {
-        let mut changed = BTreeSet::new();
-        for (id, node) in self.nodes.iter_mut() {
+        let mut changed = Vec::new();
+        for (id, node) in &mut self.nodes {
             if node.live && node.owner == owner && node.ceiling != ceiling {
                 node.ceiling = ceiling;
-                changed.insert(id.clone());
+                changed.push(id.clone());
             }
         }
-        if !changed.is_empty() {
-            self.refresh(&changed);
+        for id in changed {
+            self.invalidate(&id);
         }
     }
 
@@ -201,7 +229,7 @@ impl NamespaceGraph {
                 if !node.foreign.insert((foreign, callee.clone())) {
                     return false;
                 }
-                self.refresh(&BTreeSet::from([caller.clone()]));
+                self.invalidate(caller);
                 true
             }
         }
@@ -215,7 +243,7 @@ impl NamespaceGraph {
         };
         if node.live && node.owner == owner && !node.opaque_target {
             node.opaque_target = true;
-            self.refresh(&BTreeSet::from([caller.clone()]));
+            self.invalidate(caller);
         }
     }
 
@@ -228,7 +256,7 @@ impl NamespaceGraph {
             self.hosted.remove(id)
         };
         if changed {
-            self.refresh(&BTreeSet::from([id.clone()]));
+            self.invalidate(id);
         }
     }
 
@@ -244,84 +272,100 @@ impl NamespaceGraph {
             return Ok(false);
         }
         node.live = false;
-        self.refresh(&BTreeSet::from([id.clone()]));
+        self.collect_orphans();
+        self.invalidate(id);
         Ok(true)
     }
 
     /// Adds a local learned edge. `false` when it is already there.
     fn add_learned(&mut self, caller: &FunctionId, callee: FunctionId) -> bool {
-        let old = self.deps_of(caller);
         let Some(node) = self.nodes.get_mut(caller) else {
             return false;
         };
-        if !node.learned.insert(callee) {
+        if !node.learned.insert(callee.clone()) {
             return false;
         }
-        let new = node.dependencies();
-        self.set_deps(caller, &old, &new);
-        self.refresh(&BTreeSet::from([caller.clone()]));
+        self.reverse
+            .entry(callee)
+            .or_default()
+            .insert(caller.clone());
+        self.invalidate(caller);
         true
     }
 
-    fn deps_of(&self, id: &FunctionId) -> BTreeSet<FunctionId> {
-        self.nodes
-            .get(id)
-            .map(Node::dependencies)
-            .unwrap_or_default()
+    fn invalidate(&mut self, id: &FunctionId) {
+        self.current.take();
+        let cache = self.cache.get_mut().unwrap_or_else(|p| p.into_inner());
+        if self.nodes.contains_key(id)
+            || self.reverse.contains_key(id)
+            || cache.views.contains_key(id)
+        {
+            cache.dirty.insert(id.clone());
+        }
     }
 
-    /// Moves the reverse edges of `id` from `old` dependencies to `new` ones.
-    fn set_deps(
-        &mut self,
-        id: &FunctionId,
-        old: &BTreeSet<FunctionId>,
-        new: &BTreeSet<FunctionId>,
-    ) {
-        for dep in old.difference(new) {
-            if let Some(dependents) = self.reverse.get_mut(dep) {
-                dependents.remove(id);
-                if dependents.is_empty() {
-                    self.reverse.remove(dep);
-                }
+    fn unlink(&mut self, dependency: &FunctionId, caller: &FunctionId) {
+        if let Some(callers) = self.reverse.get_mut(dependency) {
+            callers.remove(caller);
+            if callers.is_empty() {
+                self.reverse.remove(dependency);
             }
         }
-        for dep in new.difference(old) {
-            self.reverse
-                .entry(dep.clone())
-                .or_default()
-                .insert(id.clone());
+    }
+
+    /// A disconnected cycle is not its own root. Follow the same declared,
+    /// learned and copy dependencies that can supply evidence to a live node.
+    fn collect_orphans(&mut self) {
+        let mut pending: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.live)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut keep = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if keep.insert(id.clone())
+                && let Some(node) = self.nodes.get(&id)
+            {
+                pending.extend(node.dependencies());
+            }
+        }
+        let discarded: Vec<_> = self
+            .nodes
+            .extract_if(.., |id, _| !keep.contains(id))
+            .collect();
+        for (id, node) in discarded {
+            for dep in node.dependencies() {
+                self.unlink(&dep, &id);
+            }
+            let cache = self.cache.get_mut().unwrap_or_else(|p| p.into_inner());
+            cache.views.remove(&id);
+            cache.dirty.remove(&id);
         }
     }
 
-    /// Recomputes the views of `changed` and of every function that reaches
-    /// them through the reverse edges, each visited once, then publishes.
-    pub(super) fn refresh(&mut self, changed: &BTreeSet<FunctionId>) {
+    fn build_snapshot(&self) -> Arc<Snapshot> {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pending: Vec<_> = std::mem::take(&mut cache.dirty).into_iter().collect();
         let mut affected = BTreeSet::new();
-        let mut pending: Vec<FunctionId> = changed.iter().cloned().collect();
         while let Some(id) = pending.pop() {
             if affected.insert(id.clone())
-                && let Some(dependents) = self.reverse.get(&id)
+                && let Some(callers) = self.reverse.get(&id)
             {
-                pending.extend(dependents.iter().cloned());
+                pending.extend(callers.iter().cloned());
             }
         }
         for id in affected {
             match self.view_of(&id) {
                 Some(view) => {
-                    self.views.insert(id, Arc::new(view));
+                    cache.views.insert(id, Arc::new(view));
                 }
                 None => {
-                    self.views.remove(&id);
+                    cache.views.remove(&id);
                 }
             }
         }
-        self.publish();
-    }
-
-    /// Publishes a snapshot. Its version hashes the namespace, the hosted marks
-    /// and each function version, in order, with length-prefixed fields.
-    pub(super) fn publish(&mut self) {
-        let functions = self.views.clone();
+        let functions = cache.views.clone();
         let mut enc = Enc::default();
         enc.str("namespace");
         enc.str(self.namespace.as_str());
@@ -335,12 +379,12 @@ impl NamespaceGraph {
             enc.str(&view.version);
         }
         let version = format!("sha256:{}", hex::encode(Sha256::digest(enc.finish())));
-        self.current = Arc::new(Snapshot {
+        Arc::new(Snapshot {
             namespace: self.namespace.clone(),
             version,
             functions,
             hosted: self.hosted.clone(),
-        });
+        })
     }
 }
 

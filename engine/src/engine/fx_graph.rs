@@ -149,7 +149,7 @@ impl Engine {
         };
         let callee = FunctionId::new(callee_id).ok();
         // A live worker publication, not a guessed name, a retained contribution,
-        // or a hosted function. snapshot() only clones the current Arc.
+        // or a hosted function. Read source state without building policy views.
         if !self
             .functions
             .with_function(target_ns, callee_id, |function| function.is_some())
@@ -161,7 +161,7 @@ impl Engine {
                 .fx_graphs
                 .namespaces
                 .get(target_ns)
-                .is_some_and(|graph| graph.snapshot().function(id).is_some_and(|f| f.live)),
+                .is_some_and(|graph| graph.is_live_worker(id)),
             None => self
                 .function_owners
                 .contains_key(&(target_ns.to_owned(), callee_id.to_owned())),
@@ -180,13 +180,8 @@ impl Engine {
                 return;
             };
             let foreign = (target_ns != caller_ns).then_some(target_ns);
-            // Do not rebuild the caller's dependency set for a repeated local hop.
-            if foreign.is_none()
-                && graph
-                    .snapshot()
-                    .function(&caller)
-                    .is_some_and(|f| f.learned.contains(&callee))
-            {
+            // A repeated local hop only needs the caller's source record.
+            if foreign.is_none() && graph.has_learned(&caller, &callee) {
                 return;
             }
             graph.learn_owned(&worker.id.to_string(), &caller, &callee, foreign);

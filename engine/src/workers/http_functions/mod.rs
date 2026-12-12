@@ -122,6 +122,15 @@ impl HttpFunctionsWorker {
         namespace: &str,
         config: HttpFunctionConfig,
     ) -> Result<(), ErrorBody> {
+        let auth = self.prepare_http_function(&config).await?;
+        self.publish_http_function(namespace, config, auth);
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_http_function(
+        &self,
+        config: &HttpFunctionConfig,
+    ) -> Result<Option<HttpAuth>, ErrorBody> {
         self.http_invoker
             .url_validator()
             .validate(&config.url)
@@ -132,8 +141,15 @@ impl HttpFunctionsWorker {
                 stacktrace: None,
             })?;
 
-        let auth = config.auth.as_ref().map(resolve_auth_ref).transpose()?;
+        config.auth.as_ref().map(resolve_auth_ref).transpose()
+    }
 
+    pub(crate) fn publish_http_function(
+        &self,
+        namespace: &str,
+        config: HttpFunctionConfig,
+        auth: Option<HttpAuth>,
+    ) {
         let handler = self.create_handler_wrapper(config.clone(), auth);
 
         self.engine.register_function_handler_ns(
@@ -152,8 +168,6 @@ impl HttpFunctionsWorker {
             (namespace.to_string(), config.function_path.clone()),
             config,
         );
-
-        Ok(())
     }
 
     /// Removes an HTTP-invocation function from `namespace`. Must be given the

@@ -30,9 +30,9 @@ use iii_fx_policy::{
 pub struct Namespace(String);
 
 impl Namespace {
-    /// Builds a namespace. Empty text and control characters are refused.
+    /// Preserves the explicit namespace verbatim, rejecting blank text as in the handshake.
     pub fn new(value: &str) -> Result<Self, GraphError> {
-        if value.is_empty() || value.chars().any(char::is_control) {
+        if value.trim().is_empty() {
             return Err(GraphError::InvalidName {
                 kind: "namespace",
                 value: value.to_owned(),

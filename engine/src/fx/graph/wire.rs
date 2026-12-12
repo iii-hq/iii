@@ -89,7 +89,7 @@ fn project(items: &mut OwnItems, item: &Value) -> Option<()> {
                     items.connections.insert(connection);
                 }
                 Fact::UnnamedConnection => {
-                    items.unnamed_connections = 1;
+                    items.unnamed_connections = items.unnamed_connections.saturating_add(1);
                 }
                 Fact::Io => {
                     items.io = true;
@@ -178,5 +178,79 @@ mod tests {
         assert_eq!(missing.grade, EarnedGrade::Unknown);
         assert!(missing.items.unknown.contains(&missing.function_id));
         assert_eq!(registration(json!([])).grade, EarnedGrade::Confirmed);
+    }
+
+    #[test]
+    fn explicit_namespace_matches_handshake_without_normalizing() {
+        use crate::fx::graph::Namespace;
+        for raw in ["", " ", "\t\n\u{2003}", " a ", "a b", "a\tb", "a\0b"] {
+            let ns = Namespace::new(raw);
+            assert_eq!(
+                ns.is_err(),
+                crate::protocol::is_blank_namespace(&Some(raw.into()))
+            );
+            if let Ok(ns) = ns {
+                assert_eq!(ns.as_str(), raw);
+            }
+        }
+    }
+
+    #[test]
+    fn projection_saturates_without_storing_addresses() {
+        let mut items = OwnItems {
+            unnamed_connections: u32::MAX,
+            ..Default::default()
+        };
+        project(
+            &mut items,
+            &json!({"kind":"get", "name":"orders:Api", "place":{"host":"private.example"}}),
+        )
+        .unwrap();
+        assert_eq!(items.unnamed_connections, u32::MAX);
+        assert!(items.connections.is_empty());
+    }
+
+    #[test]
+    fn diamond_counts_leaf_items_once_and_versions_follow_the_count() {
+        use crate::fx::graph::{Namespace, NamespaceGraph};
+        let mut graph = NamespaceGraph::new(Namespace::new("test").unwrap());
+        let id = |name| FunctionId::new(name).unwrap();
+        let leaf = id("orders::get");
+        let root = id("orders::root");
+        for (name, targets) in [
+            ("orders::root", vec!["orders::a", "orders::b"]),
+            ("orders::a", vec!["orders::get"]),
+            ("orders::b", vec!["orders::get"]),
+        ] {
+            let mut r = registration(json!([]));
+            r.function_id = id(name);
+            r.items.calls.extend(targets.into_iter().map(id));
+            graph.register(r).unwrap();
+        }
+        let mut previous = None;
+        for count in 0..=2 {
+            let item = json!({"kind":"get", "name":"orders:Api"});
+            graph
+                .register(registration(json!(vec![item; count])))
+                .unwrap();
+            let snapshot = graph.snapshot();
+            let node = snapshot.function(&leaf).unwrap();
+            let parent = snapshot.function(&root).unwrap();
+            for actual in [
+                node.own.unnamed_connections,
+                node.hop.unnamed_connections(),
+                node.entry.unnamed_connections(),
+                parent.entry.unnamed_connections(),
+            ] {
+                assert_eq!(actual, count as u32);
+            }
+            assert_eq!(parent.hop.unnamed_connections(), 0);
+            let versions = (node.version.clone(), parent.version.clone());
+            if let Some((leaf_version, root_version)) = previous {
+                assert_ne!(versions.0, leaf_version);
+                assert_ne!(versions.1, root_version);
+            }
+            previous = Some(versions);
+        }
     }
 }

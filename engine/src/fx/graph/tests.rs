@@ -216,3 +216,80 @@ fn a_missing_target_is_reported_as_unknown_and_never_as_pure() {
     assert_eq!(after.entry.effective_grade(), G::Confirmed);
     assert_matches_rebuild(&graph);
 }
+
+#[test]
+fn churn_collects_copy_reachable_cycles_only_after_the_last_edge_is_gone() {
+    let mut graph = graph_of("shop");
+    for i in 0..100 {
+        let a = format!("cycle::a{i}");
+        let b = format!("cycle::b{i}");
+        let leaf = format!("leaf::f{i}");
+        graph
+            .register(calls(reg(&a, "w", G::Declared), &[&b]))
+            .unwrap();
+        graph
+            .register(calls(reg(&b, "w", G::Declared), &[&a]))
+            .unwrap();
+        graph.register(reg(&leaf, "w", G::Confirmed)).unwrap();
+        let mut root = reg("root::run", "r", G::Declared);
+        root.items.copies.insert(CopyItem {
+            from: f(&a),
+            grade: G::Declared,
+            fact: Fact::Call(f(&leaf)),
+        });
+        graph.register(root).unwrap();
+        for id in [&a, &b, &leaf] {
+            graph.disconnect(&f(id), "w").unwrap();
+        }
+        let held = graph.snapshot();
+        assert_eq!(held.functions().count(), 4);
+        graph.register(reg("root::run", "r", G::Declared)).unwrap();
+        assert_eq!(graph.nodes.len(), 1);
+        assert_eq!(held.functions().count(), 4);
+        assert!(graph.is_live_worker(&f("root::run")));
+        assert!(!graph.has_learned(&f("root::run"), &f(&a)));
+        assert!(!graph.snapshot_is_cached());
+        let fresh = graph.snapshot();
+        assert_eq!(fresh.functions().count(), 1);
+        assert!(std::sync::Arc::ptr_eq(&fresh, &graph.snapshot()));
+    }
+}
+
+#[test]
+#[ignore = "synthetic timing probe"]
+fn chain_500_timing() {
+    use std::{hint::black_box, time::Instant};
+    let mut graph = graph_of("shop");
+    let ids: Vec<_> = (0..500).map(|i| format!("chain::f{i}")).collect();
+    let registrations: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut r = reg(id, "owner", G::Declared);
+            if let Some(next) = ids.get(i + 1) {
+                r.items.calls.insert(f(next));
+            }
+            r
+        })
+        .collect();
+    let caller = f(&ids[0]);
+    let target = f(&ids[1]);
+    let start = Instant::now();
+    for registration in registrations {
+        graph.register(registration).unwrap();
+    }
+    let register = start.elapsed();
+    let start = Instant::now();
+    let snapshot = black_box(graph.snapshot());
+    let read = start.elapsed();
+    assert_eq!(snapshot.functions().count(), 500);
+    let start = Instant::now();
+    for _ in 0..10000 {
+        black_box(graph.is_live_worker(black_box(&target)));
+        black_box(graph.has_learned(black_box(&caller), &target));
+    }
+    eprintln!(
+        "register={register:?} snapshot={read:?} dispatch_10000={:?}",
+        start.elapsed()
+    );
+}

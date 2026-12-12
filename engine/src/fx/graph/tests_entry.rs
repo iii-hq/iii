@@ -246,7 +246,8 @@ fn an_unrelated_registration_keeps_a_function_version_stable() {
     graph
         .register(effect(reg("y::run", "y", G::Declared), Access::Read, "y:Y"))
         .unwrap();
-    let before = view(&graph, "y::run").version.clone();
+    let original = view(&graph, "y::run");
+    let before = original.version.clone();
     graph
         .register(effect(
             reg("z::run", "z", G::Confirmed),
@@ -254,6 +255,7 @@ fn an_unrelated_registration_keeps_a_function_version_stable() {
             "z:Z",
         ))
         .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&original, &view(&graph, "y::run")));
     assert_eq!(view(&graph, "y::run").version, before);
     graph
         .register(effect(reg("y::run", "y", G::Declared), Access::Read, "y:Y"))

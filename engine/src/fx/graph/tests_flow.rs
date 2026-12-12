@@ -302,6 +302,9 @@ fn learn_owned_needs_a_live_caller_of_that_owner_and_is_idempotent() {
     assert!(!graph.learn_owned("y", &f("x::a"), &f("t::run"), None));
     assert!(graph.learn_owned("x", &f("x::a"), &f("t::run"), None));
     assert!(!graph.learn_owned("x", &f("x::a"), &f("t::run"), None));
+    graph
+        .register(calls(reg("root::run", "r", G::Confirmed), &["x::a"]))
+        .unwrap();
     assert_eq!(graph.disconnect(&f("x::a"), "x"), Ok(true));
     assert!(!graph.learn_owned("x", &f("x::a"), &f("ghost::z"), None));
     assert!(view(&graph, "x::a").learned.contains(&f("t::run")));
@@ -349,6 +352,9 @@ fn owner_ceiling_changes_only_live_records_of_that_owner_at_once() {
     assert_eq!(view(&graph, "p::two").ceiling, G::SelfDeclared);
     assert_eq!(view(&graph, "c::run").ceiling, G::Confirmed);
     assert_matches_rebuild(&graph);
+    graph
+        .register(calls(reg("root::run", "r", G::Confirmed), &["p::two"]))
+        .unwrap();
     assert_eq!(graph.disconnect(&f("p::two"), "x"), Ok(true));
     graph.set_owner_ceiling("x", G::Declared);
     assert_eq!(view(&graph, "p::two").ceiling, G::SelfDeclared);

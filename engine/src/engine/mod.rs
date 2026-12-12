@@ -448,6 +448,48 @@ pub(crate) enum InvocationKind {
     External,
 }
 
+// Keep ordering state only while requests for this key overlap. The callback
+// reads function_owners, so publication must not hold an owner-map guard.
+#[derive(Default)]
+struct PublicationGate {
+    next: std::sync::atomic::AtomicU64,
+    committed: tokio::sync::Mutex<u64>,
+}
+
+type PublicationGates = DashMap<(String, String), (Arc<PublicationGate>, usize)>;
+
+struct PublicationRequest<'a> {
+    gates: &'a PublicationGates,
+    key: (String, String),
+    gate: Arc<PublicationGate>,
+    sequence: u64,
+}
+
+impl<'a> PublicationRequest<'a> {
+    fn new(gates: &'a PublicationGates, key: (String, String)) -> Self {
+        let mut entry = gates.entry(key.clone()).or_default();
+        entry.1 += 1;
+        let gate = entry.0.clone();
+        let sequence = gate.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        drop(entry);
+        Self {
+            gates,
+            key,
+            gate,
+            sequence,
+        }
+    }
+}
+
+impl Drop for PublicationRequest<'_> {
+    fn drop(&mut self) {
+        self.gates.remove_if_mut(&self.key, |_, (_, users)| {
+            *users -= 1;
+            *users == 0
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub worker_registry: Arc<WorkerConnectionRegistry>,
@@ -485,10 +527,10 @@ pub struct Engine {
     /// can branch on it if needed; the CAS key for release is the owner id.
     pub(crate) function_owners: Arc<DashMap<(String, String), (Uuid, InvocationKind)>>,
     fx_graphs: Arc<fx_graph::FxGraphs>,
-    /// Striped by (namespace, id): one regular owner publishes its handler and
-    /// options before a restarting successor can claim the same function.
-    /// Independent of `function_owners`, which publication callbacks read.
-    publication_gates: Arc<[tokio::sync::Mutex<()>; 64]>,
+    /// In-flight publication order, independent of the ownership map.
+    publication_gates: Arc<PublicationGates>,
+    #[cfg(test)]
+    pause_prepared_http: Option<(Uuid, Arc<tokio::sync::Notify>)>,
     #[cfg(test)]
     pause_after_claim: Option<(Uuid, Arc<tokio::sync::Notify>)>,
     /// Records the current owning WS connection for each live worker name,
@@ -645,7 +687,9 @@ impl Engine {
             configuration_listeners: Arc::new(Default::default()),
             function_owners,
             fx_graphs,
-            publication_gates: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
+            publication_gates: Arc::default(),
+            #[cfg(test)]
+            pause_prepared_http: None,
             #[cfg(test)]
             pause_after_claim: None,
             worker_name_owners: Arc::new(DashMap::new()),
@@ -2516,8 +2560,14 @@ impl Engine {
                 // namespace the registration was written to, and re-reading it
                 // per call site invites the two halves to drift apart.
                 let namespace = self.connection_namespace(worker);
-                if worker.has_external_function_id(&resolved_id).await {
-                    worker.remove_external_function_id(&resolved_id).await;
+                let request = PublicationRequest::new(
+                    &self.publication_gates,
+                    (namespace.clone(), resolved_id.clone()),
+                );
+                let mut regular_ids = worker.function_ids.write().await;
+                let mut external_ids = worker.external_function_ids.write().await;
+                let mut committed = request.gate.committed.lock().await;
+                if external_ids.remove(&resolved_id) {
                     // Only tear down the engine-global registration if this
                     // worker is still the recorded owner, checked and removed
                     // under the owner entry's lock, then released: a fresher
@@ -2545,13 +2595,14 @@ impl Engine {
                             .remove_function_from_services(&namespace, &resolved_id);
                     }
                     self.release_external_function_if_owner(&worker.id, &namespace, &resolved_id);
+                    *committed = (*committed).max(request.sequence);
                     tracing::debug!(
                         worker_id = %worker.id,
                         function_id = %id,
                         "Unregistered external function"
                     );
                 } else {
-                    worker.remove_function_id(&resolved_id).await;
+                    regular_ids.remove(&resolved_id);
                     // Same ownership gate as the external branch above.
                     if !self.release_function_if_owner(&worker.id, &namespace, &resolved_id) {
                         tracing::debug!(
@@ -2559,6 +2610,8 @@ impl Engine {
                             function_id = %id,
                             "Skipping UnregisterFunction — owner changed"
                         );
+                    } else {
+                        *committed = (*committed).max(request.sequence);
                     }
                 }
 
@@ -2772,26 +2825,69 @@ impl Engine {
                     return Ok(());
                 }
 
-                // For regular handlers, cleanup reads this same set after setting
-                // its flag. Do not hold a write guard across legacy HTTP registration.
-                let function_ids_guard = if invocation.is_none() {
-                    Some(worker.function_ids.write().await)
+                let request = PublicationRequest::new(
+                    &self.publication_gates,
+                    (namespace.clone(), reg_id.clone()),
+                );
+                let prepared = if let Some(invocation) = invocation {
+                    // Refuse conflicts before resolving a URL or reading auth material.
+                    // This is a dry run; only the post-validation claim takes a lease.
+                    if let Err(conflict) = self.check_or_claim_in(
+                        &namespace,
+                        worker.id,
+                        &reg_id,
+                        InvocationKind::External,
+                        false,
+                    ) {
+                        self.reject_function_claim(worker, conflict).await;
+                        return Ok(());
+                    }
+                    let Some(module) = self
+                        .service_registry
+                        .get_service::<HttpFunctionsWorker>("http_functions")
+                    else {
+                        tracing::error!(worker_id = %worker.id, function_id = %reg_id, "HTTP functions module not loaded");
+                        return Ok(());
+                    };
+                    let config = HttpFunctionConfig {
+                        function_path: reg_id.clone(),
+                        url: invocation.url.clone(),
+                        method: invocation.method.clone(),
+                        timeout_ms: invocation.timeout_ms,
+                        headers: invocation.headers.clone(),
+                        auth: invocation.auth.clone(),
+                        description: reg_description.clone(),
+                        request_format: req.clone(),
+                        response_format: res.clone(),
+                        metadata: reg_metadata.clone(),
+                        registered_at: Some(Timestamp::now()),
+                        updated_at: None,
+                    };
+                    module.warn_deprecated_registration(worker.id);
+                    let auth = match module.prepare_http_function(&config).await {
+                        Ok(auth) => auth,
+                        Err(err) => {
+                            tracing::error!(worker_id = %worker.id, function_id = %reg_id, error = ?err, "Failed to register HTTP invocation function");
+                            return Ok(());
+                        }
+                    };
+                    #[cfg(test)]
+                    if let Some((id, resume)) = &self.pause_prepared_http
+                        && *id == worker.id
+                    {
+                        resume.notified().await;
+                    }
+                    Some((module, config, auth))
                 } else {
                     None
                 };
-                let publication_guard = if invocation.is_none() {
-                    use std::hash::{Hash, Hasher};
-                    let mut hash = std::collections::hash_map::DefaultHasher::new();
-                    (&namespace, &reg_id).hash(&mut hash);
-                    Some(
-                        self.publication_gates
-                            [hash.finish() as usize % self.publication_gates.len()]
-                        .lock()
-                        .await,
-                    )
-                } else {
-                    None
-                };
+
+                let mut regular_ids = worker.function_ids.write().await;
+                let mut external_ids = worker.external_function_ids.write().await;
+                let mut publication_guard = request.gate.committed.lock().await;
+                if *publication_guard > request.sequence {
+                    return Ok(());
+                }
                 if worker
                     .cleanup_claimed
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -2815,21 +2911,12 @@ impl Engine {
                 if let Err(conflict) = claim {
                     // Release the write guard before awaiting the rejection send.
                     drop(publication_guard);
-                    drop(function_ids_guard);
+                    drop(external_ids);
+                    drop(regular_ids);
                     // Unlike a worker-name conflict, this costs the worker one
                     // function, not its connection: the rest of its exports are
                     // still valid, so it stays connected and serving them.
-                    self.send_msg(
-                        worker,
-                        Message::RegistrationRejected {
-                            code: FUNCTION_NAMESPACE_CONFLICT.to_string(),
-                            namespace: conflict.namespace,
-                            worker_name: None,
-                            function_id: Some(conflict.name),
-                            owner_worker_id: conflict.owner_worker_id,
-                        },
-                    )
-                    .await;
+                    self.reject_function_claim(worker, conflict).await;
                     return Ok(());
                 }
 
@@ -2870,75 +2957,22 @@ impl Engine {
                     effects: effects.clone(),
                 };
 
-                if let Some(invocation) = invocation {
-                    let Some(http_module) = self
-                        .service_registry
-                        .get_service::<HttpFunctionsWorker>("http_functions")
-                    else {
-                        tracing::error!(
-                            worker_id = %worker.id,
-                            function_id = %reg_id,
-                            "HTTP functions module not loaded"
-                        );
-                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
-                        // Nothing was registered: neither are its options.
-                        self.observers.set_options(
-                            &namespace,
-                            &reg_id,
-                            crate::observer::FunctionOptions::default(),
-                        );
-                        return Ok(());
-                    };
-
-                    let config = HttpFunctionConfig {
-                        function_path: reg_id.clone(),
-                        url: invocation.url.clone(),
-                        method: invocation.method.clone(),
-                        timeout_ms: invocation.timeout_ms,
-                        headers: invocation.headers.clone(),
-                        auth: invocation.auth.clone(),
-                        description: reg_description.clone(),
-                        request_format: req.clone(),
-                        response_format: res.clone(),
-                        metadata: reg_metadata.clone(),
-                        registered_at: Some(Timestamp::now()),
-                        updated_at: None,
-                    };
-
-                    http_module.warn_deprecated_registration(worker.id);
-
-                    if let Err(err) = fx_graph::PUBLICATION
-                        .scope(
-                            publication,
-                            http_module.register_http_function(&namespace, config),
-                        )
-                        .await
-                    {
-                        tracing::error!(
-                            worker_id = %worker.id,
-                            function_id = %reg_id,
-                            error = ?err,
-                            "Failed to register HTTP invocation function"
-                        );
-                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
-                        self.observers.set_options(
-                            &namespace,
-                            &reg_id,
-                            crate::observer::FunctionOptions::default(),
-                        );
-                        return Ok(());
-                    }
-
-                    worker.include_external_function_id(&reg_id).await;
-                    // Cleanup can take its id snapshot during HTTP validation.
-                    if worker
-                        .cleanup_claimed
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        self.fx_graphs.disconnect(&namespace, &reg_id, &worker.id);
-                    }
+                *publication_guard = request.sequence;
+                if let Some((module, config, auth)) = prepared {
+                    fx_graph::PUBLICATION.sync_scope(publication, || {
+                        module.publish_http_function(&namespace, config, auth)
+                    });
+                    regular_ids.remove(&reg_id);
+                    external_ids.insert(reg_id.clone());
                     self.record_registration(worker, &namespace, &reg_id);
                     return Ok(());
+                }
+                external_ids.remove(&reg_id);
+                if let Some(module) = self
+                    .service_registry
+                    .get_service::<HttpFunctionsWorker>("http_functions")
+                {
+                    module.http_functions().remove(&request.key);
                 }
 
                 // Must match the namespace used for the service above, and the
@@ -2958,9 +2992,7 @@ impl Engine {
                     )
                 });
 
-                if let Some(mut ids) = function_ids_guard {
-                    ids.insert(reg_id.clone());
-                }
+                regular_ids.insert(reg_id.clone());
                 self.record_registration(worker, &namespace, &reg_id);
                 // The success ack an `observe.v1` owner gets, with the
                 // function's observers (protocol.md §2.3).
@@ -4003,6 +4035,8 @@ impl Engine {
             let namespace = self.connection_namespace(worker);
             for function_id in external_functions.iter() {
                 let owner_key = (namespace.clone(), function_id.clone());
+                let request = PublicationRequest::new(&self.publication_gates, owner_key.clone());
+                let _publication = request.gate.committed.lock().await;
                 // The ownership check and the removal happen under the owner
                 // entry's lock (as `release_function_if_owner`): a racing
                 // `RegisterFunction` claim waits for it, so the new owner's
@@ -4101,12 +4135,12 @@ impl Engine {
         worker_id: Uuid,
         function_id: &str,
     ) -> Result<(), NamespaceConflict> {
-        self.claim_in(
+        self.check_or_claim_in(
             namespace,
             worker_id,
             function_id,
             InvocationKind::Regular,
-            "Function",
+            true,
         )
     }
 
@@ -4297,6 +4331,20 @@ impl Engine {
             .await;
     }
 
+    async fn reject_function_claim(&self, worker: &WorkerConnection, conflict: NamespaceConflict) {
+        self.send_msg(
+            worker,
+            Message::RegistrationRejected {
+                code: FUNCTION_NAMESPACE_CONFLICT.to_string(),
+                namespace: conflict.namespace,
+                worker_name: None,
+                function_id: Some(conflict.name),
+                owner_worker_id: conflict.owner_worker_id,
+            },
+        )
+        .await;
+    }
+
     /// HTTP-invocation variant of `claim_function`.
     fn claim_external_function(
         &self,
@@ -4304,12 +4352,12 @@ impl Engine {
         worker_id: Uuid,
         function_id: &str,
     ) -> Result<(), NamespaceConflict> {
-        self.claim_in(
+        self.check_or_claim_in(
             namespace,
             worker_id,
             function_id,
             InvocationKind::External,
-            "External function",
+            true,
         )
     }
 
@@ -4329,14 +4377,18 @@ impl Engine {
     /// stays. A worker's own registrations leave the registry before their
     /// entry does, under the entry's lock, so a key a worker released is
     /// never mistaken for one the engine hosts.
-    fn claim_in(
+    fn check_or_claim_in(
         &self,
         namespace: &str,
         worker_id: Uuid,
         function_id: &str,
         kind: InvocationKind,
-        kind_label: &str,
+        commit: bool,
     ) -> Result<(), NamespaceConflict> {
+        let kind_label = match kind {
+            InvocationKind::Regular => "Function",
+            InvocationKind::External => "External function",
+        };
         let key = (namespace.to_string(), function_id.to_string());
         match self.function_owners.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
@@ -4352,6 +4404,9 @@ impl Engine {
                         worker_id,
                         previous,
                     ));
+                }
+                if !commit {
+                    return Ok(());
                 }
                 if previous != worker_id {
                     self.fx_graphs.disconnect(namespace, function_id, &previous);
@@ -4370,7 +4425,9 @@ impl Engine {
                         worker_id,
                     ));
                 }
-                vacant.insert((worker_id, kind));
+                if commit {
+                    vacant.insert((worker_id, kind));
+                }
             }
         }
         Ok(())

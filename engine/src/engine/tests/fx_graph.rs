@@ -122,7 +122,7 @@ async fn restart_and_stale_unregister_do_not_change_the_replacement() {
         view(&engine, DEFAULT_NAMESPACE, name).unwrap().owner,
         old.id.to_string()
     );
-    engine.abort_namespace_resolution(&old);
+    engine.worker_registry.unregister_worker(&old.id);
     register(&engine, &new, name, effects(json!([]))).await;
     engine.set_worker_fx(
         &old.id,
@@ -132,33 +132,23 @@ async fn restart_and_stale_unregister_do_not_change_the_replacement() {
     );
     let unregister = Message::UnregisterFunction { id: name.into() };
     engine.router_msg(&old, &unregister).await.unwrap();
+    let after_unregister = view(&engine, DEFAULT_NAMESPACE, name).unwrap();
+    assert!(after_unregister.live);
+    assert_eq!(after_unregister.owner, new.id.to_string());
+    assert_eq!(
+        after_unregister.entry.effective_grade(),
+        EarnedGrade::Confirmed
+    );
     engine.cleanup_worker(&old).await;
     let f = view(&engine, DEFAULT_NAMESPACE, name).unwrap();
     assert!(f.live);
     assert_eq!(f.owner, new.id.to_string());
     assert_eq!(f.entry.effective_grade(), EarnedGrade::Confirmed);
     engine.router_msg(&new, &unregister).await.unwrap();
-    assert!(!view(&engine, DEFAULT_NAMESPACE, name).unwrap().live);
+    assert!(view(&engine, DEFAULT_NAMESPACE, name).is_none_or(|f| !f.live));
 }
 
-#[tokio::test]
-async fn only_a_worker_publication_counts_even_when_its_handler_is_http() {
-    ensure_default_meter();
-    let engine = Arc::new(Engine::new());
-    let (worker, _rx) = connect(&engine, DEFAULT_NAMESPACE).await;
-    let mut msg = register_function_msg("remote::http");
-    if let Message::RegisterFunction {
-        invocation,
-        effects: data,
-        ..
-    } = &mut msg
-    {
-        *invocation =
-            Some(serde_json::from_value(json!({"url":"http://127.0.0.1:1234/test"})).unwrap());
-        *data = effects(json!([{"kind":"read", "name":"remote:Table"}]));
-    }
-    engine.router_msg(&worker, &msg).await.unwrap(); // module not loaded
-    assert!(view(&engine, DEFAULT_NAMESPACE, "remote::http").is_none());
+async fn install_http(engine: &Arc<Engine>) {
     let module = HttpFunctionsWorker::create(
         engine.clone(),
         Some(
@@ -175,11 +165,142 @@ async fn only_a_worker_publication_counts_even_when_its_handler_is_http() {
     .await
     .unwrap();
     module.initialize().await.unwrap();
+}
+
+#[tokio::test]
+async fn prepared_http_cannot_outlive_cleanup_or_overwrite_a_newer_publication() {
+    ensure_default_meter();
+    for cleanup in [false, true] {
+        let mut engine = Engine::new();
+        let ns = DEFAULT_NAMESPACE;
+        let name = "remote::race";
+        let (old, _rx) = connect(&engine, ns).await;
+        let (new, _rx2) = connect(&engine, ns).await;
+        let resume = Arc::new(tokio::sync::Notify::new());
+        engine.pause_prepared_http = Some((old.id, resume.clone()));
+        let engine = Arc::new(engine);
+        install_http(&engine).await;
+        let msg: Message = serde_json::from_value(json!({"type":"registerfunction", "id":name, "private":true, "invocation":{"url":"http://127.0.0.1/old"}})).unwrap();
+        let mut first = std::pin::pin!(engine.router_msg(&old, &msg));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let key = (ns.to_string(), name.to_string());
+        let module = engine
+            .service_registry
+            .get_service::<HttpFunctionsWorker>("http_functions")
+            .unwrap();
+        if cleanup {
+            engine.cleanup_worker(&old).await;
+            resume.notify_one();
+            first.await.unwrap();
+            assert!(!engine.function_owners.contains_key(&key));
+            assert!(engine.functions.get(ns, name).is_none());
+            assert!(view(&engine, ns, name).is_none());
+        } else {
+            register(&engine, &new, name, effects(json!([]))).await;
+            let handler = engine.functions.get(ns, name).unwrap().handler;
+            // A departed successor would allow an ordinary new claim. This old
+            // request must still not reclaim its lease after preparation.
+            engine.worker_registry.unregister_worker(&new.id);
+            resume.notify_one();
+            first.await.unwrap();
+            assert!(Arc::ptr_eq(
+                &handler,
+                &engine.functions.get(ns, name).unwrap().handler
+            ));
+            assert_eq!(
+                *engine.function_owners.get(&key).unwrap(),
+                (new.id, crate::engine::InvocationKind::Regular)
+            );
+            let f = view(&engine, ns, name).unwrap();
+            assert!(f.live);
+            assert_eq!(f.owner, new.id.to_string());
+            assert_eq!(f.entry.effective_grade(), EarnedGrade::Confirmed);
+        }
+        assert!(!module.http_functions().contains_key(&key));
+        assert!(!engine.observers.options(ns, name).private);
+        assert!(old.get_external_function_ids().await.is_empty());
+        assert!(engine.publication_gates.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn only_a_worker_publication_counts_even_when_its_handler_is_http() {
+    ensure_default_meter();
+    let engine = Arc::new(Engine::new());
+    let (worker, _rx) = connect(&engine, DEFAULT_NAMESPACE).await;
+    let mut msg = register_function_msg("remote::http");
+    if let Message::RegisterFunction {
+        invocation,
+        private,
+        effects: data,
+        ..
+    } = &mut msg
+    {
+        *private = true;
+        *invocation =
+            Some(serde_json::from_value(json!({"url":"http://127.0.0.1:1234/test"})).unwrap());
+        *data = effects(json!([{"kind":"read", "name":"remote:Table"}]));
+    }
+    engine.router_msg(&worker, &msg).await.unwrap(); // module not loaded
+    assert!(view(&engine, DEFAULT_NAMESPACE, "remote::http").is_none());
+    install_http(&engine).await;
+    let key = (DEFAULT_NAMESPACE.to_string(), "remote::http".to_string());
+    let module = engine
+        .service_registry
+        .get_service::<HttpFunctionsWorker>("http_functions")
+        .unwrap();
+    let mut invalid = msg.clone();
+    if let Message::RegisterFunction {
+        invocation: Some(invocation),
+        private,
+        ..
+    } = &mut invalid
+    {
+        invocation.url = "invalid URL".into();
+        *private = false;
+    }
+    engine.router_msg(&worker, &invalid).await.unwrap();
+    assert!(view(&engine, DEFAULT_NAMESPACE, &key.1).is_none());
+    assert!(!engine.function_owners.contains_key(&key));
+    assert!(!module.http_functions().contains_key(&key));
+    assert!(engine.functions.get(DEFAULT_NAMESPACE, &key.1).is_none());
+    assert!(worker.get_external_function_ids().await.is_empty());
     engine.router_msg(&worker, &msg).await.unwrap();
     let f = view(&engine, DEFAULT_NAMESPACE, "remote::http").unwrap();
     assert!(f.live);
     assert_eq!(f.owner, worker.id.to_string());
     assert_eq!(f.entry.effects(Level::Read)[0].as_str(), "remote:Table");
+    let handler = engine
+        .functions
+        .get(DEFAULT_NAMESPACE, &key.1)
+        .unwrap()
+        .handler;
+    engine.router_msg(&worker, &invalid).await.unwrap();
+    assert!(Arc::ptr_eq(
+        &handler,
+        &engine
+            .functions
+            .get(DEFAULT_NAMESPACE, &key.1)
+            .unwrap()
+            .handler
+    ));
+    assert!(engine.observers.options(DEFAULT_NAMESPACE, &key.1).private);
+    assert_eq!(
+        module.http_functions().get(&key).unwrap().url,
+        "http://127.0.0.1:1234/test"
+    );
+    assert!(worker.has_external_function_id(&key.1).await);
+    assert_eq!(
+        engine
+            .function_owners
+            .get(&(DEFAULT_NAMESPACE.into(), "remote::http".into()))
+            .map(|owner| owner.0),
+        Some(worker.id)
+    );
+    assert!(Arc::ptr_eq(
+        &f,
+        &view(&engine, DEFAULT_NAMESPACE, "remote::http").unwrap()
+    ));
     register_hook(&engine, "plain::hosted", Value::Null);
     register(
         &engine,
@@ -197,11 +318,7 @@ async fn only_a_worker_publication_counts_even_when_its_handler_is_http() {
     );
     assert!(view(&engine, DEFAULT_NAMESPACE, "plain::hosted").is_none());
     engine.cleanup_worker(&worker).await;
-    assert!(
-        !view(&engine, DEFAULT_NAMESPACE, "remote::http")
-            .unwrap()
-            .live
-    );
+    assert!(view(&engine, DEFAULT_NAMESPACE, "remote::http").is_none_or(|f| !f.live));
 }
 
 #[tokio::test]
