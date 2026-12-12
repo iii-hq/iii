@@ -97,6 +97,10 @@ impl NamespaceGraph {
         Arc::clone(self.current.get_or_init(|| self.build_snapshot()))
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.hosted.is_empty()
+    }
+
     pub(crate) fn is_live_worker(&self, id: &FunctionId) -> bool {
         !self.hosted.contains(id) && self.nodes.get(id).is_some_and(|node| node.live)
     }
@@ -218,7 +222,7 @@ impl NamespaceGraph {
             _ => return false,
         }
         match foreign_namespace {
-            None => self.add_learned(caller, callee.clone()),
+            None => self.is_live_worker(callee) && self.add_learned(caller, callee.clone()),
             Some(value) => {
                 let Ok(foreign) = Namespace::new(value) else {
                     return false;

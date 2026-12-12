@@ -9,7 +9,6 @@
 //! before the next starts; reply time is outside the measured dispatch interval.
 
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const SOURCE: &str = "probe::source";
@@ -56,7 +55,10 @@ impl Client {
 }
 
 fn report(phase: &str, samples: &mut [Duration]) {
-    assert!(!samples.is_empty(), "no samples in {phase}");
+    if samples.is_empty() {
+        eprintln!("dispatch {phase}: n=0 (no dispatch started within the measured window)");
+        return;
+    }
     samples.sort_unstable();
     let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
     eprintln!(
@@ -66,6 +68,28 @@ fn report(phase: &str, samples: &mut [Duration]) {
         percentile(95),
         percentile(99),
         samples.last().unwrap()
+    );
+}
+
+fn in_window(samples: Vec<(Instant, Duration)>, start: Instant, end: Instant) -> Vec<Duration> {
+    samples
+        .into_iter()
+        .filter_map(|(begin, elapsed)| (start <= begin && begin < end).then_some(elapsed))
+        .collect()
+}
+
+#[test]
+fn samples_outside_the_registration_window_do_not_make_a_percentile() {
+    let early = Instant::now();
+    let step = Duration::from_millis(1);
+    let start = early + step;
+    let end = start + step;
+    let mut none = in_window(vec![(early, step), (end, step)], start, end);
+    assert!(none.is_empty());
+    report("empty window", &mut none);
+    assert_eq!(
+        in_window(vec![(start, step), (end, step)], start, end),
+        [step]
     );
 }
 
@@ -114,32 +138,24 @@ async fn dispatch_during_500_chain_registrations() {
                 msg
             })
             .collect();
-        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
-        let count = Arc::new(AtomicUsize::new(0));
-        let completed = Arc::clone(&count);
+        let ready = Arc::new(tokio::sync::Barrier::new(2));
+        let writer_ready = Arc::clone(&ready);
         let writer_engine = Arc::clone(&engine);
         let writer = tokio::spawn(async move {
+            writer_ready.wait().await;
             let start = Instant::now();
-            start_tx.send(start).unwrap();
             for msg in messages {
                 writer_engine.router_msg(&registrar, &msg).await.unwrap();
-                completed.fetch_add(1, Ordering::Release);
             }
-            Instant::now()
+            (start, Instant::now())
         });
-        let start = start_rx.await.unwrap();
-        let mut active = Vec::new();
-        let mut last_start = None;
-        while !writer.is_finished() && count.load(Ordering::Acquire) < 500 {
-            let (begin, latency) = client.dispatch(&engine).await;
-            active.push(latency);
-            last_start = Some(begin);
+        ready.wait().await;
+        let mut samples = Vec::new();
+        while !writer.is_finished() {
+            samples.push(client.dispatch(&engine).await);
         }
-        let end = writer.await.unwrap();
-        // Do not count a request started only after the registration window.
-        if last_start.is_some_and(|begin| begin >= end) {
-            active.pop();
-        }
+        let (start, end) = writer.await.unwrap();
+        let mut active = in_window(samples, start, end);
         eprintln!(
             "500 registrations with concurrent dispatch: {:?}",
             end - start

@@ -62,9 +62,10 @@ impl FxGraphs {
         };
         if change == FunctionChange::Unregistered {
             // Called under the owner CAS on worker teardown: do not read owners.
-            if let Some(mut graph) = self.namespaces.get_mut(namespace) {
+            self.namespaces.remove_if_mut(namespace, |_, graph| {
                 graph.set_hosted(&id, false);
-            }
+                graph.is_empty()
+            });
             return;
         }
         let Ok(ns) = Namespace::new(namespace) else {
@@ -100,9 +101,10 @@ impl FxGraphs {
     }
 
     pub(super) fn disconnect(&self, namespace: &str, function_id: &str, owner: &Uuid) {
-        if let Ok(id) = FunctionId::new(function_id)
-            && let Some(mut graph) = self.namespaces.get_mut(namespace)
-        {
+        let Ok(id) = FunctionId::new(function_id) else {
+            return;
+        };
+        self.namespaces.remove_if_mut(namespace, |_, graph| {
             match graph.disconnect(&id, &owner.to_string()) {
                 // A claim may be released before its first publication (HTTP validation).
                 Ok(_) | Err(GraphError::UnknownFunction(_)) => (),
@@ -110,7 +112,8 @@ impl FxGraphs {
                     tracing::warn!(%namespace, %function_id, %err, "fx: could not mark disconnect")
                 }
             }
-        }
+            graph.is_empty()
+        });
     }
 
     #[cfg(test)]
@@ -156,7 +159,10 @@ impl Engine {
         {
             return;
         }
+        let caller_ns = self.connection_namespace(worker);
         let published_worker = match &callee {
+            // Local availability is checked under the caller's write guard.
+            Some(_) if target_ns == caller_ns => true,
             Some(id) => self
                 .fx_graphs
                 .namespaces
@@ -169,7 +175,6 @@ impl Engine {
         if !published_worker {
             return;
         }
-        let caller_ns = self.connection_namespace(worker);
         let key = (caller_ns.clone(), caller_id);
         if let Some(lease) = self.function_owners.get(&key)
             && lease.0 == worker.id

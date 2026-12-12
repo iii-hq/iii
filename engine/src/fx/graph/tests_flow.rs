@@ -295,6 +295,32 @@ fn incremental_views_equal_a_full_rebuild_after_every_kind_of_change() {
 }
 
 #[test]
+fn graph_order_local_learning_and_disconnect() {
+    for learn_first in [false, true] {
+        let mut graph = graph_of("shop");
+        let caller = f("x::a");
+        let target = f("t::run");
+        graph.register(reg("x::a", "x", G::Declared)).unwrap();
+        graph
+            .register(effect(reg("t::run", "t", G::Declared), Access::Read, "t:T"))
+            .unwrap();
+        if learn_first {
+            assert!(graph.learn_owned("x", &caller, &target, None));
+        }
+        assert_eq!(graph.disconnect(&target, "t"), Ok(true));
+        assert!(!graph.learn_owned("x", &caller, &target, None));
+        assert_eq!(view(&graph, "x::a").learned.contains(&target), learn_first);
+        assert_eq!(graph.snapshot().function(&target).is_some(), learn_first);
+        let reads = names(&view(&graph, "x::a").entry, Access::Read);
+        if learn_first {
+            assert_eq!(reads, ["t:T"]);
+        } else {
+            assert!(reads.is_empty());
+        }
+    }
+}
+
+#[test]
 fn learn_owned_needs_a_live_caller_of_that_owner_and_is_idempotent() {
     let mut graph = graph_of("shop");
     graph.register(reg("x::a", "x", G::Declared)).unwrap();

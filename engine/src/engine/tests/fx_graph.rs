@@ -68,6 +68,47 @@ fn call(
 }
 
 #[tokio::test]
+async fn graph_order_namespace_teardown() {
+    use crate::function::FunctionChange;
+    ensure_default_meter();
+    let engine = Engine::new();
+    for (ns, worker_first) in [("worker-last", false), ("host-last", true)] {
+        let (worker, _rx) = connect(&engine, ns).await;
+        assert!(engine.fx_graphs.snapshot(ns).is_none());
+        register(&engine, &worker, "work::run", None).await;
+        let mark = |change| {
+            engine.fx_graphs.on_change(
+                change,
+                ns,
+                "host::run",
+                &engine.function_owners,
+                &engine.worker_registry,
+            )
+        };
+        mark(FunctionChange::Registered);
+        let before = engine.fx_graphs.snapshot(ns).unwrap();
+        if worker_first {
+            engine.cleanup_worker(&worker).await;
+            assert!(
+                engine
+                    .fx_graphs
+                    .snapshot(ns)
+                    .unwrap()
+                    .is_hosted(&id("host::run"))
+            );
+            mark(FunctionChange::Unregistered);
+        } else {
+            mark(FunctionChange::Unregistered);
+            assert!(view(&engine, ns, "work::run").unwrap().live);
+            engine.cleanup_worker(&worker).await;
+        }
+        assert!(engine.fx_graphs.snapshot(ns).is_none());
+        assert!(before.function(&id("work::run")).unwrap().live);
+        assert!(before.is_hosted(&id("host::run")));
+    }
+}
+
+#[tokio::test]
 async fn publication_distinguishes_absence_and_empty_and_applies_a_late_ceiling() {
     ensure_default_meter();
     let engine = Arc::new(Engine::new());
@@ -223,6 +264,66 @@ async fn prepared_http_cannot_outlive_cleanup_or_overwrite_a_newer_publication()
         assert!(old.get_external_function_ids().await.is_empty());
         assert!(engine.publication_gates.is_empty());
     }
+}
+
+#[tokio::test]
+async fn hosted_takeover_survives_a_prepared_http_replacement_and_cleanup() {
+    use crate::observer::events;
+    ensure_default_meter();
+    let engine = Arc::new(Engine::new());
+    install_http(&engine).await;
+    let (worker, _rx) = connect(&engine, DEFAULT_NAMESPACE).await;
+    let name = "remote::events";
+    let key = (DEFAULT_NAMESPACE.to_owned(), name.to_owned());
+    let http = engine
+        .service_registry
+        .get_service::<HttpFunctionsWorker>("http_functions")
+        .unwrap();
+    let registration: Message = serde_json::from_value(json!({"type":"registerfunction", "id":name, "invocation":{"url":"http://127.0.0.1/unused"}})).unwrap();
+    engine.router_msg(&worker, &registration).await.unwrap();
+    assert!(http.http_functions().contains_key(&key));
+    assert_eq!(
+        view(&engine, DEFAULT_NAMESPACE, name).unwrap().owner,
+        worker.id.to_string()
+    );
+
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let mut writer = (*engine).clone();
+    writer.pause_prepared_http = Some((worker.id, resume.clone()));
+    let mut replacement = std::pin::pin!(writer.router_msg(&worker, &registration));
+    assert!(futures_util::poll!(&mut replacement).is_pending());
+    events::register_event_source(&engine, name, "test source", json!({}));
+    let hosted = engine
+        .functions
+        .get(DEFAULT_NAMESPACE, name)
+        .unwrap()
+        .handler;
+    resume.notify_one();
+    replacement.await.unwrap();
+    engine.cleanup_worker(&worker).await;
+
+    assert!(Arc::ptr_eq(
+        &hosted,
+        &engine
+            .functions
+            .get(DEFAULT_NAMESPACE, name)
+            .unwrap()
+            .handler
+    ));
+    assert!(engine.observers.options(DEFAULT_NAMESPACE, name).private);
+    assert!(
+        engine
+            .fx_graphs
+            .snapshot(DEFAULT_NAMESPACE)
+            .unwrap()
+            .is_hosted(&id(name))
+    );
+    assert!(!engine.function_owners.contains_key(&key));
+    assert!(!http.http_functions().contains_key(&key));
+    assert_eq!(
+        engine.call(name, json!({})).await.unwrap_err().code,
+        crate::protocol::FORBIDDEN
+    );
 }
 
 #[tokio::test]

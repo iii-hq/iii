@@ -454,6 +454,8 @@ pub(crate) enum InvocationKind {
 struct PublicationGate {
     next: std::sync::atomic::AtomicU64,
     committed: tokio::sync::Mutex<u64>,
+    // Synchronous engine module registration shares only the non-awaiting commit.
+    mutation: std::sync::Mutex<()>,
 }
 
 type PublicationGates = DashMap<(String, String), (Arc<PublicationGate>, usize)>;
@@ -736,7 +738,22 @@ impl Engine {
     /// function in place, and it hears `registrationrejected`
     /// (`FUNCTION_NAMESPACE_CONFLICT`, naming no owner), as a worker that
     /// registers an id the engine hosts does.
-    pub(crate) fn release_to_engine(&self, namespace: &str, function_id: &str) {
+    pub(crate) fn publish_engine_source(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        publish: impl FnOnce(),
+    ) {
+        let request = PublicationRequest::new(
+            &self.publication_gates,
+            (namespace.into(), function_id.into()),
+        );
+        let _mutation = request.gate.mutation.lock().unwrap();
+        self.release_to_engine(namespace, function_id);
+        publish();
+    }
+
+    fn release_to_engine(&self, namespace: &str, function_id: &str) {
         let key = (namespace.to_string(), function_id.to_string());
         let Some((_, (owner, _))) = self.function_owners.remove_if(&key, |_, (owner, _)| {
             self.fx_graphs.disconnect(namespace, function_id, owner);
@@ -744,6 +761,12 @@ impl Engine {
         }) else {
             return;
         };
+        if let Some(module) = self
+            .service_registry
+            .get_service::<HttpFunctionsWorker>("http_functions")
+        {
+            module.http_functions().remove(&key);
+        }
         tracing::warn!(
             namespace = %namespace,
             function_id = %function_id,
@@ -2567,6 +2590,7 @@ impl Engine {
                 let mut regular_ids = worker.function_ids.write().await;
                 let mut external_ids = worker.external_function_ids.write().await;
                 let mut committed = request.gate.committed.lock().await;
+                let _mutation = request.gate.mutation.lock().unwrap();
                 if external_ids.remove(&resolved_id) {
                     // Only tear down the engine-global registration if this
                     // worker is still the recorded owner, checked and removed
@@ -2903,101 +2927,115 @@ impl Engine {
                 //
                 // It is also the gate: a rejected claim must leave every
                 // registry untouched, so nothing below this point runs.
-                let claim = if invocation.is_some() {
-                    self.claim_external_function(&namespace, worker.id, &reg_id)
-                } else {
-                    self.claim_function(&namespace, worker.id, &reg_id)
+                let claim = || {
+                    if invocation.is_some() {
+                        self.claim_external_function(&namespace, worker.id, &reg_id)
+                    } else {
+                        self.claim_function(&namespace, worker.id, &reg_id)
+                    }
                 };
-                if let Err(conflict) = claim {
-                    // Release the write guard before awaiting the rejection send.
-                    drop(publication_guard);
-                    drop(external_ids);
-                    drop(regular_ids);
-                    // Unlike a worker-name conflict, this costs the worker one
-                    // function, not its connection: the rest of its exports are
-                    // still valid, so it stays connected and serving them.
-                    self.reject_function_claim(worker, conflict).await;
-                    return Ok(());
-                }
-
                 #[cfg(test)]
                 if let Some((id, resume)) = &self.pause_after_claim
                     && *id == worker.id
                 {
+                    {
+                        let _mutation = request.gate.mutation.lock().unwrap();
+                        claim().expect("pause hook requires a successful claim");
+                    }
                     resume.notified().await;
+                    // A synchronous takeover may have revoked this provisional claim
+                    // and already notified the worker while the hook was suspended.
+                    if !self
+                        .function_owners
+                        .get(&request.key)
+                        .is_some_and(|owner| owner.0 == worker.id)
+                    {
+                        return Ok(());
+                    }
                 }
+                let result = (|| {
+                    let _mutation = request.gate.mutation.lock().unwrap();
+                    claim()?;
 
-                self.service_registry
-                    .register_service_from_function_id(&namespace, &reg_id);
+                    self.service_registry
+                        .register_service_from_function_id(&namespace, &reg_id);
 
-                // Before the function lands in the registry: the observers
-                // that registration activates must see these options.
-                self.observers.set_options(&namespace, &reg_id, options);
+                    // Before the function lands in the registry: the observers
+                    // that registration activates must see these options.
+                    self.observers.set_options(&namespace, &reg_id, options);
 
-                // Parse once for both invocation kinds. Bad effects make the
-                // function unknown, not a failed registration.
-                let effects = effects.as_ref().and_then(|value| {
-                    crate::fx::FunctionEffects::parse(value)
+                    // Parse once for both invocation kinds. Bad effects make the
+                    // function unknown, not a failed registration.
+                    let effects = effects.as_ref().and_then(|value| {
+                        crate::fx::FunctionEffects::parse(value)
                         .inspect_err(|reason| {
                             tracing::warn!(worker_id = %worker.id, function_id = %reg_id, %reason,
                                 "fx: malformed `effects`; the function registers as unknown");
                         })
                         .ok()
                         .map(Arc::new)
-                });
-                let publication = fx_graph::WorkerPublication {
-                    owner: worker.id,
-                    namespace: namespace.clone(),
-                    function_id: reg_id.clone(),
-                    kind: if invocation.is_some() {
-                        InvocationKind::External
-                    } else {
-                        InvocationKind::Regular
-                    },
-                    effects: effects.clone(),
-                };
-
-                *publication_guard = request.sequence;
-                if let Some((module, config, auth)) = prepared {
-                    fx_graph::PUBLICATION.sync_scope(publication, || {
-                        module.publish_http_function(&namespace, config, auth)
                     });
-                    regular_ids.remove(&reg_id);
-                    external_ids.insert(reg_id.clone());
-                    self.record_registration(worker, &namespace, &reg_id);
-                    return Ok(());
-                }
-                external_ids.remove(&reg_id);
-                if let Some(module) = self
-                    .service_registry
-                    .get_service::<HttpFunctionsWorker>("http_functions")
-                {
-                    module.http_functions().remove(&request.key);
-                }
-
-                // Must match the namespace used for the service above, and the
-                // one the unregister/cleanup paths resolve from the connection.
-                fx_graph::PUBLICATION.sync_scope(publication, || {
-                    self.register_function_with_effects(
-                        &namespace,
-                        RegisterFunctionRequest {
-                            function_id: reg_id.clone(),
-                            description: reg_description,
-                            request_format: req.clone(),
-                            response_format: res.clone(),
-                            metadata: reg_metadata,
+                    let publication = fx_graph::WorkerPublication {
+                        owner: worker.id,
+                        namespace: namespace.clone(),
+                        function_id: reg_id.clone(),
+                        kind: if invocation.is_some() {
+                            InvocationKind::External
+                        } else {
+                            InvocationKind::Regular
                         },
-                        Box::new(worker.clone()),
-                        effects,
-                    )
-                });
+                        effects: effects.clone(),
+                    };
 
-                regular_ids.insert(reg_id.clone());
-                self.record_registration(worker, &namespace, &reg_id);
-                // The success ack an `observe.v1` owner gets, with the
-                // function's observers (protocol.md §2.3).
-                self.observers
-                    .function_registered(self, worker, &namespace, &reg_id);
+                    *publication_guard = request.sequence;
+                    if let Some((module, config, auth)) = prepared {
+                        fx_graph::PUBLICATION.sync_scope(publication, || {
+                            module.publish_http_function(&namespace, config, auth)
+                        });
+                        regular_ids.remove(&reg_id);
+                        external_ids.insert(reg_id.clone());
+                        self.record_registration(worker, &namespace, &reg_id);
+                        return Ok(());
+                    }
+                    external_ids.remove(&reg_id);
+                    if let Some(module) = self
+                        .service_registry
+                        .get_service::<HttpFunctionsWorker>("http_functions")
+                    {
+                        module.http_functions().remove(&request.key);
+                    }
+
+                    // Must match the namespace used for the service above, and the
+                    // one the unregister/cleanup paths resolve from the connection.
+                    fx_graph::PUBLICATION.sync_scope(publication, || {
+                        self.register_function_with_effects(
+                            &namespace,
+                            RegisterFunctionRequest {
+                                function_id: reg_id.clone(),
+                                description: reg_description,
+                                request_format: req.clone(),
+                                response_format: res.clone(),
+                                metadata: reg_metadata,
+                            },
+                            Box::new(worker.clone()),
+                            effects,
+                        )
+                    });
+
+                    regular_ids.insert(reg_id.clone());
+                    self.record_registration(worker, &namespace, &reg_id);
+                    // The success ack an `observe.v1` owner gets, with the
+                    // function's observers (protocol.md §2.3).
+                    self.observers
+                        .function_registered(self, worker, &namespace, &reg_id);
+                    Ok(())
+                })();
+                drop(publication_guard);
+                drop(external_ids);
+                drop(regular_ids);
+                if let Err(conflict) = result {
+                    self.reject_function_claim(worker, conflict).await;
+                }
                 Ok(())
             }
             Message::RegisterService {
@@ -4037,6 +4075,7 @@ impl Engine {
                 let owner_key = (namespace.clone(), function_id.clone());
                 let request = PublicationRequest::new(&self.publication_gates, owner_key.clone());
                 let _publication = request.gate.committed.lock().await;
+                let _mutation = request.gate.mutation.lock().unwrap();
                 // The ownership check and the removal happen under the owner
                 // entry's lock (as `release_function_if_owner`): a racing
                 // `RegisterFunction` claim waits for it, so the new owner's
@@ -6126,7 +6165,7 @@ mod tests {
     async fn an_engine_source_registered_after_a_worker_took_its_id_is_the_engines() {
         use crate::observer::events;
         ensure_default_meter();
-        let engine = Engine::new();
+        let mut engine = Engine::new();
         let (tx, mut rx) = mpsc::channel::<Outbound>(8);
         let worker = WorkerConnection::new(tx);
         engine.worker_registry.register_worker(worker.clone());
@@ -6144,6 +6183,10 @@ mod tests {
             effects: None,
         };
         engine.router_msg(&worker, &early).await.unwrap();
+        let resume = Arc::new(tokio::sync::Notify::new());
+        engine.pause_after_claim = Some((worker.id, resume.clone()));
+        let mut pending = std::pin::pin!(engine.router_msg(&worker, &early));
+        assert!(futures_util::poll!(&mut pending).is_pending());
         let key = (
             DEFAULT_NAMESPACE.to_string(),
             events::STREAM_ON_CHANGED.to_string(),
@@ -6154,6 +6197,8 @@ mod tests {
         );
 
         events::register_stream_event_sources(&engine);
+        resume.notify_one();
+        pending.await.unwrap();
         assert!(
             !engine.function_owners.contains_key(&key),
             "the worker's lease is gone"
@@ -6178,6 +6223,13 @@ mod tests {
                 .get(DEFAULT_NAMESPACE, events::STREAM_ON_CHANGED)
                 .is_some(),
             "the engine's source survives the worker"
+        );
+        assert!(
+            engine
+                .fx_graphs
+                .snapshot(DEFAULT_NAMESPACE)
+                .unwrap()
+                .is_hosted(&iii_fx_policy::FunctionId::new(events::STREAM_ON_CHANGED).unwrap())
         );
         assert_eq!(
             engine

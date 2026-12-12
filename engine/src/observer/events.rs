@@ -143,24 +143,25 @@ pub(crate) fn payloads_built() -> usize {
 pub fn register_event_source(engine: &Engine, function_id: &str, description: &str, format: Value) {
     // The engine hosts its sources: a worker that registered the id while no
     // engine module did (iii-stream added by a config reload) loses it.
-    engine.release_to_engine(DEFAULT_NAMESPACE, function_id);
-    engine
-        .observers
-        .set_options(DEFAULT_NAMESPACE, function_id, FunctionOptions::private());
-    let refused_id = function_id.to_string();
-    engine.register_function_handler(
-        RegisterFunctionRequest {
-            function_id: function_id.to_string(),
-            description: Some(description.to_string()),
-            request_format: Some(format.clone()),
-            response_format: Some(format),
-            metadata: Some(json!({ "source": "builtin", "observe": "event" })),
-        },
-        Handler::new(move |_: Value| {
-            let refused = private_refusal(&refused_id);
-            async move { FunctionResult::Failure(refused) }
-        }),
-    );
+    engine.publish_engine_source(DEFAULT_NAMESPACE, function_id, || {
+        engine
+            .observers
+            .set_options(DEFAULT_NAMESPACE, function_id, FunctionOptions::private());
+        let refused_id = function_id.to_string();
+        engine.register_function_handler(
+            RegisterFunctionRequest {
+                function_id: function_id.to_string(),
+                description: Some(description.to_string()),
+                request_format: Some(format.clone()),
+                response_format: Some(format),
+                metadata: Some(json!({ "source": "builtin", "observe": "event" })),
+            },
+            Handler::new(move |_: Value| {
+                let refused = private_refusal(&refused_id);
+                async move { FunctionResult::Failure(refused) }
+            }),
+        );
+    });
 }
 
 /// `engine::on-functions-changed`, `engine::on-workers-changed` and
