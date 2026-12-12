@@ -59,14 +59,8 @@ impl<T> Grant<T> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum RawGrant {
-    All(AllWord),
+    Word(String),
     Names(Vec<String>),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) enum AllWord {
-    #[serde(rename = "all")]
-    All,
 }
 
 /// Turns a raw list into a validated grant: each entry parsed, no repeats.
@@ -75,7 +69,10 @@ where
     T: TryFrom<String, Error = PolicyError> + Ord + std::fmt::Display,
 {
     match raw {
-        RawGrant::All(AllWord::All) => Ok(Grant::All),
+        RawGrant::Word(word) if word == "all" => Ok(Grant::All),
+        RawGrant::Word(_) => Err(PolicyError::Malformed(
+            "a grant must be the string \"all\" or a list of names".to_owned(),
+        )),
         RawGrant::Names(names) => {
             let mut items = names
                 .into_iter()
