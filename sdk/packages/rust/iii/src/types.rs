@@ -23,6 +23,11 @@ pub type RemoteFunctionHandler =
 pub type RemoteFunctionHandlerWithMetadata =
     Arc<dyn Fn(Value, Option<Value>) -> BoxFuture<'static, Result<Value, Error>> + Send + Sync>;
 
+/// Decides from a call's input whether its payloads are recorded on the
+/// call's span: see
+/// [`RegisterFunction::trace_payloads_when`](crate::RegisterFunction::trace_payloads_when).
+pub(crate) type TracePayloads = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct RemoteFunctionData {
     pub message: RegisterFunctionMessage,

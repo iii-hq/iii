@@ -2,6 +2,7 @@
 
 pub mod mock_engine;
 pub mod proxy;
+pub mod trace_payloads;
 
 use std::sync::OnceLock;
 use std::time::Duration;
