@@ -23,7 +23,7 @@ on:
 jobs:
   check-license-headers:
     name: Check License Headers
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
 
     steps:
       - name: Checkout code

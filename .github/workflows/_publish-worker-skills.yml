@@ -21,7 +21,7 @@ on:
 jobs:
   discover:
     name: Discover workers with skills
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     outputs:
       matrix: ${{ steps.discover.outputs.matrix }}
       has_workers: ${{ steps.discover.outputs.has_workers }}
@@ -44,7 +44,7 @@ jobs:
     name: POST /w/${{ matrix.slug }}/skills
     needs: discover
     if: needs.discover.outputs.has_workers == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.discover.outputs.matrix) }}

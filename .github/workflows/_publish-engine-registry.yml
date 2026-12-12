@@ -85,7 +85,7 @@ on:
 jobs:
   publish:
     name: iii ${{ inputs.release_tag }} → registry (${{ inputs.registry_tag }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     permissions:
       contents: read
     outputs:

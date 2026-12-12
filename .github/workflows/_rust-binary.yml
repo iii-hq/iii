@@ -73,7 +73,7 @@ env:
 jobs:
   prepare-matrix:
     name: Prepare Build Matrix
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
@@ -86,7 +86,7 @@ jobs:
 
   pre-build:
     name: Pre-build
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     permissions:
       contents: write
     outputs:
@@ -230,7 +230,7 @@ jobs:
     name: Notify Result
     needs: [pre-build, build]
     if: always() && needs.pre-build.outputs.slack_ts != ''
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     steps:
       - name: Update thread message
         continue-on-error: true

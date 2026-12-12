@@ -41,7 +41,7 @@ env:
 jobs:
   publish:
     name: Publish to crates.io
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     # cargo publish authenticates to crates.io via CARGO_REGISTRY_TOKEN, not
     # git. Drop the inherited write scope so a verify-build can't reuse the
     # token (matches _npm.yml / _py.yml).

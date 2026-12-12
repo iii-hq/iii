@@ -44,7 +44,7 @@ on:
 jobs:
   publish:
     name: POST /publish (${{ inputs.worker }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     permissions:
       contents: read
     steps:

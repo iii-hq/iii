@@ -42,7 +42,7 @@ permissions:
 jobs:
   prepare:
     name: Bump & tag alpha
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       tag: ${{ steps.versions.outputs.tag }}
@@ -121,7 +121,7 @@ jobs:
     name: SDK Node (npm)
     needs: prepare
     if: ${{ !failure() && !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     permissions:
       contents: read
       id-token: write
@@ -286,7 +286,7 @@ jobs:
     name: Create alpha GitHub prerelease
     needs: prepare
     if: ${{ !failure() && !cancelled() && needs.prepare.outputs.dry_run != 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     permissions:
       contents: write
     steps:

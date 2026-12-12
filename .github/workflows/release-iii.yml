@@ -21,7 +21,7 @@ jobs:
 
   setup:
     name: Setup
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     outputs:
       tag: ${{ github.ref_name }}
       version: ${{ steps.meta.outputs.version }}
@@ -82,7 +82,7 @@ jobs:
     name: Create iii GitHub Release
     needs: [setup]
     if: needs.setup.outputs.dry_run != 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     permissions:
       contents: write
     steps:
@@ -479,7 +479,7 @@ jobs:
       - publish-builtin-workers
       - publish-worker-skills
     if: ${{ !cancelled() && !failure() && needs.setup.outputs.dry_run != 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     env:
       CHANNEL: ${{ needs.setup.outputs.is_prerelease == 'true' && 'rc' || 'main' }}
     steps:
@@ -533,7 +533,7 @@ jobs:
       - publish-builtin-workers
       - publish-worker-skills
     if: ${{ !cancelled() && !failure() && needs.setup.outputs.dry_run != 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - name: Generate token
@@ -623,7 +623,7 @@ jobs:
       - publish-builtin-workers
       - publish-worker-skills
       - publish-engine-registry
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_LINUX_RUNNER_ONCE || 'ubuntu-latest' }}
     if: always()
     steps:
       - name: Determine overall status
