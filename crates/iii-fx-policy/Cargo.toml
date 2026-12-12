@@ -1,0 +1,22 @@
+[package]
+name = "iii-fx-policy"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.90"
+license = "Elastic-2.0"
+publish = false
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure evaluator of iii fx tier policy: limits, earned grades and deterministic refusals"
+
+[lib]
+name = "iii_fx_policy"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
