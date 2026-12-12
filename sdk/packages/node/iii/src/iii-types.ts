@@ -55,6 +55,7 @@ export const FEATURE_OBSERVE_V2 = 'observe.v2'
  * (0.25, rc) is sent and announces the legacy `source.on`, deprecated.
  */
 export const FEATURE_OBSERVE_CAPTURE = 'observe.capture'
+export const FEATURE_FX_CONTEXT = 'fx.context.v1'
 export const FEATURE_LOCAL_DISPATCH_V1 = 'local-dispatch.v1'
 /**
  * Declared by the SDK only: it receives JSON messages up to 64 MiB, so the
@@ -63,6 +64,7 @@ export const FEATURE_LOCAL_DISPATCH_V1 = 'local-dispatch.v1'
 export const FEATURE_LARGE_MESSAGES_V1 = 'large-messages.v1'
 /** What this SDK declares in `engine::workers::register`. */
 export const SDK_FEATURES: readonly string[] = [
+  FEATURE_FX_CONTEXT,
   FEATURE_OBSERVE_V1,
   FEATURE_OBSERVE_V2,
   FEATURE_OBSERVE_CAPTURE,
@@ -258,6 +260,7 @@ export type ErrorBody = {
   code: string
   message: string
   stacktrace?: string
+  details?: Record<string, unknown>
 }
 
 export type RegisterFunctionFormat = {
@@ -462,6 +465,7 @@ export type CallRequest<TInput = unknown> =
 export type TriggerRequest<TInput = unknown> = CallRequest<TInput>
 
 export type InvokeFunctionMessage = {
+  fx_context?: string
   message_type: MessageType.InvokeFunction
   /**
    * This is optional for async invocations

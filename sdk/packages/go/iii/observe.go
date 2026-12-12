@@ -37,7 +37,9 @@ const (
 	FeatureLargeMessagesV1 = "large-messages.v1"
 )
 
-var sdkFeatures = []string{FeatureObserveV1, FeatureObserveV2, FeatureObserveCapture, FeatureLocalDispatchV1, FeatureLargeMessagesV1}
+const featureFXContext = "fx.context.v1"
+
+var sdkFeatures = []string{FeatureObserveV1, FeatureObserveV2, FeatureObserveCapture, FeatureLocalDispatchV1, FeatureLargeMessagesV1, featureFXContext}
 
 // Engine functions of the observer registry.
 const (

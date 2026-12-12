@@ -103,6 +103,7 @@ impl WorkerConnection {
                     code: "invocation_stopped".into(),
                     message: "Invocation stopped".into(),
                     stacktrace: None,
+                    details: None,
                 })
             };
             if self
@@ -124,11 +125,12 @@ impl WorkerConnection {
                         code: "channel_send_failed".into(),
                         message: err.to_string(),
                         stacktrace: None,
+                        details: None,
                     }),
                 },
             };
 
-            let mut invocations = self.invocations.write().await;
+            let mut invocations = self.invocations.lock();
             // A reserved permit can outlive channel closure. Serialize registration
             // with cleanup's drain, and reject it once cleanup has started.
             if self
@@ -142,16 +144,44 @@ impl WorkerConnection {
                     code: "channel_send_failed".into(),
                     message: "channel closed".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
+            let current = crate::observer::InvocationCtx::current();
+            let fx_context = match current.as_ref().and_then(|ctx| ctx.fx_delivery()) {
+                None => None,
+                Some(_) if !self.features.fx_context_v1() => {
+                    let message = format!(
+                        "Upgrade the worker hosting {function_id}: restricted deliveries require fx.context.v1"
+                    );
+                    let mut details = serde_json::Map::new();
+                    details.insert("function_id".into(), Value::String(function_id));
+                    details.insert(
+                        "required_feature".into(),
+                        Value::String(crate::protocol::FEATURE_FX_CONTEXT_V1.into()),
+                    );
+                    return FunctionResult::Failure(
+                        ErrorBody::new("FX_DENIED", message).with_details(details),
+                    );
+                }
+                Some(delivery) => match delivery.attach(self.id, &self.fx_bindings) {
+                    Ok(reference) => Some(reference),
+                    Err(error) => return FunctionResult::Failure(error),
+                },
+            };
             if let Some(id) = invocation_id {
-                invocations.insert(id);
+                let generation = crate::invocation::DELIVERY_INDEX
+                    .try_with(|index| {
+                        index.executor.get_or_init(|| self.clone());
+                        index.generation
+                    })
+                    .ok();
+                invocations.insert(id, generation);
             }
             // The caller, depth and activation of this invocation (D9): only a
             // connection that declared `observe.v1` gets the new fields. The
             // engine keeps the depth for what the connection does meanwhile
             // without saying (see `WorkerConnection::inflight_depth`).
-            let current = crate::observer::InvocationCtx::current();
             if let (Some(ctx), Some(id)) = (&current, invocation_id)
                 && ctx.observe_depth > 0
             {
@@ -167,7 +197,7 @@ impl WorkerConnection {
             };
             let data = match input {
                 Input::Value(data) => data,
-                Input::Encoded(data) => match crate::protocol::invoke_frame(
+                Input::Encoded(data) => match crate::protocol::invoke_frame_with_fx(
                     invocation_id,
                     &function_id,
                     data,
@@ -177,6 +207,7 @@ impl WorkerConnection {
                     caller.as_deref(),
                     observe_depth,
                     activation.as_ref(),
+                    fx_context,
                 ) {
                     Ok(frame) => {
                         permit.send(Outbound::Invoke {
@@ -190,6 +221,7 @@ impl WorkerConnection {
                 },
             };
             permit.send(Outbound::Protocol(Message::InvokeFunction {
+                fx_context,
                 invocation_id,
                 function_id,
                 data,

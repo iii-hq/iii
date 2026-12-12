@@ -1,0 +1,19 @@
+# FX invocation transport
+
+`fx.context.v1` is a connection capability, not a permission. A worker declares it in `engine::workers::register`; the engine advertises it in `workerregistered.features`. This change adds transport, not an operator setting for tiers.
+
+| Delivery | Wire behavior |
+| --- | --- |
+| Unrestricted, including an old SDK | No `fx_context` field. There is no new restriction on this basis. |
+| Restricted, SDK supports the capability | The engine adds an opaque `fx_context` to `invokefunction`. A nested routed call returns this field on the same connection. Each new executor receives its own reference. |
+| Restricted, SDK lacks the capability | The engine returns `FX_DENIED` before sending the invocation; the error identifies the required feature. |
+
+The worker does not select its limits. The engine binds a reference to the delivery, its actual executor connection and its resolved namespace. The child may target a different namespace. A request ID correlates a caller's response; neither it, `caller.parent`, metadata nor `traceparent` proves that a restriction applies. A `void` sender does not wait for a response, but the engine still tracks its executor until completion. A stale or foreign reference does not become an unrestricted continuation. An omitted reference on a connection with live restricted deliveries is ambiguous; it does not select one of them. Never put a reference in logs, handler arguments, tracing headers or results.
+
+Local calls do not need a new wire message. Supported SDKs keep the private context across local handler calls for the next routed hop. In Go, pass the handler's `context.Context`. Detached work must not assume the handler's delivery is still live. This stage does not implement tier evaluation on queue admission, observer firing or middleware; a restricted continuation must not enter an unsupported route as an unrestricted call.
+
+## Remote errors
+
+An `invocationresult.error` can carry a `details` JSON **object**, in addition to `code`, `message` and optional `stacktrace`. Omit `details` for a legacy error. An explicitly empty `{}` is distinct from omission. Keys and nested values are diagnostic data, not policy or caller credentials. Rust code that constructs the public `ErrorBody` or `Error::Remote` with a literal must now specify `details: None` for a legacy error; exhaustive matches may use `..` when the additional field is not needed. Unrestricted JSON frames stay compatible.
+
+[`invocation-context-cases.json`](invocation-context-cases.json) provides distinct example references for two deliveries and a legacy frame with no reference. [`error-details-cases.json`](error-details-cases.json) covers omitted, empty and nested error details. Example references are test data, not active credentials.

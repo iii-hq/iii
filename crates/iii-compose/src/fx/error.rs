@@ -163,13 +163,13 @@ impl FxError {
         }
     }
 
-    /// The error as the SDK sends it: its code and its message. The wire
-    /// error has no field for [`FxError::data`].
+    /// The existing fx error wire shape: send the code and message.
     pub fn to_remote(&self) -> iii_sdk::Error {
         iii_sdk::Error::Remote {
             code: self.code().to_string(),
             message: self.to_string(),
             stacktrace: None,
+            details: None,
         }
     }
 }

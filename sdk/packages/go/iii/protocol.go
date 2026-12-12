@@ -62,13 +62,13 @@ const (
 	MsgLocalInvocationStats MessageType = "localinvocationstats"
 )
 
-// ErrorBody is the wire representation of a remote error: a code, a message and an
-// optional stack trace. It is intentionally minimal; a [Client.Call] caller
-// receives it as an [InvocationError] (read it with errors.As).
+// ErrorBody carries a remote error and its optional stack trace and details.
+// A [Client.Call] caller receives it as an [InvocationError] (read it with errors.As).
 type ErrorBody struct {
-	Code       string  `json:"code"`
-	Message    string  `json:"message"`
-	Stacktrace *string `json:"stacktrace,omitempty"`
+	Code       string                      `json:"code"`
+	Message    string                      `json:"message"`
+	Stacktrace *string                     `json:"stacktrace,omitempty"`
+	Details    *map[string]json.RawMessage `json:"details,omitempty"`
 }
 
 func (e *ErrorBody) Error() string {
@@ -199,6 +199,7 @@ type UnregisterFunctionMessage struct {
 // backward compatible. Distinct from RegisterFunction's registration-level Metadata:
 // this one is scoped to a single call.
 type InvokeFunctionMessage struct {
+	FXContext    *string         `json:"fx_context,omitempty"`
 	InvocationID *uuid.UUID      `json:"invocation_id,omitempty"`
 	FunctionID   string          `json:"function_id"`
 	Data         json.RawMessage `json:"data"`

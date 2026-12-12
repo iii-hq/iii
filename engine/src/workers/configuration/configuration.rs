@@ -317,6 +317,7 @@ fn store_error_to_failure(err: StoreError) -> ErrorBody {
         message: err.to_string(),
         code: code.to_string(),
         stacktrace: None,
+        details: None,
     }
 }
 
@@ -513,6 +514,7 @@ impl ConfigurationWorker {
                         ),
                         code: "EXPAND_FAILED".to_string(),
                         stacktrace: None,
+                        details: None,
                     });
                 }
                 if !entry.schema.is_null()
@@ -527,6 +529,7 @@ impl ConfigurationWorker {
                         message: format!("schema validation failed: {}", errs.join("; ")),
                         code: "SCHEMA_INVALID".to_string(),
                         stacktrace: None,
+                        details: None,
                     });
                 }
                 FunctionResult::Success(ConfigurationGetResult {
@@ -538,6 +541,7 @@ impl ConfigurationWorker {
                 message: format!("configuration '{}' not found", input.id),
                 code: "NOT_FOUND".to_string(),
                 stacktrace: None,
+                details: None,
             }),
         }
     }
@@ -568,6 +572,7 @@ impl ConfigurationWorker {
                 message: format!("configuration '{}' not found", input.id),
                 code: "NOT_FOUND".to_string(),
                 stacktrace: None,
+                details: None,
             }),
         }
     }

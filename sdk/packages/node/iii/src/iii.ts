@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createRequire } from 'node:module'
 import * as os from 'node:os'
 import { context, trace } from '@opentelemetry/api'
@@ -77,6 +78,7 @@ import {
   type CallerWire,
   type CallRequest,
   type ErrorBody,
+  FEATURE_FX_CONTEXT,
   FEATURE_OBSERVE_CAPTURE,
   FEATURE_OBSERVE_V1,
   FEATURE_OBSERVE_V2,
@@ -332,6 +334,10 @@ const OBSERVE_FAMILY: ReadonlySet<MessageType> = new Set([
   MessageType.InvocationsObserved,
   MessageType.LocalInvocationStats,
 ])
+
+const fxStorage = new AsyncLocalStorage<
+  { socket: WebSocket | undefined; reference: string; active: boolean } | undefined
+>()
 
 const UNSUPPORTED_REASON = {
   code: 'UNSUPPORTED',
@@ -1643,6 +1649,7 @@ class Sdk implements IIIClient {
    */
   // biome-ignore lint/suspicious/noExplicitAny: TOutput defaults to any so untyped calls type-check (the engine cannot express the return type statically)
   call = async <TInput = unknown, TOutput = any>(request: CallRequest<TInput>): Promise<TOutput> => {
+    this.#fxReference()
     // A queued job can run after its pipes expired, and a retry cannot read a stream again (R9).
     if (request.action?.type === 'enqueue' && containsStreams(request.payload)) {
       throw streamNotAllowed(request.function_id ?? request.observer?.target ?? '')
@@ -1724,6 +1731,21 @@ class Sdk implements IIIClient {
     return { caller: callerFor(cur), observe_depth: cur.observe_depth }
   }
 
+  #fxReference(): string | undefined {
+    const fx = fxStorage.getStore()
+    if (!fx) return undefined
+    if (
+      !fx.active ||
+      fx.socket !== this.ws ||
+      !this.isOpen() ||
+      !this.registeredOnConnection ||
+      !this.engineFeatures.has(FEATURE_FX_CONTEXT)
+    ) {
+      throw new Error('Restricted invocation context is unavailable on this connection')
+    }
+    return fx.reference
+  }
+
   /** The routed path: an `InvokeFunction` through the engine. */
   private invokeRemote<TOutput>(
     request: { function_id: string; payload: unknown; action?: CallActionType; timeoutMs?: number; metadata?: unknown },
@@ -1734,6 +1756,7 @@ class Sdk implements IIIClient {
     if (this.fatalError) return Promise.reject(this.fatalError)
     const { function_id, payload, action, timeoutMs, metadata } = request
     const effectiveTimeout = timeoutMs ?? this.invocationTimeoutMs
+    const fx_context = this.#fxReference()
     const observeFields = this.outgoingObserveFields()
 
     // Void is fire-and-forget, no invocation_id, no response
@@ -1743,6 +1766,7 @@ class Sdk implements IIIClient {
       this.sendMessage(
         MessageType.InvokeFunction,
         buildInvokeFunction({
+          fx_context,
           function_id,
           data: payload,
           traceparent,
@@ -1788,6 +1812,7 @@ class Sdk implements IIIClient {
       this.sendMessage(
         MessageType.InvokeFunction,
         buildInvokeFunction({
+          fx_context,
           invocation_id,
           function_id,
           data: payload,
@@ -2650,6 +2675,7 @@ class Sdk implements IIIClient {
         message: error.message,
         function_id,
         stacktrace: error.stacktrace,
+        details: error.details,
       })
     }
     // JSON.stringify(undefined) returns undefined (not "undefined"), which
@@ -2681,6 +2707,7 @@ class Sdk implements IIIClient {
     traceparent?: string,
     baggage?: string,
     observeFields: { caller?: CallerWire; observe_depth?: number; activation?: ActivationWire } = {},
+    reference?: string,
   ): Promise<unknown> {
     const fn = this.functions.get(function_id)
     const getResponseTraceparent = () => injectTraceparent() ?? traceparent
@@ -2749,7 +2776,15 @@ class Sdk implements IIIClient {
       // An observer activation (an HTTP route target) keeps an untouched OutputStream open for a non-null result.
       const guard = { activation: observeFields.activation !== undefined }
       const resolvedInput = this.inbound(input, scope, isObservedEnvelope(input, observeFields.activation))
-      const run = () => runInContext(ctx, () => handler(resolvedInput, metadata, traceparent, baggage, settle))
+      const fx = reference === undefined ? undefined : { socket: this.ws, reference, active: true }
+      const run = () =>
+        fxStorage.run(fx, async () => {
+          try {
+            return await runInContext(ctx, () => handler(resolvedInput, metadata, traceparent, baggage, settle))
+          } finally {
+            if (fx) fx.active = false
+          }
+        })
 
       // Fire-and-forget (`void`, no invocation id): never answered. Activations
       // carry an id and are answered like any call.
@@ -2969,13 +3004,32 @@ class Sdk implements IIIClient {
       const { invocation_id, result, error } = message as InvocationResultMessage
       this.onInvocationResult(invocation_id, result, error)
     } else if (msgType === MessageType.InvokeFunction) {
-      const { invocation_id, function_id, data, metadata, traceparent, baggage, caller, observe_depth, activation } =
-        decodeInvokeFunction(message)
-      this.onInvokeFunction(invocation_id, function_id, data, metadata, traceparent, baggage, {
+      const {
+        invocation_id,
+        function_id,
+        data,
+        metadata,
+        traceparent,
+        baggage,
         caller,
         observe_depth,
         activation,
-      })
+        fx_context,
+      } = decodeInvokeFunction(message)
+      this.onInvokeFunction(
+        invocation_id,
+        function_id,
+        data,
+        metadata,
+        traceparent,
+        baggage,
+        {
+          caller,
+          observe_depth,
+          activation,
+        },
+        fx_context,
+      )
     } else if (msgType === MessageType.FunctionRegistered) {
       const msg = decodeFunctionRegistered(message)
       this.noteLegacyViews(msg.observers)

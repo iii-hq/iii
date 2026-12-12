@@ -1,0 +1,188 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+use super::*;
+use crate::{
+    fx::context::FxPath, protocol::FEATURE_FX_CONTEXT_V1,
+    workers::worker::worker_socket::WorkerSocketUpgrade,
+};
+use axum::{
+    extract::ConnectInfo,
+    http::{HeaderMap, Uri},
+    routing::get,
+};
+use iii_sdk::{CallRequest, InitOptions, RegisterFunction, WorkerIdentityMode};
+use std::{net::SocketAddr, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, oneshot, watch},
+    time::timeout,
+};
+
+#[tokio::test]
+async fn restricted_sdk_child_round_trip() {
+    const HOST: &str = "interop::host";
+    const LEAF: &str = "interop::leaf";
+    const WAIT: Duration = Duration::from_secs(10);
+    ensure_default_meter();
+    let engine = Arc::new(Engine::new());
+    crate::workers::engine_fn::EngineFunctionsWorker::new(engine.clone())
+        .register_functions(engine.clone());
+    let (caller, _rx) = connect(&engine, DEFAULT_NAMESPACE).await;
+    let (leaf, mut incoming) = connect(&engine, DEFAULT_NAMESPACE).await;
+    leaf.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    register(&engine, &leaf, LEAF, None).await;
+    let ready = Arc::new(Notify::new());
+    let published = ready.clone();
+    engine
+        .functions
+        .set_change_listener(Arc::new(move |_, _, name| {
+            if name == HOST {
+                published.notify_one();
+            }
+        }));
+
+    // Only the HTTP mount is test-specific. The upgraded socket uses the engine's
+    // normal reader, feature negotiation, invocation router and writer.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let (stop, shutdown) = watch::channel(false);
+    let (done, closed) = oneshot::channel();
+    let server_engine = engine.clone();
+    let app = axum::Router::new().route(
+        "/",
+        get(
+            move |ws: WorkerSocketUpgrade,
+                  uri: Uri,
+                  headers: HeaderMap,
+                  ConnectInfo(peer): ConnectInfo<SocketAddr>| {
+                let engine = server_engine.clone();
+                let shutdown = shutdown.clone();
+                async move {
+                    ws.max_message_size(crate::workers::worker::MAX_JSON_MESSAGE_BYTES)
+                        .on_upgrade(move |socket| async move {
+                            engine
+                                .handle_worker(
+                                    socket,
+                                    peer,
+                                    uri,
+                                    headers,
+                                    Default::default(),
+                                    shutdown,
+                                )
+                                .await
+                                .unwrap();
+                        })
+                }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = closed.await;
+        })
+        .await
+        .unwrap();
+    });
+    let sdk = iii_sdk::register_worker(
+        &url,
+        InitOptions {
+            identity: WorkerIdentityMode::Explicit,
+            otel: Some(iii_helpers::observability::OtelConfig {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    sdk.wait_until_registered(WAIT).await.unwrap();
+    let _function = sdk.register_function(
+        HOST,
+        RegisterFunction::new_async(|_: Value| async {
+            match iii_sdk::current_client()?
+                .call(CallRequest::new(LEAF, json!({})))
+                .await
+            {
+                Err(iii_sdk::Error::Remote {
+                    code,
+                    details: Some(details),
+                    ..
+                }) => Ok(json!({"code":code,"details":details})),
+                _ => Err(iii_sdk::Error::Handler(
+                    "expected structured remote error".into(),
+                )),
+            }
+        }),
+    );
+    timeout(WAIT, ready.notified())
+        .await
+        .expect("SDK function publication");
+    let owner = engine
+        .function_owners
+        .get(&(DEFAULT_NAMESPACE.into(), HOST.into()))
+        .unwrap()
+        .0;
+    let host = engine.worker_registry.get_worker(&owner).unwrap();
+    let scope = serde_json::from_value(json!({"origin":{"worker":"interop"},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"}}]})).unwrap();
+    let path = FxPath::try_from(vec![scope]).unwrap();
+    let details = json!({"scope":{"tiers":["reader"]}});
+    let invoke = engine.remember_invocation(
+        &caller,
+        None,
+        HOST,
+        Some(DEFAULT_NAMESPACE),
+        json!({}),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(path.clone()),
+    );
+    let respond = async {
+        let Message::InvokeFunction {
+            function_id,
+            invocation_id: Some(id),
+            fx_context: Some(reference),
+            ..
+        } = next_protocol_frame(&mut incoming).await
+        else {
+            panic!("expected restricted child delivery")
+        };
+        assert_eq!(function_id, LEAF);
+        assert!(
+            leaf.fx_bindings
+                .resolve(Some(reference), DEFAULT_NAMESPACE)
+                .unwrap()
+                == Some(path)
+        );
+        // The parent lease is still live, yet cannot resolve the child's reference.
+        assert!(
+            host.fx_bindings
+                .resolve(Some(reference), DEFAULT_NAMESPACE)
+                .is_err()
+        );
+        let reply = serde_json::from_value(json!({"type":"invocationresult","function_id":LEAF,"invocation_id":id,"error":{"code":"LEAF_ERROR","message":"test refusal","details":details}})).unwrap();
+        engine.router_msg(&leaf, &reply).await.unwrap();
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(invoke, respond) })
+        .await
+        .expect("SDK round trip");
+    assert_eq!(
+        result.unwrap().unwrap(),
+        Some(json!({"code":"LEAF_ERROR","details":details}))
+    );
+    timeout(WAIT, sdk.shutdown_async())
+        .await
+        .expect("SDK shutdown");
+    stop.send_replace(true);
+    done.send(()).unwrap();
+    timeout(WAIT, server).await.unwrap().unwrap();
+}

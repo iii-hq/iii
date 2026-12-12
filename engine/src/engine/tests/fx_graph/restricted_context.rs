@@ -1,0 +1,334 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+use super::*;
+use crate::fx::context::{FxPath, FxReference};
+use crate::protocol::FEATURE_FX_CONTEXT_V1;
+use uuid::Uuid;
+
+fn path(name: &str) -> FxPath {
+    let scope = serde_json::from_value(json!({"origin":{"worker":name},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"}}]})).unwrap();
+    FxPath::try_from(vec![scope]).unwrap()
+}
+
+async fn frame(rx: &mut mpsc::Receiver<Outbound>) -> (Uuid, FxReference) {
+    match next_protocol_frame(rx).await {
+        Message::InvokeFunction {
+            invocation_id: Some(id),
+            fx_context: Some(reference),
+            ..
+        } => (id, reference),
+        _ => panic!("expected a restricted delivery"),
+    }
+}
+
+async fn answer(engine: &Engine, worker: &WorkerConnection, id: Uuid, name: &str) {
+    let reply = serde_json::from_value(
+        json!({"type":"invocationresult","invocation_id":id,"function_id":name,"result":true}),
+    )
+    .unwrap();
+    engine.router_msg(worker, &reply).await.unwrap();
+}
+
+#[tokio::test]
+async fn restricted_deliveries_follow_the_live_executor_not_the_request_id() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let ns = "shop";
+    let (client, _) = connect(&engine, ns).await;
+    let (host, mut at_host) = connect(&engine, ns).await;
+    let (leaf, mut at_leaf) = connect(&engine, "stock").await;
+    host.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    leaf.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    register(&engine, &host, "shop::get", None).await;
+    register(&engine, &leaf, "stock::get", None).await;
+    let request = Uuid::new_v4();
+    let mut roots = Vec::new();
+    // Direct internal entry is where PR 4 supplies the computed restriction. From this
+    // point on, use the real dispatch machinery and normal returned worker frames.
+    for label in ["alpha", "beta"] {
+        let root = engine.remember_invocation(
+            &client,
+            Some(request),
+            "shop::get",
+            Some(ns),
+            json!({}),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(path(label)),
+        );
+        let mut root = Box::pin(root);
+        assert!(futures::poll!(&mut root).is_pending());
+        let (id, reference) = frame(&mut at_host).await;
+        assert_ne!(id, request);
+        roots.push((root, id, reference, label));
+    }
+    assert_ne!(roots[0].1, roots[1].1);
+    assert_ne!(roots[0].2, roots[1].2);
+    for (root, id, reference, label) in roots.into_iter().rev() {
+        answer(&engine, &client, id, "shop::get").await;
+        assert!(client.invocations.read().await.contains(&id));
+        assert!(engine.invocations.is_pending(&id, "shop::get"));
+        assert_eq!(
+            host.fx_bindings.resolve(Some(reference), ns).unwrap(),
+            Some(path(label))
+        );
+        let mut child = call("stock::get", Some("stock"), None);
+        let Message::InvokeFunction {
+            fx_context, action, ..
+        } = &mut child
+        else {
+            unreachable!()
+        };
+        *fx_context = Some(reference);
+        // Void is fire-and-forget only for the sender, not the engine/executor pair.
+        *action = Some(crate::protocol::CallAction::Void);
+        engine.router_msg(&host, &child).await.unwrap();
+        let (child_id, child_ref) = frame(&mut at_leaf).await;
+        assert_ne!(reference, child_ref);
+        assert_eq!(
+            leaf.fx_bindings.resolve(Some(child_ref), "stock").unwrap(),
+            Some(path(label))
+        );
+        assert!(host.fx_bindings.resolve(Some(child_ref), ns).is_err());
+        answer(&engine, &leaf, child_id, "stock::get").await;
+        assert!(leaf.fx_bindings.resolve(Some(child_ref), "stock").is_err());
+        assert!(at_host.try_recv().is_err());
+        answer(&engine, &host, id, "shop::get").await;
+        assert!(host.fx_bindings.resolve(Some(reference), ns).is_err());
+        assert_eq!(root.await.unwrap().unwrap(), Some(json!(true)));
+    }
+}
+
+#[tokio::test]
+async fn an_old_executor_is_refused_before_restricted_delivery() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (caller, _) = connect(&engine, "shop").await;
+    let (old, mut rx) = connect(&engine, "shop").await;
+    register(&engine, &old, "old::get", None).await;
+    let err = engine
+        .remember_invocation(
+            &caller,
+            None,
+            "old::get",
+            Some("shop"),
+            json!(null),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(path("alpha")),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, "FX_DENIED");
+    assert_eq!(
+        err.details.unwrap()["required_feature"],
+        FEATURE_FX_CONTEXT_V1
+    );
+    assert!(rx.try_recv().is_err());
+    assert!(old.fx_bindings.unused());
+}
+
+#[tokio::test]
+async fn dropping_a_pending_handler_revokes_only_its_lease() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (caller, _) = connect(&engine, "ns").await;
+    let (host, mut rx) = connect(&engine, "ns").await;
+    host.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    register(&engine, &host, "host::run", None).await;
+    let mut root = Box::pin(engine.remember_invocation(
+        &caller,
+        None,
+        "host::run",
+        Some("ns"),
+        json!(null),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(path("alpha")),
+    ));
+    assert!(futures::poll!(&mut root).is_pending());
+    let (id, reference) = frame(&mut rx).await;
+    assert!(host.fx_bindings.resolve(Some(reference), "ns").is_ok());
+    drop(root);
+    assert_eq!(host.invocation_count().await, 0);
+    assert_eq!(caller.invocation_count().await, 0);
+    assert!(!engine.invocations.is_pending(&id, "host::run"));
+    assert!(host.fx_bindings.resolve(Some(reference), "ns").is_err());
+}
+
+#[tokio::test]
+async fn disconnect_and_failed_send_preserve_the_sibling_delivery() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (first, _) = connect(&engine, "shop").await;
+    let (second, _) = connect(&engine, "shop").await;
+    let (host, mut rx) = connect(&engine, "shop").await;
+    host.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    register(&engine, &host, "shop::get", None).await;
+    let request = Uuid::new_v4();
+    let start = |caller, label| {
+        Box::pin(engine.remember_invocation(
+            caller,
+            Some(request),
+            "shop::get",
+            Some("shop"),
+            Value::Null,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(path(label)),
+        ))
+    };
+    let mut left = start(&first, "alpha");
+    let mut right = start(&second, "beta");
+    assert!(futures::poll!(&mut left).is_pending());
+    let (_, a) = frame(&mut rx).await;
+    assert!(futures::poll!(&mut right).is_pending());
+    let (id, b) = frame(&mut rx).await;
+    engine.cleanup_worker(&first).await;
+    assert!(host.fx_bindings.resolve(Some(a), "shop").is_err());
+    assert!(left.await.unwrap().is_err());
+    rx.close();
+    assert_eq!(
+        start(&second, "gamma").await.unwrap().unwrap_err().code,
+        "channel_send_failed"
+    );
+    assert_eq!(
+        host.fx_bindings.resolve(Some(b), "shop").unwrap(),
+        Some(path("beta"))
+    );
+    answer(&engine, &host, id, "shop::get").await;
+    assert_eq!(right.await.unwrap().unwrap(), Some(json!(true)));
+}
+
+#[tokio::test]
+async fn mixed_calls_and_late_cleanup_preserve_the_next_generation() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (caller, _) = connect(&engine, "shop").await;
+    let (host, mut rx) = connect(&engine, "shop").await;
+    host.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    register(&engine, &host, "shop::get", None).await;
+    let request = Uuid::new_v4();
+    let start = |fx| {
+        Box::pin(engine.remember_invocation(
+            &caller,
+            Some(request),
+            "shop::get",
+            Some("shop"),
+            Value::Null,
+            None,
+            None,
+            None,
+            None,
+            None,
+            fx,
+        ))
+    };
+    let mut legacy = start(None);
+    assert!(futures::poll!(&mut legacy).is_pending());
+    assert!(
+        matches!(next_protocol_frame(&mut rx).await, Message::InvokeFunction { invocation_id: Some(id), fx_context: None, .. } if id == request)
+    );
+    assert_eq!(
+        start(None).await.unwrap().unwrap_err().code,
+        "invocation_id_in_use"
+    );
+    let mut limited = start(Some(path("alpha")));
+    assert!(futures::poll!(&mut limited).is_pending());
+    let (delivery, _) = frame(&mut rx).await;
+    answer(&engine, &host, delivery, "shop::get").await;
+    assert!(limited.await.unwrap().is_ok());
+    assert!(caller.invocations.read().await.contains(&request));
+    answer(&engine, &host, request, "shop::get").await;
+    let mut replacement = start(None);
+    assert!(futures::poll!(&mut replacement).is_pending());
+    assert!(legacy.await.unwrap().is_ok());
+    assert!(caller.invocations.read().await.contains(&request));
+    assert!(host.invocations.read().await.contains(&request));
+    engine.cleanup_worker(&caller).await;
+    assert_eq!(
+        replacement.await.unwrap().unwrap_err().code,
+        "invocation_stopped"
+    );
+    assert_eq!(host.invocation_count().await, 0);
+}
+
+#[tokio::test]
+async fn only_external_callbacks_refuse_restricted_delivery() {
+    use crate::engine::{
+        Handler, InvocationKind,
+        fx_graph::{PUBLICATION, WorkerPublication},
+    };
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (caller, _) = connect(&engine, "shop").await;
+    let publish = |name| {
+        engine.register_function_handler_ns(
+            "shop",
+            make_request(name),
+            Handler::new(|_| async { FunctionResult::Success(Some(json!(true))) }),
+        )
+    };
+    PUBLICATION.sync_scope(
+        WorkerPublication {
+            namespace: "shop".into(),
+            function_id: "ext::get".into(),
+            owner: caller.id,
+            kind: InvocationKind::External,
+            effects: None,
+        },
+        || publish("ext::get"),
+    );
+    publish("local::get");
+    let call = |name, fx| {
+        engine.remember_invocation(
+            &caller,
+            None,
+            name,
+            Some("shop"),
+            Value::Null,
+            None,
+            None,
+            None,
+            None,
+            None,
+            fx,
+        )
+    };
+    assert_eq!(
+        call("ext::get", Some(path("alpha")))
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FX_DENIED"
+    );
+    assert_eq!(
+        call("ext::get", None).await.unwrap().unwrap(),
+        Some(json!(true))
+    );
+    assert_eq!(
+        call("local::get", Some(path("alpha")))
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(json!(true))
+    );
+}

@@ -1413,6 +1413,7 @@ mod tests {
             code: code.into(),
             message: "m".into(),
             stacktrace: None,
+            details: None,
         };
         assert!(is_hosted("configuration::get", Ok(json!({"worker_name": "engine"}))).expect("ok"));
         assert!(!is_hosted("billing::pay", Err(remote("NOT_FOUND"))).expect("ok"));

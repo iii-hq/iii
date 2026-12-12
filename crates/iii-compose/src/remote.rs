@@ -688,6 +688,7 @@ async fn dispatch(
                 daemon.daemon_namespace
             ),
             stacktrace: None,
+            details: None,
         });
     }
 
@@ -1265,6 +1266,7 @@ async fn admit_mutation(
             code: "OPERATION_ID_ALREADY_EXISTS".to_string(),
             message: format!("compose operation '{operation_id}' already exists"),
             stacktrace: None,
+            details: None,
         })?;
     operation.emit(None, "accepted", detail).await;
     let accepted = OperationAcceptedOutcome {
@@ -1588,6 +1590,7 @@ fn drawn_answer(
                     code: code.to_string(),
                     message,
                     stacktrace: None,
+                    details: None,
                 }),
             )
         }
@@ -1677,6 +1680,7 @@ async fn finish_build(
                         code,
                         message: detail,
                         stacktrace: None,
+                        details: None,
                     }),
                 );
             }
@@ -2418,6 +2422,7 @@ fn compose_error(error: &ComposeError) -> Error {
         code: error.code().to_string(),
         message: error.to_string(),
         stacktrace: None,
+        details: None,
     }
 }
 
@@ -2427,6 +2432,7 @@ fn read_timeout(_: tokio::time::error::Elapsed) -> Error {
         code: "TIMEOUT".to_string(),
         message: Error::Timeout.to_string(),
         stacktrace: None,
+        details: None,
     }
 }
 
@@ -3483,6 +3489,7 @@ mod tests {
                 code: "OPERATION_CANCELLED".to_string(),
                 message: "a message that must never be reported".to_string(),
                 stacktrace: None,
+                details: None,
             }),
             elapsed,
         );

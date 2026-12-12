@@ -893,6 +893,17 @@ const maxLocalDepth = 64
 // still counted and delivered. A handler that can block for long should honor its ctx
 // (cancelled on Close), or opt out with [RegisterFunctionOptions].LocalDispatch.
 func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, error) {
+	if inv := invocationFrom(ctx); inv != nil && inv.fx != nil {
+		c.mu.Lock()
+		valid := inv.fx.owner == c && inv.fx.epoch == c.epoch && c.registeredOnConnection && c.engineFeatures[featureFXContext]
+		c.mu.Unlock()
+		if !valid {
+			return nil, errFXConnection
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	// JSON null metadata is no metadata, local or routed (decision 54).
 	req.Metadata = presentMetadata(req.Metadata)
 	// Streams: refused in an enqueued call, sent once, never in metadata. Checked the
@@ -1016,6 +1027,11 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 		send = func(frame []byte) bool { return c.sendOnEpoch(epoch, frame) }
 	}
 
+	var fx *string
+	if inv := invocationFrom(ctx); inv != nil && inv.fx != nil {
+		fx = &inv.fx.ref
+		send = func(frame []byte) bool { return inv.fx.owner == c && c.sendOnEpoch(inv.fx.epoch, frame) }
+	}
 	// Void: fire-and-forget, no invocation_id, no pending entry, return immediately.
 	if req.Action != nil && req.Action.Type == "void" {
 		frame, err := prepareJSON(&InvokeFunctionMessage{
@@ -1029,6 +1045,7 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 			Caller:       caller,
 			ObserveDepth: depth,
 			Activation:   activation,
+			FXContext:    fx,
 		})
 		if err != nil {
 			return nil, err
@@ -1065,6 +1082,7 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 		Caller:       caller,
 		ObserveDepth: depth,
 		Activation:   activation,
+		FXContext:    fx,
 	})
 	if err != nil {
 		c.clearPending(id)
@@ -1820,10 +1838,15 @@ func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunc
 	c.mu.Lock()
 	fn, ok := c.functions[msg.FunctionID]
 	runsHooks := msg.InvocationID != nil && c.epoch == epoch && c.registeredOnConnection && c.engineFeatures[FeatureObserveV2]
+	fxNegotiated := c.epoch == epoch && c.registeredOnConnection && c.engineFeatures[featureFXContext]
 	c.mu.Unlock()
 
 	tc := traceContext{traceparent: msg.Traceparent, baggage: msg.Baggage}
 
+	if msg.FXContext != nil && !fxNegotiated {
+		c.replyInvocation(epoch, msg, nil, &ErrorBody{Code: "invalid_fx_context", Message: errFXConnection.Error()}, tc, routedAnswer{})
+		return
+	}
 	if !ok {
 		c.replyInvocation(epoch, msg, nil, &ErrorBody{
 			Code:    "function_not_found",
@@ -1854,6 +1877,9 @@ func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunc
 		metadata:     metadata,
 		trace:        tc,
 		client:       c,
+	}
+	if msg.FXContext != nil {
+		inv.fx = &fxContinuation{owner: c, epoch: epoch, ref: *msg.FXContext}
 	}
 	if msg.InvocationID != nil {
 		inv.invocationID = msg.InvocationID.String()
@@ -1968,7 +1994,7 @@ func callHandler(ctx context.Context, h Handler, data json.RawMessage) (result a
 func errorBodyFromHandlerError(err error) *ErrorBody {
 	var ie *InvocationError
 	if errors.As(err, &ie) {
-		body := &ErrorBody{Code: ie.Code, Message: ie.Message}
+		body := &ErrorBody{Code: ie.Code, Message: ie.Message, Details: ie.Details}
 		if ie.Stacktrace != "" {
 			s := ie.Stacktrace
 			body.Stacktrace = &s

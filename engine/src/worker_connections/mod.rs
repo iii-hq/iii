@@ -307,6 +307,7 @@ struct DeclaredFeatures {
     observe_capture: bool,
     local_dispatch_v1: bool,
     large_messages_v1: bool,
+    fx_context_v1: bool,
 }
 
 impl WorkerFeatures {
@@ -337,6 +338,7 @@ impl WorkerFeatures {
             observe_capture: has(FEATURE_OBSERVE_CAPTURE),
             local_dispatch_v1: has(FEATURE_LOCAL_DISPATCH_V1),
             large_messages_v1: has(FEATURE_LARGE_MESSAGES_V1),
+            fx_context_v1: has(crate::protocol::FEATURE_FX_CONTEXT_V1),
             list,
         };
         self.declared.set(declared).is_ok()
@@ -363,6 +365,10 @@ impl WorkerFeatures {
         self.declared.get().is_some_and(|d| d.observe_capture)
     }
 
+    pub(crate) fn fx_context_v1(&self) -> bool {
+        self.declared.get().is_some_and(|f| f.fx_context_v1)
+    }
+
     pub fn local_dispatch_v1(&self) -> bool {
         self.declared.get().is_some_and(|d| d.local_dispatch_v1)
     }
@@ -381,13 +387,29 @@ impl WorkerFeatures {
     }
 }
 
+/// Connection-local delivery IDs. A generation distinguishes a replacement
+/// from the call whose completion or teardown is still unwinding.
+#[derive(Default)]
+pub struct InvocationIndex(std::sync::Mutex<std::collections::HashMap<Uuid, Option<u64>>>);
+impl InvocationIndex {
+    pub(crate) fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<Uuid, Option<u64>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Snapshot for diagnostics; no synchronous lock escapes the call.
+    pub async fn read(&self) -> HashSet<Uuid> {
+        self.lock().keys().copied().collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct WorkerConnection {
     pub id: Uuid,
     pub channel: mpsc::Sender<Outbound>,
     pub function_ids: Arc<RwLock<HashSet<String>>>,
     pub external_function_ids: Arc<RwLock<HashSet<String>>>,
-    pub invocations: Arc<RwLock<HashSet<Uuid>>>,
+    pub invocations: Arc<InvocationIndex>,
     pub runtime: Option<String>,
     pub version: Option<String>,
     pub connected_at: Timestamp,
@@ -446,6 +468,7 @@ pub struct WorkerConnection {
     pub reattach_token: Uuid,
     /// Protocol features declared on `engine::workers::register`.
     pub features: Arc<WorkerFeatures>,
+    pub(crate) fx_bindings: crate::fx::context::FxBindings,
     /// The removed message types (`REMOVED_MESSAGES` in the engine) this
     /// connection was warned about, one bit each.
     pub removed_messages_warned: Arc<AtomicU8>,
@@ -495,7 +518,7 @@ impl WorkerConnection {
         Self {
             id,
             channel,
-            invocations: Arc::new(RwLock::new(HashSet::new())),
+            invocations: Arc::default(),
             function_ids: Arc::new(RwLock::new(HashSet::new())),
             external_function_ids: Arc::new(RwLock::new(HashSet::new())),
             runtime: None,
@@ -524,6 +547,7 @@ impl WorkerConnection {
             cleanup_done: Arc::new(watch::channel(false).0),
             reattach_token: Uuid::new_v4(),
             features: Arc::new(WorkerFeatures::default()),
+            fx_bindings: Default::default(),
             removed_messages_warned: Arc::new(AtomicU8::new(0)),
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
@@ -539,7 +563,7 @@ impl WorkerConnection {
         Self {
             id,
             channel,
-            invocations: Arc::new(RwLock::new(HashSet::new())),
+            invocations: Arc::default(),
             function_ids: Arc::new(RwLock::new(HashSet::new())),
             external_function_ids: Arc::new(RwLock::new(HashSet::new())),
             runtime: None,
@@ -568,6 +592,7 @@ impl WorkerConnection {
             receive_sdk_version: Arc::new(StdRwLock::new(None)),
             reattach_token: Uuid::new_v4(),
             features: Arc::new(WorkerFeatures::default()),
+            fx_bindings: Default::default(),
             removed_messages_warned: Arc::new(AtomicU8::new(0)),
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
@@ -585,7 +610,7 @@ impl WorkerConnection {
     }
 
     pub async fn invocation_count(&self) -> usize {
-        self.invocations.read().await.len()
+        self.invocations.lock().len()
     }
 
     pub async fn get_function_ids(&self) -> Vec<String> {
@@ -637,14 +662,23 @@ impl WorkerConnection {
     }
 
     pub async fn add_invocation(&self, invocation_id: Uuid) {
-        self.invocations.write().await.insert(invocation_id);
+        self.invocations.lock().insert(invocation_id, None);
     }
 
     /// Forgets `invocation_id`; `true` when it was this connection's.
     pub async fn remove_invocation(&self, invocation_id: &Uuid) -> bool {
-        let removed = self.invocations.write().await.remove(invocation_id);
+        let mut ids = self.invocations.lock();
+        let removed = ids.remove(invocation_id).is_some();
         self.forget_inflight_depth(invocation_id);
         removed
+    }
+
+    pub(crate) fn forget_generation(&self, id: &Uuid, generation: u64) {
+        let mut ids = self.invocations.lock();
+        if ids.get(id) == Some(&Some(generation)) {
+            ids.remove(id);
+            self.forget_inflight_depth(id);
+        }
     }
 
     /// Records that `invocation_id`, forwarded to this connection, runs at

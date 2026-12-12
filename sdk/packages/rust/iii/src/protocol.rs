@@ -286,6 +286,16 @@ where
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FxReference(Uuid);
+
+impl std::fmt::Debug for FxReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Message {
@@ -329,6 +339,9 @@ pub enum Message {
         id: String,
     },
     InvokeFunction {
+        /// Opaque engine-issued transport reference for restricted continuations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fx_context: Option<FxReference>,
         /// Absent on a fire-and-forget (`void`) call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invocation_id: Option<Uuid>,
@@ -592,11 +605,13 @@ pub const FEATURE_LOCAL_DISPATCH_V1: &str = "local-dispatch.v1";
 /// 64 MiB, so the engine sends it messages of that size whatever
 /// [`WorkerMetadata::version`](crate::iii::WorkerMetadata::version) reports.
 pub const FEATURE_LARGE_MESSAGES_V1: &str = "large-messages.v1";
+pub const FEATURE_FX_CONTEXT_V1: &str = "fx.context.v1";
 /// What this SDK declares in the `engine::workers::register` payload.
-pub const SDK_FEATURES: [&str; 5] = [
+pub const SDK_FEATURES: [&str; 6] = [
     FEATURE_OBSERVE_V1,
     FEATURE_OBSERVE_V2,
     FEATURE_OBSERVE_CAPTURE,
+    FEATURE_FX_CONTEXT_V1,
     FEATURE_LOCAL_DISPATCH_V1,
     FEATURE_LARGE_MESSAGES_V1,
 ];
@@ -1206,6 +1221,9 @@ pub struct ErrorBody {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stacktrace: Option<String>,
+    /// Optional structured data supplied by the failing handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Map<String, Value>>,
 }
 
 impl ErrorBody {
@@ -1215,6 +1233,7 @@ impl ErrorBody {
             code: code.into(),
             message: message.into(),
             stacktrace: None,
+            details: None,
         }
     }
 }

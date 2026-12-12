@@ -457,6 +457,7 @@ fn register_message(function_id: &str) -> Message {
 
 fn invoke_message(function_id: &str, data: Value, invocation_id: Option<Uuid>) -> Message {
     Message::InvokeFunction {
+        fx_context: None,
         invocation_id,
         function_id: function_id.into(),
         data,

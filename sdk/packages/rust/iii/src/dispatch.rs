@@ -107,6 +107,7 @@ pub(crate) async fn execute(
     metadata: Option<Value>,
     handler: RemoteFunctionHandlerWithMetadata,
     mut ctx: InvocationCtx,
+    fx: Option<crate::context::FxBinding>,
     local_depth: u32,
     answered: bool,
 ) -> Executed {
@@ -149,6 +150,7 @@ pub(crate) async fn execute(
     }
     let frame = Arc::new(Frame {
         ctx: Some(ctx),
+        fx,
         local_depth,
         client: Some(client.clone()),
         streams: Some(streams.clone()),
@@ -237,6 +239,7 @@ pub(crate) async fn execute(
                         code,
                         message,
                         stacktrace,
+                        ..
                     } => (
                         code.clone(),
                         message.clone(),
@@ -283,6 +286,7 @@ pub(crate) fn error_body(error: Error, stacktrace: Option<String>) -> ErrorBody 
             code,
             message,
             stacktrace,
+            details,
         } => ErrorBody {
             code,
             message,
@@ -290,6 +294,7 @@ pub(crate) fn error_body(error: Error, stacktrace: Option<String>) -> ErrorBody 
             // respect `stacktrace: None` instead of backfilling the dispatch
             // loop's backtrace, which points at the SDK, not the error site.
             stacktrace,
+            details: details.map(|details| *details),
         },
         // A stream error keeps its code: the caller can tell an abort apart.
         error @ (Error::StreamAborted { .. }
@@ -299,10 +304,12 @@ pub(crate) fn error_body(error: Error, stacktrace: Option<String>) -> ErrorBody 
             code: error.code().unwrap_or_default().to_string(),
             message: error.to_string(),
             stacktrace: None,
+            details: None,
         },
         other => ErrorBody {
             code: "invocation_failed".to_string(),
             message: other.to_string(),
+            details: None,
             stacktrace: stacktrace
                 .or_else(|| Some(std::backtrace::Backtrace::force_capture().to_string())),
         },
@@ -318,6 +325,7 @@ pub(crate) fn deliver_error_body(error: Error) -> ErrorBody {
             code: TIMEOUT.to_string(),
             message: Error::Timeout.to_string(),
             stacktrace: None,
+            details: None,
         },
         other => error_body(other, None),
     }
@@ -371,6 +379,7 @@ pub(crate) struct Hosted {
     pub handler: RemoteFunctionHandlerWithMetadata,
     pub entry: Arc<FunctionEntry>,
     pub ctx: InvocationCtx,
+    pub fx: Option<crate::context::FxBinding>,
     pub local_depth: u32,
     pub parent_cx: OtelContext,
     pub payload: Value,
@@ -655,6 +664,7 @@ impl IIIClient {
         mut request: CallRequest,
         metadata: Option<Value>,
     ) -> Result<Value, Error> {
+        let fx = crate::context::continuation(self)?;
         let ctx = self.local_ctx(&request.function_id, metadata);
         let is_void = matches!(request.action, Some(CallAction::Void));
         // The sources the caller passes are the handler's now: sending one
@@ -673,6 +683,7 @@ impl IIIClient {
             handler,
             entry,
             ctx,
+            fx,
             depth,
             OtelContext::current(),
             request.payload,
@@ -727,6 +738,7 @@ impl IIIClient {
         handler: RemoteFunctionHandlerWithMetadata,
         entry: Arc<FunctionEntry>,
         ctx: InvocationCtx,
+        fx: Option<crate::context::FxBinding>,
         local_depth: u32,
         parent_cx: OtelContext,
         payload: Value,
@@ -737,6 +749,7 @@ impl IIIClient {
                 handler,
                 entry,
                 ctx,
+                fx,
                 local_depth,
                 parent_cx,
                 payload,
@@ -748,6 +761,7 @@ impl IIIClient {
             code: body.code,
             message: body.message,
             stacktrace: body.stacktrace,
+            details: body.details.map(Box::new),
         })
     }
 
@@ -760,6 +774,7 @@ impl IIIClient {
             handler,
             entry,
             ctx,
+            fx,
             local_depth,
             parent_cx,
             payload,
@@ -788,6 +803,7 @@ impl IIIClient {
                 metadata,
                 handler,
                 ctx,
+                fx,
                 local_depth,
                 answered,
             )
@@ -829,6 +845,7 @@ impl IIIClient {
             metadata,
             handler,
             ctx,
+            fx,
             local_depth,
             answered,
         )

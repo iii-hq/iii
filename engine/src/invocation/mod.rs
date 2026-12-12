@@ -81,6 +81,8 @@ impl From<Result<Option<Value>, ErrorBody>> for Completion {
 }
 
 pub struct Invocation {
+    pub(crate) generation: u64,
+    fx: Option<crate::fx::context::FxDelivery>,
     pub id: Uuid,
     pub function_id: String,
     pub worker_id: Option<Uuid>,
@@ -93,21 +95,43 @@ pub struct Invocation {
 
 type Invocations = Arc<DashMap<Uuid, Invocation>>;
 
+// The worker handler is selected indirectly. Capture the actual executor only
+// when it commits the send, not by looking up a possibly replaced registration.
+#[derive(Default)]
+pub(crate) struct DeliveryIndex {
+    pub(crate) generation: u64,
+    pub(crate) executor: std::sync::OnceLock<WorkerConnection>,
+}
+tokio::task_local! { pub(crate) static DELIVERY_INDEX: Arc<DeliveryIndex>; }
+
 // Remove unfinished registrations when dispatch fails or its future is dropped.
 struct InvocationRegistration<'a> {
     invocations: &'a Invocations,
     id: Uuid,
+    generation: u64,
+    caller: Option<&'a WorkerConnection>,
+    index: Arc<DeliveryIndex>,
 }
 
 impl Drop for InvocationRegistration<'_> {
     fn drop(&mut self) {
-        self.invocations.remove(&self.id);
+        for worker in self.caller.into_iter().chain(self.index.executor.get()) {
+            worker.forget_generation(&self.id, self.generation);
+        }
+        if let Some((_, pending)) = self
+            .invocations
+            .remove_if(&self.id, |_, p| p.generation == self.generation)
+            && let Some(fx) = pending.fx
+        {
+            fx.close();
+        }
     }
 }
 
 #[derive(Default)]
 pub struct InvocationHandler {
     invocations: Invocations,
+    generation: std::sync::atomic::AtomicU64,
     /// Consulted on every invocation (the routed observer hook). Set once by
     /// `Engine::new`; a handler without it observes nothing.
     observers: std::sync::OnceLock<Arc<ObserverRegistry>>,
@@ -118,6 +142,7 @@ impl InvocationHandler {
     pub fn new() -> Self {
         Self {
             invocations: Arc::new(DashMap::new()),
+            generation: Default::default(),
             observers: std::sync::OnceLock::new(),
             #[cfg(test)]
             metrics_for_test: None,
@@ -145,9 +170,36 @@ impl InvocationHandler {
     }
 
     pub fn remove(&self, invocation_id: &Uuid) -> Option<Invocation> {
-        self.invocations
-            .remove(invocation_id)
-            .map(|(_, sender)| sender)
+        self.take_if(invocation_id, |_| true)
+    }
+
+    /// A restricted worker delivery can only be completed by its actual executor.
+    /// `Err` denotes a different executor, not a late reply to an absent call.
+    pub(crate) fn take_reply(&self, id: &Uuid, worker: Uuid) -> Result<Option<Invocation>, ()> {
+        let mut allowed = true;
+        let pending = self.take_if(id, |p| {
+            allowed = p.fx.as_ref().is_none_or(|fx| fx.owned_by(worker));
+            allowed
+        });
+        allowed.then_some(pending).ok_or(())
+    }
+
+    pub(crate) fn take_generation(&self, id: &Uuid, generation: Option<u64>) -> Option<Invocation> {
+        self.take_if(id, |p| generation.is_none_or(|g| g == p.generation))
+    }
+
+    fn take_if(
+        &self,
+        id: &Uuid,
+        predicate: impl FnOnce(&Invocation) -> bool,
+    ) -> Option<Invocation> {
+        let (_, pending) = self
+            .invocations
+            .remove_if(id, |_, pending| predicate(pending))?;
+        if let Some(fx) = &pending.fx {
+            fx.close();
+        }
+        Some(pending)
     }
 
     /// Whether the engine waits for the answer to `invocation_id`, a call of
@@ -159,13 +211,16 @@ impl InvocationHandler {
     }
 
     pub fn halt_invocation(&self, invocation_id: &Uuid) {
-        let invocation = self.remove(invocation_id);
+        self.halt_generation(invocation_id, None);
+    }
 
-        if let Some(invocation) = invocation {
+    pub(crate) fn halt_generation(&self, invocation_id: &Uuid, generation: Option<u64>) {
+        if let Some(invocation) = self.take_generation(invocation_id, generation) {
             let _ = invocation.sender.send(Completion::from(Err(ErrorBody {
                 code: "invocation_stopped".into(),
                 message: "Invocation stopped".into(),
                 stacktrace: None,
+                details: None,
             })));
         }
     }
@@ -452,12 +507,23 @@ impl InvocationHandler {
         };
 
         let invocation_fut = async {
-            let invocation_id = invocation_id.unwrap_or_else(Uuid::new_v4);
+            let fx = ctx.as_ref().and_then(|ctx| ctx.fx_delivery()).cloned();
+            // The caller's request id remains on its response. A restricted executor gets
+            // a fresh delivery id, so even a late result from the same connection cannot
+            // end a replacement execution which reuses a caller-selected request id.
+            let invocation_id = invocation_id.filter(|_| fx.is_none()).unwrap_or_else(Uuid::new_v4);
+            let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (sender, receiver) = oneshot::channel::<Completion>();
             // What an `observe.v2` host's answer says it delivered.
             let mut delivered = None;
             // A worker can reply or disconnect before its handler returns Deferred.
-            self.invocations.insert(invocation_id, Invocation {
+            let dashmap::mapref::entry::Entry::Vacant(slot) = self.invocations.entry(invocation_id) else {
+                return Ok(Err(ErrorBody::new("invocation_id_in_use", "Invocation ID is already in use")));
+            };
+            let index = Arc::new(DeliveryIndex { generation, executor: Default::default() });
+            slot.insert(Invocation {
+                generation,
+                fx,
                 id: invocation_id,
                 function_id: function_id.clone(),
                 worker_id,
@@ -466,21 +532,25 @@ impl InvocationHandler {
                 baggage,
             });
             let _registration = InvocationRegistration {
+                caller,
+                index: index.clone(),
                 invocations: &self.invocations,
                 id: invocation_id,
+                generation,
             };
 
             if let Some(caller) = caller {
-                let mut invocations = caller.invocations.write().await;
+                let mut invocations = caller.invocations.lock();
                 // Cleanup sets this flag before taking the same lock to drain IDs.
                 if caller.cleanup_claimed.load(std::sync::atomic::Ordering::SeqCst) {
                     return Ok(Err(ErrorBody {
                         code: "invocation_stopped".into(),
                         message: "Invocation stopped".into(),
                         stacktrace: None,
+                        details: None,
                     }));
                 }
-                invocations.insert(invocation_id);
+                invocations.insert(invocation_id, Some(generation));
             }
 
             // Start timer for invocation duration
@@ -509,10 +579,12 @@ impl InvocationHandler {
                     metadata,
                 )),
             };
-            let result = match &ctx {
-                Some(ctx) => InvocationCtx::scope(ctx.clone(), handler).await,
-                None => handler.await,
-            };
+            let result = DELIVERY_INDEX.scope(index, async {
+                match &ctx {
+                    Some(ctx) => InvocationCtx::scope(ctx.clone(), handler).await,
+                    None => handler.await,
+                }
+            }).await;
 
             // Calculate duration
             let duration = start_time.elapsed().as_secs_f64();
@@ -769,6 +841,8 @@ mod tests {
         let (sender, _receiver) = oneshot::channel();
 
         let invocation = Invocation {
+            generation: 0,
+            fx: None,
             id,
             function_id: "test_fn".to_string(),
             worker_id: None,
@@ -791,6 +865,8 @@ mod tests {
         let (sender, mut receiver) = oneshot::channel();
 
         let invocation = Invocation {
+            generation: 0,
+            fx: None,
             id,
             function_id: "test_fn".to_string(),
             worker_id: None,
@@ -823,6 +899,8 @@ mod tests {
         handler.invocations.insert(
             id,
             Invocation {
+                generation: 0,
+                fx: None,
                 id,
                 function_id: "orders::create".to_string(),
                 worker_id: None,
@@ -879,6 +957,8 @@ mod tests {
         handler.invocations.insert(
             id1,
             Invocation {
+                generation: 0,
+                fx: None,
                 id: id1,
                 function_id: "fn1".to_string(),
                 worker_id: None,
@@ -890,6 +970,8 @@ mod tests {
         handler.invocations.insert(
             id2,
             Invocation {
+                generation: 0,
+                fx: None,
                 id: id2,
                 function_id: "fn2".to_string(),
                 worker_id: Some(Uuid::new_v4()),

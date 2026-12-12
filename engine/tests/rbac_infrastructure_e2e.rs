@@ -99,6 +99,7 @@ async fn expect_result(
 ) -> (String, Option<serde_json::Value>, Option<ErrorBody>) {
     let invocation_id = Uuid::new_v4();
     let msg = Message::InvokeFunction {
+        fx_context: None,
         invocation_id: Some(invocation_id),
         function_id: function_id.to_string(),
         data: json!({ "hello": "world" }),
@@ -317,6 +318,7 @@ async fn listener_middleware_runs_in_caller_namespace() {
 
     let invocation_id = Uuid::new_v4();
     let msg = Message::InvokeFunction {
+        fx_context: None,
         invocation_id: Some(invocation_id),
         function_id: "api::thing".to_string(),
         data: json!({ "hello": "world" }),

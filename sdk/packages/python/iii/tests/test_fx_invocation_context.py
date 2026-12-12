@@ -1,0 +1,101 @@
+import asyncio
+import json
+from dataclasses import asdict
+from pathlib import Path
+
+import pytest
+from observe_fake_engine import answers, function_registered, on_loop, wait_until
+
+from iii import CallAction, InvocationError, current_invocation
+
+
+CASES = json.loads((Path(__file__).resolve().parents[4] / 'fixtures/fx/invocation-context-cases.json').read_text())
+PLAIN, A, B = [case['frame'] for case in CASES['deliveries']]
+
+
+def test_interleaved_deliveries_through_two_local_calls(engine_factory, connect):
+    engine = engine_factory([CASES['feature'], 'observe.v1', 'local-dispatch.v1'])
+    client = connect(engine)
+    registration = engine.frames_of('invokefunction')[0]
+    assert CASES['feature'] in registration['data']['features']
+    seen = []
+    ready = asyncio.Event()
+
+    async def entry(label):
+        seen.append(label)
+        if len(seen) == 2:
+            ready.set()
+        await asyncio.wait_for(ready.wait(), 3)
+        return await client.call_async({'function_id': 'hop1', 'payload': label})
+
+    def hop1(label):
+        return client.call({'function_id': 'hop2', 'payload': label})
+
+    def hop2(label):
+        public = asdict(current_invocation())
+        assert 'fx_context' not in public and public['caller']['function_id'] == 'hop1'
+        return client.call({'function_id': 'remote', 'payload': label,
+                            'action': CallAction.Void() if label == 'b' else None})
+
+    for name, fn in [('entry', entry), ('hop1', hop1), ('hop2', hop2)]:
+        client.register_function(name, fn)
+        engine.deliver(function_registered(name, local_dispatch=True))
+        wait_until(lambda: client._functions[name].observe.confirmed)
+    engine.on_frame = lambda f: [dict(type='invocationresult', invocation_id=f['invocation_id'], result=7)] if (
+        f.get('function_id') == 'remote' and f.get('invocation_id')) else []
+    for frame, label in [(A, 'a'), (B, 'b'), (PLAIN, 'plain')]:
+        wire = dict(frame, function_id='entry', data=label)
+        if label == 'b':
+            wire.pop('invocation_id')
+        engine.deliver(wire)
+    wait_until(lambda: len([f for f in engine.frames_of('invokefunction') if f['function_id'] == 'remote']) == 3)
+    for f in engine.frames_of('invokefunction'):
+        if f['function_id'] == 'remote':
+            expected = {'a': A, 'b': B, 'plain': PLAIN}[f['data']]
+            assert f.get('fx_context') == expected.get('fx_context')
+            if 'fx_context' in expected:
+                assert json.dumps(f).count(expected['fx_context']) == 1
+            else:
+                assert 'fx_context' not in f
+    wait_until(lambda: answers(engine, A['invocation_id']))
+    assert answers(engine, A['invocation_id'])[0]['result'] == 7
+    assert all('fx_context' not in f for f in engine.frames_of('invocationresult'))
+
+
+@pytest.mark.parametrize('mode', ['expired', 'other-client', 'reconnected', 'unnegotiated'])
+def test_restricted_continuation_never_downgrades(engine_factory, connect, mode):
+    engine = engine_factory([] if mode == 'unnegotiated' else [CASES['feature']])
+    client = connect(engine)
+    other_engine = engine_factory() if mode == 'other-client' else engine
+    target = connect(other_engine) if mode == 'other-client' else client
+    release = asyncio.Event()
+    started, results = [], []
+
+    async def continuation():
+        started.append(True)
+        await release.wait()
+        try:
+            await target.call_async({'function_id': 'forbidden', 'payload': {}, 'action': CallAction.Void()})
+        except InvocationError as error:
+            results.append(error.code)
+        else:
+            results.append('sent')
+
+    async def handler(_):
+        if mode == 'expired':
+            asyncio.create_task(continuation())
+        else:
+            await continuation()
+
+    client.register_function('entry', handler)
+    engine.deliver(dict(A, function_id='entry'))
+    wait_until(lambda: started)
+    if mode == 'expired':
+        wait_until(lambda: answers(engine, A['invocation_id']))
+    if mode == 'reconnected':
+        engine.drop()
+        wait_until(lambda: len(engine.sockets) == 2 and client._registered_on_connection)
+    on_loop(client, release.set)
+    wait_until(lambda: results)
+    assert results == ['FX_CONTEXT_UNAVAILABLE']
+    assert not any(f.get('function_id') == 'forbidden' for f in other_engine.frames())

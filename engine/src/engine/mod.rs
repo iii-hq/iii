@@ -1063,11 +1063,19 @@ impl Engine {
         limit: usize,
         upgrade: bool,
     ) {
-        if let Some(invocation) = self.invocations.remove(&invocation_id) {
+        let pending = {
+            let mut ids = worker.invocations.lock();
+            let Some(generation) = ids.remove(&invocation_id) else {
+                return;
+            };
+            worker.forget_inflight_depth(&invocation_id);
+            self.invocations.take_generation(&invocation_id, generation)
+        };
+        if let Some(invocation) = pending {
             if let Some(caller_id) = invocation.worker_id
                 && let Some(caller) = self.worker_registry.get_worker(&caller_id)
             {
-                caller.remove_invocation(&invocation_id).await;
+                caller.forget_generation(&invocation_id, invocation.generation);
             }
             // An observer activation's observer counts a `TOO_LARGE`
             // drop rather than the target's error.
@@ -1078,7 +1086,6 @@ impl Engine {
                     payload_too_large_error(size, limit, upgrade),
                 )));
         }
-        worker.remove_invocation(&invocation_id).await;
     }
 
     /// Queues `outbound` on `sink` without flushing it: what the writer task
@@ -1278,6 +1285,7 @@ impl Engine {
             code: "function_not_found".into(),
             message,
             stacktrace: None,
+            details: None,
         })
     }
 
@@ -1294,6 +1302,7 @@ impl Engine {
         metadata: Option<Arc<Value>>,
         caller: Option<Box<crate::protocol::Caller>>,
         observe_depth: Option<u32>,
+        fx_path: Option<crate::fx::context::FxPath>,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         tracing::debug!(
             worker_id = %worker.id,
@@ -1330,6 +1339,10 @@ impl Engine {
                     caller,
                     observe_depth,
                 );
+                let ctx = match fx_path {
+                    Some(path) => ctx.with_fx_path(path, resolved_namespace),
+                    None => ctx,
+                };
                 self.invocations
                     .handle_invocation_with_handler(
                         invocation_id,
@@ -1378,6 +1391,7 @@ impl Engine {
         metadata: Option<Arc<Value>>,
         caller: Option<Box<crate::protocol::Caller>>,
         observe_depth: Option<u32>,
+        fx_path: Option<crate::fx::context::FxPath>,
     ) {
         // The canonical engine span for an invocation is the `call <fn>` span
         // opened in `InvocationHandler::handle_invocation`. We intentionally do
@@ -1419,6 +1433,7 @@ impl Engine {
                         metadata,
                         caller,
                         observe_depth,
+                        fx_path,
                     )
                     .await;
 
@@ -1482,6 +1497,7 @@ impl Engine {
                                             code: "invocation_error".into(),
                                             message: err.to_string(),
                                             stacktrace: None,
+                                            details: None,
                                         }),
                                         traceparent: response_traceparent,
                                         baggage: response_baggage,
@@ -1492,8 +1508,6 @@ impl Engine {
                                 .await;
                         }
                     }
-
-                    worker.remove_invocation(&invocation_id).await;
                 }
             }
             .instrument(span),
@@ -1949,7 +1963,60 @@ impl Engine {
                 caller,
                 observe_depth,
                 activation,
+                fx_context,
             } => {
+                // A restricted child is tied to the executor of its parent, not to the
+                // target namespace requested by this frame. Never infer it from tracing.
+                let inherited = if fx_context.is_none() && worker.fx_bindings.unused() {
+                    Ok(None)
+                } else {
+                    worker
+                        .fx_bindings
+                        .resolve(*fx_context, &self.connection_namespace(worker))
+                };
+                let inherited = inherited.and_then(|path| {
+                    // These branches do not yet carry restricted context (next R6 step).
+                    // A restricted continuation must not silently start a fresh tree.
+                    if path.is_some()
+                        && (activation.is_some()
+                            || matches!(action, Some(crate::protocol::CallAction::Enqueue { .. }))
+                            || worker
+                                .session
+                                .as_ref()
+                                .is_some_and(|s| s.config.middleware_function_id.is_some()))
+                    {
+                        Err(ErrorBody::new(
+                            "FX_DENIED",
+                            "This route does not support restricted FX continuations",
+                        ))
+                    } else {
+                        Ok(path)
+                    }
+                });
+                let fx_path = match inherited {
+                    Ok(path) => path,
+                    Err(error) => {
+                        if let Some(id) = invocation_id
+                            .filter(|_| !matches!(action, Some(crate::protocol::CallAction::Void)))
+                        {
+                            self.send_msg(
+                                worker,
+                                Message::InvocationResult {
+                                    invocation_id: id,
+                                    function_id: function_id.clone(),
+                                    result: None,
+                                    error: Some(error),
+                                    traceparent: None,
+                                    baggage: None,
+                                    matched: None,
+                                    delivered: false,
+                                },
+                            )
+                            .await;
+                        }
+                        return Ok(());
+                    }
+                };
                 // A call through an observer (v2 §4.6): checked against the
                 // observer and routed to its stored target. It runs as the
                 // observer's activations do, under the observing worker's
@@ -2021,7 +2088,6 @@ impl Engine {
                                     },
                                 )
                                 .await;
-                            worker.remove_invocation(&invocation_id).await;
                         }
                     });
                     return Ok(());
@@ -2489,6 +2555,7 @@ impl Engine {
                             metadata,
                             caller,
                             observe_depth,
+                            fx_path,
                         );
                         Ok(())
                     }
@@ -2519,13 +2586,21 @@ impl Engine {
                     "InvocationResult"
                 );
 
-                // A routed call an `observe.v2` host answered: its report
-                // items for it are refused after the answer too (decision 38).
-                if worker.remove_invocation(invocation_id).await && worker.features.observe_v2() {
-                    worker.routed_answers.record(*invocation_id);
-                }
+                // Keep validation and local removal together: this connection may
+                // also be the caller and need its index for disconnect cleanup.
+                let pending = {
+                    let mut ids = worker.invocations.lock();
+                    let Ok(pending) = self.invocations.take_reply(invocation_id, worker.id) else {
+                        return Ok(());
+                    };
+                    if ids.remove(invocation_id).is_some() && worker.features.observe_v2() {
+                        worker.routed_answers.record(*invocation_id);
+                    }
+                    worker.forget_inflight_depth(invocation_id);
+                    pending
+                };
 
-                if let Some(invocation) = self.invocations.remove(invocation_id) {
+                if let Some(invocation) = pending {
                     let Message::InvocationResult {
                         result,
                         error,
@@ -3357,6 +3432,7 @@ impl Engine {
                         )
                     }),
                 stacktrace: None,
+                details: None,
             })
     }
 
@@ -3398,6 +3474,7 @@ impl Engine {
                 code: "invocation_error".into(),
                 message: err.to_string(),
                 stacktrace: None,
+                details: None,
             }),
         })
     }
@@ -4034,6 +4111,8 @@ impl Engine {
             return;
         }
 
+        worker.fx_bindings.close();
+
         // Before snapshotting anything: a drain can be running concurrently on
         // the `engine::workers::register` task (worker disconnects right after
         // sending it), and would otherwise keep registering functions for the
@@ -4112,11 +4191,11 @@ impl Engine {
         }
 
         {
-            let mut worker_invocations = worker.invocations.write().await;
+            let mut worker_invocations = worker.invocations.lock();
             tracing::debug!(worker_id = %worker.id, invocations = ?worker_invocations, "Worker invocations");
-            for invocation_id in worker_invocations.drain() {
+            for (invocation_id, generation) in worker_invocations.drain() {
                 tracing::debug!(invocation_id = %invocation_id, "Halting invocation");
-                self.invocations.halt_invocation(&invocation_id);
+                self.invocations.halt_generation(&invocation_id, generation);
             }
         }
 
@@ -4652,6 +4731,7 @@ impl EngineTrait for Engine {
             code: "serialization_error".into(),
             message: e.to_string(),
             stacktrace: None,
+            details: None,
         })?;
         self.call_value_with_metadata_ns(namespace, function_id, input, metadata.map(Arc::new))
             .await
@@ -4675,10 +4755,30 @@ impl EngineTrait for Engine {
         H: HandlerFn<F>,
         F: Future<Output = HandlerOutput> + Send + 'static,
     {
+        // Capture the transport at publication: a later replacement must not
+        // change whether this particular callback can carry a delivery context.
+        let external = fx_graph::PUBLICATION
+            .try_with(|p| {
+                p.kind == InvocationKind::External
+                    && p.namespace == namespace
+                    && p.function_id == request.function_id
+            })
+            .unwrap_or(false);
         let handler_arc: Arc<H> = Arc::new(handler.f);
 
         let function = Function {
             handler: Arc::new(move |_id, input, _session, _metadata| {
+                if external
+                    && crate::observer::InvocationCtx::current()
+                        .is_some_and(|ctx| ctx.fx_delivery().is_some())
+                {
+                    return Box::pin(async {
+                        FunctionResult::Failure(ErrorBody::new(
+                            "FX_DENIED",
+                            "HTTP worker transport cannot carry a restricted delivery context",
+                        ))
+                    });
+                }
                 let handler = handler_arc.clone();
                 Box::pin(async move { handler(input).await })
             }),
@@ -4796,6 +4896,7 @@ fn protocol_message_type(message: &Message) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    mod error_details;
     mod fx_graph;
 
     use std::{
@@ -5644,6 +5745,7 @@ mod tests {
             rx: &mut mpsc::Receiver<Outbound>,
         ) -> (String, String) {
             let invoke = Message::InvokeFunction {
+                fx_context: None,
                 invocation_id: Some(uuid::Uuid::new_v4()),
                 function_id: "engine::channels::create".to_string(),
                 data: json!({}),
@@ -6488,6 +6590,7 @@ mod tests {
         // Send InvokeFunction which will go through the deferred path
         // (Worker-based handlers return FunctionResult::Deferred)
         let invoke_msg = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "deferred_func".to_string(),
             data: serde_json::json!({"input": "test"}),
@@ -6557,6 +6660,7 @@ mod tests {
             .router_msg_owned(
                 &worker,
                 Message::InvokeFunction {
+                    fx_context: None,
                     invocation_id: Some(caller_invocation_id),
                     function_id: "kv::get".to_string(),
                     data: json!({ "key": "missing" }),
@@ -6663,6 +6767,7 @@ mod tests {
             .router_msg_owned(
                 &caller,
                 Message::InvokeFunction {
+                    fx_context: None,
                     invocation_id: Some(invocation_id),
                     function_id: "orders::echo".to_string(),
                     data: payload.clone(),
@@ -6758,6 +6863,7 @@ mod tests {
             .router_msg_owned(
                 &caller,
                 Message::InvokeFunction {
+                    fx_context: None,
                     invocation_id: Some(uuid::Uuid::new_v4()),
                     function_id: "orders::notify".to_string(),
                     data: json!(["first", "second"]),
@@ -6803,6 +6909,7 @@ mod tests {
 
         let invocation_id = uuid::Uuid::new_v4();
         let invoke_msg = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "engine::success".to_string(),
             data: json!({ "value": 1 }),
@@ -6880,6 +6987,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    fx_context: None,
                     invocation_id: Some(invocation_id),
                     function_id: "harness::turn".to_string(),
                     data: json!({"session_id": "s1"}),
@@ -6976,6 +7084,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    fx_context: None,
                     invocation_id: Some(invocation_id),
                     function_id: "harness::turn".to_string(),
                     data: json!({"session_id": "s1"}),
@@ -7040,6 +7149,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    fx_context: None,
                     invocation_id: Some(uuid::Uuid::new_v4()),
                     function_id: "harness::turn".to_string(),
                     data: json!({"session_id": "s1"}),
@@ -7090,6 +7200,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    fx_context: None,
                     invocation_id: Some(uuid::Uuid::new_v4()),
                     function_id: "harness::turn".to_string(),
                     data: json!({"session_id": "s1"}),
@@ -7149,12 +7260,14 @@ mod tests {
                     code: "boom".to_string(),
                     message: "handler failed".to_string(),
                     stacktrace: None,
+                    details: None,
                 })
             }),
         );
 
         let invocation_id = uuid::Uuid::new_v4();
         let invoke_msg = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "engine::failure".to_string(),
             data: json!({ "value": 2 }),
@@ -7208,6 +7321,7 @@ mod tests {
 
         let invocation_id = uuid::Uuid::new_v4();
         let invoke_msg = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "engine::missing".to_string(),
             data: json!({}),
@@ -7260,6 +7374,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    fx_context: None,
                     invocation_id: Some(uuid::Uuid::new_v4()),
                     function_id: "engine::register_trigger".to_string(),
                     data: json!({}),
@@ -7363,6 +7478,7 @@ mod tests {
                     code: "call_failed".to_string(),
                     message: "call handler failed".to_string(),
                     stacktrace: None,
+                    details: None,
                 })
             }),
         );
@@ -7508,6 +7624,7 @@ mod tests {
                 "nonexistent_func",
                 None,
                 serde_json::json!({}),
+                None,
                 None,
                 None,
                 None,
@@ -7824,6 +7941,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    fx_context: None,
                     invocation_id: Some(uuid::Uuid::new_v4()),
                     function_id: "svc::run".to_string(),
                     data: serde_json::json!({}),
@@ -7928,6 +8046,7 @@ mod tests {
                 code: "timeout".to_string(),
                 message: "Function timed out".to_string(),
                 stacktrace: None,
+                details: None,
             }),
             traceparent: None,
             baggage: None,
@@ -9990,6 +10109,7 @@ mod tests {
         caller.receive_message_limit.store(1024, Ordering::Relaxed);
         target.receive_message_limit.store(1024, Ordering::Relaxed);
         let invoke = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "target::fn".into(),
             data: serde_json::json!({ "payload": "x".repeat(4096) }),
@@ -10485,6 +10605,7 @@ mod tests {
                 .router_msg_owned(
                     &caller,
                     Message::InvokeFunction {
+                        fx_context: None,
                         invocation_id: None,
                         function_id: function_id.to_string(),
                         data: json!({ "auth": input }),

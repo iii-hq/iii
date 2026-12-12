@@ -60,6 +60,7 @@ from .iii_constants import (
     InitOptions,
 )
 from .iii_types import (
+    FEATURE_FX_CONTEXT_V1,
     FEATURE_OBSERVE_CAPTURE,
     FEATURE_OBSERVE_V1,
     FEATURE_OBSERVE_V2,
@@ -236,6 +237,13 @@ def _in_activation() -> bool:
 
 def _handler_error_body(error: BaseException) -> dict[str, Any]:
     """The error a handler's failure becomes, the same on the local and the remote path."""
+    if isinstance(error, InvocationError):
+        body: dict[str, Any] = {"code": error.code, "message": error.message}
+        if error.stacktrace is not None:
+            body["stacktrace"] = error.stacktrace
+        if error.details is not None:
+            body["details"] = error.details
+        return body
     return {
         "code": "invocation_failed",
         "message": str(error),
@@ -249,11 +257,6 @@ def _answer_error_body(error: BaseException) -> dict[str, Any]:
     anything else is ``invocation_failed``."""
     if isinstance(error, ObserveRejection):
         return {"code": error.code, "message": error.message}
-    if isinstance(error, InvocationError):
-        body: dict[str, Any] = {"code": error.code, "message": error.message}
-        if error.stacktrace is not None:
-            body["stacktrace"] = error.stacktrace
-        return body
     return _handler_error_body(error)
 
 
@@ -287,6 +290,17 @@ _STREAM_NOT_ALLOWED = (
     "streams need a live call and cannot be queued: the job can run after the stream expired, and a retry "
     "cannot read it again. Call without an action, or with CallAction.Void()"
 )
+
+
+@dataclass(repr=False)
+class _FxScope:
+    client: "III"
+    socket: ClientConnection | None
+    reference: str
+    active: bool = True
+
+
+_fx_scope: contextvars.ContextVar[_FxScope | None] = contextvars.ContextVar("iii_fx_scope", default=None)
 
 
 @dataclass
@@ -1291,6 +1305,7 @@ class III:
                     data.get("traceparent"),
                     data.get("baggage"),
                     data.get("metadata"),
+                    fx_scope=_FxScope(self, self._ws, data["fx_context"]) if "fx_context" in data else None,
                     caller=decode_caller(data.get("caller")),
                     observe_depth=decode_observe_depth(data.get("observe_depth")),
                     activation=decode_activation(data.get("activation")),
@@ -2066,6 +2081,7 @@ class III:
         caller: dict[str, Any] | None = None,
         observe_depth: int = 0,
         activation: dict[str, Any] | None = None,
+        fx_scope: _FxScope | None = None,
     ) -> None:
         # The invocation context every handler sees (`current_invocation()`),
         # and what the calls it makes carry as their caller. Activations carry
@@ -2081,9 +2097,13 @@ class III:
                 client=self,
             )
         )
+        fx_token = _fx_scope.set(fx_scope)
         try:
             await self._handle_invoke_in_context(invocation_id, path, data, traceparent, baggage, metadata)
         finally:
+            if fx_scope is not None:
+                fx_scope.active = False
+            _fx_scope.reset(fx_token)
             reset_context(token)
 
     async def _handle_invoke_in_context(
@@ -2140,6 +2160,10 @@ class III:
                 self._invoke_unanswered(path, func.handler, resolved_data, traceparent, baggage, metadata, tracked)
             )
             task.add_done_callback(self._log_task_exception)
+            if _fx_scope.get() is not None:
+                # The receiver already detached this delivery. Keep its scope alive
+                # until the unanswered handler finishes; its callback logs failures.
+                await asyncio.gather(task, return_exceptions=True)
             return
 
         # The engine evaluates the observers' capture and filters of every call it
@@ -2210,7 +2234,7 @@ class III:
                 InvocationResultMessage(
                     invocation_id=invocation_id,
                     function_id=path,
-                    error={
+                    error=_handler_error_body(original) if isinstance(original, InvocationError) else {
                         "code": "invocation_failed",
                         "message": str(original),
                         "stacktrace": traceback.format_exc(),
@@ -3184,9 +3208,20 @@ class III:
             f"Migration guide: {_UPGRADE_GUIDE}{_TRIGGER_TYPE_SECTION}"
         )
 
+    def _fx_reference(self) -> str | None:
+        scope = _fx_scope.get()
+        if scope is None:
+            return None
+        if (not scope.active or scope.client is not self or scope.socket is not self._ws
+                or not self._registered_on_connection or FEATURE_FX_CONTEXT_V1 not in self._engine_features
+                or not self._is_open() or not isinstance(scope.reference, str) or not scope.reference):
+            raise InvocationError(code="FX_CONTEXT_UNAVAILABLE", message="Restricted invocation context is unavailable")
+        return scope.reference
+
     def _prepare_call(self, request: "dict[str, Any] | CallRequest", sync: bool = False) -> _Request:
         """Normalizes a call request and picks the path (local or routed). ``sync``:
         the caller blocks its thread (``call()``) while the call runs."""
+        self._fx_reference()
         if self._fatal_error is not None:
             raise self._fatal_error
         # Read field by field: `observer` is an Observer, not something to dump.
@@ -3359,6 +3394,7 @@ class III:
         timeout_secs = timeout_ms / 1000.0
         caller, observe_depth = self._outgoing_observe_fields()
         observe_fields: dict[str, Any] = {
+            "fx_context": self._fx_reference(),
             "caller": CallerWire.model_validate(caller) if caller is not None else None,
             "observe_depth": observe_depth,
             "activation": ActivationWire.model_validate(activation) if activation is not None else None,
@@ -3536,7 +3572,8 @@ class III:
         """The error a failed local call raises: the remote path's shape."""
         body = _handler_error_body(error)
         failure = InvocationError(
-            code=body["code"], message=body["message"], function_id=call.function_id, stacktrace=body["stacktrace"]
+            code=body["code"], message=body["message"], function_id=call.function_id,
+            stacktrace=body.get("stacktrace"), details=body.get("details"),
         )
         failure.__cause__ = error
         return failure
@@ -3555,6 +3592,7 @@ class III:
             message=body["message"],
             function_id=call.function_id,
             stacktrace=body.get("stacktrace"),
+            details=body.get("details"),
         )
         failure.__cause__ = error
         return failure

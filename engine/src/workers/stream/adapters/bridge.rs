@@ -290,6 +290,7 @@ impl StreamAdapter for BridgeAdapter {
                             Err(iii_sdk::Error::Remote {
                                 code: "DESERIALIZATION_ERROR".to_string(),
                                 message: format!("Failed to deserialize stream message: {}", e),
+                                details: None,
                                 stacktrace: None,
                             })
                         }

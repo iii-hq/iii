@@ -5,11 +5,109 @@
 // See LICENSE and PATENTS files for details.
 
 mod dispatch_timing;
+mod restricted_context;
+mod sdk_interop;
 
 use super::*;
 use crate::{fx::graph::FunctionView, protocol::Caller};
 use iii_fx_policy::{EarnedGrade, FunctionId, Level};
 use serde_json::Value;
+
+#[tokio::test]
+async fn overlapping_deliveries_keep_distinct_parent_ids() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let ns = "correlation";
+    let (client, mut client_rx) = connect(&engine, ns).await;
+    let (host, mut host_rx) = connect(&engine, ns).await;
+    let (leaf, mut leaf_rx) = connect(&engine, ns).await;
+    leaf.features.set(&["observe.v1".into()]);
+    register(&engine, &host, "probe::parent", None).await;
+    register(&engine, &leaf, "probe::child", None).await;
+    // An observe.v1 host is acknowledged before its first invocation is delivered.
+    let ack = next_protocol_frame(&mut leaf_rx).await;
+    assert!(
+        matches!(&ack, Message::FunctionRegistered { id, namespace, .. } if id == "probe::child" && namespace == ns),
+        "unexpected registration frame: {ack:?}"
+    );
+    let mut scopes = Vec::new();
+    for detached in [false, true] {
+        let mut msg = call("probe::parent", Some(ns), None);
+        let Message::InvokeFunction {
+            invocation_id: Some(request),
+            action,
+            ..
+        } = &mut msg
+        else {
+            unreachable!()
+        };
+        let request = *request;
+        if detached {
+            *action = Some(crate::protocol::CallAction::Void);
+        }
+        engine.router_msg(&client, &msg).await.unwrap();
+        let Message::InvokeFunction {
+            invocation_id: Some(parent),
+            ..
+        } = next_protocol_frame(&mut host_rx).await
+        else {
+            panic!("expected parent delivery")
+        };
+        assert_eq!(request == parent, !detached);
+        assert!(host.invocations.read().await.contains(&parent));
+        let mut child = call("probe::child", Some(ns), Some(("probe::parent", &host)));
+        let Message::InvokeFunction {
+            caller: Some(caller),
+            invocation_id: Some(child_id),
+            ..
+        } = &mut child
+        else {
+            unreachable!()
+        };
+        let child_id = *child_id;
+        caller.invocation_id = Some(parent.to_string()); // What an SDK in this handler asserts.
+        engine.router_msg(&host, &child).await.unwrap();
+        let Message::InvokeFunction {
+            invocation_id: Some(delivery),
+            caller: Some(caller),
+            ..
+        } = next_protocol_frame(&mut leaf_rx).await
+        else {
+            panic!("expected child delivery with caller")
+        };
+        assert_eq!(delivery, child_id);
+        assert_ne!(delivery, parent);
+        assert_eq!(caller.invocation_id, Some(parent.to_string()));
+        assert_eq!(caller.worker_id, Some(host.id.to_string()));
+        scopes.push((parent, delivery, detached));
+    }
+    assert_ne!(scopes[0].0, scopes[1].0);
+    for (parent, child, detached) in scopes.into_iter().rev() {
+        for (worker, id, name) in [
+            (&leaf, child, "probe::child"),
+            (&host, parent, "probe::parent"),
+        ] {
+            let reply = serde_json::from_value(json!({"type":"invocationresult", "invocation_id":id, "function_id":name, "result":id})).unwrap();
+            engine.router_msg(worker, &reply).await.unwrap();
+            assert!(!engine.invocations.is_pending(&id, name));
+            assert!(!worker.invocations.read().await.contains(&id));
+            if name == "probe::child" || !detached {
+                let rx = if name == "probe::child" {
+                    &mut host_rx
+                } else {
+                    &mut client_rx
+                };
+                assert!(
+                    matches!(next_protocol_frame(rx).await, Message::InvocationResult { invocation_id, result: Some(value), error: None, .. } if invocation_id == id && value == json!(id))
+                );
+            }
+        }
+    }
+    assert!(matches!(
+        client_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
 
 async fn connect(engine: &Engine, ns: &str) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
     let (tx, rx) = mpsc::channel(32);
@@ -46,6 +144,7 @@ fn call(
     caller: Option<(&str, &WorkerConnection)>,
 ) -> Message {
     Message::InvokeFunction {
+        fx_context: None,
         invocation_id: Some(uuid::Uuid::new_v4()),
         function_id: target.into(),
         data: json!({}),
