@@ -91,6 +91,31 @@ export class RegistrationRejectedError extends Error {
   }
 }
 
+/** The error a handler's failure becomes, the same on the local and the remote path. */
+export function handlerErrorBody(error: unknown): ErrorBody {
+  if (error instanceof InvocationError) {
+    const prefix = `${error.code}: `
+    return {
+      code: error.code,
+      message: error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message,
+      stacktrace: error.stacktrace,
+      ...(error.details === undefined ? {} : { details: error.details }),
+    }
+  }
+  const isError = error instanceof Error
+  return {
+    code: 'invocation_failed',
+    message: isError ? error.message : String(error),
+    stacktrace: isError ? error.stack : undefined,
+  }
+}
+
+/** A deliver hook may also reject an observation with its own code. */
+export function deliverErrorBody(error: unknown): ErrorBody {
+  if (error instanceof ObserveRejection) return { code: error.code, message: error.message }
+  return handlerErrorBody(error)
+}
+
 /**
  * True when `value` looks like the wire `ErrorBody` the engine sends in
  * `InvocationResult.error`: `{ code: string, message: string, stacktrace?: string }`.

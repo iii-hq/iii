@@ -4,7 +4,7 @@
  * handed to them, matching (the key index, and the index of the filters'
  * equality conditions), and the delivery of each call of a hosted function.
  */
-import { InvocationError, ObserveRejection } from './errors'
+import { deliverErrorBody, ObserveRejection } from './errors'
 import { type CompiledFilter, compileFilter, type FilterDoc, FilterIndex } from './filter'
 import type { CallerWire, ErrorBody, ObserverInfoWire } from './iii-types'
 import type {
@@ -89,35 +89,6 @@ function sameView(obs: ObserverImpl, info: ObserverInfoWire): boolean {
 function rejectionBody(error: unknown): { code: string; message: string } {
   if (error instanceof ObserveRejection) return { code: error.code, message: error.message }
   return { code: 'OBSERVE_REJECTED', message: error instanceof Error ? error.message : String(error) }
-}
-
-/** The error a handler's failure becomes, the same on the local and the remote path. */
-export function handlerErrorBody(error: unknown): ErrorBody {
-  if (error instanceof InvocationError) {
-    const prefix = `${error.code}: `
-    return {
-      code: error.code,
-      message: error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message,
-      stacktrace: error.stacktrace,
-      ...(error.details === undefined ? {} : { details: error.details }),
-    }
-  }
-  const isError = error instanceof Error
-  return {
-    code: 'invocation_failed',
-    message: isError ? error.message : String(error),
-    stacktrace: isError ? error.stack : undefined,
-  }
-}
-
-/**
- * The error a deliver hook's failure becomes: an {@link ObserveRejection} or
- * an {@link InvocationError} (a call it made that failed, rethrown) keeps its
- * code and message; anything else is a handler failure (`invocation_failed`).
- */
-export function deliverErrorBody(error: unknown): ErrorBody {
-  if (error instanceof ObserveRejection) return { code: error.code, message: error.message }
-  return handlerErrorBody(error)
 }
 
 /**

@@ -386,7 +386,13 @@ fn engine_to_worker_fixtures_carry_their_meaning() {
 #[test]
 fn the_sdk_declares_the_native_feature_list() {
     let register = fixture("invokefunction-workers-register.json");
-    assert_eq!(json!(SDK_FEATURES), register["data"]["features"]);
+    // Keep the pre-FX native registration fixture intact for older peers.
+    let (fx, legacy): (Vec<_>, Vec<_>) = SDK_FEATURES
+        .iter()
+        .copied()
+        .partition(|name| *name == "fx.context.v1");
+    assert_eq!(fx, ["fx.context.v1"]);
+    assert_eq!(json!(legacy), register["data"]["features"]);
 }
 
 #[test]

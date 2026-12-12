@@ -30,7 +30,14 @@ import {
   streamInfoOf,
 } from './call-streams'
 import { streamInUseError } from './channels'
-import { InvocationError, isErrorBody, ObserveRejection, RegistrationRejectedError, StreamAbortedError } from './errors'
+import {
+  handlerErrorBody,
+  InvocationError,
+  isErrorBody,
+  ObserveRejection,
+  RegistrationRejectedError,
+  StreamAbortedError,
+} from './errors'
 import { compileFilter, FilterError } from './filter'
 import { forgetDefinitions, registerDefinitions } from './fn'
 import { FX_ENV, type FxRegistration, parseFxEnv } from './fx-env'
@@ -105,7 +112,6 @@ import {
   Delivery,
   type FunctionHooks,
   FunctionObservers,
-  handlerErrorBody,
   OBSERVE_HOOK_TIMEOUT_MS,
   type ObserveHost,
   type ObserverImpl,
