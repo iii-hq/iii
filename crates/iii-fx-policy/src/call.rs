@@ -193,8 +193,13 @@ impl CallBuilder {
     }
 
     /// Counts a connection the check cannot name (a literal or a config value).
-    pub fn unnamed_connection(mut self) -> Self {
-        self.unnamed_connections = self.unnamed_connections.saturating_add(1);
+    pub fn unnamed_connection(self) -> Self {
+        self.unnamed_connections(1)
+    }
+
+    /// Adds a count of unnamed connections, saturating at `u32::MAX`.
+    pub fn unnamed_connections(mut self, count: u32) -> Self {
+        self.unnamed_connections = self.unnamed_connections.saturating_add(count);
         self
     }
 

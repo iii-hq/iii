@@ -20,6 +20,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+pub mod graph;
+
 /// The grade of a function in `interface.json`, or the ceiling of a worker.
 /// The order is `unknown < self-declared < declared < confirmed`.
 #[derive(

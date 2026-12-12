@@ -134,3 +134,13 @@ fn built_in_enforced_admits_no_unknown_function() {
     assert_eq!(tier.grade(), PolicyGrade::Enforced);
     assert!(!tier.admits_unknown(&id("legacy::sync")));
 }
+
+#[test]
+fn unnamed_connection_counts_saturate_across_batches() {
+    let (summary, _) = CallBuilder::new(id("orders::get"))
+        .unnamed_connections(u32::MAX - 2)
+        .unnamed_connection()
+        .unnamed_connections(3)
+        .build();
+    assert_eq!(summary.unnamed_connections(), u32::MAX);
+}

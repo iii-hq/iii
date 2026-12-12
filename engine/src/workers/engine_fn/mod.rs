@@ -1103,7 +1103,7 @@ impl EngineFunctionsWorker {
             .as_ref()
             .and_then(|value| crate::fx::WorkerFx::parse(value).ok())
         {
-            self.engine.worker_registry.set_worker_fx(&worker_id, fx);
+            self.engine.set_worker_fx(&worker_id, fx);
         }
 
         // Before the buffered registrations drain (the caller drains right

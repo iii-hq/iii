@@ -820,7 +820,12 @@ async fn a_function_the_engine_takes_over_is_recorded_as_refused() {
         .router_msg(&stream.worker, &register_message("stream::on-change"))
         .await
         .expect("register");
-    engine.release_to_engine("default", "stream::on-change");
+    crate::observer::events::register_event_source(
+        &engine,
+        "stream::on-change",
+        "Stream changed",
+        json!({}),
+    );
 
     let CallEvent::Rejected(rejected) = &engine.calls.events(0).events[1] else {
         panic!("expected a refusal");

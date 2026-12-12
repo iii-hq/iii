@@ -155,6 +155,8 @@ iii-clap-docs = { path = "../crates/iii-clap-docs" }
 # the engine only mounts the subcommand and delegates.
 iii-compose = { path = "../crates/iii-compose" }
 iii-registry = { path = "../crates/iii-registry" }
+# R6 effect policy: the call summary and grades the namespace graph reads.
+iii-fx-policy = { path = "../crates/iii-fx-policy" }
 # Operation table and adapter-name rules shared with the sandbox adapters.
 iii-sandbox-contract = { path = "../crates/iii-sandbox-contract" }
 regex = "1"
