@@ -199,6 +199,9 @@ enum Commands {
     /// `--target` into `.iii/build/<container>-<target>.tar.gz`. With `--publish` they are
     /// published as the team's private workers, signed in with iii cloud, and `.iii/cloud/` gets
     /// the compose file and lock `iii cloud deploy` sends.
+    /// To build each target on its own machine, run `iii build --target <target>` on each, gather
+    /// their `.iii/build/` in one place and publish them as one version with
+    /// `iii build --publish --prebuilt` and every `--target`.
     ///
     /// `--publish` signs in with the credential `iii cloud` uses: `III_TOKEN` (an API key with
     /// the `publish` permission), else in GitHub Actions the environment's GitHub Actions key,

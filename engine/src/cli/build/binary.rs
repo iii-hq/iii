@@ -255,6 +255,24 @@ pub fn compile(lang: &Lang, dir: &Path, target: &str) -> Result<Vec<u8>, CliErro
     }
 }
 
+/// The archive an earlier `iii build --target <target>` left in `out` (`.iii/build/`), maybe on
+/// another machine.
+pub fn prebuilt(out: &Path, key: &str, target: &str) -> Result<Built, CliError> {
+    check_target(target)?;
+    let file = format!("{key}-{target}.tar.gz");
+    let bytes = std::fs::read(out.join(&file)).map_err(|e| {
+        CliError::usage(format!(
+            "--prebuilt needs .iii/build/{file} ({e}): run `iii build --target {target}` and gather its .iii/build/ here"
+        ))
+    })?;
+    Ok(Built {
+        target: target.to_string(),
+        file,
+        sha256: hex::encode(Sha256::digest(&bytes)),
+        bytes,
+    })
+}
+
 /// `exe` as a gzipped tar with one entry at the root named `key` (`key.exe` for Windows):
 /// mode 0755, mtime 0, uid/gid 0, gzip header mtime 0.
 pub fn pack(key: &str, target: &str, exe: &[u8]) -> Result<Built, CliError> {

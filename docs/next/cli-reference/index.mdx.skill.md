@@ -39,7 +39,7 @@ iii [OPTIONS] [COMMAND]
 
 Build the `path://` containers of a compose file as bundles or binaries, and publish them
 
-Each container's `scripts.build` runs on this machine. A Node or Python container's directory is packed (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and `.iii/`) into `.iii/build/<container>.tar.gz`; a Rust or Go container is compiled for each `--target` into `.iii/build/<container>-<target>.tar.gz`. With `--publish` they are published as the team's private workers, signed in with iii cloud, and `.iii/cloud/` gets the compose file and lock `iii cloud deploy` sends.
+Each container's `scripts.build` runs on this machine. A Node or Python container's directory is packed (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and `.iii/`) into `.iii/build/<container>.tar.gz`; a Rust or Go container is compiled for each `--target` into `.iii/build/<container>-<target>.tar.gz`. With `--publish` they are published as the team's private workers, signed in with iii cloud, and `.iii/cloud/` gets the compose file and lock `iii cloud deploy` sends. To build each target on its own machine, run `iii build --target <target>` on each, gather their `.iii/build/` in one place and publish them as one version with `iii build --publish --prebuilt` and every `--target`.
 
 `--publish` signs in with the credential `iii cloud` uses: `III_TOKEN` (an API key with the `publish` permission), else in GitHub Actions the environment's GitHub Actions key, else the `iii cloud login` session. A registry publish key still works: `REGISTRY_API_KEY`, when set, comes first, and `~/.iii/registry-api-key` last, or in place of an iii cloud that can't publish workers on its server yet.
 
@@ -55,6 +55,7 @@ iii build [OPTIONS]
 | `--team <SLUG\|ID>` | With `--publish` and the `iii cloud login` session: the team whose private workers to publish, by slug or id. Default: your only team |
 | `--env <NAME>` | With `--publish` in GitHub Actions: the environment whose GitHub Actions key signs in, when several environments trust the branch |
 | `--target <TRIPLE>` | A target to build Rust and Go containers for, `x86_64-unknown-linux-gnu` (what iii cloud runs) by default; repeat it for several. Bundles ignore it |
+| `--prebuilt` | With `--publish`, publish the Rust and Go archives in `.iii/build/` instead of compiling: one for each `--target`, left there by `iii build --target` runs on other machines. Bundles are built as usual |
 
 ### `iii call`
 

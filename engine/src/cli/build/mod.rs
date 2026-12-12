@@ -73,6 +73,12 @@ pub struct BuildArgs {
     /// among them.
     #[arg(long = "target", value_name = "TRIPLE")]
     pub targets: Vec<String>,
+
+    /// With `--publish`, publish the Rust and Go archives in `.iii/build/` instead of compiling:
+    /// one for each `--target`, left there by `iii build --target` runs on other machines.
+    /// Bundles are built as usual
+    #[arg(long, requires = "publish")]
+    pub prebuilt: bool,
 }
 
 pub async fn run(args: &BuildArgs) -> i32 {
@@ -220,6 +226,7 @@ async fn build(
                 &targets,
                 cloud_target,
                 &registry,
+                args.prebuilt,
                 compile,
             )
             .await
@@ -320,18 +327,31 @@ async fn build_binary(
     targets: &[String],
     cloud_target: Option<&str>,
     registry: &Option<(String, Registry)>,
+    prebuilt: bool,
     compile: binary::Compile,
 ) -> Result<Option<Published>, CliError> {
-    if compose.containers[key].scripts.build_command().is_some() {
-        println!("{key}  running scripts.build");
-        iii_compose::run_host_build(compose, key)
-            .await
-            .map_err(|e| CliError::failed(e.to_string()))?;
-    }
     let mut built = Vec::new();
-    for target in targets {
-        println!("{key}  compiling for {target}");
-        built.push(binary::pack(key, target, &compile(lang, dir, target)?)?);
+    if prebuilt {
+        // ponytail: trusts that every runner built the same commit; put a source digest in the
+        // archives when a mixed set gets published.
+        for target in targets {
+            built.push(binary::prebuilt(
+                &compose.base_dir.join(".iii/build"),
+                key,
+                target,
+            )?);
+        }
+    } else {
+        if compose.containers[key].scripts.build_command().is_some() {
+            println!("{key}  running scripts.build");
+            iii_compose::run_host_build(compose, key)
+                .await
+                .map_err(|e| CliError::failed(e.to_string()))?;
+        }
+        for target in targets {
+            println!("{key}  compiling for {target}");
+            built.push(binary::pack(key, target, &compile(lang, dir, target)?)?);
+        }
     }
     let Some((_, registry)) = registry else {
         for b in &built {
@@ -579,6 +599,7 @@ containers:
             team: None,
             env: None,
             targets: vec![],
+            prebuilt: false,
         }
     }
 
@@ -1027,6 +1048,74 @@ containers:
             .await
             .unwrap_err();
         assert_eq!(bad.code, 2);
+    }
+
+    #[tokio::test]
+    async fn prebuilt_publishes_what_other_runs_left_in_iii_build_without_compiling() {
+        fn no_compile(_: &binary::Lang, _: &Path, _: &str) -> Result<Vec<u8>, CliError> {
+            panic!("--prebuilt compiles nothing")
+        }
+        let dir = rust_project();
+        let targets = ["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"];
+        // One machine per target, their .iii/build/ gathered in one place.
+        for target in targets {
+            build(&binary_args(&dir, false, &[target]), None, fake_compile)
+                .await
+                .unwrap();
+        }
+        let prebuilt = |targets: &[&str]| BuildArgs {
+            prebuilt: true,
+            ..binary_args(&dir, true, targets)
+        };
+
+        let server = binary_registry(Json::Null).await;
+        build(
+            &prebuilt(&targets),
+            Some(Registry::new(&server.uri(), "wk_1".into())),
+            no_compile,
+        )
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let assets = requests
+            .iter()
+            .find(|r| r.url.path().ends_with("/assets"))
+            .unwrap();
+        let assets: Json = serde_json::from_slice(&assets.body).unwrap();
+        let assets = assets["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 2);
+        for target in targets {
+            let packed =
+                binary::pack("calc", target, format!("binary for {target}").as_bytes()).unwrap();
+            assert!(
+                assets
+                    .iter()
+                    .any(|a| a["target"] == target && a["sha256"] == packed.sha256.as_str())
+            );
+        }
+        assert!(requests.iter().any(|r| r.url.path() == "/publish"));
+
+        // A target no run left an archive for: nothing is published.
+        let server = binary_registry(Json::Null).await;
+        let error = build(
+            &prebuilt(&["x86_64-unknown-linux-musl", "aarch64-apple-darwin"]),
+            Some(Registry::new(&server.uri(), "wk_1".into())),
+            no_compile,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(
+            error.message.contains("calc-aarch64-apple-darwin.tar.gz"),
+            "{}",
+            error.message
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != "/publish" && !r.url.path().ends_with("/releases"))
+        );
     }
 
     #[tokio::test]
