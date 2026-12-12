@@ -1,3 +1,9 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
 //! Project the registered `interface.json` entry onto the facts needed for tier checks.
 //! Keep inherited evidence separate. Resolved host/port, defaults, and addresses do not
 //! belong to the graph. This projection does not decide whether registration succeeds.

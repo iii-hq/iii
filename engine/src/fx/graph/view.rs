@@ -1,3 +1,9 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
 //! Computes the view of one function: its own items, its current hop, its entry
 //! (the closure over calls and learned edges), its provenance, its retained
 //! members, its restrictions and the guard that the copies add. The version is

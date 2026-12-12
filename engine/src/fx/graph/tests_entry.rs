@@ -1,3 +1,9 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
 //! Tests of the entry decision with copies, of the closure against an independent
 //! fixed-point oracle, of narrowing and recovery of a cycle, and of the stability
 //! and framing of versions.

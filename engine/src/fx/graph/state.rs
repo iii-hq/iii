@@ -1,3 +1,9 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
 //! The mutable side of a namespace graph: registrations, learned calls, ceilings,
 //! hosted marks and disconnects. Each change recomputes the views it can reach
 //! through the reverse edges, once, then publishes a new immutable snapshot.
