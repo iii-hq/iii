@@ -32,6 +32,16 @@ pub enum Language {
     Python,
 }
 
+impl Language {
+    /// The manifest's `language`, which iii cloud runs a bundle by.
+    fn name(self) -> &'static str {
+        match self {
+            Language::Node => "node",
+            Language::Python => "python",
+        }
+    }
+}
+
 pub struct Bundle {
     pub bytes: Vec<u8>,
     pub sha256: String,
@@ -89,7 +99,7 @@ pub fn manifest_for(
     let mut manifest = if own.is_file() {
         let text = std::fs::read_to_string(&own)
             .map_err(|e| CliError::failed(format!("cannot read {}: {e}", own.display())))?;
-        let doc: Value = serde_yaml::from_str(&text).map_err(|e| {
+        let mut doc: Value = serde_yaml::from_str(&text).map_err(|e| {
             CliError::usage(format!(
                 "{} is not valid YAML ({e}): fix it and run `iii build` again",
                 own.display()
@@ -103,6 +113,17 @@ pub fn manifest_for(
                 deploy.unwrap_or("(none)")
             )));
         }
+        // iii cloud refuses to run a bundle whose manifest names no `language` (or a `runtime`
+        // string), so a manifest written for a local `iii` gets the one its folder shows.
+        let named = ["language", "runtime"]
+            .iter()
+            .any(|key| doc.get(*key).and_then(Value::as_str).is_some());
+        if !named
+            && let Ok(language) = detect_language(dir)
+            && let Some(doc) = doc.as_mapping_mut()
+        {
+            doc.insert("language".into(), language.name().into());
+        }
         doc
     } else {
         let language = detect_language(dir)?;
@@ -113,14 +134,7 @@ pub fn manifest_for(
         let mut put = |key: &str, value: Value| doc.insert(key.into(), value);
         put("iii", "v1".into());
         put("name", name.into());
-        put(
-            "language",
-            match language {
-                Language::Node => "node",
-                Language::Python => "python",
-            }
-            .into(),
-        );
+        put("language", language.name().into());
         put("deploy", "bundle".into());
         let image = base_image.or((language == Language::Python).then_some(PYTHON_IMAGE));
         if let Some(image) = image {
@@ -478,6 +492,24 @@ mod tests {
         assert_eq!(manifest["name"], Value::from("@acme/orders"));
         assert_eq!(manifest["scripts"]["install"], Value::from(""));
         assert_eq!(added, None);
+    }
+
+    #[test]
+    fn an_own_manifest_without_a_language_gets_the_one_its_folder_shows() {
+        let manifest =
+            |files: &[(&str, &str)]| manifest_for(project(files).path(), "@acme/w", None, None);
+        let node = "name: w\ndeploy: bundle\nscripts:\n  start: node a.js\n";
+        let (built, _) = manifest(&[("iii.worker.yaml", node), ("package.json", "{}")]).unwrap();
+        assert_eq!(built["language"], Value::from("node"));
+
+        // A manifest that names one keeps it, even against the folder.
+        let python = "name: w\ndeploy: bundle\nlanguage: python\nruntime:\n  base_image: python:3.12-slim\nscripts:\n  start: python a.py\n";
+        let (built, _) = manifest(&[("iii.worker.yaml", python), ("package.json", "{}")]).unwrap();
+        assert_eq!(built["language"], Value::from("python"));
+
+        // A folder that doesn't tell leaves it as it is.
+        let (built, _) = manifest(&[("iii.worker.yaml", node)]).unwrap();
+        assert!(built.get("language").is_none());
     }
 
     #[test]
