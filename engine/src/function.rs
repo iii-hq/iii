@@ -126,6 +126,7 @@ pub enum FunctionChange {
 /// Called synchronously on every register/remove with
 /// `(change, namespace, function_id)`. Must not block.
 pub type FunctionChangeListener = dyn Fn(FunctionChange, &str, &str) + Send + Sync;
+type PublicationListener = dyn Fn(FunctionChange, &str, &str, &Arc<HandlerFn>) + Send + Sync;
 
 // Borrow both key components without changing the registry's stored tuple keys.
 // Also how the observer registry looks up `(namespace, id)` without allocating.
@@ -173,9 +174,9 @@ pub struct FunctionsRegistry {
     pub functions: Arc<DashMap<(String, String), Function>>,
     pub(crate) active_scope: Arc<std::sync::Mutex<Option<crate::workers::reload::ScopeBuilder>>>,
     change_listener: Arc<RwLock<Option<Arc<FunctionChangeListener>>>>,
-    /// The observer registry's listener, kept apart from `change_listener`,
-    /// which `engine::on-functions-changed` replaces on every reload.
-    observer_listener: Arc<RwLock<Option<Arc<FunctionChangeListener>>>>,
+    /// The engine's internal publication listener also sees the exact handler
+    /// being installed or removed; it must not look the id up again.
+    observer_listener: Arc<RwLock<Option<Arc<PublicationListener>>>>,
 }
 
 impl FunctionsRegistry {
@@ -213,18 +214,34 @@ impl FunctionsRegistry {
 
     /// Installs the observer registry's listener. Told about every change
     /// before `change_listener`, so observers settle first.
-    pub(crate) fn set_observer_listener(&self, listener: Arc<FunctionChangeListener>) {
+    pub(crate) fn set_observer_listener(&self, listener: Arc<PublicationListener>) {
         if let Ok(mut slot) = self.observer_listener.write() {
             *slot = Some(listener);
         }
     }
 
-    fn notify_change(&self, change: FunctionChange, namespace: &str, function_id: &str) {
-        for slot in [&self.observer_listener, &self.change_listener] {
-            let listener = slot.read().ok().and_then(|slot| slot.clone());
-            if let Some(listener) = listener {
-                listener(change, namespace, function_id);
-            }
+    fn notify_change(
+        &self,
+        change: FunctionChange,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+    ) {
+        let observer = self
+            .observer_listener
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(listener) = observer {
+            listener(change, namespace, function_id, handler);
+        }
+        let change_listener = self
+            .change_listener
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(listener) = change_listener {
+            listener(change, namespace, function_id);
         }
     }
 
@@ -251,8 +268,14 @@ impl FunctionsRegistry {
                 namespace.purple()
             );
         }
+        let handler = function.handler.clone();
         self.functions.insert(key, function);
-        self.notify_change(FunctionChange::Registered, namespace, &function_id);
+        self.notify_change(
+            FunctionChange::Registered,
+            namespace,
+            &function_id,
+            &handler,
+        );
 
         // `function_ids` holds bare ids, not `(ns, id)`. Scopes only ever
         // capture in-process/builtin workers, which register into
@@ -273,10 +296,14 @@ impl FunctionsRegistry {
     pub fn remove(&self, namespace: &str, function_id: &str) {
         let removed = self
             .functions
-            .remove(&(namespace, function_id) as &dyn FunctionKey)
-            .is_some();
-        if removed {
-            self.notify_change(FunctionChange::Unregistered, namespace, function_id);
+            .remove(&(namespace, function_id) as &dyn FunctionKey);
+        if let Some((_, function)) = removed {
+            self.notify_change(
+                FunctionChange::Unregistered,
+                namespace,
+                function_id,
+                &function.handler,
+            );
         }
         // Prunes by bare id across namespaces — see the note in
         // `register_function_ns`; the scope only holds default-ns builtin ids

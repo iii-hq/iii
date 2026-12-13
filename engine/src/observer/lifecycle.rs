@@ -670,6 +670,8 @@ pub(crate) struct FailureCounters {
     /// The target was gone when the activation started, or went away before
     /// answering.
     pub target_unavailable: AtomicU64,
+    /// The observer's FX policy did not authorize delivery.
+    pub fx_denied: AtomicU64,
     /// The target answered with an error.
     pub target_error: AtomicU64,
 }
@@ -694,6 +696,7 @@ pub(crate) mod failure_reasons {
     pub const TIMEOUT: &str = "TIMEOUT";
     pub const TARGET_UNAVAILABLE: &str = "TARGET_UNAVAILABLE";
     pub const TARGET_ERROR: &str = "TARGET_ERROR";
+    pub const FX_DENIED: &str = "FX_DENIED";
 }
 
 impl FailureCounters {
@@ -701,6 +704,7 @@ impl FailureCounters {
         let counter = match reason {
             failure_reasons::TIMEOUT => &self.timeout,
             failure_reasons::TARGET_UNAVAILABLE => &self.target_unavailable,
+            failure_reasons::FX_DENIED => &self.fx_denied,
             _ => &self.target_error,
         };
         counter.fetch_add(1, Ordering::Relaxed);
@@ -714,6 +718,7 @@ impl FailureCounters {
                 &self.target_unavailable,
             ),
             (failure_reasons::TARGET_ERROR, &self.target_error),
+            (failure_reasons::FX_DENIED, &self.fx_denied),
         ]
         .into_iter()
         .map(|(reason, count)| (reason.to_string(), count.load(Ordering::Relaxed)))
@@ -1896,6 +1901,7 @@ mod tests {
             workers,
             Arc::downgrade(&invocations),
             Arc::new(DashMap::new()),
+            Arc::default(),
         );
 
         // The first fills the connection's channel; the rest wait in its

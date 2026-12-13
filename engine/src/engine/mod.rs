@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-mod fx_graph;
+pub(crate) mod fx_graph;
 use std::{borrow::Cow, collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
@@ -655,23 +655,34 @@ impl Engine {
         let invocations = Arc::new(InvocationHandler::new());
         let observers = Arc::new(crate::observer::ObserverRegistry::new());
         let function_owners = Arc::new(DashMap::new());
+        let fx_graphs = Arc::new(fx_graph::FxGraphs::default());
         observers.attach(
             functions.clone(),
             worker_registry.clone(),
             Arc::downgrade(&invocations),
             Arc::clone(&function_owners),
+            fx_graphs.clone(),
         );
         invocations.set_observers(observers.clone());
         // Weak: the registry is owned by this engine through `observers`.
         let listener = Arc::downgrade(&observers);
-        let fx_graphs = Arc::new(fx_graph::FxGraphs::default());
         let graph_listener = fx_graphs.clone();
         let owners = function_owners.clone();
         let workers = Arc::downgrade(&worker_registry);
         functions.set_observer_listener(Arc::new(
-            move |change: crate::function::FunctionChange, namespace: &str, function_id: &str| {
+            move |change: crate::function::FunctionChange,
+                  namespace: &str,
+                  function_id: &str,
+                  handler: &Arc<crate::function::HandlerFn>| {
                 if let Some(workers) = workers.upgrade() {
-                    graph_listener.on_change(change, namespace, function_id, &owners, &workers);
+                    graph_listener.on_change(
+                        change,
+                        namespace,
+                        function_id,
+                        handler,
+                        &owners,
+                        &workers,
+                    );
                 }
                 if let Some(observers) = listener.upgrade() {
                     observers.on_function_change(change, namespace, function_id);
@@ -951,6 +962,7 @@ impl Engine {
         data: &Value,
         action: Option<&crate::protocol::CallAction>,
         caller: Option<&crate::protocol::Caller>,
+        allow_mock: bool,
     ) -> bool {
         if !self.calls.is_on() || function_id.starts_with(calls_record::OWN_PREFIX) {
             return false;
@@ -976,7 +988,7 @@ impl Engine {
                 .route(effective_namespace(namespace), function_id, Some(worker.id))
                 .is_ok();
         let enqueued = matches!(action, Some(crate::protocol::CallAction::Enqueue { .. }));
-        let mock = if allowed && !enqueued {
+        let mock = if allow_mock && allowed && !enqueued {
             self.calls.mock_for(function_id, data)
         } else {
             None
@@ -1321,6 +1333,26 @@ impl Engine {
             // `resolved_namespace` is where the function was found: the
             // observer hook keys on it.
             Ok((resolved_namespace, function)) => {
+                let fx_path = match fx_path {
+                    Some(path) => {
+                        let checked = self
+                            .observers
+                            .route(resolved_namespace, function_id, Some(worker.id))
+                            .and_then(|_| {
+                                self.fx_graphs.check_route(
+                                    resolved_namespace,
+                                    function_id,
+                                    &function,
+                                    &path,
+                                )
+                            });
+                        match checked {
+                            Ok(path) => Some(path),
+                            Err(error) => return Ok(Err(error)),
+                        }
+                    }
+                    None => None,
+                };
                 if !crate::workers::telemetry::is_iii_builtin_function_id(function_id) {
                     crate::workers::telemetry::collector::mark_user_function_invoked();
                 }
@@ -1395,7 +1427,7 @@ impl Engine {
         caller: Option<Box<crate::protocol::Caller>>,
         observe_depth: Option<u32>,
         fx_path: Option<crate::fx::context::FxPath>,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         // The canonical engine span for an invocation is the `call <fn>` span
         // opened in `InvocationHandler::handle_invocation`. We intentionally do
         // NOT open a separate `handle_invocation` span here: it produced a
@@ -1514,7 +1546,7 @@ impl Engine {
                 }
             }
             .instrument(span),
-        );
+        )
     }
 
     /// Starts buffering `worker`'s registrations until its namespace is known,
@@ -1977,20 +2009,11 @@ impl Engine {
                         .fx_bindings
                         .resolve(*fx_context, &self.connection_namespace(worker))
                 };
-                let inherited = inherited.and_then(|path| {
-                    // These branches do not yet carry restricted context (next R6 step).
-                    // A restricted continuation must not silently start a fresh tree.
-                    if path.is_some()
-                        && (activation.is_some()
-                            || matches!(action, Some(crate::protocol::CallAction::Enqueue { .. })))
-                    {
-                        Err(ErrorBody::new(
-                            "FX_DENIED",
-                            "This route does not support restricted FX continuations",
-                        ))
-                    } else {
-                        Ok(path)
-                    }
+                let inherited = inherited.map(|parent| {
+                    crate::fx::context::FxPath::with_worker(
+                        parent,
+                        worker.fx_scope.current.load().as_deref(),
+                    )
                 });
                 let fx_path = match inherited {
                     Ok(path) => path,
@@ -2068,7 +2091,10 @@ impl Engine {
                     };
                     let function_id = function_id.clone();
                     tokio::spawn(async move {
-                        let outcome = engine.observers.observer_call(&worker, call).await;
+                        let outcome = engine
+                            .observers
+                            .observer_call_with_fx(&worker, call, fx_path)
+                            .await;
                         if let Some(invocation_id) = answer {
                             let (result, error) = match outcome {
                                 Ok(result) => (result, None),
@@ -2115,6 +2141,7 @@ impl Engine {
                         data,
                         action.as_ref(),
                         caller.as_deref(),
+                        fx_path.is_none(),
                     )
                     .await
                 {
@@ -2385,6 +2412,39 @@ impl Engine {
 
                 match action {
                     Some(crate::protocol::CallAction::Enqueue { queue }) => {
+                        if let Some(path) = &fx_path {
+                            let ns = effective_namespace(namespace);
+                            let checked = self
+                                .observers
+                                .route(ns, function_id, Some(worker.id))
+                                .and_then(|_| {
+                                    self.resolve_function_handler(namespace.as_deref(), function_id)
+                                })
+                                .and_then(|(ns, handler)| {
+                                    self.fx_graphs.check_route(ns, function_id, &handler, path)
+                                });
+                            if let Err(error) = checked {
+                                if let Some(id) = invocation_id {
+                                    self.send_msg(
+                                        worker,
+                                        Message::InvocationResult {
+                                            invocation_id: *id,
+                                            function_id: function_id.clone(),
+                                            result: None,
+                                            error: Some(error),
+                                            traceparent: traceparent.clone(),
+                                            baggage: baggage.clone(),
+                                            matched: None,
+                                            delivered: false,
+                                        },
+                                    )
+                                    .await;
+                                }
+                                return Ok(());
+                            }
+                            // Only admission is authorized by the current path.
+                            // The consumer starts a fresh tree, with no delivery reference.
+                        }
                         let engine = self.clone();
                         let worker = worker.clone();
                         let invocation_id = *invocation_id;
@@ -2556,6 +2616,14 @@ impl Engine {
                     }
 
                     Some(crate::protocol::CallAction::Void) | None => {
+                        // A tiered SDK announces with void and can send its first call
+                        // immediately. Do not read the next frame before installing its limit.
+                        let tier_announcement = function_id == "engine::workers::register"
+                            && data.get("fx").is_some_and(|fx| fx.get("tiers").is_some())
+                            && self.is_engine_owned_builtin(
+                                effective_namespace(namespace),
+                                function_id,
+                            );
                         // Void never sends a result, even if the caller supplied an ID.
                         let invocation_id = if action.is_none() {
                             *invocation_id
@@ -2576,7 +2644,9 @@ impl Engine {
                         else {
                             unreachable!("matched InvokeFunction above");
                         };
-                        self.spawn_invoke_function(
+                        let installed =
+                            tier_announcement.then(|| worker.fx_scope.installed.notified());
+                        let task = self.spawn_invoke_function(
                             worker,
                             function_id,
                             namespace,
@@ -2589,6 +2659,19 @@ impl Engine {
                             observe_depth,
                             fx_path,
                         );
+                        if let Some(installed) = installed {
+                            // The rest of the registration may replay observers or
+                            // dispatch hooks that need this socket to read again.
+                            tokio::select! {
+                                biased;
+                                _ = installed => {},
+                                result = task => {
+                                    result?;
+                                    self.abort_namespace_resolution(worker);
+                                    return Err(anyhow::anyhow!("FX worker announcement did not install its limit"));
+                                }
+                            }
+                        }
                         Ok(())
                     }
                 }
@@ -3502,7 +3585,20 @@ impl Engine {
         let ctx = tracing::Span::current().context();
         let traceparent = inject_traceparent_from_context(&ctx);
         let baggage = inject_baggage_from_context(&ctx);
-        let invocation_ctx = crate::observer::InvocationCtx::internal_forward(namespace);
+        let mut invocation_ctx = crate::observer::InvocationCtx::internal_forward(namespace);
+        if let Some(fx) = invocation_ctx.fx_delivery() {
+            let checked = self
+                .observers
+                .route(namespace, &function_id, None)
+                .and_then(|_| {
+                    self.fx_graphs
+                        .check_route(namespace, &function_id, &function, fx.path())
+                });
+            match checked {
+                Ok(path) => invocation_ctx = invocation_ctx.with_fx_path(path, namespace),
+                Err(error) => return std::future::ready(Err(error)).left_future(),
+            }
+        }
 
         let invocation = self.invocations.handle_invocation_with_handler(
             None,
@@ -3518,15 +3614,17 @@ impl Engine {
             invocation_ctx,
         );
         // Adapt the existing future without an extra async frame for its arguments.
-        invocation.map(|result| match result {
-            Ok(result) => result,
-            Err(err) => Err(ErrorBody {
-                code: "invocation_error".into(),
-                message: err.to_string(),
-                stacktrace: None,
-                details: None,
-            }),
-        })
+        invocation
+            .map(|result| match result {
+                Ok(result) => result,
+                Err(err) => Err(ErrorBody {
+                    code: "invocation_error".into(),
+                    message: err.to_string(),
+                    stacktrace: None,
+                    details: None,
+                }),
+            })
+            .right_future()
     }
 
     /// Admission uses the same permission as the subsequent worker announcement,

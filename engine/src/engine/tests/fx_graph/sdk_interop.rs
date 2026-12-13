@@ -130,7 +130,7 @@ async fn restricted_sdk_child_round_trip() {
         .unwrap()
         .0;
     let host = engine.worker_registry.get_worker(&owner).unwrap();
-    let scope = serde_json::from_value(json!({"origin":{"worker":"interop"},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"}}]})).unwrap();
+    let scope = serde_json::from_value(json!({"origin":{"worker":"interop"},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]})).unwrap();
     let path = FxPath::try_from(vec![scope]).unwrap();
     let details = json!({"scope":{"tiers":["reader"]}});
     let invoke = engine.remember_invocation(
@@ -161,7 +161,7 @@ async fn restricted_sdk_child_round_trip() {
             leaf.fx_bindings
                 .resolve(Some(reference), DEFAULT_NAMESPACE)
                 .unwrap()
-                == Some(path)
+                == Some(path.entered(HOST, true).entered(LEAF, true))
         );
         // The parent lease is still live, yet cannot resolve the child's reference.
         assert!(

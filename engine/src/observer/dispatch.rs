@@ -65,6 +65,7 @@ use uuid::Uuid;
 use super::{
     FnKey, ObserverRegistry,
     context::{ENGINE_CALLER_NAME, InvocationCtx},
+    fx::CheckedObserverRoute,
     lifecycle::{
         CANCELLED, Deliver, INVALID_REPORT, Observer, PendingActivation, failure_reasons, lock,
         now_ms,
@@ -72,6 +73,7 @@ use super::{
     owner::{ActiveSet, Needs},
 };
 use crate::{
+    fx::context::FxPath,
     invocation::{
         Dispatch, RoutedInvocationId,
         encoded::{EncodedJson, ObjectWriter},
@@ -1881,6 +1883,22 @@ impl ObserverRegistry {
             count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
             return;
         };
+        let fx_path = match self
+            .fx_observer_path(deps, observer, None)
+            .and_then(|path| {
+                path.map(|path| {
+                    deps.fx
+                        .check_route(target_namespace, target_function, &handler, &path)
+                })
+                .transpose()
+            }) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
+                count_failure(observer, failure_reasons::FX_DENIED);
+                return;
+            }
+        };
         // One atomic add: `iii.observer.activations.total` follows from the
         // counters (see [`export_drops`]).
         observer
@@ -1919,6 +1937,10 @@ impl ObserverRegistry {
                 activation_id: Some(activation_id),
             },
         );
+        let ctx = match fx_path {
+            Some(path) => ctx.with_fx_path(path, target_namespace),
+            None => ctx,
+        };
         let (traceparent, baggage) = (
             event.traceparent.as_deref().map(String::from),
             event.baggage.as_deref().map(String::from),
@@ -2296,14 +2318,30 @@ impl ObserverRegistry {
         worker: &WorkerConnection,
         call: ObserverCall,
     ) -> Result<Option<Value>, ErrorBody> {
+        self.observer_call_with_fx(worker, call, None).await
+    }
+
+    pub(crate) async fn observer_call_with_fx(
+        self: &Arc<Self>,
+        worker: &WorkerConnection,
+        call: ObserverCall,
+        parent: Option<FxPath>,
+    ) -> Result<Option<Value>, ErrorBody> {
         let admitted = self
             .check_observer_call(worker.id, &call)
             .and_then(|observer| {
                 let depth = call.observe_depth.unwrap_or(0);
+                let checked = self
+                    .prepare_fx_observer_call(&observer, parent)
+                    .inspect_err(|error| {
+                        if error.code == "FX_DENIED" {
+                            count_failure(&observer, failure_reasons::FX_DENIED);
+                        }
+                    })?;
                 self.admit_observer_call(&observer, depth, call.fire_and_forget)
-                    .map(|slot| (observer, slot, depth))
+                    .map(|slot| (observer, slot, depth, checked))
             });
-        let (observer, _slot, depth) = match admitted {
+        let (observer, _slot, depth, checked) = match admitted {
             Ok(admitted) => admitted,
             Err(refusal) => {
                 if call.fire_and_forget {
@@ -2318,7 +2356,7 @@ impl ObserverRegistry {
                 return Err(refusal);
             }
         };
-        self.route_observer_call(worker, &observer, call, depth)
+        self.route_observer_call(worker, &observer, call, depth, checked)
             .await
     }
 
@@ -2469,6 +2507,7 @@ impl ObserverRegistry {
         observer: &Arc<Observer>,
         call: ObserverCall,
         depth: u32,
+        checked: Option<CheckedObserverRoute>,
     ) -> Result<Option<Value>, ErrorBody> {
         let Some(deps) = self.deps.get() else {
             return Err(ErrorBody::new(
@@ -2483,15 +2522,23 @@ impl ObserverRegistry {
             ));
         };
         let (target_namespace, target_function) = &*observer.target;
-        let Some(handler) = deps
-            .functions
-            .get_handler(target_namespace, target_function)
-        else {
-            count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
-            return Err(ErrorBody::new(
-                "function_not_found",
-                format!("Function {target_function} not found in namespace {target_namespace}."),
-            ));
+        let (handler, fx_path) = match checked {
+            Some((handler, path)) => (handler, Some(path)),
+            None => match deps
+                .functions
+                .get_handler(target_namespace, target_function)
+            {
+                Some(handler) => (handler, None),
+                None => {
+                    count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
+                    return Err(ErrorBody::new(
+                        "function_not_found",
+                        format!(
+                            "Function {target_function} not found in namespace {target_namespace}."
+                        ),
+                    ));
+                }
+            },
         };
         if let Some(metrics) = super::metrics() {
             metrics.observer_activations_total.add(
@@ -2512,6 +2559,10 @@ impl ObserverRegistry {
                 activation_id: Some(Uuid::new_v4().to_string()),
             },
         );
+        let ctx = match fx_path {
+            Some(path) => ctx.with_fx_path(path, target_namespace),
+            None => ctx,
+        };
         let invocation_id = call.invocation_id.map_or_else(
             || RoutedInvocationId::Generated(Uuid::new_v4()),
             RoutedInvocationId::Requested,

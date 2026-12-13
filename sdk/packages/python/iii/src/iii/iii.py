@@ -39,7 +39,7 @@ from . import _wire_json
 from . import streams as _streams
 from ._channels import resolve_headers
 from ._fn import attach
-from ._fx_env import FX_ENV, parse_fx_env
+from ._fx_env import FX_ENV, WorkerFx, parse_fx_env, parse_fx_option
 from ._interface import Interface
 from .errors import (
     InvocationError,
@@ -590,8 +590,8 @@ class III:
         >>> worker = register_worker('ws://localhost:49134', InitOptions(worker_name='my-worker'))
     """
 
-    # iii fx: the ceiling from ``III_FX``, read once in ``__init__``. ``None``: no ``fx``.
-    _fx: dict[str, str] | None = None
+    # Resolved once at construction. ``None`` means omit ``fx`` from registration.
+    _fx: WorkerFx | None = None
 
     def _call_namespace(self, explicit: str | None, source: str) -> str | None:
         """The namespace one call or one binding resolves in.
@@ -660,10 +660,18 @@ class III:
         return managed if managed and managed.strip() else None
 
     def __init__(self, address: str, options: InitOptions | None = None) -> None:
-        # iii fx: a bad III_FX raises here, before anything starts.
-        self._fx = parse_fx_env(os.environ.get(FX_ENV))
         self._address = address
         self._options = options or InitOptions()
+        # Validate both sources before starting the worker, even the overridden option.
+        self._fx = parse_fx_env(os.environ.get(FX_ENV))
+        option_tiers = parse_fx_option(self._options.fx)
+        if option_tiers is not None:
+            if self._fx is None:
+                self._fx = {"tiers": option_tiers}
+            elif "tiers" in self._fx:
+                log.warning('%s "tiers" override InitOptions.fx tiers', FX_ENV)
+            else:
+                self._fx["tiers"] = option_tiers
         self._ws: ClientConnection | None = None
         self._functions: dict[str, RemoteFunctionData] = {}
         self._pending: dict[str, _PendingInvocation] = {}
@@ -4109,7 +4117,7 @@ class III:
         isolation = os.environ.get("III_ISOLATION")
         if isolation:
             metadata["isolation"] = isolation
-        # iii fx: the ceiling that compose gave the worker. Absent with no III_FX.
+        # Keep ceilings and tiers together under the existing registration field.
         if self._fx is not None:
             metadata["fx"] = dict(self._fx)
         if self._options.worker_description:
@@ -4223,11 +4231,11 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
     flushes registrations once connected. Use
     ``add_connection_state_listener`` to observe the actual transition.
 
-    iii compose sets ``III_FX`` for each worker that it starts. This call reads
-    it once and the worker sends it to the engine as its ``fx``. It raises
-    ``ValueError`` when ``III_FX`` is set and is not a JSON object with only a
-    ``ceiling`` that is one of ``unknown``, ``self-declared``, ``declared``,
-    ``confirmed``.
+    iii compose can set ``III_FX`` with a ``ceiling``, ``tiers``, or both.
+    This call reads it once and sends the resolved configuration as ``fx``.
+    ``InitOptions.fx`` can supply tiers only; if both sources supply tiers,
+    ``III_FX`` wins and a warning is logged. Both sources are validated before
+    the connection starts.
 
     Args:
         address: WebSocket URL of the III engine (e.g. ``ws://localhost:49134``). When omitted,
@@ -4240,7 +4248,7 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
 
     Raises:
         ConnectionError: If the connection fails or exceeds max retries.
-        ValueError: If ``III_FX`` is bad (see above).
+        ValueError: If ``III_FX`` or ``InitOptions.fx`` is invalid.
 
     Examples:
         >>> from iii import register_worker, InitOptions

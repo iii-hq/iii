@@ -62,30 +62,53 @@
       "expect": { "error": "III_FX must be a JSON object such as {\"ceiling\":\"confirmed\"}, not 3" }
     },
     {
-      "name": "no ceiling",
+      "name": "empty object, not a configuration",
       "env": "{}",
-      "expect": { "error": "III_FX has no \"ceiling\": give one of unknown, self-declared, declared, confirmed" }
+      "expect": { "error": "III_FX must contain \"ceiling\" or \"tiers\"" }
     },
     {
-      "name": "another key (tiers come later)",
+      "name": "wrong type for tiers",
       "env": "{\"ceiling\":\"confirmed\",\"tiers\":{}}",
-      "expect": { "error": "III_FX has an unknown key \"tiers\": the only key is \"ceiling\"" }
+      "expect": { "error": "III_FX \"tiers\"" }
     },
     {
-      "name": "only another key: the unknown key is named first",
+      "name": "sealed is reserved for a later release",
       "env": "{\"sealed\":true}",
-      "expect": { "error": "III_FX has an unknown key \"sealed\": the only key is \"ceiling\"" }
+      "expect": { "error": "III_FX has an unknown key \"sealed\"" }
     },
     {
       "name": "two other keys: the first in sorted order is named",
-      "env": "{\"tiers\":1,\"sealed\":true,\"ceiling\":\"confirmed\"}",
-      "expect": { "error": "III_FX has an unknown key \"sealed\": the only key is \"ceiling\"" }
+      "env": "{\"zzz\":1,\"sealed\":true,\"ceiling\":\"confirmed\"}",
+      "expect": { "error": "III_FX has an unknown key \"sealed\"" }
     },
     {
       "name": "a key in capitals is another key",
       "env": "{\"Ceiling\":\"confirmed\"}",
-      "expect": { "error": "III_FX has an unknown key \"Ceiling\": the only key is \"ceiling\"" }
+      "expect": { "error": "III_FX has an unknown key \"Ceiling\"" }
     },
+    {
+      "name": "tiers without a ceiling",
+      "env": "{\"tiers\":[{\"name\":\"read-only\",\"grade\":\"declared\",\"effects\":{\"read\":\"all\",\"connects\":\"all\"}}]}",
+      "expect": { "fx": { "tiers": [{ "name": "read-only", "grade": "declared", "effects": { "read": "all", "connects": "all" } }] } }
+    },
+    {
+      "name": "multiple tiers and a ceiling with an explicit unknown grant",
+      "env": "{\"ceiling\":\"self-declared\",\"tiers\":[{\"name\":\"first\",\"grade\":\"confirmed\",\"effects\":{\"read\":[\"orders\",\"audit:Events\"],\"connects\":[\"orders:DATABASE_URL\"],\"io\":true},\"unknown\":[\"legacy::get\"]},{\"name\":\"second\",\"grade\":\"enforced\",\"effects\":{\"write\":[]}}]}",
+      "expect": { "fx": { "ceiling": "self-declared", "tiers": [{ "name": "first", "grade": "confirmed", "effects": { "read": ["orders", "audit:Events"], "connects": ["orders:DATABASE_URL"], "io": true }, "unknown": ["legacy::get"] }, { "name": "second", "grade": "enforced", "effects": { "write": [] } }] } }
+    },
+    { "name": "empty tiers", "env": "{\"tiers\":[]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "null tiers", "env": "{\"tiers\":null}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "duplicate tier names", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{}},{\"name\":\"a\",\"grade\":\"confirmed\",\"effects\":{}}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "invalid tier name", "env": "{\"tiers\":[{\"name\":\"Upper\",\"grade\":\"declared\",\"effects\":{}}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "unknown is not a policy grade", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"unknown\",\"effects\":{}}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "missing effects", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\"}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "unexpected tier key", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{},\"description\":\"do not accept\"}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "unexpected effect key", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"reads\":\"all\"}}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "io only supports true or absence", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"io\":false}}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "duplicate effect selector", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders\",\"orders\"]}}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "invalid effect selector", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders:\"]}}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "invalid connection entry", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"connects\":[\"DATABASE_URL\"]}}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "invalid function entry", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{},\"unknown\":[\"legacy\"]}]}", "expect": { "error": "III_FX \"tiers\"" } },
     {
       "name": "a grade in capitals",
       "env": "{\"ceiling\":\"Confirmed\"}",

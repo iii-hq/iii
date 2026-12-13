@@ -2415,6 +2415,7 @@ mod tests {
             Arc::new(crate::worker_connections::WorkerConnectionRegistry::new()),
             Arc::downgrade(&invocations),
             owners,
+            Arc::default(),
         );
         let (namespace, function_id) = key();
         assert!(registry.route(&namespace, &function_id, None).is_ok());

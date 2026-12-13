@@ -66,17 +66,31 @@ impl std::fmt::Debug for WorkerConnectionTelemetryMeta {
 #[derive(Default)]
 pub struct WorkerConnectionRegistry {
     pub workers: Arc<DashMap<Uuid, WorkerConnection>>,
+    has_fx_scope: AtomicBool,
 }
 
 impl WorkerConnectionRegistry {
     pub fn new() -> Self {
         Self {
             workers: Arc::new(DashMap::new()),
+            has_fx_scope: AtomicBool::new(false),
         }
     }
 
     pub fn get_worker(&self, id: &Uuid) -> Option<WorkerConnection> {
         self.workers.get(id).map(|w| w.value().clone())
+    }
+
+    pub(crate) fn has_fx_scope(&self) -> bool {
+        self.has_fx_scope.load(Ordering::Acquire)
+    }
+
+    /// The outer option distinguishes a disconnected creator from a live one
+    /// without a tier; neither path has to clone a full WorkerConnection.
+    pub(crate) fn fx_scope(&self, id: &Uuid) -> Option<Option<Arc<iii_fx_policy::ScopeLimit>>> {
+        self.workers
+            .get(id)
+            .map(|worker| worker.fx_scope.current.load_full())
     }
 
     /// Name-only lookup. Avoids cloning the whole `WorkerConnection`
@@ -209,17 +223,36 @@ impl WorkerConnectionRegistry {
     }
 
     /// Records the `fx` that `worker_id` sent on `engine::workers::register`.
-    pub fn set_worker_fx(&self, worker_id: &Uuid, fx: crate::fx::WorkerFx) {
-        if let Some(mut worker) = self.workers.get_mut(worker_id) {
-            worker.fx = Some(fx);
-        }
+    pub(crate) fn set_worker_fx(
+        &self,
+        worker_id: &Uuid,
+        mut fx: crate::fx::WorkerFx,
+        scope: Option<iii_fx_policy::ScopeLimit>,
+    ) -> Option<Arc<WorkerFxScope>> {
+        let mut worker = self.workers.get_mut(worker_id)?;
+        // Updating tiers does not lift an existing ceiling, or vice versa.
+        fx.ceiling = fx
+            .ceiling
+            .or_else(|| worker.fx.as_ref().and_then(|old| old.ceiling));
+        let installed = if let Some(scope) = scope {
+            self.has_fx_scope.store(true, Ordering::Release);
+            worker.fx_scope.current.store(Some(Arc::new(scope)));
+            Some(worker.fx_scope.clone())
+        } else {
+            if let Some(old) = &worker.fx {
+                fx.tiers.clone_from(&old.tiers);
+            }
+            None
+        };
+        worker.fx = Some(fx);
+        installed
     }
 
     /// The ceiling of `worker_id` (iii fx), when it sent one.
     pub fn fx_ceiling(&self, worker_id: &Uuid) -> Option<crate::fx::Grade> {
         self.workers
             .get(worker_id)
-            .and_then(|worker| worker.fx.map(|fx| fx.ceiling))
+            .and_then(|worker| worker.fx.as_ref().and_then(|fx| fx.ceiling))
     }
 
     /// Records the protocol features `worker_id` declared on
@@ -459,6 +492,8 @@ pub struct WorkerConnection {
     /// iii fx: the `fx` sent on `engine::workers::register`. Its ceiling caps
     /// the grade of each function of the worker. `None`: no ceiling.
     pub fx: Option<crate::fx::WorkerFx>,
+    /// The live policy of this connection, shared by already-cloned handles.
+    pub(crate) fx_scope: Arc<WorkerFxScope>,
     /// Namespace this connection registered with, reported via
     /// `engine::workers::register`. `None` means the worker sent no namespace
     /// and is treated as [`DEFAULT_NAMESPACE`] — read it through
@@ -533,6 +568,12 @@ pub struct WorkerConnection {
 /// `(previous connection, reattach token)` of a deferred `Reattach`.
 pub type PendingReattach = (Uuid, Option<String>);
 
+#[derive(Default)]
+pub(crate) struct WorkerFxScope {
+    pub current: arc_swap::ArcSwapOption<iii_fx_policy::ScopeLimit>,
+    pub installed: Notify,
+}
+
 impl WorkerConnection {
     /// Ends the session at once: aborts the writer, which fails the read
     /// loop's pending sends to it, and evicts the connection, so the read loop
@@ -569,6 +610,7 @@ impl WorkerConnection {
             pid: None,
             isolation: None,
             fx: None,
+            fx_scope: Arc::default(),
             namespace: None,
             handshake_namespace: None,
             receive_message_limit: Arc::new(AtomicUsize::new(
@@ -616,6 +658,7 @@ impl WorkerConnection {
             pid: None,
             isolation: None,
             fx: None,
+            fx_scope: Arc::default(),
             namespace: None,
             handshake_namespace: None,
             session: Some(Arc::new(session)),

@@ -456,6 +456,7 @@ impl Cloud {
                 // (`III_WORKER_NAME`, `III_NAMESPACE`): the cloud's functions are in `default`.
                 identity: WorkerIdentityMode::Explicit,
                 namespace: Some("default".into()),
+                fx: None,
                 // The SDK exports spans to `<cloud>/_iii/ws/otel` with the Bearer: not for a CLI.
                 otel: Some(OtelConfig {
                     enabled: Some(false),

@@ -1450,14 +1450,14 @@ ceiling as `fx` on `engine::workers::register`:
 }
 ```
 
-| Field        | Default | Meaning                                                                                                                             |
-| ------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `fx`         | none    | An object with one key, `ceiling`. Absent: the worker has no ceiling.                                                               |
-| `fx.ceiling` | none    | Required in `fx`. The highest grade that a function of the worker can have: `unknown`, `self-declared`, `declared`, or `confirmed`. |
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `fx` | none | When present, an object with at least one of `ceiling` and `tiers`. Omit it if neither is set. |
+| `fx.ceiling` | none | Caps the worker's earned grades at `unknown`, `self-declared`, `declared`, or `confirmed`. |
+| `fx.tiers` | none | A nonempty list of named tier blocks; tier names must be unique. A ceiling by itself does not impose a tier. |
 
-The engine refuses an `fx` that is not an object, has another key, or has no grade in `ceiling`. It
-returns `INVALID_FX`, stores nothing for the worker, and closes the connection. No function of the
-connection stays registered.
+An invalid `fx` object (including `null`, unrecognized keys, or malformed tier blocks) returns
+`INVALID_FX` and closes the connection. Buffered function registrations are not released.
 
 The engine keeps the ceiling with the connection. The grade that counts for a function is the lower
 of two grades: the `effects.grade` that the function registered, and the ceiling of the worker that
@@ -1470,8 +1470,36 @@ reads it, so the order of `RegisterFunction` and `engine::workers::register` doe
 | `engine::workers::info`      | `worker.fx` | The `fx` that the worker sent. Absent when it sent none.                                                                          |
 | `iii call <function> --help` | `Effects`   | The grade that counts. When it is lower than `effects.grade`: both, as `self-declared (file: confirmed, ceiling: self-declared)`. |
 
-The engine does not check the ceiling. A client that does not use an iii SDK can send any ceiling,
-or none.
+The engine validates the registration but does not independently verify that a worker's declarations
+are true. A worker tier is a guard on routed iii calls, not an OS sandbox or a seal.
+
+## Worker tiers
+
+For a manually started worker, give the SDK a tiers-only `fx` option or set `III_FX` with `tiers` and/or
+`ceiling`. For example, this tier grants reads, requires at least `declared` evidence, and permits
+named or unnamed connections without granting the separate `io` effect:
+
+```json
+{"tiers":[{"name":"read-only","grade":"declared","effects":{"read":"all","connects":"all"}}]}
+```
+
+Each tier has `name`, `grade`, and `effects`, with optional `unknown` (function IDs or `"all"`).
+`effects` can grant `read`, `write`, `delete`, `connects`, and `io: true`. A resource grant is `"all"`
+or a list of workers or `worker:Type` selectors; connections are `"all"` or a list of
+`worker:VARIABLE` names. Omitted grants are closed. Within a worker the tiers combine per effect;
+across workers the limits intersect. `enforced` and `proven` are valid requirements but cannot be
+earned by this runtime.
+
+The engine checks the effective graph at the entry and current own effects at subsequent routed
+hops. A refusal returns `FX_DENIED` before delivery; policy diagnostics can include `tier`,
+`tier_from`, the required and found grades, missing effects or connections, the call path, a suggested
+change, and `graph_version`. The engine exempts its own hosted functions, not any ID prefix, and
+still applies existing access control. The same rules apply to `void` calls. For enqueue, the check
+happens before admission and is not a continuation at dequeue. Creating an observer requires read
+access to the source worker (not merely a resource type) and coverage of the target. When the
+observer fires the engine checks the creator's current limit; the target contributes no effects to
+the source function's graph. Worker middleware and legacy executors that cannot preserve a
+restricted delivery are refused; unrestricted calls remain compatible.
 
 ## Call record
 

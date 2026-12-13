@@ -1,38 +1,41 @@
-//! iii fx: the ceiling that compose gives the worker in `III_FX`, on the
-//! `engine::workers::register` frame.
-//!
-//! Wire-level, against the in-process mock: no engine needed. Every case runs
-//! in one test: `III_FX` is process-wide state, and cargo runs tests in
-//! threads. The parse cases that every SDK runs are in `src/fx_env.rs`.
+//! FX registration over an in-process WebSocket mock. Each environment is
+//! isolated in a child process so the test never mutates a live client's env.
 
-mod common;
+// Import the mock alone: `common` also installs a live-engine shutdown hook.
+#[path = "common/mock_engine.rs"]
+mod mock_engine;
 
-use std::time::Duration;
+use std::{process::Command, time::Duration};
 
 use serde_json::{Value, json};
+use tokio::{net::TcpListener, time::timeout};
 
 use iii_helpers::observability::OtelConfig;
-use iii_sdk::{IIIClient, InitOptions, WorkerIdentityMode, register_worker};
+use iii_sdk::{InitOptions, WorkerIdentityMode, iii::WorkerMetadata, register_worker};
 
-use common::mock_engine::MockEngine;
+use mock_engine::MockEngine;
 
 const WAIT: Duration = Duration::from_secs(5);
+const CASE: &str = "III_SDK_TEST_FX_CASE";
+const CEILING: &str = r#"{"ceiling":"self-declared"}"#;
+const ENV_TIERS: &str = r#"[{"name":"env-tier","grade":"confirmed","effects":{"read":"all"}}]"#;
 
-fn worker(mock: &MockEngine, identity: WorkerIdentityMode) -> IIIClient {
-    register_worker(
-        mock.url(),
-        InitOptions {
-            otel: Some(OtelConfig {
-                enabled: Some(false),
-                ..OtelConfig::default()
-            }),
-            identity,
-            ..InitOptions::default()
-        },
-    )
+fn options(fx: Option<Value>) -> InitOptions {
+    InitOptions {
+        metadata: Some(WorkerMetadata {
+            name: "fx-worker".to_owned(),
+            ..WorkerMetadata::default()
+        }),
+        otel: Some(OtelConfig {
+            enabled: Some(false),
+            ..OtelConfig::default()
+        }),
+        identity: WorkerIdentityMode::Explicit,
+        fx,
+        ..InitOptions::default()
+    }
 }
 
-/// The data of each `engine::workers::register` frame, once there are `count`.
 async fn registers(mock: &MockEngine, count: usize) -> Vec<Value> {
     let is_register = |m: &&Value| m["function_id"] == "engine::workers::register";
     let frames = mock
@@ -47,67 +50,117 @@ async fn registers(mock: &MockEngine, count: usize) -> Vec<Value> {
     data
 }
 
-fn set_fx(value: Option<&str>) {
-    // SAFETY: the only test of this binary; no other thread reads the
-    // environment while it changes.
-    unsafe {
-        match value {
-            Some(value) => std::env::set_var("III_FX", value),
-            None => std::env::remove_var("III_FX"),
+#[tokio::test]
+async fn iii_fx_on_the_register_frame() {
+    if let Ok(case) = std::env::var(CASE) {
+        check_case(&case).await;
+        return;
+    }
+
+    let env_only = format!(r#"{{"tiers":{ENV_TIERS}}}"#);
+    let both_env_fields = format!(r#"{{"ceiling":"confirmed","tiers":{ENV_TIERS}}}"#);
+    for (case, env) in [
+        ("absent", None),
+        ("ceiling", Some(CEILING)),
+        ("env", Some(env_only.as_str())),
+        ("option", Some("")),
+        ("combined", Some(CEILING)),
+        ("conflict", Some(both_env_fields.as_str())),
+        ("bad-env", Some(r#"{"ceiling":"confirmed","tiers":{}}"#)),
+        ("bad-option", Some(env_only.as_str())),
+        ("option-ceiling", None),
+    ] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "iii_fx_on_the_register_frame", "--nocapture"])
+            .env(CASE, case)
+            .env("III_INTERFACE", "")
+            .env("III_WORKER_NAME", "managed-worker")
+            .env_remove("HOME")
+            .env_remove("USERPROFILE");
+        if let Some(env) = env {
+            child.env("III_FX", env);
+        } else {
+            child.env_remove("III_FX");
         }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{case} failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 }
 
-#[tokio::test]
-async fn iii_fx_on_the_register_frame() {
-    let previous = std::env::var("III_FX").ok();
+async fn check_case(case: &str) {
+    let env_tiers: Value = serde_json::from_str(ENV_TIERS).unwrap();
+    let option_tiers = json!([{"name":"option-tier", "grade":"declared", "effects":{"write":[]}, "unknown":"all"}]);
+    let option = json!({"tiers":option_tiers});
+    let (fx, expected) = match case {
+        "absent" => (None, None),
+        "ceiling" => (None, Some(json!({"ceiling":"self-declared"}))),
+        "env" => (None, Some(json!({"tiers":env_tiers}))),
+        "option" => (Some(option.clone()), Some(option)),
+        "combined" => (
+            Some(option),
+            Some(json!({"ceiling":"self-declared", "tiers":option_tiers})),
+        ),
+        "conflict" => (
+            Some(option),
+            Some(json!({"ceiling":"confirmed", "tiers":env_tiers})),
+        ),
+        "bad-env" => {
+            assert_stops_before_dialing(option, r#"III_FX "tiers""#).await;
+            return;
+        }
+        "bad-option" => {
+            assert_stops_before_dialing(json!({"tiers":null}), r#"InitOptions.fx "tiers""#).await;
+            return;
+        }
+        "option-ceiling" => {
+            assert_stops_before_dialing(
+                json!({"ceiling":"unknown", "tiers":option_tiers}),
+                r#"InitOptions.fx must be an object with only a "tiers" key"#,
+            )
+            .await;
+            return;
+        }
+        _ => panic!("unknown FX test case {case}"),
+    };
 
-    // Sent beside `isolation`, read once at the start: the reconnect sends the
-    // same `fx` after the variable changed.
-    set_fx(Some(r#"{"ceiling":"self-declared"}"#));
     let mock = MockEngine::start().await;
-    let iii = worker(&mock, WorkerIdentityMode::Managed);
+    let mut options = options(fx);
+    let expected_name = if case == "ceiling" {
+        options.identity = WorkerIdentityMode::Managed;
+        "managed-worker"
+    } else {
+        "fx-worker"
+    };
+    let iii = register_worker(mock.url(), options);
     let first = registers(&mock, 1).await;
-    assert_eq!(first[0]["fx"], json!({ "ceiling": "self-declared" }));
-    set_fx(Some(r#"{"ceiling":"confirmed"}"#));
-    mock.close_active_connection();
-    let both = registers(&mock, 2).await;
-    assert_eq!(both[1]["fx"], json!({ "ceiling": "self-declared" }));
+    assert_eq!(first[0].get("fx"), expected.as_ref());
+    assert_eq!(first[0]["name"], expected_name);
+    assert_eq!(first[0]["telemetry"]["framework"], "iii-rust");
+    assert!(first[0]["features"].is_array());
+    if case == "conflict" {
+        mock.close_active_connection();
+        let both = registers(&mock, 2).await;
+        assert_eq!(both[1].get("fx"), expected.as_ref());
+    }
     iii.shutdown_async().await;
+}
 
-    // The identity mode does not change it, as for `III_ISOLATION`.
-    set_fx(Some(r#"{"ceiling":"declared"}"#));
-    let mock = MockEngine::start().await;
-    let iii = worker(&mock, WorkerIdentityMode::Explicit);
-    assert_eq!(
-        registers(&mock, 1).await[0]["fx"],
-        json!({ "ceiling": "declared" })
-    );
-    iii.shutdown_async().await;
-
-    // Not set: no `fx` key.
-    set_fx(None);
-    let mock = MockEngine::start().await;
-    let iii = worker(&mock, WorkerIdentityMode::Managed);
-    let data = registers(&mock, 1).await;
-    assert!(data[0].get("fx").is_none(), "{}", data[0]);
-    iii.shutdown_async().await;
-
-    // A bad value stops the worker at the start, before it connects.
-    set_fx(Some(r#"{"ceiling":"confirmed","tiers":{}}"#));
-    let mock = MockEngine::start().await;
-    let started = std::panic::catch_unwind(|| worker(&mock, WorkerIdentityMode::Managed));
-    let message = started.err().expect("a bad III_FX must stop the worker");
-    let message = message
-        .downcast_ref::<String>()
-        .cloned()
-        .unwrap_or_default();
+async fn assert_stops_before_dialing(fx: Value, error: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let started = std::panic::catch_unwind(|| register_worker(&url, options(Some(fx))));
+    let panic = started.err().expect("invalid FX must stop the worker");
+    let message = panic.downcast_ref::<String>().expect("panic message");
+    assert!(message.contains(error), "{message}");
     assert!(
-        message.contains(r#"III_FX has an unknown key "tiers""#),
-        "{message}"
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(mock.received_messages().is_empty());
-
-    set_fx(previous.as_deref());
 }

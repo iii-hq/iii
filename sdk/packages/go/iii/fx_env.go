@@ -4,65 +4,195 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"regexp"
 	"slices"
 	"strings"
 )
 
-// iii fx: the ceiling that iii compose gives the worker.
-//
-// Compose sets III_FX for each worker that it starts: a JSON object such as
-// {"ceiling":"self-declared"}. The client reads it once, in New, and sends it as fx in
-// engine::workers::register. The engine then counts no grade of the worker's functions
-// above the ceiling. Not set or empty: no fx. Any other value stops the worker at the
-// start. The cases that every SDK runs: sdk/fixtures/fx/iii-fx-cases.json.
-
-// fxEnv is the variable. Compose sets it for each worker that it starts.
+// Compose sets III_FX for each worker that it starts. New reads it once.
 const fxEnv = "III_FX"
 
-// fxGrades are the grades, from the lowest to the highest.
-var fxGrades = []string{"unknown", "self-declared", "declared", "confirmed"}
+// fxCeilings are earned grades. Enforced and proven are policy requirements only.
+var fxCeilings = []string{"unknown", string(FxGradeSelfDeclared), string(FxGradeDeclared), string(FxGradeConfirmed)}
 
-// workerFx is the fx of engine::workers::register.
+// workerFx is the fx object of engine::workers::register.
 type workerFx struct {
-	Ceiling string `json:"ceiling"`
+	Ceiling string          `json:"ceiling,omitempty"`
+	Tiers   json.RawMessage `json:"tiers,omitempty"` // validated and owned by the SDK
 }
 
-// parseFxEnv is the fx of engine::workers::register from the value of III_FX, or nil
-// when it is empty (not set). The error says why any other value is refused.
+// parseFxEnv returns nil when III_FX is unset or exactly empty. Other invalid
+// values are refused at startup. See sdk/fixtures/fx/iii-fx-cases.json.
 func parseFxEnv(env string) (*workerFx, error) {
 	if env == "" {
 		return nil, nil
 	}
+	decoder := json.NewDecoder(strings.NewReader(env))
+	decoder.UseNumber()
 	var value any
-	if err := json.Unmarshal([]byte(env), &value); err != nil {
+	if err := decoder.Decode(&value); err != nil {
 		return nil, fmt.Errorf("%s is not valid JSON: %w", fxEnv, err)
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("%s is not valid JSON: extra data after the first value", fxEnv)
 	}
 	object, ok := value.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf(`%s must be a JSON object such as {"ceiling":"confirmed"}, not %s`, fxEnv, fxJSON(value))
 	}
-	var unknown []string
-	for key := range object {
-		if key != "ceiling" {
-			unknown = append(unknown, key)
+	if key, ok := fxUnexpectedKey(object, "ceiling", "tiers"); ok {
+		return nil, fmt.Errorf(`%s has an unknown key %s: only "ceiling" and "tiers" are allowed`, fxEnv, fxJSON(key))
+	}
+	ceiling, hasCeiling := object["ceiling"]
+	tiers, hasTiers := object["tiers"]
+	if !hasCeiling && !hasTiers {
+		return nil, fmt.Errorf(`%s must contain "ceiling" or "tiers"`, fxEnv)
+	}
+	fx := &workerFx{}
+	if hasCeiling {
+		grade, ok := ceiling.(string)
+		if !ok || !slices.Contains(fxCeilings, grade) {
+			return nil, fmt.Errorf(`%s "ceiling" must be one of %s, not %s`, fxEnv, strings.Join(fxCeilings, ", "), fxJSON(ceiling))
+		}
+		fx.Ceiling = grade
+	}
+	if hasTiers {
+		if err := validateFxTiers(tiers); err != nil {
+			return nil, fmt.Errorf(`%s "tiers": %w`, fxEnv, err)
+		}
+		var err error
+		fx.Tiers, err = json.Marshal(tiers)
+		if err != nil {
+			return nil, fmt.Errorf(`%s "tiers": %w`, fxEnv, err)
 		}
 	}
-	if len(unknown) > 0 {
-		slices.Sort(unknown)
-		return nil, fmt.Errorf(`%s has an unknown key %s: the only key is "ceiling"`, fxEnv, fxJSON(unknown[0]))
-	}
-	ceiling, ok := object["ceiling"]
-	if !ok {
-		return nil, fmt.Errorf(`%s has no "ceiling": give one of %s`, fxEnv, strings.Join(fxGrades, ", "))
-	}
-	if grade, ok := ceiling.(string); ok && slices.Contains(fxGrades, grade) {
-		return &workerFx{Ceiling: grade}, nil
-	}
-	return nil, fmt.Errorf(`%s "ceiling" must be one of %s, not %s`, fxEnv, strings.Join(fxGrades, ", "), fxJSON(ceiling))
+	return fx, nil
 }
 
-// fxJSON is value as compact JSON, with <, > and & as they are, as the other SDKs
-// write it.
+func fxUnexpectedKey(object map[string]any, allowed ...string) (key string, found bool) {
+	for candidate := range object {
+		if !slices.Contains(allowed, candidate) && (!found || candidate < key) {
+			key, found = candidate, true
+		}
+	}
+	return key, found
+}
+
+// Match the policy input rules in crates/iii-fx-policy/src/{names,grade,limit}.rs.
+var (
+	fxNamePattern       = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
+	fxConnectKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	fxFunctionIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+(::[A-Za-z0-9_-]+)+$`)
+)
+
+func validFxSelector(value string) bool {
+	if left, right, ok := strings.Cut(value, ":"); ok {
+		return left != "" && right != "" && !strings.Contains(right, ":")
+	}
+	return fxNamePattern.MatchString(value)
+}
+
+func validFxConnection(value string) bool {
+	worker, key, ok := strings.Cut(value, ":")
+	return ok && fxNamePattern.MatchString(worker) && fxConnectKeyPattern.MatchString(key)
+}
+
+func validateFxTiers(value any) error {
+	tiers, ok := value.([]any)
+	if !ok || len(tiers) == 0 {
+		return fmt.Errorf("must be a nonempty array")
+	}
+	seen := make(map[string]bool, len(tiers))
+	for i, value := range tiers {
+		name, err := validateFxTier(value)
+		if err != nil {
+			return fmt.Errorf("tier %d: %w", i, err)
+		}
+		if seen[name] {
+			return fmt.Errorf("duplicate tier name %q", name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
+func validateFxTier(value any) (string, error) {
+	tier, ok := value.(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("must be an object")
+	}
+	if key, ok := fxUnexpectedKey(tier, "name", "grade", "effects", "unknown"); ok {
+		return "", fmt.Errorf("unknown key %q", key)
+	}
+	name, ok := tier["name"].(string)
+	if !ok || !fxNamePattern.MatchString(name) {
+		return "", fmt.Errorf(`"name" must match [a-z0-9][a-z0-9_.-]*`)
+	}
+	switch tier["grade"] {
+	case string(FxGradeSelfDeclared), string(FxGradeDeclared), string(FxGradeConfirmed), string(FxGradeEnforced), string(FxGradeProven):
+	default:
+		return "", fmt.Errorf(`"grade" must be self-declared, declared, confirmed, enforced, or proven`)
+	}
+	if err := validateFxEffects(tier["effects"]); err != nil {
+		return "", fmt.Errorf(`"effects": %w`, err)
+	}
+	if unknown, ok := tier["unknown"]; ok {
+		if err := validateFxGrant(unknown, fxFunctionIDPattern.MatchString); err != nil {
+			return "", fmt.Errorf(`"unknown": %w`, err)
+		}
+	}
+	return name, nil
+}
+
+func validateFxEffects(value any) error {
+	effects, ok := value.(map[string]any)
+	if !ok {
+		return fmt.Errorf("must be an object")
+	}
+	if key, ok := fxUnexpectedKey(effects, "read", "write", "delete", "connects", "io"); ok {
+		return fmt.Errorf("unknown key %q", key)
+	}
+	if io, ok := effects["io"]; ok && io != true {
+		return fmt.Errorf(`"io" must be true or omitted`)
+	}
+	for _, key := range []string{"read", "write", "delete", "connects"} {
+		if grant, ok := effects[key]; ok {
+			valid := validFxSelector
+			if key == "connects" {
+				valid = validFxConnection
+			}
+			if err := validateFxGrant(grant, valid); err != nil {
+				return fmt.Errorf("%q: %w", key, err)
+			}
+		}
+	}
+	return nil
+}
+
+func validateFxGrant(value any, valid func(string) bool) error {
+	if value == "all" {
+		return nil
+	}
+	names, ok := value.([]any)
+	if !ok {
+		return fmt.Errorf(`must be "all" or an array of strings`)
+	}
+	seen := make(map[string]bool, len(names))
+	for _, value := range names {
+		name, ok := value.(string)
+		if !ok || !valid(name) {
+			return fmt.Errorf("invalid entry %s", fxJSON(value))
+		}
+		if seen[name] {
+			return fmt.Errorf("duplicate entry %q", name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
+// fxJSON is compact JSON, without HTML escaping, for diagnostic messages.
 func fxJSON(value any) string {
 	var out bytes.Buffer
 	encoder := json.NewEncoder(&out)

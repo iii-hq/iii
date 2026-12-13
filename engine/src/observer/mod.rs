@@ -28,6 +28,7 @@ mod context;
 mod dispatch;
 pub mod engine_owned;
 pub mod events;
+mod fx;
 mod host_view;
 mod lifecycle;
 mod owner;
@@ -76,6 +77,7 @@ pub(crate) struct Deps {
     /// The engine's `(namespace, function_id)` → owning connection map: who
     /// may report for, deliver for and ack observers of a function.
     pub function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
+    pub fx: Arc<crate::engine::fx_graph::FxGraphs>,
 }
 
 /// One observer in an index, by identity: two observers under the same id
@@ -435,6 +437,7 @@ impl ObserverRegistry {
         workers: Arc<WorkerConnectionRegistry>,
         invocations: Weak<InvocationHandler>,
         function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
+        fx: Arc<crate::engine::fx_graph::FxGraphs>,
     ) {
         let _ = self.this.set(Arc::downgrade(self));
         let _ = self.deps.set(Deps {
@@ -442,6 +445,7 @@ impl ObserverRegistry {
             workers,
             invocations,
             function_owners,
+            fx,
         });
     }
 

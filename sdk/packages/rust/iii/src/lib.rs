@@ -212,6 +212,11 @@ pub struct InitOptions {
     /// this connection's metadata. Auxiliary connections should use
     /// [`WorkerIdentityMode::Explicit`].
     pub identity: WorkerIdentityMode,
+    /// A JSON object containing only a nonempty `tiers` array. Each tier has
+    /// `name`, `grade`, `effects`, and optional `unknown`.
+    /// If `III_FX` also supplies tiers, those take precedence after both
+    /// sources are validated. A ceiling can only come from `III_FX`.
+    pub fx: Option<serde_json::Value>,
 }
 
 /// Engine address used when neither an explicit address nor `III_URL` is set.
@@ -257,14 +262,16 @@ pub fn register_worker_from_env(options: InitOptions) -> IIIClient {
 /// when `main` returns, terminating all threads, so `shutdown()` must be
 /// called while `main` is still running.
 ///
-/// iii compose sets `III_FX` for each worker that it starts. This call reads
-/// it once and the worker sends it to the engine as its `fx`. It panics when
-/// `III_FX` is set and is not a JSON object with only a `ceiling` that is one
-/// of `unknown`, `self-declared`, `declared`, `confirmed`.
+/// This call reads `III_FX` once, treating an unset or empty value as absent.
+/// A configured value must be a JSON object with `ceiling`, `tiers`, or both.
+/// A ceiling must be `unknown`, `self-declared`, `declared`, or `confirmed`.
+/// Both sources are validated before connecting. The worker sends the environment
+/// ceiling and uses environment tiers over [`InitOptions::fx`] tiers, warning
+/// once per client if both supply tiers.
 ///
 /// # Arguments
 /// * `address` - WebSocket URL of the III engine (e.g. `ws://localhost:49134`).
-/// * `options` - Configuration for worker metadata and OTel.
+/// * `options` - Configuration for the worker, including metadata, telemetry, and FX tiers.
 ///
 /// # Examples
 /// ```rust,no_run
@@ -277,7 +284,7 @@ pub fn register_worker_from_env(options: InitOptions) -> IIIClient {
 ///
 /// # Panics
 ///
-/// When `III_FX` is bad (see above).
+/// When `III_FX` or [`InitOptions::fx`] is invalid.
 pub fn register_worker(address: &str, options: InitOptions) -> IIIClient {
     let InitOptions {
         metadata,
@@ -285,9 +292,10 @@ pub fn register_worker(address: &str, options: InitOptions) -> IIIClient {
         otel,
         namespace,
         identity,
+        fx,
     } = options;
 
-    let iii = IIIClient::with_identity(address, metadata.unwrap_or_default(), identity);
+    let iii = IIIClient::with_identity(address, metadata.unwrap_or_default(), identity, fx);
 
     match identity {
         WorkerIdentityMode::Managed => {

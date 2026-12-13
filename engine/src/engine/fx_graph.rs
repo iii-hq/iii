@@ -7,7 +7,10 @@
 //! Mirror publication and removal, not registration requests. The owner lease
 //! always precedes the graph lock; no graph operation acquires an owner lease.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
 
 use dashmap::DashMap;
 use iii_fx_policy::FunctionId;
@@ -15,11 +18,14 @@ use uuid::Uuid;
 
 use super::{Engine, InvocationKind};
 use crate::{
-    function::FunctionChange,
+    function::{FunctionChange, HandlerFn},
     fx::{
         FunctionEffects, WorkerFx,
+        context::FxPath,
         graph::{GraphError, Namespace, NamespaceGraph, Registration},
+        refusal::denial_error,
     },
+    protocol::ErrorBody,
     worker_connections::{WorkerConnection, WorkerConnectionRegistry},
 };
 
@@ -39,9 +45,49 @@ pub(super) struct WorkerPublication {
 }
 
 #[derive(Default)]
-pub(super) struct FxGraphs {
-    // Sharded writes; a call never takes two graph guards at once.
-    namespaces: DashMap<String, NamespaceGraph>,
+pub(crate) struct FxGraphs {
+    // A graph update and its publication identities share one guard.
+    namespaces: DashMap<String, PublishedGraph>,
+}
+
+struct PublishedGraph {
+    graph: NamespaceGraph,
+    publications: HashMap<String, Publication>,
+}
+
+struct Publication {
+    handler: Weak<HandlerFn>,
+    // `None` means the engine published the handler itself, regardless of name.
+    worker: Option<Uuid>,
+}
+
+impl Publication {
+    fn matches(&self, handler: &Arc<HandlerFn>) -> bool {
+        self.handler
+            .upgrade()
+            .is_some_and(|current| Arc::ptr_eq(&current, handler))
+    }
+}
+
+impl PublishedGraph {
+    fn new(namespace: Namespace) -> Self {
+        Self {
+            graph: NamespaceGraph::new(namespace),
+            publications: HashMap::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.graph.is_empty() && self.publications.is_empty()
+    }
+}
+
+pub(crate) enum RouteEvidence {
+    Hosted,
+    Worker {
+        owner: Uuid,
+        snapshot: Arc<crate::fx::graph::Snapshot>,
+    },
 }
 
 type Owners = DashMap<(String, String), (Uuid, InvocationKind)>;
@@ -52,24 +98,28 @@ impl FxGraphs {
         change: FunctionChange,
         namespace: &str,
         function_id: &str,
+        handler: &Arc<HandlerFn>,
         owners: &Owners,
         workers: &WorkerConnectionRegistry,
     ) {
-        let Ok(id) = FunctionId::new(function_id) else {
-            // Routing also accepts legacy ids outside the policy name grammar.
-            tracing::debug!(%namespace, %function_id, "fx: function id cannot be represented in the graph");
-            return;
-        };
         if change == FunctionChange::Unregistered {
             // Called under the owner CAS on worker teardown: do not read owners.
-            self.namespaces.remove_if_mut(namespace, |_, graph| {
-                graph.set_hosted(&id, false);
-                graph.is_empty()
+            self.namespaces.remove_if_mut(namespace, |_, state| {
+                if state
+                    .publications
+                    .get(function_id)
+                    .is_some_and(|p| p.matches(handler))
+                {
+                    state.publications.remove(function_id);
+                    if let Ok(id) = FunctionId::new(function_id) {
+                        state.graph.set_hosted(&id, false);
+                    }
+                }
+                state.is_empty()
             });
             return;
         }
         let Ok(ns) = Namespace::new(namespace) else {
-            tracing::warn!(%namespace, %function_id, "fx: namespace cannot be represented in the graph");
             return;
         };
         let worker_publication = PUBLICATION.try_with(|p| {
@@ -81,23 +131,59 @@ impl FxGraphs {
             if let Some(lease) = owners.get(&(namespace.to_owned(), function_id.to_owned()))
                 && *lease == (p.owner, p.kind)
             {
-                let mut graph = self.namespaces.entry(namespace.to_owned())
-                    .or_insert_with(|| NamespaceGraph::new(ns.clone()));
-                graph.set_hosted(&id, false);
-                let registration = Registration::from_worker(id.clone(), p.owner.to_string(),
-                    workers.fx_ceiling(&p.owner), p.effects.as_deref());
-                if let Err(err) = graph.register(registration) {
-                    tracing::warn!(%namespace, %function_id, %err, "fx: published registration not represented");
+                let mut state = self.namespaces.entry(namespace.to_owned())
+                    .or_insert_with(|| PublishedGraph::new(ns.clone()));
+                if let Ok(id) = FunctionId::new(function_id) {
+                    state.graph.set_hosted(&id, false);
+                    let registration = Registration::from_worker(id, p.owner.to_string(),
+                        workers.fx_ceiling(&p.owner), p.effects.as_deref());
+                    if let Err(err) = state.graph.register(registration) {
+                        tracing::warn!(%namespace, %function_id, %err, "fx: published registration not represented");
+                        return true;
+                    }
                 }
+                state.publications.insert(function_id.to_owned(), Publication { handler: Arc::downgrade(handler), worker: Some(p.owner) });
             }
             true
         }).unwrap_or(false);
         if !worker_publication {
-            self.namespaces
+            let mut state = self
+                .namespaces
                 .entry(namespace.to_owned())
-                .or_insert_with(|| NamespaceGraph::new(ns))
-                .set_hosted(&id, true);
+                .or_insert_with(|| PublishedGraph::new(ns));
+            if let Ok(id) = FunctionId::new(function_id) {
+                state.graph.set_hosted(&id, true);
+            }
+            state.publications.insert(
+                function_id.to_owned(),
+                Publication {
+                    handler: Arc::downgrade(handler),
+                    worker: None,
+                },
+            );
         }
+    }
+
+    /// Refuse to reuse the previous publication's facts if a new handler is
+    /// already visible but its registration callback has not published yet.
+    pub(crate) fn route_evidence(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+    ) -> Option<RouteEvidence> {
+        let state = self.namespaces.get(namespace)?;
+        let publication = state.publications.get(function_id)?;
+        if !publication.matches(handler) {
+            return None;
+        }
+        Some(match publication.worker {
+            None => RouteEvidence::Hosted,
+            Some(owner) => RouteEvidence::Worker {
+                owner,
+                snapshot: state.graph.snapshot(),
+            },
+        })
     }
 
     pub(super) fn disconnect(&self, namespace: &str, function_id: &str, owner: &Uuid) {
@@ -105,7 +191,7 @@ impl FxGraphs {
             return;
         };
         self.namespaces.remove_if_mut(namespace, |_, graph| {
-            match graph.disconnect(&id, &owner.to_string()) {
+            match graph.graph.disconnect(&id, &owner.to_string()) {
                 // A claim may be released before its first publication (HTTP validation).
                 Ok(_) | Err(GraphError::UnknownFunction(_)) => (),
                 Err(err) => {
@@ -118,13 +204,73 @@ impl FxGraphs {
 
     #[cfg(test)]
     pub(super) fn snapshot(&self, namespace: &str) -> Option<Arc<crate::fx::graph::Snapshot>> {
-        self.namespaces.get(namespace).map(|graph| graph.snapshot())
+        self.namespaces
+            .get(namespace)
+            .map(|graph| graph.graph.snapshot())
+    }
+}
+
+impl FxGraphs {
+    /// Check the exact resolved handler against one snapshot. A missing or
+    /// replaced publication is not evidence of a permitted effect chain.
+    pub(crate) fn check_route(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        path: &FxPath,
+    ) -> Result<FxPath, ErrorBody> {
+        let unavailable = || {
+            ErrorBody::new(
+                "FX_DENIED",
+                format!("No current FX policy evidence for {function_id} in namespace {namespace}"),
+            )
+        };
+        let evidence = self
+            .route_evidence(namespace, function_id, handler)
+            .ok_or_else(unavailable)?;
+        let RouteEvidence::Worker { owner, snapshot } = evidence else {
+            return Ok(path.entered(function_id, false));
+        };
+        let entered = path.entered(function_id, true);
+        let id = FunctionId::new(function_id).map_err(|_| unavailable())?;
+        let view = snapshot
+            .function(&id)
+            .filter(|view| view.live && view.owner == owner.to_string())
+            .ok_or_else(unavailable)?;
+        let entry = path.is_entry();
+        let (outcome, grade) = if entry {
+            (
+                view.evaluate_entry(path.as_ref()),
+                view.entry.effective_grade(),
+            )
+        } else {
+            (
+                iii_fx_policy::evaluate(path.as_ref(), &view.hop),
+                view.hop.effective_grade(),
+            )
+        };
+        outcome.map_err(|denial| {
+            denial_error(
+                &denial,
+                path.as_ref(),
+                grade,
+                entered.calls(),
+                snapshot.version(),
+            )
+        })?;
+        Ok(entered)
     }
 }
 
 impl Engine {
-    pub(crate) fn set_worker_fx(&self, worker_id: &Uuid, fx: WorkerFx) {
-        self.worker_registry.set_worker_fx(worker_id, fx);
+    pub(crate) fn set_worker_fx(
+        &self,
+        worker_id: &Uuid,
+        fx: WorkerFx,
+        scope: Option<iii_fx_policy::ScopeLimit>,
+    ) {
+        let installed = self.worker_registry.set_worker_fx(worker_id, fx, scope);
         let namespace = self
             .already_fixed_namespace(worker_id)
             .unwrap_or_else(|| crate::protocol::DEFAULT_NAMESPACE.to_owned());
@@ -133,7 +279,12 @@ impl Engine {
         {
             // Read the current ceiling *inside* the same shard used by register:
             // neither a first publication nor a second setter can revert it.
-            graph.set_owner_ceiling(&worker_id.to_string(), current.into());
+            graph
+                .graph
+                .set_owner_ceiling(&worker_id.to_string(), current.into());
+        }
+        if let Some(installed) = installed {
+            installed.installed.notify_waiters();
         }
     }
 
@@ -167,7 +318,7 @@ impl Engine {
                 .fx_graphs
                 .namespaces
                 .get(target_ns)
-                .is_some_and(|graph| graph.is_live_worker(id)),
+                .is_some_and(|graph| graph.graph.is_live_worker(id)),
             None => self
                 .function_owners
                 .contains_key(&(target_ns.to_owned(), callee_id.to_owned())),
@@ -181,15 +332,19 @@ impl Engine {
             && let Some(mut graph) = self.fx_graphs.namespaces.get_mut(&caller_ns)
         {
             let Some(callee) = callee else {
-                graph.learn_opaque_owned(&worker.id.to_string(), &caller);
+                graph
+                    .graph
+                    .learn_opaque_owned(&worker.id.to_string(), &caller);
                 return;
             };
             let foreign = (target_ns != caller_ns).then_some(target_ns);
             // A repeated local hop only needs the caller's source record.
-            if foreign.is_none() && graph.has_learned(&caller, &callee) {
+            if foreign.is_none() && graph.graph.has_learned(&caller, &callee) {
                 return;
             }
-            graph.learn_owned(&worker.id.to_string(), &caller, &callee, foreign);
+            graph
+                .graph
+                .learn_owned(&worker.id.to_string(), &caller, &callee, foreign);
         }
     }
 }

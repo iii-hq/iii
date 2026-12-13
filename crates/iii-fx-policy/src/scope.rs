@@ -81,6 +81,12 @@ pub struct ScopeLimit {
 impl ScopeLimit {
     /// Builds a scope. Refuses an empty tier list, and two tiers with one name.
     pub fn new(origin: Origin, tiers: Vec<NamedTier>) -> Result<Self, PolicyError> {
+        Self::validate_tiers(&tiers)?;
+        Ok(ScopeLimit { origin, tiers })
+    }
+
+    /// Checks tier cardinality and name uniqueness before the origin is known.
+    pub fn validate_tiers(tiers: &[NamedTier]) -> Result<(), PolicyError> {
         if tiers.is_empty() {
             return Err(PolicyError::Empty { what: "tiers" });
         }
@@ -95,7 +101,7 @@ impl ScopeLimit {
                 });
             }
         }
-        Ok(ScopeLimit { origin, tiers })
+        Ok(())
     }
 
     /// Where this scope's limit comes from.

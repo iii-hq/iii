@@ -550,6 +550,7 @@ impl ObserverRegistry {
             ));
         }
         self.check_target_invocable(&target_key)?;
+        self.check_fx_creation(worker, &function, &target_key)?;
 
         // `null` is absent, and absent matches every event.
         let filter = match &filters {

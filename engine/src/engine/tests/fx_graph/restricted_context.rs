@@ -10,7 +10,7 @@ use crate::protocol::FEATURE_FX_CONTEXT_V1;
 use uuid::Uuid;
 
 fn path(name: &str) -> FxPath {
-    let scope = serde_json::from_value(json!({"origin":{"worker":name},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"}}]})).unwrap();
+    let scope = serde_json::from_value(json!({"origin":{"worker":name},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]})).unwrap();
     FxPath::try_from(vec![scope]).unwrap()
 }
 
@@ -77,7 +77,7 @@ async fn restricted_deliveries_follow_the_live_executor_not_the_request_id() {
         assert!(engine.invocations.is_pending(&id, "shop::get"));
         assert_eq!(
             host.fx_bindings.resolve(Some(reference), ns).unwrap(),
-            Some(path(label))
+            Some(path(label).entered("shop::get", true))
         );
         let mut child = call("stock::get", Some("stock"), None);
         let Message::InvokeFunction {
@@ -94,7 +94,11 @@ async fn restricted_deliveries_follow_the_live_executor_not_the_request_id() {
         assert_ne!(reference, child_ref);
         assert_eq!(
             leaf.fx_bindings.resolve(Some(child_ref), "stock").unwrap(),
-            Some(path(label))
+            Some(
+                path(label)
+                    .entered("shop::get", true)
+                    .entered("stock::get", true)
+            )
         );
         assert!(host.fx_bindings.resolve(Some(child_ref), ns).is_err());
         answer(&engine, &leaf, child_id, "stock::get").await;
@@ -146,7 +150,11 @@ async fn internal_forwarder_preserves_the_restricted_path() {
     let (id, reference) = frame(&mut rx).await;
     assert_eq!(
         leaf.fx_bindings.resolve(Some(reference), "stock").unwrap(),
-        Some(path("alpha"))
+        Some(
+            path("alpha")
+                .entered("shop::forward", false)
+                .entered("stock::get", true)
+        )
     );
     assert!(leaf.fx_bindings.resolve(Some(reference), "shop").is_err());
     answer(&engine, &leaf, id, "stock::get").await;
@@ -259,7 +267,7 @@ async fn disconnect_and_failed_send_preserve_the_sibling_delivery() {
     );
     assert_eq!(
         host.fx_bindings.resolve(Some(b), "shop").unwrap(),
-        Some(path("beta"))
+        Some(path("beta").entered("shop::get", true))
     );
     answer(&engine, &host, id, "shop::get").await;
     assert_eq!(right.await.unwrap().unwrap(), Some(json!(true)));
@@ -407,6 +415,10 @@ async fn only_external_callbacks_refuse_restricted_delivery() {
             Handler::new(|_| async { FunctionResult::Success(Some(json!(true))) }),
         )
     };
+    engine.function_owners.insert(
+        ("shop".into(), "ext::get".into()),
+        (caller.id, InvocationKind::External),
+    );
     PUBLICATION.sync_scope(
         WorkerPublication {
             namespace: "shop".into(),

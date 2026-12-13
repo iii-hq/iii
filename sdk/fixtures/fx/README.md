@@ -1,6 +1,6 @@
 # FX invocation transport
 
-`fx.context.v1` is a connection capability, not a permission. A worker declares it in `engine::workers::register`; the engine advertises it in `workerregistered.features`. This change adds transport, not an operator setting for tiers.
+`fx.context.v1` is a connection capability, not a permission. A worker declares it in `engine::workers::register`; the engine advertises it in `workerregistered.features`. A worker's optional `fx.tiers` registration determines its own limit; the engine intersects it with any inherited path.
 
 | Delivery | Wire behavior |
 | --- | --- |
@@ -10,7 +10,7 @@
 
 The worker does not select its limits. The engine binds a reference to the delivery, its actual executor connection and its resolved namespace. The child may target a different namespace. A request ID correlates a caller's response; neither it, `caller.parent`, metadata nor `traceparent` proves that a restriction applies. A `void` sender does not wait for a response, but the engine still tracks its executor until completion. A stale or foreign reference does not become an unrestricted continuation. An omitted reference on a connection with live restricted deliveries is ambiguous; it does not select one of them. Never put a reference in logs, handler arguments, tracing headers or results.
 
-Local calls do not need a new wire message. Supported SDKs keep the private context across local handler calls for the next routed hop. In Go, pass the handler's `context.Context`. Detached work must not assume the handler's delivery is still live. This stage does not implement tier evaluation on queue admission, observer firing or middleware; a restricted continuation must not enter an unsupported route as an unrestricted call.
+Local calls do not need a new wire message. Supported SDKs keep the private context across local handler calls for the next routed hop. In Go, pass the handler's `context.Context`. Detached work must not assume the handler's delivery is still live. Local execution is not routed and is not an enforcement boundary. The engine checks restricted direct and `void` calls, and checks a queued call before admission. Dequeue starts a new tree. Observer creation requires read access to the source worker and authorization for the target; an event fires under the creator's current limit rather than the source's call context. An explicit call through an observer also preserves any restriction on the caller. An `observe` frame carries no delivery reference, so a connection handling a live restricted delivery cannot use it to install work outside that delivery. The engine refuses restricted routes through worker middleware or transports that cannot preserve the context instead of silently clearing it.
 
 When an engine function forwards a restricted call to a worker, it creates a new delivery for the resolved destination. The child keeps the path, not the parent's reference. Preparing a stream in a handler's result may also require a child call to allocate a pipe. The reference belongs on that call, never in the result. A cancelled caller's FX binding is revoked independently of the executor's observation depth: an executing handler keeps its depth until its own completion or disconnection.
 

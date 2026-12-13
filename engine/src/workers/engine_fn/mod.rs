@@ -432,10 +432,9 @@ pub struct RegisterWorkerInput {
     /// of failing the registration.
     #[serde(default, deserialize_with = "crate::protocol::deserialize_features")]
     pub features: Vec<String>,
-    /// iii fx: `{ "ceiling": <grade> }`, which compose gives a worker that it
-    /// starts (env `III_FX`). Absent: no ceiling. Any other value, `null`
-    /// too, that the engine cannot read refuses the registration
-    /// (`INVALID_FX`).
+    /// iii fx: an object with optional `ceiling` and/or `tiers`. Absence
+    /// means no configuration. Present malformed values (including `null`)
+    /// refuse the registration (`INVALID_FX`).
     #[serde(default, deserialize_with = "present_value")]
     #[schemars(with = "Option<crate::fx::WorkerFx>")]
     pub fx: Option<Value>,
@@ -954,7 +953,7 @@ impl EngineFunctionsWorker {
             pid: w.pid,
             internal: false,
             latest_metrics,
-            fx: w.fx,
+            fx: w.fx.clone(),
         }
     }
 
@@ -1099,15 +1098,6 @@ impl EngineFunctionsWorker {
         };
 
         let runtime = input.runtime.unwrap_or_else(|| "unknown".to_string());
-
-        // `register_worker` refused an `fx` that does not parse.
-        if let Some(fx) = input
-            .fx
-            .as_ref()
-            .and_then(|value| crate::fx::WorkerFx::parse(value).ok())
-        {
-            self.engine.set_worker_fx(&worker_id, fx);
-        }
 
         // Before the buffered registrations drain (the caller drains right
         // after this returns): what the engine sends for them depends on
@@ -1555,35 +1545,41 @@ impl EngineFunctionsWorker {
     ) -> FunctionResult<RegisterWorkerResult, ErrorBody> {
         let mut input = input;
         let worker_id = input.worker_id.clone();
+        let worker_name = input.name.clone().and_then(sanitize_worker_text);
 
-        // Checked first (a blank namespace must not hide a bad `fx`), before
-        // anything is stored, and the connection is closed: a worker that
-        // compose meant to cap must not serve without its ceiling. The SDK
-        // sends this call as void, so it never sees the failure; left open,
-        // its held registrations would drain into `default` at the end of the
-        // grace period, with no ceiling.
-        if let Some(Err(reason)) = input.fx.as_ref().map(crate::fx::WorkerFx::parse) {
-            let name = input.name.as_deref().unwrap_or("<unnamed>");
-            tracing::warn!(%worker_id, worker = %name, %reason, "fx: bad `fx`; registration refused, connection closed");
-            if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
-                self.engine.cancel_namespace_grace_timer(&uuid);
-                if let Some(worker) = self.engine.worker_registry.get_worker(&uuid) {
-                    self.engine.abort_namespace_resolution(&worker);
-                    worker.end_session();
+        // Validate before fixing a namespace or draining held registrations.
+        // The SDK sends this call as void, so refusal also closes the socket.
+        let fx = input
+            .fx
+            .as_ref()
+            .map(|value| {
+                let fx = crate::fx::WorkerFx::parse(value)?;
+                let scope = fx.scope(worker_name.as_deref(), &worker_id)?;
+                Ok::<_, String>((fx, scope))
+            })
+            .transpose();
+        let fx = match fx {
+            Ok(fx) => fx,
+            Err(reason) => {
+                let name = input.name.as_deref().unwrap_or("<unnamed>");
+                tracing::warn!(%worker_id, worker = %name, %reason, "fx: bad `fx`; registration refused, connection closed");
+                if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
+                    self.engine.cancel_namespace_grace_timer(&uuid);
+                    if let Some(worker) = self.engine.worker_registry.get_worker(&uuid) {
+                        self.engine.abort_namespace_resolution(&worker);
+                        worker.end_session();
+                    }
                 }
+                return FunctionResult::Failure(ErrorBody {
+                    code: "INVALID_FX".into(),
+                    message: format!(
+                        "fx is not valid: worker '{name}': {reason}. Send a valid ceiling or named tiers, or omit the field.",
+                    ),
+                    stacktrace: None,
+                    details: None,
+                });
             }
-            return FunctionResult::Failure(ErrorBody {
-                code: "INVALID_FX".into(),
-                message: format!(
-                    "fx is not valid: worker '{name}' sent {}: {reason}. Send \
-                     {{\"ceiling\": <grade>}} with a grade of unknown, self-declared, declared \
-                     or confirmed, or omit the field.",
-                    input.fx.as_ref().map(Value::to_string).unwrap_or_default(),
-                ),
-                stacktrace: None,
-                details: None,
-            });
-        }
+        };
 
         // Refused rather than read as absent. This is the namespace the whole
         // connection inherits -- its lease, its functions, and everything it
@@ -1642,7 +1638,6 @@ impl EngineFunctionsWorker {
         // (`iii-cli:call`, `iii-cli:observe`) is shared by every invocation of
         // that command and names no worker, so concurrent invocations skip the
         // claim too.
-        let worker_name = input.name.clone().and_then(sanitize_worker_text);
         // A lease a `Reattach` moved to this connection goes, before the claim
         // (which may wait), unless it is the one this register claims: the
         // worker came back under another name or namespace, and whoever
@@ -1675,6 +1670,11 @@ impl EngineFunctionsWorker {
             self.engine.cancel_namespace_grace_timer(&uuid);
             self.engine.reject_worker_registration(uuid, conflict).await;
             return FunctionResult::Success(RegisterWorkerResult { success: false });
+        }
+        if let Some((fx, scope)) = fx
+            && let Some(uuid) = uuid
+        {
+            self.engine.set_worker_fx(&uuid, fx, scope);
         }
         let features_fixed = self.register_worker_metadata(input).await;
 
