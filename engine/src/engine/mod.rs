@@ -3071,7 +3071,7 @@ impl Engine {
                         function_id = %invocation.function_id,
                         invocation_id = %invocation_id,
                         result = ?self.loggable(&self.connection_namespace(worker), &invocation.function_id, result),
-                        error = ?error,
+                        error = ?error.as_ref().map(|e| self.loggable(&self.connection_namespace(worker), &invocation.function_id, e)),
                         matched = ?matched.as_ref().map(Vec::len),
                         delivered,
                         "InvocationResult"
@@ -12239,15 +12239,17 @@ mod tests {
         );
     }
 
-    /// `observability::on-log` hands the debug log to any observer in any
-    /// namespace, so it shows nothing of a call to a function that refuses
-    /// observers. A function that does not, or that nobody registered, is logged.
+    /// The debug log exposes call content only for known, observable functions.
     #[tokio::test(flavor = "current_thread")]
     async fn the_debug_log_hides_the_calls_of_a_function_that_is_not_observable() {
         ensure_default_meter();
+        // With just one registered dispatch, tracing caches interest from the first
+        // thread to hit a callsite. Another router test may have no subscriber.
+        // Keep a second dispatch alive (not installed) so both interests are used.
+        let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let (_guard, logs) = crate::deprecation::test_support::capture_at(tracing::Level::DEBUG);
         let engine = Engine::new();
-        let (tx, _host_rx) = mpsc::channel::<Outbound>(8);
+        let (tx, mut host_rx) = mpsc::channel::<Outbound>(8);
         let host = WorkerConnection::new(tx);
         engine.begin_namespace_resolution(&host);
         engine.resolve_connection_namespace(&host, "orders").await;
@@ -12267,82 +12269,102 @@ mod tests {
             bound: None,
             effects: None,
         };
-        let answer = |function_id: &str, output: &str| Message::InvocationResult {
-            invocation_id: uuid::Uuid::new_v4(),
-            function_id: function_id.to_string(),
-            result: Some(json!({ "secret": output })),
-            error: None,
-            traceparent: None,
-            baggage: None,
-            matched: None,
-            delivered: false,
-        };
         for (id, observable) in [("vault::read-secret", false), ("orders::echo", true)] {
             engine
                 .router_msg_owned(&host, registration(id, observable))
                 .await
                 .unwrap();
         }
-        let (tx, _caller_rx) = mpsc::channel::<Outbound>(8);
-        let caller = WorkerConnection::new(tx);
-
-        for (function_id, shown) in [
-            ("vault::read-secret", false),
-            ("orders::echo", true),
-            // No registration, no flag: this may be a worker that is restarting.
-            ("orders::never-registered", false),
-        ] {
-            let input = format!("input-of-{function_id}");
-            let output = format!("output-of-{function_id}");
-            engine
-                .router_msg_owned(
-                    &caller,
-                    Message::InvokeFunction {
-                        publication_id: None,
-                        fx_context: None,
-                        invocation_id: None,
-                        function_id: function_id.to_string(),
-                        data: json!({ "auth": input }),
-                        traceparent: None,
-                        baggage: None,
-                        action: None,
-                        metadata: None,
-                        namespace: Some("orders".to_string()),
-                        caller: None,
-                        observe_depth: None,
-                        activation: None,
-                    },
-                )
-                .await
-                .unwrap();
-            engine
-                .router_msg_owned(&host, answer(function_id, &output))
-                .await
-                .unwrap();
-            let logs = logs.contents();
-            assert_eq!(logs.contains(&input), shown, "{function_id}: {logs}");
-            assert_eq!(logs.contains(&output), shown, "{function_id}: {logs}");
-        }
-
-        // A host with a registration prefix is invoked by, and answers with, the bare id.
-        let (tx, _prefixed_rx) = mpsc::channel::<Outbound>(8);
+        let (tx, mut prefixed_rx) = mpsc::channel::<Outbound>(8);
         let prefixed = WorkerConnection::with_session(tx, session_with_prefix("tenant"));
         engine
             .router_msg_owned(&prefixed, registration("read-secret", false))
             .await
             .unwrap();
-        engine
-            .router_msg_owned(
-                &prefixed,
-                answer("read-secret", "output-of-a-prefixed-host"),
-            )
-            .await
-            .unwrap();
+        let (tx, mut caller_rx) = mpsc::channel::<Outbound>(8);
+        let caller = WorkerConnection::new(tx);
 
-        let logs = logs.contents();
-        assert!(!logs.contains("output-of-a-prefixed-host"), "{logs}");
-        assert!(logs.contains(r#"payload="<not observable>""#), "{logs}");
-        assert!(logs.contains(r#"result="<not observable>""#), "{logs}");
+        for (namespace, function_id, local_id, shown) in [
+            (
+                "orders",
+                "vault::read-secret",
+                Some("vault::read-secret"),
+                false,
+            ),
+            ("orders", "orders::echo", Some("orders::echo"), true),
+            ("orders", "orders::never-registered", None, false),
+            (
+                DEFAULT_NAMESPACE,
+                "tenant::read-secret",
+                Some("read-secret"),
+                false,
+            ),
+        ] {
+            for failed in [false, true] {
+                let start = logs.contents().len();
+                let request = uuid::Uuid::new_v4();
+                let input = format!("sample-input-{function_id}");
+                let output = format!("sample-answer-{function_id}");
+                let call = serde_json::from_value(json!({
+                    "type": "invokefunction", "invocation_id": request,
+                    "namespace": namespace, "function_id": function_id, "data": {"sample": input}
+                }))
+                .unwrap();
+                engine.router_msg_owned(&caller, call).await.unwrap();
+
+                // Only an answer correlated with a real delivery reaches the result log.
+                // A missing registration has no delivery; its unsolicited reply is ignored.
+                let (responder, id, echoed) = if let Some(local_id) = local_id {
+                    let (peer, rx) = if namespace == DEFAULT_NAMESPACE {
+                        (&prefixed, &mut prefixed_rx)
+                    } else {
+                        (&host, &mut host_rx)
+                    };
+                    let Message::InvokeFunction {
+                        invocation_id: Some(id),
+                        function_id: echoed,
+                        ..
+                    } = next_protocol_frame(rx).await
+                    else {
+                        panic!("expected a delivery for {function_id}");
+                    };
+                    assert_eq!(echoed, local_id);
+                    (peer, id, echoed)
+                } else {
+                    (&host, request, function_id.to_owned())
+                };
+                let reply = Message::InvocationResult {
+                    invocation_id: id,
+                    function_id: echoed,
+                    result: (!failed).then(|| json!({"sample": output})),
+                    error: failed.then(|| crate::protocol::ErrorBody::new("sample", &output)),
+                    traceparent: None,
+                    baggage: None,
+                    matched: None,
+                    delivered: false,
+                };
+                engine.router_msg_owned(responder, reply).await.unwrap();
+                assert!(matches!(next_protocol_frame(&mut caller_rx).await,
+                    Message::InvocationResult { invocation_id, error, .. } if invocation_id == request && error.is_some() == (failed || local_id.is_none())));
+
+                let captured = logs.contents();
+                let event = &captured[start..];
+                assert_eq!(event.contains(&input), shown, "input: {function_id}");
+                assert_eq!(event.contains(&output), shown, "answer: {function_id}");
+                if !shown {
+                    assert!(
+                        event.contains(r#"payload="<not observable>""#),
+                        "input mask: {function_id}"
+                    );
+                    if local_id.is_some() {
+                        assert!(
+                            event.contains(r#"result="<not observable>""#),
+                            "result mask: {function_id}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The worker's name and SDK reach the registry after the removed frame is

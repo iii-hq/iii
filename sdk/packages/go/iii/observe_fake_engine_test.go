@@ -141,8 +141,11 @@ func (fe *fakeEngine) confirmFunction(conn *websocket.Conn, id string, localDisp
 	set := append([]ObserverInfo{}, fe.sets[id]...)
 	rev := fe.revisions[id]
 	fe.mu.Unlock()
+	fe.m.mu.Lock()
+	namespace := fe.m.namespaces[conn]
+	fe.m.mu.Unlock()
 	frame, err := fe.encode(&FunctionRegisteredMessage{
-		ID: id, Namespace: "default", Revision: rev, LocalDispatch: localDispatch, Observers: set,
+		ID: id, Namespace: namespace, Revision: rev, LocalDispatch: localDispatch, Observers: set,
 	})
 	if err == nil {
 		frame, err = publicationFrame(frame, token)
@@ -215,9 +218,18 @@ func (fe *fakeEngine) encode(msg any) ([]byte, error) {
 // send writes a message to the current connection.
 func (fe *fakeEngine) send(msg any) {
 	fe.t.Helper()
+	conn, _ := fe.activeSocket()
+	fe.sendOn(conn, msg)
+}
+
+func (fe *fakeEngine) activeSocket() (*websocket.Conn, string) {
 	fe.m.mu.Lock()
-	conn := fe.m.active
-	fe.m.mu.Unlock()
+	defer fe.m.mu.Unlock()
+	return fe.m.active, fe.m.namespaces[fe.m.active]
+}
+
+func (fe *fakeEngine) sendOn(conn *websocket.Conn, msg any) {
+	fe.t.Helper()
 	if conn == nil {
 		fe.t.Fatalf("fake engine: no connection to send %T on", msg)
 	}
@@ -284,7 +296,8 @@ func (fe *fakeEngine) add(fn string, info ObserverInfo) uint64 {
 	rev := fe.revisions[fn]
 	fe.sets[fn] = append(fe.sets[fn], info)
 	fe.mu.Unlock()
-	fe.send(&ObserverAddedMessage{FunctionID: fn, Namespace: "default", Revision: rev, Observer: info})
+	conn, namespace := fe.activeSocket()
+	fe.sendOn(conn, &ObserverAddedMessage{FunctionID: fn, Namespace: namespace, Revision: rev, Observer: info})
 	return rev
 }
 
@@ -301,7 +314,8 @@ func (fe *fakeEngine) remove(fn, id string) uint64 {
 	}
 	fe.sets[fn] = kept
 	fe.mu.Unlock()
-	fe.send(&ObserverRemovedMessage{FunctionID: fn, Namespace: "default", Revision: rev, ID: id})
+	conn, namespace := fe.activeSocket()
+	fe.sendOn(conn, &ObserverRemovedMessage{FunctionID: fn, Namespace: namespace, Revision: rev, ID: id})
 	return rev
 }
 

@@ -2,6 +2,7 @@ package iii
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -38,7 +39,8 @@ type mockEngine struct {
 	// closeStatuses[i] is the close status connection i ended with (-1 for no close
 	// frame, for example a dropped socket), recorded when its read loop ends.
 	closeStatuses map[int]websocket.StatusCode
-	active        *websocket.Conn // most-recent accepted connection, for forced close
+	active        *websocket.Conn            // most-recent accepted connection, for forced close
+	namespaces    map[*websocket.Conn]string // effective namespace from each socket's upgrade
 
 	// onReceive, if set, is called for every decoded inbound frame with the
 	// connection it arrived on, letting a test script the engine's reply. It runs
@@ -74,7 +76,7 @@ func (m *mockEngine) handshakeAt(i int) handshake {
 // the buffer empty. Call Close (via t.Cleanup) to shut it down.
 func newMockEngine(t testing.TB) *mockEngine {
 	t.Helper()
-	m := &mockEngine{}
+	m := &mockEngine{namespaces: make(map[*websocket.Conn]string)}
 	m.gotMessage = sync.NewCond(&m.mu)
 
 	m.server = httptest.NewServer(http.HandlerFunc(m.handle))
@@ -100,6 +102,11 @@ func (m *mockEngine) handle(w http.ResponseWriter, r *http.Request) {
 	m.handshakes = append(m.handshakes, handshake{uri: r.URL.RequestURI(), header: r.Header.Clone()})
 	m.mu.Unlock()
 
+	namespace, err := base64.RawURLEncoding.DecodeString(r.Header.Get("X-Iii-Worker-Namespace"))
+	if err != nil {
+		http.Error(w, "invalid worker namespace", http.StatusBadRequest)
+		return
+	}
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -114,6 +121,7 @@ func (m *mockEngine) handle(w http.ResponseWriter, r *http.Request) {
 
 	m.mu.Lock()
 	m.active = conn
+	m.namespaces[conn] = defaultNamespace(string(namespace))
 	greet := m.onConnect
 	m.mu.Unlock()
 	if greet != nil {
@@ -124,6 +132,7 @@ func (m *mockEngine) handle(w http.ResponseWriter, r *http.Request) {
 		typ, data, err := conn.Read(ctx)
 		if err != nil {
 			m.mu.Lock()
+			delete(m.namespaces, conn)
 			if m.closeStatuses == nil {
 				m.closeStatuses = map[int]websocket.StatusCode{}
 			}

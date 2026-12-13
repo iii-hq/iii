@@ -307,18 +307,20 @@ it('holds owned policy calls until the exact publication is confirmed, then send
   const enqueued = sdk.call({ function_id, payload: 'third', action: CallAction.Enqueue({ queue: 'jobs' }) })
   await sdk.call({ function_id, namespace: 'elsewhere', payload: null, action: CallAction.Void() })
   expect(regs(socket)).toEqual([])
-  expect(calls(socket)).toMatchObject([{ function_id, namespace: 'elsewhere' }])
+  expect(calls(socket)).toMatchObject([
+    { function_id: 'orders::ordinary', action: { type: 'void' } },
+    { function_id, namespace: 'elsewhere' },
+  ])
 
   socket.clear()
   acknowledge(socket, supported)
-  expect(socket.frames()).toMatchObject([{ type: 'registerfunction', id: function_id }, { function_id: 'orders::ordinary' }])
+  expect(socket.frames()).toMatchObject([{ type: 'registerfunction', id: function_id }])
   socket.accept(function_id, { namespace: 'elsewhere' })
   socket.deliver(fake.functionRegistered('orders::ordinary'))
-  expect(calls(socket)).toMatchObject([{ function_id: 'orders::ordinary' }])
+  expect(calls(socket)).toEqual([])
   socket.accept(function_id, { revision: 1 })
   expect(socket.frames()).toMatchObject([
     { type: 'registerfunction', id: function_id },
-    { function_id: 'orders::ordinary' },
     { type: 'invokefunction', function_id, data: 'first', invocation_id: expect.any(String) },
     { type: 'invokefunction', function_id, data: 'second', action: { type: 'void' } },
     {
@@ -329,9 +331,9 @@ it('holds owned policy calls until the exact publication is confirmed, then send
       invocation_id: expect.any(String),
     },
   ])
-  expect(calls(socket)[2]).not.toHaveProperty('invocation_id')
+  const [direct, fireAndForget, enqueue] = calls(socket)
+  expect(fireAndForget).not.toHaveProperty('invocation_id')
   expect(target).not.toHaveBeenCalled()
-  const [, direct, , enqueue] = calls(socket)
   socket.deliver({ type: 'invocationresult', invocation_id: direct.invocation_id, result: 'ok' })
   socket.deliver({
     type: 'invocationresult',

@@ -2556,6 +2556,7 @@ class Sdk implements IIIClient {
     // Announce worker metadata (carrying the namespace) before flushing any
     // registrations so the engine knows this connection's namespace up front.
     this.registerWorkerMetadata()
+    this.flushQueuedMessages()
   }
 
   private flushQueuedMessages(): void {
@@ -2563,6 +2564,18 @@ class Sdk implements IIIClient {
     const pending = this.messagesToSend
     this.messagesToSend = []
     for (const message of pending) {
+      // A reply or an unrelated call can leave as soon as the socket opens.
+      // Replay registrations before sending anything that might depend on them.
+      if (!this.registeredOnConnection && message.type !== MessageType.InvocationResult) {
+        const independent = message.type === MessageType.InvokeFunction && !message.activation &&
+          typeof message.function_id === 'string' && !this.ownedRegistration(
+            message.function_id, typeof message.namespace === 'string' ? message.namespace : undefined,
+          )
+        if (!independent) {
+          this.messagesToSend.push(message)
+          continue
+        }
+      }
       // Observe frames wait for this engine's features (WorkerRegistered).
       if (OBSERVE_FAMILY.has(message.type as MessageType)) {
         this.observeQueue.push(message)

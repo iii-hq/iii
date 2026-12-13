@@ -318,6 +318,16 @@ func TestCallAfterFatalRejectionFailsAtOnce(t *testing.T) {
 	}
 }
 
+func TestFunctionRegisteredUsesRegisteringSocketNamespace(t *testing.T) {
+	fe := newFakeEngine(t)
+	acme := fe.client(WithNamespace("acme"))
+	other := fe.client(WithName("other"))
+	// Register on the older socket first: the latest handshake belongs to other.
+	for _, c := range []*Client{acme, other} {
+		registerHost(t, c, "http::on-request", Identity, RegisterFunctionOptions{Private: true})
+	}
+}
+
 func TestFunctionRegistrationRejectedIsNonFatal(t *testing.T) {
 	c := New("ws://127.0.0.1:0", WithName("state"), WithNamespace("orders"))
 	c.mu.Lock()
