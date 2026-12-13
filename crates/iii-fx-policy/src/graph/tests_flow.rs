@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use iii_fx_policy::EarnedGrade as G;
+use crate::EarnedGrade as G;
 
 use super::tests::*;
 use super::*;

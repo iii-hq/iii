@@ -53,16 +53,20 @@ pub(crate) fn compare(folder: &Path, shown: &str) -> Compared {
         }
         Err(error) => return Compared::Stale(format!("cannot read {shown}: {error}")),
     };
-    let Some(interface) = serde_json::from_slice::<Json>(&bytes)
-        .ok()
-        .and_then(|value| value.as_obj().cloned())
-    else {
+    let Ok(Json::Object(interface)) = serde_json::from_slice(&bytes) else {
         return Compared::Stale(format!("{shown} is not a JSON object"));
     };
-    let written = match interface.get("source") {
-        None => return Compared::NotRecorded,
-        Some(Json::Object(written)) => written,
-        Some(_) => return Compared::Stale(format!("the `source` of {shown} is not an object")),
+    interface
+        .get("source")
+        .map_or(Compared::NotRecorded, |source| {
+            compare_source(folder, shown, source)
+        })
+}
+
+/// Compares an already-parsed fingerprint without reopening the interface.
+pub(crate) fn compare_source(folder: &Path, shown: &str, source: &Json) -> Compared {
+    let Some(written) = source.as_obj() else {
+        return Compared::Stale(format!("the `source` of {shown} is not an object"));
     };
     match source_of(folder) {
         Ok((now, _)) => match changes(written, &now) {

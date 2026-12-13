@@ -4,7 +4,9 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+mod fx_check;
 pub(crate) mod fx_graph;
+pub(crate) use fx_check::{FX_CHECK, FxCheckInput, FxCheckOutput};
 use std::{
     borrow::Cow, collections::VecDeque, net::SocketAddr, ops::ControlFlow, sync::Arc,
     time::Duration,
@@ -586,6 +588,27 @@ pub struct Engine {
     pub(crate) calls: Arc<crate::workers::calls_record::CallRecord>,
 }
 
+fn invalid_invoke_namespace() -> ErrorBody {
+    ErrorBody::new(
+        crate::protocol::INVALID_NAMESPACE,
+        blank_namespace_message("namespace"),
+    )
+}
+
+fn restricted_middleware_refusal() -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        "This route does not support restricted FX continuations",
+    )
+}
+
+fn restricted_http_refusal() -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        "HTTP worker transport cannot carry a restricted delivery context",
+    )
+}
+
 fn resolve_registration_id(worker: &WorkerConnection, id: &str) -> String {
     if let Some(prefix) = worker
         .session
@@ -1002,7 +1025,10 @@ impl Engine {
         caller: Option<&crate::protocol::Caller>,
         allow_mock: bool,
     ) -> bool {
-        if !self.calls.is_on() || function_id.starts_with(calls_record::OWN_PREFIX) {
+        if !self.calls.is_on()
+            || function_id.starts_with(calls_record::OWN_PREFIX)
+            || fx_check::is_fx_check(effective_namespace(namespace), function_id)
+        {
             return false;
         }
         // A worker's function only, checked as the call itself is: a blank
@@ -1325,6 +1351,45 @@ impl Engine {
             })
         })
         .unwrap_or_else(|_| check(None))
+    }
+
+    fn check_invoke_permission(
+        &self,
+        session: &Session,
+        namespace: Option<&str>,
+        function_id: &str,
+    ) -> Result<(), ErrorBody> {
+        if self.is_function_allowed(session, namespace, function_id) {
+            return Ok(());
+        }
+        let remediation = if session.forbidden_functions.iter().any(|f| f == function_id) {
+            "remove from rbac.forbidden_functions"
+        } else {
+            "add to rbac.expose_functions"
+        };
+        Err(ErrorBody::new(
+            crate::protocol::FORBIDDEN,
+            format!("function '{}' not allowed ({})", function_id, remediation),
+        ))
+    }
+
+    fn invoke_middleware<'a>(
+        &self,
+        session: &'a Session,
+        namespace: &str,
+        function_id: &str,
+        caller: Uuid,
+    ) -> Option<&'a str> {
+        session
+            .config
+            .middleware_function_id
+            .as_deref()
+            .filter(|_| {
+                !self.is_engine_owned_builtin(namespace, function_id)
+                    && !self
+                        .observers
+                        .hosts_privately(namespace, function_id, caller)
+            })
     }
 
     fn resolve_function_with<T>(
@@ -2114,6 +2179,7 @@ impl Engine {
                     if self.calls.is_on()
                         && let Some(observer) = self.observers.get(&activation.observer_id)
                         && !observer.target.1.starts_with(calls_record::OWN_PREFIX)
+                        && !fx_check::is_fx_check(&observer.target.0, &observer.target.1)
                     {
                         self.calls
                             .record(calls_record::CallEvent::Call(calls_record::Call {
@@ -2223,10 +2289,7 @@ impl Engine {
                                     invocation_id: *invocation_id,
                                     function_id: function_id.clone(),
                                     result: None,
-                                    error: Some(crate::protocol::ErrorBody::new(
-                                        crate::protocol::INVALID_NAMESPACE,
-                                        blank_namespace_message("namespace"),
-                                    )),
+                                    error: Some(invalid_invoke_namespace()),
                                     traceparent: None,
                                     baggage: None,
                                     matched: None,
@@ -2244,7 +2307,10 @@ impl Engine {
                     return Ok(());
                 }
 
-                if let Some(caller_id) = caller.as_deref().and_then(|c| c.function_id.as_deref()) {
+                if !fx_check::is_fx_check(effective_namespace(namespace), function_id)
+                    && let Some(caller_id) =
+                        caller.as_deref().and_then(|c| c.function_id.as_deref())
+                {
                     self.learn_fx_call(
                         worker,
                         caller_id,
@@ -2260,31 +2326,20 @@ impl Engine {
                     // hands RBAC `None` exactly as before, so a forbidden id that
                     // does not exist still answers FORBIDDEN rather than leaking
                     // its absence.
-                    if !self.is_function_allowed(session, namespace.as_deref(), function_id) {
+                    if let Err(error) =
+                        self.check_invoke_permission(session, namespace.as_deref(), function_id)
+                    {
                         if restricted_void {
                             return Ok(());
                         }
                         let inv_id = (*invocation_id).unwrap_or_else(Uuid::new_v4);
-                        let explicitly_forbidden =
-                            session.forbidden_functions.iter().any(|f| f == function_id);
-                        let remediation = if explicitly_forbidden {
-                            "remove from rbac.forbidden_functions"
-                        } else {
-                            "add to rbac.expose_functions"
-                        };
                         self.send_msg(
                             worker,
                             Message::InvocationResult {
                                 invocation_id: inv_id,
                                 function_id: function_id.clone(),
                                 result: None,
-                                error: Some(ErrorBody::new(
-                                    crate::protocol::FORBIDDEN,
-                                    format!(
-                                        "function '{}' not allowed ({})",
-                                        function_id, remediation
-                                    ),
-                                )),
+                                error: Some(error),
                                 traceparent: traceparent.clone(),
                                 baggage: baggage.clone(),
                                 matched: None,
@@ -2381,15 +2436,12 @@ impl Engine {
                     // so the middleware's forward, made from another connection,
                     // would be refused with FORBIDDEN, and the call goes back to the
                     // worker that made it, as a local call would.
-                    if let Some(middleware_id) = &session.config.middleware_function_id
-                        && !self
-                            .is_engine_owned_builtin(effective_namespace(namespace), function_id)
-                        && !self.observers.hosts_privately(
-                            effective_namespace(namespace),
-                            function_id,
-                            worker.id,
-                        )
-                    {
+                    if let Some(middleware_id) = self.invoke_middleware(
+                        session,
+                        effective_namespace(namespace),
+                        function_id,
+                        worker.id,
+                    ) {
                         // This forwarding path cannot carry a restricted continuation.
                         if fx_path.is_some() {
                             if let Some(id) = invocation_id.filter(|_| {
@@ -2401,16 +2453,14 @@ impl Engine {
                                         invocation_id: id,
                                         function_id: function_id.clone(),
                                         result: None,
-                                        error: Some(ErrorBody::new(
-                                            "FX_DENIED",
-                                            "This route does not support restricted FX continuations",
-                                        )),
+                                        error: Some(restricted_middleware_refusal()),
                                         traceparent: None,
                                         baggage: None,
                                         matched: None,
                                         delivered: false,
                                     },
-                                ).await;
+                                )
+                                .await;
                             }
                             return Ok(());
                         }
@@ -2428,7 +2478,7 @@ impl Engine {
                         });
                         let engine = self.clone();
                         let w = worker.clone();
-                        let middleware_id = middleware_id.clone();
+                        let middleware_id = middleware_id.to_owned();
                         let function_id = function_id.clone();
                         let traceparent = traceparent.clone();
                         let baggage = baggage.clone();
@@ -5061,12 +5111,7 @@ impl EngineTrait for Engine {
                         .is_some_and(|ctx| ctx.fx_delivery().is_some())
                 {
                     crate::invocation::mark_fx_delivery_denied(id);
-                    return Box::pin(async {
-                        FunctionResult::Failure(ErrorBody::new(
-                            "FX_DENIED",
-                            "HTTP worker transport cannot carry a restricted delivery context",
-                        ))
-                    });
+                    return Box::pin(async { FunctionResult::Failure(restricted_http_refusal()) });
                 }
                 let handler = handler_arc.clone();
                 Box::pin(async move { handler(input).await })

@@ -29,6 +29,7 @@
 //! live    the live Driver: the build, the stack and a VM for each worker
 //! report  the progress rows and the end report of the demo
 //! generate `fx::generate`: the typed client library, from the interfaces
+//! tiers   `fx::tiers`: read-only tier and call previews from local Compose interfaces
 //! trust   who compose trusts: the ceiling of the grade of each worker it starts (`III_FX`)
 //! verify  `verify=true`: the compare with the file, `fx.stale`, the relink with no run
 //! ```
@@ -57,6 +58,7 @@ pub mod source;
 pub mod stack;
 pub mod start;
 pub mod target;
+pub mod tiers;
 pub mod trust;
 pub mod verify;
 pub mod vm;

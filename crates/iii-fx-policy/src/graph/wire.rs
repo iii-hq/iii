@@ -8,52 +8,42 @@
 //! Keep inherited evidence separate. Resolved host/port, defaults, and addresses do not
 //! belong to the graph. This projection does not decide whether registration succeeds.
 
-use super::{Access, CopyItem, Fact, OwnItems, Registration, Source};
-use crate::fx::{FunctionEffects, Grade};
-use iii_fx_policy::{Connection, EarnedGrade, EffectName, FunctionId};
+use serde::Deserialize;
 use serde_json::Value;
 
-impl From<Grade> for EarnedGrade {
-    fn from(grade: Grade) -> Self {
-        match grade {
-            Grade::Unknown => Self::Unknown,
-            Grade::SelfDeclared => Self::SelfDeclared,
-            Grade::Declared => Self::Declared,
-            Grade::Confirmed => Self::Confirmed,
+use super::{Access, CopyItem, Fact, OwnItems, Registration, Source};
+use crate::{Connection, EarnedGrade, EffectName, FunctionId};
+
+/// Projects a worker's normalized effect list into graph evidence without I/O.
+///
+/// No list is unknown, even when a grade was supplied, while an empty list can
+/// be known. Unrepresentable items lower the grade to unknown without discarding
+/// valid items. Copies only restrict entry, and unnamed connections retain no address.
+pub fn project_registration(
+    id: FunctionId,
+    owner: String,
+    ceiling: EarnedGrade,
+    grade: EarnedGrade,
+    list: Option<&[Value]>,
+) -> Registration {
+    let mut items = OwnItems::default();
+    let mut grade = list.map_or(EarnedGrade::Unknown, |_| grade);
+    for item in list.into_iter().flatten() {
+        if project(&mut items, item).is_none() {
+            // Incomplete data cannot turn a known chain pure. Keep other valid items.
+            grade = EarnedGrade::Unknown;
         }
     }
-}
-
-impl Registration {
-    /// Called only for a published worker registration, with the connection's real owner.
-    pub(crate) fn from_worker(
-        id: FunctionId,
-        owner: String,
-        ceiling: Option<Grade>,
-        effects: Option<&FunctionEffects>,
-    ) -> Self {
-        let mut items = OwnItems::default();
-        let mut grade = EarnedGrade::Unknown;
-        if let Some((data, list)) = effects.and_then(|data| Some((data, data.list.as_ref()?))) {
-            grade = data.grade.into();
-            for item in list {
-                if project(&mut items, item).is_none() {
-                    // Incomplete data cannot turn a known chain pure. Keep other valid items.
-                    grade = EarnedGrade::Unknown;
-                }
-            }
-        }
-        if grade == EarnedGrade::Unknown {
-            items.unknown.insert(id.clone());
-        }
-        Self {
-            function_id: id,
-            source: Source::Worker,
-            owner,
-            grade,
-            ceiling: ceiling.map_or(EarnedGrade::Confirmed, Into::into),
-            items,
-        }
+    if grade == EarnedGrade::Unknown {
+        items.unknown.insert(id.clone());
+    }
+    Registration {
+        function_id: id,
+        source: Source::Worker,
+        owner,
+        grade,
+        ceiling,
+        items,
     }
 }
 
@@ -63,8 +53,8 @@ fn project(items: &mut OwnItems, item: &Value) -> Option<()> {
         Some(from) => Some((
             FunctionId::new(from.get("function")?.as_str()?).ok()?,
             from.get("grade")
-                .and_then(|v| serde_json::from_value::<Grade>(v.clone()).ok())
-                .map_or(EarnedGrade::Unknown, Into::into),
+                .and_then(|value| EarnedGrade::deserialize(value).ok())
+                .unwrap_or(EarnedGrade::Unknown),
         )),
     };
     let mut add = |fact| {
@@ -137,12 +127,12 @@ mod tests {
     use serde_json::json;
 
     fn registration(list: Value) -> Registration {
-        let data = FunctionEffects::parse(&json!({"list":list, "grade":"confirmed"})).unwrap();
-        Registration::from_worker(
+        project_registration(
             FunctionId::new("orders::get").unwrap(),
             "worker-1".into(),
-            None,
-            Some(&data),
+            EarnedGrade::Confirmed,
+            EarnedGrade::Confirmed,
+            list.as_array().map(Vec::as_slice),
         )
     }
 
@@ -181,18 +171,25 @@ mod tests {
     }
 
     #[test]
-    fn explicit_namespace_matches_handshake_without_normalizing() {
-        use crate::fx::graph::Namespace;
-        for raw in ["", " ", "\t\n\u{2003}", " a ", "a b", "a\tb", "a\0b"] {
-            let ns = Namespace::new(raw);
-            assert_eq!(
-                ns.is_err(),
-                crate::protocol::is_blank_namespace(&Some(raw.into()))
-            );
-            if let Ok(ns) = ns {
-                assert_eq!(ns.as_str(), raw);
-            }
-        }
+    fn unrepresentable_items_make_evidence_unknown_without_dropping_known_facts() {
+        let r = registration(json!([
+            {"kind":"read", "name":"orders:Table"},
+            {"kind":"call", "function":"invalid-policy-id"},
+            {"kind":"connect", "name":"orders:Db", "place":{"env":"DATABASE_URL"}},
+        ]));
+        assert_eq!(r.grade, EarnedGrade::Unknown);
+        assert!(r.items.unknown.contains(&r.function_id));
+        assert!(r.items.calls.is_empty());
+        assert!(
+            r.items
+                .effects
+                .contains(&(Access::Read, EffectName::new("orders:Table").unwrap()))
+        );
+        assert!(
+            r.items
+                .connections
+                .contains(&Connection::new("orders:DATABASE_URL").unwrap())
+        );
     }
 
     #[test]
@@ -212,7 +209,7 @@ mod tests {
 
     #[test]
     fn diamond_counts_leaf_items_once_and_versions_follow_the_count() {
-        use crate::fx::graph::{Namespace, NamespaceGraph};
+        use crate::graph::{Namespace, NamespaceGraph};
         let mut graph = NamespaceGraph::new(Namespace::new("test").unwrap());
         let id = |name| FunctionId::new(name).unwrap();
         let leaf = id("orders::get");

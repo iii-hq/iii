@@ -14,7 +14,7 @@
 //! A worker may send tiers and a grade ceiling (`fx` of
 //! `engine::workers::register`). The ceiling caps the grade of its functions.
 
-use iii_fx_policy::{Name, NamedTier, Origin, ScopeLimit};
+use iii_fx_policy::{EarnedGrade, Name, NamedTier, Origin, ScopeLimit};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -38,6 +38,17 @@ pub enum Grade {
     Declared,
     /// Declared, and a test ran every line of the function.
     Confirmed,
+}
+
+impl From<Grade> for EarnedGrade {
+    fn from(grade: Grade) -> Self {
+        match grade {
+            Grade::Unknown => Self::Unknown,
+            Grade::SelfDeclared => Self::SelfDeclared,
+            Grade::Declared => Self::Declared,
+            Grade::Confirmed => Self::Confirmed,
+        }
+    }
 }
 
 impl Grade {

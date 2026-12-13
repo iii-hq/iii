@@ -59,9 +59,8 @@ use crate::manifest::StartSpec;
 /// - `III_INTERFACE` is the `interface.json` (iii fx) in the worker's directory, which the
 ///   `worker:` source already declares. The SDK sends each function's effects from it, so a
 ///   value from the machine would give every worker the effects of one.
-/// - `III_FX` is the ceiling of the worker's grade (iii fx), `{"ceiling": "<grade>"}`, which
-///   follows from the `worker:` source, the lock's author and `fx.trust.authors`
-///   ([`crate::fx::trust`]). A value of the worker's own would let it trust itself.
+/// - `III_FX` carries the worker's trust ceiling ([`crate::fx::trust`]) and, when assigned, its
+///   expanded `fx.tiers`. A value from the worker's environment must not override this policy.
 pub const RESERVED_ENV: [&str; 20] = [
     "III_URL",
     "III_NAMESPACE",
@@ -88,7 +87,7 @@ pub const RESERVED_ENV: [&str; 20] = [
 /// iii fx: the path of the worker's `interface.json`, for its SDK. Empty: no file.
 pub const INTERFACE_ENV: &str = "III_INTERFACE";
 
-/// iii fx: the ceiling of the worker's grade, `{"ceiling": "<grade>"}`, for its SDK.
+/// iii fx: the worker's trust ceiling and optional named tier blocks, for its SDK.
 pub const FX_ENV: &str = "III_FX";
 
 /// The compose file as `III_COMPOSE_FILE` names it: canonical, else absolute, else as given.

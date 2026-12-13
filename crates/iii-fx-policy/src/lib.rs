@@ -1,6 +1,6 @@
-//! iii fx tier policy (R6, PR 1): the pure evaluator shared by the engine and by
-//! compose. It reads a policy and a call summary, and answers allow or one
-//! structured refusal. It does no I/O, no network and no runtime integration.
+//! Pure iii fx tier policy shared by the engine and Compose. The graph projects
+//! normalized effects into call summaries, and the evaluator answers allow or
+//! one structured refusal. This crate does no I/O or runtime integration.
 //!
 //! Public types: `NamedTier` and `ScopeLimit` (validated policy), `CallSummary`
 //! (the normalized call), `PolicyGrade` and `EarnedGrade` (the two grade scales),
@@ -12,14 +12,17 @@
 
 pub mod builtin;
 mod call;
+mod denial;
 mod error;
 mod evaluate;
 mod grade;
+pub mod graph;
 mod limit;
 mod names;
 mod scope;
 
 pub use call::{CallBuilder, CallSummary, GradeEvidence};
+pub use denial::denial_details;
 pub use error::PolicyError;
 pub use evaluate::{Denial, GradeSource, Reason, evaluate};
 pub use grade::{EarnedGrade, PolicyGrade};

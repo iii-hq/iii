@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use iii_fx_policy::{EarnedGrade, FunctionId};
+use crate::{EarnedGrade, FunctionId};
 use sha2::{Digest, Sha256};
 
 use super::view::Enc;
@@ -101,15 +101,18 @@ impl NamespaceGraph {
         Arc::clone(self.current.get_or_init(|| self.build_snapshot()))
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Whether the graph holds neither worker nor hosted function evidence.
+    pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.hosted.is_empty()
     }
 
-    pub(crate) fn is_live_worker(&self, id: &FunctionId) -> bool {
+    /// Whether an id is a live worker registration rather than a hosted function.
+    pub fn is_live_worker(&self, id: &FunctionId) -> bool {
         !self.hosted.contains(id) && self.nodes.get(id).is_some_and(|node| node.live)
     }
 
-    pub(crate) fn has_learned(&self, caller: &FunctionId, callee: &FunctionId) -> bool {
+    /// Whether the caller already holds this learned local edge.
+    pub fn has_learned(&self, caller: &FunctionId, callee: &FunctionId) -> bool {
         self.nodes
             .get(caller)
             .is_some_and(|node| node.learned.contains(callee))
@@ -130,7 +133,7 @@ impl NamespaceGraph {
 
     /// Also reports whether the graph facts changed, independently of whether
     /// the engine published a new handler for the function.
-    pub(crate) fn register_changed(
+    pub fn register_changed(
         &mut self,
         registration: Registration,
     ) -> Result<(Outcome, bool), GraphError> {
@@ -256,7 +259,7 @@ impl NamespaceGraph {
 
     /// Keep one conservative marker for all observed legacy targets of a caller.
     /// Like a learned edge, it expires when the caller re-registers.
-    pub(crate) fn learn_opaque_owned(&mut self, owner: &str, caller: &FunctionId) {
+    pub fn learn_opaque_owned(&mut self, owner: &str, caller: &FunctionId) {
         let Some(node) = self.nodes.get_mut(caller) else {
             return;
         };

@@ -23,6 +23,8 @@ colored = { workspace = true }
 console = { workspace = true }
 # The daemon is an ordinary worker: it talks to the engine through the SDK.
 iii-sdk = { workspace = true }
+# The shared policy types validate Compose tier definitions and assignments.
+iii-fx-policy = { path = "../iii-fx-policy" }
 # The router's default adapter name is the contract's, so both sides agree on it.
 iii-sandbox-contract = { path = "../iii-sandbox-contract" }
 # The registry client: tokens, authenticated resolve and artefact download.

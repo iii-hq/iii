@@ -55,6 +55,30 @@ impl FunctionHandler for WorkerConnection {
 }
 
 impl WorkerConnection {
+    pub(crate) fn local_function_id<'a>(&self, id: &'a str) -> Option<&'a str> {
+        let prefix = self
+            .session
+            .as_ref()?
+            .function_registration_prefix
+            .as_deref()?;
+        id.strip_prefix(prefix)?.strip_prefix("::")
+    }
+
+    pub(crate) fn fx_transport_refusal(&self, local_id: &str) -> Option<ErrorBody> {
+        (!self.features.fx_context_v1()).then(|| {
+            let message = format!(
+                "Upgrade the worker hosting {local_id}: restricted deliveries require fx.context.v1"
+            );
+            let mut details = serde_json::Map::new();
+            details.insert("function_id".into(), Value::String(local_id.to_owned()));
+            details.insert(
+                "required_feature".into(),
+                Value::String(crate::protocol::FEATURE_FX_CONTEXT_V1.into()),
+            );
+            ErrorBody::new("FX_DENIED", message).with_details(details)
+        })
+    }
+
     /// Sends the worker an `invokefunction` for the invocation.
     fn invoke<'a>(
         &'a self,
@@ -84,19 +108,10 @@ impl WorkerConnection {
             let traceparent = inject_traceparent_from_context(&otel_context);
             let baggage = inject_baggage_from_context(&otel_context);
 
-            let function_id = if let Some(session) = &self.session {
-                if let Some(prefix) = &session.function_registration_prefix {
-                    let needle = format!("{prefix}::");
-                    function_id
-                        .strip_prefix(&needle)
-                        .map(String::from)
-                        .unwrap_or(function_id)
-                } else {
-                    function_id
-                }
-            } else {
-                function_id
-            };
+            let function_id = self
+                .local_function_id(&function_id)
+                .map(str::to_owned)
+                .unwrap_or(function_id);
 
             let stopped = || {
                 FunctionResult::Failure(ErrorBody {
@@ -150,25 +165,16 @@ impl WorkerConnection {
             let current = crate::observer::InvocationCtx::current();
             let fx_context = match current.as_ref().and_then(|ctx| ctx.fx_delivery()) {
                 None => None,
-                Some(_) if !self.features.fx_context_v1() => {
-                    crate::invocation::mark_fx_delivery_denied(invocation_id);
-                    let message = format!(
-                        "Upgrade the worker hosting {function_id}: restricted deliveries require fx.context.v1"
-                    );
-                    let mut details = serde_json::Map::new();
-                    details.insert("function_id".into(), Value::String(function_id));
-                    details.insert(
-                        "required_feature".into(),
-                        Value::String(crate::protocol::FEATURE_FX_CONTEXT_V1.into()),
-                    );
-                    return FunctionResult::Failure(
-                        ErrorBody::new("FX_DENIED", message).with_details(details),
-                    );
+                Some(delivery) => {
+                    if let Some(error) = self.fx_transport_refusal(&function_id) {
+                        crate::invocation::mark_fx_delivery_denied(invocation_id);
+                        return FunctionResult::Failure(error);
+                    }
+                    match delivery.attach(self.id, &self.fx_bindings) {
+                        Ok(reference) => Some(reference),
+                        Err(error) => return FunctionResult::Failure(error),
+                    }
                 }
-                Some(delivery) => match delivery.attach(self.id, &self.fx_bindings) {
-                    Ok(reference) => Some(reference),
-                    Err(error) => return FunctionResult::Failure(error),
-                },
             };
             if let Some(id) = invocation_id {
                 let mut executions = self.executions.lock();

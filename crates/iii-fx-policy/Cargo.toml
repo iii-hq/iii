@@ -15,8 +15,10 @@ name = "iii_fx_policy"
 path = "src/lib.rs"
 
 [dependencies]
+hex = "0.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 thiserror = { workspace = true }
 
 [dev-dependencies]
