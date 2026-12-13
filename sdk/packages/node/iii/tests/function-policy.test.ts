@@ -275,8 +275,17 @@ it('routes policy-bearing functions and typed references with the current socket
   expect(fake.resultOf(socket, 'live')).toMatchObject({ result: 19 })
 })
 
-it('does not create a client for a payload reference', async () => {
+it('does not create or choose a client for a payload reference when the current client is ambiguous', async () => {
+  const first = worker().socket
+  const second = worker().socket
+  first.open(supported)
+  second.open(supported)
   const previous = fake.sockets().length
-  await expect(callFunctionRef(payloadFunctionRef('orders::target'), null)).rejects.toThrow('no iii client')
+
+  await expect(callFunctionRef(payloadFunctionRef('orders::target'), null)).rejects.toThrow(
+    'iii clients and no handler runs here',
+  )
   expect(fake.sockets()).toHaveLength(previous)
+  expect(calls(first)).toEqual([])
+  expect(calls(second)).toEqual([])
 })
