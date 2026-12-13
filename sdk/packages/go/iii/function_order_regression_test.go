@@ -17,7 +17,7 @@ func newPolicyLaneClient(t *testing.T) *Client {
 	t.Cleanup(func() { _ = c.Close() })
 	c.mu.Lock()
 	c.epoch, c.state, c.registeredOnConnection = 1, StateConnected, true
-	c.engineFeatures = map[string]bool{FeatureObserveV1: true, featureFXFunctionPolicy: true}
+	c.engineFeatures = map[string]bool{FeatureObserveV1: true, featureFXFunctionPolicy: true, featureFXPublication: true}
 	c.mu.Unlock()
 	return c
 }
@@ -46,7 +46,7 @@ func TestPolicyTerminalDrainsFullWriterAndPump(t *testing.T) {
 		reg := takePolicyFrame(t, c, MsgRegisterFunction)
 		c.beginFunctionFrame(reg)
 		c.finishObserveFrame(reg, nil)
-		c.onFunctionRegistered(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
+		c.onFunctionRegistered(c.epoch, reg.publication.token, &FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
 		voidPolicyOrderCall(t, c, policyOrderID, "", `"in writer channel"`)
 		synctest.Wait()
 		for len(c.observeOut) < cap(c.observeOut) {
@@ -105,7 +105,7 @@ func TestPolicyLaneStaysOrderedPastLastChange(t *testing.T) {
 
 func TestPolicyPromotesAcceptedOfflineVoidAtCapacity(t *testing.T) {
 	fe := newFakeEngine(t)
-	fe.setFeatures(FeatureObserveV1, featureFXFunctionPolicy)
+	fe.setFeatures(FeatureObserveV1, featureFXFunctionPolicy, featureFXPublication)
 	c := fe.newClient()
 	voidPolicyOrderCall(t, c, policyOrderID, "", `"before ownership"`)
 	registerOrderedPolicy(t, c)
@@ -181,7 +181,7 @@ func TestPolicyReplayOwnsMetadataAndRequiresQueuedRegistration(t *testing.T) {
 					c.functions[policyOrderID].message.Metadata = json.RawMessage(`!`)
 				}
 				c.mu.Unlock()
-				c.onWorkerRegistered(&WorkerRegisteredMessage{Features: []string{FeatureObserveV1, featureFXFunctionPolicy}})
+				c.onWorkerRegistered(&WorkerRegisteredMessage{Features: []string{FeatureObserveV1, featureFXFunctionPolicy, featureFXPublication}})
 				synctest.Wait()
 				if badReplay {
 					requirePolicyCallError(t, <-result, "function_registration_changed", "could not be queued")
@@ -199,7 +199,7 @@ func TestPolicyReplayOwnsMetadataAndRequiresQueuedRegistration(t *testing.T) {
 				}
 				c.beginFunctionFrame(reg)
 				c.finishObserveFrame(reg, nil)
-				c.onFunctionRegistered(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
+				c.onFunctionRegistered(c.epoch, reg.publication.token, &FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
 				synctest.Wait()
 				c.finishObserveFrame(takePolicyFrame(t, c, MsgInvokeFunction), ErrNotConnected)
 				if err := <-result; !errors.Is(err, ErrNotConnected) {

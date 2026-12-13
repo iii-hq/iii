@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::{Deps, FnKey, Observer, ObserverRegistry};
 use crate::{
-    engine::fx_graph::{RouteEvidence, RouteInput},
+    engine::fx_graph::{EndpointEvidence, RouteEvidence, RouteInput},
     function::HandlerFn,
     fx::{context::FxPath, function_policy::ReferencePlan},
     protocol::ErrorBody,
@@ -83,7 +83,7 @@ impl SourceProvenance {
                     graph_version: snapshot.version().into(),
                 }))
             }
-            None => Self::Unknown,
+            Some(RouteEvidence::PolicyFree) | None => Self::Unknown,
         }
     }
 
@@ -217,35 +217,44 @@ impl ObserverRegistry {
             let Some(handler) = deps.functions.get_handler(&key.0, &key.1) else {
                 continue;
             };
-            // Decide whether to wait before checking policy. Looking for evidence
-            // again after a denial can misclassify a publication that just finished.
-            if deps
-                .functions
-                .handler_is_publishing(&key.0, &key.1, &handler)
-                && deps.fx.route_evidence(&key.0, &key.1, &handler).is_none()
-                && !(scope.is_none()
-                    && deps
-                        .functions
-                        .publishing_without_fx_policy(&key.0, &key.1, &handler))
-            {
-                publishing.get_or_insert_with(|| missing_evidence(key));
-                continue;
-            }
+            // Capture the exact endpoint once. A replacement can settle later;
+            // never reread a marker after a denial and turn it into Pending.
+            let evidence = match deps.fx.endpoint_evidence(
+                &deps.functions,
+                &key.0,
+                &key.1,
+                &handler,
+                scope.is_some(),
+            ) {
+                EndpointEvidence::Pending => {
+                    publishing.get_or_insert_with(|| missing_evidence(key));
+                    continue;
+                }
+                EndpointEvidence::Settled(evidence) => evidence,
+            };
             let result = if let (true, Some(scope)) = (reading, scope) {
-                let evidence = deps.fx.route_evidence(&key.0, &key.1, &handler);
                 SourceProvenance::from_evidence(deps, key, evidence).check_read(key, scope)
             } else {
                 deps.fx
-                    .check_route(
+                    .check_evidence(
                         &key.0,
                         &key.1,
-                        &handler,
+                        evidence,
                         scope.map(FxPath::root).as_ref(),
                         RouteInput::Static,
                     )
                     .map(|_| ())
             };
-            result?;
+            if let Err(denied) = result {
+                // Evaluation runs outside the registry guard. Only the exact
+                // endpoint's denial is final; never retry by name here.
+                if deps.functions.with_function(&key.0, &key.1, |current| {
+                    current.is_some_and(|f| Arc::ptr_eq(&f.handler, &handler))
+                }) {
+                    return Err(denied);
+                }
+                publishing.get_or_insert_with(|| missing_evidence(key));
+            }
         }
         Ok(publishing)
     }

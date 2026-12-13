@@ -224,7 +224,9 @@ def test_fatal_state_survives_socket_close() -> None:
     )
     stub._connection_state = "failed"
     stub._policy_changed = asyncio.Event()
-    stub._registration_replies = {}
+    stub._publications = {}
+    stub._effective_functions = {}
+    stub._registered_on_connection = False
     observed: list[str] = []
     stub._connection_listeners = [lambda state: observed.append(state)]
 
@@ -249,7 +251,9 @@ def test_fatal_state_survives_socket_close() -> None:
 def test_function_namespace_conflict_keeps_worker_serving() -> None:
     stub = III.__new__(III)
     stub._socket_namespace = "orders"
-    stub._registration_replies = {}
+    stub._publications = {}
+    stub._effective_functions = {}
+    stub._registered_on_connection = False
     stub._running = True
     stub._reconnect_task = None
     stub._ws = None

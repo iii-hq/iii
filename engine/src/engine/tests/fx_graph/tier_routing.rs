@@ -48,12 +48,11 @@ async fn the_next_frame_after_a_void_announcement_cannot_overtake_its_tier() {
     let ns = crate::protocol::DEFAULT_NAMESPACE;
     let (support, mut replies) = connect(&engine, ns).await;
     let (orders, mut delivered) = connect(&engine, ns).await;
-    orders
-        .features
-        .set(&[crate::protocol::FEATURE_FX_CONTEXT_V1.into()]);
-    register(
+    enable_fx_delivery(&orders);
+    register_fx(
         &engine,
         &orders,
+        &mut delivered,
         "orders::create",
         effects(json!([{"kind":"write","name":"orders:Orders"}])),
     )
@@ -81,20 +80,20 @@ async fn a_worker_tier_gates_direct_void_and_queue_before_dispatch() {
     let ns = "shop";
     let (support, mut replies) = connect(&engine, ns).await;
     let (orders, mut delivered) = connect(&engine, ns).await;
-    orders
-        .features
-        .set(&[crate::protocol::FEATURE_FX_CONTEXT_V1.into()]);
+    enable_fx_delivery(&orders);
     set_tier(&engine, &support, json!({"read":"all","connects":"all"}));
-    register(
+    let read_id = register_fx(
         &engine,
         &orders,
+        &mut delivered,
         "orders::get",
         effects(json!([{"kind":"read","name":"orders:Orders"}])),
     )
     .await;
-    register(
+    register_fx(
         &engine,
         &orders,
+        &mut delivered,
         "orders::create",
         effects(json!([{"kind":"write","name":"orders:Orders"}])),
     )
@@ -102,15 +101,14 @@ async fn a_worker_tier_gates_direct_void_and_queue_before_dispatch() {
 
     let admissions = Arc::new(AtomicUsize::new(0));
     let counted = admissions.clone();
+    let (jobs, mut queued) = mpsc::unbounded_channel();
     engine.register_function_handler_ns(
         ns,
         make_request(crate::engine::ENQUEUE_PROVIDER_FUNCTION_ID),
-        Handler::new(move |_| {
-            let counted = counted.clone();
-            async move {
-                counted.fetch_add(1, Ordering::Relaxed);
-                FunctionResult::Success(Some(json!({"queued": true})))
-            }
+        Handler::new(move |job: Value| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            jobs.send(job).unwrap();
+            async { FunctionResult::Success(Some(json!({"queued": true}))) }
         }),
     );
 
@@ -167,12 +165,14 @@ async fn a_worker_tier_gates_direct_void_and_queue_before_dispatch() {
     let Message::InvokeFunction {
         function_id,
         fx_context: Some(_),
+        publication_id: Some(stamp),
         ..
     } = next_protocol_frame(&mut delivered).await
     else {
         panic!("expected restricted read delivery")
     };
     assert_eq!(function_id, "orders::get");
+    assert_eq!(stamp, read_id);
     engine
         .router_msg(&support, &route("orders::get", enqueued()))
         .await
@@ -182,6 +182,59 @@ async fn a_worker_tier_gates_direct_void_and_queue_before_dispatch() {
         Message::InvocationResult { error: None, .. }
     ));
     assert_eq!(admissions.load(Ordering::Relaxed), 1);
+    let job = queued.try_recv().unwrap();
+    assert_eq!(job["function_id"], "orders::get");
+    assert_eq!(job["namespace"], ns);
+    assert_eq!(job["data"], json!({}));
+    assert!(job.get("fx_context").is_none());
+    assert!(job.get("publication_id").is_none());
+
+    // The provider stores a job, not a grant to execute the admitted handler.
+    // Replace it before consumption; the consumer has no tier of its own.
+    let mut replacement = registration("orders::get", effects(json!([])));
+    let Message::RegisterFunction { bound, .. } = &mut replacement else {
+        unreachable!()
+    };
+    *bound = Some(json!("read-only"));
+    let next_id = publish_fx(&engine, &orders, &mut delivered, replacement).await;
+    assert_ne!(next_id, read_id);
+    let (consumer, mut completed) = connect(&engine, ns).await;
+    let request = uuid::Uuid::new_v4();
+    let dequeue = serde_json::from_value(json!({
+        "type":"invokefunction", "invocation_id":request,
+        "namespace":job["namespace"], "function_id":job["function_id"], "data":job["data"]
+    }))
+    .unwrap();
+    engine.router_msg(&consumer, &dequeue).await.unwrap();
+    let Message::InvokeFunction {
+        invocation_id: Some(execution),
+        publication_id: Some(stamp),
+        fx_context: Some(reference),
+        ..
+    } = next_protocol_frame(&mut delivered).await
+    else {
+        panic!("expected dequeued delivery")
+    };
+    assert_eq!(stamp, next_id);
+    let tree = orders
+        .fx_bindings
+        .resolve(Some(reference), ns)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tree.calls(), &["orders::get"]);
+    assert_eq!(tree.as_ref().len(), 1);
+    assert_eq!(
+        json!(tree.as_ref()[0].origin()),
+        json!({"bound":"orders::get"})
+    );
+    let reply = serde_json::from_value(
+        json!({"type":"invocationresult", "function_id":"orders::get",
+        "invocation_id":execution, "result":true}),
+    )
+    .unwrap();
+    engine.router_msg(&orders, &reply).await.unwrap();
+    assert!(matches!(next_protocol_frame(&mut completed).await,
+        Message::InvocationResult { invocation_id, error: None, .. } if invocation_id == request));
 }
 
 #[tokio::test]
@@ -191,18 +244,22 @@ async fn an_unlimited_helper_cannot_widen_the_callers_tier() {
     let ns = "shop";
     let (support, mut replies) = connect(&engine, ns).await;
     let (helper, mut helper_inbound) = connect(&engine, ns).await;
-    let (orders, mut orders_inbound) = connect(&engine, ns).await;
-    helper
-        .features
-        .set(&[crate::protocol::FEATURE_FX_CONTEXT_V1.into()]);
-    orders
-        .features
-        .set(&[crate::protocol::FEATURE_FX_CONTEXT_V1.into()]);
+    let (orders, mut delivered) = connect(&engine, ns).await;
+    enable_fx_delivery(&helper);
+    enable_fx_delivery(&orders);
     set_tier(&engine, &support, json!({"read":"all","connects":"all"}));
-    register(&engine, &helper, "helper::run", effects(json!([]))).await;
-    register(
+    register_fx(
+        &engine,
+        &helper,
+        &mut helper_inbound,
+        "helper::run",
+        effects(json!([])),
+    )
+    .await;
+    register_fx(
         &engine,
         &orders,
+        &mut delivered,
         "orders::create",
         effects(json!([{"kind":"write","name":"orders:Orders"}])),
     )
@@ -230,7 +287,7 @@ async fn an_unlimited_helper_cannot_widen_the_callers_tier() {
     let details = error.details.unwrap();
     assert_eq!(details["tier_from"], json!({"worker":"support"}));
     assert_eq!(details["path"], json!(["helper::run", "orders::create"]));
-    assert!(orders_inbound.try_recv().is_err());
+    assert!(delivered.try_recv().is_err());
 
     let answer = serde_json::from_value(json!({"type":"invocationresult","function_id":"helper::run","invocation_id":delivery,"result":true})).unwrap();
     engine.router_msg(&helper, &answer).await.unwrap();
@@ -266,8 +323,7 @@ async fn observe_checks_source_and_target_then_uses_the_creators_current_limit()
         .get_mut(&source.id)
         .unwrap()
         .name = Some("orders".into());
-    sink.features
-        .set(&[crate::protocol::FEATURE_FX_CONTEXT_V1.into()]);
+    enable_fx_delivery(&sink);
     register(
         &engine,
         &source,
@@ -275,9 +331,10 @@ async fn observe_checks_source_and_target_then_uses_the_creators_current_limit()
         effects(json!([{"kind":"read","name":"orders:Orders"}])),
     )
     .await;
-    register(
+    register_fx(
         &engine,
         &sink,
+        &mut sink_inbound,
         "audit::append",
         effects(json!([{"kind":"write","name":"audit:Events"}])),
     )

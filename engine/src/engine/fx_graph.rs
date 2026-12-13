@@ -51,6 +51,7 @@ pub(super) struct WorkerPublication {
     pub function_id: String,
     pub owner: Uuid,
     pub kind: InvocationKind,
+    pub publication_id: Option<Uuid>,
     pub effects: Option<Arc<FunctionEffects>>,
     pub policy: Option<Arc<FunctionPolicy>>,
 }
@@ -72,8 +73,74 @@ struct PublishedGraph {
 struct Publication {
     handler: Weak<HandlerFn>,
     // `None` means the engine published the handler itself, regardless of name.
-    worker: Option<(Uuid, InvocationKind)>,
+    worker: Option<(Uuid, WorkerTransport)>,
     policy: Option<Arc<FunctionPolicy>>,
+}
+
+/// Wire facts are fixed at commit under the validated owner lease. They do not
+/// follow a function name (or a later feature declaration) at delivery time.
+#[derive(Clone, Copy)]
+pub(crate) enum WorkerTransport {
+    Http,
+    Regular {
+        publication_supported: bool,
+        publication_id: Option<Uuid>,
+        context: bool,
+    },
+}
+
+impl WorkerTransport {
+    fn capture(p: &WorkerPublication, workers: &WorkerConnectionRegistry) -> Self {
+        if p.kind == InvocationKind::External {
+            return Self::Http;
+        }
+        let peer = workers.workers.get(&p.owner);
+        let publication_supported = peer
+            .as_ref()
+            .is_some_and(|w| w.features.fx_publication_v1());
+        Self::Regular {
+            publication_supported,
+            publication_id: p.publication_id.filter(|_| publication_supported),
+            context: peer.as_ref().is_some_and(|w| w.features.fx_context_v1()),
+        }
+    }
+
+    fn kind(self) -> InvocationKind {
+        match self {
+            Self::Regular { .. } => InvocationKind::Regular,
+            Self::Http => InvocationKind::External,
+        }
+    }
+
+    /// Called only for an inherited/introduced path or a policy-bearing target.
+    fn check(self, id: &str, needs_context: bool) -> Result<(), ErrorBody> {
+        use crate::protocol::{FEATURE_FX_CONTEXT_V1, FEATURE_FX_PUBLICATION_V1};
+        let feature = match self {
+            Self::Http => return Err(super::restricted_http_refusal()),
+            Self::Regular { context: false, .. } if needs_context => FEATURE_FX_CONTEXT_V1,
+            Self::Regular {
+                publication_supported: false,
+                ..
+            } => FEATURE_FX_PUBLICATION_V1,
+            Self::Regular {
+                publication_id: None,
+                ..
+            } => {
+                return Err(ErrorBody::new(
+                    "FX_DENIED",
+                    "No identity for this FX function publication",
+                ));
+            }
+            Self::Regular { .. } => return Ok(()),
+        };
+        let message =
+            format!("Upgrade the worker hosting {id}: restricted deliveries require {feature}");
+        let details = serde_json::Map::from_iter([
+            ("function_id".into(), Value::from(id)),
+            ("required_feature".into(), Value::from(feature)),
+        ]);
+        Err(ErrorBody::new("FX_DENIED", message).with_details(details))
+    }
 }
 
 impl Publication {
@@ -98,9 +165,13 @@ impl PublishedGraph {
 }
 
 pub(crate) enum RouteEvidence {
+    /// Only for a target selected without a path; never producer provenance.
+    PolicyFree,
     Hosted,
     Worker {
         owner: Uuid,
+        transport: WorkerTransport,
+        policy: Option<Arc<FunctionPolicy>>,
         snapshot: Arc<Snapshot>,
     },
 }
@@ -134,27 +205,25 @@ impl FxGraphs {
         let Some(functions) = self.functions.upgrade() else {
             return self.has_policy();
         };
-        let Some(handler) = functions.get_handler(namespace, function_id) else {
-            return false;
-        };
         if !self.has_policy() {
             return false;
         }
-        let published = self.namespaces.get(namespace).and_then(|state| {
-            state
-                .publications
-                .get(function_id)
-                .filter(|p| p.matches(&handler))
-                .map(|p| {
-                    p.policy
-                        .as_ref()
-                        .is_some_and(|policy| policy.bound.is_some())
+        functions.with_fx_marker(namespace, function_id, |current, marker| {
+            let Some(current) = current else { return false };
+            self.namespaces
+                .get(namespace)
+                .and_then(|state| {
+                    state
+                        .publications
+                        .get(function_id)
+                        .filter(|p| p.matches(&current.handler))
+                        .map(|p| {
+                            p.policy
+                                .as_ref()
+                                .is_some_and(|policy| policy.bound.is_some())
+                        })
                 })
-        });
-        // Read the publication marker without holding a registry or graph guard.
-        // Only the exact handler's immutable flag can prove this is not a bound.
-        published.unwrap_or_else(|| {
-            !functions.publishing_without_fx_policy(namespace, function_id, &handler)
+                .unwrap_or_else(|| marker.is_none_or(|m| m.requires_policy))
         })
     }
 
@@ -291,7 +360,7 @@ impl FxGraphs {
             function_id.to_owned(),
             Publication {
                 handler: Arc::downgrade(handler),
-                worker: worker.map(|(p, _)| (p.owner, p.kind)),
+                worker: worker.map(|(p, workers)| (p.owner, WorkerTransport::capture(p, workers))),
                 policy: worker.and_then(|(p, _)| p.policy.clone()),
             },
         );
@@ -335,7 +404,9 @@ impl FxGraphs {
     ) -> Option<Value> {
         let state = self.namespaces.get(namespace)?;
         let publication = state.publications.get(function_id)?;
-        if publication.worker != Some(lease) || !publication.matches(handler) {
+        if publication.worker.map(|(owner, t)| (owner, t.kind())) != Some(lease)
+            || !publication.matches(handler)
+        {
             return None;
         }
         publication
@@ -355,6 +426,16 @@ impl FxGraphs {
         function_id: &str,
         handler: &Arc<HandlerFn>,
     ) -> Option<RouteEvidence> {
+        self.selected_evidence(namespace, function_id, handler, true)
+    }
+
+    fn selected_evidence(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        needs_path_or_source: bool,
+    ) -> Option<RouteEvidence> {
         let state = self.namespaces.get(namespace)?;
         let publication = state.publications.get(function_id)?;
         if !publication.matches(handler) {
@@ -362,7 +443,12 @@ impl FxGraphs {
         }
         Some(match publication.worker {
             None => RouteEvidence::Hosted,
-            Some((owner, _)) => RouteEvidence::Worker {
+            Some(_) if !needs_path_or_source && publication.policy.is_none() => {
+                RouteEvidence::PolicyFree
+            }
+            Some((owner, transport)) => RouteEvidence::Worker {
+                transport,
+                policy: publication.policy.clone(),
                 owner,
                 snapshot: state.graph.snapshot(),
             },
@@ -403,9 +489,41 @@ pub(crate) enum RouteInput<'a> {
     Projected(&'a mut dyn FnMut(&crate::fx::function_policy::ReferencePlan) -> Value),
 }
 
-type CheckedRoute = (Option<FxPath>, Option<(Uuid, InvocationKind)>);
+/// An observation can wait for a replaced or publishing endpoint, but not for
+/// a settled publication that supplied no usable evidence.
+pub(crate) enum EndpointEvidence {
+    Pending,
+    Settled(Option<RouteEvidence>),
+}
 
 impl FxGraphs {
+    pub(crate) fn endpoint_evidence(
+        &self,
+        functions: &FunctionsRegistry,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        needs_path_or_source: bool,
+    ) -> EndpointEvidence {
+        functions.with_fx_marker(namespace, function_id, |current, marker| {
+            if !current.is_some_and(|f| Arc::ptr_eq(&f.handler, handler)) {
+                return EndpointEvidence::Pending;
+            }
+            let evidence =
+                self.selected_evidence(namespace, function_id, handler, needs_path_or_source);
+            match evidence {
+                Some(route) => EndpointEvidence::Settled(Some(route)),
+                None if !needs_path_or_source && marker.is_some_and(|m| !m.requires_policy) => {
+                    EndpointEvidence::Settled(Some(RouteEvidence::PolicyFree))
+                }
+                None if marker.is_some_and(|m| m.in_progress) => EndpointEvidence::Pending,
+                None => EndpointEvidence::Settled(None),
+            }
+        })
+    }
+
+    /// Pin the checked handler to its publication. Unconfigured traffic does
+    /// not acquire a graph snapshot or inspect its payload.
     pub(crate) fn check_route(
         &self,
         namespace: &str,
@@ -414,63 +532,51 @@ impl FxGraphs {
         path: Option<&FxPath>,
         input: RouteInput<'_>,
     ) -> Result<Option<FxPath>, ErrorBody> {
-        self.check_route_with_transport(namespace, function_id, handler, path, input)
-            .map(|(path, _)| path)
-    }
-
-    /// Pin the checked handler to its publication. Unconfigured traffic does
-    /// not acquire a graph snapshot or inspect its payload.
-    pub(super) fn check_route_with_transport(
-        &self,
-        namespace: &str,
-        function_id: &str,
-        handler: &Arc<HandlerFn>,
-        path: Option<&FxPath>,
-        input: RouteInput<'_>,
-    ) -> Result<CheckedRoute, ErrorBody> {
         if path.is_none()
             && (!self.has_policy()
                 || self.functions.upgrade().is_some_and(|functions| {
                     functions.publishing_without_fx_policy(namespace, function_id, handler)
                 }))
         {
-            return Ok((None, None));
+            return Ok(None);
         }
+        let evidence = self.selected_evidence(namespace, function_id, handler, path.is_some());
+        self.check_evidence(namespace, function_id, evidence, path, input)
+    }
+
+    pub(crate) fn check_evidence(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        evidence: Option<RouteEvidence>,
+        path: Option<&FxPath>,
+        input: RouteInput<'_>,
+    ) -> Result<Option<FxPath>, ErrorBody> {
         let unavailable = || {
             ErrorBody::new(
                 "FX_DENIED",
                 format!("No current FX policy evidence for {function_id} in namespace {namespace}"),
             )
         };
-        let evidence = {
-            let state = self.namespaces.get(namespace).ok_or_else(unavailable)?;
-            let publication = state
-                .publications
-                .get(function_id)
-                .filter(|p| p.matches(handler))
-                .ok_or_else(unavailable)?;
-            let Some((owner, kind)) = publication.worker else {
-                // The live check inspects the path *before* this hosted call.
-                let path = path.map(|path| {
+        let (owner, transport, snapshot, policy) = match evidence.ok_or_else(unavailable)? {
+            RouteEvidence::PolicyFree if path.is_none() => return Ok(None),
+            RouteEvidence::PolicyFree => return Err(unavailable()),
+            RouteEvidence::Hosted => {
+                return Ok(path.map(|path| {
                     if super::fx_check::is_fx_check(namespace, function_id) {
                         path.clone()
                     } else {
                         path.entered(function_id, false)
                     }
-                });
-                return Ok((path, None));
-            };
-            let policy = publication.policy.clone();
-            if path.is_none()
-                && policy.as_ref().is_none_or(|policy| {
-                    policy.bound.is_none() && matches!(input, RouteInput::Static)
-                })
-            {
-                return Ok((None, None));
+                }));
             }
-            (owner, kind, state.graph.snapshot(), policy)
+            RouteEvidence::Worker {
+                owner,
+                transport,
+                snapshot,
+                policy,
+            } => (owner, transport, snapshot, policy),
         };
-        let (owner, kind, snapshot, policy) = evidence;
         let path = FxPath::with_worker(
             path.cloned(),
             policy
@@ -515,7 +621,12 @@ impl FxGraphs {
             }
         }
         let Some(path) = path else {
-            return Ok((None, None));
+            // A marked reference still depends on this exact publication, even
+            // for static observe admission, but does not mint a continuation.
+            if policy.is_some() {
+                transport.check(function_id, false)?;
+            }
+            return Ok(None);
         };
         let entered = path.entered(function_id, true);
         let mode = if path.is_entry() {
@@ -549,7 +660,8 @@ impl FxGraphs {
         if !std::ptr::eq(effective.as_ref(), guard.as_ref()) {
             iii_fx_policy::evaluate(path.as_ref(), &guard).map_err(deny)?;
         }
-        Ok((Some(entered), Some((owner, kind))))
+        transport.check(function_id, true)?;
+        Ok(Some(entered))
     }
 
     /// Look up the exact function in the same namespace, not a retained or

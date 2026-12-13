@@ -3,6 +3,7 @@ package iii
 import (
 	"context"
 	"encoding/json"
+	"github.com/google/uuid"
 	"strings"
 	"testing"
 	"time"
@@ -105,7 +106,7 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 	}
 	assertPlain()
 	assertUnpublished("policy::inline", "policy::ref")
-	ack(featureFXFunctionPolicy)
+	ack(featureFXFunctionPolicy, featureFXPublication)
 	assertPolicy()
 	FnWithBound(fnTestCreate, NamedFnBound("read-only"), RegisterFunctionOptions{FunctionID: "policy::named"})
 	if got := string(reg("policy::named").Bound); got != `"read-only"` {
@@ -133,7 +134,7 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 	ack(featureFXContext) // scoped deliveries alone are not function-policy support
 	FnWithBound(fnTestCreate, NamedFnBound("read-only"), RegisterFunctionOptions{FunctionID: "policy::after-ack"})
 	id := fe.invoke(InvokeFunctionMessage{FunctionID: "policy::after-ack"})
-	if got := fe.waitResult(id); got.Error == nil || got.Error.Code != "function_not_found" {
+	if got := fe.waitResult(id); got.Error == nil || got.Error.Code != "FX_DENIED" {
 		t.Fatalf("unexpected invocation result: %+v", got)
 	}
 	assertUnpublished("policy::inline", "policy::ref", "policy::named", "policy::before-ack", "policy::after-ack")
@@ -144,7 +145,7 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 	fe.m.clear()
 	assertPlain()
 	assertUnpublished("policy::inline", "policy::ref", "policy::named", "policy::before-ack", "policy::after-ack")
-	ack(featureFXFunctionPolicy)
+	ack(featureFXFunctionPolicy, featureFXPublication)
 	assertPolicy()
 	for _, id := range []string{"policy::named", "policy::before-ack", "policy::after-ack"} {
 		if got := string(reg(id).Bound); got != `"read-only"` {
@@ -217,7 +218,7 @@ func TestPayloadFunctionRefJSONAndSchema(t *testing.T) {
 func TestPayloadFunctionRefCallRoutesWithContext(t *testing.T) {
 	isolateFns(t, "")
 	fe := newFakeEngine(t)
-	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, featureFXContext, featureFXFunctionPolicy)
+	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, featureFXContext, featureFXFunctionPolicy, featureFXPublication)
 	type input struct {
 		Done PayloadFunctionRef[int, string] `json:"done"`
 	}
@@ -229,7 +230,8 @@ func TestPayloadFunctionRefCallRoutesWithContext(t *testing.T) {
 	fe.waitFrames(MsgRegisterFunction, 1, func(d *DecodedMessage) bool { return d.RegisterFunction.ID == "policy::call" })
 
 	token := "mock-scoped-invocation"
-	parent := fe.invoke(InvokeFunctionMessage{FunctionID: "policy::call", Data: json.RawMessage(`{"done":"policy::target"}`), FXContext: &token})
+	parent := uuid.New()
+	fe.sendPublication(&InvokeFunctionMessage{InvocationID: &parent, FunctionID: "policy::call", Data: json.RawMessage(`{"done":"policy::target"}`), FXContext: &token}, fe.token("policy::call", 1))
 	child := fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == "policy::target" })[0].InvokeFunction
 	if child.FXContext == nil || *child.FXContext != token || child.InvocationID == nil || string(child.Data) != `5` || string(child.Metadata) != `{"from":"callback"}` {
 		t.Fatalf("incorrect routed child: %+v", child)

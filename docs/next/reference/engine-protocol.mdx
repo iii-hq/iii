@@ -1556,11 +1556,21 @@ cannot be resolved is not permission. An absent optional field contributes nothi
 strings are unaffected. Unambiguous property paths and acyclic local schema definitions are
 supported; marked arrays, ambiguous unions, and external indirection are refused on registration.
 
-The four server SDKs wait for `fx.function-policy.v1` on the current connection before publishing
-a definition with a bound or a marked schema. Unconfigured registrations retain their existing
-wire shape. Restricted deliveries still use `fx.context.v1`; Browser and transports that cannot
-preserve the context do not receive them. `engine::functions::info` can report `bound` and
-`bound_owner_id` for an exact public publication; neither field is emitted for a private function.
+The four server SDKs wait for `fx.function-policy.v1` on the current connection before publishing a
+definition with a bound or a marked schema. They also negotiate `fx.publication.v1`: each wire
+registration attempt gets a fresh `publication_id` (a UUID), even when the function name stays the
+same. The engine echoes that ID in the registration outcome alongside the effective function name
+and namespace. This lets the SDK recognize its registration even when the session adds a prefix.
+
+For a delivery whose FX decision depends on the selected registration, `invokefunction` carries that
+registration's `publication_id`. The SDK checks it before running a hook or handler. If A was
+selected and the worker has since replaced A with B, the SDK returns `FX_DENIED` without running B.
+A fresh call is checked against B normally. Callers do not select the publication, and the UUID does
+not grant permission. A restricted call also requires `fx.context.v1` to preserve the limit on
+subsequent hops. A target that cannot provide the required guarantee does not receive that call.
+Ordinary legacy calls keep their wire shape; the Browser does not advertise these FX capabilities.
+`engine::functions::info` can report `bound` and `bound_owner_id` for an exact public publication;
+neither field is emitted for a private function.
 
 ### Inspect calls without running them
 

@@ -167,18 +167,19 @@ where
         client,
         streams,
     });
-    async move {
-        let future = std::pin::pin!(Some(fut));
-        InvocationScope { frame, future }.await
+    InvocationScope {
+        frame,
+        future: Some(Box::pin(fut)),
     }
 }
 
-struct InvocationScope<'a, F> {
+struct InvocationScope<F: Future> {
     frame: Arc<Frame>,
-    future: Pin<&'a mut Option<F>>,
+    // Own the future before its first poll; moving the box never moves F.
+    future: Option<Pin<Box<F>>>,
 }
 
-impl<F> InvocationScope<'_, F> {
+impl<F: Future> InvocationScope<F> {
     fn merge_binding(&mut self) {
         // A future can be created outside a handler or polled under a
         // different handler after yielding. Never shed a restriction it
@@ -204,7 +205,7 @@ impl<F> InvocationScope<'_, F> {
     }
 }
 
-impl<F: Future> Future for InvocationScope<'_, F> {
+impl<F: Future> Future for InvocationScope<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -213,24 +214,24 @@ impl<F: Future> Future for InvocationScope<'_, F> {
             let result = self
                 .future
                 .as_mut()
-                .as_pin_mut()
                 .expect("scope polled after completion")
+                .as_mut()
                 .poll(cx);
             if result.is_ready() {
-                self.future.set(None);
+                self.future = None;
             }
             result
         })
     }
 }
 
-impl<F> Drop for InvocationScope<'_, F> {
+impl<F: Future> Drop for InvocationScope<F> {
     fn drop(&mut self) {
-        if self.future.is_some() {
-            // Like Tokio's task-local scope, dispose the inner future in its
-            // scope even when the caller cancels it while suspended.
+        if let Some(future) = self.future.take() {
             self.merge_binding();
-            CURRENT.sync_scope(Some(self.frame.clone()), || self.future.set(None));
+            // Tokio drops an unpolled task-local future in its scope if the TLS
+            // is accessible, or directly if the thread is already tearing it down.
+            drop(CURRENT.scope(Some(self.frame.clone()), future));
         }
     }
 }
@@ -402,27 +403,27 @@ mod tests {
         scope_frame(frame, prepared).await;
     }
 
+    fn fx_frame(token: &Arc<()>) -> Arc<Frame> {
+        Arc::new(Frame {
+            fx: Some(FxBinding {
+                reference: serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).unwrap(),
+                epoch: 1,
+                invocation: Arc::downgrade(token),
+                client: std::sync::Weak::new(),
+            }),
+            ctx: Some(ctx("ambient::handler")),
+            local_depth: 0,
+            client: None,
+            streams: None,
+        })
+    }
+
     #[test]
     fn scope_rechecks_ambient_fx_on_every_poll() {
         use std::task::{Context, Poll, Waker};
 
         let first = Arc::new(());
         let second = Arc::new(());
-        let ambient = |token: &Arc<()>| {
-            Some(Arc::new(Frame {
-                fx: Some(FxBinding {
-                    reference: serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4()))
-                        .unwrap(),
-                    epoch: 1,
-                    invocation: Arc::downgrade(token),
-                    client: std::sync::Weak::new(),
-                }),
-                ctx: Some(ctx("ambient::handler")),
-                local_depth: 0,
-                client: None,
-                streams: None,
-            }))
-        };
         let mut polls = 0;
         let future = scope(
             None,
@@ -447,13 +448,13 @@ mod tests {
         assert!(future.as_mut().poll(cx).is_pending());
         assert!(
             CURRENT
-                .sync_scope(ambient(&first), || future.as_mut().poll(cx))
+                .sync_scope(Some(fx_frame(&first)), || future.as_mut().poll(cx))
                 .is_pending()
         );
         assert!(future.as_mut().poll(cx).is_pending());
         assert!(
             CURRENT
-                .sync_scope(ambient(&second), || future.as_mut().poll(cx))
+                .sync_scope(Some(fx_frame(&second)), || future.as_mut().poll(cx))
                 .is_ready()
         );
     }
@@ -476,6 +477,83 @@ mod tests {
         assert!(future.as_mut().poll(cx).is_pending());
         assert!(current_invocation().is_none());
         drop(future);
+    }
+
+    struct OnDrop<F: FnOnce()>(Option<F>);
+
+    impl<F: FnOnce()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+
+    #[test]
+    fn unpolled_scope_merges_captured_and_ambient_fx_on_drop() {
+        let first = Arc::new(());
+        let second = Arc::new(());
+        for (captured, ambient, expected) in [
+            (Some(&first), None, Some(&first)),
+            (None, Some(&second), Some(&second)),
+            (Some(&first), Some(&first), Some(&first)),
+            (Some(&first), Some(&second), None),
+        ] {
+            let dropped = std::cell::Cell::new(false);
+            let guard = OnDrop(Some(|| {
+                // scope(None) clears the public invocation, not its restriction.
+                assert!(current_invocation().is_none());
+                CURRENT.with(|frame| {
+                    let binding = frame.as_ref().unwrap().fx.as_ref().unwrap();
+                    match expected {
+                        Some(token) => assert!(binding.invocation.ptr_eq(&Arc::downgrade(token))),
+                        None => assert!(binding.invocation.upgrade().is_none()),
+                    }
+                });
+                dropped.set(true);
+            }));
+            let future = CURRENT.sync_scope(captured.map(fx_frame), || {
+                scope(None, async move { drop(guard) })
+            });
+            CURRENT.sync_scope(ambient.map(fx_frame), || drop(future));
+            assert!(dropped.get());
+        }
+    }
+
+    #[test]
+    fn scope_drops_the_inner_future_after_task_local_teardown() {
+        use std::{cell::RefCell, panic::AssertUnwindSafe, sync::mpsc, task::Waker};
+
+        type ExitHook = OnDrop<Box<dyn FnOnce()>>;
+        thread_local! {
+            static AT_EXIT: RefCell<Option<ExitHook>> = const { RefCell::new(None) };
+        }
+
+        let (on_drop, dropped) = mpsc::channel();
+        let (on_exit, exited) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Register this destructor first so CURRENT is destroyed before it runs.
+            AT_EXIT.with(|hook| {
+                let guard = OnDrop(Some(move || {
+                    let _ = on_drop.send(current_invocation());
+                }));
+                let mut future = Box::pin(scope(ctx("tls::handler"), async move {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                }));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(future.as_mut().poll(&mut cx).is_pending());
+                *hook.borrow_mut() = Some(OnDrop(Some(Box::new(move || {
+                    // A regression must fail the test, not unwind out of a TLS destructor.
+                    let result = std::panic::catch_unwind(AssertUnwindSafe(|| drop(future)));
+                    let _ = on_exit.send(result.is_ok());
+                }))));
+            });
+        })
+        .join()
+        .unwrap();
+        assert!(exited.try_recv().unwrap());
+        assert_eq!(dropped.try_recv().unwrap(), None);
     }
 
     #[tokio::test]

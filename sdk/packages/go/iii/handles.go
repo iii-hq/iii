@@ -108,7 +108,7 @@ func (c *Client) withdrawFunctionLocked(fn registeredFunction) outboundFrame {
 	if err != nil {
 		return outboundFrame{}
 	}
-	delete(c.publishedFunctions, id)
+	c.retirePublicationLocked(p)
 	if fn.policy || c.functionOrder[id] != 0 {
 		c.queueFunctionFrameLocked(id, observeFrame{data: frame, publication: p, withdrawal: true})
 		return outboundFrame{}

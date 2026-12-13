@@ -392,6 +392,7 @@ async fn rbac_metadata_filters_see_the_function_from_the_requested_namespace() {
     }));
 
     let invoke = |namespace: Option<&str>| Message::InvokeFunction {
+        publication_id: None,
         fx_context: None,
         invocation_id: Some(uuid::Uuid::new_v4()),
         function_id: "reports::render".to_string(),

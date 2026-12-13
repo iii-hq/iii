@@ -341,6 +341,7 @@ struct DeclaredFeatures {
     local_dispatch_v1: bool,
     large_messages_v1: bool,
     fx_context_v1: bool,
+    fx_publication_v1: bool,
 }
 
 impl WorkerFeatures {
@@ -372,6 +373,7 @@ impl WorkerFeatures {
             local_dispatch_v1: has(FEATURE_LOCAL_DISPATCH_V1),
             large_messages_v1: has(FEATURE_LARGE_MESSAGES_V1),
             fx_context_v1: has(crate::protocol::FEATURE_FX_CONTEXT_V1),
+            fx_publication_v1: has(crate::protocol::FEATURE_FX_PUBLICATION_V1),
             list,
         };
         self.declared.set(declared).is_ok()
@@ -400,6 +402,10 @@ impl WorkerFeatures {
 
     pub(crate) fn fx_context_v1(&self) -> bool {
         self.declared.get().is_some_and(|f| f.fx_context_v1)
+    }
+
+    pub(crate) fn fx_publication_v1(&self) -> bool {
+        self.declared.get().is_some_and(|f| f.fx_publication_v1)
     }
 
     pub fn local_dispatch_v1(&self) -> bool {
@@ -937,6 +943,28 @@ mod tests {
         let capture_only = make_worker();
         assert!(capture_only.features.set(&["observe.capture".to_string()]));
         assert!(capture_only.features.observe_capture() && !capture_only.features.observe_v2());
+    }
+
+    #[test]
+    fn fx_publication_v1_is_independent_of_other_fx_features() {
+        use crate::protocol::{
+            FEATURE_FX_CONTEXT_V1, FEATURE_FX_FUNCTION_POLICY_V1, FEATURE_FX_PUBLICATION_V1,
+        };
+
+        let features = WorkerFeatures::default();
+        assert!(!features.fx_publication_v1());
+        assert!(features.set(&[
+            FEATURE_FX_CONTEXT_V1.into(),
+            FEATURE_FX_FUNCTION_POLICY_V1.into()
+        ]));
+        assert!(!features.fx_publication_v1());
+        assert!(!features.set(&[FEATURE_FX_PUBLICATION_V1.into()]));
+        assert!(!features.fx_publication_v1());
+
+        let publication_only = WorkerFeatures::default();
+        assert!(publication_only.set(&[FEATURE_FX_PUBLICATION_V1.into()]));
+        assert!(publication_only.fx_publication_v1());
+        assert!(!publication_only.fx_context_v1());
     }
 
     #[test]

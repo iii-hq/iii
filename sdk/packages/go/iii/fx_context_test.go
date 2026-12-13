@@ -30,7 +30,7 @@ func TestFXContextFrames(t *testing.T) {
 		t.Fatal("unexpected fixture")
 	}
 	fe := newFakeEngine(t)
-	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, fixture.Feature)
+	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, fixture.Feature, featureFXPublication)
 	c := fe.client()
 	other := newFakeEngine(t).client()
 	type arrival struct {
@@ -77,7 +77,10 @@ func TestFXContextFrames(t *testing.T) {
 			return
 		}
 		if m := dec.InvokeFunction; m != nil && (m.FunctionID == "hop::one" || m.FunctionID == "hop::two") {
-			fe.send(m)
+			if raw["publication_id"] != nil {
+				t.Error("caller selected a delivery stamp")
+			}
+			fe.sendPublication(m, fe.token(m.FunctionID, 1))
 		}
 		if m := dec.InvocationResult; m != nil && (m.FunctionID == "hop::one" || m.FunctionID == "hop::two") {
 			fe.send(m)
@@ -97,7 +100,14 @@ func TestFXContextFrames(t *testing.T) {
 		}
 		m.Data, _ = json.Marshal(d.Name)
 		want[string(m.Data)] = m.FXContext
-		ids = append(ids, fe.invoke(*m))
+		if m.FXContext != nil {
+			id := uuid.New()
+			m.InvocationID = &id
+			fe.sendPublication(m, fe.token(m.FunctionID, 1))
+			ids = append(ids, id)
+		} else {
+			ids = append(ids, fe.invoke(*m))
+		}
 	}
 	var saved context.Context
 	for range ids {

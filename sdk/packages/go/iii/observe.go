@@ -39,7 +39,7 @@ const (
 
 const featureFXContext = "fx.context.v1"
 
-var sdkFeatures = []string{FeatureObserveV1, FeatureObserveV2, FeatureObserveCapture, FeatureLocalDispatchV1, FeatureLargeMessagesV1, featureFXContext}
+var sdkFeatures = []string{FeatureObserveV1, FeatureObserveV2, FeatureObserveCapture, FeatureLocalDispatchV1, FeatureLargeMessagesV1, featureFXContext, featureFXFunctionPolicy, featureFXPublication}
 
 // Engine functions of the observer registry.
 const (
@@ -508,9 +508,6 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	}
 	c.registeredOnConnection = true
 	supported, epoch := c.engineFeatures[FeatureObserveV1], c.epoch
-	if !supported {
-		clear(c.registrationReplies)
-	}
 	handles := make([]*ObserverHandle, 0, len(c.observers))
 	for _, h := range c.observers {
 		// a refused handle has its final answer: it is not sent again
@@ -526,7 +523,15 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	missing := map[string]string{}
 	for id, fn := range c.functions {
 		if !fn.policy && !c.needsV2Locked(fn) {
-			continue
+			// An ordinary pre-handshake attempt was sent in legacy format.
+			// Upgrade it once only if this socket negotiated identity.
+			p := c.publishedFunctions[id]
+			if !c.engineFeatures[featureFXPublication] || (p != nil && p.token != "") {
+				continue
+			}
+			if p != nil {
+				c.retirePublicationLocked(p)
+			}
 		}
 		feature := c.missingFunctionFeatureLocked(fn)
 		if feature == "" {
@@ -545,7 +550,9 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	// only appends here, a full socket cannot block negotiation on the read loop.
 	for _, fn := range held {
 		if frame, err := prepareJSON(fn.message); err == nil {
-			c.publishFunctionLocked(fn, frame)
+			if out, _, _ := c.publishFunctionLocked(fn, frame); out.data != nil {
+				c.queueFunctionFrameLocked(fn.message.ID, observeFrame{data: out.data, publication: out.publication})
+			}
 		}
 	}
 	c.replayPolicyInvokesLocked()
@@ -791,23 +798,22 @@ func (c *Client) warnLegacyViews(views ...ObserverInfo) {
 
 func (c *Client) dispatchObserve(dec *DecodedMessage) {
 	switch dec.Type {
-	case MsgFunctionRegistered:
-		msg := dec.FunctionRegistered
-		c.warnLegacyViews(msg.Observers...)
-		c.onFunctionRegistered(msg)
 	case MsgObserverAdded:
 		msg := dec.ObserverAdded
 		c.warnLegacyViews(msg.Observer)
 		c.mu.Lock()
 		epoch := c.epoch
-		fn, ok := c.functions[msg.FunctionID]
+		fn := c.wireFunctionLocked(msg.FunctionID)
 		c.mu.Unlock()
 		// An observer of a registration withdrawn on this connection: no hook, no ack.
-		if ok && !fn.observe.heldOn(epoch) {
+		if fn.observe != nil && !fn.observe.heldOn(epoch) {
 			fn.observe.onObserverAdded(msg, epoch)
 		}
 	case MsgObserverRemoved:
-		if f := c.functionObservers(dec.ObserverRemoved.FunctionID); f != nil {
+		c.mu.Lock()
+		f := c.wireFunctionLocked(dec.ObserverRemoved.FunctionID).observe
+		c.mu.Unlock()
+		if f != nil {
 			f.onObserverRemoved(dec.ObserverRemoved)
 		}
 	case MsgObserveResult:

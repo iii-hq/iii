@@ -87,7 +87,8 @@ async def test_cancelled_metadata_write_closes_unpublished_socket(monkeypatch):
     sdk._worker_id = None
     sdk._connection_epoch = 0
     sdk._policy_changed = asyncio.Event()
-    sdk._registration_replies = {}
+    sdk._publications = {}
+    sdk._effective_functions = {}
     sdk._observe_sent = set()
     sdk._options = SimpleNamespace(headers=None)
     sdk._get_worker_metadata = lambda: {"namespace": "orders"}

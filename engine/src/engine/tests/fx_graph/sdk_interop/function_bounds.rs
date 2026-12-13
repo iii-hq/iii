@@ -4,6 +4,9 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+#[path = "publication.rs"]
+mod publication;
+
 use super::{TestSocket, WAIT, sdk_options};
 use crate::{
     engine::{Engine, FX_CHECK},
@@ -46,9 +49,26 @@ struct Selection {
 
 #[tokio::test]
 async fn sdk_routes_bound_payload_references_and_intersects_worker_tiers() {
+    isolated(
+        "sdk_routes_bound_payload_references_and_intersects_worker_tiers",
+        exercise_routes(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn publication_replacement_and_legacy_interop() {
+    isolated(
+        "publication_replacement_and_legacy_interop",
+        publication::exercise(),
+    )
+    .await;
+}
+
+async fn isolated(name: &str, case: impl std::future::Future<Output = ()>) {
     const CHILD: &str = "III_TEST_SDK_FX_INTEROP_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        exercise_routes().await;
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(name)) {
+        case.await;
         return;
     }
 
@@ -60,6 +80,7 @@ async fn sdk_routes_bound_payload_references_and_intersects_worker_tiers() {
     std::fs::write(
         &interface,
         serde_json::to_vec(&json!({"functions": [
+            {"id": publication::fixture()["submitted_id"], "grade": "declared", "effects": []},
             {"id": SELECT, "grade": "declared", "effects": []},
             {"id": INDIRECT, "grade": "declared", "effects": []},
             {"id": NARROW, "grade": "declared", "effects": []},
@@ -70,13 +91,13 @@ async fn sdk_routes_bound_payload_references_and_intersects_worker_tiers() {
     )
     .unwrap();
     let (_, module) = module_path!().split_once("::").unwrap();
-    let test = format!("{module}::sdk_routes_bound_payload_references_and_intersects_worker_tiers");
+    let test = format!("{module}::{name}");
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", &test, "--nocapture"])
         .current_dir(dir.path())
         .env_clear()
-        .env(CHILD, "1")
+        .env(CHILD, name)
         .env("III_INTERFACE", &interface)
         .kill_on_drop(true);
     for key in [

@@ -2,6 +2,7 @@ package iii
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -9,11 +10,15 @@ import (
 )
 
 // The read loop must not block on its writer during WorkerRegistered. Bound the
-// invocations across the offline candidates, held queue, pump and writer together.
+// new admissions across the policy queue, pump and writer. Previously accepted
+// ordinary offline work is grandfathered when it becomes policy-dependent.
 const maxOrderedInvokes = 64
 
 type orderedInvoke struct {
 	frame       []byte
+	wireID      string // re-encode the immutable frame only when the receipt supplies a prefix
+	reserved    bool
+	voidPumps   *pumps
 	id          uuid.UUID // Nil for void calls: they have no waiter and may outlive Call.
 	functionID  string
 	ctx         context.Context      // Await/Enqueue only.
@@ -26,13 +31,16 @@ type orderedInvoke struct {
 
 type offlineFrame struct {
 	data        []byte
-	candidate   *orderedInvoke       // Reserved at admission, before the function is known.
+	candidate   *orderedInvoke       // Ordinary offline call, not a policy reservation.
 	publication *functionPublication // only used for registration replay, not buffered offline
 }
 
 // queueFunctionFrameLocked keeps an ID on the same lane until all its changes and
 // invocations have left the writer. Caller holds observeMu and mu.
 func (c *Client) queueFunctionFrameLocked(id string, f observeFrame) {
+	if f.publication != nil && !f.withdrawal {
+		f.publication.ordered = true
+	}
 	c.functionOrder[id]++
 	f.epoch, f.functionID = c.epoch, id
 	c.queueObserveFrameLocked(f)
@@ -42,13 +50,7 @@ func (c *Client) queueFunctionFrameLocked(id string, f observeFrame) {
 // pump, and a pending or refused registration must never reach the wire as a call.
 func (c *Client) beginFunctionFrame(f observeFrame) bool {
 	if f.invoke == nil {
-		if f.withdrawal {
-			c.mu.Lock()
-			if c.confirmedOnWire[f.functionID] == f.publication {
-				delete(c.confirmedOnWire, f.functionID)
-			}
-			c.mu.Unlock()
-		} else {
+		if !f.withdrawal {
 			c.beginPublication(f.publication)
 		}
 		return true
@@ -57,7 +59,12 @@ func (c *Client) beginFunctionFrame(f observeFrame) bool {
 	defer c.mu.Unlock()
 	call := f.invoke
 	if !c.orderedInvokeLiveLocked(call) {
-		c.finishObserveFrameLocked(f, nil)
+		// A canceled waiter already has its own context error.
+		if call.id == uuid.Nil {
+			c.finishObserveFrameLocked(f, ErrTimeout)
+		} else {
+			c.finishObserveFrameLocked(f, nil)
+		}
 		return false
 	}
 	if p := call.publication; p != nil {
@@ -65,9 +72,7 @@ func (c *Client) beginFunctionFrame(f observeFrame) bool {
 			c.finishObserveFrameLocked(f, p.rejection)
 			return false
 		}
-		// A local Unregister queues its frame behind these authorized calls.
-		// Keep FIFO unless the engine has already revoked the publication.
-		if c.confirmedOnWire[call.functionID] != p {
+		if c.publishedFunctions[call.functionID] != p || p.effective == "" || p.epoch != c.epoch {
 			c.finishObserveFrameLocked(f, changedPolicyDefinition(call.functionID))
 			return false
 		}
@@ -84,6 +89,9 @@ func (c *Client) finishObserveFrameLocked(f observeFrame, err error) {
 		}
 	}
 	if f.invoke != nil {
+		if err == nil {
+			f.invoke.voidPumps = nil // ownership transferred at write
+		}
 		c.releaseOrderedInvokeLocked(f.invoke, err)
 	}
 }
@@ -101,13 +109,22 @@ func defaultNamespace(namespace string) string {
 	return namespace
 }
 
-func (c *Client) ownedPolicy(id, namespace string, activation *Activation) *functionObservers {
+type policyTarget struct {
+	definition  *functionObservers
+	publication *functionPublication
+}
+
+func (c *Client) ownedPolicy(id, namespace string, activation *Activation) policyTarget {
 	if activation != nil || defaultNamespace(namespace) != defaultNamespace(c.namespace) {
-		return nil
+		return policyTarget{}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return policyDefinition(c.functions[id])
+	fn := c.wireFunctionLocked(id)
+	if !fn.policy {
+		return policyTarget{}
+	}
+	return policyTarget{fn.observe, c.publishedFunctions[fn.message.ID]}
 }
 
 func policyDefinition(fn registeredFunction) *functionObservers {
@@ -119,7 +136,7 @@ func policyDefinition(fn registeredFunction) *functionObservers {
 
 // sendInvoke decides admission and FIFO placement atomically with policy changes and
 // WorkerRegistered replay. Observer activations do not carry a target namespace.
-func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, frame []byte, epoch *uint64, policy *functionObservers) error {
+func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, frame []byte, epoch *uint64, policy policyTarget, started *pumps) error {
 	c.observeMu.Lock()
 	c.mu.Lock()
 	err := remoteContextError(ctx)
@@ -130,16 +147,23 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		err = ErrNotConnected
 	}
 	if err == nil && msg.Activation == nil && defaultNamespace(msg.Namespace) == defaultNamespace(c.namespace) {
-		fn := c.functions[msg.FunctionID]
-		if policyDefinition(fn) != policy {
+		fn := c.wireFunctionLocked(msg.FunctionID)
+		id := msg.FunctionID
+		if fn.message != nil {
+			id = fn.message.ID
+		}
+		if policyDefinition(fn) != policy.definition || (policy.publication != nil && c.publishedFunctions[id] != policy.publication) {
 			c.mu.Unlock()
 			c.observeMu.Unlock()
 			return changedPolicyDefinition(msg.FunctionID)
 		}
-		ordered := fn.policy || c.functionOrder[msg.FunctionID] != 0
+		ordered := fn.policy || c.functionOrder[id] != 0
 		offline := epoch == nil && c.state != StateConnected
 		if ordered || offline {
-			call := &orderedInvoke{frame: frame, functionID: msg.FunctionID, definition: policy}
+			call := &orderedInvoke{frame: frame, wireID: msg.FunctionID, functionID: id, definition: policy.definition}
+			if msg.InvocationID == nil {
+				call.voidPumps = started
+			}
 			call.deadline, _ = ctx.Deadline()
 			if msg.InvocationID != nil {
 				call.id, call.ctx = *msg.InvocationID, ctx
@@ -148,7 +172,7 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 				err = c.admitOrderedInvokeLocked(call, fn, epoch != nil)
 			} else if c.state == StateFailed {
 				err = ErrNotConnected
-			} else if err = c.reserveOrderedInvokeLocked(call); err == nil {
+			} else {
 				c.offline = append(c.offline, offlineFrame{data: frame, candidate: call})
 			}
 			c.mu.Unlock()
@@ -191,6 +215,7 @@ func (c *Client) reserveOrderedInvokeLocked(call *orderedInvoke) error {
 		return &InvocationError{Code: "outbound_queue_full", FunctionID: call.functionID, Message: "the ordered function invocation queue is full"}
 	}
 	c.orderedInvokes++
+	call.reserved = true
 	return nil
 }
 
@@ -218,7 +243,7 @@ func (c *Client) admitOrderedInvokeLocked(call *orderedInvoke, fn registeredFunc
 		c.heldPolicyInvokes = append(c.heldPolicyInvokes, call)
 		c.watchHeldVoidLocked(call)
 	} else {
-		c.queueFunctionFrameLocked(call.functionID, observeFrame{data: call.frame, invoke: call})
+		return c.queueAuthorizedInvokeLocked(call)
 	}
 	return nil
 }
@@ -232,18 +257,55 @@ func (c *Client) policyConfirmationLocked(id string, fn registeredFunction) (*fu
 		if p.rejection != nil {
 			return nil, p.rejection
 		}
-		if c.confirmedOnWire[id] == p {
+		if p.effective != "" {
 			return p, nil
 		}
 		return nil, nil
 	}
-	if pending, ok := c.registrationReplies[id]; ok {
-		if pending != nil && !pending.external {
-			return nil, nil
-		}
-		return nil, &InvocationError{Code: "function_registration_changed", FunctionID: id, Message: "no unambiguous confirmation is available for the owned policy registration on this connection"}
-	}
 	return nil, unavailablePolicyRegistration(id)
+}
+
+// The effective name comes from the receipt; the caller never sends a stamp.
+func (c *Client) queueAuthorizedInvokeLocked(call *orderedInvoke) error {
+	if p := call.publication; p != nil && p.effective != call.wireID {
+		var msg InvokeFunctionMessage
+		if err := json.Unmarshal(call.frame, &msg); err != nil {
+			c.releaseOrderedInvokeLocked(call, err)
+			return err
+		}
+		msg.FunctionID = p.effective
+		var err error
+		call.frame, err = prepareJSON(&msg)
+		if err != nil {
+			c.releaseOrderedInvokeLocked(call, err)
+			return err
+		}
+	}
+	c.queueFunctionFrameLocked(call.functionID, observeFrame{data: call.frame, invoke: call})
+	return nil
+}
+
+// Ownership first becomes known at registration. Keep admission order and all
+// already accepted work, even if it exceeds the limit for *new* policy calls.
+func (c *Client) promoteOfflineLocked(fn registeredFunction) {
+	kept := c.offline[:0]
+	for _, f := range c.offline {
+		call := f.candidate
+		if call == nil || call.functionID != fn.message.ID {
+			kept = append(kept, f)
+			continue
+		}
+		c.promoteInvokeLocked(call, fn)
+		c.heldPolicyInvokes = append(c.heldPolicyInvokes, call)
+	}
+	clear(c.offline[len(kept):])
+	c.offline = kept
+}
+
+func (c *Client) promoteInvokeLocked(call *orderedInvoke, fn registeredFunction) {
+	call.definition, call.reserved = fn.observe, true
+	c.orderedInvokes++
+	c.watchHeldVoidLocked(call)
 }
 
 func unsupportedPolicyInvoke(id, feature string) error {
@@ -277,7 +339,7 @@ func (c *Client) replayPolicyInvokesLocked() {
 				kept = append(kept, call)
 			default:
 				call.publication = p
-				c.queueFunctionFrameLocked(call.functionID, observeFrame{data: call.frame, invoke: call})
+				c.queueAuthorizedInvokeLocked(call)
 			}
 		}
 	}
@@ -333,7 +395,13 @@ func (c *Client) releaseOrderedInvokeLocked(call *orderedInvoke, err error) {
 	if call.expiry != nil {
 		call.expiry.Stop()
 	}
-	c.orderedInvokes--
+	if call.reserved {
+		c.orderedInvokes--
+	}
+	if p := call.voidPumps; p != nil {
+		// User-owned stream closers must not run under the client's mutexes.
+		go p.stop("the invocation that held the stream was not sent")
+	}
 	if err != nil {
 		if ch := c.pending[call.id]; ch != nil {
 			delete(c.pending, call.id)

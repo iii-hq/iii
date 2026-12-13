@@ -577,7 +577,8 @@ class FunctionObservers:
         self.sent_epoch = -1
         # Policy readiness is synchronous with the exact publication's ack,
         # independent of the async observer hooks run to apply its snapshot.
-        self.policy_ack_epoch = -1
+        self.publication_id: str | None = None
+        self.effective_id: str | None = None
         self.policy_rejection: tuple[int, str] | None = None
         #: In-process dispatch: ``functionregistered.local_dispatch`` ∧ the option. Survives a disconnect.
         self.local_dispatch = False
@@ -861,7 +862,7 @@ class FunctionObservers:
         error: dict[str, str] | None = None,
     ) -> None:
         on_sent = obs._mark_acked if error is None else None
-        self.host.send_ack(self.function_id, namespace, obs.id, revision, error, on_sent)
+        self.host.send_ack(self.effective_id or self.function_id, namespace, obs.id, revision, error, on_sent)
 
     def _released_since(self, releases: int) -> bool:
         """The function was released (or unregistered) after a message was queued."""
@@ -963,7 +964,8 @@ class FunctionObservers:
             filter_ = compile_filter(info.filters, trusted=True)
         except Exception as error:
             self.host.send_ack(
-                self.function_id, namespace, info.id, revision, {"code": "INVALID_FILTER", "message": str(error)}
+                self.effective_id or self.function_id, namespace, info.id, revision,
+                {"code": "INVALID_FILTER", "message": str(error)},
             )
             return
         obs = Observer(self, info, filter_, revision)

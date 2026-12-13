@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
+import publication from '../../../../fixtures/fx/publication-v1.json'
 import type { FxFunctionBound, IIIClient, PayloadFunctionRef } from '../src/index'
 import type { FakeSocket } from './observe-fake-engine'
 
@@ -17,7 +18,7 @@ const { CallAction, callFunctionRef, fn, functionRefSchema, payloadFunctionRef, 
 
 const POLICY = 'fx.function-policy.v1'
 const CONTEXT = 'fx.context.v1'
-const supported = [...fake.ENGINE_FEATURES, CONTEXT, POLICY]
+const supported = [...fake.ENGINE_FEATURES, CONTEXT, POLICY, publication.feature]
 const clients: IIIClient[] = []
 const definitions: { unregister(): void }[] = []
 let fixtureDir: string | undefined
@@ -73,10 +74,10 @@ it('retains fn bounds and wire schemas across supported, downgraded, and upgrade
   const { sdk, socket } = worker()
   sdk.registerFunction('orders::ordinary', handler, { request_format: plain })
   socket.open(null)
-  expect(ids(socket)).toEqual(['orders::ordinary'])
-  expect(regs(socket)[0]).not.toHaveProperty('bound')
+  expect(ids(socket)).toEqual([])
   acknowledge(socket, supported)
-  const snapshot = regs(socket)[1]
+  const snapshot = regs(socket).find((frame) => frame.id === ref.id)!
+  expect(regs(socket).find((frame) => frame.id === 'orders::ordinary')).not.toHaveProperty('bound')
   expect(snapshot).toMatchObject({
     id: ref.id,
     bound: { grade: 'declared', effects: { read: ['orders'] }, unknown: ['orders::get'] },
@@ -90,7 +91,7 @@ it('retains fn bounds and wire schemas across supported, downgraded, and upgrade
   const older = fake.lastSocket()
   expect(older).not.toBe(socket)
   older.open(null)
-  expect(ids(older)).toEqual(['orders::ordinary'])
+  expect(ids(older)).toEqual([])
   acknowledge(older, [...fake.ENGINE_FEATURES, CONTEXT])
   // Changing hooks goes through another registration path and must not bypass the gate.
   ref.onObservationMatch(() => true).onObservationMatch(null)
@@ -101,9 +102,10 @@ it('retains fn bounds and wire schemas across supported, downgraded, and upgrade
   await fake.elapse(30)
   const upgraded = fake.lastSocket()
   upgraded.open(null)
-  expect(ids(upgraded)).toEqual(['orders::ordinary'])
+  expect(ids(upgraded)).toEqual([])
   acknowledge(upgraded, supported)
-  expect(regs(upgraded)).toEqual([regs(socket)[0], snapshot])
+  expect(regs(upgraded).map(({ publication_id, ...rest }) => rest)).toEqual(regs(socket).map(({ publication_id, ...rest }) => rest))
+  expect(upgraded.publicationId(ref.id)).not.toBe(snapshot.publication_id)
   ref.unregister()
   expect(upgraded.framesOf('unregisterfunction')).toEqual([expect.objectContaining({ id: ref.id })])
 })
@@ -137,7 +139,7 @@ it('requires both capabilities when an observer hook also needs observe.v2', () 
   const { sdk, socket } = worker()
   const ref = sdk.registerFunction('orders::combined', handler, { bound: 'enforced' })
   ref.onObservationMatch(() => true)
-  socket.open([POLICY, CONTEXT, 'observe.v1'])
+  socket.open([POLICY, CONTEXT, publication.feature, 'observe.v1'])
   expect(regs(socket)).toEqual([])
   ref.onObservationMatch(null)
   expect(regs(socket)).toEqual([expect.objectContaining({ id: ref.id, bound: 'enforced' })])
@@ -165,11 +167,10 @@ it('detects policy in the final request schema while explicit plain options stil
   sdk.registerFunction('orders::fallback', handler)
   sdk.registerFunction('orders::override', handler, { request_format: plain })
   socket.open(null)
-  expect(regs(socket)).toEqual([
-    expect.objectContaining({ id: 'orders::override', request_format: plain, response_format: plain }),
-  ])
+  expect(regs(socket)).toEqual([])
   acknowledge(socket, supported)
-  expect(regs(socket)[1]).toMatchObject({
+  expect(regs(socket)[1]).toMatchObject({ id: 'orders::override', request_format: plain, response_format: plain })
+  expect(regs(socket)[0]).toMatchObject({
     id: 'orders::fallback',
     request_format: fromInterface,
     response_format: plain,
@@ -210,6 +211,7 @@ it('keeps the connection and ordinary handlers alive after the engine refuses po
     code: 'INVALID_FUNCTION_POLICY',
     namespace: 'default',
     function_id: 'orders::unassigned',
+    publication_id: socket.publicationId('orders::unassigned'),
     owner_worker_id: '',
   })
   expect(sdk.getConnectionState()).toBe('connected')
@@ -218,7 +220,7 @@ it('keeps the connection and ordinary handlers alive after the engine refuses po
   socket.deliver(fake.invokeFunction('orders::still-ready', null, { invocation_id: 'ordinary' }))
   await fake.settle()
   expect(unresolved).not.toHaveBeenCalled()
-  expect(fake.resultOf(socket, 'refused')?.error).toMatchObject({ code: 'function_not_found' })
+  expect(fake.resultOf(socket, 'refused')?.error).toMatchObject({ code: 'FX_DENIED' })
   expect(fake.resultOf(socket, 'ordinary')?.result).toBe('ready')
 })
 
@@ -246,12 +248,13 @@ it('routes policy-bearing functions and typed references with the current socket
   )
   socket.open(supported)
   other.socket.open(supported)
-  socket.deliver(fake.functionRegistered('orders::source'))
-  socket.deliver(fake.functionRegistered('orders::target'))
+  socket.accept('orders::source')
+  socket.accept('orders::target')
   await sdk.call({ function_id: 'orders::source', payload, action: CallAction.Void() })
   expect(calls(socket)).toEqual([expect.objectContaining({ function_id: 'orders::source', data: payload })])
+  const publication_id = socket.publicationId('orders::source')
   socket.clear()
-  socket.deliver({ ...fake.invokeFunction('orders::source', payload, { invocation_id: 'live' }), fx_context: 'scoped' })
+  socket.deliver({ ...fake.invokeFunction('orders::source', payload, { invocation_id: 'live' }), publication_id, fx_context: 'scoped' })
   await fake.settle()
   expect(target).not.toHaveBeenCalled()
   expect(calls(other.socket)).toEqual([])
@@ -304,17 +307,18 @@ it('holds owned policy calls until the exact publication is confirmed, then send
   const enqueued = sdk.call({ function_id, payload: 'third', action: CallAction.Enqueue({ queue: 'jobs' }) })
   await sdk.call({ function_id, namespace: 'elsewhere', payload: null, action: CallAction.Void() })
   expect(regs(socket)).toEqual([])
-  expect(calls(socket)).toMatchObject([{ function_id: 'orders::ordinary' }, { function_id, namespace: 'elsewhere' }])
+  expect(calls(socket)).toMatchObject([{ function_id, namespace: 'elsewhere' }])
 
   socket.clear()
   acknowledge(socket, supported)
-  expect(socket.frames()).toEqual([expect.objectContaining({ type: 'registerfunction', id: function_id })])
-  socket.deliver(fake.functionRegistered(function_id, [], { namespace: 'elsewhere' }))
+  expect(socket.frames()).toMatchObject([{ type: 'registerfunction', id: function_id }, { function_id: 'orders::ordinary' }])
+  socket.accept(function_id, { namespace: 'elsewhere' })
   socket.deliver(fake.functionRegistered('orders::ordinary'))
-  expect(calls(socket)).toEqual([])
-  socket.deliver(fake.functionRegistered(function_id, [], { revision: 1 }))
+  expect(calls(socket)).toMatchObject([{ function_id: 'orders::ordinary' }])
+  socket.accept(function_id, { revision: 1 })
   expect(socket.frames()).toMatchObject([
     { type: 'registerfunction', id: function_id },
+    { function_id: 'orders::ordinary' },
     { type: 'invokefunction', function_id, data: 'first', invocation_id: expect.any(String) },
     { type: 'invokefunction', function_id, data: 'second', action: { type: 'void' } },
     {
@@ -325,9 +329,9 @@ it('holds owned policy calls until the exact publication is confirmed, then send
       invocation_id: expect.any(String),
     },
   ])
-  expect(calls(socket)[1]).not.toHaveProperty('invocation_id')
+  expect(calls(socket)[2]).not.toHaveProperty('invocation_id')
   expect(target).not.toHaveBeenCalled()
-  const [direct, , enqueue] = calls(socket)
+  const [, direct, , enqueue] = calls(socket)
   socket.deliver({ type: 'invocationresult', invocation_id: direct.invocation_id, result: 'ok' })
   socket.deliver({
     type: 'invocationresult',
@@ -348,7 +352,7 @@ it('does not let old capabilities or a failed registration write release a self-
   const function_id = 'orders::bounded'
   sdk.registerFunction(function_id, handler, { bound: 'read-only' })
   socket.open(supported)
-  socket.deliver(fake.functionRegistered(function_id))
+  socket.accept(function_id)
   socket.drop()
   const call = sdk.call({ function_id, payload: null, action: CallAction.Void() })
   await fake.elapse(30)
@@ -371,9 +375,11 @@ it('does not let old capabilities or a failed registration write release a self-
   expect(calls(third)).toEqual([])
   third.clear()
   acknowledge(third, supported)
-  socket.deliver(fake.functionRegistered(function_id))
+  socket.accept(function_id) // A receipt on the retired socket.
+  third.deliver({ ...fake.functionRegistered(function_id), publication_id: socket.publicationId(function_id) })
+  expect(third.publicationId(function_id)).not.toBe(socket.publicationId(function_id))
   expect(calls(third)).toEqual([])
-  third.deliver(fake.functionRegistered(function_id))
+  third.accept(function_id)
   await expect(call).resolves.toBeUndefined()
   expect(third.frames()).toMatchObject([
     { type: 'registerfunction', id: function_id },
@@ -439,6 +445,7 @@ function refuse(socket: FakeSocket, id: string, code: string) {
     namespace: 'default',
     code,
     owner_worker_id: 'other',
+    publication_id: socket.publicationId(id),
   })
 }
 
@@ -470,16 +477,17 @@ it.each([
   socket.open(supported)
   const function_id = 'orders::reused'
   const old = sdk.registerFunction(function_id, handler, reply === 'ordinary ack' ? {} : { bound: 'read-only' })
+  const previous = socket.publicationId(function_id)
   old.unregister()
   sdk.registerFunction(function_id, handler, { bound: 'enforced' })
   const call = sdk.call({ function_id, payload: 'new', action: CallAction.Void() })
-  expect(ids(socket)).toEqual([function_id])
-  if (reply === 'rejection') refuse(socket, function_id, 'FUNCTION_NAMESPACE_CONFLICT')
-  else socket.deliver(fake.functionRegistered(function_id, [], { revision: 1 }))
+  socket.deliver(reply === 'rejection'
+    ? { type: 'registrationrejected', code: 'FUNCTION_NAMESPACE_CONFLICT', namespace: 'default', function_id, publication_id: previous }
+    : { ...fake.functionRegistered(function_id), publication_id: previous })
   expect(ids(socket)).toEqual([function_id, function_id])
   expect(calls(socket)).toEqual([])
   // The engine can drop an unused observer entry, so revisions can restart.
-  socket.deliver(fake.functionRegistered(function_id, [], { revision: 1 }))
+  socket.accept(function_id, { revision: 1 })
   await expect(call).resolves.toBeUndefined()
   expect(calls(socket)).toMatchObject([{ function_id, data: 'new' }])
 })
@@ -500,28 +508,24 @@ it('does not wait for an ack for plain HTTP, but observes refusal for policy on 
   expect(calls(socket)).toMatchObject([{ function_id: plain.id }])
 })
 
-it('waits for a fresh socket if the previous use of a policy id was unacknowledged HTTP', async () => {
-  fake.fakeClock()
+it('publishes the replacement without a prior HTTP success receipt on the same socket', async () => {
   const { sdk, socket } = worker()
   socket.open(supported)
   const function_id = 'orders::http-to-handler'
-  sdk.registerFunction(function_id, { url: 'https://unused.invalid' }).unregister()
+  const internal = sdk as IIIClient & { publications: Map<string, unknown>; effectiveFunctions: Map<string, unknown> }
+  for (let i = 0; i < 8; i++) {
+    sdk.registerFunction(function_id, { url: 'https://unused.invalid' }).unregister()
+  }
+  expect(internal.publications.size).toBe(0)
+  expect(internal.effectiveFunctions.size).toBe(0)
   sdk.registerFunction(function_id, handler, { bound: 'read-only' })
   const request = { function_id, payload: null, action: CallAction.Void() }
-  const expired = expect(sdk.call({ ...request, timeoutMs: 10 })).rejects.toMatchObject({ code: 'TIMEOUT' })
-  await fake.elapse(10)
-  await expired
-  expect(ids(socket)).toEqual([function_id])
-  expect(calls(socket)).toEqual([])
-  socket.drop()
-  await fake.elapse(30)
-  const next = fake.lastSocket()
-  next.open(supported)
   const live = sdk.call(request)
-  expect(calls(next)).toEqual([])
-  next.deliver(fake.functionRegistered(function_id))
+  expect(ids(socket)).toHaveLength(9)
+  expect(calls(socket)).toEqual([])
+  socket.accept(function_id)
   await expect(live).resolves.toBeUndefined()
-  expect(calls(next)).toHaveLength(1)
+  expect(calls(socket)).toHaveLength(1)
 })
 
 it('releases a pipe allocated after another pipe in the same unsent call failed', async () => {
@@ -546,13 +550,17 @@ it('releases a pipe allocated after another pipe in the same unsent call failed'
     },
   })
   await fake.settle()
-  const channel = fake.lastSocket()
-  expect(channel.url).toContain('/ws/channels/late-pipe?')
-  const close = vi.spyOn(channel, 'close')
-  channel.readyState = 1
-  channel.emit('open')
+  const [reader, writer] = fake.sockets().slice(-2)
+  const readerClose = vi.spyOn(reader, 'close')
+  const writerClose = vi.spyOn(writer, 'close')
+  for (const end of [reader, writer]) {
+    expect(end.url).toContain('/ws/channels/late-pipe?')
+    end.readyState = 1
+    end.emit('open')
+  }
   await fake.settle()
-  expect(close).toHaveBeenCalledWith(1011, expect.any(String))
+  expect(readerClose).toHaveBeenCalledWith(1000, 'channel_close')
+  expect(writerClose).toHaveBeenCalledWith(1011, expect.any(String))
   expect(calls(socket).map((call) => call.function_id)).toEqual([
     'engine::channels::create',
     'engine::channels::create',
@@ -564,7 +572,7 @@ it('does not send a policy call to a replacement installed while its pipe was be
   socket.open(supported)
   const function_id = 'orders::stream'
   const old = sdk.registerFunction(function_id, handler, { bound: 'read-only' })
-  socket.deliver(fake.functionRegistered(function_id))
+  socket.accept(function_id)
   const source = Readable.from(['not sent'])
   const result = expect(sdk.call({ function_id, payload: source })).rejects.toMatchObject({
     code: 'function_not_found',
@@ -573,7 +581,7 @@ it('does not send a policy call to a replacement installed while its pipe was be
   expect(create.function_id).toBe('engine::channels::create')
   old.unregister()
   sdk.registerFunction(function_id, handler)
-  socket.deliver(fake.functionRegistered(function_id))
+  socket.accept(function_id)
   socket.deliver({
     type: 'invocationresult',
     invocation_id: create.invocation_id,
@@ -643,7 +651,7 @@ it('waits for a tracked void write callback, fails without replay, and leaves or
   const call = sdk.call({ function_id, payload: null, action }).finally(done)
   const result = expect(call).rejects.toBe(error)
   await expect(sdk.call({ function_id: 'orders::ordinary', payload: null, action })).resolves.toBeUndefined()
-  socket.deliver(fake.functionRegistered(function_id))
+  socket.accept(function_id)
   expect(calls(socket)).toHaveLength(2)
   expect(calls(socket)[1]).not.toHaveProperty('invocation_id')
   await fake.settle()
@@ -655,7 +663,7 @@ it('waits for a tracked void write callback, fails without replay, and leaves or
   await fake.elapse(30)
   const next = fake.lastSocket()
   next.open(supported)
-  next.deliver(fake.functionRegistered(function_id))
+  next.accept(function_id)
   expect(calls(next)).toEqual([])
 })
 
@@ -665,7 +673,7 @@ it.each(['success', 'failed fragment'])('tracks every fragment of a void write: 
   socket.open(supported)
   const function_id = 'orders::bounded'
   sdk.registerFunction(function_id, handler, { bound: 'read-only' })
-  socket.deliver(fake.functionRegistered(function_id))
+  socket.accept(function_id)
   const callbacks: Array<(error?: Error) => void> = []
   const writes = vi.fn((_data: Buffer, _options: { fin?: boolean }, callback: (error?: Error) => void) => {
     callbacks.push(callback)
@@ -683,4 +691,105 @@ it.each(['success', 'failed fragment'])('tracks every fragment of a void write: 
   if (outcome !== 'success') callbacks.shift()?.(error)
   for (const callback of callbacks) callback()
   await result
+})
+
+it('dispatches only the accepted effective publication from the shared fixture', async () => {
+  const { sdk, socket } = worker()
+  socket.open(supported)
+  const { submitted_id, effective_id, register_a, register_b, accepted_b, rejected_a, deliveries_after_b } = publication
+  const [delayed, current, missing] = deliveries_after_b.map(({ frame }) => frame)
+  const options = { bound: register_a.bound }
+  const a = vi.fn(() => 'A')
+  const b = vi.fn(() => 'B')
+  const deliver = vi.fn((call: { output?: unknown }) => call.output)
+  const uuid = vi.spyOn(crypto, 'randomUUID')
+  uuid.mockReturnValueOnce(register_a.publication_id as ReturnType<typeof crypto.randomUUID>)
+  const old = sdk.registerFunction(submitted_id, a, options)
+  expect(regs(socket)[0]).toEqual(register_a)
+  socket.deliver({ ...accepted_b, publication_id: register_a.publication_id })
+  // The engine admitted this A frame. Hold it outside the receiver until B is current.
+  old.unregister()
+  uuid.mockReturnValueOnce(register_b.publication_id as ReturnType<typeof crypto.randomUUID>)
+  sdk.registerFunction(submitted_id, b, options).onObservationDeliver(deliver)
+  expect(regs(socket)[1]).toEqual(register_b)
+  const self = sdk.call({ function_id: submitted_id, payload: 'self', action: CallAction.Void() })
+  socket.deliver({ ...accepted_b, namespace: 'other' })
+  socket.deliver({ ...accepted_b, publication_id: register_a.publication_id })
+  socket.deliver(current)
+  expect(fake.resultOf(socket, current.invocation_id)?.error).toMatchObject({ code: 'FX_DENIED' })
+  expect(calls(socket)).toEqual([])
+  socket.deliver(accepted_b)
+  await self
+  expect(calls(socket)).toMatchObject([{ function_id: effective_id }])
+  expect(calls(socket)[0]).not.toHaveProperty('publication_id')
+  socket.deliver(rejected_a)
+  socket.deliver(delayed)
+  socket.deliver(missing)
+  const invalid = [{ function_id: submitted_id }, { function_id: `other::${submitted_id}` }, { namespace: 'other' }, { publication_id: null }]
+  for (const [index, override] of invalid.entries()) {
+    const id = `invalid-${index}`
+    socket.deliver({ ...current, ...override, invocation_id: id })
+    expect(fake.resultOf(socket, id)?.error).toMatchObject({ code: 'FX_DENIED' })
+  }
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  const replies = socket.framesOf('invocationresult').length
+  socket.deliver({ ...delayed, invocation_id: undefined })
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining('FX_DENIED'))
+  expect(socket.framesOf('invocationresult')).toHaveLength(replies)
+  for (const frame of [delayed, missing]) expect(fake.resultOf(socket, frame.invocation_id)?.error).toMatchObject({ code: 'FX_DENIED' })
+  expect(a).not.toHaveBeenCalled()
+  expect(b).not.toHaveBeenCalled()
+  expect(deliver).not.toHaveBeenCalled()
+  socket.clear()
+  socket.deliver(current)
+  await fake.settle()
+  expect(fake.resultOf(socket, current.invocation_id)?.result).toBe('B')
+  expect(b).toHaveBeenCalledOnce()
+  expect(deliver).toHaveBeenCalledOnce()
+  socket.deliver({ ...rejected_a, publication_id: register_b.publication_id })
+  socket.deliver({ ...current, invocation_id: 'revoked' })
+  expect(fake.resultOf(socket, 'revoked')?.error).toMatchObject({ code: 'FX_DENIED' })
+  expect(b).toHaveBeenCalledOnce()
+})
+
+it('orders a queued ordinary replacement call after its own registration without holding unrelated ids', async () => {
+  const { sdk, socket } = worker()
+  const { submitted_id, effective_id, ordinary_delivery } = publication
+  socket.open(supported)
+  const old = sdk.registerFunction(submitted_id, handler, { bound: 'read-only' })
+  const previous = socket.publicationId(submitted_id)
+  old.unregister()
+  sdk.registerFunction(submitted_id, handler)
+  const ordinary = vi.fn(() => 12)
+  sdk.registerFunction(ordinary_delivery.function_id, ordinary)
+  const held = sdk.call({ function_id: submitted_id, payload: 'new', action: CallAction.Void() })
+  socket.deliver({ ...publication.accepted_b, publication_id: previous })
+  expect(calls(socket)).toEqual([])
+  socket.deliver(ordinary_delivery)
+  await fake.settle()
+  expect(fake.resultOf(socket, ordinary_delivery.invocation_id)?.result).toBe(12)
+  socket.deliver({ ...publication.accepted_b, publication_id: socket.publicationId(submitted_id) })
+  await held
+  expect(socket.frames().filter((frame) => frame.id === submitted_id || frame.function_id === effective_id)).toMatchObject([
+    { type: 'registerfunction', id: submitted_id, bound: 'read-only' },
+    { type: 'unregisterfunction', id: submitted_id },
+    { type: 'registerfunction', id: submitted_id },
+    { type: 'invokefunction', function_id: effective_id },
+  ])
+})
+
+it('refuses restricted delivery from a context-only peer but preserves ordinary unmarked frames', async () => {
+  const { sdk, socket } = worker()
+  socket.open([...fake.ENGINE_FEATURES, CONTEXT, POLICY])
+  const ordinary = vi.fn(() => 7)
+  const { ordinary_delivery } = publication
+  sdk.registerFunction(ordinary_delivery.function_id, ordinary)
+  expect(regs(socket)[0]).toEqual({ type: 'registerfunction', id: ordinary_delivery.function_id })
+  socket.deliver({ ...ordinary_delivery, fx_context: 'restricted', invocation_id: 'refused' })
+  socket.deliver({ ...ordinary_delivery, publication_id: 42, invocation_id: 'malformed' })
+  expect(ordinary).not.toHaveBeenCalled()
+  for (const id of ['refused', 'malformed']) expect(fake.resultOf(socket, id)?.error).toMatchObject({ code: 'FX_DENIED' })
+  socket.deliver(ordinary_delivery)
+  await fake.settle()
+  expect(fake.resultOf(socket, ordinary_delivery.invocation_id)?.result).toBe(7)
 })

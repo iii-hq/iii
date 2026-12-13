@@ -12,8 +12,13 @@ CASES = json.loads((Path(__file__).resolve().parents[4] / 'fixtures/fx/invocatio
 PLAIN, A, B = [case['frame'] for case in CASES['deliveries']]
 
 
+def publication(engine, name):
+    return wait_until(lambda: next((f['publication_id'] for f in engine.frames_of('registerfunction', -1)
+                                    if f['id'] == name and 'publication_id' in f), None))
+
+
 def test_interleaved_deliveries_route_inherited_fx_but_not_ordinary_calls(engine_factory, connect):
-    engine = engine_factory([CASES['feature'], 'observe.v1', 'local-dispatch.v1'])
+    engine = engine_factory([CASES['feature'], 'fx.publication.v1', 'observe.v1', 'local-dispatch.v1'])
     client = connect(engine)
     registration = engine.frames_of('invokefunction')[0]
     assert CASES['feature'] in registration['data']['features']
@@ -38,14 +43,15 @@ def test_interleaved_deliveries_route_inherited_fx_but_not_ordinary_calls(engine
 
     for name, fn in [('entry', entry), ('hop1', hop1), ('hop2', hop2)]:
         client.register_function(name, fn)
-        engine.deliver(function_registered(name, local_dispatch=True))
+        engine.deliver(dict(function_registered(name, local_dispatch=True), publication_id=publication(engine, name)))
         wait_until(lambda: client._functions[name].observe.confirmed)
     forwarded = set()
 
     def respond(frame):
         if frame['type'] == 'invokefunction' and frame['function_id'] in {'hop1', 'hop2'}:
             forwarded.add(frame['invocation_id'])
-            return [frame]
+            assert 'publication_id' not in frame
+            return [dict(frame, publication_id=publication(engine, frame['function_id']))]
         if frame['type'] == 'invocationresult' and frame['invocation_id'] in forwarded:
             return [frame]
         if frame.get('function_id') == 'remote' and frame.get('invocation_id'):
@@ -55,6 +61,8 @@ def test_interleaved_deliveries_route_inherited_fx_but_not_ordinary_calls(engine
     engine.on_frame = respond
     for frame, label in [(A, 'a'), (B, 'b'), (PLAIN, 'plain')]:
         wire = dict(frame, function_id='entry', data=label)
+        if 'fx_context' in wire:
+            wire['publication_id'] = publication(engine, 'entry')
         if label == 'b':
             wire.pop('invocation_id')
         engine.deliver(wire)
@@ -81,7 +89,7 @@ def test_interleaved_deliveries_route_inherited_fx_but_not_ordinary_calls(engine
 
 @pytest.mark.parametrize('mode', ['expired', 'other-client', 'reconnected', 'unnegotiated'])
 def test_restricted_continuation_never_downgrades(engine_factory, connect, mode):
-    engine = engine_factory([] if mode == 'unnegotiated' else [CASES['feature']])
+    engine = engine_factory([] if mode == 'unnegotiated' else [CASES['feature'], 'fx.publication.v1', 'observe.v1'])
     client = connect(engine)
     other_engine = engine_factory() if mode == 'other-client' else engine
     target = connect(other_engine) if mode == 'other-client' else client
@@ -105,7 +113,14 @@ def test_restricted_continuation_never_downgrades(engine_factory, connect, mode)
             await continuation()
 
     client.register_function('entry', handler)
-    engine.deliver(dict(A, function_id='entry'))
+    if mode == 'unnegotiated':
+        engine.deliver(dict(A, function_id='entry'))
+        [reply] = wait_until(lambda: answers(engine, A['invocation_id']))
+        assert reply['error']['code'] == 'FX_DENIED' and not started
+        return
+    identity = publication(engine, 'entry')
+    engine.deliver(dict(function_registered('entry'), publication_id=identity))
+    engine.deliver(dict(A, function_id='entry', publication_id=identity))
     wait_until(lambda: started)
     if mode == 'expired':
         wait_until(lambda: answers(engine, A['invocation_id']))

@@ -1701,7 +1701,7 @@ func (c *Client) createPipe(ctx context.Context) (StreamChannelRef, StreamChanne
 	res, err := c.invokeRemote(ctx, CallRequest{
 		FunctionID: FnCreateChannel,
 		Payload:    json.RawMessage(`{"buffer_size":null}`),
-	}, namespace, nil, c.ownedPolicy(FnCreateChannel, namespace, nil))
+	}, namespace, nil, c.ownedPolicy(FnCreateChannel, namespace, nil), nil)
 	if err != nil {
 		return StreamChannelRef{}, StreamChannelRef{}, err
 	}

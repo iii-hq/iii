@@ -137,14 +137,21 @@ async fn call_limit_is_inclusive_and_oversize_has_no_side_effects() {
     let engine = engine().await;
     let (caller, mut replies) = connect(&engine, "shop").await;
     let (host, mut deliveries) = connect(&engine, "shop").await;
-    host.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    enable_fx_delivery(&host);
     tier(
         &engine,
         &caller,
         "reader",
         json!({"read": "all", "connects": "all"}),
     );
-    register(&engine, &host, "orders::get", effects(json!([]))).await;
+    register_fx(
+        &engine,
+        &host,
+        &mut deliveries,
+        "orders::get",
+        effects(json!([])),
+    )
+    .await;
     let recorder = CallsRecordWorker::create(engine.clone(), None)
         .await
         .unwrap();
@@ -213,7 +220,7 @@ async fn namespaced_preview_matches_dispatch_without_learning_or_delivering() {
     let (caller, mut replies) = connect(&engine, "shop").await;
     let (host, mut deliveries) = connect(&engine, "shop").await;
     let (other, mut default_deliveries) = connect(&engine, DEFAULT_NAMESPACE).await;
-    host.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    enable_fx_delivery(&host);
     let scope = tier(
         &engine,
         &caller,
@@ -221,22 +228,24 @@ async fn namespaced_preview_matches_dispatch_without_learning_or_delivering() {
         json!({"read": "all", "connects": "all"}),
     );
     register(&engine, &caller, "app::entry", effects(json!([]))).await;
-    register(
+    let read_id = register_fx(
         &engine,
         &host,
+        &mut deliveries,
         "orders::get",
         effects(json!([{"kind":"read", "name":"orders:Order"}])),
     )
     .await;
-    for worker in [&host, &other] {
-        register(
-            &engine,
-            worker,
-            "orders::put",
-            effects(json!([{"kind":"write", "name":"orders:Order"}])),
-        )
-        .await;
-    }
+    let writes = effects(json!([{"kind":"write", "name":"orders:Order"}]));
+    register_fx(
+        &engine,
+        &host,
+        &mut deliveries,
+        "orders::put",
+        writes.clone(),
+    )
+    .await;
+    register(&engine, &other, "orders::put", writes).await;
     let hosted_calls = Arc::new(AtomicUsize::new(0));
     let counted = hosted_calls.clone();
     engine.register_function_handler_ns(
@@ -330,11 +339,13 @@ async fn namespaced_preview_matches_dispatch_without_learning_or_delivering() {
     let Message::InvokeFunction {
         invocation_id: Some(delivery),
         fx_context: Some(_),
+        publication_id: Some(stamp),
         ..
     } = next_protocol_frame(&mut deliveries).await
     else {
         panic!("expected restricted delivery")
     };
+    assert_eq!(stamp, read_id);
     answer(&engine, &host, delivery, "orders::get").await;
     assert_eq!(result(&mut replies).await.unwrap(), decisions[0]["allowed"]);
 }
@@ -347,7 +358,7 @@ async fn anchored_parent_path_intersects_tiers_and_uses_hop_not_entry() {
     let (helper, mut helper_rx) = connect(&engine, ns).await;
     let (target, mut target_rx) = connect(&engine, ns).await;
     for worker in [&helper, &target] {
-        worker.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+        enable_fx_delivery(worker);
     }
     let root_scope = tier(
         &engine,
@@ -361,17 +372,26 @@ async fn anchored_parent_path_intersects_tiers_and_uses_hop_not_entry() {
         "helper",
         json!({"write":"all", "connects":"all"}),
     );
-    register(&engine, &helper, "helper::run", effects(json!([]))).await;
-    register(
+    register_fx(
+        &engine,
+        &helper,
+        &mut helper_rx,
+        "helper::run",
+        effects(json!([])),
+    )
+    .await;
+    register_fx(
         &engine,
         &target,
+        &mut target_rx,
         "orders::put",
         effects(json!([{"kind":"write", "name":"orders:Order"}])),
     )
     .await;
-    register(
+    register_fx(
         &engine,
         &target,
+        &mut target_rx,
         "orders::chain",
         effects(json!([{"kind":"call", "function":"orders::put"}])),
     )
@@ -504,6 +524,7 @@ async fn preview_reports_legacy_and_external_transport_only_for_restricted_deliv
     );
     PUBLICATION.sync_scope(
         WorkerPublication {
+            publication_id: None,
             policy: None,
             namespace: ns.into(),
             function_id: external.into(),
@@ -571,7 +592,7 @@ async fn only_engine_owned_and_private_host_routes_bypass_middleware() {
     Arc::make_mut(&mut session.config).middleware_function_id = Some("test::middleware".into());
     let caller = WorkerConnection::with_session(tx, session);
     engine.worker_registry.register_worker(caller.clone());
-    caller.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    enable_fx_delivery(&caller);
     let (worker, _rx) = connect(&engine, DEFAULT_NAMESPACE).await;
     register(&engine, &worker, "engine::worker-probe", effects(json!([]))).await;
     for id in ["engine::hosted-probe", "test::middleware"] {
@@ -585,7 +606,7 @@ async fn only_engine_owned_and_private_host_routes_bypass_middleware() {
         "effects": effects(json!([]))
     }))
     .unwrap();
-    engine.router_msg(&caller, &private).await.unwrap();
+    publish_fx(&engine, &caller, &mut replies, private).await;
     assert!(
         engine
             .observers

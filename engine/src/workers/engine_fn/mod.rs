@@ -2446,6 +2446,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &crate::protocol::Message::RegisterFunction {
+                    publication_id: None,
                     id: "orders::create".to_string(),
                     description: None,
                     request_format: None,
@@ -2495,6 +2496,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &crate::protocol::Message::RegisterFunction {
+                    publication_id: None,
                     id: "orders::create".to_string(),
                     description: None,
                     request_format: None,
@@ -2564,6 +2566,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &crate::protocol::Message::RegisterFunction {
+                    publication_id: None,
                     id: "legacy::ping".to_string(),
                     description: None,
                     request_format: None,
@@ -3255,6 +3258,7 @@ mod tests {
         });
         let register =
             |id: &str, effects: Option<Value>| crate::protocol::Message::RegisterFunction {
+                publication_id: None,
                 id: id.to_string(),
                 description: None,
                 request_format: Some(serde_json::json!({ "type": "object" })),
@@ -3324,6 +3328,7 @@ mod tests {
 
     fn register_with_grade(id: &str, grade: Option<&str>) -> crate::protocol::Message {
         crate::protocol::Message::RegisterFunction {
+            publication_id: None,
             id: id.to_string(),
             description: None,
             request_format: None,

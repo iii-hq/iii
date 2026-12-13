@@ -916,12 +916,14 @@ pub(crate) struct FunctionEntry {
     /// [`NOT_SENT`].
     sent_epoch: AtomicU64,
     // The wire reply, independent of observer hooks and their confirmation.
-    policy_reply: Mutex<Option<(u64, Result<(), String>)>>,
+    policy_reply: Mutex<Option<PolicyReply>>,
 }
 
 /// [`FunctionEntry::sent_epoch`] of a registration not sent on any
 /// connection (epoch 0 is the one before the first connection).
 const NOT_SENT: u64 = u64::MAX;
+
+type PolicyReply = (u64, Result<(uuid::Uuid, String), String>);
 
 impl FunctionEntry {
     pub(crate) fn new(
@@ -1067,11 +1069,14 @@ impl FunctionEntry {
         self.sent_epoch.store(NOT_SENT, Ordering::Release);
     }
 
-    pub(crate) fn set_policy_reply(&self, reply: Option<(u64, Result<(), String>)>) {
+    pub(crate) fn set_policy_reply(&self, reply: Option<PolicyReply>) {
         *self.policy_reply.lock().unwrap_or_else(|e| e.into_inner()) = reply;
     }
 
-    pub(crate) fn policy_reply_on(&self, epoch: u64) -> Option<Result<(), String>> {
+    pub(crate) fn policy_reply_on(
+        &self,
+        epoch: u64,
+    ) -> Option<Result<(uuid::Uuid, String), String>> {
         if !self.sent_on(epoch) {
             return None;
         }

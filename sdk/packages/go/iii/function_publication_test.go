@@ -13,7 +13,7 @@ import (
 func manualPolicyEngine(t *testing.T) (*fakeEngine, *Client) {
 	t.Helper()
 	fe := newFakeEngine(t)
-	fe.setFeatures(FeatureObserveV1, featureFXFunctionPolicy)
+	fe.setFeatures(FeatureObserveV1, featureFXFunctionPolicy, featureFXPublication)
 	fe.confirm = false // never acknowledge an ordinary or an HTTP registration automatically
 	return fe, fe.client()
 }
@@ -42,6 +42,20 @@ func publicationBarrier(t *testing.T, fe *fakeEngine, c *Client, name string) {
 	fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == id })
 }
 
+// A ping follows the test receipt on the same read loop. Once its pong has
+// arrived, inspect the held queue itself, not the independent outbound lane.
+func assertHeldAfterRead(t *testing.T, fe *fakeEngine, c *Client, n int) {
+	t.Helper()
+	want := len(fe.frames(MsgPong)) + 1
+	fe.send(&PingMessage{})
+	fe.waitFrames(MsgPong, want, nil)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.heldPolicyInvokes) != n {
+		t.Fatalf("held calls = %d, want %d", len(c.heldPolicyInvokes), n)
+	}
+}
+
 func assertPublicationTranscript(t *testing.T, fe *fakeEngine, want ...string) {
 	t.Helper()
 	if got := policyOrderTranscript(t, fe.m.receivedMessages()); !slices.Equal(got, want) {
@@ -57,10 +71,11 @@ func TestPolicyPublicationAcceptanceReleasesInOrder(t *testing.T) {
 	voidPolicyOrderCall(t, c, policyOrderID, "", `"void"`)
 	enqueue := startPublicationCall(t, c, EnqueueAction("tasks"), `"enqueue"`, 3)
 	// Namespace is part of the identity, and unrelated calls do not wait.
-	fe.send(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "other"})
+	fe.sendPublication(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "other"}, fe.token(policyOrderID, 1))
+	assertHeldAfterRead(t, fe, c, 3)
 	publicationBarrier(t, fe, c, "before_acceptance")
 	assertPublicationTranscript(t, fe, "register policy")
-	fe.send(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
+	fe.sendPublication(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"}, fe.token(policyOrderID, 1))
 	calls := fe.waitFrames(MsgInvokeFunction, 3, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == policyOrderID })
 	assertPublicationTranscript(t, fe, "register policy", `"await"`, `"void"`, `"enqueue"`)
 	for _, i := range []int{0, 2} {
@@ -91,11 +106,12 @@ func TestPolicyPublicationRejectionDoesNotInvoke(t *testing.T) {
 			if code == "FUNCTION_NAMESPACE_CONFLICT" {
 				refusal.OwnerWorkerID = "other-owner"
 			}
-			fe.send(refusal)
+			fe.sendPublication(refusal, fe.token(policyOrderID, 1))
 			requirePolicyCallError(t, <-await, code, "engine rejected")
 			requirePolicyCallError(t, <-enqueue, code, "engine rejected")
 			// Even a later success frame cannot undo the refusal on this socket.
-			fe.send(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
+			fe.sendPublication(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"}, fe.token(policyOrderID, 1))
+			assertHeldAfterRead(t, fe, c, 0)
 			_, err := c.Call(context.Background(), CallRequest{FunctionID: policyOrderID, Action: VoidAction()})
 			requirePolicyCallError(t, err, code, "engine rejected")
 			publicationBarrier(t, fe, c, "after_refusal")
@@ -116,15 +132,17 @@ func TestPolicyPublicationLateAckDoesNotConfirmReplacement(t *testing.T) {
 	waitFrame(t, fe.m, MsgUnregisterFunction, policyOrderID)
 	registerOrderedPolicy(t, c)
 	voidPolicyOrderCall(t, c, policyOrderID, "", `"replacement"`)
-	publicationBarrier(t, fe, c, "before_retired_ack")
-	assertPublicationTranscript(t, fe, "register policy", "withdraw")
+	a, b := fe.token(policyOrderID, 1), fe.token(policyOrderID, 2)
+	if a == b {
+		t.Fatal("replacement reused publication")
+	}
 
-	fe.send(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default", Revision: 40})
-	fe.waitFrames(MsgRegisterFunction, 2, func(d *DecodedMessage) bool { return d.RegisterFunction.ID == policyOrderID })
+	fe.sendPublication(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default", Revision: 40}, a)
+	assertHeldAfterRead(t, fe, c, 1)
 	publicationBarrier(t, fe, c, "after_retired_ack")
 	assertPublicationTranscript(t, fe, "register policy", "withdraw", "register policy")
 	// The observer revision is not a publication token (it can even repeat).
-	fe.send(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default", Revision: 40})
+	fe.sendPublication(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default", Revision: 40}, b)
 	fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == policyOrderID })
 	assertPublicationTranscript(t, fe, "register policy", "withdraw", "register policy", `"replacement"`)
 }
@@ -133,45 +151,55 @@ func TestPolicyPublicationReconnectNeedsNewAck(t *testing.T) {
 	fe, c := manualPolicyEngine(t)
 	policy := registerOrderedPolicy(t, c)
 	waitFrame(t, fe.m, MsgRegisterFunction, policyOrderID)
-	fe.send(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
+	fe.sendPublication(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"}, fe.token(policyOrderID, 1))
 	waitUntil(t, "first socket confirmed", func() bool { return policy.observe.syncedOn(c.currentEpoch()) })
 	fe.reconnect(c)
 	fe.waitFrames(MsgRegisterFunction, 2, func(d *DecodedMessage) bool { return d.RegisterFunction.ID == policyOrderID })
 	voidPolicyOrderCall(t, c, policyOrderID, "", `"new socket"`)
 	publicationBarrier(t, fe, c, "before_replay_ack")
 	assertPublicationTranscript(t, fe, "register policy", "register policy")
-	fe.send(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
+	a, b := fe.token(policyOrderID, 1), fe.token(policyOrderID, 2)
+	if a == b {
+		t.Fatal("replay reused publication")
+	}
+	c.onFunctionRegistered(c.currentEpoch()-1, b, &FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
+	fe.sendPublication(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"}, a)
+	assertHeldAfterRead(t, fe, c, 1)
+	fe.sendPublication(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"}, b)
 	fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == policyOrderID })
 	assertPublicationTranscript(t, fe, "register policy", "register policy", `"new socket"`)
 }
 
-func TestPolicyPublicationAmbiguityDoesNotBlockOrdinary(t *testing.T) {
+func TestPolicyPublicationHTTPToBoundWithoutReconnect(t *testing.T) {
 	fe, c := manualPolicyEngine(t)
-	httpRef, err := c.RegisterHTTPFunction(policyOrderID, HTTPInvocationRef{URL: "https://example.invalid"})
+	epoch := c.currentEpoch()
+	h, err := c.RegisterHTTPFunction(policyOrderID, HTTPInvocationRef{URL: "http://127.0.0.1:0"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFrame(t, fe.m, MsgRegisterFunction, policyOrderID)
-	if err := httpRef.Unregister(); err != nil {
+	a := fe.token(policyOrderID, 1)
+	if err := h.Unregister(); err != nil {
 		t.Fatal(err)
 	}
-	plain := registerPolicyOrderHost(t, c, policyOrderID)
-	voidPolicyOrderCall(t, c, policyOrderID, "", `"plain"`)
+	_, err = c.storeFunction("bound", policyOrderID, &RegisterFunctionMessage{ID: policyOrderID, Bound: json.RawMessage(`"read-only"`)}, echoHandler, RegisterFunctionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := fe.token(policyOrderID, 2)
+	voidPolicyOrderCall(t, c, policyOrderID, "", `"replacement"`)
+	fe.sendPublication(&RegistrationRejectedMessage{Code: "FUNCTION_NAMESPACE_CONFLICT", Namespace: "default", FunctionID: policyOrderID}, a)
+	assertHeldAfterRead(t, fe, c, 1)
+	fe.sendPublication(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"}, b)
 	fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == policyOrderID })
-	if err := plain.Unregister(); err != nil {
-		t.Fatal(err)
+	assertPublicationTranscript(t, fe, "register ordinary", "withdraw", "register policy", `"replacement"`)
+	if c.currentEpoch() != epoch {
+		t.Fatal("replacement required a reconnect")
 	}
-	registerOrderedPolicy(t, c)
-	fe.send(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"}) // only the plain registration can have sent this
-	_, err = c.Call(context.Background(), CallRequest{FunctionID: policyOrderID, Action: VoidAction()})
-	requirePolicyCallError(t, err, "function_registration_changed", "no unambiguous confirmation")
-	publicationBarrier(t, fe, c, "ambiguous_id")
-	assertPublicationTranscript(t, fe, "register ordinary", "withdraw", "register ordinary", `"plain"`, "withdraw")
 }
 
-func TestPolicyPublicationWriterHonorsFIFOAndRevocation(t *testing.T) {
+func TestPolicyPublicationWriterChecksCurrentRegistration(t *testing.T) {
 	for _, revoke := range []bool{false, true} {
-		name := "withdrawal follows authorized call"
+		name := "withdrawal drops queued call"
 		if revoke {
 			name = "conflict drops authorized call"
 		}
@@ -184,7 +212,7 @@ func TestPolicyPublicationWriterHonorsFIFOAndRevocation(t *testing.T) {
 				// A reply while the frame is still waiting for the writer cannot
 				// authorize this attempt.
 				ack := &FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"}
-				c.onFunctionRegistered(ack)
+				c.onFunctionRegistered(c.epoch, reg.publication.token, ack)
 				voidPolicyOrderCall(t, c, policyOrderID, "", `"pending"`)
 				synctest.Wait()
 				if len(c.observeOut) != 0 {
@@ -192,24 +220,25 @@ func TestPolicyPublicationWriterHonorsFIFOAndRevocation(t *testing.T) {
 				}
 				c.beginFunctionFrame(reg)
 				c.finishObserveFrame(reg, nil)
-				c.onFunctionRegistered(ack)
-				if err := policy.Unregister(); err != nil {
-					t.Fatal(err)
-				}
+				c.onFunctionRegistered(c.epoch, reg.publication.token, ack)
 				if revoke {
-					c.handleRegistrationRejected(&RegistrationRejectedMessage{Code: "FUNCTION_NAMESPACE_CONFLICT", FunctionID: policyOrderID, Namespace: "default"})
+					c.applyFunctionRejection(c.epoch, reg.publication.token, &RegistrationRejectedMessage{Code: "FUNCTION_NAMESPACE_CONFLICT", FunctionID: policyOrderID, Namespace: "default"})
+				} else if err := policy.Unregister(); err != nil {
+					t.Fatal(err)
 				}
 				synctest.Wait()
 				call := takePolicyFrame(t, c, MsgInvokeFunction)
-				if send := c.beginFunctionFrame(call); send == revoke {
-					t.Fatalf("writer send = %t, revoke = %t", send, revoke)
-				} else if send {
-					c.finishObserveFrame(call, nil)
+				if c.beginFunctionFrame(call) {
+					t.Fatal("writer accepted a retired publication")
+				}
+				if revoke {
+					_ = policy.Unregister()
+					synctest.Wait()
 				}
 				withdraw := takePolicyFrame(t, c, MsgUnregisterFunction)
 				c.beginFunctionFrame(withdraw)
 				c.finishObserveFrame(withdraw, nil)
-				if c.orderedInvokes != 0 || len(c.confirmedOnWire) != 0 {
+				if c.orderedInvokes != 0 || len(c.publicationByToken) != 0 {
 					t.Fatal("writer retained a reservation or authorization after withdrawal")
 				}
 			})
@@ -240,7 +269,7 @@ func TestPolicyPublicationUnansweredCallsReleaseCapacity(t *testing.T) {
 		reg := takePolicyFrame(t, c, MsgRegisterFunction)
 		c.beginFunctionFrame(reg)
 		c.finishObserveFrame(reg, nil)
-		c.onFunctionRegistered(&FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
+		c.onFunctionRegistered(c.epoch, reg.publication.token, &FunctionRegisteredMessage{ID: policyOrderID, Namespace: "default"})
 		synctest.Wait()
 		if len(c.observeOut) != 0 {
 			t.Fatal("expired invocation sent after late ack")

@@ -129,14 +129,14 @@ func (fe *fakeEngine) receive(conn *websocket.Conn, msg map[string]json.RawMessa
 	confirm, localDispatch, hook := fe.confirm, fe.localDispatch, fe.onFrame
 	fe.mu.Unlock()
 	if confirm && messageType(msg) == string(MsgRegisterFunction) {
-		fe.confirmFunction(conn, messageID(msg), localDispatch)
+		fe.confirmFunction(conn, messageID(msg), localDispatch, stringField(msg, "publication_id"))
 	}
 	if hook != nil {
 		hook(msg)
 	}
 }
 
-func (fe *fakeEngine) confirmFunction(conn *websocket.Conn, id string, localDispatch bool) {
+func (fe *fakeEngine) confirmFunction(conn *websocket.Conn, id string, localDispatch bool, token string) {
 	fe.mu.Lock()
 	set := append([]ObserverInfo{}, fe.sets[id]...)
 	rev := fe.revisions[id]
@@ -144,6 +144,9 @@ func (fe *fakeEngine) confirmFunction(conn *websocket.Conn, id string, localDisp
 	frame, err := fe.encode(&FunctionRegisteredMessage{
 		ID: id, Namespace: "default", Revision: rev, LocalDispatch: localDispatch, Observers: set,
 	})
+	if err == nil {
+		frame, err = publicationFrame(frame, token)
+	}
 	if err == nil {
 		_ = fe.m.sendRaw(context.Background(), conn, frame)
 	}
@@ -225,6 +228,42 @@ func (fe *fakeEngine) send(msg any) {
 	if err != nil {
 		fe.t.Fatalf("fake engine: send %T: %v", msg, err)
 	}
+}
+
+func (fe *fakeEngine) sendPublication(msg any, token string) {
+	fe.t.Helper()
+	frame, err := fe.encode(msg)
+	if err != nil {
+		fe.t.Fatal(err)
+	}
+	frame, err = publicationFrame(frame, token)
+	if err != nil {
+		fe.t.Fatal(err)
+	}
+	fe.sendRaw(string(frame))
+}
+
+// Read the nth negotiated attempt from the wire, not from client bookkeeping.
+func (fe *fakeEngine) token(id string, n int) string {
+	fe.t.Helper()
+	var token string
+	fe.m.waitFor(func(frames []map[string]json.RawMessage) bool {
+		count := 0
+		for _, frame := range frames {
+			if messageType(frame) == string(MsgRegisterFunction) && messageID(frame) == id && stringField(frame, "publication_id") != "" {
+				count++
+				if count == n {
+					token = stringField(frame, "publication_id")
+					return true
+				}
+			}
+		}
+		return false
+	}, 3*time.Second)
+	if id, err := uuid.Parse(token); err != nil || id.String() != token {
+		fe.t.Fatal("missing canonical publication ID on registration")
+	}
+	return token
 }
 
 func (fe *fakeEngine) sendRaw(frame string) {

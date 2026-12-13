@@ -444,6 +444,7 @@ fn connect(engine: &Engine, name: &str) -> Connection {
 
 fn register_message(function_id: &str) -> Message {
     Message::RegisterFunction {
+        publication_id: None,
         id: function_id.into(),
         description: None,
         request_format: None,
@@ -461,6 +462,7 @@ fn register_message(function_id: &str) -> Message {
 
 fn invoke_message(function_id: &str, data: Value, invocation_id: Option<Uuid>) -> Message {
     Message::InvokeFunction {
+        publication_id: None,
         fx_context: None,
         invocation_id,
         function_id: function_id.into(),

@@ -1757,7 +1757,38 @@ impl ObserverRegistry {
         namespace: &str,
         function_id: &str,
     ) {
+        if worker.features.observe_v1() {
+            engine.catch_up_registration(worker, namespace, function_id);
+        }
+    }
+
+    /// Called with the key's publication lock held. Only the committing
+    /// registration supplies a receipt; legacy catch-up cannot mint one.
+    pub(crate) fn announce_registration(
+        self: &Arc<Self>,
+        engine: &Engine,
+        worker: &WorkerConnection,
+        namespace: &str,
+        function_id: &str,
+        receipt: Option<&crate::engine::PublicationReceipt>,
+    ) {
         if !worker.features.observe_v1() {
+            if let Some(receipt) = receipt {
+                // A publication-only peer owes no observer ACKs and gets no
+                // local dispatch grant. Do not establish an observe owner.
+                self.remember_runtime();
+                self.notify(
+                    worker.id,
+                    Message::FunctionRegistered {
+                        id: function_id.to_owned(),
+                        namespace: namespace.to_owned(),
+                        revision: engine.registration_revision(receipt, 1),
+                        local_dispatch: false,
+                        observers: Vec::new(),
+                        publication_id: Some(receipt.id),
+                    },
+                );
+            }
             return;
         }
         self.remember_runtime();
@@ -1779,8 +1810,9 @@ impl ObserverRegistry {
             entry.announced.store(true, Ordering::Release);
             // A new revision for every announcement: an ack for an earlier
             // one (the same connection registering again) is stale.
-            sync.revision += 1;
-            let revision = sync.revision;
+            let next = sync.revision + 1;
+            let revision = receipt.map_or(next, |r| engine.registration_revision(r, next));
+            sync.revision = revision;
             // An observer whose observing worker is away (suspended, waiting
             // for a `Reattach`) is announced when it returns.
             let mut blocked_return = false;
@@ -1832,6 +1864,7 @@ impl ObserverRegistry {
                     revision,
                     local_dispatch,
                     observers: observers.iter().map(|o| view(o, host_view)).collect(),
+                    publication_id: receipt.map(|r| r.id),
                 },
             );
             Some((revision, observers.len(), local_dispatch))

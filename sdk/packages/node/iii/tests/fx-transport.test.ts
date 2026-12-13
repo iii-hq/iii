@@ -15,7 +15,7 @@ vi.resetModules()
 const fake = await import('./observe-fake-engine')
 const { registerWorker, CallAction } = await import('../src/index')
 const { InvocationError } = await import('../src/errors')
-const { functionRegistered, settle } = fake
+const { settle } = fake
 
 let sdk: IIIClient | undefined
 afterEach(async () => {
@@ -54,8 +54,8 @@ describe('negotiated FX invocation frames', () => {
     }
     const ref = sdk.registerFunction(frame.function_id, () => (kind === 'hook' ? null : stream()))
     if (kind === 'hook') ref.onObservationDeliver(stream)
-    socket.open(features)
-    socket.deliver(frame)
+    openFx(socket)
+    socket.deliver(kind === 'unrestricted' ? frame : { ...frame, publication_id: socket.publicationId(frame.function_id) })
     await settle()
     const [pipe] = invokes(socket)
     expect(pipe.function_id).toBe('engine::channels::create')
@@ -82,7 +82,10 @@ describe('negotiated FX invocation frames', () => {
     expect(invokes(socket)).toHaveLength(1)
   })
 
-  const features = [...fake.ENGINE_FEATURES, fxCases.feature]
+  function openFx(socket: ReturnType<typeof fake.lastSocket>) {
+    socket.open([...fake.ENGINE_FEATURES, fxCases.feature, 'fx.publication.v1'])
+    for (const frame of socket.framesOf('registerfunction')) socket.accept(String(frame.id))
+  }
 
   it('routes interleaved restricted calls to an ordinary local target but still dispatches unscoped calls locally', async () => {
     const { sdk, socket } = worker()
@@ -97,18 +100,17 @@ describe('negotiated FX invocation frames', () => {
       return sdk.call({ function_id, payload: name, action: name === 'void' ? CallAction.Void() : undefined })
     })
     sdk.registerFunction(function_id, target)
-    socket.open(features)
+    openFx(socket)
     expect(socket.framesOf('invokefunction')[0].data).toMatchObject({
       features: expect.arrayContaining([fxCases.feature]),
     })
-    socket.deliver(functionRegistered(function_id))
     await expect(sdk.call({ function_id, payload: 'unscoped' })).resolves.toBe('unscoped')
     expect(target).toHaveBeenCalledOnce()
     expect(invokes(socket)).toEqual([])
     target.mockClear()
 
-    socket.deliver({ ...a, data: 'normal' })
-    socket.deliver({ ...b, invocation_id: undefined, data: 'void' })
+    socket.deliver({ ...a, publication_id: socket.publicationId(a.function_id), data: 'normal' })
+    socket.deliver({ ...b, publication_id: socket.publicationId(b.function_id), invocation_id: undefined, data: 'void' })
     await settle()
     release()
     await settle()
@@ -163,11 +165,9 @@ describe('negotiated FX invocation frames', () => {
         detached = gate.then(() => first.sdk.call(request))
         return second.sdk.call(request)
       })
-      first.socket.open(features)
-      second.socket.open(features)
-      first.socket.deliver(functionRegistered(request.function_id))
-      second.socket.deliver(functionRegistered(request.function_id))
-      first.socket.deliver(a)
+      openFx(first.socket)
+      openFx(second.socket)
+          first.socket.deliver({ ...a, publication_id: first.socket.publicationId(a.function_id) })
       await settle()
       expect(first.socket.framesOf('invocationresult')[0].error).toMatchObject({
         message: expect.stringContaining('Restricted invocation context'),
@@ -198,14 +198,14 @@ describe('negotiated FX invocation frames', () => {
         failure = error
       }
     })
-    socket.open(features)
-    socket.deliver(a)
+    openFx(socket)
+    socket.deliver({ ...a, publication_id: socket.publicationId(a.function_id) })
     await settle()
     socket.drop()
     await fake.elapse(50)
     const replacement = fake.lastSocket()
     expect(replacement).not.toBe(socket)
-    replacement.open(features)
+    openFx(replacement)
     release()
     await settle()
     expect(failure).toMatchObject({ message: expect.stringContaining('Restricted invocation context') })
@@ -235,15 +235,14 @@ describe('negotiated FX invocation frames', () => {
         failed = error
       }
     })
-    socket.open(features)
-    socket.deliver(functionRegistered(function_id))
-    socket.deliver(a)
+    openFx(socket)
+    socket.deliver({ ...a, publication_id: socket.publicationId(a.function_id) })
     await settle()
     expect(failed).toMatchObject({ message: expect.stringContaining('Restricted invocation context') })
     expect(invokes(socket)).toEqual([])
     await fake.elapse(50)
     const replacement = fake.lastSocket()
-    replacement.open(features)
+    openFx(replacement)
     expect(invokes(replacement)).toEqual([])
     expect(target).not.toHaveBeenCalled()
   })

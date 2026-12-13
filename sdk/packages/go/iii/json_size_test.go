@@ -247,7 +247,8 @@ func TestJSONReplayWriterAndReattachGuards(t *testing.T) {
 	// Model fresh replay bookkeeping without replacing the socket: the test
 	// needs to see the writer continue on it after both permanent rejections.
 	clear(c.publishedFunctions)
-	clear(c.registrationReplies)
+	clear(c.publicationByToken)
+	clear(c.publicationByID)
 	c.mu.Unlock()
 	c.onConnect(nil)
 	select {

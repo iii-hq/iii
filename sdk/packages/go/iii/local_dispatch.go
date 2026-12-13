@@ -26,9 +26,9 @@ const lateResultReason = "the caller stopped waiting for the result that held th
 // registered it in (empty: this worker's).
 func (c *Client) localTarget(functionID, namespace string) (registeredFunction, *callState, bool) {
 	c.mu.Lock()
-	fn, ok := c.functions[functionID]
+	fn := c.wireFunctionLocked(functionID)
 	c.mu.Unlock()
-	if !ok || fn.observe == nil {
+	if fn.observe == nil {
 		return registeredFunction{}, nil, false
 	}
 	st := fn.observe.state.Load()

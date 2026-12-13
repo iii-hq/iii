@@ -12,6 +12,7 @@ mod sdk_interop;
 mod tier_routing;
 
 use super::*;
+use crate::observer::events::test_support::{FX_DELIVERY, publish_fx};
 use crate::{fx::graph::FunctionView, protocol::Caller};
 use iii_fx_policy::{EarnedGrade, FunctionId, Level};
 use serde_json::Value;
@@ -31,9 +32,8 @@ mod executor_depth {
         let engine = Engine::new();
         let (caller, _) = connect(&engine, "ns").await;
         let (host, mut rx) = connect(&engine, "ns").await;
-        host.features
-            .set(&[crate::protocol::FEATURE_FX_CONTEXT_V1.into()]);
-        register(&engine, &host, "probe::run", None).await;
+        enable_fx_delivery(&host);
+        let publication = register_fx(&engine, &host, &mut rx, "probe::run", None).await;
         let request = Uuid::new_v4();
         let start = |depth| {
             let scope = serde_json::from_value(json!({"origin":{"worker":"source"},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]})).unwrap();
@@ -57,11 +57,13 @@ mod executor_depth {
         let Message::InvokeFunction {
             invocation_id: Some(a),
             fx_context: Some(first),
+            publication_id: Some(stamp),
             ..
         } = next_protocol_frame(&mut rx).await
         else {
             panic!("expected first delivery")
         };
+        assert_eq!(stamp, publication);
         drop(old);
         assert!(host.fx_bindings.resolve(Some(first), "ns").is_err());
         assert_eq!(host.inflight_depth(), Some(7));
@@ -70,11 +72,13 @@ mod executor_depth {
         let Message::InvokeFunction {
             invocation_id: Some(b),
             fx_context: Some(second),
+            publication_id: Some(stamp),
             ..
         } = next_protocol_frame(&mut rx).await
         else {
             panic!("expected replacement delivery")
         };
+        assert_eq!(stamp, publication);
         assert_ne!(a, b);
         reply(&engine, &host, a).await;
         assert_eq!(host.inflight_depth(), Some(3));
@@ -264,12 +268,34 @@ fn view(engine: &Engine, ns: &str, name: &str) -> Option<Arc<FunctionView>> {
     engine.fx_graphs.snapshot(ns)?.function(&id(name)).cloned()
 }
 
-async fn register(engine: &Engine, worker: &WorkerConnection, name: &str, evidence: Option<Value>) {
+fn registration(name: &str, evidence: Option<Value>) -> Message {
     let mut msg = register_function_msg(name);
     if let Message::RegisterFunction { effects, .. } = &mut msg {
         *effects = evidence;
     }
-    engine.router_msg(worker, &msg).await.unwrap();
+    msg
+}
+
+async fn register(engine: &Engine, worker: &WorkerConnection, name: &str, evidence: Option<Value>) {
+    engine
+        .router_msg(worker, &registration(name, evidence))
+        .await
+        .unwrap();
+}
+
+fn enable_fx_delivery(worker: &WorkerConnection) {
+    let features: Vec<_> = FX_DELIVERY.iter().map(|&f| f.to_owned()).collect();
+    assert!(worker.features.set(&features));
+}
+
+async fn register_fx(
+    engine: &Engine,
+    worker: &WorkerConnection,
+    rx: &mut mpsc::Receiver<Outbound>,
+    name: &str,
+    evidence: Option<Value>,
+) -> uuid::Uuid {
+    publish_fx(engine, worker, rx, registration(name, evidence)).await
 }
 
 fn call(
@@ -278,6 +304,7 @@ fn call(
     caller: Option<(&str, &WorkerConnection)>,
 ) -> Message {
     Message::InvokeFunction {
+        publication_id: None,
         fx_context: None,
         invocation_id: Some(uuid::Uuid::new_v4()),
         function_id: target.into(),

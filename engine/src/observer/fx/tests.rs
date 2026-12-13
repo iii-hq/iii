@@ -68,26 +68,21 @@ async fn next(rx: &mut mpsc::Receiver<Outbound>) -> Message {
         .unwrap()
 }
 
-async fn register(engine: &Engine, worker: &WorkerConnection, key: &str, effects: Value) {
-    send(engine, worker, json!({"type":"registerfunction", "id":key, "effects":{"grade":"confirmed", "list":effects}})).await;
+fn registration(key: &str, list: Value, bound_schema: Option<Value>) -> Message {
+    let mut frame =
+        json!({"type":"registerfunction", "id":key, "effects":{"grade":"confirmed", "list":list}});
+    if let Some(schema) = bound_schema {
+        frame["bound"] = json!("read-only");
+        frame["request_format"] = schema;
+    }
+    serde_json::from_value(frame).unwrap()
 }
 
-async fn register_bound(
-    engine: &Engine,
-    worker: &WorkerConnection,
-    key: &str,
-    list: Value,
-    schema: Value,
-) {
-    send(
-        engine,
-        worker,
-        json!({
-            "type":"registerfunction", "id":key, "bound":"read-only",
-            "effects":{"grade":"confirmed", "list":list}, "request_format":schema,
-        }),
-    )
-    .await;
+async fn register(engine: &Engine, worker: &WorkerConnection, key: &str, effects: Value) {
+    engine
+        .router_msg(worker, &registration(key, effects, None))
+        .await
+        .unwrap();
 }
 
 async fn observe(
@@ -200,7 +195,7 @@ async fn missing_target_is_pending_then_an_allowed_target_delivers() {
 async fn a_later_denied_target_stays_pending_until_the_creator_can_call_it() {
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
-    let (target, mut sink) = worker(&engine, "sink", &[crate::protocol::FEATURE_FX_CONTEXT_V1]);
+    let (target, mut sink) = worker(&engine, "sink", test_support::FX_DELIVERY);
     tier(&engine, &creator, json!([]));
     register_engine_event_sources(&engine);
     observe(
@@ -212,11 +207,15 @@ async fn a_later_denied_target_stays_pending_until_the_creator_can_call_it() {
     )
     .await;
 
-    register(
+    let publication = test_support::publish_fx(
         &engine,
         &target,
-        TARGET,
-        json!([{"kind":"write", "name":"sink:events"}]),
+        &mut sink,
+        registration(
+            TARGET,
+            json!([{"kind":"write", "name":"sink:events"}]),
+            None,
+        ),
     )
     .await;
     assert_fx_pending(&engine);
@@ -237,7 +236,8 @@ async fn a_later_denied_target_stays_pending_until_the_creator_can_call_it() {
     assert_state(&engine, ObserverState::Active);
     emit(&engine, ON_WORKERS_CHANGED);
     assert!(
-        matches!(next(&mut sink).await, Message::InvokeFunction { function_id, .. } if function_id == TARGET)
+        matches!(next(&mut sink).await, Message::InvokeFunction { function_id, fx_context: Some(_), publication_id, .. }
+        if function_id == TARGET && publication_id == Some(publication))
     );
 }
 
@@ -291,7 +291,7 @@ async fn a_late_transitive_target_dependency_activates_a_pending_observer() {
     const TARGET_NAMESPACE: &str = "target-namespace";
     let engine = Arc::new(Engine::new());
     let (_creator, mut replies) = observe_missing_target(&engine, Some(TARGET_NAMESPACE)).await;
-    let (target, mut sink) = worker(&engine, "sink", &[crate::protocol::FEATURE_FX_CONTEXT_V1]);
+    let (target, mut sink) = worker(&engine, "sink", test_support::FX_DELIVERY);
     let (dependency, _socket) = worker(&engine, "dependency", &[]);
     for host in [&target, &dependency] {
         engine.begin_namespace_resolution(host);
@@ -308,11 +308,11 @@ async fn a_late_transitive_target_dependency_activates_a_pending_observer() {
         json!([{"kind":"call", "function":LEAF}]),
     )
     .await;
-    register(
+    let publication = test_support::publish_fx(
         &engine,
         &target,
-        TARGET,
-        json!([{"kind":"call", "function":MIDDLE}]),
+        &mut sink,
+        registration(TARGET, json!([{"kind":"call", "function":MIDDLE}]), None),
     )
     .await;
     assert_fx_pending(&engine);
@@ -339,8 +339,8 @@ async fn a_late_transitive_target_dependency_activates_a_pending_observer() {
     ));
     emit(&engine, ON_WORKERS_CHANGED);
     assert!(
-        matches!(next(&mut sink).await, Message::InvokeFunction { function_id, .. }
-        if function_id == TARGET)
+        matches!(next(&mut sink).await, Message::InvokeFunction { function_id, fx_context: Some(_), publication_id, .. }
+        if function_id == TARGET && publication_id == Some(publication))
     );
 }
 
@@ -349,7 +349,7 @@ async fn a_target_bound_refreshes_when_a_dependency_arrives_without_any_creator_
     const LEAF: &str = "dependency::leaf";
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
-    let (target, mut sink) = worker(&engine, "sink", &[crate::protocol::FEATURE_FX_CONTEXT_V1]);
+    let (target, mut sink) = worker(&engine, "sink", test_support::FX_DELIVERY);
     let (dependency, _socket) = worker(&engine, "dependency", &[]);
     register_engine_event_sources(&engine);
     observe(
@@ -361,12 +361,15 @@ async fn a_target_bound_refreshes_when_a_dependency_arrives_without_any_creator_
     )
     .await;
 
-    register_bound(
+    let publication = test_support::publish_fx(
         &engine,
         &target,
-        TARGET,
-        json!([{"kind":"call", "function":LEAF}]),
-        Value::Null,
+        &mut sink,
+        registration(
+            TARGET,
+            json!([{"kind":"call", "function":LEAF}]),
+            Some(Value::Null),
+        ),
     )
     .await;
     assert!(!engine.worker_registry.has_fx_scope());
@@ -377,15 +380,15 @@ async fn a_target_bound_refreshes_when_a_dependency_arrives_without_any_creator_
     assert_state(&engine, ObserverState::Active);
     emit(&engine, ON_WORKERS_CHANGED);
     assert!(matches!(next(&mut sink).await, Message::InvokeFunction {
-        function_id, fx_context: Some(_), ..
-    } if function_id == TARGET));
+        function_id, fx_context: Some(_), publication_id, ..
+    } if function_id == TARGET && publication_id == Some(publication)));
 }
 
 #[tokio::test]
 async fn raising_only_the_target_workers_ceiling_rechecks_other_workers_observers() {
     let engine = Arc::new(Engine::new());
     let (_creator, mut replies) = observe_missing_target(&engine, None).await;
-    let (target, mut sink) = worker(&engine, "sink", &[crate::protocol::FEATURE_FX_CONTEXT_V1]);
+    let (target, mut sink) = worker(&engine, "sink", test_support::FX_DELIVERY);
     let set_ceiling = |ceiling| {
         engine.set_worker_fx(
             &target.id,
@@ -397,7 +400,13 @@ async fn raising_only_the_target_workers_ceiling_rechecks_other_workers_observer
         );
     };
     set_ceiling(Grade::Unknown);
-    register(&engine, &target, TARGET, json!([])).await;
+    let publication = test_support::publish_fx(
+        &engine,
+        &target,
+        &mut sink,
+        registration(TARGET, json!([]), None),
+    )
+    .await;
     assert_fx_pending(&engine);
     next_fx_denial(&mut replies).await;
 
@@ -413,8 +422,8 @@ async fn raising_only_the_target_workers_ceiling_rechecks_other_workers_observer
     ));
     emit(&engine, ON_WORKERS_CHANGED);
     assert!(
-        matches!(next(&mut sink).await, Message::InvokeFunction { function_id, .. }
-        if function_id == TARGET)
+        matches!(next(&mut sink).await, Message::InvokeFunction { function_id, fx_context: Some(_), publication_id, .. }
+        if function_id == TARGET && publication_id == Some(publication))
     );
 
     // Recovery does not exempt later deliveries from the current policy.
@@ -731,21 +740,24 @@ async fn queued_remote_activation_checks_marked_fields_and_ships_the_original_js
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
     let (source, _reports) = worker(&engine, "producer", &[]);
-    let (target, mut sink) = worker(&engine, "sink", &[crate::protocol::FEATURE_FX_CONTEXT_V1]);
+    let (target, mut sink) = worker(&engine, "sink", test_support::FX_DELIVERY);
     let _leaf = test_support::capture(&engine, LEAF);
     register(&engine, &source, SOURCE, json!([])).await;
-    register_bound(
+    let publication = test_support::publish_fx(
         &engine,
         &target,
-        TARGET,
-        json!([]),
-        json!({
-            "type":"object", "required":["cfg"], "properties":{
-                "cfg":{"type":"object", "required":["cb"], "properties":{
-                    "cb":{"type":"string", "x-iii-function-ref":true}
-                }}
-            }
-        }),
+        &mut sink,
+        registration(
+            TARGET,
+            json!([]),
+            Some(json!({
+                "type":"object", "required":["cfg"], "properties":{
+                    "cfg":{"type":"object", "required":["cb"], "properties":{
+                        "cb":{"type":"string", "x-iii-function-ref":true}
+                    }}
+                }
+            })),
+        ),
     )
     .await;
     observe(
@@ -769,7 +781,7 @@ async fn queued_remote_activation_checks_marked_fields_and_ships_the_original_js
         engine.router_msg(source, &message).await.unwrap();
     }
 
-    async fn encoded(rx: &mut mpsc::Receiver<Outbound>, original: &str) -> Uuid {
+    async fn encoded(rx: &mut mpsc::Receiver<Outbound>, original: &str, publication: Uuid) -> Uuid {
         let Outbound::Invoke {
             invocation_id: Some(id),
             frame,
@@ -783,6 +795,7 @@ async fn queued_remote_activation_checks_marked_fields_and_ships_the_original_js
         let frame = frame.into_text();
         assert!(frame.contains(&format!(r#""data":{original}"#)), "{frame}");
         assert!(frame.contains(r#""fx_context":"#), "{frame}");
+        assert!(frame.contains(&format!(r#""publication_id":"{publication}""#)));
         id
     }
 
@@ -821,12 +834,12 @@ async fn queued_remote_activation_checks_marked_fields_and_ships_the_original_js
     let second = format!(r#"{{"unrelated":"{big}", "cfg": {{"cb": "test::callb\u0061ck"}}}}"#);
     assert!(serde_json::from_str::<Value>(first).is_err());
     report(&engine, &source, first).await;
-    let first_id = encoded(&mut sink, first).await;
+    let first_id = encoded(&mut sink, first, publication).await;
     report(&engine, &source, &second).await;
     wait_until(|| engine.observers.in_flight(OBSERVER) == Some((1, 1))).await;
     assert!(engine.observers.queued_bytes_for_test() >= second.len());
     send(&engine, &target, json!({"type":"invocationresult", "invocation_id":first_id, "function_id":TARGET, "result":true})).await;
-    let second_id = encoded(&mut sink, &second).await;
+    let second_id = encoded(&mut sink, &second, publication).await;
     send(&engine, &target, json!({"type":"invocationresult", "invocation_id":second_id, "function_id":TARGET, "result":true})).await;
     wait_until(|| engine.observers.in_flight(OBSERVER) == Some((0, 0))).await;
     assert_eq!(engine.observers.queued_bytes_for_test(), 0);
@@ -850,7 +863,13 @@ async fn a_missing_ordinary_target_remains_unavailable_when_fx_is_enabled_elsewh
     let (source, _socket) = worker(&engine, "producer", &[]);
     register(&engine, &source, SOURCE, json!([])).await;
     let _sink = test_support::capture(&engine, TARGET);
-    register_bound(&engine, &source, "test::unrelated", json!([]), Value::Null).await;
+    engine
+        .router_msg(
+            &source,
+            &registration("test::unrelated", json!([]), Some(Value::Null)),
+        )
+        .await
+        .unwrap();
     observe(
         &engine,
         &creator,
@@ -895,15 +914,20 @@ async fn a_missing_ordinary_target_remains_unavailable_when_fx_is_enabled_elsewh
 #[tokio::test]
 async fn a_same_owner_policy_replacement_revokes_then_restores_local_dispatch() {
     let engine = Arc::new(Engine::new());
-    let (owner, mut socket) = worker(&engine, "owner", test_support::CURRENT_SDK);
+    let mut features = test_support::CURRENT_SDK.to_vec();
+    features.push(crate::protocol::FEATURE_FX_PUBLICATION_V1);
+    let (owner, mut socket) = worker(&engine, "owner", &features);
     let mut previous = 0;
     for (bound, expected) in [(false, true), (true, false), (false, true)] {
-        if bound {
-            register_bound(&engine, &owner, TARGET, json!([]), Value::Null).await;
-        } else {
-            register(&engine, &owner, TARGET, json!([])).await;
-        }
+        let attempt = Uuid::new_v4();
+        let mut frame = registration(TARGET, json!([]), bound.then_some(Value::Null));
+        let Message::RegisterFunction { publication_id, .. } = &mut frame else {
+            unreachable!()
+        };
+        *publication_id = Some(attempt);
+        engine.router_msg(&owner, &frame).await.unwrap();
         let Message::FunctionRegistered {
+            publication_id,
             revision,
             local_dispatch,
             ..
@@ -911,6 +935,7 @@ async fn a_same_owner_policy_replacement_revokes_then_restores_local_dispatch() 
         else {
             panic!("expected an acknowledgement for the replacement");
         };
+        assert_eq!(publication_id, Some(attempt));
         assert!(revision > previous);
         assert_eq!(local_dispatch, expected);
         previous = revision;

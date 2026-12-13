@@ -24,7 +24,8 @@ from iii.iii_types import HttpInvocationConfig, RegisterFunctionMessage, StreamC
 
 POLICY = "fx.function-policy.v1"
 OBSERVE = "observe.v1"
-POLICY_FEATURES = [OBSERVE, POLICY]
+PUBLICATION = "fx.publication.v1"
+POLICY_FEATURES = [OBSERVE, POLICY, PUBLICATION]
 CONTEXT = "fx.context.v1"
 SCALAR = {"type": "string", "x-iii-function-ref": True}
 
@@ -49,6 +50,10 @@ def isolated_definitions(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def registrations(engine: FakeEngine) -> dict[str, dict[str, Any]]:
     return {frame["id"]: frame for frame in engine.frames_of("registerfunction", -1)}
+
+
+def accepted(engine, target, **fields):
+    return dict(function_registered(target, **fields), publication_id=registrations(engine)[target]["publication_id"])
 
 
 def test_payload_reference_is_a_pydantic_string_and_not_a_lifecycle_handle() -> None:
@@ -145,9 +150,11 @@ def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
     engine.drop()
     wait_until(lambda: len(engine.sockets) == 3 and client._registered_on_connection)
     settle(client, engine)
-    assert registrations(engine) == {
-        **first, late.id: {"type": "registerfunction", "id": late.id, "bound": "read-only"},
-    }
+    replayed = registrations(engine)
+    for name, frame in first.items():
+        assert replayed[name]["publication_id"] != frame["publication_id"]
+        assert {**replayed[name], "publication_id": frame["publication_id"]} == frame
+    assert replayed[late.id]["bound"] == "read-only"
     late.unregister()
     settle(client, engine)
     assert engine.frames_of("unregisterfunction", -1) == [{"type": "unregisterfunction", "id": late.id}]
@@ -157,7 +164,7 @@ def test_reference_calls_use_the_active_client_and_invocation_correlation(
     engine_factory: Callable[..., FakeEngine], connect: Callable[..., III], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     other = engine_factory([CONTEXT, POLICY])
-    engine = engine_factory([CONTEXT, POLICY, "observe.v1", "local-dispatch.v1"])
+    engine = engine_factory([CONTEXT, *POLICY_FEATURES, "local-dispatch.v1"])
     monkeypatch.delenv("III_NAMESPACE", raising=False)
     other_client = connect(other)
     client = connect(engine, namespace="scoped")
@@ -180,8 +187,8 @@ def test_reference_calls_use_the_active_client_and_invocation_correlation(
     client.register_function("configuration::custom", lambda value: "wrong local handler")
     engine.on_frame = other.on_frame = answer
     settle(client, engine)
-    engine.deliver(function_registered("configuration::custom", local_dispatch=True, namespace="scoped"))
-    engine.deliver(function_registered("orders::async", local_dispatch=True, namespace="scoped"))
+    engine.deliver(accepted(engine, "configuration::custom", local_dispatch=True, namespace="scoped"))
+    engine.deliver(accepted(engine, "orders::async", local_dispatch=True, namespace="scoped"))
     settle(client, engine)
     assert client._functions["configuration::custom"].observe.local_dispatch
     assert not client._functions["orders::async"].observe.local_dispatch
@@ -191,7 +198,10 @@ def test_reference_calls_use_the_active_client_and_invocation_correlation(
     assert asyncio.run(engine_ref.call_async(4, client=other_client)) == "4"
     for mode, ref, value in (("async", engine_ref, 12), ("sync", config_ref, 8)):
         payload = {"nested": {"onDone": ref}} if mode == "async" else ref
-        engine.deliver(invoke(f"orders::{mode}", payload, mode, fx_context=f"scope-{mode}"))
+        name = f"orders::{mode}"
+        engine.deliver(accepted(engine, name, namespace="scoped"))
+        engine.deliver(invoke(name, payload, mode, fx_context=f"scope-{mode}",
+                              publication_id=registrations(engine)[name]["publication_id"]))
         [reply] = engine.wait_for(lambda: answers(engine, mode))
         assert reply["result"] == str(value)
         child = next(frame for frame in engine.frames_of("invokefunction") if frame.get("data") == value)
@@ -245,17 +255,17 @@ def test_owned_policy_call_waits_for_registration_on_each_socket(
                 class OldSocket:
                     async def __aiter__(self):
                         client._ws = current
-                        yield json.dumps(function_registered(target, namespace="scoped"))
+                        yield json.dumps(accepted(engine, target, namespace="scoped"))
 
                 client._ws = OldSocket()
                 await client._receive_loop()
 
             client._run_on_loop(deliver_from_old_socket())
-        engine.deliver(function_registered(target, namespace="elsewhere"))
+        engine.deliver(accepted(engine, target, namespace="elsewhere"))
         settle(client, engine)
         assert not call.done()
         assert not any(frame.get("namespace") == "scoped" for frame in calls_to(engine, target, -1))
-        engine.deliver(function_registered(target, namespace="scoped"))
+        engine.deliver(accepted(engine, target, namespace="scoped"))
         assert call.result(5) == value
         frames = [(f["type"], f.get("id"), f.get("data")) for f in engine.frames(-1)
                   if f.get("id") == target or (f.get("function_id") == target and f.get("namespace") == "scoped")]
@@ -283,11 +293,12 @@ def test_engine_policy_refusal_does_not_disconnect_worker(
     call = start_call(client, target)
     settle(client, engine)
     assert not call.done()
-    engine.deliver(rejected(target, code="INVALID_FUNCTION_POLICY"))
+    engine.deliver(dict(rejected(target, code="INVALID_FUNCTION_POLICY"),
+                        publication_id=registrations(engine)[target]["publication_id"]))
     with pytest.raises(InvocationError) as exc:
         call.result(5)
     assert exc.value.code == "INVALID_FUNCTION_POLICY"
-    engine.deliver(function_registered(target))
+    engine.deliver(accepted(engine, target))
     settle(client, engine)
     assert not calls_to(engine, target)
     assert client._pending == {}
@@ -342,6 +353,7 @@ def test_withdrawn_ack_cannot_accept_replacement_on_same_socket(engine_factory, 
     old_call = start_call(client, target)
     settle(client, engine)
     assert not old_call.done()
+    old_ack = accepted(engine, target)
     first.unregister()
     client.register_function(target, lambda value: value, bound="new")
     new_call = start_call(client, target, action={"type": "void"})
@@ -349,12 +361,11 @@ def test_withdrawn_ack_cannot_accept_replacement_on_same_socket(engine_factory, 
         old_call.result(5)
     assert exc.value.code == "function_not_found"
     settle(client, engine)
-    assert registrations(engine)[target]["bound"] == "old"
-    engine.deliver(function_registered(target))
+    engine.deliver(old_ack)
     settle(client, engine)
     assert registrations(engine)[target]["bound"] == "new"
     assert not calls_to(engine, target) and not new_call.done()
-    engine.deliver(function_registered(target))
+    engine.deliver(accepted(engine, target))
     assert new_call.result(5) is None
     settle(client, engine)
     [frame] = calls_to(engine, target)
@@ -373,20 +384,24 @@ def test_ambiguous_registration_does_not_release_policy_or_block_unrelated_calls
     else:
         ref = client.register_function(target, lambda value: value)
     settle(client, engine)
+    retired = accepted(engine, target)
     ref.unregister()
     if ambiguous == "overlap":
         ref = client.register_function(target, lambda value: value)
         settle(client, engine)
         ref.unregister()
     client.register_function(target, lambda value: value, bound="read-only")
+    call = start_call(client, target)
+    engine.deliver(retired)
     engine.deliver(function_registered(target))
     settle(client, engine)
-    assert "bound" not in registrations(engine)[target]
-    with pytest.raises(InvocationError) as exc:
-        client.call({"function_id": target, "payload": 3, "timeout_ms": 30})
-    assert exc.value.code == "TIMEOUT"
+    assert registrations(engine)[target]["bound"] == "read-only"
+    assert not calls_to(engine, target) and not call.done()
     assert client.call({"function_id": "orders::remote", "payload": 4}) == 4
-    assert not calls_to(engine, target)
+    engine.deliver(accepted(engine, target))
+    assert call.result(5) == 1
+    assert len(engine.sockets) == 1
+    assert len(client._publications) == 1
 
 
 def test_replacement_during_pipe_allocation_cancels_original_call(engine_factory, connect, monkeypatch) -> None:
@@ -396,7 +411,7 @@ def test_replacement_during_pipe_allocation_cancels_original_call(engine_factory
     target = "orders::streams"
     old = client.register_function(target, lambda value: value, bound="old")
     settle(client, engine)
-    engine.deliver(function_registered(target))
+    engine.deliver(accepted(engine, target))
     settle(client, engine)
     creating = threading.Event()
     resume = asyncio.Event()
@@ -422,7 +437,7 @@ def test_replacement_during_pipe_allocation_cancels_original_call(engine_factory
     old.unregister()
     client.register_function(target, lambda value: value, bound="new")
     settle(client, engine)
-    engine.deliver(function_registered(target))
+    engine.deliver(accepted(engine, target))
     settle(client, engine)
     client._loop.call_soon_threadsafe(resume.set)
     with pytest.raises(InvocationError) as exc:
@@ -438,6 +453,8 @@ def test_policy_deadline_cleans_up_partial_pipe_allocation(engine_factory, conne
     client = connect(engine)
     target = "orders::pipe-timeout"
     client.register_function(target, lambda value: value, bound="read-only")
+    settle(client, engine)
+    engine.deliver(accepted(engine, target))
     released = threading.Event()
     requests = 0
 

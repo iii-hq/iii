@@ -76,7 +76,7 @@ func policyOrderTranscript(t *testing.T, frames []map[string]json.RawMessage) (o
 		}
 		switch {
 		case dec.RegisterFunction != nil && dec.RegisterFunction.ID == policyOrderID:
-			if hasFunctionRefSchema(dec.RegisterFunction.RequestFormat) {
+			if len(dec.RegisterFunction.Bound) != 0 || hasFunctionRefSchema(dec.RegisterFunction.RequestFormat) {
 				out = append(out, "register policy")
 			} else {
 				out = append(out, "register ordinary")
@@ -92,7 +92,7 @@ func policyOrderTranscript(t *testing.T, frames []map[string]json.RawMessage) (o
 
 func TestPolicyWireOrder(t *testing.T) {
 	fe := newFakeEngine(t)
-	fe.setFeatures(FeatureObserveV1, featureFXFunctionPolicy)
+	fe.setFeatures(FeatureObserveV1, featureFXFunctionPolicy, featureFXPublication)
 	c := fe.client()
 	resume := parkPolicyOrderPump(t, c)
 	policy := registerOrderedPolicy(t, c)
@@ -123,6 +123,7 @@ func TestPolicyBufferedInvokesWaitForNegotiation(t *testing.T) {
 	}{
 		{"supported", ""},
 		{"unsupported", featureFXFunctionPolicy},
+		{"no publication identity", featureFXPublication},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fe := newFakeEngine(t)
@@ -146,7 +147,7 @@ func TestPolicyBufferedInvokesWaitForNegotiation(t *testing.T) {
 			waitUntil(t, "await call held offline", func() bool {
 				c.mu.Lock()
 				defer c.mu.Unlock()
-				return len(c.heldPolicyInvokes) == 2
+				return len(c.heldPolicyInvokes) == 3
 			})
 			if err := c.Connect(ctx); err != nil {
 				t.Fatal(err)
@@ -158,8 +159,11 @@ func TestPolicyBufferedInvokesWaitForNegotiation(t *testing.T) {
 			fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.Namespace == "other" })
 			voidPolicyOrderCall(t, c, policyOrderID, "", `"pre-ack"`)
 			features := []string{FeatureObserveV1, FeatureObserveV2}
-			if tc.missing == "" {
+			if tc.missing != featureFXFunctionPolicy {
 				features = append(features, featureFXFunctionPolicy)
+			}
+			if tc.missing != featureFXPublication {
+				features = append(features, featureFXPublication)
 			}
 			fe.send(&WorkerRegisteredMessage{WorkerID: "worker-1", Features: features})
 			if tc.missing == "" {
@@ -194,7 +198,7 @@ func TestPolicyBufferedInvokesWaitForNegotiation(t *testing.T) {
 
 func TestPolicyOrderedInvokesStayOnTheirSocket(t *testing.T) {
 	fe := newFakeEngine(t)
-	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, featureFXFunctionPolicy)
+	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, featureFXFunctionPolicy, featureFXPublication)
 	c := fe.newClient()
 	registerPolicyOrderHost(t, c, "replay::barrier", RegisterFunctionOptions{ArgsFormat: json.RawMessage(`{"type":"object"}`)})
 	fe.connect(c)

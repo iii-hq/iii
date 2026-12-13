@@ -146,8 +146,12 @@ async fn hosted(
     observers: Value,
 ) -> FunctionRef {
     let function = iii.register_function(id, registration);
-    frame(mock, registered(id)).await;
-    confirm(mock, id, 1, true, observers);
+    let registration = frame(mock, registered(id)).await;
+    if let Some(token) = registration.get("publication_id") {
+        mock.send_to_client(json!({"type":"functionregistered", "id":id, "revision":1, "local_dispatch":true, "observers":observers, "publication_id":token}));
+    } else {
+        confirm(mock, id, 1, true, observers);
+    }
     until("local dispatch", || function.local_dispatch_active()).await;
     function
 }
@@ -205,11 +209,20 @@ async fn answer_to(mock: &MockEngine, invocation_id: &str) -> Value {
 async fn restricted_response_streams_use_the_handler_binding() {
     let mock = MockEngine::start().await;
     let iii = worker(&mock, "streams");
-    connected(&mock, &iii, true).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello_with(
         &mock,
-        json!(["observe.v2", "local-dispatch.v1", "fx.context.v1"]),
+        json!([
+            "observe.v2",
+            "local-dispatch.v1",
+            "fx.context.v1",
+            "fx.publication.v1"
+        ]),
     );
+    until("the FX hello", || {
+        iii.engine_supports_observe() == Some(true)
+    })
+    .await;
     let result = || json!({"source":iii_sdk::InputStream::from_bytes("result")});
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     hosted(
@@ -229,10 +242,12 @@ async fn restricted_response_streams_use_the_handler_binding() {
     });
     hosted(&mock, &iii, "fx::hook", echo(), json!([])).await;
     let reference = "10000000-0000-4000-8000-000000000001";
-    for target in ["fx::source", "fx::hook"] {
+    let source = frame(&mock, registered("fx::source")).await["publication_id"].clone();
+    let hook = frame(&mock, registered("fx::hook")).await["publication_id"].clone();
+    for (target, publication) in [("fx::source", &source), ("fx::hook", &hook)] {
         mock.clear();
         let id = uuid::Uuid::new_v4().to_string();
-        mock.send_to_client(json!({"type":"invokefunction","function_id":target,"invocation_id":id,"data":{},"fx_context":reference}));
+        mock.send_to_client(json!({"type":"invokefunction","function_id":target,"invocation_id":id,"data":{},"fx_context":reference,"publication_id":publication}));
         let pipe = frame(&mock, |f| f["function_id"] == "engine::channels::create").await;
         assert_eq!(pipe["fx_context"], reference);
         mock.send_to_client(json!({"type":"invocationresult","function_id":"engine::channels::create","invocation_id":pipe["invocation_id"],"error":{"code":"TEST","message":"no pipe"}}));
@@ -242,7 +257,7 @@ async fn restricted_response_streams_use_the_handler_binding() {
     }
     rx.recv().await.unwrap();
     mock.clear();
-    mock.send_to_client(json!({"type":"invokefunction","function_id":"fx::source","data":{},"fx_context":reference}));
+    mock.send_to_client(json!({"type":"invokefunction","function_id":"fx::source","data":{},"fx_context":reference,"publication_id":source}));
     let token = tokio::time::timeout(WAIT, rx.recv())
         .await
         .unwrap()
@@ -315,7 +330,12 @@ async fn restricted_continuations_are_private_and_socket_bound() {
         frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
         hello_with(
             &mock,
-            json!(["observe.v2", "local-dispatch.v1", "fx.context.v1"]),
+            json!([
+                "observe.v2",
+                "local-dispatch.v1",
+                "fx.context.v1",
+                "fx.publication.v1"
+            ]),
         );
         until("the FX hello", || {
             iii.engine_supports_observe() == Some(true)
@@ -384,12 +404,14 @@ async fn restricted_continuations_are_private_and_socket_bound() {
     ))
     .unwrap();
     let cases = cases["deliveries"].as_array().unwrap();
+    let leaf_token = frame(&mock, registered("fx::leaf")).await["publication_id"].clone();
     for case in cases {
         let mut msg = case["frame"].clone();
         msg["data"] = case["name"].clone();
         if msg.get("fx_context").is_some() {
             // The engine, not an in-process call, delivers FX-scoped hops.
             msg["function_id"] = json!("fx::leaf");
+            msg["publication_id"] = leaf_token.clone();
         }
         mock.send_to_client(msg);
     }
@@ -411,6 +433,7 @@ async fn restricted_continuations_are_private_and_socket_bound() {
     let mut stale = cases[1]["frame"].clone();
     stale["data"] = json!("stale");
     stale["function_id"] = json!("fx::leaf");
+    stale["publication_id"] = leaf_token;
     mock.send_to_client(stale.clone());
     tokio::time::timeout(WAIT, entered.notified())
         .await
@@ -419,8 +442,13 @@ async fn restricted_continuations_are_private_and_socket_bound() {
     mock.close_active_connection();
     until("the disconnect", || iii.engine_supports_observe().is_none()).await;
     connect_fx().await;
-    frame(&mock, registered("fx::leaf")).await;
+    let replay = frame(&mock, |m| {
+        registered("fx::leaf")(m) && m["publication_id"].is_string()
+    })
+    .await;
+    mock.send_to_client(json!({"type":"functionregistered", "id":"fx::leaf", "revision":1, "observers":[], "publication_id":replay["publication_id"]}));
     let mut fresh = stale.clone();
+    fresh["publication_id"] = replay["publication_id"].clone();
     let fresh_id = uuid::Uuid::new_v4().to_string();
     let fresh_fx = uuid::Uuid::new_v4();
     fresh["invocation_id"] = json!(fresh_id);
@@ -464,6 +492,7 @@ async fn features_are_declared_on_workers_register() {
             "observe.v2",
             "observe.capture",
             "fx.context.v1",
+            "fx.publication.v1",
             "local-dispatch.v1",
             "large-messages.v1"
         ])

@@ -4,6 +4,9 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+#[cfg(test)]
+mod transport_tests;
+
 use std::fmt;
 
 use iii_fx_policy::{NamedTier, Origin};
@@ -19,7 +22,7 @@ use serde::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Engine, InvocationKind, Session, fx_graph::RouteInput, stamp_invocation_input};
+use super::{Engine, Session, fx_graph::RouteInput, stamp_invocation_input};
 use crate::{
     fx::context::FxPath,
     observer::InvocationCtx,
@@ -277,25 +280,13 @@ impl Engine {
             if let Some(caller) = caller {
                 stamp_invocation_input(&mut payload, caller);
             }
-            let (_, transport) = self.fx_graphs.check_route_with_transport(
+            self.fx_graphs.check_route(
                 namespace,
                 function_id,
                 &handler,
                 path,
                 RouteInput::Payload(&payload),
             )?;
-            match transport {
-                Some((_, InvocationKind::External)) => return Err(super::restricted_http_refusal()),
-                Some((owner, InvocationKind::Regular)) => {
-                    if let Some(worker) = self.worker_registry.get_worker(&owner) {
-                        let local_id = worker.local_function_id(function_id).unwrap_or(function_id);
-                        if let Some(error) = worker.fx_transport_refusal(local_id) {
-                            return Err(error);
-                        }
-                    }
-                }
-                None => {}
-            }
         }
         Ok(())
     }

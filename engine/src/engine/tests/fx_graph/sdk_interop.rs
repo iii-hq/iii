@@ -7,10 +7,7 @@
 mod function_bounds;
 
 use super::*;
-use crate::{
-    fx::context::FxPath, protocol::FEATURE_FX_CONTEXT_V1,
-    workers::worker::worker_socket::WorkerSocketUpgrade,
-};
+use crate::{fx::context::FxPath, workers::worker::worker_socket::WorkerSocketUpgrade};
 use axum::{
     extract::ConnectInfo,
     http::{HeaderMap, Uri},
@@ -120,8 +117,8 @@ async fn restricted_sdk_child_round_trip() {
         .register_functions(engine.clone());
     let (caller, _rx) = connect(&engine, DEFAULT_NAMESPACE).await;
     let (leaf, mut incoming) = connect(&engine, DEFAULT_NAMESPACE).await;
-    leaf.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
-    register(&engine, &leaf, LEAF, None).await;
+    enable_fx_delivery(&leaf);
+    let leaf_publication = register_fx(&engine, &leaf, &mut incoming, LEAF, None).await;
     let ready = Arc::new(Notify::new());
     let published = ready.clone();
     engine
@@ -183,12 +180,14 @@ async fn restricted_sdk_child_round_trip() {
             function_id,
             invocation_id: Some(id),
             fx_context: Some(reference),
+            publication_id: Some(stamp),
             ..
         } = next_protocol_frame(&mut incoming).await
         else {
             panic!("expected restricted child delivery")
         };
         assert_eq!(function_id, LEAF);
+        assert_eq!(stamp, leaf_publication);
         assert!(
             leaf.fx_bindings
                 .resolve(Some(reference), DEFAULT_NAMESPACE)

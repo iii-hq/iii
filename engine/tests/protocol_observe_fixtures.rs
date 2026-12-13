@@ -590,11 +590,12 @@ fn fixtures_carry_the_documented_variants() {
     current.extend([
         iii::protocol::FEATURE_FX_CONTEXT_V1.to_owned(),
         iii::protocol::FEATURE_FX_FUNCTION_POLICY_V1.to_owned(),
+        iii::protocol::FEATURE_FX_PUBLICATION_V1.to_owned(),
     ]);
     assert_eq!(
         current,
         engine_features(),
-        "current engine advertises FX context and function policy support"
+        "current engine advertises FX context, function policy and publication support"
     );
     let Message::WorkerRegistered { features, .. } = message("workerregistered-v1") else {
         panic!("workerregistered-v1");

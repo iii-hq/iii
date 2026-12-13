@@ -75,6 +75,7 @@ type functionObservers struct {
 	// because it needs observe.v2 and the engine lacks it, or -1.
 	unsupportedEpoch int64
 	namespace        string
+	effectiveID      string // engine name for acknowledgements on the confirmed socket
 	// revision is the highest revision received on this connection.
 	revision int64
 	known    map[string]*Observer
@@ -204,6 +205,7 @@ func (f *functionObservers) onFunctionRegistered(msg *FunctionRegisteredMessage,
 	f.confirmedEpoch = int64(epoch)
 	f.releasedEpoch = -1
 	f.namespace = msg.Namespace
+	f.effectiveID = msg.ID
 	f.revision = int64(msg.Revision)
 	f.swapLocked(func(st *callState) {
 		st.local, st.namespace = msg.LocalDispatch && f.localDispatchOption, msg.Namespace
@@ -408,7 +410,13 @@ func (f *functionObservers) deactivateLocked(obs *Observer) {
 }
 
 func (f *functionObservers) ack(id string, revision uint64, namespace string, epoch uint64, errBody *ErrorBody) {
-	frame, err := prepareJSON(&ObserverAckMessage{FunctionID: f.functionID, Namespace: namespace, ID: id, Revision: revision, Error: errBody})
+	f.mu.Lock()
+	functionID := f.functionID
+	if f.confirmedEpoch == int64(epoch) && f.effectiveID != "" {
+		functionID = f.effectiveID
+	}
+	f.mu.Unlock()
+	frame, err := prepareJSON(&ObserverAckMessage{FunctionID: functionID, Namespace: namespace, ID: id, Revision: revision, Error: errBody})
 	if err != nil {
 		log.Printf("iii: observerack for %q not encodable: %v", id, err)
 		return

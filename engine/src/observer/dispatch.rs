@@ -46,7 +46,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     hash::{BuildHasher, RandomState},
     sync::{
         Arc, OnceLock,
@@ -84,6 +84,8 @@ use crate::{
     },
     worker_connections::WorkerConnection,
 };
+
+mod projection;
 
 #[cfg(test)]
 mod fx_refusals;
@@ -894,7 +896,7 @@ const TEXT_ABOVE: usize = 2 * 1024;
 /// One payload of an event (its input, output, error or metadata), held
 /// once: as a value, or as its JSON text alone, when the call kept it so (see
 /// [`TEXT_ABOVE`]) or a report carried it. Readers decode into transient
-/// values; running activations must not enlarge an event still held by a queue.
+/// values. An optional FX directory fits the text's immutable queue reservation.
 enum Payload {
     Value(Arc<Value>),
     // Keep the enum pointer-sized apart from its tag.
@@ -903,12 +905,29 @@ enum Payload {
 
 struct PayloadText {
     text: Arc<str>,
+    index: OnceLock<Result<projection::Index, ()>>,
+}
+
+impl PayloadText {
+    fn new(text: Arc<str>) -> Self {
+        Self {
+            text,
+            index: OnceLock::new(),
+        }
+    }
+
+    fn retained_budget(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + 2 * std::mem::size_of::<usize>()
+            + self.text.len()
+            + self.index_allowance()
+    }
 }
 
 impl Payload {
     /// `text`, a JSON value's text, held as it is.
     fn text(text: Arc<str>) -> Self {
-        Payload::Text(Box::new(PayloadText { text }))
+        Payload::Text(Box::new(PayloadText::new(text)))
     }
 
     /// `value` as observers see it (see [`unstamped`]): copied, or encoded
@@ -941,7 +960,7 @@ impl Payload {
     fn size(&self) -> usize {
         match self {
             Payload::Value(value) => approx_size(value),
-            Payload::Text(text) => 24 + text.text.len(),
+            Payload::Text(text) => text.retained_budget(),
         }
     }
 }
@@ -1042,7 +1061,7 @@ impl Completed {
     }
 
     /// Roughly what holding the event costs (see [`QUEUED_BYTES`]): a
-    /// payload held as text counts its length (see [`Payload::size`]), once
+    /// payload held as text counts its length and index allowance (see [`Payload::size`]), once
     /// when it is the output too (a report's `output_is_input`).
     fn cost(&self) -> usize {
         let payloads = shared_size([&self.input, &self.output, &self.error, &self.metadata])
@@ -3036,8 +3055,8 @@ fn build_envelope(
     Value::Object(envelope)
 }
 
-/// Project only the plan's marked paths. Encoded delivery does not interpret
-/// unrelated values, change the bytes sent to the target, or cache a decoded event.
+/// Project only the plan's marked paths. Text shares a bounded directory across
+/// checks; neither the projected values nor a policy decision are retained.
 fn project_fx(
     observer: &Observer,
     event: &Completed,
@@ -3049,17 +3068,28 @@ fn project_fx(
         scan: EVALUATOR_BYTES,
         shape: 8 * 1024 * 1024,
     };
+    // The ordinary envelope builder clones these strings. Bound even a marked
+    // envelope field before cloning it (in particular a reported invocation ID).
+    if matches!(observer.deliver, Deliver::Payload) {
+        for (key, len) in [
+            ("observer_id", observer.id.len()),
+            ("activation_id", id.len()),
+            ("function_id", event.function.1.len()),
+            ("namespace", event.function.0.len()),
+            ("invocation_id", event.invocation_id.len()),
+        ] {
+            if plan.property(key).is_some() && debit(&mut budget.shape, len).is_err() {
+                return Value::Null;
+            }
+        }
+    }
     let mut failed = false;
     let mut part = |which, plan: &ReferencePlan, depth| {
         if failed {
             return None;
         }
         let value = match event.payload_part(which) {
-            Some(Payload::Text(raw)) if encoded => budget.raw_shape(&raw.text, plan, depth),
-            Some(Payload::Text(raw)) => budget.scan(&raw.text).and_then(|()| {
-                let value = serde_json::from_str(&raw.text).map_err(|_| ())?;
-                budget.value_shape(&value, plan, depth)
-            }),
+            Some(Payload::Text(raw)) => raw.fx_shape(&mut budget, plan, depth, encoded),
             _ => match event.part_value(which) {
                 Some(value) => budget.value_shape(&value, plan, depth),
                 None => return None,
@@ -3109,8 +3139,8 @@ impl ProjectionBudget {
             (ReferencePlan::Object(_), Value::Object(fields)) => {
                 let mut object = Map::new();
                 for (key, child) in plan.properties() {
+                    debit(&mut self.shape, key.len())?;
                     if let Some(value) = fields.get(key) {
-                        debit(&mut self.shape, key.len())?;
                         object.insert(key.into(), self.value_shape(value, child, depth + 1)?);
                     }
                 }
@@ -3121,7 +3151,7 @@ impl ProjectionBudget {
     }
 
     fn node(&mut self, depth: usize) -> Result<(), ()> {
-        if depth > 64 {
+        if depth > projection::MAX_DEPTH {
             return Err(());
         }
         debit(&mut self.shape, 64)
@@ -3129,103 +3159,6 @@ impl ProjectionBudget {
 
     fn scan(&mut self, text: &str) -> Result<(), ()> {
         debit(&mut self.scan, text.len())
-    }
-
-    fn raw_shape(&mut self, text: &str, plan: &ReferencePlan, depth: usize) -> Result<Value, ()> {
-        use serde::Deserializer;
-
-        self.node(depth)?;
-        // Bound actual scanning of each selected object, including bytes that
-        // must be skipped. Skipped members do not spend the allocation budget.
-        self.scan(text)?;
-        let text = text.trim_start_matches([' ', '\r', '\n', '\t']);
-        match (plan, text.as_bytes().first()) {
-            (ReferencePlan::Object(_), Some(b'{')) => {
-                let mut parser = serde_json::Deserializer::from_str(text);
-                let object = (&mut parser)
-                    .deserialize_map(ProjectionObject {
-                        budget: self,
-                        depth,
-                        plan,
-                    })
-                    .map_err(|_| ())?;
-                parser.end().map_err(|_| ())?;
-                Ok(Value::Object(object))
-            }
-            (ReferencePlan::Reference, Some(b'"')) => {
-                debit(&mut self.shape, text.len())?;
-                serde_json::from_str::<String>(text)
-                    .map(Value::String)
-                    .map_err(|_| ())
-            }
-            // RawValue validated the token. Preserve the presence of the
-            // wrong-typed member so even an optional reference is denied.
-            _ => Ok(Value::Null),
-        }
-    }
-}
-
-struct ProjectionKey<'a>(&'a ReferencePlan);
-
-type MarkedProperty<'a> = Option<(&'a str, &'a ReferencePlan)>;
-
-impl<'a, 'de> serde::de::DeserializeSeed<'de> for ProjectionKey<'a> {
-    type Value = MarkedProperty<'a>;
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
-        de.deserialize_str(self)
-    }
-}
-
-impl<'a> serde::de::Visitor<'_> for ProjectionKey<'a> {
-    type Value = MarkedProperty<'a>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a member name")
-    }
-
-    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
-        Ok(self.0.property(key))
-    }
-}
-
-struct ProjectionObject<'a> {
-    budget: &'a mut ProjectionBudget,
-    depth: usize,
-    plan: &'a ReferencePlan,
-}
-
-impl<'de> serde::de::Visitor<'de> for ProjectionObject<'_> {
-    type Value = Map<String, Value>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an object")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let exhausted =
-            |_| serde::de::Error::custom("observer reference projection limit exceeded");
-        let mut selected = BTreeMap::new();
-        while let Some(property) = map.next_key_seed(ProjectionKey(self.plan))? {
-            if let Some((key, plan)) = property {
-                let raw: &RawValue = map.next_value()?;
-                // Project only the last value, including for escaped names.
-                selected.insert(key, (plan, raw));
-            } else {
-                map.next_value::<serde::de::IgnoredAny>()?;
-            }
-        }
-        selected
-            .into_iter()
-            .map(|(key, (plan, raw))| {
-                debit(&mut self.budget.shape, key.len()).map_err(exhausted)?;
-                let value = self
-                    .budget
-                    .raw_shape(raw.get(), plan, self.depth + 1)
-                    .map_err(exhausted)?;
-                Ok((key.into(), value))
-            })
-            .collect()
     }
 }
 
@@ -5622,14 +5555,17 @@ mod tests {
         let input = r#"{"unused":[{"x":"ignored"}],"optional":"test::call"}"#;
         for (scan, shape) in [(input.len() - 1, 200), (1024, 128)] {
             let mut budget = super::ProjectionBudget { scan, shape };
-            assert!(budget.raw_shape(input, plan, 0).is_err());
+            let raw = super::PayloadText::new(Arc::from(input));
+            assert!(raw.fx_shape(&mut budget, plan, 0, true).is_err());
         }
         let mut budget = super::ProjectionBudget {
             scan: 1024,
             shape: 200,
         };
         assert_eq!(
-            budget.raw_shape(input, plan, 0).unwrap(),
+            super::PayloadText::new(Arc::from(input))
+                .fx_shape(&mut budget, plan, 0, true)
+                .unwrap(),
             json!({"optional":"test::call"})
         );
     }
@@ -5690,13 +5626,16 @@ mod tests {
 
     /// Queue charges do not grow when another activation reads the event.
     #[test]
-    fn a_payload_held_as_text_costs_its_length() {
+    fn a_payload_held_as_text_reserves_its_projection_space() {
         let large = json!({ "big": "x".repeat(4096), "n": [1, 2, 3] });
         let payload = super::Payload::of(&large);
         let super::Payload::Text(text) = &payload else {
             panic!("kept as text");
         };
-        let length = 24 + text.text.len();
+        let length = std::mem::size_of::<super::PayloadText>()
+            + 2 * std::mem::size_of::<usize>()
+            + text.text.len()
+            + text.index_allowance();
         assert_eq!(payload.size(), length);
         let mut kept = Arc::into_inner(event(0)).unwrap();
         let small = super::approx_size(&json!({ "n": 0 }));
@@ -5710,13 +5649,44 @@ mod tests {
         let kept = Arc::new(kept);
         let budget = Arc::new(super::QueueBudget::default());
         assert!(budget.charge(&kept));
-        let _queued = super::PendingActivation::queued(kept.clone(), budget.clone());
+        let queued = super::PendingActivation::queued(kept.clone(), budget.clone());
         let charged = budget.bytes.load(Ordering::Acquire);
+        let Some(super::Payload::Text(raw)) = &kept.input else {
+            panic!("expected text")
+        };
+        assert!(raw.index.get().is_none());
+        let policy = crate::fx::function_policy::FunctionPolicy::compile(
+            "test::target",
+            None,
+            Some(&json!({"properties":{"n":{"type":"string","x-iii-function-ref":true}}})),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let mut projection = super::ProjectionBudget {
+            scan: raw.text.len(),
+            shape: 256,
+        };
+        let shape = raw.fx_shape(
+            &mut projection,
+            policy.references.as_ref().unwrap(),
+            0,
+            true,
+        );
+        assert_eq!(shape.unwrap(), json!({"n":null}));
+        assert!(matches!(raw.index.get(), Some(Ok(_))));
+        assert!(budget.charge(&kept));
+        let also_queued = super::PendingActivation::queued(kept.clone(), budget.clone());
+        drop(queued);
+        assert_eq!(budget.bytes.load(Ordering::Acquire), charged);
         let read = kept.input_value().unwrap();
         assert!(matches!(read, std::borrow::Cow::Owned(_)));
         assert_eq!(*read, large);
         assert_eq!(kept.cost(), charged);
         assert_eq!(payload.size(), length);
+        drop(also_queued);
+        assert_eq!(budget.bytes.load(Ordering::Acquire), 0);
     }
 
     /// A call that keeps a large input as its JSON text makes an event that
@@ -5878,9 +5848,8 @@ mod tests {
                 + echoed.function.1.len()
                 + echoed.invocation_id.len()
                 + caller
-                + 24
-                + input.len(),
-            "its text, once"
+                + super::PayloadText::new(input.clone()).retained_budget(),
+            "its text and projection reservation, once"
         );
 
         for event in [&echoed, &plain] {
