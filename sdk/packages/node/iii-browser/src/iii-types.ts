@@ -65,6 +65,8 @@ export type ErrorBody = {
   code: string
   message: string
   stacktrace?: string
+  /** Optional data from the engine, not an invocation context. */
+  details?: Record<string, unknown>
 }
 
 /**

@@ -73,7 +73,7 @@ use super::{
 };
 use crate::{
     invocation::{
-        Dispatch,
+        Dispatch, RoutedInvocationId,
         encoded::{EncodedJson, ObjectWriter},
     },
     protocol::{
@@ -90,6 +90,12 @@ use crate::{
 /// can know which of them would have matched.
 pub struct ObservedCall {
     inner: Option<Tracked>,
+}
+
+impl ObservedCall {
+    pub(crate) fn active_set(&self) -> Option<Arc<ActiveSet>> {
+        self.inner.as_ref().map(|call| Arc::clone(&call.set))
+    }
 }
 
 struct Tracked {
@@ -1367,7 +1373,7 @@ impl ObserverRegistry {
     /// answering its own call by its id, say) activates nothing, whatever it
     /// carries, and counts `REPORTER_NOT_OWNER` for each observer it names
     /// in `matched`, or for each active observer when it names none (see
-    /// [`Self::refuse_answer`]). Without `delivered`, a call whose host
+    /// [`Self::count_rejected_reply`]). Without `delivered`, a call whose host
     /// declared `observe.v2` ended without its answer: each active observer
     /// counts a `CANCELLED` drop, since only the host's match and deliver
     /// hooks know which of them it is for. The engine evaluates the
@@ -1402,7 +1408,7 @@ impl ObserverRegistry {
             None => Matching::Filters,
             Some(HostDelivery { host, delivery }) => {
                 if !self.hosts(host, namespace, function_id) {
-                    self.refuse_answer(&call.set, namespace, function_id, &delivery);
+                    self.count_rejected_reply(&call.set, &delivery);
                     return;
                 }
                 match delivery {
@@ -1493,17 +1499,26 @@ impl ObserverRegistry {
     /// empty `matched` counts one against the function); without `matched`,
     /// or with `delivered`, it names none, and each of `set`'s active
     /// observers does, since the answer would have decided for all of them.
-    fn refuse_answer(
-        &self,
-        set: &ActiveSet,
-        namespace: &str,
-        function_id: &str,
-        delivery: &RoutedDelivery,
-    ) {
+    pub(crate) fn count_rejected_reply(&self, set: &ActiveSet, delivery: &RoutedDelivery) {
         match delivery {
             RoutedDelivery::Matched(ids) => {
-                let key = (namespace.to_string(), function_id.to_string());
-                self.drop_matched(&key, ids, observe_codes::REPORTER_NOT_OWNER);
+                let reason = observe_codes::REPORTER_NOT_OWNER;
+                if ids.is_empty() {
+                    count_function_drop(&set.function.1, reason, 1);
+                    return;
+                }
+                let by_id: std::collections::HashMap<_, _> = set
+                    .observers
+                    .iter()
+                    .map(|observer| (observer.id.as_str(), observer))
+                    .collect();
+                for id in ids {
+                    if let Some(observer) = by_id.get(id.as_str()) {
+                        drop_event(observer, reason);
+                    } else {
+                        count_function_drop(&set.function.1, reason, 1);
+                    }
+                }
             }
             RoutedDelivery::Every | RoutedDelivery::Delivered => {
                 for observer in &set.observers {
@@ -1923,9 +1938,6 @@ impl ObserverRegistry {
         );
         let timeout = Duration::from_millis(self.config.load().activation_timeout_ms);
         let outcome = tokio::time::timeout(timeout, call).await;
-        if outcome.is_err() {
-            self.abandon(&observer.target, invocation_id).await;
-        }
         if self.not_sent_too_large(observer, invocation_id, &outcome) {
             return;
         }
@@ -1986,19 +1998,6 @@ impl ObserverRegistry {
         };
         drop_too_large(observer, refused.size, refused.limit, TooLarge::Sent);
         true
-    }
-
-    /// After a timeout: the target's connection stops tracking the
-    /// invocation. A late answer finds nobody waiting and is discarded, as
-    /// for any caller that gave up.
-    async fn abandon(&self, target: &FnKey, invocation_id: Uuid) {
-        let Some(deps) = self.deps.get() else {
-            return;
-        };
-        let owner = deps.function_owners.get(target).map(|owner| owner.0);
-        if let Some(worker) = owner.and_then(|id| deps.workers.get_worker(&id)) {
-            worker.remove_invocation(&invocation_id).await;
-        }
     }
 
     /// The next queued activation, keeping the slot; or `None`, freeing it.
@@ -2513,7 +2512,10 @@ impl ObserverRegistry {
                 activation_id: Some(Uuid::new_v4().to_string()),
             },
         );
-        let invocation_id = call.invocation_id.unwrap_or_else(Uuid::new_v4);
+        let invocation_id = call.invocation_id.map_or_else(
+            || RoutedInvocationId::Generated(Uuid::new_v4()),
+            RoutedInvocationId::Requested,
+        );
         // The target runs as for the observer's activations: under the
         // observing worker's session (none for an engine-owned observer),
         // with no `_caller_worker_id` in its payload, and a private target
@@ -2542,17 +2544,11 @@ impl ObserverRegistry {
         let host_gone = worker
             .cleanup_claimed
             .load(std::sync::atomic::Ordering::SeqCst);
-        if outcome.is_err() || host_gone {
-            self.abandon(&observer.target, invocation_id).await;
-        }
-        // Tracked on the host's connection whether or not it gets an answer
-        // (an `action: void` call does not).
-        worker.remove_invocation(&invocation_id).await;
         match failure_of(&outcome) {
             Some(failure_reasons::TARGET_UNAVAILABLE) if host_gone => {}
             // Not sent: the observer counts a drop, and the host still gets
             // the `payload_too_large` error below.
-            Some(_) if self.not_sent_too_large(observer, invocation_id, &outcome) => {}
+            Some(_) if self.not_sent_too_large(observer, invocation_id.value(), &outcome) => {}
             Some(reason) => count_failure(observer, reason),
             None => {}
         }
@@ -3179,6 +3175,35 @@ mod tests {
             },
             Handler::new(|input: Value| async move { FunctionResult::Success(Some(input)) }),
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_reply_counts_only_observers_in_its_call_snapshot() {
+        use super::RoutedDelivery;
+
+        let engine = Arc::new(Engine::new());
+        source(&engine);
+        let _sink = test_support::capture(&engine, "test::dst");
+        let _first = test_support::observe(&engine, "first", "test::src", "test::dst", None).await;
+        let registry = &engine.observers;
+        let before = registry.watch(DEFAULT_NAMESPACE, "test::src").unwrap();
+        let _later = test_support::observe(&engine, "later", "test::src", "test::dst", None).await;
+        let after = registry.watch(DEFAULT_NAMESPACE, "test::src").unwrap();
+        let reports = |id| {
+            registry
+                .get(id)
+                .unwrap()
+                .counters()
+                .drops
+                .reporter_not_owner
+                .load(Ordering::Relaxed)
+        };
+        let delivery = RoutedDelivery::Matched(vec!["first".into(), "later".into()]);
+
+        registry.count_rejected_reply(&before, &delivery);
+        assert_eq!((reports("first"), reports("later")), (1, 0));
+        registry.count_rejected_reply(&after, &delivery);
+        assert_eq!((reports("first"), reports("later")), (2, 1));
     }
 
     /// The routed hook hands a completion over and returns: evaluation runs

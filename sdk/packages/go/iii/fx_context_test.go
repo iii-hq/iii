@@ -1,0 +1,134 @@
+package iii
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/google/uuid"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestFXContextFrames(t *testing.T) {
+	b, err := os.ReadFile("../../../fixtures/fx/invocation-context-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Feature    string
+		Deliveries []struct {
+			Name  string
+			Frame json.RawMessage
+		}
+	}
+	if err = json.Unmarshal(b, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.Feature != featureFXContext || len(fixture.Deliveries) != 3 {
+		t.Fatal("unexpected fixture")
+	}
+	fe := newFakeEngine(t)
+	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, fixture.Feature)
+	c := fe.client()
+	other := newFakeEngine(t).client()
+	type arrival struct {
+		ctx   context.Context
+		label string
+	}
+	arrivals := make(chan arrival, 3)
+	gate := make(chan struct{})
+	defer close(gate)
+	registerLocal(t, c, "hop::two", func(ctx context.Context, p json.RawMessage) (any, error) {
+		select {
+		case arrivals <- arrival{ctx, string(p)}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		var action *CallAction
+		if string(p) != `"restricted-a"` {
+			action = &CallAction{Type: "void"}
+		}
+		return c.Call(ctx, CallRequest{FunctionID: "remote::child", Payload: p, Action: action, Timeout: 3 * time.Second})
+	})
+	hop := func(next string) Handler {
+		return func(ctx context.Context, p json.RawMessage) (any, error) {
+			return c.Call(ctx, CallRequest{FunctionID: next, Payload: p, Timeout: 4 * time.Second})
+		}
+	}
+	registerLocal(t, c, "hop::one", hop("hop::two"))
+	registerLocal(t, c, "orders::get", hop("hop::one"))
+	want := map[string]*string{}
+	var ids []uuid.UUID
+	for _, d := range fixture.Deliveries {
+		dec, err := UnmarshalMessage(d.Frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := dec.InvokeFunction
+		out, err := MarshalMessage(m)
+		if err != nil || !jsonEq(t, out, d.Frame) {
+			t.Fatal("fixture roundtrip failed")
+		}
+		m.Data, _ = json.Marshal(d.Name)
+		want[string(m.Data)] = m.FXContext
+		ids = append(ids, fe.invoke(*m))
+	}
+	var saved context.Context
+	for range ids {
+		select {
+		case a := <-arrivals:
+			if want[a.label] != nil {
+				saved = a.ctx
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("local hops did not overlap")
+		}
+	}
+	req := CallRequest{FunctionID: "remote::independent", Action: &CallAction{Type: "void"}}
+	if _, err := other.Call(saved, req); !errors.Is(err, errFXConnection) {
+		t.Fatal("foreign connection accepted")
+	}
+	cancelled, cancel := context.WithCancel(saved)
+	cancel()
+	if _, err := c.Call(cancelled, req); !errors.Is(err, context.Canceled) {
+		t.Fatal("cancelled continuation accepted")
+	}
+	if _, err := c.Call(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	independent := fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == req.FunctionID })
+	if independent[0].InvokeFunction.FXContext != nil {
+		t.Fatal("background inherited a reference")
+	}
+	for range ids {
+		gate <- struct{}{}
+	}
+	frames := fe.waitFrames(MsgInvokeFunction, 3, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == "remote::child" })
+	for _, d := range frames {
+		m := d.InvokeFunction
+		key := string(m.Data)
+		ref, ok := want[key]
+		if !ok || (ref == nil) != (m.FXContext == nil) || (ref != nil && *ref != *m.FXContext) {
+			t.Fatal("wrong child context")
+		}
+		delete(want, key)
+		if m.InvocationID != nil {
+			fe.send(&InvocationResultMessage{InvocationID: *m.InvocationID, Result: json.RawMessage(`true`)})
+		}
+	}
+	for _, id := range ids {
+		if r := fe.waitResult(id); r.Error != nil {
+			t.Fatal(r.Error.Code)
+		}
+	}
+	fe.reconnect(c)
+	if _, err := c.Call(saved, req); !errors.Is(err, errFXConnection) {
+		t.Fatal("previous connection accepted")
+	}
+}

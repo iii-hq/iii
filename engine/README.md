@@ -13,6 +13,7 @@ The engine is the runtime at the center of an iii system, and the `iii` CLI. Wor
 - **Disconnect cleanup.** When a worker disconnects, the engine removes its functions and cancels their in-flight calls. The rest of the system continues to operate.
 - **Hot reload.** The engine watches its config file. When the file changes, it restarts only the workers that changed.
 - **Effects graph.** Each namespace has an internal graph of published worker functions, including HTTP-invoked functions. It combines declared effects with calls observed from an owning connection. A call to a worker in another namespace contributes unknown evidence, not local facts for the same ID. Disconnect removes routability but retains the last contribution for callers. Engine-hosted functions are exempt by origin, not by name. The graph does not authorize or block traffic.
+- **Restricted call context.** `fx.context.v1` lets a worker carry an engine-owned context across routed and local calls. Unrestricted calls keep the old wire shape. This transport does not enable worker tiers or change RBAC. See the [wire contract and compatibility notes](../sdk/fixtures/fx/README.md).
 
 ## Install
 

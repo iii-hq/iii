@@ -57,7 +57,43 @@ pub struct InvocationCtx {
 }
 
 /// The current invocation plus what the SDK tracks per task.
+#[derive(Debug, Clone)]
+pub(crate) struct FxBinding {
+    pub reference: crate::protocol::FxReference,
+    pub epoch: u64,
+    pub invocation: std::sync::Weak<()>,
+}
+
+pub(crate) fn continuation(client: &IIIClient) -> Result<Option<FxBinding>, Error> {
+    CURRENT
+        .try_with(|frame| {
+            let Some(frame) = frame else { return Ok(None) };
+            let Some(binding) = &frame.fx else {
+                return Ok(None);
+            };
+            if binding.invocation.strong_count() == 0
+                || !client.is_connected()
+                || binding.epoch != client.connection_epoch()
+                || !client
+                    .inner
+                    .engine_fx_context
+                    .load(std::sync::atomic::Ordering::Acquire)
+                || !frame
+                    .client
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(&owner.inner, &client.inner))
+            {
+                return Err(Error::Runtime(
+                    "restricted continuation requires its original connection".into(),
+                ));
+            }
+            Ok(Some(binding.clone()))
+        })
+        .unwrap_or(Ok(None))
+}
+
 pub(crate) struct Frame {
+    pub fx: Option<FxBinding>,
     /// `None` inside `scope(None, ..)`: no invocation, but the nesting stays.
     pub ctx: Option<InvocationCtx>,
     /// How many local calls are nested on this task's stack.
@@ -112,19 +148,20 @@ where
     F: Future,
 {
     let ctx = ctx.into();
-    let (client, streams) = if ctx.is_some() {
+    let (client, streams, fx) = if ctx.is_some() {
         CURRENT
             .try_with(|frame| {
                 frame
                     .as_ref()
-                    .map(|f| (f.client.clone(), f.streams.clone()))
+                    .map(|f| (f.client.clone(), f.streams.clone(), f.fx.clone()))
                     .unwrap_or_default()
             })
             .unwrap_or_default()
     } else {
-        (None, None)
+        (None, None, None)
     };
     let frame = Frame {
+        fx,
         ctx,
         local_depth: local_depth(),
         client,
@@ -261,6 +298,7 @@ mod tests {
     #[tokio::test]
     async fn scope_carries_the_local_nesting() {
         let frame = Arc::new(Frame {
+            fx: None,
             ctx: Some(ctx("a::b")),
             local_depth: 7,
             client: None,

@@ -402,8 +402,7 @@ def test_invokefunction_workers_register_json_features_in_the_payload(engine: Fa
     data = frame["data"]
     assert frame["action"] == {"type": "void"}
     assert "invocation_id" not in frame  # a void call
-    assert data["features"] == expected["data"]["features"]
-    assert data["features"] == ["observe.v1", "observe.v2", "observe.capture", "local-dispatch.v1", "large-messages.v1"]
+    assert data["features"] == [*expected["data"]["features"], "fx.context.v1"]
     assert "isolation" not in data  # unset: left out, never null
     assert (data["runtime"], data["name"], data["namespace"]) == ("python", "billing", "default")
     assert set(expected["data"]["telemetry"]) <= set(data["telemetry"])

@@ -1694,6 +1694,8 @@ type StreamInfo struct {
 
 // createPipe asks the engine for a pipe: its writer and reader refs.
 func (c *Client) createPipe(ctx context.Context) (StreamChannelRef, StreamChannelRef, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, c.invocationTimeout, ErrTimeout)
+	defer cancel()
 	// Straight to the engine: the pipe's refs are not a result to track.
 	res, err := c.invokeRemote(ctx, CallRequest{
 		FunctionID: FnCreateChannel,

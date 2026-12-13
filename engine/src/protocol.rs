@@ -251,6 +251,13 @@ pub enum Message {
         id: String,
     },
     InvokeFunction {
+        /// Opaque reference for a negotiated restricted delivery; never a policy from the SDK.
+        #[serde(
+            default,
+            deserialize_with = "crate::fx::context::FxReference::present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        fx_context: Option<crate::fx::context::FxReference>,
         /// Absent on a fire-and-forget (`void`) call. The engine always sends
         /// one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -532,12 +539,15 @@ pub const FEATURE_OBSERVE_CAPTURE: &str = "observe.capture";
 pub const FEATURE_LOCAL_DISPATCH_V1: &str = "local-dispatch.v1";
 /// What this engine advertises in [`Message::WorkerRegistered`], in this
 /// order.
-pub const ENGINE_FEATURES: [&str; 4] = [
+pub const ENGINE_FEATURES: [&str; 5] = [
     FEATURE_OBSERVE_V1,
     FEATURE_OBSERVE_V2,
     FEATURE_OBSERVE_CAPTURE,
     FEATURE_LOCAL_DISPATCH_V1,
+    FEATURE_FX_CONTEXT_V1,
 ];
+/// The peer can preserve an engine-owned delivery reference across local calls.
+pub const FEATURE_FX_CONTEXT_V1: &str = "fx.context.v1";
 /// Worker feature, declared on `engine::workers::register` and never
 /// advertised by the engine: the connection receives JSON messages up to
 /// 64 MiB, so the engine sends it messages of that size whatever `version` it
@@ -1465,12 +1475,15 @@ pub struct WorkerMetrics {
     pub runtime: String, // "node", "rust", "python", etc.
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub code: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stacktrace: Option<String>,
+    /// Caller-facing data, never an authorization input or telemetry attribute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Box<serde_json::Map<String, Value>>>,
 }
 
 impl ErrorBody {
@@ -1479,7 +1492,23 @@ impl ErrorBody {
             code: code.into(),
             message: message.into(),
             stacktrace: None,
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: serde_json::Map<String, Value>) -> Self {
+        self.details = Some(Box::new(details));
+        self
+    }
+}
+
+impl std::fmt::Debug for ErrorBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ErrorBody")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("stacktrace", &self.stacktrace)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1526,6 +1555,33 @@ pub fn invoke_frame(
     observe_depth: Option<u32>,
     activation: Option<&Activation>,
 ) -> Result<crate::invocation::encoded::EncodedJson, crate::invocation::encoded::EncodedJson> {
+    invoke_frame_with_fx(
+        invocation_id,
+        function_id,
+        data,
+        traceparent,
+        baggage,
+        metadata,
+        caller,
+        observe_depth,
+        activation,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn invoke_frame_with_fx(
+    invocation_id: Option<Uuid>,
+    function_id: &str,
+    data: crate::invocation::encoded::EncodedJson,
+    traceparent: Option<&str>,
+    baggage: Option<&str>,
+    metadata: Option<&Value>,
+    caller: Option<&Caller>,
+    observe_depth: Option<u32>,
+    activation: Option<&Activation>,
+    fx_context: Option<crate::fx::context::FxReference>,
+) -> Result<crate::invocation::encoded::EncodedJson, crate::invocation::encoded::EncodedJson> {
     /// Every field of `Message::InvokeFunction` but `data`, written as it
     /// writes them.
     #[derive(Serialize)]
@@ -1547,6 +1603,8 @@ pub fn invoke_frame(
         observe_depth: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         activation: Option<&'a Activation>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fx_context: Option<crate::fx::context::FxReference>,
     }
     let Ok(mut head) = serde_json::to_string(&Head {
         kind: "invokefunction",
@@ -1558,6 +1616,7 @@ pub fn invoke_frame(
         caller,
         observe_depth,
         activation,
+        fx_context,
     }) else {
         return Err(data);
     };
@@ -1799,6 +1858,7 @@ mod tests {
     #[test]
     fn serialize_invoke_function_without_action_omits_field() {
         let msg = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: None,
             function_id: "test.fn".to_string(),
             data: serde_json::json!({}),
@@ -1835,6 +1895,7 @@ mod tests {
     fn invoke_function_metadata_roundtrips_and_is_backward_compatible() {
         // Present: metadata survives a serialize → deserialize round-trip.
         let msg = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: None,
             function_id: "test.fn".to_string(),
             data: serde_json::json!({ "k": 1 }),
@@ -1882,6 +1943,7 @@ mod tests {
     #[test]
     fn invoke_function_serializes_namespace_when_set() {
         let msg = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: None,
             function_id: "state::get".into(),
             data: serde_json::json!({}),
@@ -2020,6 +2082,7 @@ mod tests {
     #[test]
     fn default_new_fields_put_no_new_keys_on_the_wire() {
         assert_no_new_keys(&Message::InvokeFunction {
+            fx_context: None,
             invocation_id: Some(uuid::Uuid::new_v4()),
             function_id: "orders::create".into(),
             data: json!({ "sku": "A-1" }),
@@ -2065,6 +2128,7 @@ mod tests {
     #[test]
     fn an_absent_invocation_id_stays_absent_and_a_present_one_is_sent() {
         let void = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: None,
             function_id: "audit::log".into(),
             data: json!({}),
@@ -2085,6 +2149,7 @@ mod tests {
             unreachable!()
         };
         let call = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: Some(id),
             function_id: "audit::log".into(),
             data,
@@ -2104,6 +2169,7 @@ mod tests {
     #[test]
     fn invoke_function_observe_fields_round_trip() {
         let msg = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: Some(uuid::Uuid::new_v4()),
             function_id: "alerts::payment-failed".into(),
             data: json!({}),
@@ -2607,14 +2673,15 @@ mod tests {
     }
 
     #[test]
-    fn engine_advertises_observe_v1_v2_capture_and_local_dispatch() {
+    fn engine_advertises_observe_capture_local_dispatch_and_fx_context() {
         assert_eq!(
             super::engine_features(),
             vec![
                 "observe.v1".to_string(),
                 "observe.v2".to_string(),
                 "observe.capture".to_string(),
-                "local-dispatch.v1".to_string()
+                "local-dispatch.v1".to_string(),
+                "fx.context.v1".to_string(),
             ]
         );
         assert_eq!(super::FEATURE_OBSERVE_CAPTURE, "observe.capture");
@@ -2687,6 +2754,7 @@ mod tests {
         let invocation_id = uuid::Uuid::new_v4();
         let metadata = json!({ "tenant": "t" });
         let message = Message::InvokeFunction {
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "audit::record".to_string(),
             data: data.clone(),
@@ -2741,6 +2809,45 @@ mod tests {
             serde_json::from_str::<Value>(&bare).unwrap(),
             json!({ "type": "invokefunction", "function_id": "f", "data": null })
         );
+    }
+
+    #[test]
+    fn fx_context_frames_agree_with_the_shared_wire_cases() {
+        use crate::invocation::encoded::EncodedJson;
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../sdk/fixtures/fx/invocation-context-cases.json"
+        ))
+        .unwrap();
+        for case in cases["deliveries"].as_array().unwrap() {
+            let wire = &case["frame"];
+            let message: Message = serde_json::from_value(wire.clone()).unwrap();
+            let Message::InvokeFunction {
+                invocation_id,
+                function_id,
+                data,
+                fx_context,
+                ..
+            } = &message
+            else {
+                unreachable!()
+            };
+            let encoded = super::invoke_frame_with_fx(
+                *invocation_id,
+                function_id,
+                EncodedJson::of(data),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                *fx_context,
+            )
+            .unwrap()
+            .into_text();
+            assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), *wire);
+            assert_eq!(serde_json::to_value(&message).unwrap(), *wire);
+        }
     }
 
     /// The exact text of an encoded `invokefunction` frame, the message a

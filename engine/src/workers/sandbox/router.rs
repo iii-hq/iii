@@ -56,6 +56,7 @@ fn sandbox_error(code: SandboxErrorCode, message: &str) -> ErrorBody {
         code: "invocation_failed".into(),
         message: error_payload(code, message, None, None).to_string(),
         stacktrace: None,
+        details: None,
     }
 }
 

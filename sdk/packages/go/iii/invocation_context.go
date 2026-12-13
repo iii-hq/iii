@@ -16,7 +16,16 @@ import (
 type invocationKey struct{}
 
 // invocation is the context value.
+type fxContinuation struct {
+	owner *Client
+	epoch uint64
+	ref   string
+}
+
+var errFXConnection = errors.New("iii: restricted invocation context requires its original negotiated connection")
+
 type invocation struct {
+	fx           *fxContinuation
 	functionID   string
 	invocationID string
 	caller       *Caller

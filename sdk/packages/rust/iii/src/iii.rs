@@ -122,6 +122,7 @@ mod json_size_tests {
 
     fn invocation(data: String) -> Message {
         Message::InvokeFunction {
+            fx_context: None,
             invocation_id: Some(Uuid::nil()),
             function_id: "size::echo".into(),
             data: Value::String(data),
@@ -1085,8 +1086,15 @@ impl Drop for SpareCapacityLease {
     }
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for PreparedEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedEnvelope")
+            .field("bytes", &self.payload.len())
+            .finish_non_exhaustive()
+    }
+}
 pub(crate) struct PreparedEnvelope {
+    restricted: Option<(u64, Option<Uuid>)>,
     pub(crate) payload: Utf8Bytes,
     registration_key: Option<String>,
     /// An observe message (`observe`, `unobserve`, `observerack`, reports,
@@ -1143,6 +1151,7 @@ impl PreparedEnvelope {
             payload.shrink_to_fit();
         }
         Self {
+            restricted: None,
             payload: payload.into(),
             registration_key,
             observe_family: false,
@@ -1316,6 +1325,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// An `invokefunction` received from the engine.
 struct InboundInvocation {
+    fx_context: Option<crate::protocol::FxReference>,
     invocation_id: Option<Uuid>,
     function_id: String,
     data: Value,
@@ -2015,6 +2025,7 @@ pub(crate) struct IIIInner {
     /// Incremented on every established connection; a function confirmed on
     /// an older one waits for its new `functionregistered`.
     pub(crate) connection_epoch: AtomicU64,
+    pub(crate) engine_fx_context: AtomicBool,
     /// This worker as a caller: `worker_id` from the engine, `worker_name`.
     identity: ArcSwap<Caller>,
     reporter: Reporter,
@@ -2123,6 +2134,7 @@ impl IIIClient {
             observe_support: Arc::default(),
             warned_unsupported: Mutex::new(HashSet::new()),
             connection_epoch: AtomicU64::new(0),
+            engine_fx_context: AtomicBool::new(false),
             identity: ArcSwap::from_pointee(identity),
             reporter: Reporter::default(),
             hook_timeout_ms: AtomicU64::new(crate::observable::HOOK_TIMEOUT.as_millis() as u64),
@@ -2212,6 +2224,7 @@ impl IIIClient {
     /// the one before get no more answers here, and the next engine takes
     /// new ones once its held frames went out.
     fn next_connection_epoch(&self) {
+        self.inner.engine_fx_context.store(false, Ordering::Release);
         self.inner.connection_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner.observers.lock_or_recover().next_connection();
     }
@@ -2914,9 +2927,22 @@ impl IIIClient {
                 }
             },
         };
-        // Received refs passed on as raw JSON are the callee's now: the
-        // handler guard leaves them alone.
-        crate::streams::mark_transferred(&req.payload);
+        // Validate before claiming a source or allocating its remote pipe.
+        let fx = match crate::context::continuation(self) {
+            Ok(fx) => fx,
+            Err(error) => {
+                crate::streams::release(&req.payload);
+                return Err(error);
+            }
+        };
+        if let Some(error) = self.fatal_error() {
+            crate::streams::release(&req.payload);
+            return Err(error);
+        }
+        if !self.is_connected() && crate::streams::contains_stream(&req.payload) {
+            crate::streams::release(&req.payload);
+            return Err(Error::NotConnected);
+        }
         // The call's timeout bounds its wait for the sinks it passes, too.
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(req.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
@@ -2958,7 +2984,7 @@ impl IIIClient {
             if let Some((handler, entry)) =
                 self.local_target(&req.function_id, namespace.as_deref())
             {
-                return self.invoke_local(handler, entry, req, metadata).await;
+                return self.invoke_local(handler, entry, req, metadata, fx).await;
             }
         }
 
@@ -3026,6 +3052,7 @@ impl IIIClient {
     /// Sends an invocation through the engine and waits for its result (or
     /// its queue receipt), or returns at once for a `void` one.
     pub(crate) async fn invoke_remote(&self, call: RemoteCall) -> Result<Value, Error> {
+        let fx_context = crate::context::continuation(self)?.map(|binding| binding.reference);
         let RemoteCall {
             function_id,
             payload,
@@ -3046,6 +3073,7 @@ impl IIIClient {
         // Void is fire-and-forget, no invocation_id, no response
         if matches!(action, Some(CallAction::Void)) {
             self.send_message(Message::InvokeFunction {
+                fx_context,
                 invocation_id: None,
                 function_id,
                 data: payload,
@@ -3077,6 +3105,7 @@ impl IIIClient {
         }
 
         if let Err(error) = self.send_message(Message::InvokeFunction {
+            fx_context,
             invocation_id: Some(invocation_id),
             function_id,
             data: payload,
@@ -3233,6 +3262,7 @@ impl IIIClient {
             }
         }
         Self::prepare_envelope(&Message::InvokeFunction {
+            fx_context: None,
             invocation_id: None,
             function_id: "engine::workers::register".to_string(),
             data: value,
@@ -3317,6 +3347,7 @@ impl IIIClient {
                     code: "payload_too_large".to_string(),
                     message: error_message.clone(),
                     stacktrace: None,
+                    details: None,
                 }),
                 traceparent: None,
                 baggage: None,
@@ -3332,6 +3363,7 @@ impl IIIClient {
             code: "payload_too_large".to_string(),
             message: error_message,
             stacktrace: None,
+            details: None,
         })
     }
 
@@ -3349,14 +3381,29 @@ impl IIIClient {
             },
             "a stream placeholder reached the wire"
         );
-        let envelope = match self.prepare_outbound(&message) {
+        let mut envelope = match self.prepare_outbound(&message) {
             Ok(envelope) => envelope,
             Err(error) => {
                 tracing::warn!(error = %error, "JSON envelope rejected locally");
                 return Err(error);
             }
         };
-        self.send_prepared(envelope)
+        if let Message::InvokeFunction {
+            fx_context: Some(_),
+            invocation_id,
+            ..
+        } = message
+        {
+            let epoch = crate::context::continuation(self)?
+                .ok_or(Error::NotConnected)?
+                .epoch;
+            envelope.restricted = Some((epoch, invocation_id));
+        }
+        self.send_prepared(envelope)?;
+        if let Message::InvokeFunction { data, .. } = &message {
+            crate::streams::mark_transferred(data);
+        }
+        Ok(())
     }
 
     pub(crate) fn send_prepared(&self, envelope: PreparedEnvelope) -> Result<(), Error> {
@@ -3862,6 +3909,14 @@ impl IIIClient {
     }
 
     async fn send_ws(&self, ws_tx: &mut WsTx, message: &PreparedEnvelope) -> Result<(), Error> {
+        if let Some((epoch, id)) = message.restricted {
+            if epoch != self.connection_epoch() {
+                if let Some(id) = id {
+                    self.inner.pending.lock_or_recover().remove(&id);
+                }
+                return Ok(());
+            }
+        }
         let timeout = self.inner.timings.lock_or_recover().idle_timeout;
         for frame in outbound_ws_frames(message) {
             self.send_ws_frame(ws_tx, frame, timeout).await?;
@@ -3884,7 +3939,7 @@ impl IIIClient {
     ) -> Result<(), Error> {
         match tokio::time::timeout(timeout, ws_tx.send(frame)).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(err.into()),
+            Ok(Err(_)) => Err(Error::NotConnected),
             Err(_) => {
                 tracing::warn!("websocket send timed out; treating link as dead");
                 Err(Error::Timeout)
@@ -3916,6 +3971,7 @@ impl IIIClient {
                 self.handle_invocation_result(invocation_id, result, error);
             }
             Message::InvokeFunction {
+                fx_context,
                 invocation_id,
                 function_id,
                 data,
@@ -3929,6 +3985,7 @@ impl IIIClient {
                 activation,
             } => {
                 self.handle_invoke_function(InboundInvocation {
+                    fx_context,
                     invocation_id,
                     function_id,
                     data,
@@ -3954,6 +4011,12 @@ impl IIIClient {
                 *self.inner.reattach_token.lock_or_recover() = reattach_token;
                 let v2 = features.iter().any(|f| f == FEATURE_OBSERVE_V2);
                 let observe = v2 || features.iter().any(|f| f == FEATURE_OBSERVE_V1);
+                self.inner.engine_fx_context.store(
+                    features
+                        .iter()
+                        .any(|f| f == crate::protocol::FEATURE_FX_CONTEXT_V1),
+                    Ordering::Release,
+                );
                 // stored before the replay `on_engine_features` starts
                 self.inner.engine_observe_capture.store(
                     features
@@ -4215,6 +4278,7 @@ impl IIIClient {
                     code: error.code,
                     message: error.message,
                     stacktrace: error.stacktrace,
+                    details: error.details.map(Box::new),
                 }),
                 None => Ok(result.unwrap_or(Value::Null)),
             };
@@ -4224,6 +4288,7 @@ impl IIIClient {
 
     fn handle_invoke_function(&self, inbound: InboundInvocation) {
         let InboundInvocation {
+            fx_context,
             invocation_id,
             function_id,
             data,
@@ -4239,6 +4304,15 @@ impl IIIClient {
         // An observer activation, or the target's call of a call through an
         // observer, is answered like any call: the answer frees the
         // observer's in-flight slot.
+        let lifetime = fx_context.as_ref().map(|_| Arc::new(()));
+        let fx =
+            fx_context
+                .zip(lifetime.as_ref())
+                .map(|(reference, owner)| crate::context::FxBinding {
+                    reference,
+                    epoch: self.connection_epoch(),
+                    invocation: Arc::downgrade(owner),
+                });
         let reply_to = invocation_id;
 
         // Preserve HTTP-only registrations without copying their descriptors.
@@ -4269,6 +4343,7 @@ impl IIIClient {
                     code,
                     message,
                     stacktrace: None,
+                    details: None,
                 };
                 let result = self.send_message(Message::InvocationResult {
                     invocation_id,
@@ -4325,6 +4400,7 @@ impl IIIClient {
                     handler,
                     entry,
                     ctx,
+                    fx,
                     local_depth: 0,
                     parent_cx,
                     payload: data,
@@ -4333,6 +4409,7 @@ impl IIIClient {
                 })
                 .await;
 
+            drop(lifetime);
             if let Some(invocation_id) = reply_to {
                 // Inject trace context from our span into the response.
                 // We briefly attach the otel context (no .await crossing)
@@ -4341,16 +4418,7 @@ impl IIIClient {
                     let _guard = answer.otel_cx.attach();
                     inject_trace_headers()
                 };
-                // Streams in the result: pipes replace them, and their pumps
-                // start now, while the caller reads.
-                let mut result = answer.result;
-                if let Ok(value) = &mut result {
-                    match crate::streams::prepare(&iii, value).await {
-                        Ok(pumps) => drop(pumps),
-                        Err(error) => result = Err(crate::dispatch::error_body(error, None)),
-                    }
-                }
-                let (result, error) = match result {
+                let (result, error) = match answer.result {
                     Ok(value) => (Some(value), None),
                     Err(body) => (None, Some(body)),
                 };
@@ -4590,6 +4658,7 @@ impl IIIClient {
                     "Serialized JSON envelope is {size} bytes; limit is {MAX_JSON_MESSAGE_BYTES} bytes. Use streams for larger payloads: https://iii.dev/docs/creating-workers/streaming#payload-size"
                 ),
                 stacktrace: None,
+                details: None,
             });
         }
         Ok(
@@ -6028,6 +6097,7 @@ mod tests {
 
     fn make_invoke(function_id: &str) -> Message {
         Message::InvokeFunction {
+            fx_context: None,
             invocation_id: None,
             function_id: function_id.to_string(),
             data: json!({}),

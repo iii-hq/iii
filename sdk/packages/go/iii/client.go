@@ -893,6 +893,20 @@ const maxLocalDepth = 64
 // still counted and delivered. A handler that can block for long should honor its ctx
 // (cancelled on Close), or opt out with [RegisterFunctionOptions].LocalDispatch.
 func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, error) {
+	deadline := time.Now().Add(c.callTimeout(req.Timeout))
+	if inv := invocationFrom(ctx); inv != nil && inv.fx != nil {
+		c.mu.Lock()
+		valid := inv.fx.owner == c && inv.fx.epoch == c.epoch && c.registeredOnConnection && c.engineFeatures[featureFXContext]
+		c.mu.Unlock()
+		if !valid {
+			release(req.payload())
+			return nil, errFXConnection
+		}
+		if err := ctx.Err(); err != nil {
+			release(req.payload())
+			return nil, err
+		}
+	}
 	// JSON null metadata is no metadata, local or routed (decision 54).
 	req.Metadata = presentMetadata(req.Metadata)
 	// Streams: refused in an enqueued call, sent once, never in metadata. Checked the
@@ -907,8 +921,6 @@ func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, er
 	// Received refs the payload passes on as raw JSON are the callee's now: their guards
 	// leave them alone. Only a call that passed every check gets them.
 	markTransferred(req.payload())
-	// The call's timeout bounds its wait for the sinks it passes, too.
-	deadline := time.Now().Add(c.callTimeout(req.Timeout))
 	if req.Observer != nil {
 		return c.callThroughObserver(ctx, req, deadline)
 	}
@@ -927,7 +939,7 @@ func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, er
 // takes its place, and the call returns once every sink it passed got its stream, by
 // deadline. A void call does not wait: its pumps run on their own. The refs in the
 // result are tracked, so a stream unmarshalled from it is bound to c.
-func (c *Client) callRemote(ctx context.Context, req CallRequest, namespace string, activation *Activation, deadline time.Time) (json.RawMessage, error) {
+func (c *Client) callRemote(ctx context.Context, req CallRequest, namespace string, activation *Activation, settleDeadline time.Time) (json.RawMessage, error) {
 	detach := req.Action != nil && req.Action.Type == "void"
 	payload, started, err := c.prepareStreams(ctx, req.payload())
 	if err != nil {
@@ -936,8 +948,11 @@ func (c *Client) callRemote(ctx context.Context, req CallRequest, namespace stri
 	if started != nil {
 		req.Payload, req.Data = payload, nil
 	}
-	res, err := c.invokeRemote(ctx, req, namespace, activation)
-	if res, err = started.settle(ctx, res, err, detach, deadline); err != nil {
+	// Enqueue and result wait share a budget that starts after stream preparation.
+	sendCtx, cancel := context.WithTimeoutCause(ctx, c.callTimeout(req.Timeout), ErrTimeout)
+	defer cancel()
+	res, err := c.invokeRemote(sendCtx, req, namespace, activation)
+	if res, err = started.settle(ctx, res, err, detach, settleDeadline); err != nil {
 		return nil, err
 	}
 	c.trackResult(res)
@@ -1013,9 +1028,14 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 	}
 	if activation != nil {
 		epoch := c.currentEpoch()
-		send = func(frame []byte) bool { return c.sendOnEpoch(epoch, frame) }
+		send = func(frame []byte) bool { return c.sendOnEpochContext(ctx, epoch, frame) }
 	}
 
+	var fx *string
+	if inv := invocationFrom(ctx); inv != nil && inv.fx != nil {
+		fx = &inv.fx.ref
+		send = func(frame []byte) bool { return inv.fx.owner == c && c.sendOnEpochContext(ctx, inv.fx.epoch, frame) }
+	}
 	// Void: fire-and-forget, no invocation_id, no pending entry, return immediately.
 	if req.Action != nil && req.Action.Type == "void" {
 		frame, err := prepareJSON(&InvokeFunctionMessage{
@@ -1029,11 +1049,15 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 			Caller:       caller,
 			ObserveDepth: depth,
 			Activation:   activation,
+			FXContext:    fx,
 		})
 		if err != nil {
 			return nil, err
 		}
 		if !send(frame) {
+			if err := remoteContextError(ctx); err != nil {
+				return nil, err
+			}
 			return nil, ErrNotConnected
 		}
 		return nil, nil
@@ -1065,6 +1089,7 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 		Caller:       caller,
 		ObserveDepth: depth,
 		Activation:   activation,
+		FXContext:    fx,
 	})
 	if err != nil {
 		c.clearPending(id)
@@ -1072,25 +1097,30 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 	}
 	if !send(frame) {
 		c.clearPending(id)
+		if err := remoteContextError(ctx); err != nil {
+			return nil, err
+		}
 		return nil, ErrNotConnected
 	}
-
-	timer := time.NewTimer(c.callTimeout(req.Timeout))
-	defer timer.Stop()
 
 	select {
 	case outcome := <-resultCh:
 		return outcome.result, outcome.err
-	case <-timer.C:
-		c.clearPending(id)
-		return nil, ErrTimeout
 	case <-ctx.Done():
 		c.clearPending(id)
-		return nil, ctx.Err()
+		return nil, remoteContextError(ctx)
 	case <-c.shutdown:
 		c.clearPending(id)
 		return nil, ErrNotConnected
 	}
+}
+
+// Preserve the caller's context error, distinguishing the SDK's own timeout.
+func remoteContextError(ctx context.Context) error {
+	if ctx.Err() == context.DeadlineExceeded && context.Cause(ctx) == ErrTimeout {
+		return ErrTimeout
+	}
+	return ctx.Err()
 }
 
 func (c *Client) clearPending(id uuid.UUID) {
@@ -1820,10 +1850,15 @@ func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunc
 	c.mu.Lock()
 	fn, ok := c.functions[msg.FunctionID]
 	runsHooks := msg.InvocationID != nil && c.epoch == epoch && c.registeredOnConnection && c.engineFeatures[FeatureObserveV2]
+	fxNegotiated := c.epoch == epoch && c.registeredOnConnection && c.engineFeatures[featureFXContext]
 	c.mu.Unlock()
 
 	tc := traceContext{traceparent: msg.Traceparent, baggage: msg.Baggage}
 
+	if msg.FXContext != nil && !fxNegotiated {
+		c.replyInvocation(epoch, msg, nil, &ErrorBody{Code: "invalid_fx_context", Message: errFXConnection.Error()}, tc, routedAnswer{})
+		return
+	}
 	if !ok {
 		c.replyInvocation(epoch, msg, nil, &ErrorBody{
 			Code:    "function_not_found",
@@ -1854,6 +1889,9 @@ func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunc
 		metadata:     metadata,
 		trace:        tc,
 		client:       c,
+	}
+	if msg.FXContext != nil {
+		inv.fx = &fxContinuation{owner: c, epoch: epoch, ref: *msg.FXContext}
 	}
 	if msg.InvocationID != nil {
 		inv.invocationID = msg.InvocationID.String()
@@ -1968,7 +2006,7 @@ func callHandler(ctx context.Context, h Handler, data json.RawMessage) (result a
 func errorBodyFromHandlerError(err error) *ErrorBody {
 	var ie *InvocationError
 	if errors.As(err, &ie) {
-		body := &ErrorBody{Code: ie.Code, Message: ie.Message}
+		body := &ErrorBody{Code: ie.Code, Message: ie.Message, Details: ie.Details}
 		if ie.Stacktrace != "" {
 			s := ie.Stacktrace
 			body.Stacktrace = &s

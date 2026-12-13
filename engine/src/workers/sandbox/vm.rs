@@ -89,6 +89,7 @@ fn failure(code: &str, message: impl Into<String>) -> ErrorBody {
         code: code.to_string(),
         message: message.into(),
         stacktrace: None,
+        details: None,
     }
 }
 

@@ -27,6 +27,7 @@ async fn null_absent_and_oversized_results_preserve_wire_semantics() {
                     code: "expected_error".into(),
                     message: "No result".into(),
                     stacktrace: None,
+                    details: None,
                 }),
                 "oversized" => Ok(Value::String("x".repeat(JSON_MESSAGE_LIMIT_BYTES + 1))),
                 _ => unreachable!(),

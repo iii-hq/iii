@@ -32,6 +32,7 @@ tokio::task_local! {
 /// `caller`.
 pub struct InvocationCtx {
     origin: CallerOrigin,
+    fx_delivery: Option<crate::fx::context::FxDelivery>,
     resolved: OnceLock<Option<Caller>>,
     /// Observe hops above the invocation: 0 for a call no observer caused.
     pub observe_depth: u32,
@@ -67,6 +68,17 @@ impl InvocationCtx {
     /// guard.
     pub fn engine_internal_at(observe_depth: u32) -> Self {
         Self::with_origin(CallerOrigin::None, observe_depth, None)
+    }
+
+    /// Internal forwarding keeps depth and restrictions, not the parent's delivery lease.
+    pub(crate) fn internal_forward(namespace: &str) -> Self {
+        CURRENT
+            .try_with(|parent| {
+                let mut child = Self::engine_internal_at(parent.observe_depth);
+                child.fx_delivery = parent.fx_delivery().map(|fx| fx.for_destination(namespace));
+                child
+            })
+            .unwrap_or_else(|_| Self::engine_internal())
     }
 
     /// A call of an engine-hosted source: the engine is the caller
@@ -145,15 +157,33 @@ impl InvocationCtx {
         Self {
             origin,
             resolved: OnceLock::new(),
+            fx_delivery: None,
             observe_depth,
             activation,
         }
     }
 
+    pub(crate) fn with_fx_path(
+        mut self,
+        path: crate::fx::context::FxPath,
+        resolved_namespace: &str,
+    ) -> Self {
+        self.fx_delivery = Some(crate::fx::context::FxDelivery::new(
+            path,
+            resolved_namespace,
+        ));
+        self
+    }
+
+    pub(crate) fn fx_delivery(&self) -> Option<&crate::fx::context::FxDelivery> {
+        self.fx_delivery.as_ref()
+    }
+
     /// Engine orchestration at depth 0, outside any activation: nothing to
     /// carry.
     pub fn is_blank(&self) -> bool {
-        matches!(self.origin, CallerOrigin::None)
+        self.fx_delivery.is_none()
+            && matches!(self.origin, CallerOrigin::None)
             && self.observe_depth == 0
             && self.activation.is_none()
     }

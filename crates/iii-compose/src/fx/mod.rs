@@ -569,6 +569,7 @@ async fn handle(daemon: Arc<Daemon>, mut request: CheckRequest) -> Result<Value,
                 code: "OPERATION_ID_ALREADY_EXISTS".into(),
                 message: format!("compose operation '{id}' already exists"),
                 stacktrace: None,
+                details: None,
             })?,
         None => daemon.operations.create(1).await,
     };

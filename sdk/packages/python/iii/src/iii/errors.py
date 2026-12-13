@@ -24,12 +24,14 @@ class InvocationError(Exception):
         function_id: str | None = None,
         stacktrace: str | None = None,
         invocation_id: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
         self.function_id = function_id
         self.stacktrace = stacktrace
+        self.details = details
         self.invocation_id = invocation_id
 
 
@@ -156,6 +158,7 @@ def _wrap_wire_error(
             message=message,
             function_id=function_id,
             stacktrace=stacktrace,
+            details=error["details"] if isinstance(error.get("details"), dict) else None,
             invocation_id=invocation_id,
         )
 

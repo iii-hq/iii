@@ -30,6 +30,7 @@ fn build_messages() -> Vec<(&'static str, Message)> {
         (
             "InvokeFunction",
             Message::InvokeFunction {
+                fx_context: None,
                 invocation_id: Some(invocation_id),
                 function_id: "bench.echo".to_string(),
                 data: common::benchmark_payload(),
@@ -70,6 +71,7 @@ fn build_messages() -> Vec<(&'static str, Message)> {
                     code: "timeout".to_string(),
                     message: "Function execution timed out after 30s".to_string(),
                     stacktrace: None,
+                    details: None,
                 }),
                 traceparent: None,
                 baggage: None,

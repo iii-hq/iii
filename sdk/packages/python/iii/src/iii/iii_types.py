@@ -48,6 +48,7 @@ FEATURE_LOCAL_DISPATCH_V1 = "local-dispatch.v1"
 #: Declared by the SDK only: it receives JSON messages up to 64 MiB, so the engine sends it
 #: messages of that size whatever version it reports.
 FEATURE_LARGE_MESSAGES_V1 = "large-messages.v1"
+FEATURE_FX_CONTEXT_V1 = "fx.context.v1"
 #: What this SDK declares in the ``engine::workers::register`` payload.
 SDK_FEATURES: tuple[str, ...] = (
     FEATURE_OBSERVE_V1,
@@ -55,6 +56,7 @@ SDK_FEATURES: tuple[str, ...] = (
     FEATURE_OBSERVE_CAPTURE,
     FEATURE_LOCAL_DISPATCH_V1,
     FEATURE_LARGE_MESSAGES_V1,
+    FEATURE_FX_CONTEXT_V1,
 )
 
 #: What an absent ``capture`` means (decision 62): ``input``, ``output`` and ``caller``
@@ -176,11 +178,12 @@ class RegisterFunctionInput(BaseModel):
 
 
 class ErrorBody(_WireModel):
-    """``{code, message, stacktrace?}``: an error or a state reason."""
+    """``{code, message, stacktrace?, details?}``: an error or a state reason."""
 
     code: str = ""
     message: str = ""
     stacktrace: str | None = None
+    details: dict[str, Any] | None = None
 
     @field_validator("code", "message", mode="before")
     @classmethod
@@ -616,6 +619,7 @@ class InvokeFunctionMessage(BaseModel):
 
     function_id: str = Field()
     data: Any
+    fx_context: str | None = Field(default=None, repr=False)
     metadata: Any | None = Field(default=None)
     invocation_id: str | None = Field(default=None)
     traceparent: str | None = Field(default=None)

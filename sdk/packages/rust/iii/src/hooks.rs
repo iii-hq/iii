@@ -243,6 +243,8 @@ pub struct Call {
     pub output: Option<Value>,
     /// What the handler failed with.
     pub error: Option<ObservedError>,
+    /// The original handler error, for a deliver hook that forwards its result.
+    pub handler_error: Option<crate::protocol::ErrorBody>,
     /// Who made the call; `None` for a call made outside any handler of a
     /// worker, or from an engine older than 0.25.
     pub caller: Option<Caller>,
@@ -260,6 +262,7 @@ impl Default for Call {
             input: Value::Null,
             output: None,
             error: None,
+            handler_error: None,
             caller: None,
             metadata: None,
         }

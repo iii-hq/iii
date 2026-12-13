@@ -5,11 +5,240 @@
 // See LICENSE and PATENTS files for details.
 
 mod dispatch_timing;
+mod restricted_context;
+mod sdk_interop;
 
 use super::*;
 use crate::{fx::graph::FunctionView, protocol::Caller};
 use iii_fx_policy::{EarnedGrade, FunctionId, Level};
 use serde_json::Value;
+
+mod executor_depth {
+    use super::*;
+    use uuid::Uuid;
+
+    async fn reply(engine: &Engine, worker: &WorkerConnection, id: Uuid) {
+        let msg = serde_json::from_value(json!({"type":"invocationresult", "invocation_id":id, "function_id":"probe::run", "result":true})).unwrap();
+        engine.router_msg(worker, &msg).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restricted_depth_outlives_its_caller_but_not_its_handler() {
+        ensure_default_meter();
+        let engine = Engine::new();
+        let (caller, _) = connect(&engine, "ns").await;
+        let (host, mut rx) = connect(&engine, "ns").await;
+        host.features
+            .set(&[crate::protocol::FEATURE_FX_CONTEXT_V1.into()]);
+        register(&engine, &host, "probe::run", None).await;
+        let request = Uuid::new_v4();
+        let start = |depth| {
+            let scope = serde_json::from_value(json!({"origin":{"worker":"source"},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"}}]})).unwrap();
+            let path = crate::fx::context::FxPath::try_from(vec![scope]).unwrap();
+            Box::pin(engine.remember_invocation(
+                &caller,
+                Some(request),
+                "probe::run",
+                Some("ns"),
+                Value::Null,
+                None,
+                None,
+                None,
+                None,
+                Some(depth),
+                Some(path),
+            ))
+        };
+        let mut old = start(7);
+        assert!(futures::poll!(&mut old).is_pending());
+        let Message::InvokeFunction {
+            invocation_id: Some(a),
+            fx_context: Some(first),
+            ..
+        } = next_protocol_frame(&mut rx).await
+        else {
+            panic!("expected first delivery")
+        };
+        drop(old);
+        assert!(host.fx_bindings.resolve(Some(first), "ns").is_err());
+        assert_eq!(host.inflight_depth(), Some(7));
+        let mut new = start(3);
+        assert!(futures::poll!(&mut new).is_pending());
+        let Message::InvokeFunction {
+            invocation_id: Some(b),
+            fx_context: Some(second),
+            ..
+        } = next_protocol_frame(&mut rx).await
+        else {
+            panic!("expected replacement delivery")
+        };
+        assert_ne!(a, b);
+        reply(&engine, &host, a).await;
+        assert_eq!(host.inflight_depth(), Some(3));
+        assert!(host.fx_bindings.resolve(Some(second), "ns").is_ok());
+        engine.cleanup_worker(&caller).await;
+        assert!(new.await.unwrap().is_err());
+        assert!(host.fx_bindings.resolve(Some(second), "ns").is_err());
+        assert_eq!(host.inflight_depth(), Some(3));
+        engine.cleanup_worker(&host).await;
+        assert_eq!(host.inflight_depth(), None);
+        assert!(host.executions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn old_executor_reply_preserves_its_new_caller_role() {
+        ensure_default_meter();
+        let engine = Engine::new();
+        let (caller, _) = connect(&engine, "ns").await;
+        let (old_host, mut old_rx) = connect(&engine, "ns").await;
+        let (new_host, mut new_rx) = connect(&engine, "ns").await;
+        let id = Uuid::new_v4();
+        register(&engine, &old_host, "probe::run", None).await;
+        let mut old = Box::pin(engine.remember_invocation(
+            &caller,
+            Some(id),
+            "probe::run",
+            Some("ns"),
+            Value::Null,
+            None,
+            None,
+            None,
+            None,
+            Some(9),
+            None,
+        ));
+        assert!(futures::poll!(&mut old).is_pending());
+        assert!(
+            matches!(next_protocol_frame(&mut old_rx).await, Message::InvokeFunction { invocation_id: Some(i), .. } if i == id)
+        );
+        drop(old);
+        register(&engine, &new_host, "probe::other", None).await;
+        let mut new = Box::pin(engine.remember_invocation(
+            &old_host,
+            Some(id),
+            "probe::other",
+            Some("ns"),
+            Value::Null,
+            None,
+            None,
+            None,
+            None,
+            Some(4),
+            None,
+        ));
+        assert!(futures::poll!(&mut new).is_pending());
+        assert!(
+            matches!(next_protocol_frame(&mut new_rx).await, Message::InvokeFunction { invocation_id: Some(i), .. } if i == id)
+        );
+        reply(&engine, &old_host, id).await;
+        assert!(engine.invocations.is_pending(&id, "probe::other"));
+        assert!(old_host.invocations.read().await.contains(&id));
+        assert!(old_host.executions.read().await.is_empty());
+        assert_eq!(old_host.inflight_depth(), None);
+        assert_eq!(new_host.inflight_depth(), Some(4));
+        engine.cleanup_worker(&old_host).await;
+        assert!(new.await.unwrap().is_err());
+        reply(&engine, &new_host, id).await;
+        assert_eq!(new_host.inflight_depth(), None);
+        assert!(new_host.executions.read().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn overlapping_deliveries_keep_distinct_parent_ids() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let ns = "correlation";
+    let (client, mut client_rx) = connect(&engine, ns).await;
+    let (host, mut host_rx) = connect(&engine, ns).await;
+    let (leaf, mut leaf_rx) = connect(&engine, ns).await;
+    leaf.features.set(&["observe.v1".into()]);
+    register(&engine, &host, "probe::parent", None).await;
+    register(&engine, &leaf, "probe::child", None).await;
+    // An observe.v1 host is acknowledged before its first invocation is delivered.
+    let ack = next_protocol_frame(&mut leaf_rx).await;
+    assert!(
+        matches!(&ack, Message::FunctionRegistered { id, namespace, .. } if id == "probe::child" && namespace == ns),
+        "unexpected registration frame: {ack:?}"
+    );
+    let mut scopes = Vec::new();
+    for detached in [false, true] {
+        let mut msg = call("probe::parent", Some(ns), None);
+        let Message::InvokeFunction {
+            invocation_id: Some(request),
+            action,
+            ..
+        } = &mut msg
+        else {
+            unreachable!()
+        };
+        let request = *request;
+        if detached {
+            *action = Some(crate::protocol::CallAction::Void);
+        }
+        engine.router_msg(&client, &msg).await.unwrap();
+        let Message::InvokeFunction {
+            invocation_id: Some(parent),
+            ..
+        } = next_protocol_frame(&mut host_rx).await
+        else {
+            panic!("expected parent delivery")
+        };
+        assert_eq!(request == parent, !detached);
+        assert!(host.invocations.read().await.contains(&parent));
+        let mut child = call("probe::child", Some(ns), Some(("probe::parent", &host)));
+        let Message::InvokeFunction {
+            caller: Some(caller),
+            invocation_id: Some(child_id),
+            ..
+        } = &mut child
+        else {
+            unreachable!()
+        };
+        let child_id = *child_id;
+        caller.invocation_id = Some(parent.to_string()); // What an SDK in this handler asserts.
+        engine.router_msg(&host, &child).await.unwrap();
+        let Message::InvokeFunction {
+            invocation_id: Some(delivery),
+            caller: Some(caller),
+            ..
+        } = next_protocol_frame(&mut leaf_rx).await
+        else {
+            panic!("expected child delivery with caller")
+        };
+        assert_eq!(delivery, child_id);
+        assert_ne!(delivery, parent);
+        assert_eq!(caller.invocation_id, Some(parent.to_string()));
+        assert_eq!(caller.worker_id, Some(host.id.to_string()));
+        scopes.push((parent, delivery, detached));
+    }
+    assert_ne!(scopes[0].0, scopes[1].0);
+    for (parent, child, detached) in scopes.into_iter().rev() {
+        for (worker, id, name) in [
+            (&leaf, child, "probe::child"),
+            (&host, parent, "probe::parent"),
+        ] {
+            let reply = serde_json::from_value(json!({"type":"invocationresult", "invocation_id":id, "function_id":name, "result":id})).unwrap();
+            engine.router_msg(worker, &reply).await.unwrap();
+            assert!(!engine.invocations.is_pending(&id, name));
+            assert!(!worker.invocations.read().await.contains(&id));
+            if name == "probe::child" || !detached {
+                let rx = if name == "probe::child" {
+                    &mut host_rx
+                } else {
+                    &mut client_rx
+                };
+                assert!(
+                    matches!(next_protocol_frame(rx).await, Message::InvocationResult { invocation_id, result: Some(value), error: None, .. } if invocation_id == id && value == json!(id))
+                );
+            }
+        }
+    }
+    assert!(matches!(
+        client_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
 
 async fn connect(engine: &Engine, ns: &str) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
     let (tx, rx) = mpsc::channel(32);
@@ -46,6 +275,7 @@ fn call(
     caller: Option<(&str, &WorkerConnection)>,
 ) -> Message {
     Message::InvokeFunction {
+        fx_context: None,
         invocation_id: Some(uuid::Uuid::new_v4()),
         function_id: target.into(),
         data: json!({}),

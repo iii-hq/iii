@@ -1,6 +1,7 @@
 package iii
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -46,6 +47,8 @@ type InvocationError struct {
 	FunctionID string
 	// Stacktrace is the remote stack trace, when the engine provides one.
 	Stacktrace string
+	// Details is the remote JSON object. Nil means absent; an empty map means {}.
+	Details *map[string]json.RawMessage
 	// cause is the local error behind it (a sink's own error), for Unwrap.
 	cause error
 }
@@ -149,6 +152,7 @@ func newInvocationError(body *ErrorBody, functionID string) *InvocationError {
 		Code:       body.Code,
 		Message:    body.Message,
 		FunctionID: functionID,
+		Details:    body.Details,
 	}
 	if body.Stacktrace != nil {
 		e.Stacktrace = *body.Stacktrace
