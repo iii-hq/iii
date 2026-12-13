@@ -1,0 +1,436 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+use std::{collections::BTreeMap, fs, path::Path};
+
+use super::*;
+
+struct Project(tempfile::TempDir);
+
+impl Project {
+    fn new(compose: &str) -> Self {
+        let project = Self(tempfile::tempdir().unwrap());
+        project.write("worker-compose.yaml", compose.as_bytes());
+        project
+    }
+
+    fn write(&self, path: &str, content: &[u8]) {
+        let path = self.0.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn interface(&self, worker: &str, functions: Value) {
+        self.interface_with(worker, json!({"functions": functions}));
+    }
+
+    fn interface_with(&self, worker: &str, contents: Value) {
+        self.write(
+            &format!("{worker}/interface.json"),
+            contents.to_string().as_bytes(),
+        );
+    }
+
+    fn inspect(&self, container: Option<&str>) -> Value {
+        let request = TiersRequest {
+            file: Some("worker-compose.yaml".into()),
+            container: container.map(str::to_owned),
+        };
+        let place = Place {
+            compose: None,
+            working: self.0.path().to_owned(),
+        };
+        serde_json::to_value(inspect(&request, &place).unwrap()).unwrap()
+    }
+}
+
+const PROJECT: &str = "\
+containers:
+  orders: {worker: path://./orders}
+  support: {worker: path://./support, fx: {tiers: [read-only]}}
+";
+
+fn function(id: &str, grade: &str, effects: Value) -> Value {
+    json!({"id": id, "grade": grade, "effects": effects})
+}
+
+fn call(target: &str) -> Value {
+    json!({"kind": "call", "function": target})
+}
+
+fn effect(kind: &str, name: &str) -> Value {
+    json!({"kind": kind, "name": name})
+}
+
+#[test]
+fn previews_known_calls_with_live_refusal_fields_and_valid_schemas() {
+    let project = Project::new(PROJECT);
+    project.interface(
+        "support",
+        json!([function(
+            "help::handle",
+            "declared",
+            json!([
+                call("orders::get"),
+                call("orders::create"),
+                call("orders::get")
+            ])
+        )]),
+    );
+    project.interface(
+        "orders",
+        json!([
+            function(
+                "orders::get",
+                "declared",
+                json!([effect("read", "orders:Table")])
+            ),
+            function(
+                "orders::create",
+                "confirmed",
+                json!([effect("write", "orders:Table")])
+            )
+        ]),
+    );
+    let result = project.inspect(Some("support"));
+    let worker = &result["workers"][0];
+    assert_eq!(worker["ceiling"], "confirmed");
+    assert_eq!(
+        worker["tiers"],
+        json!([{"name":"read-only", "grade":"declared", "effects":{"read":"all", "connects":"all"}}])
+    );
+    assert_eq!(worker["sources"][0]["source"], "help::handle");
+    let calls = worker["sources"][0]["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1],
+        json!({"function_id":"orders::get", "status":"allowed"})
+    );
+    let refused = &calls[0];
+    assert_eq!(refused["status"], "denied");
+    let error = &refused["error"];
+    let details = &error["details"];
+    assert_eq!(error["code"], "FX_DENIED");
+    assert_eq!(error["message"], details["missing_text"]);
+    assert_eq!(details["function_id"], "orders::create");
+    assert_eq!(details["tier"], "read-only");
+    assert_eq!(details["tier_from"], json!({"worker":"support"}));
+    assert_eq!(details["path"], json!(["orders::create"]));
+    assert_eq!(
+        details["missing"],
+        json!([{"kind":"write", "name":"orders:Table"}])
+    );
+    assert_eq!(details["grade_required"], "declared");
+    assert_eq!(details["grade_found"], "confirmed");
+    assert!(details["change"].is_string());
+    assert!(details.get("graph_version").is_none());
+    assert_eq!(result["warnings"], json!([]));
+
+    let schema = schema_for_value::<TiersResult>().unwrap();
+    jsonschema::validator_for(&schema)
+        .unwrap()
+        .validate(&result)
+        .unwrap();
+    let schema = schema_for_value::<TiersRequest>().unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(validator.is_valid(&json!({})));
+    assert!(validator.is_valid(&json!({"file":"some.yaml", "container":"support"})));
+    assert!(!validator.is_valid(&json!({"container":42})));
+    assert!(!validator.is_valid(&json!({"worker":"support"})));
+}
+
+#[test]
+fn checks_the_target_entry_through_a_cycle_without_reporting_copied_callsites() {
+    let project = Project::new(PROJECT);
+    project.interface("support", json!([function("help::handle", "declared", json!([
+        call("orders::get"), {"kind":"call", "function":"orders::leaf", "from":{"function":"orders::get", "grade":"declared"}}
+    ]))]));
+    project.interface(
+        "orders",
+        json!([
+            function("orders::get", "declared", json!([call("orders::leaf")])),
+            function(
+                "orders::leaf",
+                "declared",
+                json!([call("orders::get"), effect("read", "orders:Table")])
+            )
+        ]),
+    );
+    let result = project.inspect(Some("support"));
+    assert_eq!(
+        result["workers"][0]["sources"][0]["calls"],
+        json!([{"function_id":"orders::get", "status":"allowed"}])
+    );
+    project.interface(
+        "orders",
+        json!([
+            function("orders::get", "declared", json!([call("orders::leaf")])),
+            function(
+                "orders::leaf",
+                "declared",
+                json!([call("orders::get"), effect("write", "orders:Table")])
+            )
+        ]),
+    );
+    let result = project.inspect(Some("support"));
+    let decision = &result["workers"][0]["sources"][0]["calls"][0];
+    assert_eq!(decision["function_id"], "orders::get");
+    assert_eq!(decision["status"], "denied");
+    assert_eq!(
+        decision["error"]["details"]["missing"],
+        json!([{"kind":"write", "name":"orders:Table"}])
+    );
+}
+
+#[test]
+fn explicit_unknown_grants_do_not_allow_missing_ambiguous_or_invalid_definitions() {
+    let project = Project::new(
+        "\
+fx: {tiers: {escape: {grade: declared, effects: {connects: all}, unknown: all}}}
+containers:
+  support: {worker: path://./support, fx: {tiers: [escape]}}
+  one: {worker: path://./one}
+  two: {worker: path://./two}
+  missing: {worker: path://./missing}
+",
+    );
+    project.interface(
+        "support",
+        json!([function(
+            "help::handle",
+            "declared",
+            json!([
+                call("engine::not-a-known-hosted-route"),
+                call("local::ambiguous"),
+                call("local::indirect"),
+                call("local::known"),
+                call("local::malformed"),
+                call("local::bad-grade"),
+                call("local::bad-effects")
+            ])
+        )]),
+    );
+    project.interface(
+        "one",
+        json!([
+            function("local::ambiguous", "declared", json!([])),
+            function("local::indirect", "declared", json!([call("local::ambiguous")])),
+            {"id":"local::known", "grade":"unknown"},
+            function("local::malformed", "unknown", json!([{"kind":"unsupported"}])),
+            function("local::bad-grade", "enforced", json!([])),
+            {"id":"local::bad-effects", "grade":"declared"}
+        ]),
+    );
+    project.interface(
+        "two",
+        json!([function("local::ambiguous", "declared", json!([]))]),
+    );
+    let result = project.inspect(Some("support"));
+    let calls = result["workers"][0]["sources"][0]["calls"]
+        .as_array()
+        .unwrap();
+    for decision in calls {
+        let expected = if decision["function_id"] == "local::known" {
+            "allowed"
+        } else {
+            "unknown"
+        };
+        assert_eq!(decision["status"], expected, "{decision}");
+        if expected == "unknown" {
+            assert!(decision["reason"].is_string());
+            assert!(decision.get("error").is_none());
+        }
+    }
+    assert!(
+        result["warnings"]
+            .to_string()
+            .contains("container 'missing'")
+    );
+    assert!(
+        result["warnings"]
+            .to_string()
+            .contains("duplicate definitions by one, two")
+    );
+    jsonschema::validator_for(&schema_for_value::<TiersResult>().unwrap())
+        .unwrap()
+        .validate(&result)
+        .unwrap();
+}
+
+#[test]
+fn preserves_tier_assignment_and_uses_per_effect_minimum_without_writing() {
+    let project = Project::new(
+        "\
+fx:
+  tiers:
+    writers: {grade: declared, effects: {write: ['orders:Table']}}
+    higher: {grade: confirmed, effects: {read: ['orders:Other']}}
+containers:
+  support: {worker: path://./support, fx: {tiers: [enforced, writers, higher, read-only]}}
+  orders: {worker: path://./orders}
+",
+    );
+    project.interface(
+        "support",
+        json!([
+            function("help::z", "declared", json!([call("orders::run")])),
+            function("help::a", "declared", json!([call("orders::run")]))
+        ]),
+    );
+    project.interface(
+        "orders",
+        json!([function(
+            "orders::run",
+            "declared",
+            json!([
+                effect("write", "orders:Table"),
+                effect("read", "orders:Other")
+            ])
+        )]),
+    );
+    fn snapshot(dir: &Path, prefix: &str, result: &mut BTreeMap<String, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+            if entry.file_type().unwrap().is_dir() {
+                snapshot(&entry.path(), &name, result);
+                result.insert(name, None);
+            } else {
+                result.insert(name, Some(fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    let contents = || {
+        let mut found = BTreeMap::new();
+        snapshot(project.0.path(), "", &mut found);
+        found
+    };
+    let before = contents();
+    let result = project.inspect(None);
+    assert_eq!(result, project.inspect(None));
+    assert_eq!(before, contents());
+    assert_eq!(result["workers"][0]["container"], "orders");
+    let support = &result["workers"][1];
+    let names: Vec<_> = support["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tier| tier["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["enforced", "writers", "higher", "read-only"]);
+    assert_eq!(support["sources"][0]["source"], "help::a");
+    assert_eq!(support["sources"][1]["source"], "help::z");
+    assert_eq!(support["sources"][0]["calls"][0]["status"], "allowed");
+}
+
+#[test]
+fn refuses_to_infer_allow_from_stale_or_unchecked_source_fingerprints() {
+    let project = Project::new(
+        "\
+fx: {stale: refuse}
+containers:
+  support: {worker: path://./support, fx: {tiers: [read-only]}}
+  orders: {worker: path://./orders}
+  skipped: {worker: path://./skipped, fx: {stale: ignore}}
+",
+    );
+    project.interface(
+        "support",
+        json!([function(
+            "help::handle",
+            "declared",
+            json!([call("orders::get"), call("skipped::get")])
+        )]),
+    );
+    project.interface_with("orders", json!({"source":{"gone.py":"sha256:old"}, "functions":[function("orders::get", "confirmed", json!([]))]}));
+    project.interface_with(
+        "skipped",
+        json!({"source":{}, "functions":[function("skipped::get", "confirmed", json!([]))]}),
+    );
+    let result = project.inspect(Some("support"));
+    let calls = result["workers"][0]["sources"][0]["calls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(calls[0]["status"], "unknown");
+    assert!(
+        calls[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("fx.stale: refuse")
+    );
+    assert_eq!(calls[1]["status"], "unknown");
+    assert!(
+        calls[1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("fx.stale: ignore")
+    );
+}
+
+#[test]
+fn package_receipt_and_lock_supply_local_evidence_and_exact_trust_ceiling() {
+    let project = Project::new(
+        "\
+fx: {trust: {authors: [acme]}}
+containers:
+  support: {worker: path://./support, fx: {tiers: [read-only]}}
+  pkg: {worker: package://orders, version: '1.0.0'}
+",
+    );
+    let digest = "a".repeat(64);
+    let write_lock = |author: &str| {
+        let lock = json!({"version":1, "containers":{"pkg":{
+            "worker":"package://orders", "requested":"1.0.0", "resolved":{
+                "name":"orders", "author":author, "version":"1.0.0", "type":"bundle",
+                "artifacts":{(crate::registry::host_target()):{"url":"https://offline.invalid/orders", "sha256":digest}}
+            }
+        }}});
+        let path = lockfile::lock_path(Path::new("worker-compose.yaml"));
+        project.write(
+            path.to_str().unwrap(),
+            serde_yaml::to_string(&lock).unwrap().as_bytes(),
+        );
+    };
+    project.interface(
+        "support",
+        json!([function(
+            "help::handle",
+            "declared",
+            json!([call("orders::get")])
+        )]),
+    );
+    project.interface(
+        ".iii/workers/pkg",
+        json!([function(
+            "orders::get",
+            "confirmed",
+            json!([effect("read", "orders:Table")])
+        )]),
+    );
+    write_lock("iii-lookalike");
+    let result = project.inspect(None);
+    assert_eq!(result["workers"][0]["ceiling"], "self-declared");
+    assert_eq!(
+        result["workers"][1]["sources"][0]["calls"][0]["status"],
+        "unknown"
+    );
+
+    project.write(".iii/workers/.packages.json", json!({"schema":1, "containers":{"pkg":{"name":"orders", "version":"1.0.0", "sha256":format!("sha256:{digest}")}}}).to_string().as_bytes());
+    let result = project.inspect(None);
+    let call_result = &result["workers"][1]["sources"][0]["calls"][0];
+    assert_eq!(call_result["status"], "denied");
+    assert_eq!(
+        call_result["error"]["details"]["grade_found"],
+        "self-declared"
+    );
+    write_lock("acme");
+    let result = project.inspect(None);
+    assert_eq!(result["workers"][0]["ceiling"], "confirmed");
+    assert_eq!(
+        result["workers"][1]["sources"][0]["calls"][0]["status"],
+        "allowed"
+    );
+}

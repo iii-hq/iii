@@ -15,7 +15,7 @@ use std::{
 };
 
 use dashmap::DashMap;
-use iii_fx_policy::FunctionId;
+use iii_fx_policy::{EarnedGrade, FunctionId};
 use uuid::Uuid;
 
 use super::{Engine, InvocationKind};
@@ -24,7 +24,7 @@ use crate::{
     fx::{
         FunctionEffects, WorkerFx,
         context::FxPath,
-        graph::{GraphError, Namespace, NamespaceGraph, Registration},
+        graph::{GraphError, Namespace, NamespaceGraph, project_registration},
         refusal::denial_error,
     },
     observer::ObserverRegistry,
@@ -61,7 +61,7 @@ struct PublishedGraph {
 struct Publication {
     handler: Weak<HandlerFn>,
     // `None` means the engine published the handler itself, regardless of name.
-    worker: Option<Uuid>,
+    worker: Option<(Uuid, InvocationKind)>,
 }
 
 impl Publication {
@@ -89,6 +89,7 @@ pub(crate) enum RouteEvidence {
     Hosted,
     Worker {
         owner: Uuid,
+        kind: InvocationKind,
         snapshot: Arc<crate::fx::graph::Snapshot>,
     },
 }
@@ -178,11 +179,15 @@ impl FxGraphs {
             .or_insert_with(|| PublishedGraph::new(namespace));
         let changed = match (id, worker) {
             (Some(id), Some((worker, workers))) => {
-                let registration = Registration::from_worker(
+                let effects = worker.effects.as_deref();
+                let registration = project_registration(
                     id.clone(),
                     worker.owner.to_string(),
-                    workers.fx_ceiling(&worker.owner),
-                    worker.effects.as_deref(),
+                    workers
+                        .fx_ceiling(&worker.owner)
+                        .map_or(EarnedGrade::Confirmed, Into::into),
+                    effects.map_or(EarnedGrade::Unknown, |data| data.grade.into()),
+                    effects.and_then(|data| data.list.as_deref()),
                 );
                 match state.graph.register_changed(registration) {
                     Ok((_, changed)) => state.graph.set_hosted(&id, false) || changed,
@@ -199,7 +204,7 @@ impl FxGraphs {
             function_id.to_owned(),
             Publication {
                 handler: Arc::downgrade(handler),
-                worker: worker.map(|(p, _)| p.owner),
+                worker: worker.map(|(p, _)| (p.owner, p.kind)),
             },
         );
         changed
@@ -248,8 +253,9 @@ impl FxGraphs {
         }
         Some(match publication.worker {
             None => RouteEvidence::Hosted,
-            Some(owner) => RouteEvidence::Worker {
+            Some((owner, kind)) => RouteEvidence::Worker {
                 owner,
+                kind,
                 snapshot: state.graph.snapshot(),
             },
         })
@@ -299,6 +305,22 @@ impl FxGraphs {
         )
     }
 
+    /// Preview uses the transport of the same publication whose effects were checked.
+    pub(super) fn check_route_with_transport(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        path: &FxPath,
+    ) -> Result<(FxPath, Option<(Uuid, InvocationKind)>), ErrorBody> {
+        let evidence = self.route_evidence(namespace, function_id, handler);
+        let transport = match &evidence {
+            Some(RouteEvidence::Worker { owner, kind, .. }) => Some((*owner, *kind)),
+            _ => None,
+        };
+        Self::check_evidence(namespace, function_id, evidence, path).map(|path| (path, transport))
+    }
+
     pub(crate) fn check_evidence(
         namespace: &str,
         function_id: &str,
@@ -312,8 +334,17 @@ impl FxGraphs {
             )
         };
         let evidence = evidence.ok_or_else(unavailable)?;
-        let RouteEvidence::Worker { owner, snapshot } = evidence else {
-            return Ok(path.entered(function_id, false));
+        let RouteEvidence::Worker {
+            owner, snapshot, ..
+        } = evidence
+        else {
+            // The hosted query inspects the path *before* this target. Worker
+            // publications never get this exception, regardless of their id.
+            return Ok(if super::fx_check::is_fx_check(namespace, function_id) {
+                path.clone()
+            } else {
+                path.entered(function_id, false)
+            });
         };
         let entered = path.entered(function_id, true);
         let id = FunctionId::new(function_id).map_err(|_| unavailable())?;

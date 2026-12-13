@@ -1734,8 +1734,8 @@ pub(crate) async fn fail_vms_of_lost_adapter(
 }
 
 /// Container `key`'s own environment, `env_file` and `environment`, with what Compose lays over
-/// it: the adapter's token and roots, a bundle's package directory, the ceiling of its grade
-/// (`III_FX`, iii fx), and what `iii call sandbox::start` and `iii call sandbox::build` read.
+/// it: the adapter's token and roots, a bundle's package directory, the trust ceiling and tiers
+/// (`III_FX`), and what `iii call sandbox::start` and `iii call sandbox::build` read.
 /// `diagnose` reports empty values, as a start does.
 pub(crate) fn container_env(
     ctx: &LifecycleCtx<'_>,
@@ -2250,10 +2250,9 @@ containers:
         assert_eq!(runs("plain"), 0, "refused with no pre_run");
     }
 
-    /// iii fx: every container gets `III_FX` with its ceiling, the process on the host and the
-    /// guest of a VM.
+    /// Hosts and VM start requests carry the same FX policy, including the legacy ceiling alone.
     #[tokio::test]
-    async fn every_container_gets_its_ceiling_on_the_host_and_in_its_vm() {
+    async fn fx_policy_matches_in_host_and_vm_start_environments() {
         let dir = tempfile::tempdir().unwrap();
         for worker in ["api", "vm"] {
             crate::sandbox::tests::manifest(
@@ -2264,12 +2263,16 @@ containers:
         }
         let mut file = ComposeFile::parse(
             r#"
-fx: {trust: {authors: [acme]}}
+fx:
+  trust: {authors: [acme]}
+  tiers:
+    support: {effects: {write: [orders:Ticket]}, grade: confirmed}
 containers:
   sb: {worker: package://sandbox-libkrun, version: 0.5.0}
-  api: {worker: path://./api, scripts: {run: ./api}}
+  api: {worker: path://./api, scripts: {run: ./api}, fx: {tiers: [read-only, support]}}
   vm:
     worker: path://./vm
+    fx: {tiers: [read-only, support]}
     start_after: [sb]
     scripts: {build: iii call sandbox::build worker=vm, run: iii call sandbox::start worker=vm}
   orders: {worker: package://@acme/orders, version: 1.0.0}
@@ -2329,23 +2332,61 @@ containers:
             })
             .env
         };
+        for (key, source) in [
+            ("vm", serde_json::json!({"kind": "path", "dir": "./vm"})),
+            (
+                "kit",
+                serde_json::json!({"kind": "package", "name": "kit", "version": "1.0.0", "sha256": "sha256:1"}),
+            ),
+        ] {
+            let build_dir = crate::build_record::build_dir(dir.path(), key);
+            std::fs::create_dir_all(&build_dir).unwrap();
+            std::fs::write(
+                build_dir.join("build.json"),
+                serde_json::json!({
+                    "schema": 1, "container": key, "source": source,
+                    "command": format!("iii call sandbox::build worker={key}"),
+                    "dependency_files": {}, "built_at": "2026-11-19T00:00:00Z",
+                    "image": {"file": "image.erofs", "build_id": "sha256:1",
+                        "base_image": {"reference": "python"},
+                        "adapter": {"name": "sandbox-libkrun", "version": "0.5.0"},
+                        "contract": {"major": 1, "minor": 4}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
         let guest = |env: &BTreeMap<String, String>| {
             serde_json::from_str::<serde_json::Value>(&env[crate::vm_call::CALL_DEFAULTS_ENV])
-                .unwrap()[crate::vm_call::CALL_NAMESPACE]["sandbox::build"]["env"]
-                .clone()
+                .unwrap()[crate::vm_call::CALL_NAMESPACE]["sandbox::start"]["env"]
+                [crate::spawn::FX_ENV]
+                .as_str()
+                .expect("FX environment in VM start request")
+                .to_owned()
         };
         let confirmed = r#"{"ceiling":"confirmed"}"#;
         let self_declared = r#"{"ceiling":"self-declared"}"#;
 
-        assert_eq!(plan("api")[crate::spawn::FX_ENV], confirmed);
+        let host = plan("api");
+        let host_fx = &host[crate::spawn::FX_ENV];
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(host_fx).unwrap(),
+            serde_json::json!({
+                "ceiling": "confirmed",
+                "tiers": [
+                    {"name": "read-only", "grade": "declared", "effects": {"read": "all", "connects": "all"}},
+                    {"name": "support", "grade": "confirmed", "effects": {"write": ["orders:Ticket"]}}
+                ]
+            })
+        );
         assert_eq!(plan("sb")[crate::spawn::FX_ENV], confirmed);
         assert_eq!(plan("orders")[crate::spawn::FX_ENV], confirmed);
         let vm = plan("vm");
-        assert_eq!(vm[crate::spawn::FX_ENV], confirmed);
-        assert_eq!(guest(&vm)[crate::spawn::FX_ENV], confirmed);
+        assert_eq!(&vm[crate::spawn::FX_ENV], host_fx);
+        assert_eq!(&guest(&vm), host_fx);
         let kit = plan("kit");
         assert_eq!(kit[crate::spawn::FX_ENV], self_declared);
-        assert_eq!(guest(&kit)[crate::spawn::FX_ENV], self_declared);
+        assert_eq!(guest(&kit), self_declared);
     }
 
     const PROJECT: &str = r#"

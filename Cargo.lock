@@ -1812,6 +1812,7 @@ dependencies = [
  "hyper-util",
  "icu_normalizer",
  "iii-fx-coverage",
+ "iii-fx-policy",
  "iii-fx-scan",
  "iii-registry",
  "iii-sandbox-contract",
@@ -1886,8 +1887,10 @@ dependencies = [
 name = "iii-fx-policy"
 version = "0.28.0-rc.5"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.18",
 ]
 

@@ -90,14 +90,17 @@ pub(crate) fn unrecorded_author(container: &Container) -> bool {
     }
 }
 
-/// Lays `III_FX` over `env` for container `key` of `file`: every process compose starts for it,
-/// on the host and in a VM, gets the same ceiling.
+/// Lays `III_FX` over `env` for container `key` of `file`, for both host and VM starts.
 pub(crate) fn layer_fx_env(file: &ComposeFile, key: &str, env: &mut BTreeMap<String, String>) {
     if let Some(container) = file.containers.get(key) {
-        env.insert(
-            crate::spawn::FX_ENV.to_string(),
-            ceiling(container, &file.fx.trusted_authors).env_value(),
-        );
+        let ceiling = ceiling(container, &file.fx.trusted_authors);
+        let tiers = container.fx.tiers();
+        let value = if tiers.is_empty() {
+            ceiling.env_value()
+        } else {
+            serde_json::json!({ "ceiling": ceiling.as_str(), "tiers": tiers }).to_string()
+        };
+        env.insert(crate::spawn::FX_ENV.to_string(), value);
     }
 }
 
@@ -270,6 +273,25 @@ containers:
         assert_eq!(env[crate::spawn::FX_ENV], r#"{"ceiling":"self-declared"}"#);
         layer_fx_env(&file, "local", &mut env);
         assert_eq!(env[crate::spawn::FX_ENV], r#"{"ceiling":"confirmed"}"#);
+    }
+
+    #[test]
+    fn compose_fx_policy_replaces_any_existing_environment_value() {
+        let file = ComposeFile::parse(
+            "containers: {api: {worker: path://./api, fx: {tiers: [read-only]}}}",
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        let key = crate::spawn::FX_ENV.to_string();
+        let mut env = BTreeMap::from([(
+            key.clone(),
+            r#"{"ceiling":"self-declared","tiers":[]}"#.to_owned(),
+        )]);
+        layer_fx_env(&file, "api", &mut env);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&env[&key]).unwrap(),
+            serde_json::json!({"ceiling": "confirmed", "tiers": [iii_fx_policy::builtin::read_only()]})
+        );
     }
 
     /// Only a package of the default registry with no author in its lock entry is warned about:

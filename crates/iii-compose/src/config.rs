@@ -25,6 +25,7 @@ use std::{
     time::Duration,
 };
 
+use iii_fx_policy::{Name, NamedTier};
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,8 @@ use crate::{
     error::{ComposeError, Result},
     spawn::is_reserved_env,
 };
+
+mod tiers;
 
 /// Default base wait between failed replacement attempts.
 pub const DEFAULT_RESTART_DELAY: Duration = Duration::from_millis(500);
@@ -392,6 +395,7 @@ pub struct FxSpec {
     pub trusted_authors: BTreeSet<String>,
     /// `fx.stale`: the rule of each worker whose entry sets none.
     pub stale: FxStale,
+    tier_definitions: tiers::Definitions,
 }
 
 /// `fx.stale`: what a start does when the `interface.json` of a `path://` worker is older than
@@ -409,10 +413,18 @@ pub enum FxStale {
 }
 
 /// The `fx` group of a worker entry (iii fx).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContainerFx {
     /// Its `fx.stale`, else the file's.
     pub stale: FxStale,
+    tiers: Vec<NamedTier>,
+}
+
+impl ContainerFx {
+    /// Resolved `fx.tiers` blocks in assignment order; empty means no tiers were assigned.
+    pub fn tiers(&self) -> &[NamedTier] {
+        &self.tiers
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -529,12 +541,14 @@ impl ComposeFile {
         let stop_timeout = file_duration("stop_timeout", &raw.stop_timeout, DEFAULT_STOP_TIMEOUT)?;
         let required_default = raw.required_default;
         let engine = raw.engine.map(validate_engine).transpose()?;
-        let (trust, stale) = raw.fx.map_or((None, None), |fx| (fx.trust, fx.stale));
+        let raw_fx = raw.fx.unwrap_or_default();
         let fx = FxSpec {
-            trusted_authors: trust
+            trusted_authors: raw_fx
+                .trust
                 .map(|trust| trust.authors.into_iter().map(|author| author.0).collect())
                 .unwrap_or_default(),
-            stale: stale.unwrap_or_default(),
+            stale: raw_fx.stale.unwrap_or_default(),
+            tier_definitions: raw_fx.tiers,
         };
 
         let mut containers = IndexMap::with_capacity(raw_containers.len());
@@ -556,7 +570,8 @@ impl ComposeFile {
                     &base_dir,
                     startup_timeout,
                     required_default,
-                    fx.stale,
+                    &fx,
+                    &path,
                 )?,
             );
         }
@@ -818,14 +833,21 @@ pub(crate) fn effective_container(
         path: file.path.clone(),
         message: error.to_string(),
     })?;
-    validate_container(
+    let mut container = validate_container(
         &new.key,
         &raw,
         &file.base_dir,
         file.startup_timeout,
         file.required_default,
-        file.fx.stale,
-    )
+        &file.fx,
+        &file.path,
+    )?;
+    if !new.fields.contains_key("fx")
+        && let Some(old) = file.containers.get(&new.key)
+    {
+        container.fx = old.fx.clone();
+    }
+    Ok(container)
 }
 
 fn validate_container(
@@ -834,7 +856,8 @@ fn validate_container(
     base_dir: &Path,
     file_startup_timeout: Duration,
     required_default: bool,
-    file_stale: FxStale,
+    file_fx: &FxSpec,
+    path: &Path,
 ) -> Result<Container> {
     let worker = parse_worker_source(key, &raw.worker, base_dir)?;
     let is_package = matches!(worker, WorkerSource::Package { .. });
@@ -961,7 +984,18 @@ fn validate_container(
                 .fx
                 .as_ref()
                 .and_then(|fx| fx.stale)
-                .unwrap_or(file_stale),
+                .unwrap_or(file_fx.stale),
+            tiers: raw
+                .fx
+                .as_ref()
+                .and_then(|fx| fx.tiers.as_deref())
+                .map(|names| tiers::resolve(names, &file_fx.tier_definitions))
+                .transpose()
+                .map_err(|reason| ComposeError::Yaml {
+                    path: path.to_path_buf(),
+                    message: format!("containers.{key}.fx.tiers: {reason}"),
+                })?
+                .unwrap_or_default(),
         },
     })
 }
@@ -1388,9 +1422,13 @@ struct RawEngineSpec {
 }
 
 /// `fx:`, strict like the rest of the file.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawFx {
+    /// Custom named tier definitions. The shipped names `read-only` and `enforced` are reserved.
+    #[serde(default, deserialize_with = "tiers::deserialize_definitions")]
+    #[schemars(schema_with = "tiers::definitions_schema")]
+    tiers: tiers::Definitions,
     #[serde(default)]
     trust: Option<RawFxTrust>,
     /// What a start does when the `interface.json` of a `path://` worker is older than its
@@ -1403,6 +1441,14 @@ struct RawFx {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawContainerFx {
+    /// Ordered, distinct names of built-in or top-level tiers to assign to this worker.
+    #[serde(
+        default,
+        deserialize_with = "tiers::deserialize_names",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(schema_with = "tiers::names_schema")]
+    tiers: Option<Vec<Name>>,
     /// What its start does when its `interface.json` is older than its source: `warn`,
     /// `refuse`, or `ignore`. Over the file's `fx.stale`.
     #[serde(default)]

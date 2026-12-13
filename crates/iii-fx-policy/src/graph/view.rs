@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iii_fx_policy::{CallBuilder, CallSummary, EarnedGrade, FunctionId, Level};
+use crate::{CallBuilder, CallSummary, EarnedGrade, FunctionId, Level};
 use sha2::{Digest, Sha256};
 
 use super::state::{NamespaceGraph, Node};

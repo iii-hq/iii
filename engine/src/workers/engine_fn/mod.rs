@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest, SessionHandler},
+    engine::{
+        Engine, EngineTrait, FX_CHECK, FxCheckInput, FxCheckOutput, Handler,
+        RegisterFunctionRequest, SessionHandler,
+    },
     function::FunctionResult,
     observer::FunctionOptions,
     protocol::{ErrorBody, StreamChannelRef, WorkerMetrics},
@@ -76,10 +79,11 @@ pub struct CreateChannelOutput {
     pub reader: StreamChannelRef,
 }
 
-/// Read-only observability builtins that stay in the default
+/// Read-only builtins that stay in the default
 /// `engine::functions::list` alongside `engine::queue::*`. The `*::clear`
 /// siblings and the rest of `engine::` remain `include_internal`-only.
-const DISCOVERABLE_ENGINE_FUNCTIONS: [&str; 5] = [
+const DISCOVERABLE_ENGINE_FUNCTIONS: [&str; 6] = [
+    FX_CHECK,
     "engine::traces::list",
     "engine::traces::spans",
     "engine::traces::tree",
@@ -1156,6 +1160,16 @@ impl Worker for EngineFunctionsWorker {
     }
 
     fn register_functions(&self, engine: Arc<Engine>) {
+        // A query's ignored payload and caller-specific scopes must not be
+        // copied to observers or engine debug logs.
+        engine.observers.set_options(
+            crate::protocol::DEFAULT_NAMESPACE,
+            FX_CHECK,
+            FunctionOptions {
+                observable: false,
+                ..FunctionOptions::default()
+            },
+        );
         self.register_functions(engine);
     }
 
@@ -1253,6 +1267,18 @@ impl Worker for EngineFunctionsWorker {
 
 #[service(name = "engine")]
 impl EngineFunctionsWorker {
+    #[function(
+        id = "engine::fx::check",
+        description = "Preview direct-call routing and FX decisions in the caller's live context without invoking the targets."
+    )]
+    pub(crate) async fn fx_check(
+        &self,
+        input: FxCheckInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<FxCheckOutput, ErrorBody> {
+        FunctionResult::Success(self.engine.fx_check(input, session.as_deref()))
+    }
+
     #[function(
         id = "engine::channels::create",
         description = "Create a streaming channel pair"

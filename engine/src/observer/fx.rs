@@ -55,7 +55,9 @@ impl SourceProvenance {
     fn from_evidence(deps: &Deps, source: &FnKey, evidence: Option<RouteEvidence>) -> Self {
         match evidence {
             Some(RouteEvidence::Hosted) => Self::Hosted,
-            Some(RouteEvidence::Worker { owner, snapshot }) => {
+            Some(RouteEvidence::Worker {
+                owner, snapshot, ..
+            }) => {
                 let owner_id = owner.to_string();
                 let Ok(source_id) = FunctionId::new(&source.1) else {
                     return Self::Unknown;

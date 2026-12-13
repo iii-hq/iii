@@ -188,6 +188,14 @@ impl InvocationCtx {
             && self.activation.is_none()
     }
 
+    /// The authenticated transport identity, never the caller asserted by the SDK.
+    pub(crate) fn connection_id(&self) -> Option<Uuid> {
+        match self.origin {
+            CallerOrigin::Connection { worker_id, .. } => Some(worker_id),
+            _ => None,
+        }
+    }
+
     /// The caller as the engine reports it: the connection's `worker_id` and
     /// `worker_name` over whatever the SDK asserted for them.
     pub fn caller(&self) -> Option<&Caller> {

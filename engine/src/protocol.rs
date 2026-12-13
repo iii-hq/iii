@@ -1475,7 +1475,7 @@ pub struct WorkerMetrics {
     pub runtime: String, // "node", "rust", "python", etc.
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ErrorBody {
     pub code: String,
     pub message: String,

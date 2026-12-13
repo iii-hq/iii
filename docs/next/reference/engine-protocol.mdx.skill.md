@@ -1477,6 +1477,29 @@ are true. A worker tier is a guard on routed iii calls, not an OS sandbox or a s
 
 ## Worker tiers
 
+In `worker-compose.yaml`, define custom tiers under the top-level `fx.tiers` map and assign
+one or more tier names under a container's `fx.tiers`:
+
+```yaml
+fx:
+  tiers:
+    support-desk:
+      grade: confirmed
+      effects: { write: [support:Ticket], connects: all }
+containers:
+  support:
+    worker: path://./support
+    fx:
+      tiers: [read-only, support-desk]
+```
+
+Compose ships `read-only` (reads at `declared` or above) and `enforced` (all effects at `enforced`
+or above). Both allow all connections. The built-in names cannot be redefined. An assignment
+must be nonempty, with no duplicate or undefined names. Compose validates the config before
+launch and puts the resolved, ordered blocks in `III_FX` beside the existing trust ceiling.
+Host starts, VM starts, and restarts use the same configuration. Without an assignment, Compose
+still sends only the ceiling.
+
 For a manually started worker, give the SDK a tiers-only `fx` option or set `III_FX` with `tiers` and/or
 `ceiling`. For example, this tier grants reads, requires at least `declared` evidence, and permits
 named or unnamed connections without granting the separate `io` effect:
@@ -1506,6 +1529,39 @@ delivery, the engine checks the creator's current limit against the target and t
 actually produced the event, not a later owner of the same source function. The target contributes
 no effects to the source function's graph. Worker middleware and legacy executors that cannot
 preserve a restricted delivery are refused; unrestricted calls remain compatible.
+
+### Inspect calls without running them
+
+`engine::fx::check` takes `{ "calls": [{ "function_id": "orders::get" }] }`. Each request entry
+can specify an exact `namespace`; otherwise it uses `default`, just like an ordinary routed call. Omit `calls` or pass `[]` to see only the current scopes. An
+optional `payload` is reserved for future checks and is currently ignored.
+
+The result contains `scopes` and ordered `decisions`. Each scope has `origin` and the full `tiers`.
+Each decision has `function_id`, `namespace`, `allowed`, and, when not allowed, an `error`. The
+check uses the caller's actual context and existing access controls. For a policy denial it gives
+the same structured error the routed call would see. `route_undetermined` means middleware must
+run to determine the outcome, not that the policy denied the call. The check invokes no target,
+learns no call edges, and issues no authorization token. Dispatch always checks again.
+
+`fx::tiers` is the offline counterpart served by Compose. For example:
+
+```sh
+iii call fx::tiers file=./worker-compose.yaml container=support
+```
+
+Omit `file` to use the daemon's Compose file and `container` to show all containers. Filtering
+the report does not filter the dependency graph. Each worker result lists its trust `ceiling`,
+ordered `tiers`, and declared calls grouped by their source function. The decision uses the
+local target's entry effects, including its transitive calls. The inspector reads the local
+Compose file, lock, and available `interface.json` files without launching another engine or
+resolving or downloading packages.
+
+An offline decision is `allowed`, `denied` (with structured `FX_DENIED` details and no live
+`graph_version`), or `unknown` (with a reason). Missing, ambiguous, malformed, or stale evidence
+does not become an allow. A recorded `unknown` grade is evaluated normally if evidence is present.
+An offline allow does not establish live route availability, permissions, or upstream scopes.
+Neither inspector replaces [`fx::check`](./fx-check), which runs a worker's cases and produces
+its `interface.json`.
 
 ## Call record
 

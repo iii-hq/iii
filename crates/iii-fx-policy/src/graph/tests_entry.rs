@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use iii_fx_policy::{EarnedGrade as G, ScopeLimit};
+use crate::{EarnedGrade as G, ScopeLimit};
 use serde_json::json;
 
 use super::tests::*;
@@ -56,7 +56,7 @@ fn copies_restrict_with_the_declared_grade_of_their_file() {
         ));
         graph.register(a).unwrap();
         let v = view(&graph, "a::run");
-        assert!(iii_fx_policy::evaluate(&path, &v.entry).is_ok());
+        assert!(crate::evaluate(&path, &v.entry).is_ok());
         assert_eq!(
             v.evaluate_entry(&path).is_ok(),
             allowed,
@@ -78,7 +78,7 @@ fn a_copy_whose_source_is_not_provable_denies_until_the_source_arrives() {
     ));
     graph.register(a).unwrap();
     let v = view(&graph, "a::run");
-    assert!(iii_fx_policy::evaluate(&path, &v.entry).is_ok());
+    assert!(crate::evaluate(&path, &v.entry).is_ok());
     assert!(v.evaluate_entry(&path).is_err());
 
     graph
@@ -130,7 +130,7 @@ fn evaluate_entry_never_grants_what_the_entry_denies() {
         ))
         .unwrap();
     let v = view(&graph, "a::run");
-    assert!(iii_fx_policy::evaluate(&policy_path(), &v.entry).is_err());
+    assert!(crate::evaluate(&policy_path(), &v.entry).is_err());
     assert!(v.evaluate_entry(&policy_path()).is_err());
 }
 

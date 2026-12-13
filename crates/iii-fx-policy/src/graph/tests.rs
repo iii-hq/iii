@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use iii_fx_policy::{CallSummary, Connection, EarnedGrade as G, EffectName, FunctionId};
+use crate::{CallSummary, Connection, EarnedGrade as G, EffectName, FunctionId};
 
 use super::*;
 
