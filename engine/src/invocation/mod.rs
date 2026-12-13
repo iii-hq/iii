@@ -105,6 +105,20 @@ pub(crate) struct DeliveryIndex {
 }
 tokio::task_local! { pub(crate) static DELIVERY_INDEX: Arc<DeliveryIndex>; }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RoutedInvocationId {
+    Requested(Uuid),
+    Generated(Uuid),
+}
+
+impl RoutedInvocationId {
+    pub(crate) fn value(self) -> Uuid {
+        match self {
+            Self::Requested(id) | Self::Generated(id) => id,
+        }
+    }
+}
+
 // Remove unfinished registrations when dispatch fails or its future is dropped.
 struct InvocationRegistration<'a> {
     invocations: &'a Invocations,
@@ -112,7 +126,7 @@ struct InvocationRegistration<'a> {
     generation: u64,
     caller: Option<&'a WorkerConnection>,
     request: Option<Uuid>,
-    engine_activation: bool,
+    engine_generated_id: bool,
     index: Arc<DeliveryIndex>,
 }
 
@@ -133,10 +147,10 @@ impl Drop for InvocationRegistration<'_> {
         {
             fx.close();
         }
-        // Engine-generated activations do not reuse their delivery IDs.
+        // The engine does not reuse IDs it generates for observer deliveries.
         // For caller-selected IDs, reserve the execution until its reply or
         // disconnect so a late reply cannot complete a replacement call.
-        if self.engine_activation
+        if self.engine_generated_id
             && let Some(executor) = self.index.executor.get()
         {
             executor.forget_execution_generation(&self.id, self.generation);
@@ -284,7 +298,7 @@ impl InvocationHandler {
         metadata: Option<Arc<Value>>,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         self.handle_invocation_inner(
-            invocation_id,
+            invocation_id.map(RoutedInvocationId::Requested),
             worker_id,
             None,
             worker_id,
@@ -322,7 +336,7 @@ impl InvocationHandler {
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         let worker_id = caller.map(|worker| worker.id);
         self.handle_invocation_inner(
-            invocation_id,
+            invocation_id.map(RoutedInvocationId::Requested),
             worker_id,
             caller.filter(|_| invocation_id.is_some()),
             worker_id,
@@ -357,7 +371,7 @@ impl InvocationHandler {
         ctx: InvocationCtx,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         self.handle_invocation_inner(
-            Some(invocation_id),
+            Some(RoutedInvocationId::Generated(invocation_id)),
             None,
             None,
             None,
@@ -381,7 +395,7 @@ impl InvocationHandler {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_observer_call(
         &self,
-        invocation_id: Uuid,
+        invocation_id: RoutedInvocationId,
         host: &WorkerConnection,
         observing: Option<Uuid>,
         function_id: String,
@@ -420,7 +434,7 @@ impl InvocationHandler {
     #[allow(clippy::too_many_arguments)]
     async fn handle_invocation_inner<H: AsRef<HandlerFn> + Send>(
         &self,
-        invocation_id: Option<Uuid>,
+        invocation_id: Option<RoutedInvocationId>,
         worker_id: Option<Uuid>,
         caller: Option<&WorkerConnection>,
         routed_as: Option<Uuid>,
@@ -556,8 +570,12 @@ impl InvocationHandler {
             // The caller's request id remains on its response. A restricted executor gets
             // a fresh delivery id, so even a late result from the same connection cannot
             // end a replacement execution which reuses a caller-selected request id.
-            let request = invocation_id.filter(|_| caller.is_some_and(|c| c.features.observe_v2()));
-            let invocation_id = invocation_id.filter(|_| fx.is_none()).unwrap_or_else(Uuid::new_v4);
+            let request = match invocation_id {
+                Some(RoutedInvocationId::Requested(id)) if caller.is_some_and(|c| c.features.observe_v2()) => Some(id),
+                _ => None,
+            };
+            let engine_generated_id = matches!(invocation_id, Some(RoutedInvocationId::Generated(_)));
+            let invocation_id = invocation_id.filter(|_| fx.is_none()).map(RoutedInvocationId::value).unwrap_or_else(Uuid::new_v4);
             let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (sender, receiver) = oneshot::channel::<Completion>();
             // What an `observe.v2` host's answer says it delivered.
@@ -581,7 +599,7 @@ impl InvocationHandler {
             let _registration = InvocationRegistration {
                 caller,
                 request,
-                engine_activation: caller.is_none() && ctx.as_ref().is_some_and(|ctx| ctx.activation.is_some()),
+                engine_generated_id,
                 index: index.clone(),
                 invocations: &self.invocations,
                 id: invocation_id,
@@ -855,7 +873,7 @@ mod tests {
             generation: 0,
             caller: Some(&caller),
             request: Some(request),
-            engine_activation: false,
+            engine_generated_id: false,
             index: Arc::default(),
         };
         let unrelated = register(other.id, 1, None);
@@ -885,7 +903,7 @@ mod tests {
             generation: 2,
             caller: Some(&caller),
             request: Some(request),
-            engine_activation: false,
+            engine_generated_id: false,
             index: Arc::default(),
         };
         assert!(

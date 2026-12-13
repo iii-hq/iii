@@ -73,7 +73,7 @@ use super::{
 };
 use crate::{
     invocation::{
-        Dispatch,
+        Dispatch, RoutedInvocationId,
         encoded::{EncodedJson, ObjectWriter},
     },
     protocol::{
@@ -2512,7 +2512,10 @@ impl ObserverRegistry {
                 activation_id: Some(Uuid::new_v4().to_string()),
             },
         );
-        let invocation_id = call.invocation_id.unwrap_or_else(Uuid::new_v4);
+        let invocation_id = call.invocation_id.map_or_else(
+            || RoutedInvocationId::Generated(Uuid::new_v4()),
+            RoutedInvocationId::Requested,
+        );
         // The target runs as for the observer's activations: under the
         // observing worker's session (none for an engine-owned observer),
         // with no `_caller_worker_id` in its payload, and a private target
@@ -2545,7 +2548,7 @@ impl ObserverRegistry {
             Some(failure_reasons::TARGET_UNAVAILABLE) if host_gone => {}
             // Not sent: the observer counts a drop, and the host still gets
             // the `payload_too_large` error below.
-            Some(_) if self.not_sent_too_large(observer, invocation_id, &outcome) => {}
+            Some(_) if self.not_sent_too_large(observer, invocation_id.value(), &outcome) => {}
             Some(reason) => count_failure(observer, reason),
             None => {}
         }
