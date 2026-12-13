@@ -532,11 +532,8 @@ fn t_alias_connection_refused_fails_gracefully() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Failed to connect")
-            || stderr.contains("connect")
-            || stderr.contains("Timed out")
-            || stderr.contains("timeout"),
-        "Should mention connection failure or timeout, got: {}",
+        stderr.contains("Is the engine running"),
+        "Should say the engine was not reached, got: {}",
         stderr
     );
 }
