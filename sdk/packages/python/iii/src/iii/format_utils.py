@@ -7,6 +7,8 @@ import types
 import typing
 from typing import Any, get_args, get_origin, get_type_hints
 
+from .payload_function_ref import FUNCTION_REF_MARKER, PayloadFunctionRef
+
 _PRIMITIVE_MAP: dict[type, str] = {
     str: "string",
     int: "integer",
@@ -61,8 +63,11 @@ def _to_json_schema(annotation: Any) -> dict[str, Any] | None:
     if annotation in _PRIMITIVE_MAP:
         return {"type": _PRIMITIVE_MAP[annotation]}
 
-    # Handle list[X]
     origin = get_origin(annotation)
+    if (origin or annotation) is PayloadFunctionRef:
+        return {"type": "string", FUNCTION_REF_MARKER: True}
+
+    # Handle list[X]
     if origin is list or annotation is list:
         args = get_args(annotation)
         schema: dict[str, Any] = {"type": "array"}

@@ -32,6 +32,9 @@ export type FxTier = {
   unknown?: FxGrant
 }
 
+/** A built-in or assigned tier name, or an inline limit with an explicit grade. */
+export type FxFunctionBound = string | Omit<FxTier, 'name'>
+
 /** Programmatic FX registration. Only `III_FX` can supply a ceiling. */
 export type FxOptions = {
   /** A nonempty list of tiers with distinct names. */
@@ -112,6 +115,30 @@ function parseEffects(value: unknown, path: string): FxTierEffects {
   return effects
 }
 
+function parseScope(value: Record<string, unknown>, path: string): Omit<FxTier, 'name'> {
+  const { grade, effects } = value
+  if (!hasOwn(value, 'grade') || !isOneOf(TIER_GRADES, grade)) {
+    throw new Error(`${path}.grade must be one of ${TIER_GRADES.join(', ')}`)
+  }
+  if (!hasOwn(value, 'effects')) throw new Error(`${path}.effects must be an object`)
+  const scope: Omit<FxTier, 'name'> = { grade, effects: parseEffects(effects, `${path}.effects`) }
+  if (hasOwn(value, 'unknown')) scope.unknown = parseGrant(value.unknown, isFunctionId, `${path}.unknown`)
+  return scope
+}
+
+/** Validate and copy a function bound. Only the engine resolves assigned tier names. */
+export function parseFunctionBound(value: unknown): FxFunctionBound | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === 'string' && NAME.test(value)) return value
+  if (!isObject(value)) throw new Error('bound must be a tier name or an object with grade and effects')
+  for (const key of Reflect.ownKeys(value)) {
+    if (key !== 'grade' && key !== 'effects' && key !== 'unknown') {
+      throw new Error('bound has an unknown key: only grade, effects and unknown are allowed')
+    }
+  }
+  return parseScope(value, 'bound')
+}
+
 // Build fresh tiers and grants as we validate; no caller-owned values are retained.
 function parseTiers(value: unknown, path: string): readonly FxTier[] {
   if (!Array.isArray(value) || value.length === 0) throw new Error(`${path} must be a nonempty array`)
@@ -126,17 +153,12 @@ function parseTiers(value: unknown, path: string): readonly FxTier[] {
         throw new Error(`${at} has an unknown key ${String(key)}`)
       }
     }
-    const { name, grade, effects } = tier
+    const { name } = tier
     if (!hasOwn(tier, 'name') || typeof name !== 'string' || !NAME.test(name)) {
       throw new Error(`${at}.name must be a valid tier name`)
     }
     if (names.has(name)) throw new Error(`${at}.name is a duplicate tier name`)
-    if (!hasOwn(tier, 'grade') || !isOneOf(TIER_GRADES, grade)) {
-      throw new Error(`${at}.grade must be one of ${TIER_GRADES.join(', ')}`)
-    }
-    if (!hasOwn(tier, 'effects')) throw new Error(`${at}.effects must be an object`)
-    const parsed: FxTier = { name, grade, effects: parseEffects(effects, `${at}.effects`) }
-    if (hasOwn(tier, 'unknown')) parsed.unknown = parseGrant(tier.unknown, isFunctionId, `${at}.unknown`)
+    const parsed: FxTier = { name, ...parseScope(tier, at) }
     names.add(name)
     tiers.push(parsed)
   }

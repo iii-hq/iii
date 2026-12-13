@@ -15,7 +15,7 @@ export {
   StreamAbortedError,
 } from './errors'
 export { type FnOptions, fn } from './fn'
-export type { FxGrant, FxOptions, FxTier, FxTierEffects, FxTierGrade } from './fx-env'
+export type { FxFunctionBound, FxGrant, FxOptions, FxTier, FxTierEffects, FxTierGrade } from './fx-env'
 export {
   CallAction,
   DEFAULT_ENGINE_URL,
@@ -52,6 +52,13 @@ export type {
   RemovedHook,
   Target,
 } from './observe-types'
+export {
+  callFunctionRef,
+  type FunctionRefCallOptions,
+  functionRefSchema,
+  type PayloadFunctionRef,
+  payloadFunctionRef,
+} from './payload-function-ref'
 export type {
   FunctionRef,
   IIIClient,

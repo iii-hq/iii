@@ -421,6 +421,7 @@ async fn only_external_callbacks_refuse_restricted_delivery() {
     );
     PUBLICATION.sync_scope(
         WorkerPublication {
+            policy: None,
             namespace: "shop".into(),
             function_id: "ext::get".into(),
             owner: caller.id,

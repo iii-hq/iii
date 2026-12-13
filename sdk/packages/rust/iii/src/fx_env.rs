@@ -127,6 +127,28 @@ fn validate_tier(value: &Value) -> Result<&str, String> {
         .and_then(Value::as_str)
         .filter(|name| name_ok(name))
         .ok_or("name must match [a-z0-9][a-z0-9_.-]*")?;
+    validate_limit(tier)?;
+    Ok(name)
+}
+
+/// Check the wire shape; named bounds are resolved only by the engine.
+pub(crate) fn validate_bound(value: &Value) -> Result<(), String> {
+    if value.as_str().is_some_and(name_ok) {
+        return Ok(());
+    }
+    let bound = value
+        .as_object()
+        .ok_or("must be a tier name or an inline object")?;
+    if let Some(key) = bound
+        .keys()
+        .find(|key| !matches!(key.as_str(), "grade" | "effects" | "unknown"))
+    {
+        return Err(format!("unknown bound key {key:?}"));
+    }
+    validate_limit(bound)
+}
+
+fn validate_limit(tier: &Map<String, Value>) -> Result<(), String> {
     tier.get("grade")
         .and_then(Value::as_str)
         .filter(|grade| TIER_GRADES.contains(grade))
@@ -148,7 +170,7 @@ fn validate_tier(value: &Value) -> Result<&str, String> {
     if let Some(unknown) = tier.get("unknown") {
         validate_grant(unknown, function_id_ok).map_err(|error| format!("unknown {error}"))?;
     }
-    Ok(name)
+    Ok(())
 }
 
 fn validate_grant(value: &Value, item_ok: fn(&str) -> bool) -> Result<(), String> {
@@ -194,7 +216,7 @@ fn connection_ok(value: &str) -> bool {
     })
 }
 
-fn function_id_ok(value: &str) -> bool {
+pub(crate) fn function_id_ok(value: &str) -> bool {
     let mut segments = value.split("::");
     segments.clone().nth(1).is_some()
         && segments.all(|segment| {

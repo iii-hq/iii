@@ -39,6 +39,7 @@ func (r *FunctionRef) Unregister() error {
 		return errForeignHandle
 	}
 	c := r.client
+	c.observeMu.Lock()
 	c.mu.Lock()
 	fn, ok := c.functions[r.ID]
 	current := ok && fn.observe == r.observe
@@ -47,12 +48,21 @@ func (r *FunctionRef) Unregister() error {
 		c.observeByID.Delete(r.ID)
 		delete(c.unsupportedWarned, r.ID)
 	}
+	epoch := c.epoch
+	withdraw := current && fn.policy && c.registeredLocked(epoch) && c.missingFunctionFeatureLocked(fn) == ""
 	c.mu.Unlock()
+	msg := &UnregisterFunctionMessage{ID: r.ID}
+	if withdraw {
+		c.queueRegistrationOnEpochLocked(msg, epoch)
+	}
+	c.observeMu.Unlock()
 	if !current {
 		return nil
 	}
 	r.observe.dispose()
-	c.sendUnregistration(&UnregisterFunctionMessage{ID: r.ID})
+	if !fn.policy {
+		c.sendUnregistration(msg)
+	}
 	return nil
 }
 

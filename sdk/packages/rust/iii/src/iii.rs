@@ -590,9 +590,9 @@ use crate::{
     observe::{NOT_SENT, ObserverEntry, ObserverReason},
     protocol::{
         Activation, CallAction, CallRequestWithMetadata, Caller, Dispatch, ErrorBody,
-        FEATURE_OBSERVE_V1, FEATURE_OBSERVE_V2, FUNCTION_NAMESPACE_CONFLICT, Message,
-        ObserverState, ParentCaller, RegisterFunctionMessage, SDK_FEATURES,
-        WORKER_NAMESPACE_CONFLICT, observe_codes,
+        FEATURE_FX_FUNCTION_POLICY_V1, FEATURE_OBSERVE_V1, FEATURE_OBSERVE_V2,
+        FUNCTION_NAMESPACE_CONFLICT, Message, ObserverState, ParentCaller, RegisterFunctionMessage,
+        SDK_FEATURES, WORKER_NAMESPACE_CONFLICT, observe_codes,
     },
     reporter::Reporter,
     transport::{self, WsConnectResult, WsStream},
@@ -1106,6 +1106,8 @@ pub(crate) struct PreparedEnvelope {
     /// The `registerfunction` of a function that needs `observe.v2`: sent
     /// again once the next connection's engine advertises it.
     v2_registration: bool,
+    /// Checked and marked sent only by the socket writer, after its own ack.
+    policy_registration: Option<Arc<FunctionEntry>>,
     /// A write of it failed: it may have reached the peer anyway.
     write_failed: bool,
     // The payload is dropped before its lease; send_ws borrows the envelope
@@ -1157,6 +1159,7 @@ impl PreparedEnvelope {
             observe_family: false,
             report_lease: None,
             v2_registration: false,
+            policy_registration: None,
             write_failed: false,
             _spare_capacity: lease,
         }
@@ -1857,6 +1860,18 @@ impl RegisterFunction {
         self
     }
 
+    /// Narrow this function's routed calls with a built-in or worker-assigned
+    /// tier name, or an inline JSON object with `grade`, `effects` and optional
+    /// `unknown`. Omitted grants are closed. The engine resolves named tiers.
+    /// A malformed bound is not sent, and the SDK waits for the current engine
+    /// to advertise `fx.function-policy.v1` before publishing any bound.
+    /// Registrations with a bound or a marked request schema always use the
+    /// engine path, even for calls from this worker.
+    pub fn bound(mut self, bound: impl Into<Value>) -> Self {
+        self.message.bound = Some(bound.into());
+        self
+    }
+
     /// The JSON Schema of the observers' `args`, generated from `T`. The
     /// engine validates every `observe` against it (`INVALID_ARGS`) before
     /// the added hooks run, and they read the args with
@@ -2026,6 +2041,8 @@ pub(crate) struct IIIInner {
     /// an older one waits for its new `functionregistered`.
     pub(crate) connection_epoch: AtomicU64,
     pub(crate) engine_fx_context: AtomicBool,
+    /// Cleared on socket change; set solely by that socket's `WorkerRegistered`.
+    engine_function_policy: AtomicBool,
     /// This worker as a caller: `worker_id` from the engine, `worker_name`.
     identity: ArcSwap<Caller>,
     reporter: Reporter,
@@ -2135,6 +2152,7 @@ impl IIIClient {
             warned_unsupported: Mutex::new(HashSet::new()),
             connection_epoch: AtomicU64::new(0),
             engine_fx_context: AtomicBool::new(false),
+            engine_function_policy: AtomicBool::new(false),
             identity: ArcSwap::from_pointee(identity),
             reporter: Reporter::default(),
             hook_timeout_ms: AtomicU64::new(crate::observable::HOOK_TIMEOUT.as_millis() as u64),
@@ -2225,6 +2243,9 @@ impl IIIClient {
     /// new ones once its held frames went out.
     fn next_connection_epoch(&self) {
         self.inner.engine_fx_context.store(false, Ordering::Release);
+        self.inner
+            .engine_function_policy
+            .store(false, Ordering::Release);
         self.inner.connection_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner.observers.lock_or_recover().next_connection();
     }
@@ -2595,15 +2616,23 @@ impl IIIClient {
             message.request_format = message.request_format.take().or(request);
             message.response_format = message.response_format.take().or(response);
         }
+        let function_policy = message.bound.is_some()
+            || message
+                .request_format
+                .as_ref()
+                .is_some_and(crate::payload_function_ref::schema_marks_function_ref);
         let new_entry = |deliver: Option<Arc<dyn ErasedDeliverHook>>, matching: Option<Match>| {
-            Arc::new(FunctionEntry::new(
-                id.clone(),
-                message.declares_v2(),
-                handler.is_some(),
-                local_dispatch,
-                deliver,
-                matching.map(Matcher::new),
-            ))
+            Arc::new(
+                FunctionEntry::new(
+                    id.clone(),
+                    message.declares_v2(),
+                    handler.is_some(),
+                    local_dispatch,
+                    deliver,
+                    matching.map(Matcher::new),
+                )
+                .with_function_policy(function_policy),
+            )
         };
         let envelope = match Self::prepare_envelope(&message.to_message()) {
             Ok(envelope) => envelope,
@@ -2668,7 +2697,12 @@ impl IIIClient {
     /// Sends a function's `registerfunction` on the current connection. One
     /// that needs `observe.v2` waits for this connection's `workerregistered`
     /// to advertise it, and stays unregistered on an engine without it.
-    fn send_registration(&self, entry: &Arc<FunctionEntry>, envelope: PreparedEnvelope) {
+    fn send_registration(&self, entry: &Arc<FunctionEntry>, mut envelope: PreparedEnvelope) {
+        if entry.function_policy {
+            envelope.policy_registration = Some(entry.clone());
+            let _ = self.send_prepared(envelope);
+            return;
+        }
         let epoch = self.connection_epoch();
         if !entry.needs_v2() {
             entry.mark_sent(epoch);
@@ -3720,9 +3754,8 @@ impl IIIClient {
         self.inner.reporter.close();
     }
 
-    /// The registrations to replay on a new connection: every function but
-    /// those that need `observe.v2`, which wait for the engine's
-    /// `WorkerRegistered`.
+    /// Replay ordinary registrations immediately; those requiring `observe.v2`
+    /// or FX function policy wait for the engine's `WorkerRegistered`.
     fn collect_registrations(&self) -> Vec<PreparedEnvelope> {
         let epoch = self.connection_epoch();
         let messages: Vec<Message> = self
@@ -3730,7 +3763,7 @@ impl IIIClient {
             .functions
             .lock_or_recover()
             .values()
-            .filter(|function| !function.observe.needs_v2())
+            .filter(|function| !function.observe.needs_v2() && !function.observe.function_policy)
             .map(|function| {
                 function.observe.mark_sent(epoch);
                 function.message.to_message()
@@ -3778,6 +3811,7 @@ impl IIIClient {
         let mut kept = Vec::with_capacity(queue.len());
         for envelope in queue.drain(..) {
             let replayed = envelope.v2_registration
+                || envelope.policy_registration.is_some()
                 || envelope
                     .registration_key
                     .as_deref()
@@ -3917,6 +3951,34 @@ impl IIIClient {
                 return Ok(());
             }
         }
+        if let Some(entry) = &message.policy_registration {
+            // This runs on the socket loop, which also receives WorkerRegistered.
+            // Replayed/racing envelopes cannot authorize a write on a new socket.
+            if !self
+                .functions()
+                .get(&entry.id)
+                .is_some_and(|data| Arc::ptr_eq(&data.observe, entry))
+            {
+                return Ok(());
+            }
+            if !self.inner.engine_function_policy.load(Ordering::Acquire) {
+                if self.inner.engine_features.load(Ordering::SeqCst) != ENGINE_FEATURES_UNKNOWN {
+                    if !entry.is_revoked() {
+                        self.release_function(entry);
+                    }
+                    tracing::warn!(function_id = %entry.id, code = observe_codes::UNSUPPORTED,
+                        "Function stays unregistered: the engine does not advertise {FEATURE_FX_FUNCTION_POLICY_V1}");
+                }
+                return Ok(());
+            }
+            if entry.needs_v2() && !self.engine_observes_v2() {
+                self.warn_unsupported(vec![entry.id.clone()]);
+                return Ok(());
+            }
+            if !entry.mark_sent(self.connection_epoch()) {
+                return Ok(());
+            }
+        }
         let timeout = self.inner.timings.lock_or_recover().idle_timeout;
         for frame in outbound_ws_frames(message) {
             self.send_ws_frame(ws_tx, frame, timeout).await?;
@@ -4015,6 +4077,10 @@ impl IIIClient {
                     features
                         .iter()
                         .any(|f| f == crate::protocol::FEATURE_FX_CONTEXT_V1),
+                    Ordering::Release,
+                );
+                self.inner.engine_function_policy.store(
+                    features.iter().any(|f| f == FEATURE_FX_FUNCTION_POLICY_V1),
                     Ordering::Release,
                 );
                 // stored before the replay `on_engine_features` starts
@@ -4321,6 +4387,11 @@ impl IIIClient {
             .functions
             .lock_or_recover()
             .get(&function_id)
+            .filter(|function| {
+                !function.observe.function_policy
+                    || (self.inner.engine_function_policy.load(Ordering::Acquire)
+                        && function.observe.sent_on(self.connection_epoch()))
+            })
             .map(|function| (function.handler.clone(), function.observe.clone()));
 
         let Some((Some(handler), entry)) = function else {
@@ -4447,8 +4518,8 @@ impl IIIClient {
         });
     }
 
-    /// The engine's features on this connection are known: register the
-    /// functions that need `observe.v2` (or leave them unregistered), replay
+    /// The engine's features on this connection are known: register functions
+    /// that needed feature negotiation (or leave them unregistered), replay
     /// the observers (or fail them with `UNSUPPORTED`), and name the hook ids
     /// this worker has not registered.
     fn on_engine_features(&self, observe: bool, v2: bool) {
@@ -4463,7 +4534,7 @@ impl IIIClient {
         self.inner
             .engine_observe_last
             .store(observe, Ordering::Relaxed);
-        self.register_v2_functions(v2);
+        self.register_negotiated_functions(v2);
         let epoch = self.connection_epoch();
         let held = std::mem::take(&mut *self.inner.held_frames.lock_or_recover());
         if observe {
@@ -4538,44 +4609,34 @@ impl IIIClient {
         self.inner.reporter.wake.notify_one();
     }
 
-    /// The functions that need `observe.v2`, on a connection whose engine
-    /// just said whether it has it: registered when it does; otherwise left
-    /// unregistered, with one `UNSUPPORTED` warning. The engine does not host
-    /// them on such a connection: one whose registration went out on it is
-    /// withdrawn, and what one kept from an earlier connection (local
-    /// dispatch, its observers, its held reports) is released.
-    fn register_v2_functions(&self, v2: bool) {
+    /// Recompute registrations that needed to wait for this socket's ack.
+    fn register_negotiated_functions(&self, v2: bool) {
         let epoch = self.connection_epoch();
         let pending: Vec<(Arc<FunctionEntry>, Message)> = self
             .functions()
             .values()
-            .filter(|data| data.observe.needs_v2())
+            .filter(|data| data.observe.needs_v2() || data.observe.function_policy)
             .map(|data| (data.observe.clone(), data.message.to_message()))
             .collect();
         if v2 {
             self.inner.warned_unsupported.lock_or_recover().clear();
-            for (entry, message) in pending {
-                if !entry.mark_sent(epoch) {
-                    continue;
+        }
+        let mut unsupported = Vec::new();
+        for (entry, message) in pending {
+            if entry.needs_v2() && !v2 {
+                if entry.sent_on(epoch) {
+                    self.withdraw_registration(&entry);
+                } else if !entry.is_revoked() {
+                    // Release what it kept from the previous connection.
+                    self.release_function(&entry);
                 }
+                unsupported.push(entry.id.clone());
+            } else {
                 match Self::prepare_envelope(&message) {
-                    Ok(envelope) => {
-                        let _ = self.send_prepared(envelope.v2_registration());
-                    }
+                    Ok(envelope) => self.send_registration(&entry, envelope),
                     Err(error) => tracing::warn!(error = %error, "registration rejected locally"),
                 }
             }
-            return;
-        }
-        let mut unsupported = Vec::with_capacity(pending.len());
-        for (entry, _) in pending {
-            if entry.sent_on(epoch) {
-                self.withdraw_registration(&entry);
-            } else if !entry.is_revoked() {
-                // what it kept from an earlier connection, released once
-                self.release_function(&entry);
-            }
-            unsupported.push(entry.id.clone());
         }
         self.warn_unsupported(unsupported);
     }

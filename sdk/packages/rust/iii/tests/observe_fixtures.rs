@@ -411,6 +411,7 @@ fn registerfunction_messages_build_the_fixtures() {
         private: false,
         observable: true,
         effects: None,
+        bound: None,
     };
     assert_eq!(
         serde_json::to_value(plain.to_message()).unwrap(),

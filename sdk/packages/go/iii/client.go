@@ -259,7 +259,8 @@ type RegisterFunctionOptions struct {
 	// LocalDispatch false keeps every Call of this function on the engine path; nil or
 	// true lets Call run it in-process once the engine confirms it (see [Client.Call]:
 	// observers see snapshots of the payload and metadata taken at call start, and a
-	// handler may outlive a caller whose deadline passed).
+	// handler may outlive a caller whose deadline passed). Function policy (a bound or
+	// a marked request schema) always requires routing through the engine.
 	LocalDispatch *bool
 	// Description is a human/LLM-readable summary of the function, sent as
 	// "description" and surfaced by engine::functions::list and
@@ -308,6 +309,7 @@ type registeredFunction struct {
 	message *RegisterFunctionMessage
 	handler Handler
 	observe *functionObservers
+	policy  bool // bound or marked request schema; requires socket negotiation
 }
 
 // invocationOutcome is delivered to a waiting Call when its InvocationResult arrives
@@ -659,8 +661,10 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 	if _, err := prepareJSON(msg); err != nil {
 		return nil, err
 	}
+	policy := len(msg.Bound) != 0 || hasFunctionRefSchema(msg.RequestFormat)
+	// Policy-bearing functions must reach the engine to check their input contract.
 	// A function without a local handler (RegisterHTTPFunction) never runs in-process.
-	localDispatch := handler != nil && (cfg.LocalDispatch == nil || *cfg.LocalDispatch)
+	localDispatch := !policy && handler != nil && (cfg.LocalDispatch == nil || *cfg.LocalDispatch)
 	observe := newFunctionObservers(c, id, localDispatch, msg.Private)
 	// No observer of the function is acked before this call returns: its hook queue
 	// waits for the return from before the function is visible, so also when a
@@ -668,12 +672,19 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 	registered := make(chan struct{})
 	defer close(registered)
 	observe.enqueue(func() { <-registered })
+	if policy {
+		// Serialize insertion and its send with acknowledgment replay and removal.
+		c.observeMu.Lock()
+	}
 	c.mu.Lock()
 	if _, exists := c.functions[id]; exists {
 		c.mu.Unlock()
+		if policy {
+			c.observeMu.Unlock()
+		}
 		return nil, fmt.Errorf("iii: %s(%q): function id already registered", name, id)
 	}
-	fn := registeredFunction{message: msg, handler: handler, observe: observe}
+	fn := registeredFunction{message: msg, handler: handler, observe: observe, policy: policy}
 	c.functions[id] = fn
 	c.observeByID.Store(id, observe)
 	if h := c.functionHooks[id]; h != nil {
@@ -682,6 +693,9 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 	}
 	c.mu.Unlock()
 	c.sendFunction(fn)
+	if policy {
+		c.observeMu.Unlock()
+	}
 	if hook := c.beforeRegisterReturn; hook != nil {
 		hook(id)
 	}
@@ -700,29 +714,48 @@ func (c *Client) needsV2Locked(fn registeredFunction) bool {
 	return h != nil && (h.match != nil || h.deliver != nil)
 }
 
-// sendFunction sends a registration on the live connection, or leaves it to the next
-// connection's replay. A function that needs observe.v2 waits for WorkerRegistered, and
-// stays unregistered (UNSUPPORTED, logged once) when the engine lacks observe.v2.
+// missingFunctionFeatureLocked returns the missing feature that blocks registration.
+// The caller holds mu and has observed WorkerRegistered on this connection.
+func (c *Client) missingFunctionFeatureLocked(fn registeredFunction) string {
+	if fn.policy && !c.engineFeatures[featureFXFunctionPolicy] {
+		return featureFXFunctionPolicy
+	}
+	if c.needsV2Locked(fn) && !c.engineFeatures[FeatureObserveV2] {
+		return FeatureObserveV2
+	}
+	return ""
+}
+
+// sendFunction sends a registration on the live connection or leaves it to replay.
+// The caller holds observeMu for policy-bearing functions.
 func (c *Client) sendFunction(fn registeredFunction) {
 	c.mu.Lock()
-	if c.state != StateConnected {
-		c.mu.Unlock()
-		return
-	}
-	needsV2 := c.needsV2Locked(fn)
-	if needsV2 && !c.registeredOnConnection {
+	if c.state != StateConnected || ((fn.policy || c.needsV2Locked(fn)) && !c.registeredOnConnection) {
 		c.mu.Unlock()
 		return // onWorkerRegistered sends it
 	}
-	unsupported := needsV2 && !c.engineFeatures[FeatureObserveV2]
-	warn := unsupported && c.markUnsupportedLocked(fn)
+	feature, epoch := c.missingFunctionFeatureLocked(fn), c.epoch
+	warn := feature != "" && c.markUnsupportedLocked(fn)
 	c.mu.Unlock()
 	if warn {
-		logUnsupported(fn.message.ID)
+		logUnsupported(fn.message.ID, feature)
 	}
-	if !unsupported {
-		// registration frames are not buffered: the replay on reconnect covers them
+	if feature != "" {
+		return
+	}
+	if fn.policy {
+		// The outbound queue can outlive a connection. This registration cannot.
+		c.queueRegistrationOnEpochLocked(fn.message, epoch)
+	} else {
 		c.sendRegistration(fn.message)
+	}
+}
+
+// queueRegistrationOnEpochLocked orders registration changes on one connection.
+// The caller holds observeMu.
+func (c *Client) queueRegistrationOnEpochLocked(msg any, epoch uint64) {
+	if frame, err := prepareJSON(msg); err == nil {
+		c.queueObserveFrameLocked(observeFrame{data: frame, epoch: epoch})
 	}
 }
 
@@ -739,7 +772,11 @@ func (c *Client) markUnsupportedLocked(fn registeredFunction) bool {
 	return true
 }
 
-func logUnsupported(functionID string) {
+func logUnsupported(functionID, feature string) {
+	if feature == featureFXFunctionPolicy {
+		log.Printf("iii: UNSUPPORTED: function %q has a bound or a marked request schema; it stays unregistered until the worker connects to an engine with %s", functionID, feature)
+		return
+	}
 	log.Printf("iii: UNSUPPORTED: function %q declares args_format, private or observable: false, or sets OnObservationMatch or OnObservationDeliver, "+
 		"which need an engine with observe.v2; it stays unregistered until the worker connects to one", functionID)
 }
@@ -749,15 +786,18 @@ func logUnsupported(functionID string) {
 // unregisters it (UNSUPPORTED), and removing the one that kept a function unregistered
 // registers it.
 func (c *Client) reconsiderRegistration(functionID string) {
+	c.observeMu.Lock()
 	c.mu.Lock()
 	fn, ok := c.functions[functionID]
-	if !ok || c.state != StateConnected || !c.registeredOnConnection || c.engineFeatures[FeatureObserveV2] {
+	epoch := c.epoch
+	if !ok || !c.registeredLocked(epoch) || c.engineFeatures[FeatureObserveV2] || (fn.policy && !c.engineFeatures[featureFXFunctionPolicy]) {
 		c.mu.Unlock()
+		c.observeMu.Unlock()
 		return
 	}
 	needsV2 := c.needsV2Locked(fn)
 	fn.observe.mu.Lock()
-	unsupportedHere := fn.observe.unsupportedEpoch == int64(c.epoch)
+	unsupportedHere := fn.observe.unsupportedEpoch == int64(epoch)
 	fn.observe.mu.Unlock()
 	warn := false
 	switch {
@@ -769,16 +809,30 @@ func (c *Client) reconsiderRegistration(functionID string) {
 		fn.observe.mu.Unlock()
 	}
 	c.mu.Unlock()
+	unregister := &UnregisterFunctionMessage{ID: functionID}
+	if fn.policy {
+		switch {
+		case needsV2 && !unsupportedHere:
+			c.queueRegistrationOnEpochLocked(unregister, epoch)
+		case !needsV2 && unsupportedHere:
+			c.queueRegistrationOnEpochLocked(fn.message, epoch)
+		}
+	}
+	c.observeMu.Unlock()
 	switch {
 	case needsV2 && !unsupportedHere:
 		if warn {
-			logUnsupported(functionID)
+			logUnsupported(functionID, FeatureObserveV2)
 		}
 		fn.observe.release()
 		c.reporter.discardFunction(functionID)
-		c.sendUnregistration(&UnregisterFunctionMessage{ID: functionID})
+		if !fn.policy {
+			c.sendUnregistration(unregister)
+		}
 	case !needsV2 && unsupportedHere:
-		c.sendRegistration(fn.message)
+		if !fn.policy {
+			c.sendRegistration(fn.message)
+		}
 	}
 }
 
@@ -1507,13 +1561,12 @@ func (c *Client) keepaliveLoop(ctx context.Context, conn *websocket.Conn, done c
 
 // onConnect replays the in-memory registry and flushes buffered frames in the order
 // the engine expects: functions, then the offline buffer. Functions
-// that need observe.v2 wait for WorkerRegistered (onWorkerRegistered), which says
-// whether this engine has it.
+// that need engine feature negotiation wait for WorkerRegistered (onWorkerRegistered).
 func (c *Client) onConnect(writerDone <-chan struct{}) {
 	c.mu.Lock()
 	var frames [][]byte
 	for _, fn := range c.functions {
-		if c.needsV2Locked(fn) {
+		if fn.policy || c.needsV2Locked(fn) {
 			continue
 		}
 		if f, err := prepareJSON(fn.message); err == nil {
@@ -1860,6 +1913,9 @@ func (c *Client) enqueueOutboundDirect(frame []byte) {
 func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunctionMessage) {
 	c.mu.Lock()
 	fn, ok := c.functions[msg.FunctionID]
+	if ok && fn.policy && (!c.registeredLocked(epoch) || c.missingFunctionFeatureLocked(fn) != "") {
+		ok = false
+	}
 	runsHooks := msg.InvocationID != nil && c.epoch == epoch && c.registeredOnConnection && c.engineFeatures[FeatureObserveV2]
 	fxNegotiated := c.epoch == epoch && c.registeredOnConnection && c.engineFeatures[featureFXContext]
 	c.mu.Unlock()

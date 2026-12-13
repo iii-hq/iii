@@ -36,6 +36,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(target_features: &[&str]) -> Self {
+        Self::with_policy(target_features, false).await
+    }
+
+    async fn with_policy(target_features: &[&str], with_policy: bool) -> Self {
         let engine = Arc::new(Engine::new());
         let (creator, _creator_rx) = test_support::worker(&engine);
         let (host, mut host_rx) = test_support::worker_with(&engine, test_support::CURRENT_SDK);
@@ -48,15 +52,25 @@ impl Fixture {
         let scope = fx.scope(Some("viewer"), &creator.id.to_string()).unwrap();
         engine.set_worker_fx(&creator.id, fx, scope);
         for (worker, id) in [(&host, SOURCE), (&target, TARGET)] {
-            let msg = serde_json::from_value(json!({
+            let mut frame = json!({
                 "type": "registerfunction", "id": id,
                 "effects": {"grade": "confirmed", "list": []}
-            }))
-            .unwrap();
+            });
+            if id == TARGET && with_policy {
+                frame["bound"] = json!("read-only");
+                let marked = json!({"type":"string","x-iii-function-ref":true});
+                frame["request_format"] = json!({"type":"object", "required":["input"], "properties": {
+                    "input":{"type":"object","properties":{"cb":marked},"required":["cb"]}
+                }});
+            }
+            let msg = serde_json::from_value(frame).unwrap();
             engine.router_msg(worker, &msg).await.unwrap();
         }
         let mut request = test_support::request(OBSERVER, SOURCE, TARGET, None);
-        request.source.raw_input = true;
+        if with_policy {
+            request.source.capture = Some(vec![crate::protocol::Capture::Input]);
+        }
+        request.source.raw_input = !with_policy;
         engine.observers.observe(&engine, &creator, request).await;
         let ack = tokio::time::timeout(WAIT, async {
             loop {
@@ -216,6 +230,49 @@ fn reply(function_id: &str, invocation_id: Uuid, error: Option<ErrorBody>) -> Me
         matched: None,
         delivered: false,
     }
+}
+
+#[tokio::test]
+async fn bound_observer_uses_projected_and_explicit_inputs() {
+    let mut fixture = Fixture::with_policy(&[FEATURE_FX_CONTEXT_V1], true).await;
+    fixture.trigger(json!({"cb":"missing::reference"})).await;
+    tokio::time::timeout(WAIT, async {
+        let observer = fixture.engine.observers.get(OBSERVER).unwrap();
+        while observer.failure_snapshot().get("FX_DENIED") != Some(&1) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("observer must refuse unresolved projected input");
+    // The source itself is a known, effect-free worker function. If the check
+    // reads its original payload instead of the projected envelope, it fails.
+    fixture.trigger(json!({"cb":SOURCE})).await;
+    let (activation, _, restricted) = next_delivery(&mut fixture.target_rx).await;
+    assert!(restricted);
+    fixture
+        .engine
+        .router_msg(&fixture.target, &reply(TARGET, activation, None))
+        .await
+        .unwrap();
+    fixture.assert_counts(1, 0, 0).await;
+    assert_eq!(
+        fixture
+            .explicit(Uuid::new_v4(), json!({"cb":SOURCE}))
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FX_DENIED"
+    );
+    let allowed = fixture.explicit(Uuid::new_v4(), json!({"input":{"cb":SOURCE}}));
+    let (activation, _, restricted) = next_delivery(&mut fixture.target_rx).await;
+    assert!(restricted);
+    fixture
+        .engine
+        .router_msg(&fixture.target, &reply(TARGET, activation, None))
+        .await
+        .unwrap();
+    allowed.await.unwrap().unwrap();
 }
 
 #[tokio::test]

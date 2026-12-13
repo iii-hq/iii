@@ -774,16 +774,23 @@ pub(crate) struct Announcement {
 /// activation costs a pointer, not a copy of the event.
 pub(crate) struct PendingActivation {
     pub event: Arc<Completed>,
+    pub(super) fx_activation_id: Option<String>,
     /// Set while it waits in a queue: the event is charged to the queues'
     /// budget until then.
     queued: Option<Arc<QueueBudget>>,
 }
 
 impl PendingActivation {
+    pub(super) fn with_fx_activation_id(mut self, id: Option<String>) -> Self {
+        self.fx_activation_id = id;
+        self
+    }
+
     /// One that starts now.
     pub(crate) fn running(event: Arc<Completed>) -> Self {
         Self {
             event,
+            fx_activation_id: None,
             queued: None,
         }
     }
@@ -792,6 +799,7 @@ impl PendingActivation {
     pub(crate) fn queued(event: Arc<Completed>, budget: Arc<QueueBudget>) -> Self {
         Self {
             event,
+            fx_activation_id: None,
             queued: Some(budget),
         }
     }

@@ -12,7 +12,7 @@ use std::{
 };
 
 use iii_fx_policy::{
-    EarnedGrade, FunctionId,
+    EarnedGrade, FunctionId, ScopeLimit,
     graph::{Fact, Namespace, NamespaceGraph, Registration, Snapshot, project_registration},
 };
 use serde_json::Value;
@@ -30,16 +30,30 @@ use crate::{
     vm_binary,
 };
 
+use super::bound::Bound;
+
 type Calls = BTreeMap<FunctionId, BTreeSet<FunctionId>>;
 
 struct Definition {
     owner: String,
-    registration: Result<Registration, String>,
+    recorded: Result<Recorded, String>,
+}
+
+pub(super) struct Recorded {
+    registration: Registration,
+    pub needs_payload: bool,
+    pub bound: Result<Option<ScopeLimit>, String>,
+}
+
+#[derive(Default)]
+pub(super) struct EntryEvidence<'a> {
+    pub needs_payload: Option<&'a FunctionId>,
+    pub bound_hop: Option<&'a FunctionId>,
 }
 
 pub(super) struct Evidence {
     pub snapshot: Arc<Snapshot>,
-    definitions: BTreeMap<FunctionId, Result<Registration, String>>,
+    definitions: BTreeMap<FunctionId, Result<Recorded, String>>,
     calls: BTreeMap<String, Calls>,
 }
 
@@ -132,11 +146,15 @@ impl Evidence {
                     warnings.insert(reason.clone());
                     reason
                 });
-                all.entry(id).or_default().push(Definition {
+                all.entry(id.clone()).or_default().push(Definition {
                     owner: key.clone(),
-                    registration: match &problem {
+                    recorded: match &problem {
                         Some(reason) => Err(format!("container '{key}': {reason}")),
-                        None => registration,
+                        None => registration.map(|registration| Recorded {
+                            registration,
+                            needs_payload: entry.get("request").is_some_and(has_function_ref),
+                            bound: recorded_bound(&entry, &id, key, container),
+                        }),
                     },
                 });
             }
@@ -160,12 +178,12 @@ impl Evidence {
                 Err(reason)
             } else {
                 let Some(claim) = claims.pop() else { continue };
-                if let Ok(registration) = &claim.registration {
+                if let Ok(recorded) = &claim.recorded {
                     graph
-                        .register(registration.clone())
+                        .register(recorded.registration.clone())
                         .map_err(|error| FxError::bad(error.to_string()))?;
                 }
-                claim.registration
+                claim.recorded
             };
             definitions.insert(id, definition);
         }
@@ -184,29 +202,34 @@ impl Evidence {
             .filter(|(_, targets)| !targets.is_empty())
     }
 
-    fn definition(&self, id: &FunctionId) -> Result<&Registration, String> {
+    pub(super) fn definition(&self, id: &FunctionId) -> Result<&Recorded, String> {
         self.definitions.get(id).ok_or_else(|| format!("no local interface definition for '{id}'; its owner or hosted status cannot be determined offline"))?.as_ref().map_err(Clone::clone)
     }
 
-    pub fn definition_problem(&self, id: &FunctionId) -> Option<String> {
-        self.definition(id).err()
-    }
-
-    // The graph's policy summary deliberately permits explicit grants for unknown facts.
-    // First ensure this entry relies on real, unambiguous local definitions. Only own
-    // calls grow the closure; copied facts require evidence but never declare edges.
-    pub fn entry_problem(&self, start: &FunctionId) -> Option<String> {
+    // The graph can grant Unknown facts explicitly. First ensure the entry relies
+    // on unambiguous local definitions. Copy provenance is not a real call hop.
+    pub fn entry_evidence<'a>(
+        &'a self,
+        start: &'a FunctionId,
+    ) -> Result<EntryEvidence<'a>, String> {
+        let mut evidence = EntryEvidence::default();
         let mut seen = BTreeSet::new();
-        let mut pending = vec![start];
-        while let Some(id) = pending.pop() {
+        let mut pending = vec![(start, false)];
+        while let Some((id, is_hop)) = pending.pop() {
+            let recorded = self.definition(id)?;
+            if is_hop && !matches!(&recorded.bound, Ok(None)) {
+                // Even the root may occur again as a hop via a cycle. The
+                // entry summary is not evidence for evaluation at that hop.
+                evidence.bound_hop.get_or_insert(id);
+            }
             if !seen.insert(id) {
                 continue;
             }
-            let reg = match self.definition(id) {
-                Ok(reg) => reg,
-                Err(reason) => return Some(reason),
-            };
-            pending.extend(reg.items.calls.iter().rev());
+            if recorded.needs_payload {
+                evidence.needs_payload.get_or_insert(id);
+            }
+            let reg = &recorded.registration;
+            pending.extend(reg.items.calls.iter().rev().map(|id| (id, true)));
             for dependency in reg
                 .items
                 .unknown
@@ -219,13 +242,89 @@ impl Evidence {
                     std::iter::once(&copy.from).chain(target)
                 }))
             {
-                if let Some(reason) = self.definition_problem(dependency) {
-                    return Some(reason);
-                }
+                self.definition(dependency)?;
             }
         }
-        None
+        Ok(evidence)
     }
+}
+
+fn recorded_bound(
+    entry: &Value,
+    id: &FunctionId,
+    key: &str,
+    container: &Container,
+) -> Result<Option<ScopeLimit>, String> {
+    match entry.get("private") {
+        Some(Value::Bool(true)) => {
+            return Err(format!(
+                "'{id}' is private; its function bound is unavailable offline"
+            ));
+        }
+        Some(Value::Bool(false)) | None => (),
+        Some(_) => return Err(format!("'{id}' has an invalid private flag")),
+    }
+    entry
+        .get("bound")
+        .map(|bound| {
+            Bound::parse(bound)
+                .map_err(str::to_owned)
+                .and_then(|bound| bound.resolve(id, key, container.fx.tiers()))
+                .map_err(|reason| format!("'{id}' in container '{key}': {reason}"))
+        })
+        .transpose()
+}
+
+// Visit schema positions only, matching the engine's declaration discovery.
+// A marker in an unsupported or malformed schema is not proof of a static call.
+fn has_function_ref(request: &Value) -> bool {
+    let mut pending = vec![request];
+    while let Some(value) = pending.pop() {
+        let Some(schema) = value.as_object() else {
+            continue;
+        };
+        if schema.contains_key("x-iii-function-ref") {
+            return true;
+        }
+        for key in [
+            "properties",
+            "patternProperties",
+            "dependentSchemas",
+            "dependencies",
+            "$defs",
+            "definitions",
+        ] {
+            if let Some(map) = schema.get(key).and_then(Value::as_object) {
+                pending.extend(map.values());
+            }
+        }
+        for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+            if let Some(list) = schema.get(key).and_then(Value::as_array) {
+                pending.extend(list);
+            }
+        }
+        for key in [
+            "additionalProperties",
+            "additionalItems",
+            "unevaluatedProperties",
+            "unevaluatedItems",
+            "propertyNames",
+            "items",
+            "contains",
+            "not",
+            "if",
+            "then",
+            "else",
+            "contentSchema",
+        ] {
+            match schema.get(key) {
+                Some(Value::Array(items)) if key == "items" => pending.extend(items),
+                Some(child) => pending.push(child),
+                None => (),
+            }
+        }
+    }
+    false
 }
 
 fn load(file: &Path) -> Result<Value, String> {

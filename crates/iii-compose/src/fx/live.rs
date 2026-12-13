@@ -42,10 +42,11 @@ use super::places::{Given, over};
 use super::report::Progress;
 use super::run::{self, Driver, Run as CaseRun, RunError, Started, Step};
 use super::stack::{
-    self, CallsReader, IMAGES, Options, RecordedCall, Sandbox, Stack, WORKER_UP, calls_of,
-    set_mocks,
+    self, CallEvent, CallsReader, IMAGES, Options, Page, RecordedCall, Sandbox, Stack, WORKER_UP,
+    calls_of, read_pages, set_mocks,
 };
 use super::target::{self, BINARY_IMAGE, Member, Run, Target};
+use super::tiers::bound::Bound;
 use super::vm::{Measure, STATE, Size, Vm, archive};
 use crate::spawn::INTERFACE_ENV;
 use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
@@ -947,23 +948,81 @@ impl Live {
     }
 }
 
-/// The entry of a function in the catalog. A failed or odd answer is an
-/// error: the interface lists each function of the target.
-fn catalog_entry<E: std::fmt::Display>(
-    function_id: &str,
-    reply: Result<Value, E>,
-) -> Result<Json, FxError> {
-    let failed = |why: String| FxError::EngineFailed {
+fn catalog_error(function_id: &str, why: &str) -> FxError {
+    FxError::EngineFailed {
         message: format!(
             "the engine did not describe `{function_id}` (engine::functions::info): {why}"
         ),
         log: None,
-    };
-    match reply {
-        Ok(detail @ Value::Object(_)) => Ok(Json::from(&detail)),
-        Ok(other) => Err(failed(format!("it answered {other}, not an object"))),
-        Err(error) => Err(failed(error.to_string())),
     }
+}
+
+type RecordedIdentity = (String, String, Option<String>);
+
+fn recorded_identity<'a>(
+    function_id: &str,
+    owner: &str,
+    identities: Option<&'a BTreeSet<RecordedIdentity>>,
+) -> Result<(&'a str, Option<&'a str>), FxError> {
+    if let Some(identities) = identities
+        && identities.len() == 1
+        && let Some((namespace, worker, owner_id)) = identities.first()
+        && worker == owner
+        && !namespace.trim().is_empty()
+    {
+        return Ok((namespace, owner_id.as_deref()));
+    }
+    Err(catalog_error(
+        function_id,
+        "no unambiguous recorded namespace and owner",
+    ))
+}
+
+fn publication_detail<E: std::fmt::Display>(
+    function_id: &str,
+    namespace: &str,
+    owner: &str,
+    recorded_owner_id: Option<&str>,
+    reply: Result<Value, E>,
+) -> Result<Json, FxError> {
+    let mut detail = reply.map_err(|error| catalog_error(function_id, &error.to_string()))?;
+    if [
+        ("function_id", function_id),
+        ("namespace", namespace),
+        ("worker_name", owner),
+    ]
+    .into_iter()
+    .any(|(field, expected)| detail.get(field).and_then(Value::as_str) != Some(expected))
+    {
+        return Err(catalog_error(
+            function_id,
+            "catalog identity does not match the recorded publication",
+        ));
+    }
+    match detail.get("private") {
+        Some(Value::Bool(true)) => {
+            // Keep the private function's existing evidence, not its bound.
+            if let Some(fields) = detail.as_object_mut() {
+                fields.remove("bound");
+                fields.remove("bound_owner_id");
+            }
+        }
+        Some(Value::Bool(false)) | None => {
+            if let Some(bound) = detail.get("bound") {
+                if recorded_owner_id.is_none()
+                    || detail.get("bound_owner_id").and_then(Value::as_str) != recorded_owner_id
+                {
+                    return Err(catalog_error(
+                        function_id,
+                        "cannot prove that the bound belongs to the recorded connection",
+                    ));
+                }
+                Bound::parse(bound).map_err(|why| catalog_error(function_id, why))?;
+            }
+        }
+        Some(_) => return Err(catalog_error(function_id, "invalid private flag")),
+    }
+    Ok(Json::from(&detail))
 }
 
 /// The case functions that the target has at its turn in the start: each one
@@ -1042,17 +1101,52 @@ impl Driver for Live {
         &mut self,
         functions: &BTreeSet<String>,
     ) -> Result<IndexMap<String, Json>, RunError> {
+        if functions.is_empty() {
+            return Ok(IndexMap::new());
+        }
         let stack = &self.stack;
+        // CallsReader's bare-id index is useful for attributing effects, but
+        // discards namespace. Read the start records with their full identity
+        // before making exact catalog requests. A lost record is not evidence.
+        let mut after = 0;
+        let events = read_pages("engine::calls::events", &mut after, |after| async move {
+            let page = stack
+                .call("engine::calls::events", json!({"after": after}), SHORT)
+                .await
+                .map_err(|error| FxError::EngineFailed {
+                    message: format!("cannot read publication identities: {error}"),
+                    log: None,
+                })?;
+            serde_json::from_value::<Page<CallEvent>>(page).map_err(|error| FxError::EngineFailed {
+                message: format!("invalid publication identities: {error}"),
+                log: None,
+            })
+        })
+        .await?;
+        let mut identities = BTreeMap::<_, BTreeSet<_>>::new();
+        for event in events {
+            if let CallEvent::Register(row) = event
+                && functions.contains(&row.function_id)
+            {
+                identities.entry(row.function_id).or_default().insert((
+                    row.namespace,
+                    row.worker,
+                    row.owner_id,
+                ));
+            }
+        }
         let mut out = IndexMap::new();
         for function_id in functions {
+            let (namespace, owner_id) =
+                recorded_identity(function_id, &self.target, identities.get(function_id))?;
             let reply = stack
                 .call(
                     "engine::functions::info",
-                    json!({ "function_id": function_id }),
+                    json!({ "function_id": function_id, "namespace": namespace }),
                     SHORT,
                 )
                 .await;
-            let detail = catalog_entry(function_id, reply)?;
+            let detail = publication_detail(function_id, namespace, &self.target, owner_id, reply)?;
             out.insert(function_id.clone(), detail);
         }
         Ok(out)
@@ -1104,7 +1198,12 @@ impl Driver for Live {
 fn is_hosted(function_id: &str, reply: Result<Value, iii_sdk::Error>) -> Result<bool, FxError> {
     match reply {
         Err(iii_sdk::Error::Remote { code, .. }) if code == "NOT_FOUND" => Ok(false),
-        reply => catalog_entry(function_id, reply).map(|_| true),
+        Ok(Value::Object(_)) => Ok(true),
+        Ok(other) => Err(catalog_error(
+            function_id,
+            &format!("it answered {other}, not an object"),
+        )),
+        Err(error) => Err(catalog_error(function_id, &error.to_string())),
     }
 }
 
@@ -1363,17 +1462,57 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_entry_is_an_object_or_an_error_that_names_the_function() {
-        let entry = catalog_entry::<String>("w::f", Ok(json!({"description": "d"})));
-        assert_eq!(
-            entry.expect("an entry"),
-            Json::from(&json!({"description": "d"}))
-        );
-        for reply in [Ok(json!(null)), Err("TIMEOUT".to_string())] {
-            let error = catalog_entry("w::f", reply).expect_err("an error");
-            assert_eq!(error.code(), "FX_ENGINE_FAILED");
-            assert!(error.to_string().contains("`w::f`"), "{error}");
+    fn hosted_catalog_check_rejects_an_invalid_detail() {
+        assert!(is_hosted("w::f", Ok(json!({"description":"d"}))).unwrap());
+        let error = is_hosted("w::f", Ok(Value::Null)).unwrap_err();
+        assert_eq!(error.code(), "FX_ENGINE_FAILED");
+        assert!(error.to_string().contains("`w::f`"));
+    }
+
+    #[test]
+    fn a_bound_comes_only_from_the_exact_public_catalog_detail() {
+        let exact = json!({
+            "function_id":"w::f", "namespace":"chosen", "worker_name":"w",
+            "description":"d", "bound_owner_id":"owned", "bound":{"grade":"declared", "effects":{"connects":"all"}}
+        });
+        let publication =
+            |detail| publication_detail::<String>("w::f", "chosen", "w", Some("owned"), Ok(detail));
+        let public = publication(exact.clone()).unwrap();
+        assert_eq!(public.get("bound"), Some(&Json::from(&exact["bound"])));
+        for (field, wrong) in [
+            ("function_id", json!("w::g")),
+            ("namespace", json!("default")),
+            ("worker_name", json!("other")),
+            ("private", json!("false")),
+            ("bound", Value::Null),
+            ("bound_owner_id", json!("replacement")),
+            ("bound_owner_id", Value::Null),
+        ] {
+            let mut detail = exact.clone();
+            detail[field] = wrong;
+            assert!(publication(detail).is_err(), "accepted invalid {field}");
         }
+        assert!(
+            publication_detail::<String>("w::f", "chosen", "w", None, Ok(exact.clone())).is_err()
+        );
+        let mut private = exact;
+        private["private"] = json!(true);
+        let private = publication(private).unwrap();
+        assert!(private.get("bound").is_none());
+        assert_eq!(private.get("description"), Some(&Json::from("d")));
+    }
+
+    #[test]
+    fn bare_id_registration_evidence_must_resolve_to_one_namespace_and_owner() {
+        let mut identities = BTreeSet::from([("chosen".into(), "w".into(), Some("owned".into()))]);
+        assert_eq!(
+            recorded_identity("w::f", "w", Some(&identities)).unwrap(),
+            ("chosen", Some("owned"))
+        );
+        assert!(recorded_identity("w::f", "other", Some(&identities)).is_err());
+        assert!(recorded_identity("w::f", "w", None).is_err());
+        identities.insert(("chosen".into(), "w".into(), Some("replacement".into())));
+        assert!(recorded_identity("w::f", "w", Some(&identities)).is_err());
     }
 
     #[test]

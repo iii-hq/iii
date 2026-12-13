@@ -7,6 +7,9 @@ from typing import Any, ClassVar, Literal
 from iii_helpers.http import HttpInvocationConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ._fx_env import parse_function_bound
+from .iii_constants import FxFunctionBound
+
 
 class MessageType(str, Enum):
     """Message types for iii communication."""
@@ -49,6 +52,8 @@ FEATURE_LOCAL_DISPATCH_V1 = "local-dispatch.v1"
 #: messages of that size whatever version it reports.
 FEATURE_LARGE_MESSAGES_V1 = "large-messages.v1"
 FEATURE_FX_CONTEXT_V1 = "fx.context.v1"
+#: Engine acknowledgment only: bound and marked request schemas are enforced.
+FEATURE_FX_FUNCTION_POLICY_V1 = "fx.function-policy.v1"
 #: What this SDK declares in the ``engine::workers::register`` payload.
 SDK_FEATURES: tuple[str, ...] = (
     FEATURE_OBSERVE_V1,
@@ -448,7 +453,14 @@ class RegisterFunctionMessage(BaseModel):
     #: ``interface.json``, ``{"list", "grade", "laws"}``. The SDK fills it; it is not an
     #: argument of ``register_function``. A malformed value registers the function as ``unknown``.
     effects: dict[str, Any] | None = None
+    #: A function's own FX limit. Absent when no bound was requested.
+    bound: str | dict[str, Any] | None = None
     message_type: MessageType = Field(default=MessageType.REGISTER_FUNCTION, alias="type")
+
+    @field_validator("bound", mode="before")
+    @classmethod
+    def _validate_bound(cls, value: object) -> FxFunctionBound:
+        return parse_function_bound(value)
 
 
 class RegistrationRejectedMessage(_WireModel):

@@ -29,6 +29,7 @@ export type {
   UnobserveMessage,
 } from './iii-types'
 export {
+  FEATURE_FX_FUNCTION_POLICY,
   FEATURE_LARGE_MESSAGES_V1,
   FEATURE_LOCAL_DISPATCH_V1,
   FEATURE_OBSERVE_V1,

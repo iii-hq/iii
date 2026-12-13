@@ -1763,6 +1763,7 @@ impl ObserverRegistry {
         self.remember_runtime();
         let key: FnKey = (namespace.to_string(), function_id.to_string());
         let local_dispatch = self.config().local_dispatch
+            && !engine.function_has_policy(namespace, function_id)
             && worker.session.as_ref().is_none_or(|session| {
                 (session.config.middleware_function_id.is_none()
                     || self.hosts_privately(namespace, function_id, worker.id))

@@ -5,6 +5,7 @@
 // See LICENSE and PATENTS files for details.
 
 mod dispatch_timing;
+mod function_policy;
 mod fx_check;
 mod restricted_context;
 mod sdk_interop;

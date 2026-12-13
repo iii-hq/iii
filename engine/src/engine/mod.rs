@@ -602,6 +602,15 @@ fn restricted_middleware_refusal() -> ErrorBody {
     )
 }
 
+fn stamp_invocation_input(data: &mut Value, worker: Uuid) {
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert(
+            "_caller_worker_id".into(),
+            Value::String(worker.to_string()),
+        );
+    }
+}
+
 fn restricted_http_refusal() -> ErrorBody {
     ErrorBody::new(
         "FX_DENIED",
@@ -696,7 +705,7 @@ impl Engine {
         let invocations = Arc::new(InvocationHandler::new());
         let observers = Arc::new(crate::observer::ObserverRegistry::new());
         let function_owners = Arc::new(DashMap::new());
-        let fx_graphs = Arc::new(fx_graph::FxGraphs::default());
+        let fx_graphs = Arc::new(fx_graph::FxGraphs::new(&functions));
         observers.attach(
             functions.clone(),
             worker_registry.clone(),
@@ -743,7 +752,12 @@ impl Engine {
                 if let Some(observers) = listener.upgrade() {
                     observers.on_function_change(change, namespace, function_id);
                     if changed && let Some(workers) = workers {
-                        fx_graph::refresh_namespace(&observers, &workers, namespace);
+                        fx_graph::refresh_namespace(
+                            &observers,
+                            &workers,
+                            &graph_listener,
+                            namespace,
+                        );
                     }
                 }
             },
@@ -996,6 +1010,7 @@ impl Engine {
                     namespace: namespace.to_string(),
                     function_id: function_id.to_string(),
                     worker: self.worker_label(worker),
+                    owner_id: Some(worker.id.to_string()),
                 },
             ));
         }
@@ -1452,25 +1467,25 @@ impl Engine {
             // `resolved_namespace` is where the function was found: the
             // observer hook keys on it.
             Ok((resolved_namespace, function)) => {
-                let fx_path = match fx_path {
-                    Some(path) => {
-                        let checked = self
-                            .observers
-                            .route(resolved_namespace, function_id, Some(worker.id))
-                            .and_then(|_| {
-                                self.fx_graphs.check_route(
-                                    resolved_namespace,
-                                    function_id,
-                                    &function,
-                                    &path,
-                                )
-                            });
-                        match checked {
-                            Ok(path) => Some(path),
-                            Err(error) => return Ok(Err(error)),
-                        }
+                let fx_path = if fx_path.is_some() || self.fx_graphs.has_policy() {
+                    let checked = self
+                        .observers
+                        .route(resolved_namespace, function_id, Some(worker.id))
+                        .and_then(|_| {
+                            self.fx_graphs.check_route(
+                                resolved_namespace,
+                                function_id,
+                                &function,
+                                fx_path.as_ref(),
+                                fx_graph::RouteInput::Payload(&body),
+                            )
+                        });
+                    match checked {
+                        Ok(path) => path,
+                        Err(error) => return Ok(Err(error)),
                     }
-                    None => None,
+                } else {
+                    None
                 };
                 if !crate::workers::telemetry::is_iii_builtin_function_id(function_id) {
                     crate::workers::telemetry::collector::mark_user_function_invoked();
@@ -1558,13 +1573,7 @@ impl Engine {
 
         let engine = self.clone();
         let worker = worker.clone();
-        // Add caller's worker_id to invocation data as standard metadata
-        if let Some(obj) = data.as_object_mut() {
-            obj.insert(
-                "_caller_worker_id".to_string(),
-                serde_json::json!(worker.id.to_string()),
-            );
-        }
+        stamp_invocation_input(&mut data, worker.id);
         let incoming_traceparent = traceparent.clone();
         let incoming_baggage = baggage.clone();
         // Pass the incoming caller context straight through so the downstream
@@ -2268,7 +2277,10 @@ impl Engine {
                         data,
                         action.as_ref(),
                         caller.as_deref(),
-                        fx_path.is_none(),
+                        fx_path.is_none()
+                            && !self
+                                .fx_graphs
+                                .policy_bearing(effective_namespace(namespace), function_id),
                     )
                     .await
                 {
@@ -2443,7 +2455,11 @@ impl Engine {
                         worker.id,
                     ) {
                         // This forwarding path cannot carry a restricted continuation.
-                        if fx_path.is_some() {
+                        if fx_path.is_some()
+                            || self
+                                .fx_graphs
+                                .policy_bearing(effective_namespace(namespace), function_id)
+                        {
                             if let Some(id) = invocation_id.filter(|_| {
                                 !matches!(action, Some(crate::protocol::CallAction::Void))
                             }) {
@@ -2523,8 +2539,8 @@ impl Engine {
 
                 match action {
                     Some(crate::protocol::CallAction::Enqueue { queue }) => {
-                        if let Some(path) = &fx_path {
-                            let ns = effective_namespace(namespace);
+                        let ns = effective_namespace(namespace);
+                        if fx_path.is_some() || self.fx_graphs.policy_bearing(ns, function_id) {
                             let checked = self
                                 .observers
                                 .route(ns, function_id, Some(worker.id))
@@ -2532,7 +2548,13 @@ impl Engine {
                                     self.resolve_function_handler(namespace.as_deref(), function_id)
                                 })
                                 .and_then(|(ns, handler)| {
-                                    self.fx_graphs.check_route(ns, function_id, &handler, path)
+                                    self.fx_graphs.check_route(
+                                        ns,
+                                        function_id,
+                                        &handler,
+                                        fx_path.as_ref(),
+                                        fx_graph::RouteInput::Payload(data),
+                                    )
                                 });
                             if let Err(error) = checked {
                                 if let Some(id) = invocation_id {
@@ -2992,6 +3014,7 @@ impl Engine {
                 args_format,
                 private,
                 observable,
+                bound,
                 observe,
                 effects,
             } => {
@@ -3190,6 +3213,42 @@ impl Engine {
                     return Ok(());
                 }
 
+                let policy = {
+                    let assigned = self.worker_registry.fx_scope(&worker.id).flatten();
+                    crate::fx::function_policy::FunctionPolicy::compile(
+                        &reg_id,
+                        bound.as_ref(),
+                        req.as_ref(),
+                        assigned.as_deref(),
+                        options.private,
+                    )
+                    .and_then(|policy| {
+                        if policy.is_some() && invocation.is_some() {
+                            Err("HTTP invocation registrations cannot carry function policy")
+                        } else {
+                            Ok(policy.map(Arc::new))
+                        }
+                    })
+                };
+                let policy = match policy {
+                    Ok(policy) => policy,
+                    Err(reason) => {
+                        tracing::warn!(worker_id = %worker.id, function_id = %reg_id, %reason,
+                            "refusing invalid function policy");
+                        self.send_msg(
+                            worker,
+                            Message::RegistrationRejected {
+                                code: "INVALID_FUNCTION_POLICY".into(),
+                                namespace: namespace.clone(),
+                                worker_name: None,
+                                function_id: Some(reg_id.clone()),
+                                owner_worker_id: String::new(),
+                            },
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                };
                 let request = PublicationRequest::new(
                     &self.publication_gates,
                     (namespace.clone(), reg_id.clone()),
@@ -3318,7 +3377,11 @@ impl Engine {
                         .ok()
                         .map(Arc::new)
                     });
+                    if policy.is_some() {
+                        self.fx_graphs.enable_policy();
+                    }
                     let publication = fx_graph::WorkerPublication {
+                        policy,
                         owner: worker.id,
                         namespace: namespace.clone(),
                         function_id: reg_id.clone(),
@@ -3678,6 +3741,10 @@ impl Engine {
         .await
     }
 
+    pub(crate) fn function_has_policy(&self, namespace: &str, function_id: &str) -> bool {
+        self.fx_graphs.policy_bearing(namespace, function_id)
+    }
+
     fn internal_function_handler(
         &self,
         namespace: &str,
@@ -3714,16 +3781,28 @@ impl Engine {
         let traceparent = inject_traceparent_from_context(&ctx);
         let baggage = inject_baggage_from_context(&ctx);
         let mut invocation_ctx = crate::observer::InvocationCtx::internal_forward(namespace);
-        if let Some(fx) = invocation_ctx.fx_delivery() {
-            let checked = self
-                .observers
-                .route(namespace, &function_id, None)
+        let path = invocation_ctx.fx_delivery().map(|fx| fx.path());
+        if path.is_some() || self.fx_graphs.has_policy() {
+            let checked =
+                if path.is_some() || self.fx_graphs.policy_bearing(namespace, &function_id) {
+                    self.observers
+                        .route(namespace, &function_id, None)
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
                 .and_then(|_| {
-                    self.fx_graphs
-                        .check_route(namespace, &function_id, &function, fx.path())
+                    self.fx_graphs.check_route(
+                        namespace,
+                        &function_id,
+                        &function,
+                        path,
+                        fx_graph::RouteInput::Payload(&input),
+                    )
                 });
             match checked {
-                Ok(path) => invocation_ctx = invocation_ctx.with_fx_path(path, namespace),
+                Ok(Some(path)) => invocation_ctx = invocation_ctx.with_fx_path(path, namespace),
+                Ok(None) => (),
                 Err(error) => return std::future::ready(Err(error)).left_future(),
             }
         }
@@ -5824,6 +5903,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
 
@@ -5931,6 +6011,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -6002,6 +6083,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
 
@@ -6088,6 +6170,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
 
@@ -6656,6 +6739,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -6698,6 +6782,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
         engine
@@ -6786,6 +6871,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
                 effects: None,
             };
             engine
@@ -6812,6 +6898,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
                 effects: None,
             };
             engine
@@ -6843,6 +6930,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
         engine
@@ -6886,6 +6974,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
 
@@ -6994,6 +7083,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
                 effects: None,
             };
             engine.router_msg(&worker, &shadow).await.unwrap();
@@ -7091,6 +7181,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
         engine.router_msg(&worker, &early).await.unwrap();
@@ -7178,6 +7269,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
         engine
@@ -7276,6 +7368,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
         engine
@@ -7387,6 +7480,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
         engine
@@ -7458,6 +7552,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -7563,6 +7658,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -8401,6 +8497,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
 
@@ -8532,6 +8629,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
         engine
@@ -8585,6 +8683,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
                 effects: None,
             };
             engine
@@ -8977,6 +9076,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
         engine
@@ -9034,6 +9134,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
         engine
@@ -9140,6 +9241,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
 
@@ -9280,6 +9382,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -9375,6 +9478,7 @@ mod tests {
                         private: false,
                         observable: true,
                         observe: None,
+                        bound: None,
                         effects: None,
                     },
                 )
@@ -9407,6 +9511,7 @@ mod tests {
                             private: false,
                             observable: true,
                             observe: None,
+                            bound: None,
                             effects: None,
                         },
                     )
@@ -9475,6 +9580,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -9534,6 +9640,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -9610,6 +9717,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -9775,6 +9883,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
                 effects: None,
             };
             engine
@@ -9867,6 +9976,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -9896,6 +10006,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -9997,6 +10108,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         };
 
@@ -10276,6 +10388,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         }
     }
@@ -11063,6 +11176,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -11441,6 +11555,7 @@ mod tests {
             private: false,
             observable,
             observe: None,
+            bound: None,
             effects: None,
         };
         let answer = |function_id: &str, output: &str| Message::InvocationResult {

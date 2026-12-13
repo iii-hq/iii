@@ -1843,8 +1843,13 @@ impl ObserverRegistry {
             drop_event(observer, observe_codes::INACTIVE);
             return false;
         }
+        let mut fx_activation_id = None;
         if let Some(deps) = self.deps.get()
-            && let Err(error) = self.check_fx_activation(deps, observer, &completed.source, None)
+            && let Err(error) =
+                self.check_fx_activation(deps, observer, &completed.source, None, &mut || {
+                    let id = fx_activation_id.get_or_insert_with(|| super::new_uuid().to_string());
+                    payload(observer, completed, id, None)
+                })
         {
             tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
             count_failure(observer, failure_reasons::FX_DENIED);
@@ -1880,14 +1885,17 @@ impl ObserverRegistry {
             }
             let run_now = if flow.running < observer.policy.max_in_flight && flow.queue.is_empty() {
                 flow.running += 1;
-                Some(PendingActivation::running(completed.clone()))
+                Some(
+                    PendingActivation::running(completed.clone())
+                        .with_fx_activation_id(fx_activation_id),
+                )
             } else if flow.queue.len() < observer.policy.max_queue
                 && self.queue_budget.charge(completed)
             {
-                flow.queue.push_back(PendingActivation::queued(
-                    completed.clone(),
-                    self.queue_budget.clone(),
-                ));
+                flow.queue.push_back(
+                    PendingActivation::queued(completed.clone(), self.queue_budget.clone())
+                        .with_fx_activation_id(fx_activation_id),
+                );
                 None
             } else {
                 drop(flow);
@@ -1941,11 +1949,16 @@ impl ObserverRegistry {
             count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
             return;
         };
+        let activation_id = pending
+            .fx_activation_id
+            .clone()
+            .unwrap_or_else(|| super::new_uuid().to_string());
         let fx_path = match self.check_fx_activation(
             deps,
             observer,
             &pending.event.source,
             Some(&handler),
+            &mut || payload(observer, &pending.event, &activation_id, None),
         ) {
             Ok(path) => path,
             Err(error) => {
@@ -1965,7 +1978,6 @@ impl ObserverRegistry {
         // answers.
         let mut event = pending.event.clone();
         drop(pending);
-        let activation_id = super::new_uuid().to_string();
         // A target a worker connection hosts gets the event's payloads as
         // the JSON text every activation of the event shares; any other gets
         // its own values, moved out of the event when it is the last holder.
@@ -2391,15 +2403,16 @@ impl ObserverRegistry {
     pub(crate) async fn observer_call_with_fx(
         self: &Arc<Self>,
         worker: &WorkerConnection,
-        call: ObserverCall,
+        mut call: ObserverCall,
         parent: Option<FxPath>,
     ) -> Result<Option<Value>, ErrorBody> {
+        call.data = unstamped(call.data);
         let admitted = self
             .check_observer_call(worker.id, &call)
             .and_then(|observer| {
                 let depth = call.observe_depth.unwrap_or(0);
                 let checked = self
-                    .prepare_fx_observer_call(&observer, worker.id, parent)
+                    .prepare_fx_observer_call(&observer, worker.id, parent, &call.data)
                     .inspect_err(|error| {
                         if error.code == "FX_DENIED" {
                             count_failure(&observer, failure_reasons::FX_DENIED);
@@ -2590,7 +2603,7 @@ impl ObserverRegistry {
         };
         let (target_namespace, target_function) = &*observer.target;
         let (handler, fx_path) = match checked {
-            Some((handler, path)) => (handler, Some(path)),
+            Some((handler, path)) => (handler, path),
             None => match deps
                 .functions
                 .get_handler(target_namespace, target_function)
@@ -2648,7 +2661,7 @@ impl ObserverRegistry {
             (!observer.is_engine_owned()).then_some(observing.connection),
             target_function.clone(),
             target_namespace,
-            unstamped(call.data),
+            call.data,
             handler,
             call.traceparent,
             call.baggage,

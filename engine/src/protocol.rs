@@ -246,6 +246,13 @@ pub enum Message {
         /// not its registration (see [`crate::fx::FunctionEffects::parse`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effects: Option<Value>,
+        /// A function-local scope, validated before claiming or publishing the handler.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        bound: Option<Value>,
     },
     UnregisterFunction {
         id: String,
@@ -539,13 +546,16 @@ pub const FEATURE_OBSERVE_CAPTURE: &str = "observe.capture";
 pub const FEATURE_LOCAL_DISPATCH_V1: &str = "local-dispatch.v1";
 /// What this engine advertises in [`Message::WorkerRegistered`], in this
 /// order.
-pub const ENGINE_FEATURES: [&str; 5] = [
+pub const ENGINE_FEATURES: [&str; 6] = [
     FEATURE_OBSERVE_V1,
     FEATURE_OBSERVE_V2,
     FEATURE_OBSERVE_CAPTURE,
     FEATURE_LOCAL_DISPATCH_V1,
     FEATURE_FX_CONTEXT_V1,
+    FEATURE_FX_FUNCTION_POLICY_V1,
 ];
+/// Engine feature: function registrations enforce bounds and marked payload references.
+pub const FEATURE_FX_FUNCTION_POLICY_V1: &str = "fx.function-policy.v1";
 /// The peer can preserve an engine-owned delivery reference across local calls.
 pub const FEATURE_FX_CONTEXT_V1: &str = "fx.context.v1";
 /// Worker feature, declared on `engine::workers::register` and never
@@ -2106,6 +2116,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         });
         assert_no_new_keys(&Message::InvocationResult {
@@ -2673,7 +2684,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_advertises_observe_capture_local_dispatch_and_fx_context() {
+    fn engine_advertises_fx_context_and_function_policy() {
         assert_eq!(
             super::engine_features(),
             vec![
@@ -2682,6 +2693,7 @@ mod tests {
                 "observe.capture".to_string(),
                 "local-dispatch.v1".to_string(),
                 "fx.context.v1".to_string(),
+                "fx.function-policy.v1".to_string(),
             ]
         );
         assert_eq!(super::FEATURE_OBSERVE_CAPTURE, "observe.capture");

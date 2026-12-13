@@ -875,6 +875,8 @@ pub(crate) struct FunctionEntry {
     pub(crate) id: String,
     /// Declares `args_format`, `private` or `observable: false`.
     declares_v2: bool,
+    /// Carries an FX bound or a payload reference schema declaration.
+    pub(crate) function_policy: bool,
     /// Has a handler here and was not registered with `local_dispatch(false)`.
     wants_local: bool,
     /// The namespace the engine registered it in (`functionregistered`).
@@ -933,6 +935,7 @@ impl FunctionEntry {
         Self {
             id,
             declares_v2,
+            function_policy: false,
             wants_local: has_handler && local_option,
             namespace: ArcSwapOption::empty(),
             local_dispatch: AtomicBool::new(false),
@@ -951,6 +954,12 @@ impl FunctionEntry {
             registered,
             sent_epoch: AtomicU64::new(NOT_SENT),
         }
+    }
+
+    pub(crate) fn with_function_policy(mut self, required: bool) -> Self {
+        self.function_policy = required;
+        self.wants_local &= !required;
+        self
     }
 
     /// One atomic load.

@@ -83,7 +83,9 @@ export type RemoteFunctionData = {
   handler?: InternalFunctionHandler
   /** Observers of this function as the engine pushed them, and local dispatch state. */
   observe: FunctionObservers
-  /** The connection (`epoch`) the registration was sent on; registrations that need `observe.v2` wait for it. */
+  /** Whether this registration requires engine-side FX policy. */
+  requiresFunctionPolicy: boolean
+  /** The connection (`epoch`) the registration was sent on. */
   sentEpoch?: number
 }
 

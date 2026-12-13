@@ -72,6 +72,9 @@ pub struct Registered {
     pub function_id: String,
     /// The name of the worker, or the id of its connection before it has one.
     pub worker: String,
+    /// The registering connection, independent of its reusable name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

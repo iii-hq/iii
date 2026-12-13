@@ -135,6 +135,85 @@ fn evaluate_entry_never_grants_what_the_entry_denies() {
 }
 
 #[test]
+fn resolved_refs_join_full_entries_but_copies_only_veto() {
+    let mut graph = graph_of("shop");
+    let mut leaf = effect(reg("leaf::run", "leaf", G::Declared), Access::Write, "w:A");
+    leaf.items.connections.insert(c("w:A"));
+    leaf.items.unnamed_connections = u32::MAX;
+    leaf.items.io = true;
+    graph.register(leaf).unwrap();
+    graph
+        .register(effect(
+            reg("local::run", "local", G::Confirmed),
+            Access::Write,
+            "w:Local",
+        ))
+        .unwrap();
+
+    let mut first = calls(reg("ref::first", "ref", G::Confirmed), &["leaf::run"]);
+    first.items.copies.insert(copy_of(
+        "leaf::run",
+        G::SelfDeclared,
+        Fact::Resource(Access::Write, e("stale:Only")),
+    ));
+    graph.register(first).unwrap();
+    let mut second = effect(
+        reg("ref::second", "ref", G::Confirmed),
+        Access::Write,
+        "w:Z",
+    );
+    second.items.connections.extend([c("w:Z"), c("w:A")]);
+    second.items.unnamed_connections = 1;
+    graph.register(second).unwrap();
+    graph
+        .register(effect(
+            calls(reg("target::run", "target", G::Confirmed), &["local::run"]),
+            Access::Write,
+            "w:Z",
+        ))
+        .unwrap();
+
+    let target = view(&graph, "target::run");
+    let first = view(&graph, "ref::first");
+    let second = view(&graph, "ref::second");
+    let path = [serde_json::from_value(json!({
+        "origin": {"worker": "support"},
+        "tiers": [{"name": "writer", "effects": {"write": ["w"], "io": true, "connects": "all"}, "grade": "declared"}]
+    }))
+    .unwrap()];
+
+    for (mode, writes) in [
+        (SummaryMode::Entry, &["w:A", "w:Local", "w:Z"][..]),
+        (SummaryMode::Hop, &["w:A", "w:Z"][..]),
+    ] {
+        let summaries = target.summaries_with_refs(mode, &[&first, &second]);
+        assert_eq!(
+            summaries,
+            target.summaries_with_refs(mode, &[&second, &first])
+        );
+        let (effective, guard) = summaries;
+        assert_eq!(effective.function_id(), &target.function_id);
+        assert_eq!(effective.effective_grade(), G::Declared);
+        assert_eq!(names(&effective, Access::Write), writes);
+        assert_eq!(effective.connects(), &[c("w:A"), c("w:Z")]);
+        assert_eq!(effective.unnamed_connections(), u32::MAX);
+        assert!(effective.io());
+        assert!(crate::evaluate(&path, &effective).is_ok());
+
+        assert_eq!(guard.effective_grade(), G::SelfDeclared);
+        let denial = crate::evaluate(&path, &guard).unwrap_err();
+        assert_eq!(denial.function_id, target.function_id);
+        assert_eq!(
+            denial.reason,
+            crate::Reason::Effect {
+                level: Level::Write,
+                name: e("stale:Only")
+            }
+        );
+    }
+}
+
+#[test]
 fn closure_matches_an_independent_fixed_point_oracle() {
     const N: usize = 8;
     // The oracle owns its own description of the graph; it never reads the engine's maps.

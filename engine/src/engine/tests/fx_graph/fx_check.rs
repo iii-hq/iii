@@ -504,6 +504,7 @@ async fn preview_reports_legacy_and_external_transport_only_for_restricted_deliv
     );
     PUBLICATION.sync_scope(
         WorkerPublication {
+            policy: None,
             namespace: ns.into(),
             function_id: external.into(),
             owner: host.id,

@@ -4,6 +4,8 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+mod function_bounds;
+
 use super::*;
 use crate::{
     fx::context::FxPath, protocol::FEATURE_FX_CONTEXT_V1,
@@ -18,15 +20,100 @@ use iii_sdk::{CallRequest, InitOptions, RegisterFunction, WorkerIdentityMode};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
     net::TcpListener,
-    sync::{Notify, oneshot, watch},
+    sync::{Notify, watch},
+    task::JoinHandle,
     time::timeout,
 };
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn sdk_options() -> InitOptions {
+    InitOptions {
+        identity: WorkerIdentityMode::Explicit,
+        otel: Some(iii_helpers::observability::OtelConfig {
+            enabled: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+struct TestSocket {
+    url: String,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl TestSocket {
+    async fn start(engine: &Arc<Engine>) -> Self {
+        // Only the mount is test-specific; the upgrade runs the normal engine socket.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let (stop, shutdown) = watch::channel(false);
+        let mut server_shutdown = shutdown.clone();
+        let server_engine = engine.clone();
+        let app = axum::Router::new().route(
+            "/",
+            get(
+                move |ws: WorkerSocketUpgrade,
+                      uri: Uri,
+                      headers: HeaderMap,
+                      ConnectInfo(peer): ConnectInfo<SocketAddr>| {
+                    let engine = server_engine.clone();
+                    let shutdown = shutdown.clone();
+                    async move {
+                        ws.max_message_size(crate::workers::worker::MAX_JSON_MESSAGE_BYTES)
+                            .on_upgrade(move |socket| async move {
+                                engine
+                                    .handle_worker(
+                                        socket,
+                                        peer,
+                                        uri,
+                                        headers,
+                                        Default::default(),
+                                        shutdown,
+                                    )
+                                    .await
+                                    .unwrap();
+                            })
+                    }
+                },
+            ),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = server_shutdown.wait_for(|stopping| *stopping).await;
+            })
+            .await
+            .unwrap();
+        });
+        Self { url, stop, task }
+    }
+
+    async fn shutdown(mut self) {
+        self.stop.send_replace(true);
+        timeout(WAIT, &mut self.task)
+            .await
+            .expect("socket shutdown")
+            .unwrap();
+    }
+}
+
+impl Drop for TestSocket {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        self.task.abort();
+    }
+}
 
 #[tokio::test]
 async fn restricted_sdk_child_round_trip() {
     const HOST: &str = "interop::host";
     const LEAF: &str = "interop::leaf";
-    const WAIT: Duration = Duration::from_secs(10);
     ensure_default_meter();
     let engine = Arc::new(Engine::new());
     crate::workers::engine_fn::EngineFunctionsWorker::new(engine.clone())
@@ -45,63 +132,8 @@ async fn restricted_sdk_child_round_trip() {
             }
         }));
 
-    // Only the HTTP mount is test-specific. The upgraded socket uses the engine's
-    // normal reader, feature negotiation, invocation router and writer.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}/", listener.local_addr().unwrap());
-    let (stop, shutdown) = watch::channel(false);
-    let (done, closed) = oneshot::channel();
-    let server_engine = engine.clone();
-    let app = axum::Router::new().route(
-        "/",
-        get(
-            move |ws: WorkerSocketUpgrade,
-                  uri: Uri,
-                  headers: HeaderMap,
-                  ConnectInfo(peer): ConnectInfo<SocketAddr>| {
-                let engine = server_engine.clone();
-                let shutdown = shutdown.clone();
-                async move {
-                    ws.max_message_size(crate::workers::worker::MAX_JSON_MESSAGE_BYTES)
-                        .on_upgrade(move |socket| async move {
-                            engine
-                                .handle_worker(
-                                    socket,
-                                    peer,
-                                    uri,
-                                    headers,
-                                    Default::default(),
-                                    shutdown,
-                                )
-                                .await
-                                .unwrap();
-                        })
-                }
-            },
-        ),
-    );
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async {
-            let _ = closed.await;
-        })
-        .await
-        .unwrap();
-    });
-    let sdk = iii_sdk::register_worker(
-        &url,
-        InitOptions {
-            identity: WorkerIdentityMode::Explicit,
-            otel: Some(iii_helpers::observability::OtelConfig {
-                enabled: Some(false),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    );
+    let socket = TestSocket::start(&engine).await;
+    let sdk = iii_sdk::register_worker(&socket.url, sdk_options());
     sdk.wait_until_registered(WAIT).await.unwrap();
     let _function = sdk.register_function(
         HOST,
@@ -182,7 +214,5 @@ async fn restricted_sdk_child_round_trip() {
     timeout(WAIT, sdk.shutdown_async())
         .await
         .expect("SDK shutdown");
-    stop.send_replace(true);
-    done.send(()).unwrap();
-    timeout(WAIT, server).await.unwrap().unwrap();
+    socket.shutdown().await;
 }

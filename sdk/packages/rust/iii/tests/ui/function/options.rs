@@ -1,7 +1,7 @@
 use iii_sdk::Error;
 use serde_json::Value;
 
-#[iii_sdk::function(function_id = "orders::get", bound = "read-only")]
+#[iii_sdk::function(function_id = "orders::get", bound = "read-only", bound = "enforced")]
 pub async fn get(order: Value) -> Result<Value, Error> {
     Ok(order)
 }

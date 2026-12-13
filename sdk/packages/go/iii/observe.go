@@ -453,7 +453,7 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 		c.engineFeatures[f] = true
 	}
 	c.registeredOnConnection = true
-	supported, v2, epoch := c.engineFeatures[FeatureObserveV1], c.engineFeatures[FeatureObserveV2], c.epoch
+	supported, epoch := c.engineFeatures[FeatureObserveV1], c.epoch
 	handles := make([]*ObserverHandle, 0, len(c.observers))
 	for _, h := range c.observers {
 		// a refused handle has its final answer: it is not sent again
@@ -466,17 +466,20 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	var held []*RegisterFunctionMessage
 	var unsupported []registeredFunction
 	var warn []string
+	missing := map[string]string{}
 	for id, fn := range c.functions {
-		if !c.needsV2Locked(fn) {
+		if !fn.policy && !c.needsV2Locked(fn) {
 			continue
 		}
-		if v2 {
+		feature := c.missingFunctionFeatureLocked(fn)
+		if feature == "" {
 			held = append(held, fn.message)
 			continue
 		}
 		unsupported = append(unsupported, fn)
 		if c.markUnsupportedLocked(fn) {
 			warn = append(warn, id)
+			missing[id] = feature
 		}
 	}
 	c.checkHookIDsLater(epoch)
@@ -488,12 +491,10 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	// The held registrations go through the observe pump, on this connection only and
 	// ahead of the observers that may name them as targets.
 	for _, m := range held {
-		if frame, err := prepareJSON(m); err == nil {
-			c.queueObserveFrameLocked(observeFrame{data: frame, epoch: epoch})
-		}
+		c.queueRegistrationOnEpochLocked(m, epoch)
 	}
 	for _, id := range warn {
-		logUnsupported(id)
+		logUnsupported(id, missing[id])
 	}
 	for _, fn := range unsupported {
 		fn.observe.release()

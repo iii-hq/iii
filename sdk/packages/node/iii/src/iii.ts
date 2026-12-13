@@ -40,7 +40,7 @@ import {
 } from './errors'
 import { compileFilter, FilterError } from './filter'
 import { forgetDefinitions, registerDefinitions } from './fn'
-import { FX_ENV, type FxOptions, type FxRegistration, parseFxEnv, parseFxOptions } from './fx-env'
+import { FX_ENV, type FxOptions, type FxRegistration, parseFunctionBound, parseFxEnv, parseFxOptions } from './fx-env'
 import {
   DEFAULT_BRIDGE_RECONNECTION_CONFIG,
   DEFAULT_INVOCATION_TIMEOUT_MS,
@@ -51,6 +51,7 @@ import {
   WS_IDLE_TIMEOUT_MS,
   WS_PING_INTERVAL_MS,
 } from './iii-constants'
+import { hasPayloadFunctionRef } from './payload-function-ref'
 import { announceProcess } from './process-marker'
 
 // Main JSON outbound single-frame threshold: 16 MiB (16,777,216 bytes).
@@ -86,6 +87,7 @@ import {
   type CallRequest,
   type ErrorBody,
   FEATURE_FX_CONTEXT,
+  FEATURE_FX_FUNCTION_POLICY,
   FEATURE_OBSERVE_CAPTURE,
   FEATURE_OBSERVE_V1,
   FEATURE_OBSERVE_V2,
@@ -195,7 +197,11 @@ const FUNCTION_NAMESPACE_CONFLICT = 'FUNCTION_NAMESPACE_CONFLICT'
  * 11): its `args_format` is not a valid JSON Schema, or the engine does not
  * support what it declares. The connection stays open -- non-fatal.
  */
-const FUNCTION_REJECTIONS: ReadonlySet<string> = new Set(['INVALID_ARGS_FORMAT', 'UNSUPPORTED'])
+const FUNCTION_REJECTIONS: ReadonlySet<string> = new Set([
+  'INVALID_ARGS_FORMAT',
+  'INVALID_FUNCTION_POLICY',
+  'UNSUPPORTED',
+])
 
 /** Why `call` refuses a call through an observer that names metadata (v2 §4.6, decision 53); the same in every SDK. */
 const OBSERVER_CALL_METADATA =
@@ -645,7 +651,8 @@ class Sdk implements IIIClient {
 
     // `localDispatch` is this SDK's alone; `private: false` and
     // `observable: true` are the defaults and are not sent.
-    const { localDispatch, private: isPrivate, observable, ...wireOptions } = options ?? {}
+    const { localDispatch, private: isPrivate, observable, bound: givenBound, ...wireOptions } = options ?? {}
+    const bound = parseFunctionBound(givenBound)
     // iii fx: a schema of the options wins; else the one of `interface.json`.
     const schemas = this.interface.schemas(functionId)
     const registration = {
@@ -679,11 +686,21 @@ class Sdk implements IIIClient {
             },
           },
     )
+    const retainedBound = bound ?? parseFunctionBound(fullMessage.bound)
+    if (retainedBound !== undefined) fullMessage.bound = retainedBound
+    const requiresFunctionPolicy = retainedBound !== undefined || hasPayloadFunctionRef(fullMessage.request_format)
     // Refused here when too large, before anything is retained.
     const frame = this.prepareJson(this.toWireFormat(MessageType.RegisterFunction, fullMessage))
 
-    const observe = new FunctionObservers(functionId, localDispatch !== false, isHandler, this.observeHost)
-    const fn: RemoteFunctionData = { message: fullMessage, observe }
+    // Calls to these functions must pass the engine's policy checks, even
+    // when the engine otherwise permits local dispatch for this worker.
+    const observe = new FunctionObservers(
+      functionId,
+      localDispatch !== false && !requiresFunctionPolicy,
+      isHandler,
+      this.observeHost,
+    )
+    const fn: RemoteFunctionData = { message: fullMessage, observe, requiresFunctionPolicy }
     if (isHandler) {
       fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler)
     }
@@ -725,7 +742,9 @@ class Sdk implements IIIClient {
         // A stale ref (the id was unregistered and registered again) must not
         // touch the registration that replaced it: nothing to do.
         if (this.functions.get(functionId) !== fn) return
-        this.sendMessage(MessageType.UnregisterFunction, { id: functionId }, true)
+        if (!requiresFunctionPolicy || fn.sentEpoch === this.connectionEpoch) {
+          this.sendMessage(MessageType.UnregisterFunction, { id: functionId }, true)
+        }
         this.functions.delete(functionId)
         observe.dispose()
       },
@@ -821,31 +840,30 @@ class Sdk implements IIIClient {
     )
   }
 
-  /**
-   * Whether the function's `registerfunction` may go out on the current
-   * connection now. One that needs `observe.v2` waits for this connection's
-   * `WorkerRegistered`, and stays unregistered (`holdUnsupported`) when the
-   * engine does not advertise it (decision 41).
-   */
+  private missingRegistrationFeature(functionId: string, fn: RemoteFunctionData): string | undefined {
+    if (fn.requiresFunctionPolicy && !this.engineFeatures.has(FEATURE_FX_FUNCTION_POLICY)) {
+      return FEATURE_FX_FUNCTION_POLICY
+    }
+    if (this.needsObserveV2(functionId, fn) && !this.engineFeatures.has(FEATURE_OBSERVE_V2)) {
+      return FEATURE_OBSERVE_V2
+    }
+  }
+
+  /** Only feature-dependent registrations wait for this socket's WorkerRegistered. */
   private mayRegister(functionId: string, fn: RemoteFunctionData): boolean {
     if (!this.isOpen()) return false
-    if (!this.needsObserveV2(functionId, fn)) return true
+    if (!fn.requiresFunctionPolicy && !this.needsObserveV2(functionId, fn)) return true
     if (!this.registeredOnConnection) return false
-    if (this.engineFeatures.has(FEATURE_OBSERVE_V2)) return true
-    this.holdUnsupported(functionId, fn)
+    const missing = this.missingRegistrationFeature(functionId, fn)
+    if (!missing) return true
+    this.holdUnsupported(functionId, fn, missing)
     return false
   }
 
-  /**
-   * A function that needs `observe.v2` on a connection whose engine does not
-   * advertise it: the engine does not hold it here, so what it kept from an
-   * earlier connection is released once per connection (local dispatch, its
-   * observers through `onObserverRemoved`, held reports), and `UNSUPPORTED`
-   * is logged once per function.
-   */
-  private holdUnsupported(functionId: string, fn: RemoteFunctionData): void {
+  /** Release local dispatch, observers and held reports once for this connection. */
+  private holdUnsupported(functionId: string, fn: RemoteFunctionData, feature: string): void {
     if (fn.observe.releasedEpoch !== this.connectionEpoch) fn.observe.onRegistrationRejected(this.connectionEpoch)
-    this.warnUnsupported(functionId)
+    this.warnUnsupported(functionId, feature)
   }
 
   /** Sends the registrations that may go out now and have not on this connection. */
@@ -868,20 +886,25 @@ class Sdk implements IIIClient {
     const fn = this.functions.get(functionId)
     if (!fn || !this.isOpen() || !this.registeredOnConnection) return
     const sent = fn.sentEpoch === this.connectionEpoch
-    const allowed = this.engineFeatures.has(FEATURE_OBSERVE_V2) || !this.needsObserveV2(functionId, fn)
-    if (sent && !allowed) {
+    const missing = this.missingRegistrationFeature(functionId, fn)
+    if (sent && missing) {
       this.sendMessage(MessageType.UnregisterFunction, { id: functionId }, true)
       fn.sentEpoch = undefined
-      this.holdUnsupported(functionId, fn)
-    } else if (!sent && allowed) {
+      this.holdUnsupported(functionId, fn, missing)
+    } else if (!sent && !missing) {
       this.replayRegistration(MessageType.RegisterFunction, fn.message)
       fn.sentEpoch = this.connectionEpoch
     }
   }
 
-  private warnUnsupported(functionId: string): void {
-    if (this.unsupportedWarned.has(functionId)) return
-    this.unsupportedWarned.add(functionId)
+  private warnUnsupported(functionId: string, feature: string): void {
+    const key = `${feature}:${functionId}`
+    if (this.unsupportedWarned.has(key)) return
+    this.unsupportedWarned.add(key)
+    if (feature === FEATURE_FX_FUNCTION_POLICY) {
+      this.logWarn(`UNSUPPORTED: function "${functionId}" requires ${feature}; it stays unregistered on this engine.`)
+      return
+    }
     this.logWarn(
       `UNSUPPORTED: function "${functionId}" needs observe.v2 (args_format, private, observable: false, onObservationMatch or onObservationDeliver), which this engine does not advertise; it stays unregistered until the worker connects to an engine with observe.v2.`,
     )
@@ -2395,7 +2418,7 @@ class Sdk implements IIIClient {
     // registrations so the engine knows this connection's namespace up front.
     this.registerWorkerMetadata()
 
-    // Functions that need observe.v2 wait for `WorkerRegistered`, and so do
+    // Feature-dependent functions wait for `WorkerRegistered`, and so do
     // the observers, which follow the functions (so local targets exist first).
     this.sendRegistrations()
 
@@ -2725,7 +2748,11 @@ class Sdk implements IIIClient {
     const getResponseTraceparent = () => injectTraceparent() ?? traceparent
     const getResponseBaggage = () => injectBaggage() ?? baggage
 
-    if (fn?.handler) {
+    if (
+      fn?.handler &&
+      (!fn.requiresFunctionPolicy ||
+        (fn.sentEpoch === this.connectionEpoch && fn.observe.releasedEpoch !== this.connectionEpoch))
+    ) {
       const handler = fn.handler
       // The invocation context every handler sees (`currentInvocation()`), and
       // what the calls it makes carry as their caller.
@@ -2865,8 +2892,9 @@ class Sdk implements IIIClient {
         sink.catch((error) => this.logError(`Stream sink returned by ${function_id} failed`, error))
       }
     } else {
-      const errorCode = fn ? 'function_not_invokable' : 'function_not_found'
-      const errorMessage = fn ? 'Function is HTTP-invoked and cannot be invoked locally' : 'Function not found'
+      const external = fn && !fn.handler
+      const errorCode = external ? 'function_not_invokable' : 'function_not_found'
+      const errorMessage = external ? 'Function is HTTP-invoked and cannot be invoked locally' : 'Function not found'
       if (invocation_id) {
         this.sendMessage(
           MessageType.InvocationResult,
@@ -2884,9 +2912,9 @@ class Sdk implements IIIClient {
 
   /**
    * `WorkerRegistered` told this connection what the engine supports. The
-   * functions that need `observe.v2` go out now, or stay unregistered without
-   * it; without it, one sent earlier on this connection that has gained a
-   * match or deliver hook since is unregistered. With `observe.v1` the observers the
+   * functions that require negotiated features go out now if supported. An
+   * already sent function that since gained a hook needing unsupported `observe.v2`
+   * is unregistered. With `observe.v1` the observers the
    * engine has not refused are replayed (after the functions) and held reports flushed; without it
    * `observe()` fails with `UNSUPPORTED` and observer hooks are inactive.
    */

@@ -179,6 +179,9 @@ type RegisterFunctionMessage struct {
 	// not an option of RegisterFunction. A malformed value registers the function as
 	// unknown.
 	Effects json.RawMessage `json:"effects,omitempty"`
+	// Bound is an optional named or inline function limit, sent only when the
+	// current engine connection supports function policy.
+	Bound json.RawMessage `json:"bound,omitempty"`
 }
 
 // UnregisterFunction removes a previously registered function.

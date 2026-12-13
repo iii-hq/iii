@@ -760,6 +760,8 @@ pub struct Registered {
     pub worker: String,
     #[serde(default)]
     pub namespace: String,
+    #[serde(default)]
+    pub owner_id: Option<String>,
 }
 
 /// A worker called a function, or called through an observer.
@@ -1262,6 +1264,7 @@ mod tests {
             function_id: "state::get".into(),
             worker: "6b1f0c1e-connection".into(),
             namespace: "default".into(),
+            owner_id: None,
         })]);
         assert!(reader.has_any_of("state"));
     }

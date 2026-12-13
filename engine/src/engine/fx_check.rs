@@ -19,7 +19,7 @@ use serde::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Engine, InvocationKind, Session};
+use super::{Engine, InvocationKind, Session, fx_graph::RouteInput, stamp_invocation_input};
 use crate::{
     fx::context::FxPath,
     observer::InvocationCtx,
@@ -89,10 +89,9 @@ struct FxCheckCall {
     function_id: String,
     /// Exact target namespace. Omit to check in `default`, as for a routed call.
     namespace: Option<String>,
-    /// Reserved for forward compatibility. Ignored; no payload validation or FunctionRef bounds are checked.
-    #[serde(default, rename = "payload")]
-    #[schemars(with = "serde_json::Value")]
-    _payload: IgnoredAny,
+    /// The actual input to check for marked function references. Omitted means JSON null.
+    #[serde(default)]
+    payload: Value,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -216,6 +215,7 @@ impl Engine {
                         call.namespace.as_deref(),
                         &function_id,
                         path,
+                        call.payload,
                     )
                     .err();
                 FxCheckDecision {
@@ -238,6 +238,7 @@ impl Engine {
         requested_namespace: Option<&str>,
         function_id: &str,
         path: Option<&FxPath>,
+        mut payload: Value,
     ) -> Result<(), ErrorBody> {
         let namespace = requested_namespace.unwrap_or(DEFAULT_NAMESPACE);
         if namespace.trim().is_empty() {
@@ -248,7 +249,7 @@ impl Engine {
             if let Some(middleware) =
                 self.invoke_middleware(session, namespace, function_id, caller)
             {
-                if path.is_some() {
+                if path.is_some() || self.function_has_policy(namespace, function_id) {
                     return Err(super::restricted_middleware_refusal());
                 }
                 self.internal_function_handler(namespace, middleware)?;
@@ -261,12 +262,16 @@ impl Engine {
         }
         let (_, handler) = self.resolve_function_handler(requested_namespace, function_id)?;
         self.observers.route(namespace, function_id, caller)?;
-        if let Some(path) = path {
+        if path.is_some() || self.fx_graphs.has_policy() {
+            if let Some(caller) = caller {
+                stamp_invocation_input(&mut payload, caller);
+            }
             let (_, transport) = self.fx_graphs.check_route_with_transport(
                 namespace,
                 function_id,
                 &handler,
                 path,
+                RouteInput::Preview(&payload),
             )?;
             match transport {
                 Some((_, InvocationKind::External)) => return Err(super::restricted_http_refusal()),

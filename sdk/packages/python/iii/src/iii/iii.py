@@ -39,7 +39,7 @@ from . import _wire_json
 from . import streams as _streams
 from ._channels import resolve_headers
 from ._fn import attach
-from ._fx_env import FX_ENV, WorkerFx, parse_fx_env, parse_fx_option
+from ._fx_env import BOUND_UNSET, FX_ENV, WorkerFx, parse_fx_env, parse_fx_option
 from ._interface import Interface
 from .errors import (
     InvocationError,
@@ -56,11 +56,13 @@ from .iii_constants import (
     DEFAULT_RECONNECTION_CONFIG,
     MAX_QUEUE_SIZE,
     ConnectionStateCallback,
+    FxFunctionBound,
     IIIConnectionState,
     InitOptions,
 )
 from .iii_types import (
     FEATURE_FX_CONTEXT_V1,
+    FEATURE_FX_FUNCTION_POLICY_V1,
     FEATURE_OBSERVE_CAPTURE,
     FEATURE_OBSERVE_V1,
     FEATURE_OBSERVE_V2,
@@ -141,6 +143,7 @@ from .observe_wire import (
     strip_caller,
 )
 from .observer_handle import ObserverHandle, to_observer_state
+from .payload_function_ref import has_function_ref
 from .process_marker import announce_process
 from .reporter import FunctionStatus, Reporter
 from .stream import IStream
@@ -209,7 +212,9 @@ _UNSUPPORTED_REASON: ObserveReason = {
 #: from 0.25 and release candidate SDKs; this SDK never sends them.
 _REMOVED_SOURCE_FIELDS = ("on", "deliver")
 #: Rejections of one function's registration: the connection stays open.
-_FUNCTION_REJECTIONS = frozenset({"FUNCTION_NAMESPACE_CONFLICT", "INVALID_ARGS_FORMAT", "UNSUPPORTED"})
+_FUNCTION_REJECTIONS = frozenset({
+    "FUNCTION_NAMESPACE_CONFLICT", "INVALID_ARGS_FORMAT", "INVALID_FUNCTION_POLICY", "UNSUPPORTED",
+})
 
 #: The second argument of a hook method that was not passed (``on_observer_added("id")``).
 _MISSING: Any = object()
@@ -1079,13 +1084,16 @@ class III:
         await self._register_worker_metadata(ws, metadata)
         self._ws = ws
         # Re-register (snapshot to avoid mutation from caller thread). A
-        # function that needs observe.v2 waits for this connection's
-        # `WorkerRegistered` (_on_engine_features).
+        # function that needs observe.v2 or FX function policy waits for this
+        # connection's `WorkerRegistered` (_on_engine_features).
         for function_id, function_data in list(self._functions.items()):
             if self._functions.get(function_id) is not function_data:
                 continue  # taken back or replaced during the replay: not sent stale
             replayed = cast(FunctionObservers, function_data.observe)
-            if self._needs_v2(function_id, function_data) or replayed.sent_epoch == self._connection_epoch:
+            if (
+                function_data.needs_fx_function_policy or self._needs_v2(function_id, function_data)
+                or replayed.sent_epoch == self._connection_epoch
+            ):
                 continue
             replayed.sent_epoch = self._connection_epoch
             await self._send(function_data.message)
@@ -1381,9 +1389,9 @@ class III:
           this one function id. Only that registration is refused; the engine
           keeps the connection open and this worker keeps serving everything
           else. Non-fatal: log and continue.
-        * ``INVALID_ARGS_FORMAT``, ``UNSUPPORTED`` -- the engine refused one
-          function's registration (an ``args_format`` that is not a JSON
-          Schema, an option it does not support). Non-fatal, like the above.
+        * ``INVALID_ARGS_FORMAT``, ``INVALID_FUNCTION_POLICY``, ``UNSUPPORTED``
+          -- the engine refused one function's registration (invalid schema
+          or policy, or an unsupported option). Non-fatal, like the above.
         * ``WORKER_NAMESPACE_CONFLICT`` -- another live worker already holds this
           ``(namespace, worker_name)``. The engine closes the connection. Fatal:
           stop and do NOT reconnect. Any unknown code is treated as fatal too.
@@ -1593,14 +1601,25 @@ class III:
     def _sync_registration(self, function_id: str, data_of: RemoteFunctionData | None = None) -> None:
         """SDK loop: sends a function's ``registerfunction`` on the current
         connection when it may go, and keeps a function that needs
-        ``observe.v2`` off an engine without it, released there (no local
-        dispatch, no observers). ``data_of``: the registration that scheduled
+        ``observe.v2`` or ``fx.function-policy.v1`` off an engine without
+        that capability, released there (no local dispatch, no observers). ``data_of``: the registration that scheduled
         it; a later one of the same id has its own."""
         data = self._functions.get(function_id)
         if data is None or (data_of is not None and data is not data_of) or not self._is_open():
             return  # replayed on the next connection
         state = cast(FunctionObservers, data.observe)
         epoch = self._connection_epoch
+        if data.needs_fx_function_policy:
+            if not self._registered_on_connection:
+                return  # a feature from the previous socket is not sufficient
+            if FEATURE_FX_FUNCTION_POLICY_V1 not in self._engine_features:
+                if state.released_epoch != epoch:
+                    log.error(
+                        "Function %r needs %s (UNSUPPORTED): it stays unregistered. Upgrade the engine.",
+                        function_id, FEATURE_FX_FUNCTION_POLICY_V1,
+                    )
+                    state.on_registration_rejected(epoch)
+                return
         if not self._needs_v2(function_id, data) or (
             self._registered_on_connection and FEATURE_OBSERVE_V2 in self._engine_features
         ):
@@ -2485,6 +2504,7 @@ class III:
         private: bool = False,
         observable: bool = True,
         local_dispatch: bool = True,
+        bound: FxFunctionBound = BOUND_UNSET,
     ) -> FunctionRef:
         """Register a function with the engine.
 
@@ -2561,6 +2581,13 @@ class III:
                 blocks for long should be async, or set ``False`` so its calls
                 go through the engine (also for a handler that relies on
                 engine-side effects).
+            bound: A built-in or assigned FX tier name, or an inline policy
+                with explicit ``grade`` and ``effects``. Omit for no bound.
+
+        Functions with a bound or an explicit payload function reference in
+        their request schema always route through the engine. They stay
+        unregistered until the current connection advertises
+        ``fx.function-policy.v1``.
 
         A function that declares ``args_format``, ``private`` or
         ``observable=False``, or has an ``on_observation_match`` or an
@@ -2638,6 +2665,7 @@ class III:
         effects, effects_warning = self._interface.effects(function_id)
         if effects_warning:
             log.warning(effects_warning)
+        bound_field: dict[str, Any] = {} if bound is BOUND_UNSET else {"bound": bound}
         msg = RegisterFunctionMessage(
             id=func.id,
             invocation=handler_or_invocation if isinstance(handler_or_invocation, HttpInvocationConfig) else None,
@@ -2649,18 +2677,28 @@ class III:
             private=True if private else None,
             observable=None if observable else False,
             effects=effects,
+            **bound_field,
         )
         # Isolate retained JSON fields from later caller mutations.
         msg = msg.model_copy(deep=True)
         self._prepare_json(msg)
         needs_v2 = resolved_args_format is not None or private or not observable
+        schema = msg.request_format
+        if isinstance(schema, RegisterFunctionFormat):
+            schema = schema.model_dump(exclude_none=True)
+        needs_fx_function_policy = msg.bound is not None or has_function_ref(schema)
+        # In-process dispatch would skip the engine's input policy checks.
+        local_dispatch = local_dispatch and not needs_fx_function_policy
 
         if isinstance(handler_or_invocation, HttpInvocationConfig):
             warnings.warn(_HTTP_INVOCATION_DEPRECATION, FutureWarning, stacklevel=2)
             observe_state = FunctionObservers(
                 function_id, local_dispatch, False, self._observe_host, private=private
             )
-            data = RemoteFunctionData(message=msg, observe=observe_state, needs_v2=needs_v2)
+            data = RemoteFunctionData(
+                message=msg, observe=observe_state, needs_v2=needs_v2,
+                needs_fx_function_policy=needs_fx_function_policy,
+            )
         else:
             if not callable(handler_or_invocation):
                 actual_type = type(handler_or_invocation).__name__
@@ -2701,6 +2739,7 @@ class III:
                 observe=observe_state,
                 call_sync=None if is_async else _call_handler,
                 needs_v2=needs_v2,
+                needs_fx_function_policy=needs_fx_function_policy,
             )
         # Stored before it is sent: the engine's `functionregistered` must find it.
         self._functions[func.id] = data

@@ -7,6 +7,7 @@
  * them. The list is on `globalThis`, so every copy of the SDK in the process
  * shares it, as it shares the clients (`invocation-context.ts`).
  */
+import { parseFunctionBound } from './fx-env'
 import { programDir } from './interface'
 import { liveClients } from './invocation-context'
 import { findManifest, type Manifest, WORKER_FILE } from './manifest'
@@ -134,17 +135,19 @@ function inferId(handler: RemoteFunctionHandler): string {
 // biome-ignore lint/suspicious/noExplicitAny: the handler's types default to any so untyped handlers type-check
 export function fn<I = any, O = any>(handler: RemoteFunctionHandler<I, O>, options?: FnOptions): FunctionRef<I, O> {
   if (typeof handler !== 'function') throw new TypeError('fn: the handler must be a function')
-  const { function_id, ...given } = options ?? {}
+  const { function_id, bound: givenBound, ...given } = options ?? {}
   if (function_id !== undefined && (typeof function_id !== 'string' || function_id.trim() === '')) {
     throw new Error('fn: function_id must be a non-empty string')
   }
   const id = function_id ?? inferId(handler)
   if (definitions.has(id)) throw new Error(`function id already registered: ${id}`)
+  const bound = parseFunctionBound(givenBound)
   // A copy, as the registration call takes it: options that are not JSON fail
   // here, not in a client made later.
   let registration: RegisterFunctionOptions
   try {
     registration = JSON.parse(JSON.stringify(given)) as RegisterFunctionOptions
+    if (bound !== undefined) registration.bound = bound
   } catch (error) {
     throw new TypeError(`fn: the options of ${id} are not JSON: ${error instanceof Error ? error.message : error}`)
   }
