@@ -2829,10 +2829,15 @@ class III:
         msg = msg.model_copy(deep=True)
         self._prepare_json(msg)
         needs_v2 = resolved_args_format is not None or private or not observable
-        schema = msg.request_format
-        if isinstance(schema, RegisterFunctionFormat):
-            schema = schema.model_dump(exclude_none=True)
-        needs_fx_function_policy = msg.bound is not None or has_function_ref(schema)
+        # Inspect JSON arrays and aliases as the engine receives them. A Python
+        # tuple under a schema applicator has the same wire form as a list.
+        needs_fx_function_policy = msg.bound is not None or (
+            msg.request_format is not None and has_function_ref(
+                msg.model_dump(
+                    mode="json", by_alias=True, exclude_none=True, include={"request_format"},
+                )["request_format"]
+            )
+        )
         # In-process dispatch would skip the engine's input policy checks.
         local_dispatch = local_dispatch and not needs_fx_function_policy
 

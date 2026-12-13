@@ -93,6 +93,22 @@ def test_bad_wire_bound_is_not_coerced_to_an_unbounded_registration(bound: Any) 
     assert "bound" not in RegisterFunctionMessage(id="plain").model_dump(by_alias=True, exclude_none=True)
 
 
+@pytest.mark.parametrize("branches", [list, tuple], ids=["list", "tuple"])
+def test_nullable_ref_uses_wire_schema_for_negotiation(engine_factory, connect, branches) -> None:
+    engine = engine_factory("silent")
+    client = connect(engine, wait_registered=False)
+    target = "orders::nullable-ref"
+    variants = [SCALAR, {"type": "null"}]
+    client.register_function(target, lambda value: value, request_format={"anyOf": branches(variants)})
+    settle(client, engine)
+    assert target not in registrations(engine)
+    engine.deliver({"type": "workerregistered", "worker_id": "test", "features": POLICY_FEATURES})
+    settle(client, engine)
+    frame = registrations(engine)[target]
+    assert frame["request_format"] == {"anyOf": variants}
+    assert frame["publication_id"]
+
+
 def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
     engine_factory: Callable[..., FakeEngine], connect: Callable[..., III], caplog: pytest.LogCaptureFixture
 ) -> None:
