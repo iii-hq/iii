@@ -1535,8 +1535,10 @@ preserve a restricted delivery are refused; unrestricted calls remain compatible
 ### Inspect calls without running them
 
 `engine::fx::check` takes `{ "calls": [{ "function_id": "orders::get" }] }`. Each request entry
-can specify an exact `namespace`; otherwise it uses `default`, just like an ordinary routed call. Omit `calls` or pass `[]` to see only the current scopes. An
-optional `payload` is reserved for future checks and is currently ignored.
+can specify an exact `namespace`; otherwise it uses `default`, just like an ordinary routed call.
+Omit `calls` or pass `[]` to see only the current scopes. Each request accepts up to 256 calls;
+split larger lists into smaller batches. An optional `payload` is reserved for future checks and
+is currently ignored.
 
 The result contains `scopes` and ordered `decisions`. Each scope has `origin` and the full `tiers`.
 Each decision has `function_id`, `namespace`, `allowed`, and, when not allowed, an `error`. The
@@ -1556,7 +1558,10 @@ the report does not filter the dependency graph. Each worker result lists its tr
 ordered `tiers`, and declared calls grouped by their source function. The decision uses the
 local target's entry effects, including its transitive calls. The inspector reads the local
 Compose file, lock, and available `interface.json` files without launching another engine or
-resolving or downloading packages.
+resolving or downloading packages. It reads package receipts and their interfaces under the same
+installation lock. If it cannot take that lock immediately, those packages cannot supply evidence
+for a decision. For local workers, any source fingerprint is checked against the same interface
+used to evaluate the effects.
 
 An offline decision is `allowed`, `denied` (with structured `FX_DENIED` details and no live
 `graph_version`), or `unknown` (with a reason). Missing, ambiguous, malformed, or stale evidence

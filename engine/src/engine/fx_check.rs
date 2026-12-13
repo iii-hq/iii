@@ -4,13 +4,18 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+use std::fmt;
+
 use iii_fx_policy::{NamedTier, Origin};
 use schemars::{
     JsonSchema,
     r#gen::SchemaGenerator,
     schema::{Schema, SchemaObject},
 };
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, IgnoredAny, SeqAccess, Visitor},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -22,6 +27,7 @@ use crate::{
 };
 
 pub(crate) const FX_CHECK: &str = "engine::fx::check";
+const MAX_FX_CHECK_CALLS: usize = 256;
 
 pub(crate) fn is_fx_check(namespace: &str, function_id: &str) -> bool {
     namespace == DEFAULT_NAMESPACE && function_id == FX_CHECK
@@ -30,8 +36,52 @@ pub(crate) fn is_fx_check(namespace: &str, function_id: &str) -> bool {
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct FxCheckInput {
     /// Ordinary direct calls to check in the given order. Omit or send an empty list to see only the held scopes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_calls")]
+    #[schemars(length(max = "MAX_FX_CHECK_CALLS"))]
     calls: Vec<FxCheckCall>,
+}
+
+fn deserialize_calls<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<FxCheckCall>, D::Error> {
+    struct CallsVisitor;
+
+    impl<'de> Visitor<'de> for CallsVisitor {
+        type Value = Vec<FxCheckCall>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let too_many_calls = || {
+                de::Error::custom(format_args!(
+                    "calls must contain at most {MAX_FX_CHECK_CALLS} entries; split the request into smaller batches"
+                ))
+            };
+            // The engine deserializes from a JSON Value, which supplies the exact length.
+            let len = seq.size_hint().unwrap_or_default();
+            if len > MAX_FX_CHECK_CALLS {
+                return Err(too_many_calls());
+            }
+
+            let mut calls = Vec::with_capacity(len);
+            for _ in 0..MAX_FX_CHECK_CALLS {
+                let Some(call) = seq.next_element()? else {
+                    return Ok(calls);
+                };
+                calls.push(call);
+            }
+            // A streaming deserializer may not know the length. Check for one
+            // extra element without parsing it as a call.
+            if seq.next_element::<IgnoredAny>()?.is_some() {
+                return Err(too_many_calls());
+            }
+            Ok(calls)
+        }
+    }
+
+    deserializer.deserialize_seq(CallsVisitor)
 }
 
 #[derive(Deserialize, JsonSchema)]

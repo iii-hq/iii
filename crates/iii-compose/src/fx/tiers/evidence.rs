@@ -22,6 +22,7 @@ use crate::{
     config::{ComposeFile, Container, FxStale, WorkerSource},
     fx::{
         error::FxError,
+        json::Json,
         start::{self, Compared},
         target, trust,
     },
@@ -48,21 +49,39 @@ impl Evidence {
         namespace: Namespace,
         warnings: &mut BTreeSet<String>,
     ) -> Result<Self, FxError> {
-        let packages = if compose
-            .containers
-            .values()
-            .any(|c| c.resolved_package.is_some())
-        {
-            registry::read_project_packages(&compose.base_dir).unwrap_or_else(|error| {
-                warnings.insert(format!("cannot read installed package receipts: {error}"));
-                None
-            })
-        } else {
-            None
-        };
         let mut all: BTreeMap<FunctionId, Vec<Definition>> = BTreeMap::new();
         let mut calls = BTreeMap::new();
-        for (key, container) in &compose.containers {
+        let containers = compose.containers.iter();
+        let unresolved = containers
+            .clone()
+            .filter(|(_, c)| c.resolved_package.is_none());
+        let resolved = containers.filter(|(_, c)| c.resolved_package.is_some());
+        let mut installed = None;
+        // Check local source first. Hold the install lock only while collecting
+        // the packaged interfaces and their receipt, not while hashing source.
+        for (key, container) in unresolved.chain(resolved) {
+            let receipts = if container.resolved_package.is_some() {
+                installed
+                    .get_or_insert_with(|| {
+                        // Reading the receipt twice cannot detect a package replacement
+                        // that returns to the original artifact before the second read.
+                        let guard = registry::try_read_project_workers_lock(&compose.base_dir)
+                            .map_err(|error| {
+                                format!("cannot lock installed package evidence: {error}")
+                            })?;
+                        let receipts = registry::read_project_packages(&compose.base_dir).map_err(
+                            |error| format!("cannot read installed package receipts: {error}"),
+                        )?;
+                        Ok::<_, String>((guard, receipts))
+                    })
+                    .as_ref()
+                    .map(|(_, receipts)| receipts.as_ref())
+                    .map_err(String::as_str)
+            } else {
+                Ok(None)
+            };
+            // Without the guard, installed interfaces can suggest callsites but
+            // cannot provide evidence for any decision.
             let folder = worker_dir(&compose.path, key, container);
             let file = folder.join(target::INTERFACE_FILE);
             let mut entries = match load(&file) {
@@ -72,8 +91,7 @@ impl Evidence {
                     continue;
                 }
             };
-            let problem =
-                interface_problem(key, container, &folder, &file, &entries, packages.as_ref());
+            let problem = interface_problem(key, container, &folder, &file, &entries, receipts);
             if let Some(reason) = &problem {
                 warnings.insert(format!("container '{key}': {reason}"));
             }
@@ -123,6 +141,11 @@ impl Evidence {
                 });
             }
         }
+        if let Some(Err(reason)) = &installed {
+            warnings.insert(reason.clone());
+        }
+        drop(installed);
+
         let mut graph = NamespaceGraph::new(namespace);
         let mut definitions = BTreeMap::new();
         for (id, mut claims) in all {
@@ -238,8 +261,10 @@ fn project(
     list: Option<&[Value]>,
 ) -> Result<Registration, &'static str> {
     let earned = grade(entry.get("grade")).ok_or("missing or invalid earned grade")?;
-    // A source-less check writes an explicit Unknown grade and omits `effects`.
-    if list.is_none() && (earned != EarnedGrade::Unknown || entry.get("effects").is_some()) {
+    // Only an explicit Unknown grade can record no effects evidence.
+    if list.is_none()
+        && (earned != EarnedGrade::Unknown || entry.get("effects").is_some_and(|v| !v.is_null()))
+    {
         return Err("missing or invalid effects array");
     }
     if let Some(list) = list {
@@ -282,7 +307,7 @@ fn interface_problem(
     folder: &Path,
     file: &Path,
     interface: &Value,
-    packages: Option<&ProjectPackages>,
+    packages: Result<Option<&ProjectPackages>, &str>,
 ) -> Option<String> {
     if matches!(container.worker, WorkerSource::Package { .. }) {
         let Some(resolved) = &container.resolved_package else {
@@ -290,6 +315,10 @@ fn interface_problem(
         };
         let target = registry::artifact_target(resolved, vm_binary::platform(container));
         let name = resolved.alias_of.as_deref().unwrap_or(&resolved.name);
+        let packages = match packages {
+            Ok(packages) => packages,
+            Err(reason) => return Some(reason.into()),
+        };
         let matches = packages
             .and_then(|packages| packages.containers.get(key))
             .is_some_and(|entry| {
@@ -304,9 +333,7 @@ fn interface_problem(
             });
         return (!matches).then(|| "no installed package receipt matches the locked artifact; cannot establish that its interface belongs to this selection".into());
     }
-    if interface.get("source").is_none() {
-        return None;
-    }
+    let source = interface.get("source")?;
     let rule = match container.fx.stale {
         FxStale::Ignore => return Some("source fingerprint not checked (fx.stale: ignore)".into()),
         FxStale::Warn => "warn",
@@ -315,11 +342,55 @@ fn interface_problem(
     let folder = folder
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(folder));
-    match start::compare(&folder, &file.display().to_string()) {
-        Compared::Current => None,
+    match start::compare_source(&folder, &file.display().to_string(), &Json::from(source)) {
+        Compared::Current | Compared::NotRecorded => None,
         Compared::Stale(reason) => Some(format!("{reason} (fx.stale: {rule})")),
-        Compared::NotRecorded => Some(
-            "recorded source fingerprint became unavailable while reading the interface".into(),
-        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fx::source::source_of;
+    use serde_json::json;
+
+    #[test]
+    fn compares_the_fingerprint_of_the_loaded_effects_not_a_replacement_interface() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().canonicalize().unwrap();
+        let file = folder.join(target::INTERFACE_FILE);
+        let code = folder.join("worker.py");
+        let compose = ComposeFile::parse(
+            "containers: {api: {worker: 'path://.', fx: {stale: refuse}}}",
+            folder.join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let write_interface = |source_text, effect| {
+            fs::write(&code, source_text).unwrap();
+            let (source, _) = source_of(&folder).unwrap();
+            let contents = json!({"source": source, "functions": [{
+                "id": "api::run", "grade": "declared", "effects": [{"kind": effect, "name": "api:Table"}]
+            }]});
+            fs::write(&file, contents.to_string()).unwrap();
+        };
+        write_interface("x = 1\n", "read");
+        let loaded = load(&file).unwrap();
+        write_interface("x = 2\n", "write");
+
+        assert_eq!(loaded["functions"][0]["effects"][0]["kind"], "read");
+        assert_eq!(start::compare(&folder, "interface.json"), Compared::Current);
+        let problem = interface_problem(
+            "api",
+            &compose.containers["api"],
+            &folder,
+            &file,
+            &loaded,
+            Ok(None),
+        );
+        assert!(
+            problem
+                .unwrap()
+                .contains("worker.py changed (fx.stale: refuse)")
+        );
     }
 }

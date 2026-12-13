@@ -143,6 +143,75 @@ fn previews_known_calls_with_live_refusal_fields_and_valid_schemas() {
 }
 
 #[test]
+fn applies_tiers_to_compose_keys_outside_the_policy_name_grammar() {
+    let project = Project::new(
+        "\
+containers:
+  Support: {worker: path://./support, fx: {tiers: [read-only]}}
+  compose-key-537570706f7274: {worker: path://./orders}
+  'Support Team': {worker: path://./team}
+",
+    );
+    for (folder, source) in [("support", "help::handle"), ("team", "team::handle")] {
+        project.interface(
+            folder,
+            json!([function(
+                source,
+                "declared",
+                json!([call("orders::create"), call("orders::get")])
+            )]),
+        );
+    }
+    project.interface(
+        "orders",
+        json!([
+            function(
+                "orders::create",
+                "confirmed",
+                json!([effect("write", "orders:Table")])
+            ),
+            function(
+                "orders::get",
+                "confirmed",
+                json!([effect("read", "orders:Table")])
+            )
+        ]),
+    );
+
+    let result = project.inspect(Some("Support"));
+    let worker = &result["workers"][0];
+    assert_eq!(worker["container"], "Support");
+    let calls = worker["sources"][0]["calls"].as_array().unwrap();
+    assert_eq!(calls[0]["function_id"], "orders::create");
+    assert_eq!(calls[0]["status"], "denied");
+    let error = &calls[0]["error"];
+    assert_eq!(
+        error["details"]["tier_from"],
+        json!({"worker":"compose-key-537570706f7274-"})
+    );
+    assert_eq!(error["message"], error["details"]["missing_text"]);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("represents Compose container \"Support\"")
+    );
+    assert_eq!(
+        calls[1],
+        json!({"function_id":"orders::get", "status":"allowed"})
+    );
+    assert_eq!(result["warnings"], json!([]));
+
+    let unrestricted = project.inspect(Some("Support Team"));
+    let worker = &unrestricted["workers"][0];
+    assert_eq!(worker["tiers"], json!([]));
+    assert_eq!(
+        worker["sources"][0]["calls"][0],
+        json!({"function_id":"orders::create", "status":"allowed"})
+    );
+}
+
+#[test]
 fn checks_the_target_entry_through_a_cycle_without_reporting_copied_callsites() {
     let project = Project::new(PROJECT);
     project.interface("support", json!([function("help::handle", "declared", json!([
@@ -232,6 +301,21 @@ containers:
     let calls = result["workers"][0]["sources"][0]["calls"]
         .as_array()
         .unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call["function_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "engine::not-a-known-hosted-route",
+            "local::ambiguous",
+            "local::bad-effects",
+            "local::bad-grade",
+            "local::indirect",
+            "local::known",
+            "local::malformed",
+        ]
+    );
     for decision in calls {
         let expected = if decision["function_id"] == "local::known" {
             "allowed"
@@ -258,6 +342,56 @@ containers:
         .unwrap()
         .validate(&result)
         .unwrap();
+}
+
+#[test]
+fn accepts_omitted_or_null_effects_only_for_an_explicit_unknown_grade() {
+    let project = Project::new(
+        "\
+fx: {tiers: {escape: {grade: declared, effects: {connects: all}, unknown: all}}}
+containers:
+  support: {worker: path://./support, fx: {tiers: [escape]}}
+  orders: {worker: path://./orders}
+",
+    );
+    let targets = [
+        ("orders::invalid", "unknown"),
+        ("orders::known-empty", "allowed"),
+        ("orders::known-null", "unknown"),
+        ("orders::known-omitted", "unknown"),
+        ("orders::unknown-null", "allowed"),
+        ("orders::unknown-omitted", "allowed"),
+    ];
+    let effects = targets.iter().map(|(id, _)| call(id)).collect();
+    project.interface(
+        "support",
+        json!([function("help::handle", "declared", Value::Array(effects))]),
+    );
+    project.interface(
+        "orders",
+        json!([
+            function("orders::invalid", "unknown", json!({})),
+            function("orders::known-empty", "declared", json!([])),
+            function("orders::known-null", "declared", Value::Null),
+            {"id":"orders::known-omitted", "grade":"declared"},
+            function("orders::unknown-null", "unknown", Value::Null),
+            {"id":"orders::unknown-omitted", "grade":"unknown"},
+        ]),
+    );
+    let result = project.inspect(Some("support"));
+    let calls = result["workers"][0]["sources"][0]["calls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| (
+                call["function_id"].as_str().unwrap(),
+                call["status"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        targets
+    );
 }
 
 #[test]
@@ -370,8 +504,8 @@ containers:
     );
 }
 
-#[test]
-fn package_receipt_and_lock_supply_local_evidence_and_exact_trust_ceiling() {
+#[tokio::test]
+async fn package_receipt_and_lock_supply_local_evidence_and_exact_trust_ceiling() {
     let project = Project::new(
         "\
 fx: {trust: {authors: [acme]}}
@@ -411,6 +545,8 @@ containers:
         )]),
     );
     write_lock("iii-lookalike");
+    let lock_file = ".iii/workers/.lock";
+    project.write(lock_file, b"");
     let result = project.inspect(None);
     assert_eq!(result["workers"][0]["ceiling"], "self-declared");
     assert_eq!(
@@ -419,6 +555,23 @@ containers:
     );
 
     project.write(".iii/workers/.packages.json", json!({"schema":1, "containers":{"pkg":{"name":"orders", "version":"1.0.0", "sha256":format!("sha256:{digest}")}}}).to_string().as_bytes());
+    let lock_path = project.0.path().join(lock_file);
+    fs::remove_file(&lock_path).unwrap();
+    let unguarded = project.inspect(None);
+    let decision = &unguarded["workers"][1]["sources"][0]["calls"][0];
+    assert_eq!(decision["status"], "unknown");
+    assert!(
+        decision["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cannot lock installed package evidence")
+    );
+    assert!(
+        !lock_path.exists(),
+        "inspection must not create the missing lock"
+    );
+
+    project.write(lock_file, b"");
     let result = project.inspect(None);
     let call_result = &result["workers"][1]["sources"][0]["calls"][0];
     assert_eq!(call_result["status"], "denied");
@@ -427,6 +580,40 @@ containers:
         "self-declared"
     );
     write_lock("acme");
+    let base = project.0.path();
+    let path = base.join("worker-compose.yaml");
+    // A plan with no packages cannot resolve or fetch anything. The callback
+    // runs under the actual materializer lock and stops before changing packages.
+    let mut compose = ComposeFile::parse(
+        "containers: {support: {worker: 'path://./support'}}",
+        path.clone(),
+    )
+    .unwrap();
+    let prepared = lockfile::prepare_metadata(&mut compose, &BTreeSet::new())
+        .await
+        .unwrap();
+    let error = crate::registry::materialize_project_checked(base, base, &prepared, || {
+        let overlapping = std::thread::scope(|scope| {
+            scope
+                .spawn(|| project.inspect(Some("support")))
+                .join()
+                .unwrap()
+        });
+        let decision = &overlapping["workers"][0]["sources"][0]["calls"][0];
+        assert_eq!(decision["function_id"], "orders::get");
+        assert_eq!(decision["status"], "unknown");
+        assert!(
+            decision["reason"]
+                .as_str()
+                .unwrap()
+                .contains("cannot lock installed package evidence")
+        );
+        Err(crate::error::ComposeError::BuildPlanStale { path })
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "BUILD_PLAN_STALE");
+
     let result = project.inspect(None);
     assert_eq!(result["workers"][0]["ceiling"], "confirmed");
     assert_eq!(

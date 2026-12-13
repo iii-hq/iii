@@ -10,6 +10,7 @@
 
 use std::{
     collections::BTreeMap,
+    fs::{File, TryLockError},
     io::Read,
     path::{Path, PathBuf},
     time::Duration,
@@ -963,6 +964,50 @@ pub(crate) fn read_project_packages(compose_dir: &Path) -> Result<Option<Project
 /// The lock file in `.iii/workers/` that one materialization holds at a time.
 const WORKERS_LOCK_FILE: &str = ".lock";
 
+/// Takes a nonblocking shared lock on the existing project lock file. Only the
+/// materializer may create it. `fslock::LockFile::open` opens writable and creates
+/// missing files, so both project paths use `File`'s locks on the same file.
+pub(crate) fn try_read_project_workers_lock(compose_dir: &Path) -> Result<File> {
+    let path = crate::build_record::workers_root(compose_dir).join(WORKERS_LOCK_FILE);
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Do not wait for a peer if a non-regular file occupies the lock path.
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).map_err(io_error(&path))?;
+    if !file.metadata().map_err(io_error(&path))?.is_file() {
+        return Err(io_error(&path)(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "project workers lock is not a regular file",
+        )));
+    }
+    file.try_lock_shared()
+        .map_err(|error| io_error(&path)(error.into()))?;
+    Ok(file)
+}
+
+/// The materializer creates this lock if necessary, then waits for exclusive access.
+async fn lock_project_workers(workers: &Path) -> Result<File> {
+    let path = workers.join(WORKERS_LOCK_FILE);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(io_error(&path))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(TryLockError::Error(source)) => return Err(io_error(&path)(source)),
+        }
+    }
+}
+
 /// Makes `.iii/workers/` match the lock: copies missing or changed packages from the cache, removes
 /// the directories of containers no longer locked, rewrites `.iii/workers/.packages.json`.
 ///
@@ -1032,7 +1077,7 @@ pub(crate) async fn materialize_project_checked(
     std::fs::create_dir_all(&workers).map_err(io_error(&workers))?;
     // Shared with every disk job below: a job outlives a dropped future until it next checks
     // its cancellation, and must not meet another run in `.iii/workers/` meanwhile.
-    let guard = std::sync::Arc::new(lock_exclusive(&workers.join(WORKERS_LOCK_FILE)).await?);
+    let guard = std::sync::Arc::new(lock_project_workers(&workers).await?);
     // Before the check: `.iii/workers/.lock` exists now, and must stay ignored even when the check
     // fails.
     crate::build_record::ignore_all(&workers)?;
@@ -1200,7 +1245,7 @@ async fn copy_package(
     platform: Platform,
     cache_root: &Path,
     workers: &Path,
-    guard: &std::sync::Arc<fslock::LockFile>,
+    guard: &std::sync::Arc<File>,
 ) -> Result<()> {
     // Verifies the entry, and downloads it again when it is missing or damaged.
     install_resolved_on(container, resolved, platform, cache_root).await?;

@@ -21,7 +21,7 @@ use iii_sdk::RegisterFunction;
 use serde_json::{Value, json};
 
 use super::{Place, error::FxError, place_of, target, trust};
-use crate::{daemon::Daemon, lockfile, remote::schema_for_value};
+use crate::{config::ComposeFile, daemon::Daemon, lockfile, remote::schema_for_value};
 use evidence::Evidence;
 pub use wire::{
     CallDecision, Decision, Refusal, SourceCalls, TiersRequest, TiersResult, WorkerTiers,
@@ -67,7 +67,7 @@ pub fn inspect(request: &TiersRequest, place: &Place) -> Result<TiersResult, FxE
         let scope = if tiers.is_empty() {
             Ok(None)
         } else {
-            Name::new(key)
+            scope_name(&compose, key)
                 .and_then(|name| ScopeLimit::new(Origin::Worker(name), tiers.to_vec()))
                 .map(Some)
                 .map_err(|error| {
@@ -89,7 +89,7 @@ pub fn inspect(request: &TiersRequest, place: &Place) -> Result<TiersResult, FxE
                     (_, Err(reason)) => Decision::Unknown {
                         reason: reason.clone(),
                     },
-                    (None, Ok(scope)) => decide(&evidence, target, scope.as_slice()),
+                    (None, Ok(scope)) => decide(&evidence, key, target, scope.as_slice()),
                 };
                 if let Decision::Unknown { reason } = &outcome {
                     warnings.insert(format!("'{key}' {source} -> {target}: {reason}"));
@@ -120,7 +120,19 @@ pub fn inspect(request: &TiersRequest, place: &Place) -> Result<TiersResult, FxE
     })
 }
 
-fn decide(evidence: &Evidence, target: &FunctionId, scopes: &[ScopeLimit]) -> Decision {
+fn scope_name(compose: &ComposeFile, key: &str) -> Result<Name, iii_fx_policy::PolicyError> {
+    Name::new(key).or_else(|_| {
+        // Hex is injective over the original UTF-8 bytes. A trailing dash cannot
+        // collide with another encoded key; skip any real keys in this project.
+        let mut label = format!("compose-key-{}", hex::encode(key));
+        while compose.containers.contains_key(&label) {
+            label.push('-');
+        }
+        Name::new(&label)
+    })
+}
+
+fn decide(evidence: &Evidence, key: &str, target: &FunctionId, scopes: &[ScopeLimit]) -> Decision {
     if let Some(reason) = evidence.entry_problem(target) {
         return Decision::Unknown { reason };
     }
@@ -134,17 +146,25 @@ fn decide(evidence: &Evidence, target: &FunctionId, scopes: &[ScopeLimit]) -> De
         Err(denial) => {
             // This is a fresh entry. The declaring function is shown separately,
             // not fabricated as an already-authorized hop in the diagnostic path.
-            let details = denial_details(
+            let mut details = denial_details(
                 &denial,
                 view.entry.effective_grade(),
                 &[target.to_string()],
                 None,
             );
-            let message = details
+            let mut message = details
                 .get("missing_text")
                 .and_then(Value::as_str)
                 .unwrap_or("call refused by the worker tier")
                 .to_owned();
+            if let Origin::Worker(label) = &denial.origin
+                && label.as_str() != key
+            {
+                message.push_str(&format!(
+                    " The offline scope label {label} represents Compose container {key:?}."
+                ));
+                details.insert("missing_text".into(), Value::from(message.clone()));
+            }
             Decision::Denied {
                 error: Refusal {
                     code: "FX_DENIED",

@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::{
-    engine::{EngineTrait, FX_CHECK, Handler},
+    engine::{EngineTrait, FX_CHECK, FxCheckInput, Handler},
     fx::{WorkerFx, context::FxReference},
     observer::InvocationCtx,
     protocol::FEATURE_FX_CONTEXT_V1,
@@ -117,6 +117,7 @@ async fn empty_query_reports_held_scopes_and_exposes_wire_schemas() {
     let request = &listed["request_schema"];
     let response = &listed["response_schema"];
     assert_eq!(request["properties"]["calls"]["type"], "array");
+    assert_eq!(request["properties"]["calls"]["maxItems"], 256);
     assert_eq!(
         request["definitions"]["FxCheckCall"]["required"],
         json!(["function_id"])
@@ -129,6 +130,81 @@ async fn empty_query_reports_held_scopes_and_exposes_wire_schemas() {
     let required = response["required"].as_array().unwrap();
     assert_eq!(required.len(), 2);
     assert!(required.contains(&json!("scopes")) && required.contains(&json!("decisions")));
+}
+
+#[tokio::test]
+async fn call_limit_is_inclusive_and_oversize_has_no_side_effects() {
+    let engine = engine().await;
+    let (caller, mut replies) = connect(&engine, "shop").await;
+    let (host, mut deliveries) = connect(&engine, "shop").await;
+    host.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+    tier(
+        &engine,
+        &caller,
+        "reader",
+        json!({"read": "all", "connects": "all"}),
+    );
+    register(&engine, &host, "orders::get", effects(json!([]))).await;
+    let recorder = CallsRecordWorker::create(engine.clone(), None)
+        .await
+        .unwrap();
+    recorder.initialize().await.unwrap();
+    let cursor = engine.calls.events(0).next;
+    let graph = engine.fx_graphs.snapshot("shop").unwrap();
+
+    let target = json!({"function_id": "orders::get", "namespace": "shop"});
+    let mut calls = vec![target.clone(); 255];
+    calls.push(json!({"function_id": "orders::get"}));
+    engine
+        .router_msg(&caller, &query(json!({"calls": calls}), None, None))
+        .await
+        .unwrap();
+    let preview = result(&mut replies).await.unwrap();
+    let decisions = preview["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 256);
+    assert!(decisions[..255].iter().all(|decision| {
+        decision["function_id"] == "orders::get"
+            && decision["namespace"] == "shop"
+            && decision["allowed"] == true
+    }));
+    assert_eq!(decisions[255]["namespace"], DEFAULT_NAMESPACE);
+    assert_eq!(decisions[255]["error"]["code"], "function_not_found");
+
+    calls.push(target);
+    let oversize = json!({"calls": calls});
+    // A malformed first entry must not take precedence over the known array size.
+    calls[0] = json!({});
+    for input in [oversize, json!({"calls": calls})] {
+        engine
+            .router_msg(&caller, &query(input, None, None))
+            .await
+            .unwrap();
+        let error = result(&mut replies).await.unwrap_err();
+        assert_eq!(error["code"], "deserialization_error");
+        assert!(error["message"].as_str().unwrap().contains(
+            "calls must contain at most 256 entries; split the request into smaller batches"
+        ));
+    }
+    assert!(deliveries.try_recv().is_err());
+    let events = engine.calls.events(cursor);
+    assert!(events.events.is_empty());
+    assert_eq!(events.next, cursor);
+    assert!(Arc::ptr_eq(
+        &graph,
+        &engine.fx_graphs.snapshot("shop").unwrap()
+    ));
+}
+
+#[test]
+fn streaming_deserialization_does_not_parse_an_extra_call() {
+    let calls = r#"{"function_id":"orders::get"},"#.repeat(256);
+    let input = format!(r#"{{"calls":[{calls}null]}}"#);
+    let error = serde_json::from_str::<FxCheckInput>(&input).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("calls must contain at most 256 entries")
+    );
 }
 
 #[tokio::test]
