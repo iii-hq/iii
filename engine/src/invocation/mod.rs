@@ -83,6 +83,7 @@ impl From<Result<Option<Value>, ErrorBody>> for Completion {
 pub struct Invocation {
     pub(crate) generation: u64,
     fx: Option<crate::fx::context::FxDelivery>,
+    observer_set: Option<Arc<crate::observer::ActiveSet>>,
     pub id: Uuid,
     pub function_id: String,
     pub worker_id: Option<Uuid>,
@@ -173,7 +174,23 @@ impl InvocationHandler {
         self.take_if(invocation_id, |_| true)
     }
 
-    /// A restricted worker delivery can only be completed by its actual executor.
+    /// An unsolicited reply has no observer accounting. For the original caller's
+    /// live request, use the recorded observer set, not identifiers in the reply.
+    pub(crate) fn observers_for_rejected_reply(
+        &self,
+        id: &Uuid,
+        caller: Uuid,
+        generation: u64,
+    ) -> Option<Arc<crate::observer::ActiveSet>> {
+        let pending = self.invocations.get(id)?;
+        if pending.generation != generation || pending.worker_id != Some(caller) {
+            return None;
+        }
+        pending.observer_set.clone()
+    }
+
+    /// The router checks the executor's delivery index for all replies. Verify
+    /// the restricted binding too before removing a live invocation.
     /// `Err` denotes a different executor, not a late reply to an absent call.
     pub(crate) fn take_reply(
         &self,
@@ -532,6 +549,7 @@ impl InvocationHandler {
             slot.insert(Invocation {
                 generation,
                 fx,
+                observer_set: observed.as_ref().and_then(|call| call.active_set()),
                 id: invocation_id,
                 function_id: function_id.clone(),
                 worker_id,
@@ -851,6 +869,7 @@ mod tests {
         let invocation = Invocation {
             generation: 0,
             fx: None,
+            observer_set: None,
             id,
             function_id: "test_fn".to_string(),
             worker_id: None,
@@ -875,6 +894,7 @@ mod tests {
         let invocation = Invocation {
             generation: 0,
             fx: None,
+            observer_set: None,
             id,
             function_id: "test_fn".to_string(),
             worker_id: None,
@@ -909,6 +929,7 @@ mod tests {
             Invocation {
                 generation: 0,
                 fx: None,
+                observer_set: None,
                 id,
                 function_id: "orders::create".to_string(),
                 worker_id: None,
@@ -967,6 +988,7 @@ mod tests {
             Invocation {
                 generation: 0,
                 fx: None,
+                observer_set: None,
                 id: id1,
                 function_id: "fn1".to_string(),
                 worker_id: None,
@@ -980,6 +1002,7 @@ mod tests {
             Invocation {
                 generation: 0,
                 fx: None,
+                observer_set: None,
                 id: id2,
                 function_id: "fn2".to_string(),
                 worker_id: Some(Uuid::new_v4()),

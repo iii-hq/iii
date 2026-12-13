@@ -14,6 +14,10 @@ Local calls do not need a new wire message. Supported SDKs keep the private cont
 
 When an engine function forwards a restricted call to a worker, it creates a new delivery for the resolved destination. The child keeps the path, not the parent's reference. Preparing a stream in a handler's result may also require a child call to allocate a pipe. The reference belongs on that call, never in the result. A cancelled caller's FX binding is revoked independently of the executor's observation depth: an executing handler keeps its depth until its own completion or disconnection.
 
+## Who can complete a routed call
+
+Only the connection that received a worker delivery may complete it. This applies to both restricted and unrestricted calls, including legacy SDKs. A caller's own reply no longer ends its wait for another worker; a refused `observe.v2` reply from the caller is counted against the pending call's observers as `REPORTER_NOT_OWNER` without evaluating it. The real executor can still complete the call. This changes the handling of unexpected replies, not the format of existing invocation or error frames.
+
 ## Remote errors
 
 An `invocationresult.error` can carry a `details` JSON **object**, in addition to `code`, `message` and optional `stacktrace`. Omit `details` for a legacy error. An explicitly empty `{}` is distinct from omission. Keys and nested values are diagnostic data, not policy or caller credentials. Rust code that constructs the public `ErrorBody` or `Error::Remote` with a literal must now specify `details: None` for a legacy error; exhaustive matches may use `..` when the additional field is not needed. Unrestricted JSON frames stay compatible. In Rust, a delivery hook that forwards the handler's error can return `Err(body.into())` for the `ErrorBody` supplied in `Call.handler_error`. A distinct error from the hook takes precedence even if its code and message match the handler's. External `Call` struct literals listing every field must supply `handler_error` (or use `..Call::default()`).

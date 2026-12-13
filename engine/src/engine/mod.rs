@@ -2595,6 +2595,21 @@ impl Engine {
                     let mut ids = worker.invocations.lock();
                     let mut executions = worker.executions.lock();
                     let Some(&generation) = executions.get(invocation_id) else {
+                        let caller_generation = ids.get(invocation_id).copied().flatten();
+                        drop(executions);
+                        drop(ids);
+                        if worker.features.observe_v2()
+                            && let Some(generation) = caller_generation
+                            && let Some(set) = self.invocations.observers_for_rejected_reply(
+                                invocation_id,
+                                worker.id,
+                                generation,
+                            )
+                        {
+                            let delivery =
+                                crate::observer::RoutedDelivery::of(matched.clone(), *delivered);
+                            self.observers.count_rejected_reply(&set, &delivery);
+                        }
                         return Ok(());
                     };
                     let Ok(pending) =

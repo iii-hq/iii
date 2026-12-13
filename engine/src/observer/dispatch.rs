@@ -92,6 +92,12 @@ pub struct ObservedCall {
     inner: Option<Tracked>,
 }
 
+impl ObservedCall {
+    pub(crate) fn active_set(&self) -> Option<Arc<ActiveSet>> {
+        self.inner.as_ref().map(|call| Arc::clone(&call.set))
+    }
+}
+
 struct Tracked {
     set: Arc<ActiveSet>,
     /// The function's host declared `observe.v2`: only its answer says how
@@ -1511,6 +1517,11 @@ impl ObserverRegistry {
                 }
             }
         }
+    }
+
+    /// Count a rejected reply against the call's original observers without evaluating it.
+    pub(crate) fn count_rejected_reply(&self, set: &ActiveSet, delivery: &RoutedDelivery) {
+        self.refuse_answer(set, &set.function.0, &set.function.1, delivery);
     }
 
     /// Whether `connection` hosts `(namespace, function_id)` now.
