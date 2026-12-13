@@ -2,6 +2,7 @@ package iii
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -121,4 +122,66 @@ func TestFXFullQueue(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestFXInvocationBudgetStartsAfterStreamPreparation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, parent := fxQueueClient()
+		c.invocationTimeout = 2 * time.Minute
+		ctx, cancel := context.WithCancel(parent)
+		defer cancel()
+
+		req := CallRequest{
+			FunctionID: "test",
+			Payload:    jsonOf(t, InputStreamFromBytes(nil)),
+			Timeout:    time.Minute,
+		}
+		defer release(req.Payload)
+		results := make(chan invocationOutcome, 1)
+		go func() {
+			result, err := c.Call(ctx, req)
+			results <- invocationOutcome{result: result, err: err}
+		}()
+		next := func(functionID string) InvokeFunctionMessage {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case frame := <-c.reply:
+				var msg InvokeFunctionMessage
+				if err := json.Unmarshal(frame, &msg); err != nil {
+					t.Fatal(err)
+				}
+				if msg.FunctionID != functionID || msg.InvocationID == nil {
+					t.Fatalf("expected %s with an invocation ID, got %s", functionID, frame)
+				}
+				return msg
+			case outcome := <-results:
+				t.Fatalf("call returned before sending %s: %v", functionID, outcome.err)
+			default:
+				t.Fatalf("missing %s frame", functionID)
+			}
+			return InvokeFunctionMessage{}
+		}
+
+		pipe := next(FnCreateChannel)
+		// Pipe creation takes longer than the outer request's timeout, but less than its own.
+		<-time.After(90 * time.Second)
+		c.handleInvocationResult(&InvocationResultMessage{
+			InvocationID: *pipe.InvocationID,
+			// The invalid writer URL prevents the background source pump from dialing.
+			Result: json.RawMessage(`{"writer":{"channel_id":"%","direction":"write"},"reader":{"channel_id":"test","access_key":"key","direction":"read"}}`),
+		})
+		call := next(req.FunctionID)
+		<-time.After(45 * time.Second)
+		synctest.Wait()
+		select {
+		case outcome := <-results:
+			t.Fatalf("call returned before its reply: %v", outcome.err)
+		default:
+		}
+		c.handleInvocationResult(&InvocationResultMessage{InvocationID: *call.InvocationID, Result: json.RawMessage(`true`)})
+		if outcome := <-results; outcome.err != nil || string(outcome.result) != "true" {
+			t.Fatalf("call = %s, %v; want true, nil", outcome.result, outcome.err)
+		}
+	})
 }

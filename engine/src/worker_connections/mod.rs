@@ -403,6 +403,35 @@ impl InvocationIndex {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PendingRequests {
+    by_request: std::collections::HashMap<Uuid, Vec<(Uuid, u64)>>,
+}
+
+impl PendingRequests {
+    pub(crate) fn insert(&mut self, request: Uuid, delivery: Uuid, generation: u64) {
+        self.by_request
+            .entry(request)
+            .or_default()
+            .push((delivery, generation));
+    }
+
+    pub(crate) fn remove(&mut self, request: &Uuid, generation: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.by_request.entry(*request)
+        {
+            entry.get_mut().retain(|&(_, g)| g != generation);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    pub(crate) fn deliveries(&self, request: &Uuid) -> &[(Uuid, u64)] {
+        self.by_request.get(request).map_or(&[], Vec::as_slice)
+    }
+}
+
 #[derive(Clone)]
 pub struct WorkerConnection {
     pub id: Uuid,
@@ -410,6 +439,9 @@ pub struct WorkerConnection {
     pub function_ids: Arc<RwLock<HashSet<String>>>,
     pub external_function_ids: Arc<RwLock<HashSet<String>>>,
     pub invocations: Arc<InvocationIndex>,
+    /// Reply-refusal accounting only. Track unobserved requests too, since
+    /// they can make an observed request with the same ID ambiguous.
+    pending_requests: Arc<std::sync::Mutex<PendingRequests>>,
     /// Deliveries actually sent to this connection, including calls whose caller left.
     /// Mutate under the pending index lock, always acquired first.
     pub(crate) executions: Arc<InvocationIndex>,
@@ -522,6 +554,7 @@ impl WorkerConnection {
             id,
             channel,
             invocations: Arc::default(),
+            pending_requests: Arc::default(),
             executions: Arc::default(),
             function_ids: Arc::new(RwLock::new(HashSet::new())),
             external_function_ids: Arc::new(RwLock::new(HashSet::new())),
@@ -568,6 +601,7 @@ impl WorkerConnection {
             id,
             channel,
             invocations: Arc::default(),
+            pending_requests: Arc::default(),
             executions: Arc::default(),
             function_ids: Arc::new(RwLock::new(HashSet::new())),
             external_function_ids: Arc::new(RwLock::new(HashSet::new())),
@@ -681,10 +715,25 @@ impl WorkerConnection {
         removed
     }
 
+    pub(crate) fn lock_pending_requests(&self) -> std::sync::MutexGuard<'_, PendingRequests> {
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn forget_generation(&self, id: &Uuid, generation: u64) {
         let mut ids = self.invocations.lock();
         if ids.get(id) == Some(&Some(generation)) {
             ids.remove(id);
+        }
+    }
+
+    pub(crate) fn forget_execution_generation(&self, id: &Uuid, generation: u64) {
+        let _ids = self.invocations.lock();
+        let mut executions = self.executions.lock();
+        if executions.get(id) == Some(&Some(generation)) {
+            executions.remove(id);
+            self.forget_inflight_depth(id);
         }
     }
 
@@ -926,6 +975,24 @@ mod tests {
             WorkerConnectionStatus::from_str("unknown").unwrap(),
             WorkerConnectionStatus::Connected
         );
+    }
+
+    #[test]
+    fn activation_cleanup_preserves_other_generations_and_their_depth() {
+        let (tx, _rx) = mpsc::channel(8);
+        let worker = WorkerConnection::new(tx);
+        let id = Uuid::new_v4();
+        worker.invocations.lock().insert(id, Some(3));
+        worker.executions.lock().insert(id, Some(2));
+        worker.remember_inflight_depth(id, 4);
+
+        worker.forget_execution_generation(&id, 1);
+        assert_eq!(worker.executions.lock().get(&id), Some(&Some(2)));
+        assert_eq!(worker.inflight_depth(), Some(4));
+        worker.forget_execution_generation(&id, 2);
+        assert!(!worker.executions.lock().contains_key(&id));
+        assert_eq!(worker.inflight_depth(), None);
+        assert_eq!(worker.invocations.lock().get(&id), Some(&Some(3)));
     }
 
     #[tokio::test]

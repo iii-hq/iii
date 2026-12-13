@@ -939,19 +939,20 @@ func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, er
 // takes its place, and the call returns once every sink it passed got its stream, by
 // deadline. A void call does not wait: its pumps run on their own. The refs in the
 // result are tracked, so a stream unmarshalled from it is bound to c.
-func (c *Client) callRemote(ctx context.Context, req CallRequest, namespace string, activation *Activation, deadline time.Time) (json.RawMessage, error) {
-	sendCtx, cancel := context.WithDeadlineCause(ctx, deadline, ErrTimeout)
-	defer cancel()
+func (c *Client) callRemote(ctx context.Context, req CallRequest, namespace string, activation *Activation, settleDeadline time.Time) (json.RawMessage, error) {
 	detach := req.Action != nil && req.Action.Type == "void"
-	payload, started, err := c.prepareStreams(sendCtx, req.payload())
+	payload, started, err := c.prepareStreams(ctx, req.payload())
 	if err != nil {
 		return nil, err
 	}
 	if started != nil {
 		req.Payload, req.Data = payload, nil
 	}
+	// Enqueue and result wait share a budget that starts after stream preparation.
+	sendCtx, cancel := context.WithTimeoutCause(ctx, c.callTimeout(req.Timeout), ErrTimeout)
+	defer cancel()
 	res, err := c.invokeRemote(sendCtx, req, namespace, activation)
-	if res, err = started.settle(ctx, res, err, detach, deadline); err != nil {
+	if res, err = started.settle(ctx, res, err, detach, settleDeadline); err != nil {
 		return nil, err
 	}
 	c.trackResult(res)

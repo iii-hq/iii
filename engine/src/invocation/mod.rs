@@ -111,11 +111,18 @@ struct InvocationRegistration<'a> {
     id: Uuid,
     generation: u64,
     caller: Option<&'a WorkerConnection>,
+    request: Option<Uuid>,
+    engine_activation: bool,
     index: Arc<DeliveryIndex>,
 }
 
 impl Drop for InvocationRegistration<'_> {
     fn drop(&mut self) {
+        if let (Some(caller), Some(request)) = (self.caller, self.request) {
+            caller
+                .lock_pending_requests()
+                .remove(&request, self.generation);
+        }
         for worker in self.caller.into_iter().chain(self.index.executor.get()) {
             worker.forget_generation(&self.id, self.generation);
         }
@@ -125,6 +132,14 @@ impl Drop for InvocationRegistration<'_> {
             && let Some(fx) = pending.fx
         {
             fx.close();
+        }
+        // Engine-generated activations do not reuse their delivery IDs.
+        // For caller-selected IDs, reserve the execution until its reply or
+        // disconnect so a late reply cannot complete a replacement call.
+        if self.engine_activation
+            && let Some(executor) = self.index.executor.get()
+        {
+            executor.forget_execution_generation(&self.id, self.generation);
         }
     }
 }
@@ -178,15 +193,20 @@ impl InvocationHandler {
     /// live request, use the recorded observer set, not identifiers in the reply.
     pub(crate) fn observers_for_rejected_reply(
         &self,
-        id: &Uuid,
-        caller: Uuid,
-        generation: u64,
+        caller: &WorkerConnection,
+        request: &Uuid,
     ) -> Option<Arc<crate::observer::ActiveSet>> {
-        let pending = self.invocations.get(id)?;
-        if pending.generation != generation || pending.worker_id != Some(caller) {
-            return None;
-        }
-        pending.observer_set.clone()
+        let requests = caller.lock_pending_requests();
+        let mut live = requests
+            .deliveries(request)
+            .iter()
+            .filter_map(|(delivery, generation)| {
+                let pending = self.invocations.get(delivery)?;
+                (pending.generation == *generation && pending.worker_id == Some(caller.id))
+                    .then(|| pending.observer_set.clone())
+            });
+        let set = live.next()?;
+        if live.next().is_some() { None } else { set }
     }
 
     /// The router checks the executor's delivery index for all replies. Verify
@@ -536,6 +556,7 @@ impl InvocationHandler {
             // The caller's request id remains on its response. A restricted executor gets
             // a fresh delivery id, so even a late result from the same connection cannot
             // end a replacement execution which reuses a caller-selected request id.
+            let request = invocation_id.filter(|_| caller.is_some_and(|c| c.features.observe_v2()));
             let invocation_id = invocation_id.filter(|_| fx.is_none()).unwrap_or_else(Uuid::new_v4);
             let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (sender, receiver) = oneshot::channel::<Completion>();
@@ -559,6 +580,8 @@ impl InvocationHandler {
             });
             let _registration = InvocationRegistration {
                 caller,
+                request,
+                engine_activation: caller.is_none() && ctx.as_ref().is_some_and(|ctx| ctx.activation.is_some()),
                 index: index.clone(),
                 invocations: &self.invocations,
                 id: invocation_id,
@@ -577,6 +600,9 @@ impl InvocationHandler {
                     }));
                 }
                 invocations.insert(invocation_id, Some(generation));
+                if let Some(request) = request {
+                    caller.lock_pending_requests().insert(request, invocation_id, generation);
+                }
             }
 
             // Start timer for invocation duration
@@ -782,6 +808,114 @@ mod snapshot_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_reply_accounting_uses_the_unique_pending_request_on_its_connection() {
+        use crate::observer::events::test_support;
+        use tokio::sync::mpsc;
+
+        let engine = Arc::new(crate::engine::Engine::new());
+        let _source = test_support::capture(&engine, "test::source");
+        let _sink = test_support::capture(&engine, "test::sink");
+        let _observer =
+            test_support::observe(&engine, "test", "test::source", "test::sink", None).await;
+        let set = engine
+            .observers
+            .watch(crate::protocol::DEFAULT_NAMESPACE, "test::source")
+            .unwrap();
+        let handler = InvocationHandler::new();
+        let (tx, _rx) = mpsc::channel(8);
+        let caller = WorkerConnection::new(tx.clone());
+        let other = WorkerConnection::new(tx);
+        let request = Uuid::new_v4();
+        let register = |worker, generation, observer_set| {
+            let delivery = Uuid::new_v4();
+            let (sender, _receiver) = oneshot::channel();
+            handler.invocations.insert(
+                delivery,
+                Invocation {
+                    generation,
+                    fx: None,
+                    observer_set,
+                    id: delivery,
+                    function_id: "test::source".into(),
+                    worker_id: Some(worker),
+                    sender,
+                    traceparent: None,
+                    baggage: None,
+                },
+            );
+            delivery
+        };
+        let first = register(caller.id, 0, Some(set.clone()));
+        caller.lock_pending_requests().insert(request, first, 0);
+        let first_registration = InvocationRegistration {
+            invocations: &handler.invocations,
+            id: first,
+            generation: 0,
+            caller: Some(&caller),
+            request: Some(request),
+            engine_activation: false,
+            index: Arc::default(),
+        };
+        let unrelated = register(other.id, 1, None);
+        other.lock_pending_requests().insert(request, unrelated, 1);
+        assert!(
+            handler
+                .observers_for_rejected_reply(&other, &request)
+                .is_none()
+        );
+        assert!(
+            handler
+                .observers_for_rejected_reply(&caller, &first)
+                .is_none()
+        );
+        assert!(Arc::ptr_eq(
+            &set,
+            &handler
+                .observers_for_rejected_reply(&caller, &request)
+                .unwrap()
+        ));
+
+        let second = register(caller.id, 2, Some(set.clone()));
+        caller.lock_pending_requests().insert(request, second, 2);
+        let second_registration = InvocationRegistration {
+            invocations: &handler.invocations,
+            id: second,
+            generation: 2,
+            caller: Some(&caller),
+            request: Some(request),
+            engine_activation: false,
+            index: Arc::default(),
+        };
+        assert!(
+            handler
+                .observers_for_rejected_reply(&caller, &request)
+                .is_none()
+        );
+        drop(first_registration);
+        assert_eq!(
+            caller.lock_pending_requests().deliveries(&request),
+            &[(second, 2)]
+        );
+        assert!(
+            handler
+                .observers_for_rejected_reply(&caller, &request)
+                .is_some()
+        );
+        drop(second_registration);
+        assert!(
+            caller
+                .lock_pending_requests()
+                .deliveries(&request)
+                .is_empty()
+        );
+        assert!(
+            handler
+                .observers_for_rejected_reply(&caller, &request)
+                .is_none()
+        );
+    }
 
     /// The engine's span of a call made inside a chain of observers records
     /// the depth (`iii.observe_depth`), and the stored span carries it: what

@@ -1982,11 +1982,7 @@ impl Engine {
                     // A restricted continuation must not silently start a fresh tree.
                     if path.is_some()
                         && (activation.is_some()
-                            || matches!(action, Some(crate::protocol::CallAction::Enqueue { .. }))
-                            || worker
-                                .session
-                                .as_ref()
-                                .is_some_and(|s| s.config.middleware_function_id.is_some()))
+                            || matches!(action, Some(crate::protocol::CallAction::Enqueue { .. })))
                     {
                         Err(ErrorBody::new(
                             "FX_DENIED",
@@ -2020,6 +2016,8 @@ impl Engine {
                         return Ok(());
                     }
                 };
+                let restricted_void =
+                    fx_path.is_some() && matches!(action, Some(crate::protocol::CallAction::Void));
                 // A call through an observer (v2 §4.6): checked against the
                 // observer and routed to its stored target. It runs as the
                 // observer's activations do, under the observing worker's
@@ -2128,7 +2126,8 @@ impl Engine {
                 // they did not ask for: the call would otherwise land in
                 // whatever the empty string routes to and look like a miss.
                 if crate::protocol::is_blank_namespace(namespace) {
-                    if let Some(invocation_id) = invocation_id {
+                    if let Some(invocation_id) = invocation_id.as_ref().filter(|_| !restricted_void)
+                    {
                         let _ = self
                             .send_msg(
                                 worker,
@@ -2174,6 +2173,9 @@ impl Engine {
                     // does not exist still answers FORBIDDEN rather than leaking
                     // its absence.
                     if !self.is_function_allowed(session, namespace.as_deref(), function_id) {
+                        if restricted_void {
+                            return Ok(());
+                        }
                         let inv_id = (*invocation_id).unwrap_or_else(Uuid::new_v4);
                         let explicitly_forbidden =
                             session.forbidden_functions.iter().any(|f| f == function_id);
@@ -2223,7 +2225,7 @@ impl Engine {
                                 session.namespaces.keys().map(String::as_str).collect();
                             permitted.sort_unstable();
                             // A caller that awaits the call still gets its error.
-                            if let Some(inv_id) = *invocation_id {
+                            if let Some(inv_id) = invocation_id.filter(|_| !restricted_void) {
                                 self.send_msg(
                                     worker,
                                     Message::InvocationResult {
@@ -2300,6 +2302,30 @@ impl Engine {
                             worker.id,
                         )
                     {
+                        // This forwarding path cannot carry a restricted continuation.
+                        if fx_path.is_some() {
+                            if let Some(id) = invocation_id.filter(|_| {
+                                !matches!(action, Some(crate::protocol::CallAction::Void))
+                            }) {
+                                self.send_msg(
+                                    worker,
+                                    Message::InvocationResult {
+                                        invocation_id: id,
+                                        function_id: function_id.clone(),
+                                        result: None,
+                                        error: Some(ErrorBody::new(
+                                            "FX_DENIED",
+                                            "This route does not support restricted FX continuations",
+                                        )),
+                                        traceparent: None,
+                                        baggage: None,
+                                        matched: None,
+                                        delivered: false,
+                                    },
+                                ).await;
+                            }
+                            return Ok(());
+                        }
                         let inv_id = (*invocation_id).unwrap_or_else(Uuid::new_v4);
                         // Resolve the middleware in the caller's namespace and hand
                         // it that namespace, so a namespaced invoke reaches the
@@ -2505,10 +2531,13 @@ impl Engine {
                                                         invocation_id,
                                                         function_id: function_id.clone(),
                                                         result: None,
-                                                        error: Some(ErrorBody::new(
-                                                            "enqueue_error",
-                                                            message,
-                                                        )),
+                                                        error: Some(ErrorBody {
+                                                            details: err.details,
+                                                            ..ErrorBody::new(
+                                                                "enqueue_error",
+                                                                message,
+                                                            )
+                                                        }),
                                                         traceparent: traceparent.clone(),
                                                         baggage: baggage.clone(),
                                                         matched: None,
@@ -2595,16 +2624,12 @@ impl Engine {
                     let mut ids = worker.invocations.lock();
                     let mut executions = worker.executions.lock();
                     let Some(&generation) = executions.get(invocation_id) else {
-                        let caller_generation = ids.get(invocation_id).copied().flatten();
                         drop(executions);
                         drop(ids);
                         if worker.features.observe_v2()
-                            && let Some(generation) = caller_generation
-                            && let Some(set) = self.invocations.observers_for_rejected_reply(
-                                invocation_id,
-                                worker.id,
-                                generation,
-                            )
+                            && let Some(set) = self
+                                .invocations
+                                .observers_for_rejected_reply(worker, invocation_id)
                         {
                             let delivery =
                                 crate::observer::RoutedDelivery::of(matched.clone(), *delivered);
@@ -7215,6 +7240,66 @@ mod tests {
             0,
             "legacy provider must not receive a namespaced enqueue"
         );
+    }
+
+    #[tokio::test]
+    async fn enqueue_action_preserves_provider_error_details() {
+        ensure_default_meter();
+        let engine = Engine::new();
+        let (tx, mut rx) = mpsc::channel::<Outbound>(8);
+        let worker = WorkerConnection::new(tx);
+        engine.register_function_handler(
+            make_request(super::ENQUEUE_PROVIDER_FUNCTION_ID),
+            super::Handler::new(|input| async move {
+                FunctionResult::Failure(crate::protocol::ErrorBody {
+                    details: input["data"]["details"].as_object().cloned().map(Box::new),
+                    ..crate::protocol::ErrorBody::new("provider_error", "test provider declined")
+                })
+            }),
+        );
+        for details in [json!(null), json!({}), json!({"nested": {"items": [1, 2]}})] {
+            let id = uuid::Uuid::new_v4();
+            engine
+                .router_msg(
+                    &worker,
+                    &Message::InvokeFunction {
+                        fx_context: None,
+                        invocation_id: Some(id),
+                        function_id: "test::read".into(),
+                        data: json!({"details": details}),
+                        traceparent: None,
+                        baggage: None,
+                        action: Some(crate::protocol::CallAction::Enqueue {
+                            queue: "test".into(),
+                        }),
+                        metadata: None,
+                        namespace: None,
+                        caller: None,
+                        observe_depth: None,
+                        activation: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let Some(Outbound::Protocol(Message::InvocationResult {
+                invocation_id,
+                error: Some(error),
+                ..
+            })) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+            else {
+                panic!("expected a provider error");
+            };
+            assert_eq!(invocation_id, id);
+            assert_eq!(error.code, "enqueue_error");
+            assert_eq!(
+                error.message,
+                crate::protocol::ErrorBody::new("provider_error", "test provider declined")
+                    .to_string()
+            );
+            assert_eq!(error.details.as_deref(), details.as_object());
+        }
     }
 
     #[tokio::test]

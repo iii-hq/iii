@@ -319,6 +319,79 @@ async fn mixed_calls_and_late_cleanup_preserve_the_next_generation() {
 }
 
 #[tokio::test]
+async fn restricted_calls_only_refuse_routes_that_run_middleware() {
+    use crate::{engine::Handler, fx::context::FxDelivery, protocol::CallAction};
+
+    ensure_default_meter();
+    let engine = Engine::new();
+    let ns = crate::protocol::DEFAULT_NAMESPACE;
+    let (tx, mut rx) = mpsc::channel(32);
+    let mut session = super::super::session_with_hooks(None, None);
+    Arc::make_mut(&mut session.config).middleware_function_id = Some("test::middleware".into());
+    let worker = WorkerConnection::with_session(tx, session);
+    engine.worker_registry.register_worker(worker.clone());
+    engine.begin_namespace_resolution(&worker);
+    engine.resolve_connection_namespace(&worker, ns).await;
+    worker.features.set(&[FEATURE_FX_CONTEXT_V1.into()]);
+
+    let private = serde_json::from_value(json!({
+        "type": "registerfunction", "id": "test::private", "private": true
+    }))
+    .unwrap();
+    engine.router_msg(&worker, &private).await.unwrap();
+    for function in ["engine::review-probe", "test::read"] {
+        engine.register_function_handler(
+            make_request(function),
+            Handler::new(|_| async { FunctionResult::Success(Some(json!(true))) }),
+        );
+    }
+    engine.register_function_handler(
+        make_request("test::middleware"),
+        Handler::new(|_| async { panic!("middleware must not receive a restricted call") }),
+    );
+    let parent = FxDelivery::new(path("test"), ns);
+    let reference = parent.attach(worker.id, &worker.fx_bindings).unwrap();
+    let invoke = |name, action| {
+        let mut message = call(name, Some(ns), None);
+        let Message::InvokeFunction {
+            fx_context,
+            action: field,
+            invocation_id,
+            ..
+        } = &mut message
+        else {
+            unreachable!()
+        };
+        *fx_context = Some(reference);
+        *field = action;
+        (invocation_id.unwrap(), message)
+    };
+
+    let (id, builtin) = invoke("engine::review-probe", None);
+    engine.router_msg(&worker, &builtin).await.unwrap();
+    assert!(matches!(next_protocol_frame(&mut rx).await,
+        Message::InvocationResult { invocation_id, result: Some(value), error: None, .. }
+        if invocation_id == id && value == json!(true)));
+
+    let (id, private) = invoke("test::private", None);
+    engine.router_msg(&worker, &private).await.unwrap();
+    let (delivery, _) = frame(&mut rx).await;
+    assert_ne!(id, delivery);
+    answer(&engine, &worker, delivery, "test::private").await;
+    assert!(matches!(next_protocol_frame(&mut rx).await,
+        Message::InvocationResult { invocation_id, error: None, .. } if invocation_id == id));
+
+    let (id, intercepted) = invoke("test::read", None);
+    engine.router_msg(&worker, &intercepted).await.unwrap();
+    assert!(matches!(next_protocol_frame(&mut rx).await,
+        Message::InvocationResult { invocation_id, error: Some(error), .. }
+        if invocation_id == id && error.code == "FX_DENIED"));
+    let (_, void) = invoke("test::read", Some(CallAction::Void));
+    engine.router_msg(&worker, &void).await.unwrap();
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn only_external_callbacks_refuse_restricted_delivery() {
     use crate::engine::{
         Handler, InvocationKind,
