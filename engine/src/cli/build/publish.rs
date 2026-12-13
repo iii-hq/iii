@@ -839,8 +839,16 @@ impl Registry {
             sha256: &bundle.sha256,
             bytes: &bundle.bytes,
         };
-        self.release(name, version, "bundle", &bundle.manifest, &[asset], readme)
-            .await
+        self.release(
+            name,
+            version,
+            "bundle",
+            &bundle.manifest,
+            &[asset],
+            readme,
+            functions,
+        )
+        .await
     }
 
     /// Publishes one archive per target as the private binary worker `name@version`, in one
@@ -862,10 +870,12 @@ impl Registry {
                 bytes: &b.bytes,
             })
             .collect();
-        self.release(name, version, "binary", manifest, &assets, readme)
+        // ponytail: binaries publish no functions; running the built executable would read them.
+        self.release(name, version, "binary", manifest, &assets, readme, &[])
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn release(
         &self,
         name: &str,
@@ -874,6 +884,7 @@ impl Registry {
         manifest: &serde_yaml::Value,
         assets: &[Asset<'_>],
         readme: &str,
+        functions: &[Value],
     ) -> Result<bool, CliError> {
         let worker = format!("/w/{}", segment(name));
         let version = version.to_string();
