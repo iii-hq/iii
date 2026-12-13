@@ -19,7 +19,7 @@ use super::{
 };
 
 /// What the graph keeps of one registered function.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Node {
     pub(super) owner: String,
     pub(super) live: bool,
@@ -124,8 +124,18 @@ impl NamespaceGraph {
     /// foreign calls of the replaced function are dropped; the calls of other
     /// callers stay. An engine-hosted registration is ignored by its source mark.
     pub fn register(&mut self, registration: Registration) -> Result<Outcome, GraphError> {
+        self.register_changed(registration)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Also reports whether the graph facts changed, independently of whether
+    /// the engine published a new handler for the function.
+    pub(crate) fn register_changed(
+        &mut self,
+        registration: Registration,
+    ) -> Result<(Outcome, bool), GraphError> {
         if registration.source == Source::EngineHosted {
-            return Ok(Outcome::Ignored);
+            return Ok((Outcome::Ignored, false));
         }
         if registration.owner.is_empty() {
             return Err(GraphError::InvalidName {
@@ -134,11 +144,6 @@ impl NamespaceGraph {
             });
         }
         let id = registration.function_id;
-        let outcome = if self.nodes.contains_key(&id) {
-            Outcome::Replaced
-        } else {
-            Outcome::Registered
-        };
         let node = Node {
             owner: registration.owner,
             live: true,
@@ -149,12 +154,14 @@ impl NamespaceGraph {
             foreign: BTreeSet::new(),
             opaque_target: false,
         };
+        if self.nodes.get(&id) == Some(&node) {
+            return Ok((Outcome::Replaced, false));
+        }
         let new_deps = node.dependencies();
-        let old_deps = self
-            .nodes
-            .insert(id.clone(), node)
-            .map(|old| old.dependencies())
-            .unwrap_or_default();
+        let (outcome, old_deps) = match self.nodes.insert(id.clone(), node) {
+            Some(old) => (Outcome::Replaced, old.dependencies()),
+            None => (Outcome::Registered, BTreeSet::new()),
+        };
         for dep in old_deps.difference(&new_deps) {
             self.unlink(dep, &id);
         }
@@ -171,7 +178,7 @@ impl NamespaceGraph {
             self.collect_orphans();
         }
         self.invalidate(&id);
-        Ok(outcome)
+        Ok((outcome, true))
     }
 
     /// Changes the ceiling of a function without registering it again.
@@ -180,14 +187,17 @@ impl NamespaceGraph {
             .nodes
             .get_mut(id)
             .ok_or_else(|| GraphError::UnknownFunction(id.clone()))?;
-        node.ceiling = ceiling;
-        self.invalidate(id);
+        if node.ceiling != ceiling {
+            node.ceiling = ceiling;
+            self.invalidate(id);
+        }
         Ok(())
     }
 
     /// Changes the ceiling of every live registration of `owner`, and publishes
     /// once. Registrations of other owners and disconnected ones keep theirs.
-    pub fn set_owner_ceiling(&mut self, owner: &str, ceiling: EarnedGrade) {
+    /// Returns whether any ceiling changed.
+    pub fn set_owner_ceiling(&mut self, owner: &str, ceiling: EarnedGrade) -> bool {
         let mut changed = Vec::new();
         for (id, node) in &mut self.nodes {
             if node.live && node.owner == owner && node.ceiling != ceiling {
@@ -195,9 +205,10 @@ impl NamespaceGraph {
                 changed.push(id.clone());
             }
         }
-        for id in changed {
-            self.invalidate(&id);
+        for id in &changed {
+            self.invalidate(id);
         }
+        !changed.is_empty()
     }
 
     /// Records that `caller` called `callee`. Idempotent: `Ok(false)` when the
@@ -257,7 +268,8 @@ impl NamespaceGraph {
 
     /// Marks `id` as hosted by the engine, or clears the mark. The caller proves
     /// the origin. A hosted function joins no sum, even when it is called.
-    pub fn set_hosted(&mut self, id: &FunctionId, hosted: bool) {
+    /// Returns whether the mark changed.
+    pub fn set_hosted(&mut self, id: &FunctionId, hosted: bool) -> bool {
         let changed = if hosted {
             self.hosted.insert(id.clone())
         } else {
@@ -266,6 +278,7 @@ impl NamespaceGraph {
         if changed {
             self.invalidate(id);
         }
+        changed
     }
 
     /// Marks `id` as not routable when `owner` is its current owner. The facts
@@ -431,5 +444,37 @@ impl NamespaceGraphs {
     /// The graph of `namespace`, if it exists. No fallback to another namespace.
     pub fn get(&self, namespace: &Namespace) -> Option<&NamespaceGraph> {
         self.graphs.get(namespace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_graph_updates_keep_the_existing_snapshot() {
+        let mut graph = NamespaceGraph::new(Namespace::new("test").unwrap());
+        let id = FunctionId::new("worker::route").unwrap();
+        let registration = Registration {
+            function_id: id.clone(),
+            source: Source::Worker,
+            owner: "worker".into(),
+            grade: EarnedGrade::Declared,
+            ceiling: EarnedGrade::Declared,
+            items: OwnItems::default(),
+        };
+        assert_eq!(
+            graph.register_changed(registration.clone()),
+            Ok((Outcome::Registered, true))
+        );
+        let snapshot = graph.snapshot();
+
+        assert_eq!(
+            graph.register_changed(registration),
+            Ok((Outcome::Replaced, false))
+        );
+        assert!(!graph.set_owner_ceiling("worker", EarnedGrade::Declared));
+        assert!(!graph.set_hosted(&id, false));
+        assert!(Arc::ptr_eq(&snapshot, &graph.snapshot()));
     }
 }

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     engine::{Engine, EngineTrait, Handler, Outbound, RegisterFunctionRequest},
     function::FunctionResult,
-    fx::WorkerFx,
+    fx::{Grade, WorkerFx},
     observer::events::{ON_WORKERS_CHANGED, register_engine_event_sources, test_support},
     protocol::{DEFAULT_NAMESPACE, Message, ObserverState},
     worker_connections::WorkerConnection,
@@ -83,6 +83,13 @@ async fn observe(
     req.source.raw_input = true;
     req.max_in_flight = Some(1);
     engine.observers.observe(engine, creator, req).await;
+    observe_result(rx, state).await
+}
+
+async fn observe_result(
+    rx: &mut mpsc::Receiver<Outbound>,
+    state: ObserverState,
+) -> Option<crate::protocol::ErrorBody> {
     let Message::ObserveResult {
         id,
         state: observed,
@@ -226,6 +233,202 @@ fn assert_fx_pending(engine: &Engine) {
             .watch(DEFAULT_NAMESPACE, ON_WORKERS_CHANGED)
             .is_none()
     );
+}
+
+async fn observe_missing_target(
+    engine: &Arc<Engine>,
+    target_namespace: Option<&str>,
+) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
+    let (creator, mut replies) = worker(engine, "viewer", test_support::CAPTURE_ONLY);
+    tier(engine, &creator, json!([]));
+    register_engine_event_sources(engine);
+    let mut req = test_support::request(OBSERVER, ON_WORKERS_CHANGED, TARGET, None);
+    req.target.namespace = target_namespace.map(str::to_owned);
+    engine.observers.observe(engine, &creator, req).await;
+    assert!(
+        observe_result(&mut replies, ObserverState::Pending)
+            .await
+            .is_none()
+    );
+    (creator, replies)
+}
+
+async fn next_fx_denial(rx: &mut mpsc::Receiver<Outbound>) -> crate::protocol::ErrorBody {
+    let Message::ObserverStateChanged {
+        id,
+        state: ObserverState::Pending,
+        reason: Some(reason),
+        ..
+    } = next(rx).await
+    else {
+        panic!("expected a pending observer's FX denial");
+    };
+    assert_eq!(id, OBSERVER);
+    assert_eq!(reason.code, "FX_DENIED");
+    reason
+}
+
+#[tokio::test]
+async fn a_late_transitive_target_dependency_activates_a_pending_observer() {
+    const TARGET_NAMESPACE: &str = "target-namespace";
+    let engine = Arc::new(Engine::new());
+    let (_creator, mut replies) = observe_missing_target(&engine, Some(TARGET_NAMESPACE)).await;
+    let (target, mut sink) = worker(&engine, "sink", &[crate::protocol::FEATURE_FX_CONTEXT_V1]);
+    let (dependency, _socket) = worker(&engine, "dependency", &[]);
+    for host in [&target, &dependency] {
+        engine.begin_namespace_resolution(host);
+        engine
+            .resolve_connection_namespace(host, TARGET_NAMESPACE)
+            .await;
+    }
+    const MIDDLE: &str = "dependency::middle";
+    const LEAF: &str = "dependency::leaf";
+    register(
+        &engine,
+        &dependency,
+        MIDDLE,
+        json!([{"kind":"call", "function":LEAF}]),
+    )
+    .await;
+    register(
+        &engine,
+        &target,
+        TARGET,
+        json!([{"kind":"call", "function":MIDDLE}]),
+    )
+    .await;
+    assert_fx_pending(&engine);
+    next_fx_denial(&mut replies).await;
+
+    // A publication with the same ID in the creator's namespace is not the dependency.
+    let _other_namespace_leaf = test_support::capture(&engine, LEAF);
+    assert_fx_pending(&engine);
+    assert!(matches!(
+        replies.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    register(&engine, &dependency, LEAF, json!([])).await;
+
+    assert_state(&engine, ObserverState::Active);
+    assert!(matches!(
+        next(&mut replies).await,
+        Message::ObserverStateChanged {
+            state: ObserverState::Active,
+            reason: None,
+            ..
+        }
+    ));
+    emit(&engine, ON_WORKERS_CHANGED);
+    assert!(
+        matches!(next(&mut sink).await, Message::InvokeFunction { function_id, .. }
+        if function_id == TARGET)
+    );
+}
+
+#[tokio::test]
+async fn raising_only_the_target_workers_ceiling_rechecks_other_workers_observers() {
+    let engine = Arc::new(Engine::new());
+    let (_creator, mut replies) = observe_missing_target(&engine, None).await;
+    let (target, mut sink) = worker(&engine, "sink", &[crate::protocol::FEATURE_FX_CONTEXT_V1]);
+    let set_ceiling = |ceiling| {
+        engine.set_worker_fx(
+            &target.id,
+            WorkerFx {
+                ceiling: Some(ceiling),
+                ..Default::default()
+            },
+            None,
+        );
+    };
+    set_ceiling(Grade::Unknown);
+    register(&engine, &target, TARGET, json!([])).await;
+    assert_fx_pending(&engine);
+    next_fx_denial(&mut replies).await;
+
+    set_ceiling(Grade::Confirmed);
+    assert_state(&engine, ObserverState::Active);
+    assert!(matches!(
+        next(&mut replies).await,
+        Message::ObserverStateChanged {
+            state: ObserverState::Active,
+            reason: None,
+            ..
+        }
+    ));
+    emit(&engine, ON_WORKERS_CHANGED);
+    assert!(
+        matches!(next(&mut sink).await, Message::InvokeFunction { function_id, .. }
+        if function_id == TARGET)
+    );
+
+    // Recovery does not exempt later deliveries from the current policy.
+    set_ceiling(Grade::Unknown);
+    emit(&engine, ON_WORKERS_CHANGED);
+    wait_until(|| denied(&engine)).await;
+    assert!(matches!(
+        sink.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn refreshing_an_equal_fx_denial_does_not_send_another_notification() {
+    let engine = Arc::new(Engine::new());
+    let (creator, mut replies) = observe_missing_target(&engine, None).await;
+    let (target, _sink) = worker(&engine, "sink", &[]);
+    register(
+        &engine,
+        &target,
+        TARGET,
+        json!([{"kind":"write", "name":"sink:events"}]),
+    )
+    .await;
+    next_fx_denial(&mut replies).await;
+
+    engine
+        .observers
+        .refresh_pending_fx_in_namespace(DEFAULT_NAMESPACE);
+    engine.observers.refresh_pending_fx(creator.id);
+
+    assert_fx_pending(&engine);
+    assert!(matches!(
+        replies.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn changed_fx_denial_details_are_reported_while_the_observer_stays_pending() {
+    let engine = Arc::new(Engine::new());
+    let (_creator, mut replies) = observe_missing_target(&engine, None).await;
+    let (target, _sink) = worker(&engine, "sink", &[]);
+    register(
+        &engine,
+        &target,
+        TARGET,
+        json!([{"kind":"write", "name":"sink:events"}]),
+    )
+    .await;
+    let before = next_fx_denial(&mut replies).await;
+
+    // The new publication changes the diagnostic's graph version, but
+    // does not change the effect that made this target inadmissible.
+    register(&engine, &target, "sink::unrelated", json!([])).await;
+    let after = next_fx_denial(&mut replies).await;
+
+    assert_eq!(before.message, after.message);
+    assert_ne!(
+        before.details.as_ref().unwrap()["graph_version"],
+        after.details.as_ref().unwrap()["graph_version"]
+    );
+    assert_fx_pending(&engine);
+    let (_, current) = engine.observers.get(OBSERVER).unwrap().snapshot_state();
+    assert_eq!(current.unwrap().details, after.details);
+    assert!(matches!(
+        replies.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[tokio::test]

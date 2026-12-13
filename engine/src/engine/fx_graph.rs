@@ -4,10 +4,12 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! Mirror publication and removal, not registration requests. The owner lease
-//! always precedes the graph lock; no graph operation acquires an owner lease.
+//! Mirror publication and removal, not registration requests. A worker commit
+//! takes the owner lease before pinning the publication and writing the graph;
+//! a hosted commit never needs an owner lease.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     sync::{Arc, Weak},
 };
@@ -18,13 +20,14 @@ use uuid::Uuid;
 
 use super::{Engine, InvocationKind};
 use crate::{
-    function::{FunctionChange, FunctionsRegistry, HandlerFn},
+    function::{FunctionsRegistry, HandlerFn},
     fx::{
         FunctionEffects, WorkerFx,
         context::FxPath,
         graph::{GraphError, Namespace, NamespaceGraph, Registration},
         refusal::denial_error,
     },
+    observer::ObserverRegistry,
     protocol::ErrorBody,
     worker_connections::{WorkerConnection, WorkerConnectionRegistry},
 };
@@ -93,86 +96,140 @@ pub(crate) enum RouteEvidence {
 type Owners = DashMap<(String, String), (Uuid, InvocationKind)>;
 
 impl FxGraphs {
-    pub(super) fn on_change(
+    pub(super) fn unpublish(
         &self,
-        change: FunctionChange,
         namespace: &str,
         function_id: &str,
         handler: &Arc<HandlerFn>,
-        owners: &Owners,
-        workers: &WorkerConnectionRegistry,
-    ) {
-        if change == FunctionChange::Unregistered {
-            // Called under the owner CAS on worker teardown: do not read owners.
-            self.namespaces.remove_if_mut(namespace, |_, state| {
-                if state
-                    .publications
-                    .get(function_id)
-                    .is_some_and(|p| p.matches(handler))
-                {
-                    state.publications.remove(function_id);
-                    if let Ok(id) = FunctionId::new(function_id) {
-                        state.graph.set_hosted(&id, false);
-                    }
+    ) -> bool {
+        // This callback can run under the owner CAS. Never read owners here.
+        let mut changed = false;
+        self.namespaces.remove_if_mut(namespace, |_, state| {
+            if state
+                .publications
+                .get(function_id)
+                .is_some_and(|p| p.matches(handler))
+            {
+                state.publications.remove(function_id);
+                if let Ok(id) = FunctionId::new(function_id) {
+                    // Removing a hosted mark can expose retained worker facts,
+                    // including connections that relax an absence proof.
+                    changed = state.graph.set_hosted(&id, false);
                 }
-                state.is_empty()
-            });
-            return;
-        }
-        self.publish(namespace, function_id, handler, owners, workers);
-        FunctionsRegistry::finish_fx_publication(handler);
+            }
+            state.is_empty()
+        });
+        changed
     }
 
-    fn publish(
+    pub(super) fn publish(
         &self,
         namespace: &str,
         function_id: &str,
         handler: &Arc<HandlerFn>,
+        functions: &FunctionsRegistry,
         owners: &Owners,
         workers: &WorkerConnectionRegistry,
-    ) {
+    ) -> bool {
         let Ok(ns) = Namespace::new(namespace) else {
-            return;
+            return false;
         };
-        let worker_publication = PUBLICATION.try_with(|p| {
-            if p.namespace != namespace || p.function_id != function_id {
-                return false;
-            }
-            // The HTTP validator may have outlived its claim. Never publish
-            // old evidence on the replacement's behalf or mark it as hosted.
-            if let Some(lease) = owners.get(&(namespace.to_owned(), function_id.to_owned()))
-                && *lease == (p.owner, p.kind)
-            {
-                let mut state = self.namespaces.entry(namespace.to_owned())
-                    .or_insert_with(|| PublishedGraph::new(ns.clone()));
-                if let Ok(id) = FunctionId::new(function_id) {
-                    state.graph.set_hosted(&id, false);
-                    let registration = Registration::from_worker(id, p.owner.to_string(),
-                        workers.fx_ceiling(&p.owner), p.effects.as_deref());
-                    if let Err(err) = state.graph.register(registration) {
-                        tracing::warn!(%namespace, %function_id, %err, "fx: published registration not represented");
-                        return true;
+        let commit = |worker: Option<&WorkerPublication>| {
+            functions
+                .commit_fx_publication(namespace, function_id, handler, || {
+                    self.commit(
+                        ns.clone(),
+                        function_id,
+                        handler,
+                        worker.map(|p| (p, workers)),
+                    )
+                })
+                .unwrap_or(false)
+        };
+        // Keep the claim pinned for a worker commit; a stale worker callback
+        // must neither use the replacement's lease nor fall back to hosted.
+        let worker_changed = PUBLICATION
+            .try_with(|p| {
+                if p.namespace != namespace || p.function_id != function_id {
+                    return None;
+                }
+                Some(
+                    owners
+                        .get(&(namespace.to_owned(), function_id.to_owned()))
+                        .is_some_and(|lease| *lease == (p.owner, p.kind) && commit(Some(p))),
+                )
+            })
+            .ok()
+            .flatten();
+        worker_changed.unwrap_or_else(|| commit(None))
+    }
+
+    fn commit(
+        &self,
+        namespace: Namespace,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        worker: Option<(&WorkerPublication, &WorkerConnectionRegistry)>,
+    ) -> bool {
+        let id = FunctionId::new(function_id).ok();
+        let mut state = self
+            .namespaces
+            .entry(namespace.as_str().to_owned())
+            .or_insert_with(|| PublishedGraph::new(namespace));
+        let changed = match (id, worker) {
+            (Some(id), Some((worker, workers))) => {
+                let registration = Registration::from_worker(
+                    id.clone(),
+                    worker.owner.to_string(),
+                    workers.fx_ceiling(&worker.owner),
+                    worker.effects.as_deref(),
+                );
+                match state.graph.register_changed(registration) {
+                    Ok((_, changed)) => state.graph.set_hosted(&id, false) || changed,
+                    Err(err) => {
+                        tracing::warn!(namespace = %state.graph.namespace().as_str(), %function_id, %err, "fx: published registration not represented");
+                        return false;
                     }
                 }
-                state.publications.insert(function_id.to_owned(), Publication { handler: Arc::downgrade(handler), worker: Some(p.owner) });
             }
-            true
-        }).unwrap_or(false);
-        if !worker_publication {
-            let mut state = self
-                .namespaces
-                .entry(namespace.to_owned())
-                .or_insert_with(|| PublishedGraph::new(ns));
-            if let Ok(id) = FunctionId::new(function_id) {
-                state.graph.set_hosted(&id, true);
+            (Some(id), None) => state.graph.set_hosted(&id, true),
+            (None, _) => false,
+        };
+        state.publications.insert(
+            function_id.to_owned(),
+            Publication {
+                handler: Arc::downgrade(handler),
+                worker: worker.map(|(p, _)| p.owner),
+            },
+        );
+        changed
+    }
+
+    /// The namespace teardown fixture seeds a synthetic hosted publication
+    /// without registering a handler in the function registry.
+    #[cfg(test)]
+    pub(super) fn on_change(
+        &self,
+        change: crate::function::FunctionChange,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        _owners: &Owners,
+        _workers: &WorkerConnectionRegistry,
+    ) {
+        use crate::function::FunctionChange;
+        match change {
+            FunctionChange::Registered => {
+                self.commit(
+                    Namespace::new(namespace).unwrap(),
+                    function_id,
+                    handler,
+                    None,
+                );
             }
-            state.publications.insert(
-                function_id.to_owned(),
-                Publication {
-                    handler: Arc::downgrade(handler),
-                    worker: None,
-                },
-            );
+            FunctionChange::Unregistered => {
+                self.unpublish(namespace, function_id, handler);
+            }
         }
     }
 
@@ -202,6 +259,8 @@ impl FxGraphs {
         let Ok(id) = FunctionId::new(function_id) else {
             return;
         };
+        // Disconnect keeps the facts of reachable dependencies. Collected
+        // nodes supplied no facts to live callers, so it cannot grant access.
         self.namespaces.remove_if_mut(namespace, |_, graph| {
             match graph.graph.disconnect(&id, &owner.to_string()) {
                 // A claim may be released before its first publication (HTTP validation).
@@ -280,6 +339,53 @@ impl FxGraphs {
     }
 }
 
+type PendingRefreshes = Vec<(Arc<ObserverRegistry>, String)>;
+
+tokio::task_local! {
+    static DEFERRED_REFRESH: RefCell<PendingRefreshes>;
+}
+
+/// Synchronous registry listeners can run inside the engine's publication
+/// gates or an owner CAS. Batch their graph refreshes until the outermost
+/// mutation has released those guards, without delaying listener callbacks.
+pub(super) fn defer_refresh<T>(mutate: impl FnOnce() -> T) -> T {
+    if DEFERRED_REFRESH.try_with(|_| ()).is_ok() {
+        return mutate();
+    }
+    let (result, namespaces) = DEFERRED_REFRESH.sync_scope(RefCell::default(), || {
+        let result = mutate();
+        (result, DEFERRED_REFRESH.with(RefCell::take))
+    });
+    for (observers, namespace) in namespaces {
+        observers.refresh_pending_fx_in_namespace(&namespace);
+    }
+    result
+}
+
+pub(super) fn refresh_namespace(
+    observers: &Arc<ObserverRegistry>,
+    workers: &WorkerConnectionRegistry,
+    namespace: &str,
+) {
+    if !workers.has_fx_scope() {
+        return;
+    }
+    if DEFERRED_REFRESH
+        .try_with(|pending| {
+            let mut pending = pending.borrow_mut();
+            if !pending
+                .iter()
+                .any(|(registry, ns)| Arc::ptr_eq(observers, registry) && ns == namespace)
+            {
+                pending.push((observers.clone(), namespace.to_owned()));
+            }
+        })
+        .is_err()
+    {
+        observers.refresh_pending_fx_in_namespace(namespace);
+    }
+}
+
 impl Engine {
     pub(crate) fn set_worker_fx(
         &self,
@@ -291,14 +397,21 @@ impl Engine {
         let namespace = self
             .already_fixed_namespace(worker_id)
             .unwrap_or_else(|| crate::protocol::DEFAULT_NAMESPACE.to_owned());
-        if let Some(mut graph) = self.fx_graphs.namespaces.get_mut(&namespace)
-            && let Some(current) = self.worker_registry.fx_ceiling(worker_id)
-        {
-            // Read the current ceiling *inside* the same shard used by register:
-            // neither a first publication nor a second setter can revert it.
-            graph
-                .graph
-                .set_owner_ceiling(&worker_id.to_string(), current.into());
+        let changed = {
+            if let Some(mut graph) = self.fx_graphs.namespaces.get_mut(&namespace)
+                && let Some(current) = self.worker_registry.fx_ceiling(worker_id)
+            {
+                // Read the current ceiling inside the shard used by register:
+                // neither a publication nor a second setter can revert it.
+                graph
+                    .graph
+                    .set_owner_ceiling(&worker_id.to_string(), current.into())
+            } else {
+                false
+            }
+        };
+        if changed {
+            refresh_namespace(&self.observers, &self.worker_registry, &namespace);
         }
         if let Some(installed) = installed {
             self.observers.refresh_pending_fx(*worker_id);
@@ -345,14 +458,22 @@ impl Engine {
             return;
         }
         let key = (caller_ns.clone(), caller_id);
-        if let Some(lease) = self.function_owners.get(&key)
-            && lease.0 == worker.id
-            && let Some(mut graph) = self.fx_graphs.namespaces.get_mut(&caller_ns)
-        {
+        let changed_local = {
+            let Some(lease) = self
+                .function_owners
+                .get(&key)
+                .filter(|lease| lease.0 == worker.id)
+            else {
+                return;
+            };
+            let Some(mut graph) = self.fx_graphs.namespaces.get_mut(&caller_ns) else {
+                return;
+            };
             let Some(callee) = callee else {
+                // Opaque and foreign markers only lower the chain grade.
                 graph
                     .graph
-                    .learn_opaque_owned(&worker.id.to_string(), &caller);
+                    .learn_opaque_owned(&lease.0.to_string(), &caller);
                 return;
             };
             let foreign = (target_ns != caller_ns).then_some(target_ns);
@@ -362,7 +483,75 @@ impl Engine {
             }
             graph
                 .graph
-                .learn_owned(&worker.id.to_string(), &caller, &callee, foreign);
+                .learn_owned(&lease.0.to_string(), &caller, &callee, foreign)
+                && foreign.is_none()
+        };
+        // A new local dependency can add a covered connection, replacing the
+        // (possibly higher-grade) proof required for absence of connections.
+        if changed_local {
+            refresh_namespace(&self.observers, &self.worker_registry, &caller_ns);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::function::{Function, FunctionResult};
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn late_hosted_callback_does_not_replace_newer_fx_evidence() {
+        const ID: &str = "host::route";
+        const NS: &str = "test";
+        let engine = Engine::new();
+        let hosted = |value: &'static str| Function {
+            handler: Arc::new(move |_, _, _, _| {
+                Box::pin(async move { FunctionResult::Success(Some(json!(value))) })
+            }),
+            encoded_handler: None,
+            _function_id: ID.into(),
+            _description: None,
+            request_format: None,
+            response_format: None,
+            metadata: None,
+            effects: None,
+        };
+        let old = hosted("old");
+        let new = hosted("new");
+        let newest_handler = new.handler.clone();
+        let original = engine.functions.observer_listener_for_test();
+        let functions = Arc::downgrade(&engine.functions);
+        let old_handler = old.handler.clone();
+        engine
+            .functions
+            .set_observer_listener(Arc::new(move |change, ns, id, handler| {
+                if Arc::ptr_eq(handler, &old_handler) {
+                    // Finish the newer publication from inside the older callback,
+                    // before forwarding the older one to the real FX listener.
+                    functions
+                        .upgrade()
+                        .unwrap()
+                        .register_function_ns(ns, id.into(), new.clone());
+                }
+                original(change, ns, id, handler);
+            }));
+        engine.functions.register_function_ns(NS, ID.into(), old);
+
+        let function = engine.functions.get(NS, ID).unwrap();
+        assert!(Arc::ptr_eq(&function.handler, &newest_handler));
+        let scope = serde_json::from_value(json!({
+            "origin": {"worker": "viewer"},
+            "tiers": [{"name": "reader", "grade": "declared", "effects": {"read": "all", "connects": "all"}}]
+        }))
+        .unwrap();
+        engine
+            .fx_graphs
+            .check_route(NS, ID, &function.handler, &FxPath::root(&scope))
+            .unwrap();
+        assert!(matches!(
+            function.call_handler(None, Value::Null, None).await,
+            FunctionResult::Success(Some(value)) if value == json!("new")
+        ));
     }
 }

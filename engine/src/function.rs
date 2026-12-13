@@ -366,6 +366,31 @@ impl FunctionsRegistry {
             })
     }
 
+    /// Commits only the callback for the still-exposed registration. Pin both
+    /// the marker (against replacement) and the function (against removal)
+    /// through the commit. The closure may write the FX graph, but must not
+    /// acquire an owner lease or invoke listeners.
+    pub(crate) fn commit_fx_publication<T>(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let key = &(namespace, function_id) as &dyn FunctionKey;
+        let current = self.publishing.get(key)?;
+        let exact_callback = PUBLISHING_HANDLER
+            .try_with(|marker| {
+                Arc::ptr_eq(&current, marker) && Arc::ptr_eq(&marker.handler, handler)
+            })
+            .unwrap_or(false);
+        if !exact_callback {
+            return None;
+        }
+        let function = self.functions.get(key)?;
+        Arc::ptr_eq(&function.handler, handler).then(commit)
+    }
+
     /// FX finished its part of the synchronous registration listener, even
     /// if it could not produce evidence. Observer callbacks run after this.
     pub(crate) fn finish_fx_publication(handler: &Arc<HandlerFn>) {

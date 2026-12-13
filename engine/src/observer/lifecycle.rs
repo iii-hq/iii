@@ -377,9 +377,8 @@ impl Flags {
 }
 
 /// Why an observer is in its state: what its state reason is built from
-/// ([`Observer::reason`]). Each names one reason code, so two observers'
-/// reasons have the same code exactly when their `Why` is the same (a
-/// disposal or a failure is recorded once and never changes).
+/// ([`Observer::reason`]). The reason for a fixed `Why` stays the same,
+/// except for `FxDenied`, whose policy error may change on recheck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
     /// No reason: `active`, or `pending` its owner's ack.
@@ -394,7 +393,7 @@ enum Why {
     OwnerUnavailable,
     /// `TARGET_UNAVAILABLE`.
     TargetUnavailable,
-    /// `status.fx_pending`: retryable on publication or a creator tier change.
+    /// `status.fx_pending`: retryable when endpoint evidence or policy changes.
     FxDenied,
 }
 
@@ -409,7 +408,8 @@ struct Status {
 }
 
 impl Status {
-    fn refresh_fx(&mut self, registry: &ObserverRegistry, observer: &Observer) {
+    fn refresh_fx(&mut self, registry: &ObserverRegistry, observer: &Observer) -> bool {
+        let previous = self.fx_pending.take();
         self.fx_pending = if self.flags.observing_connected
             && self.flags.function_available
             && self.flags.target_available
@@ -420,6 +420,13 @@ impl Status {
         } else {
             None
         };
+        match (previous.as_ref(), self.fx_pending.as_ref()) {
+            (Some(old), Some(new)) => {
+                old.code != new.code || old.message != new.message || old.details != new.details
+            }
+            (None, None) => false,
+            _ => true,
+        }
     }
 
     /// The state reason of `observer`, whose status this is.
@@ -457,7 +464,7 @@ impl Status {
             Why::Nothing => false,
             Why::Disposed => self.flags.disposed.as_ref().is_some_and(|r| r.code == code),
             Why::Failed => self.flags.failed.as_ref().is_some_and(|r| r.code == code),
-            Why::FxDenied => code == "FX_DENIED",
+            Why::FxDenied => self.fx_pending.as_ref().is_some_and(|r| r.code == code),
             Why::Disconnected => code == observe_codes::OBSERVER_DISCONNECTED,
             Why::OwnerUnavailable => code == observe_codes::OWNER_UNAVAILABLE,
             Why::TargetUnavailable => code == observe_codes::TARGET_UNAVAILABLE,
@@ -1377,25 +1384,58 @@ impl ObserverRegistry {
     ) -> Option<Transition> {
         let mut status = observer.status.write();
         change(&mut status.flags);
-        status.refresh_fx(self, observer);
-        self.transition_locked(observer, &mut status, |_| {}, true)
+        let fx_reason_changed = status.refresh_fx(self, observer);
+        self.transition_locked(observer, &mut status, true, fx_reason_changed)
     }
 
     pub(crate) fn refresh_pending_fx(&self, connection: Uuid) {
         for observer in self.observing_for(connection) {
-            let transition = {
-                let mut status = observer.status.write();
-                if status.observing.connection != connection
-                    || status.state != ObserverState::Pending
-                {
-                    continue;
-                }
-                status.refresh_fx(self, &observer);
-                self.transition_locked(&observer, &mut status, |_| {}, true)
-            };
-            if let Some(transition) = transition {
-                self.settle(&observer, transition);
+            self.refresh_pending_fx_observer(&observer, |status| {
+                status.observing.connection == connection
+            });
+        }
+    }
+
+    /// Rechecks denied targets after their namespace's graph changes. A
+    /// target can earn a new grade or effect set without being republished.
+    pub(crate) fn refresh_pending_fx_in_namespace(&self, namespace: &str) {
+        if !self
+            .deps
+            .get()
+            .is_some_and(|deps| deps.workers.has_fx_scope())
+        {
+            return;
+        }
+        // The status lock precedes the target index when indexing. Take a
+        // snapshot here so rechecks and settlement hold no index guards.
+        let mut candidates = Vec::new();
+        for entry in self
+            .by_target
+            .iter()
+            .filter(|entry| entry.key().0 == namespace)
+        {
+            candidates.extend(entry.iter().map(|held| held.0.clone()));
+        }
+        for observer in candidates {
+            self.refresh_pending_fx_observer(&observer, |status| status.why == Why::FxDenied);
+        }
+    }
+
+    fn refresh_pending_fx_observer(
+        &self,
+        observer: &Arc<Observer>,
+        should_refresh: impl FnOnce(&Status) -> bool,
+    ) {
+        let transition = {
+            let mut status = observer.status.write();
+            if status.state != ObserverState::Pending || !should_refresh(&status) {
+                return;
             }
+            let fx_reason_changed = status.refresh_fx(self, observer);
+            self.transition_locked(observer, &mut status, true, fx_reason_changed)
+        };
+        if let Some(transition) = transition {
+            self.settle(observer, transition);
         }
     }
 
@@ -1424,31 +1464,36 @@ impl ObserverRegistry {
         tell: bool,
     ) -> Option<Transition> {
         let mut status = observer.status.write();
-        self.transition_locked(observer, &mut status, change, tell)
+        change(&mut status.flags);
+        self.transition_locked(observer, &mut status, tell, false)
     }
 
-    /// [`Self::transition_telling`] under the status lock the caller holds.
+    /// Derives and reports the transition after the caller updates the flags
+    /// and, when rechecking policy, refreshes the FX reason.
     fn transition_locked(
         &self,
         observer: &Arc<Observer>,
         status: &mut Status,
-        change: impl FnOnce(&mut Flags),
         tell: bool,
+        fx_reason_changed: bool,
     ) -> Option<Transition> {
-        change(&mut status.flags);
         let (state, why) = status.flags.state(status.fx_pending.is_some());
-        if state == status.state && why == status.why {
+        let state_changed = state != status.state;
+        let reason_changed = why != status.why || (why == Why::FxDenied && fx_reason_changed);
+        if !state_changed && !reason_changed {
             return None;
         }
         let was_active = status.state == ObserverState::Active;
-        self.state_counts.leave(&status.state);
-        self.state_counts.enter(&state);
-        if state == ObserverState::Active {
-            status.flags.activated_once = true;
+        if state_changed {
+            self.state_counts.leave(&status.state);
+            self.state_counts.enter(&state);
+            if state == ObserverState::Active {
+                status.flags.activated_once = true;
+            }
+            observer
+                .active
+                .store(state == ObserverState::Active, Ordering::Release);
         }
-        observer
-            .active
-            .store(state == ObserverState::Active, Ordering::Release);
         status.state = state.clone();
         status.why = why;
         let unqueued = self.observer_changed(observer, &state, &|| status.reason(observer));
@@ -1592,24 +1637,18 @@ impl ObserverRegistry {
         if status.flags.disposed.is_none()
             && let Some(failed) = status.flags.failed.clone()
         {
-            let transition = self.transition_locked(
-                observer,
-                &mut status,
-                |flags| {
-                    flags.disposed = Some(
-                        REFUSED
-                            .get_or_init(|| {
-                                Arc::new(ErrorBody::new(
-                                    observe_codes::UNOBSERVED,
-                                    "its replayed observe was refused with its error",
-                                ))
-                            })
-                            .clone(),
-                    );
-                    flags.tombstone = false;
-                },
-                false,
+            status.flags.disposed = Some(
+                REFUSED
+                    .get_or_init(|| {
+                        Arc::new(ErrorBody::new(
+                            observe_codes::UNOBSERVED,
+                            "its replayed observe was refused with its error",
+                        ))
+                    })
+                    .clone(),
             );
+            status.flags.tombstone = false;
+            let transition = self.transition_locked(observer, &mut status, false, false);
             drop(status);
             if let Some(transition) = transition {
                 self.settle(observer, transition);
