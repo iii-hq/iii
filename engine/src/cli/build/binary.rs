@@ -7,7 +7,7 @@
 //! A Rust or Go `path://` container as a registry binary: compiled once per target, and packed
 //! as a reproducible `.tar.gz` holding the executable at its root.
 
-use std::io::{BufRead, Read};
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -123,12 +123,6 @@ pub fn cargo_executable(stdout: &str) -> Result<String, CliError> {
     }
 }
 
-/// Hint to add when a failed cargo build says the target's standard library is missing.
-pub fn missing_std_hint(stderr: &str, target: &str) -> Option<String> {
-    (stderr.contains("can't find crate for `std`") || stderr.contains("may not be installed"))
-        .then(|| format!("add the target with `rustup target add {target}`"))
-}
-
 /// `GOOS`, `GOARCH` and `GOARM` of a target triple.
 pub fn go_platform(
     target: &str,
@@ -172,7 +166,8 @@ pub fn compile(lang: &Lang, dir: &Path, target: &str) -> Result<Vec<u8>, CliErro
                 ])
                 .current_dir(dir)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                // Cargo's progress and diagnostics (rustc names `rustup target add` itself).
+                .stderr(Stdio::inherit());
             if let Some(bin) = bin {
                 cargo.args(["--bin", bin]);
             }
@@ -181,20 +176,6 @@ pub fn compile(lang: &Lang, dir: &Path, target: &str) -> Result<Vec<u8>, CliErro
                     "cannot run cargo: {e}. Install Rust from rustup.rs"
                 ))
             })?;
-            // Cargo's progress and diagnostics show as they come; kept to spot a missing target.
-            let errors = child.stderr.take().expect("piped");
-            let echo = std::thread::spawn(move || {
-                let mut seen = String::new();
-                for line in std::io::BufReader::new(errors)
-                    .lines()
-                    .map_while(Result::ok)
-                {
-                    eprintln!("{line}");
-                    seen.push_str(&line);
-                    seen.push('\n');
-                }
-                seen
-            });
             let mut stdout = String::new();
             let read = child
                 .stdout
@@ -202,16 +183,10 @@ pub fn compile(lang: &Lang, dir: &Path, target: &str) -> Result<Vec<u8>, CliErro
                 .expect("piped")
                 .read_to_string(&mut stdout);
             let status = child.wait();
-            let stderr = echo.join().unwrap_or_default();
             let io = |e: std::io::Error| CliError::failed(format!("cargo build for {target}: {e}"));
             read.map_err(io)?;
             if !status.map_err(io)?.success() {
-                let hint = missing_std_hint(&stderr, target)
-                    .map(|h| format!(": {h}"))
-                    .unwrap_or_default();
-                return Err(CliError::failed(format!(
-                    "cargo build for {target} failed{hint}"
-                )));
+                return Err(CliError::failed(format!("cargo build for {target} failed")));
             }
             let exe = cargo_executable(&stdout)?;
             std::fs::read(&exe).map_err(|e| CliError::failed(format!("cannot read {exe}: {e}")))
@@ -326,19 +301,6 @@ mod tests {
             assert_eq!(error.code, 2);
             assert!(error.message.contains("`bin:` in iii.worker.yaml"));
         }
-    }
-
-    #[test]
-    fn a_missing_std_gets_the_rustup_hint() {
-        let hint = missing_std_hint(
-            "error[E0463]: can't find crate for `std`",
-            "x86_64-unknown-linux-musl",
-        );
-        assert_eq!(
-            hint.unwrap(),
-            "add the target with `rustup target add x86_64-unknown-linux-musl`"
-        );
-        assert!(missing_std_hint("error: expected `;`", "x").is_none());
     }
 
     #[test]

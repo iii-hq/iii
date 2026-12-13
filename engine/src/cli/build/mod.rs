@@ -880,9 +880,13 @@ containers:
         on("GET", "/w/%40acme%2Fcalc/versions", listed)
             .mount(&server)
             .await;
-        on("GET", "/download/%40acme%2Fcalc", ok(shas))
-            .mount(&server)
-            .await;
+        on(
+            "GET",
+            "/download/%40acme%2Fcalc",
+            ok(json!({"type": "binary", "binaries": shas})),
+        )
+        .mount(&server)
+        .await;
         on(
             "POST",
             "/w/%40acme%2Fcalc/releases",

@@ -723,9 +723,9 @@ impl Registry {
         let shas = if let Some(sha) = body["sha256"].as_str() {
             BTreeMap::from([(String::new(), sha.to_ascii_lowercase())])
         } else {
-            // A binary: `{target: {url, sha256}}`, as is or under `binaries`.
-            let targets = body["binaries"].as_object().or_else(|| body.as_object());
-            targets
+            // A binary: `{binaries: {target: {url, sha256}}}`.
+            body["binaries"]
+                .as_object()
                 .into_iter()
                 .flatten()
                 .filter_map(|(t, a)| Some((t.clone(), a["sha256"].as_str()?.to_ascii_lowercase())))
@@ -772,8 +772,15 @@ impl Registry {
             .ok_or_else(|| {
                 CliError::failed(format!("{} did not resolve {name}@{version}", self.who()))
             })?;
-        let binaries: BTreeMap<String, RegistryArtifact> =
-            serde_json::from_value(node["binaries"].clone()).unwrap_or_default();
+        let binaries: BTreeMap<String, RegistryArtifact> = match &node["binaries"] {
+            Value::Null => BTreeMap::new(),
+            given => serde_json::from_value(given.clone()).map_err(|e| {
+                CliError::failed(format!(
+                    "{} resolved {name}@{version} with binaries this iii cannot read ({e}): update iii",
+                    self.who()
+                ))
+            })?,
+        };
         if !binaries.is_empty() {
             return Ok(ResolvedPackage {
                 name: name.to_string(),
@@ -971,7 +978,24 @@ impl Registry {
                 payload[field] = json!(text);
             }
         }
-        let answer = self.ok(Method::POST, "/publish", Some(&payload)).await?;
+        let (mut status, mut answer) = self
+            .request(Method::POST, "/publish", Some(&payload))
+            .await?;
+        // The functions are read from a run of the worker, best effort: schemas the registry
+        // refuses (it checks them against the JSON Schema metaschema) must not stop the publish.
+        if status == StatusCode::UNPROCESSABLE_ENTITY && !functions.is_empty() {
+            eprintln!(
+                "warning: {name}@{version}: {}, so the registry lists no functions for this version",
+                self.refusal("/publish", status, &answer).message
+            );
+            payload["functions"] = json!([]);
+            (status, answer) = self
+                .request(Method::POST, "/publish", Some(&payload))
+                .await?;
+        }
+        if !status.is_success() {
+            return Err(self.refusal("/publish", status, &answer));
+        }
         Ok(answer["changed"] != json!(false))
     }
 
@@ -1998,6 +2022,70 @@ mod tests {
                 .iter()
                 .all(|r| !r.headers.contains_key("authorization"))
         );
+    }
+
+    #[tokio::test]
+    async fn functions_the_registry_refuses_are_dropped_not_the_publish() {
+        let server = MockServer::start().await;
+        let upload = format!("{}/upload/orders", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/w/%40acme%2Forders/releases"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"release": {"id": "rel-1"}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/w/%40acme%2Forders/releases/rel-1/assets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"assets": [{
+                "name": "orders-1.4.1.tar.gz", "upload": {"url": upload, "method": "PUT"}
+            }]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/publish"))
+            .respond_with(
+                ResponseTemplate::new(422).set_body_json(
+                    json!({"error": "functions.0.request_schema: Invalid JSON Schema"}),
+                ),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/publish"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"changed": true})))
+            .mount(&server)
+            .await;
+        let registry = Registry::new(&server.uri(), "wk_1".into());
+        let bad = json!({"name": "a", "request_schema": {"properties": {"x": "string"}}});
+        let changed = registry
+            .publish(
+                "@acme/orders",
+                &Version::new(1, 4, 1),
+                &bundle(),
+                "",
+                &[bad],
+            )
+            .await
+            .unwrap();
+        assert!(changed);
+        let sent: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/publish")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["functions"][0]["name"], "a");
+        assert_eq!(sent[1]["functions"], json!([]));
     }
 
     #[tokio::test]

@@ -110,12 +110,22 @@ pub fn manifest_for(
             )));
         }
         // iii cloud refuses to run a bundle whose manifest names no `language` (or a `runtime`
-        // string), so a manifest written for a local `iii` gets the one its folder shows.
+        // string), so a manifest written for a local `iii` gets the one its folder shows. Only
+        // one: a Python worker with a package.json for its tooling is left for iii cloud to refuse.
         let named = ["language", "runtime"]
             .iter()
             .any(|key| doc.get(*key).and_then(Value::as_str).is_some());
+        let has = |file: &str| dir.join(file).is_file();
+        let shown = match (
+            has("package.json"),
+            has("pyproject.toml") || has("requirements.txt"),
+        ) {
+            (true, false) => Some(Language::Node),
+            (false, true) => Some(Language::Python),
+            _ => None,
+        };
         if !named
-            && let Ok(language) = detect_language(dir)
+            && let Some(language) = shown
             && let Some(doc) = doc.as_mapping_mut()
         {
             doc.insert("language".into(), language.name().into());
@@ -503,8 +513,15 @@ mod tests {
         let (built, _) = manifest(&[("iii.worker.yaml", python), ("package.json", "{}")]).unwrap();
         assert_eq!(built["language"], Value::from("python"));
 
-        // A folder that doesn't tell leaves it as it is.
+        // A folder that doesn't tell, or shows two languages, leaves it as it is.
         let (built, _) = manifest(&[("iii.worker.yaml", node)]).unwrap();
+        assert!(built.get("language").is_none());
+        let both = [
+            ("iii.worker.yaml", node),
+            ("package.json", "{}"),
+            ("requirements.txt", ""),
+        ];
+        let (built, _) = manifest(&both).unwrap();
         assert!(built.get("language").is_none());
     }
 

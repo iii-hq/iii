@@ -9,8 +9,9 @@
 //! engine then lists. The worker runs in a copy of the bundle under the project's `.iii/` (so
 //! dependencies installed at the project's root are found, as in npm workspaces), with those
 //! installed in its folder linked in: what runs is what is published, and its folder is left as it
-//! was. It sees `PATH`, `HOME` and `III_URL` and little else, so a CI's secrets never reach it
-//! and it can't touch a real database or API.
+//! was. It sees `PATH`, `HOME` and `III_URL` and little else, and an empty `.env` stops
+//! python-dotenv at the copy, so a CI's secrets never reach it through the environment. It still
+//! has the network: a worker that connects to a fixed address at boot does so here too.
 
 use std::{
     path::{Path, PathBuf},
@@ -26,6 +27,8 @@ use tokio::{io::AsyncReadExt, process::Command};
 const FIRST: Duration = Duration::from_secs(30);
 /// How long its list must stay the same to count as complete.
 const SETTLED: Duration = Duration::from_secs(2);
+/// How long after `FIRST` a list that keeps changing is read anyway.
+const MOST: Duration = Duration::from_secs(30);
 /// What the worker may see of this process's environment: enough to find its runtime and its
 /// installed dependencies.
 const KEPT_ENV: &[&str] = &[
@@ -255,6 +258,10 @@ async fn run(
         if ids != seen {
             (seen, since) = (ids, Instant::now());
         } else if !seen.is_empty() && since.elapsed() >= SETTLED {
+            break;
+        }
+        // A worker whose functions never stop changing keeps what it had by then.
+        if !seen.is_empty() && started.elapsed() > first + MOST {
             break;
         }
         if seen.is_empty() && started.elapsed() > first {
@@ -598,6 +605,58 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(!alive(), "the worker's child {pid} still runs");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_functions_a_worker_registers_are_read_with_their_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = tarball(&[("iii.worker.yaml", "name: w\n")]);
+        // The worker is this test: the start command hands it the engine's address.
+        let url_file = dir.path().join("url");
+        let start = format!("echo \"$III_URL\" > {}; sleep 30", url_file.display());
+        let work = dir.path().join(".iii");
+        let reading = capture(dir.path(), &bundle, &start, &work, FIRST);
+        let registering = async {
+            let url = loop {
+                match std::fs::read_to_string(&url_file) {
+                    Ok(url) if url.ends_with('\n') => break url.trim().to_string(),
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            };
+            // Its own name: the reader, in this process too, has the default one.
+            let worker = iii_sdk::register_worker(
+                &url,
+                iii_sdk::InitOptions {
+                    metadata: Some(iii_sdk::runtime::WorkerMetadata {
+                        name: "orders".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            let create = worker.register_function(
+                "orders::create",
+                iii_sdk::RegisterFunction::new_async(|_: Value| async move {
+                    Ok::<Value, iii_sdk::Error>(json!({}))
+                })
+                .description("Creates an order")
+                .request_format(
+                    json!({"type": "object", "properties": {"sku": {"type": "string"}}}),
+                ),
+            );
+            (worker, create)
+        };
+        let (rows, (worker, _create)) = tokio::join!(reading, registering);
+        worker.shutdown_async().await;
+        let rows = rows.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["name"], "orders::create");
+        assert_eq!(rows[0]["description"], "Creates an order");
+        assert_eq!(
+            rows[0]["request_schema"]["properties"]["sku"]["type"],
+            "string"
+        );
     }
 
     #[cfg(unix)]

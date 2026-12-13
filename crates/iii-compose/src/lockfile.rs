@@ -326,7 +326,6 @@ pub async fn lock_published(
         },
     )
     .await?;
-    validate(&prepared.path, &prepared.lock)?;
     prepared.write_text()
 }
 
