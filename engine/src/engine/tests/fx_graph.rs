@@ -7,6 +7,7 @@
 mod dispatch_timing;
 mod restricted_context;
 mod sdk_interop;
+mod tier_routing;
 
 use super::*;
 use crate::{fx::graph::FunctionView, protocol::Caller};
@@ -33,7 +34,7 @@ mod executor_depth {
         register(&engine, &host, "probe::run", None).await;
         let request = Uuid::new_v4();
         let start = |depth| {
-            let scope = serde_json::from_value(json!({"origin":{"worker":"source"},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"}}]})).unwrap();
+            let scope = serde_json::from_value(json!({"origin":{"worker":"source"},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]})).unwrap();
             let path = crate::fx::context::FxPath::try_from(vec![scope]).unwrap();
             Box::pin(engine.remember_invocation(
                 &caller,
@@ -306,11 +307,14 @@ async fn graph_order_namespace_teardown() {
         let (worker, _rx) = connect(&engine, ns).await;
         assert!(engine.fx_graphs.snapshot(ns).is_none());
         register(&engine, &worker, "work::run", None).await;
+        let handler: Arc<crate::function::HandlerFn> =
+            Arc::new(|_, _, _, _| Box::pin(async { FunctionResult::Success(None) }));
         let mark = |change| {
             engine.fx_graphs.on_change(
                 change,
                 ns,
                 "host::run",
+                &handler,
                 &engine.function_owners,
                 &engine.worker_registry,
             )
@@ -400,8 +404,10 @@ async fn restart_and_stale_unregister_do_not_change_the_replacement() {
     engine.set_worker_fx(
         &old.id,
         crate::fx::WorkerFx {
-            ceiling: crate::fx::Grade::Unknown,
+            ceiling: Some(crate::fx::Grade::Unknown),
+            ..Default::default()
         },
+        None,
     );
     let unregister = Message::UnregisterFunction { id: name.into() };
     engine.router_msg(&old, &unregister).await.unwrap();

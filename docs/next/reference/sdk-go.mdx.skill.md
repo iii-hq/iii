@@ -1689,7 +1689,12 @@ client.RegisterFunction("orders::create",
 
 New creates a `Client` for the engine at url (e.g. `DefaultEngineURL`). An empty url means `EngineURLFromEnv`: III_URL when set, else DefaultEngineURL. It does not connect; call `Client.Connect` to start the connection lifecycle, or use `RegisterWorker` to create and connect in one step.
 
-iii compose sets III_FX for each worker that it starts. New reads it once and the client sends it to the engine as the worker's fx. When III_FX is set and is not a JSON object with only a "ceiling" that is one of unknown, self-declared, declared, confirmed, the client fails at once and never dials: `Client.Connect` returns the reason and `Client.FatalError` reports it.
+`New` reads `III_FX` once and sends it to the engine as `fx`. A nonempty value is a JSON object
+with `ceiling` and/or `tiers`. A manually started worker may use `WithFx(FxOptions{Tiers: ...})`.
+The environment alone sets the ceiling, and its tiers override option tiers with a warning.
+Invalid configuration stops the client before dialing: `Client.Connect` returns the reason and
+`Client.FatalError` reports it. See [worker tiers](./engine-protocol#worker-tiers)
+for the tier block format.
 
 **Signature**
 

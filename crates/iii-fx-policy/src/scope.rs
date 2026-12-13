@@ -3,7 +3,7 @@
 //! origin. The evaluator intersects the scopes and never lets a scope without a
 //! limit clear an ancestor's restriction: such a scope is simply not in the path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
 use serde::ser::{Serialize, SerializeMap, Serializer};
@@ -81,21 +81,25 @@ pub struct ScopeLimit {
 impl ScopeLimit {
     /// Builds a scope. Refuses an empty tier list, and two tiers with one name.
     pub fn new(origin: Origin, tiers: Vec<NamedTier>) -> Result<Self, PolicyError> {
+        Self::validate_tiers(&tiers)?;
+        Ok(ScopeLimit { origin, tiers })
+    }
+
+    /// Checks tier cardinality and name uniqueness before the origin is known.
+    pub fn validate_tiers(tiers: &[NamedTier]) -> Result<(), PolicyError> {
         if tiers.is_empty() {
             return Err(PolicyError::Empty { what: "tiers" });
         }
-        for (index, tier) in tiers.iter().enumerate() {
-            if tiers[..index]
-                .iter()
-                .any(|earlier| earlier.name() == tier.name())
-            {
+        let mut names = HashSet::with_capacity(tiers.len());
+        for tier in tiers {
+            if !names.insert(tier.name()) {
                 return Err(PolicyError::Repeated {
                     what: "tier name",
                     value: tier.name().to_string(),
                 });
             }
         }
-        Ok(ScopeLimit { origin, tiers })
+        Ok(())
     }
 
     /// Where this scope's limit comes from.

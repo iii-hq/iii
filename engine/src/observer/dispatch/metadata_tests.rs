@@ -57,6 +57,7 @@ fn call_metadata() -> Value {
 
 fn completed(metadata: Option<Arc<Value>>) -> super::Completed {
     super::Completed {
+        source: Default::default(),
         delivery: super::Delivery::Engine,
         function: Arc::new((DEFAULT_NAMESPACE.to_string(), "test::src".to_string())),
         invocation_id: super::InvocationId::Uuid(Uuid::new_v4()),
@@ -70,8 +71,7 @@ fn completed(metadata: Option<Arc<Value>>) -> super::Completed {
         started_at_ms: 1,
         duration_ms: 2.0,
         depth: 0,
-        traceparent: None,
-        baggage: None,
+        trace: None,
         queues: AtomicUsize::new(0),
         charged: AtomicUsize::new(0),
         encoded: once_cell::race::OnceBox::new(),

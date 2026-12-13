@@ -5057,20 +5057,40 @@ mod tests {
         )
         .await;
 
+        // Listen before emitting: unrelated parallel tests can clear or evict
+        // the shared log buffer while the loop-guard assertion is settling.
+        let mut logs = storage.subscribe();
+        let mut observed = Vec::new();
+        let mut capture = |log: otel::StoredLog| {
+            if log.body.starts_with("on-log loop:") {
+                observed.push(log);
+            }
+        };
+
         // One error line from a call outside any trace.
         log_error(&engine, "on-log loop: external", None).await;
 
-        let info = settled_observer(&engine, "obs-alerts").await;
+        let mut settled = std::pin::pin!(settled_observer(&engine, "obs-alerts"));
+        let info = loop {
+            tokio::select! {
+                info = &mut settled => break info,
+                log = logs.recv() => capture(log.expect("receive logs while the observer settles")),
+            }
+        };
+        for _ in 0..logs.len() {
+            capture(
+                logs.try_recv()
+                    .expect("read logs emitted before the observer settled"),
+            );
+        }
         assert_eq!(info.fires, 1, "one event, one activation: {info:?}");
         assert!(info.dropped.is_empty(), "no loop to guard: {info:?}");
         let activations = activations.lock().unwrap().clone();
         assert_eq!(activations.len(), 1);
         let activation_trace = activations[0].split('-').nth(1).unwrap();
 
-        let mut records: Vec<_> = storage
-            .get_logs()
+        let mut records: Vec<_> = observed
             .into_iter()
-            .filter(|log| log.body.starts_with("on-log loop:"))
             .map(|log| {
                 (
                     log.body,

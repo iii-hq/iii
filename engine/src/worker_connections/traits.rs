@@ -151,6 +151,7 @@ impl WorkerConnection {
             let fx_context = match current.as_ref().and_then(|ctx| ctx.fx_delivery()) {
                 None => None,
                 Some(_) if !self.features.fx_context_v1() => {
+                    crate::invocation::mark_fx_delivery_denied(invocation_id);
                     let message = format!(
                         "Upgrade the worker hosting {function_id}: restricted deliveries require fx.context.v1"
                     );

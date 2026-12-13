@@ -35,25 +35,30 @@ pub mod url_validator;
 
 // Keep the handler snapshot until its callback returns, and transfer the payload
 // to it even when dispatch subsequently waits for a deferred worker response.
-async fn call_handler_with_metadata<H: AsRef<HandlerFn> + Send>(
-    handler: H,
+async fn call_handler_with_metadata(
+    handler: Arc<HandlerFn>,
     invocation_id: Option<Uuid>,
     data: Value,
     session: Option<Arc<Session>>,
     metadata: Option<Arc<Value>>,
 ) -> FunctionResult<Option<Value>, ErrorBody> {
-    (handler.as_ref())(invocation_id, data, session, metadata).await
+    handler(invocation_id, data, session, metadata).await
 }
 
 /// What a call runs, with its input.
-pub(crate) enum Dispatch<H> {
+pub(crate) enum Dispatch {
     /// `handler`, with `body`.
-    Value { handler: H, body: Value },
+    Value {
+        handler: Arc<HandlerFn>,
+        body: Value,
+    },
     /// A handler that sends its input on as JSON text (a worker connection),
     /// with the input already encoded: an observer activation's argument,
     /// which shares the event's encoded payloads with its other activations.
     Encoded {
         handler: Arc<EncodedHandlerFn>,
+        /// The publication identity of this encoded handler, resolved alongside it.
+        registration: Arc<HandlerFn>,
         body: encoded::EncodedJson,
     },
 }
@@ -84,6 +89,7 @@ pub struct Invocation {
     pub(crate) generation: u64,
     fx: Option<crate::fx::context::FxDelivery>,
     observer_set: Option<Arc<crate::observer::ActiveSet>>,
+    observer_delivery: Option<Arc<DeliveryIndex>>,
     pub id: Uuid,
     pub function_id: String,
     pub worker_id: Option<Uuid>,
@@ -100,8 +106,32 @@ type Invocations = Arc<DashMap<Uuid, Invocation>>;
 // when it commits the send, not by looking up a possibly replaced registration.
 #[derive(Default)]
 pub(crate) struct DeliveryIndex {
+    invocation_id: Uuid,
     pub(crate) generation: u64,
     pub(crate) executor: std::sync::OnceLock<WorkerConnection>,
+    refusal: std::sync::OnceLock<DeliveryRefusal>,
+}
+
+/// Engine-only provenance. A callback result or a worker reply cannot set it
+/// just by using the same error code.
+#[derive(Clone, Copy)]
+pub(crate) enum DeliveryRefusal {
+    FxDenied,
+    Oversize(Uuid),
+}
+
+#[derive(Default)]
+pub(crate) struct ObserverDelivery {
+    pub(crate) refusal: Option<DeliveryRefusal>,
+}
+
+/// Call at the transport guard, before returning its original error.
+pub(crate) fn mark_fx_delivery_denied(invocation_id: Option<Uuid>) {
+    let _ = DELIVERY_INDEX.try_with(|index| {
+        if invocation_id == Some(index.invocation_id) {
+            let _ = index.refusal.set(DeliveryRefusal::FxDenied);
+        }
+    });
 }
 tokio::task_local! { pub(crate) static DELIVERY_INDEX: Arc<DeliveryIndex>; }
 
@@ -243,8 +273,15 @@ impl InvocationHandler {
         allowed.then_some(pending).ok_or(())
     }
 
+    /// The outbound writer claims a pending delivery that did not fit before
+    /// recording its size and completing it. A reply or cancellation uses a
+    /// different claim path, even if its error code matches the writer's.
     pub(crate) fn take_generation(&self, id: &Uuid, generation: Option<u64>) -> Option<Invocation> {
-        self.take_if(id, |p| generation.is_none_or(|g| g == p.generation))
+        let pending = self.take_if(id, |p| generation.is_none_or(|g| g == p.generation))?;
+        if let Some(delivery) = &pending.observer_delivery {
+            let _ = delivery.refusal.set(DeliveryRefusal::Oversize(*id));
+        }
+        Some(pending)
     }
 
     fn take_if(
@@ -274,7 +311,9 @@ impl InvocationHandler {
     }
 
     pub(crate) fn halt_generation(&self, invocation_id: &Uuid, generation: Option<u64>) {
-        if let Some(invocation) = self.take_generation(invocation_id, generation) {
+        if let Some(invocation) = self.take_if(invocation_id, |p| {
+            generation.is_none_or(|g| g == p.generation)
+        }) {
             let _ = invocation.sender.send(Completion::from(Err(ErrorBody {
                 code: "invocation_stopped".into(),
                 message: "Invocation stopped".into(),
@@ -305,7 +344,7 @@ impl InvocationHandler {
             function_id,
             crate::protocol::DEFAULT_NAMESPACE,
             Dispatch::Value {
-                handler: function_handler,
+                handler: function_handler.handler,
                 body,
             },
             traceparent,
@@ -313,6 +352,7 @@ impl InvocationHandler {
             session,
             metadata,
             InvocationCtx::engine_internal(),
+            None,
         )
         .await
     }
@@ -351,6 +391,7 @@ impl InvocationHandler {
             session,
             metadata,
             ctx,
+            None,
         )
         .await
     }
@@ -363,12 +404,13 @@ impl InvocationHandler {
         invocation_id: Uuid,
         function_id: String,
         namespace: &str,
-        dispatch: Dispatch<Arc<HandlerFn>>,
+        dispatch: Dispatch,
         traceparent: Option<String>,
         baggage: Option<String>,
         session: Option<Arc<Session>>,
         metadata: Option<Arc<Value>>,
         ctx: InvocationCtx,
+        delivery: &mut ObserverDelivery,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         self.handle_invocation_inner(
             Some(RoutedInvocationId::Generated(invocation_id)),
@@ -383,6 +425,7 @@ impl InvocationHandler {
             session,
             metadata,
             ctx,
+            Some(delivery),
         )
         .await
     }
@@ -407,6 +450,7 @@ impl InvocationHandler {
         session: Option<Arc<Session>>,
         metadata: Option<Arc<Value>>,
         ctx: InvocationCtx,
+        delivery: &mut ObserverDelivery,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         self.handle_invocation_inner(
             Some(invocation_id),
@@ -424,6 +468,7 @@ impl InvocationHandler {
             session,
             metadata,
             ctx,
+            Some(delivery),
         )
         .await
     }
@@ -432,7 +477,7 @@ impl InvocationHandler {
     /// whose call a private function checks (the calling connection, or the
     /// observing one for a call through an observer).
     #[allow(clippy::too_many_arguments)]
-    async fn handle_invocation_inner<H: AsRef<HandlerFn> + Send>(
+    async fn handle_invocation_inner(
         &self,
         invocation_id: Option<RoutedInvocationId>,
         worker_id: Option<Uuid>,
@@ -440,12 +485,13 @@ impl InvocationHandler {
         routed_as: Option<Uuid>,
         function_id: String,
         namespace: &str,
-        dispatch: Dispatch<H>,
+        dispatch: Dispatch,
         traceparent: Option<String>,
         baggage: Option<String>,
         session: Option<Arc<Session>>,
         metadata: Option<Arc<Value>>,
         ctx: InvocationCtx,
+        observer_delivery: Option<&mut ObserverDelivery>,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         // The routed observer hook (protocol.md §3.2). Unobserved — the usual
         // case — it costs one atomic load and copies nothing; observed, it
@@ -469,7 +515,11 @@ impl InvocationHandler {
                     }
                     Dispatch::Encoded { .. } => &Value::Null,
                 };
-                Some(registry.begin(set, body, &metadata, &traceparent, &baggage))
+                let handler = match &dispatch {
+                    Dispatch::Value { handler, .. } => handler,
+                    Dispatch::Encoded { registration, .. } => registration,
+                };
+                Some(registry.begin_routed(set, body, &metadata, &traceparent, &baggage, handler))
             }
             Some(Ok((_, None))) | None => None,
         };
@@ -584,11 +634,16 @@ impl InvocationHandler {
             let dashmap::mapref::entry::Entry::Vacant(slot) = self.invocations.entry(invocation_id) else {
                 return Ok(Err(ErrorBody::new("invocation_id_in_use", "Invocation ID is already in use")));
             };
-            let index = Arc::new(DeliveryIndex { generation, executor: Default::default() });
+            let index = Arc::new(DeliveryIndex {
+                invocation_id,
+                generation,
+                ..DeliveryIndex::default()
+            });
             slot.insert(Invocation {
                 generation,
                 fx,
                 observer_set: observed.as_ref().and_then(|call| call.active_set()),
+                observer_delivery: observer_delivery.is_some().then(|| index.clone()),
                 id: invocation_id,
                 function_id: function_id.clone(),
                 worker_id,
@@ -642,14 +697,14 @@ impl InvocationHandler {
                         metadata,
                     ))
                 }
-                Dispatch::Encoded { handler, body } => futures::future::Either::Right(handler(
+                Dispatch::Encoded { handler, body, .. } => futures::future::Either::Right(handler(
                     Some(invocation_id),
                     body,
                     session,
                     metadata,
                 )),
             };
-            let result = DELIVERY_INDEX.scope(index, async {
+            let result = DELIVERY_INDEX.scope(index.clone(), async {
                 match &ctx {
                     Some(ctx) => InvocationCtx::scope(ctx.clone(), handler).await,
                     None => handler.await,
@@ -766,6 +821,9 @@ impl InvocationHandler {
                     })
                 }
             };
+            if let Some(delivery) = observer_delivery {
+                delivery.refusal = index.refusal.get().copied();
+            }
             match &result {
                 Ok(Ok(_)) => {
                     tracing::Span::current().record("otel.status_code", "OK");
@@ -777,7 +835,10 @@ impl InvocationHandler {
             if let Some(registry) = observers {
                 match observed {
                     // An observed call always keeps its context.
-                    Some(observed) => {
+                    Some(mut observed) => {
+                        if let Some(executor) = index.executor.get() {
+                            observed.confirm_executor(executor.id);
+                        }
                         if let Some(ctx) = &ctx {
                             registry.complete(
                                 observed,
@@ -855,6 +916,7 @@ mod tests {
                     generation,
                     fx: None,
                     observer_set,
+                    observer_delivery: None,
                     id: delivery,
                     function_id: "test::source".into(),
                     worker_id: Some(worker),
@@ -1022,6 +1084,7 @@ mod tests {
             generation: 0,
             fx: None,
             observer_set: None,
+            observer_delivery: None,
             id,
             function_id: "test_fn".to_string(),
             worker_id: None,
@@ -1047,6 +1110,7 @@ mod tests {
             generation: 0,
             fx: None,
             observer_set: None,
+            observer_delivery: None,
             id,
             function_id: "test_fn".to_string(),
             worker_id: None,
@@ -1082,6 +1146,7 @@ mod tests {
                 generation: 0,
                 fx: None,
                 observer_set: None,
+                observer_delivery: None,
                 id,
                 function_id: "orders::create".to_string(),
                 worker_id: None,
@@ -1141,6 +1206,7 @@ mod tests {
                 generation: 0,
                 fx: None,
                 observer_set: None,
+                observer_delivery: None,
                 id: id1,
                 function_id: "fn1".to_string(),
                 worker_id: None,
@@ -1155,6 +1221,7 @@ mod tests {
                 generation: 0,
                 fx: None,
                 observer_set: None,
+                observer_delivery: None,
                 id: id2,
                 function_id: "fn2".to_string(),
                 worker_id: Some(Uuid::new_v4()),

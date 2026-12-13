@@ -9,19 +9,19 @@
 //! The SDK of a worker reads the worker's `interface.json` and sends, with the
 //! registration of each function, its `effects`:
 //! `{"list": [..], "grade": "..", "laws": [..]}`. The engine keeps them with
-//! the function and shows them in `engine::functions::info`. It does not
-//! check a call against them.
+//! the function and shows them in `engine::functions::info`.
 //!
-//! A worker that compose starts also sends a ceiling (`fx` of
-//! `engine::workers::register`). The grade that counts is the grade of the
-//! file, at most that ceiling. The engine computes it when it is read.
+//! A worker may send tiers and a grade ceiling (`fx` of
+//! `engine::workers::register`). The ceiling caps the grade of its functions.
 
+use iii_fx_policy::{Name, NamedTier, Origin, ScopeLimit};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub mod context;
 pub mod graph;
+pub(crate) mod refusal;
 
 /// The grade of a function in `interface.json`, or the ceiling of a worker.
 /// The order is `unknown < self-declared < declared < confirmed`.
@@ -48,21 +48,67 @@ impl Grade {
     }
 }
 
-/// The `fx` of `engine::workers::register`: what compose says about a
-/// worker that it starts (env `III_FX`, which the SDK sends on).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// The optional `fx` of `engine::workers::register`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerFx {
     /// The highest grade that a function of the worker can have.
-    pub ceiling: Grade,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ceiling: Option<Grade>,
+    /// An ordered, nonempty list of the worker's named tier blocks, when present.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Vec<Value>>")]
+    pub(crate) tiers: Option<Vec<NamedTier>>,
 }
 
 impl WorkerFx {
-    /// Reads the `fx` of a registration. An error says what is wrong; the
-    /// engine then refuses the registration.
-    pub fn parse(value: &Value) -> Result<Self, String> {
-        Self::deserialize(value).map_err(|error| error.to_string())
+    pub(crate) fn scope(
+        &self,
+        name: Option<&str>,
+        worker_id: &str,
+    ) -> Result<Option<ScopeLimit>, String> {
+        let Some(tiers) = &self.tiers else {
+            return Ok(None);
+        };
+        // Friendly worker labels need not fit the tier grammar. The registered
+        // connection id is the stable origin in that case.
+        let name = name
+            .and_then(|name| Name::new(name).ok())
+            .map_or_else(|| Name::new(worker_id), Ok)
+            .map_err(|error| error.to_string())?;
+        ScopeLimit::new(Origin::Worker(name), tiers.clone())
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
+
+    /// Reads the `fx` object. Refuses malformed declarations before the worker
+    /// can register a function or route a call without its intended limit.
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        if !value.is_object() {
+            return Err("expected an object containing ceiling or tiers".into());
+        }
+        let fx = Self::deserialize(value).map_err(|error| error.to_string())?;
+        if let Some(tiers) = &fx.tiers {
+            ScopeLimit::validate_tiers(tiers).map_err(|error| error.to_string())?;
+        } else if fx.ceiling.is_none() {
+            return Err("expected at least one of ceiling or tiers".into());
+        }
+        Ok(fx)
+    }
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// A law that the author of a function states. No test proves a law.
@@ -320,26 +366,48 @@ mod tests {
     }
 
     #[test]
-    fn worker_fx_has_a_ceiling_and_nothing_else() {
-        assert_eq!(
-            WorkerFx::parse(&json!({ "ceiling": "self-declared" })).unwrap(),
-            WorkerFx {
-                ceiling: Grade::SelfDeclared
-            }
-        );
-        let cases = [
-            (json!("confirmed"), "invalid type"),
-            (json!({}), "missing field `ceiling`"),
-            (json!({ "ceiling": "enforced" }), "unknown variant"),
-            (json!({ "ceiling": null }), "invalid type"),
-            (
-                json!({ "ceiling": "confirmed", "tiers": [] }),
-                "unknown field `tiers`",
-            ),
-        ];
-        for (value, reason) in cases {
-            let error = WorkerFx::parse(&value).unwrap_err();
-            assert!(error.contains(reason), "{value}: {error}");
+    fn worker_fx_accepts_ceiling_and_tiers_without_reencoding_legacy_frames() {
+        let ceiling = json!({ "ceiling": "self-declared" });
+        let tiers = json!([{
+            "name": "read-only", "grade": "declared",
+            "effects": { "read": "all", "write": [], "io": true },
+            "unknown": ["legacy::read"]
+        }]);
+        let legacy = WorkerFx::parse(&ceiling).unwrap();
+        assert_eq!(legacy.ceiling, Some(Grade::SelfDeclared));
+        assert!(legacy.tiers.is_none());
+        for wire in [
+            ceiling,
+            json!({ "tiers": tiers }),
+            json!({
+                "ceiling": "confirmed", "tiers": [{ "name": "closed", "grade": "enforced", "effects": {} }]
+            }),
+        ] {
+            let parsed = WorkerFx::parse(&wire).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn worker_fx_never_accepts_an_invalid_tier_as_unrestricted() {
+        let tier =
+            json!({ "name": "read-only", "grade": "declared", "effects": { "read": "all" } });
+        for wire in [
+            json!("confirmed"),
+            json!({}),
+            Value::Null,
+            json!([]),
+            json!({ "ceiling": "enforced" }),
+            json!({ "ceiling": null }),
+            json!({ "ceiling": "confirmed", "tiers": [] }),
+            json!({ "tiers": null }),
+            json!({ "tiers": [tier, tier] }),
+            json!({ "tiers": [["a", {}, "declared"]] }),
+            json!({ "tiers": [{ "name": "a", "grade": "declared", "effects": [] }] }),
+            json!({ "tiers": [{ "name": "read-only", "grade": "declared", "effects": { "read": ["worker:"] } }] }),
+            json!({ "ceiling": "confirmed", "sealed": false }),
+        ] {
+            assert!(WorkerFx::parse(&wire).is_err(), "{wire}");
         }
     }
 }

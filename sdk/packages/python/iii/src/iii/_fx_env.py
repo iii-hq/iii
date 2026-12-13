@@ -1,10 +1,4 @@
-"""iii fx: the ceiling that iii compose gives the worker.
-
-Compose sets ``III_FX`` for each worker that it starts: a JSON object such as
-``{"ceiling":"self-declared"}``. The SDK reads it once, when the worker starts,
-and sends it as ``fx`` in ``engine::workers::register``. The engine then counts
-no grade of the worker's functions above the ceiling. Not set or empty: no
-``fx``. Any other value stops the worker at the start.
+"""Validate worker FX before sending it in ``engine::workers::register``.
 
 The cases that every SDK runs: ``sdk/fixtures/fx/iii-fx-cases.json``.
 """
@@ -12,16 +6,30 @@ The cases that every SDK runs: ``sdk/fixtures/fx/iii-fx-cases.json``.
 from __future__ import annotations
 
 import json
-from typing import Any
+import re
+from copy import deepcopy
+from typing import Any, Callable, NoReturn, TypedDict, cast
+
+from .iii_constants import FxTier
 
 FX_ENV = "III_FX"
-"""The variable. Compose sets it for each worker that it starts."""
 
-GRADES = ("unknown", "self-declared", "declared", "confirmed")
-"""The grades, from the lowest to the highest."""
+# Policy tiers can demand higher grades, but cannot award them as a ceiling.
+_CEILING_GRADES = ("unknown", "self-declared", "declared", "confirmed")
+_TIER_GRADES = (*_CEILING_GRADES[1:], "enforced", "proven")
+# The policy engine uses the same ASCII syntax for worker and tier names.
+_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_CONNECTION_KEY = re.compile(r"[A-Za-z0-9_.-]+")
+_FUNCTION_ID = re.compile(r"[A-Za-z0-9_-]+(?:::[A-Za-z0-9_-]+)+")
 
 
-def _no_constant(name: str) -> Any:
+class WorkerFx(TypedDict, total=False):
+    ceiling: str
+    tiers: list[FxTier]
+
+
+def _no_constant(name: str) -> NoReturn:
     # ``json`` takes NaN and Infinity; JSON does not.
     raise ValueError(f"{name} is not a JSON value")
 
@@ -34,15 +42,81 @@ def _json(value: Any) -> str:
         return f"a {type(value).__name__} nested too deep to show"
 
 
-def parse_fx_env(env: str | None) -> dict[str, str] | None:
-    """The ``fx`` of ``engine::workers::register`` from the value of ``III_FX``.
+def _effect_selector(value: str) -> bool:
+    left, sep, right = value.partition(":")
+    if sep:
+        # json.loads accepts lone surrogates, which the engine cannot decode.
+        return bool(left and right and ":" not in right and _SURROGATE.search(value) is None)
+    return _NAME.fullmatch(value) is not None
 
-    ``None`` or empty: not set, no ``fx``.
 
-    Raises:
-        ValueError: when the value is not a JSON object with only a ``ceiling``
-            that is a grade.
-    """
+def _connection(value: str) -> bool:
+    name, _, key = value.partition(":")
+    return _NAME.fullmatch(name) is not None and _CONNECTION_KEY.fullmatch(key) is not None
+
+
+def _validate_grant(value: object, path: str, valid: Callable[[str], object]) -> None:
+    if isinstance(value, str) and value == "all":
+        return
+    if not isinstance(value, list):
+        raise ValueError(f'{path} must be "all" or an array')
+    seen: set[str] = set()
+    for index, entry in enumerate(value):
+        if not isinstance(entry, str) or not valid(entry):
+            raise ValueError(f"{path}[{index}] is not a valid entry")
+        if entry in seen:
+            raise ValueError(f"{path}[{index}] duplicates {entry!r}")
+        seen.add(entry)
+
+
+def _parse_tiers(value: object, path: str) -> list[FxTier]:
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{path} must be a nonempty array")
+    names: set[str] = set()
+    required = {"name", "grade", "effects"}
+    for index, tier in enumerate(value):
+        item = f"{path}[{index}]"
+        if not isinstance(tier, dict) or not required <= tier.keys() <= required | {"unknown"}:
+            raise ValueError(f'{item} must contain "name", "grade", "effects" and optionally "unknown"')
+        name = tier["name"]
+        if not isinstance(name, str) or _NAME.fullmatch(name) is None:
+            raise ValueError(f'{item} "name" must match {_NAME.pattern}')
+        if name in names:
+            raise ValueError(f'{item} has a duplicate "name": {name!r}')
+        names.add(name)
+        grade = tier["grade"]
+        if not isinstance(grade, str) or grade not in _TIER_GRADES:
+            raise ValueError(f'{item} "grade" must be one of {", ".join(_TIER_GRADES)}')
+        effects = tier["effects"]
+        if not isinstance(effects, dict):
+            raise ValueError(f'{item} "effects" must be an object')
+        for key, grant in effects.items():
+            effect = f'{item} "effects" {key!r}'
+            if key in ("read", "write", "delete"):
+                _validate_grant(grant, effect, _effect_selector)
+            elif key == "connects":
+                _validate_grant(grant, effect, _connection)
+            elif key == "io":
+                if grant is not True:
+                    raise ValueError(f"{effect} must be true or absent")
+            else:
+                raise ValueError(f'{item} "effects" has an unknown key {key!r}')
+        if "unknown" in tier:
+            _validate_grant(tier["unknown"], f'{item} "unknown"', _FUNCTION_ID.fullmatch)
+    return deepcopy(cast(list[FxTier], value))
+
+
+def parse_fx_option(option: object) -> list[FxTier] | None:
+    """Validate and snapshot programmatic tiers, even if the env will override them."""
+    if option is None:
+        return None
+    if not isinstance(option, dict) or option.keys() != {"tiers"}:
+        raise ValueError('InitOptions.fx must be an object containing only "tiers"')
+    return _parse_tiers(option["tiers"], 'InitOptions.fx "tiers"')
+
+
+def parse_fx_env(env: str | None) -> WorkerFx | None:
+    """Parse ``III_FX`` once at startup. Unset or exactly empty means absent."""
     if env is None or env == "":
         return None
     try:
@@ -51,12 +125,17 @@ def parse_fx_env(env: str | None) -> dict[str, str] | None:
         raise ValueError(f"{FX_ENV} is not valid JSON: {error}") from None
     if not isinstance(value, dict):
         raise ValueError(f'{FX_ENV} must be a JSON object such as {{"ceiling":"confirmed"}}, not {_json(value)}')
-    unknown = sorted(key for key in value if key != "ceiling")
+    unknown = sorted(value.keys() - {"ceiling", "tiers"})
     if unknown:
-        raise ValueError(f'{FX_ENV} has an unknown key {_json(unknown[0])}: the only key is "ceiling"')
-    if "ceiling" not in value:
-        raise ValueError(f'{FX_ENV} has no "ceiling": give one of {", ".join(GRADES)}')
-    ceiling = value["ceiling"]
-    if not isinstance(ceiling, str) or ceiling not in GRADES:
-        raise ValueError(f'{FX_ENV} "ceiling" must be one of {", ".join(GRADES)}, not {_json(ceiling)}')
-    return {"ceiling": ceiling}
+        raise ValueError(f'{FX_ENV} has an unknown key {_json(unknown[0])}: only "ceiling" and "tiers" are allowed')
+    if not value:
+        raise ValueError(f'{FX_ENV} must contain "ceiling" or "tiers"')
+    fx: WorkerFx = {}
+    if "ceiling" in value:
+        ceiling = value["ceiling"]
+        if not isinstance(ceiling, str) or ceiling not in _CEILING_GRADES:
+            raise ValueError(f'{FX_ENV} "ceiling" must be one of {", ".join(_CEILING_GRADES)}, not {_json(ceiling)}')
+        fx["ceiling"] = ceiling
+    if "tiers" in value:
+        fx["tiers"] = _parse_tiers(value["tiers"], f'{FX_ENV} "tiers"')
+    return fx

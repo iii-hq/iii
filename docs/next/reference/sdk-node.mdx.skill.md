@@ -19,10 +19,10 @@ npm install iii-sdk
 Register the worker with a iii instance, returns a connected worker client.
 The WebSocket connection is established automatically.
 
-iii compose sets `III_FX` for each worker that it starts. This call reads it
-once and the worker sends it to the engine as its `fx`. It throws when
-`III_FX` is set and is not a JSON object with only a `ceiling` that is one of
-`unknown`, `self-declared`, `declared`, `confirmed`.
+The Node SDK reads `III_FX` once and sends it to the engine as `fx`. A nonempty value is a JSON
+object with `ceiling` and/or `tiers`. `options.fx` lets a manually started worker pass
+`{ tiers: [...] }`. The environment alone sets the ceiling, and its tiers override option tiers
+with a warning. Invalid configuration throws before connecting. See [worker tiers](./engine-protocol#worker-tiers) for the tier block format.
 
 **Signature**
 

@@ -36,6 +36,10 @@ pub struct Denial {
     pub origin: Origin,
     /// The tier of that scope that names the refusal.
     pub tier: Name,
+    /// The named tier's configured grade, which may be lower than the grade
+    /// required by the refusal reason. Kept out of the serialized denial.
+    #[serde(skip_serializing)]
+    pub tier_grade: PolicyGrade,
     /// What the refusal is about.
     pub reason: Reason,
 }
@@ -87,7 +91,8 @@ pub fn evaluate(path: &[ScopeLimit], call: &CallSummary) -> Result<(), Denial> {
             return Err(Denial {
                 function_id: call.function_id().clone(),
                 origin: scope.origin().clone(),
-                tier,
+                tier: tier.name().clone(),
+                tier_grade: tier.grade(),
                 reason,
             });
         }
@@ -96,7 +101,7 @@ pub fn evaluate(path: &[ScopeLimit], call: &CallSummary) -> Result<(), Denial> {
 }
 
 /// A refusal inside one scope: the tier that names it, and the reason.
-type Refusal = (Name, Reason);
+type Refusal<'a> = (&'a NamedTier, Reason);
 
 /// A requirement, borrowing the item it guards until a refusal needs to own it.
 enum Source<'a> {
@@ -126,10 +131,10 @@ impl Source<'_> {
     }
 }
 
-fn check_scope(tiers: &[NamedTier], call: &CallSummary) -> Option<Refusal> {
+fn check_scope<'a>(tiers: &'a [NamedTier], call: &CallSummary) -> Option<Refusal<'a>> {
     // A scope always holds at least one tier (checked when it is built).
     let first = tiers.first()?;
-    let refuse = |reason: Reason| Some((first.name().clone(), reason));
+    let refuse = |reason: Reason| Some((first, reason));
 
     for function in call.unknown() {
         if !tiers.iter().any(|tier| tier.admits_unknown(function)) {
@@ -140,7 +145,7 @@ fn check_scope(tiers: &[NamedTier], call: &CallSummary) -> Option<Refusal> {
     }
 
     // Requirements of the covered items, in check order.
-    let mut requirements: Vec<(PolicyGrade, &Name, Source)> = Vec::new();
+    let mut requirements: Vec<(PolicyGrade, &NamedTier, Source)> = Vec::new();
 
     for level in Level::ALL {
         for effect in call.effects(level) {
@@ -223,7 +228,7 @@ fn check_scope(tiers: &[NamedTier], call: &CallSummary) -> Option<Refusal> {
     for (required, tier, source) in requirements {
         if !required.is_met_by(found) {
             return Some((
-                tier.clone(),
+                tier,
                 Reason::Grade {
                     required,
                     found,
@@ -240,12 +245,12 @@ fn check_scope(tiers: &[NamedTier], call: &CallSummary) -> Option<Refusal> {
 fn cheapest<'a>(
     tiers: impl Iterator<Item = &'a NamedTier>,
     requirement: impl Fn(&NamedTier) -> PolicyGrade,
-) -> Option<(PolicyGrade, &'a Name)> {
-    let mut best: Option<(PolicyGrade, &'a Name)> = None;
+) -> Option<(PolicyGrade, &'a NamedTier)> {
+    let mut best: Option<(PolicyGrade, &'a NamedTier)> = None;
     for tier in tiers {
         let grade = requirement(tier);
         if best.as_ref().is_none_or(|(lowest, _)| grade < *lowest) {
-            best = Some((grade, tier.name()));
+            best = Some((grade, tier));
         }
     }
     best

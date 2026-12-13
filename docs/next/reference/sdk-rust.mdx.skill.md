@@ -25,10 +25,12 @@ connection and join the background thread. In Rust the process exits
 when `main` returns, terminating all threads, so `shutdown()` must be
 called while `main` is still running.
 
-iii compose sets `III_FX` for each worker that it starts. This call reads
-it once and the worker sends it to the engine as its `fx`. It panics when
-`III_FX` is set and is not a JSON object with only a `ceiling` that is one
-of `unknown`, `self-declared`, `declared`, `confirmed`.
+The SDK reads `III_FX` once and sends it to the engine as `fx`. A nonempty value is a JSON object
+with `ceiling` and/or `tiers`. A manually started worker may pass `InitOptions::fx` with a JSON
+object containing only `tiers`. The environment alone sets the ceiling, and its tiers override
+option tiers with a warning. Invalid configuration panics before connecting. Exhaustive
+`InitOptions` struct literals must add `fx` or use `..InitOptions::default()`. See
+[worker tiers](./engine-protocol#worker-tiers) for the tier block format.
 
 **Signature**
 

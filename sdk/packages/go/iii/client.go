@@ -224,8 +224,9 @@ type Client struct {
 
 	// iface is the interface.json of the worker (iii fx), read once in New.
 	iface *fxInterface
-	// fx is the ceiling from III_FX (iii fx), read once in New; nil without it.
-	fx *workerFx
+	// fx is the resolved worker registration configuration, immutable after New.
+	fx          *workerFx
+	fxOptionErr error // invalid input supplied to WithFx
 }
 
 // Handler is a registered function's implementation. data is the raw JSON the engine
@@ -401,11 +402,10 @@ func WithNamespace(namespace string) Option {
 // connect; call [Client.Connect] to start the connection lifecycle, or use
 // [RegisterWorker] to create and connect in one step.
 //
-// iii compose sets III_FX for each worker that it starts. New reads it once and the
-// client sends it to the engine as the worker's fx. When III_FX is set and is not a JSON
-// object with only a "ceiling" that is one of unknown, self-declared, declared,
-// confirmed, the client fails at once and never dials: [Client.Connect] returns the
-// reason and [Client.FatalError] reports it.
+// New reads III_FX once. A nonempty value must be a JSON object with a grade
+// "ceiling", dispatch "tiers", or both. [WithFx] can also supply tiers. The
+// client fails at once and never dials if either source is invalid:
+// [Client.Connect] returns the reason and [Client.FatalError] reports it.
 func New(url string, opts ...Option) *Client {
 	if url == "" {
 		url = EngineURLFromEnv()
@@ -448,12 +448,23 @@ func New(url string, opts ...Option) *Client {
 	if managedName := os.Getenv("III_WORKER_NAME"); managedName != "" {
 		c.name = managedName
 	}
-	// iii fx: a bad III_FX stops the worker here, so nothing is dialled.
-	if fx, err := parseFxEnv(os.Getenv(fxEnv)); err != nil {
+	// Validate both sources before resolving precedence or starting the lifecycle.
+	fx, err := parseFxEnv(os.Getenv(fxEnv))
+	if err == nil {
+		err = c.fxOptionErr
+	}
+	if err != nil {
 		err = fmt.Errorf("iii: %w", err)
 		log.Print(err)
 		c.failFatally(err)
-	} else {
+	} else if fx != nil {
+		if c.fx != nil {
+			if len(fx.Tiers) != 0 {
+				log.Print(`iii: III_FX "tiers" take precedence over WithFx tiers`)
+			} else {
+				fx.Tiers = c.fx.Tiers
+			}
+		}
 		c.fx = fx
 	}
 	iface, warning := interfaceFromEnv()
@@ -1182,7 +1193,7 @@ func (c *Client) enqueueOutbound(frame []byte) {
 // times Connect (or RegisterWorker) is called, so there is never more than one goroutine
 // driving the socket.
 func (c *Client) startSupervisor() {
-	// A client that failed in New (a bad III_FX, a blank namespace) starts nothing:
+	// A client that failed in New (bad FX configuration or a blank namespace) starts nothing:
 	// no socket, no telemetry, no reporter.
 	if c.FatalError() != nil {
 		return
@@ -1250,7 +1261,7 @@ func (c *Client) supervise() {
 		case <-c.shutdown:
 			return
 		case <-c.fatal:
-			// Failed in New (a bad III_FX, a blank namespace): nothing is dialled.
+			// Failed in New (bad FX configuration or a blank namespace): nothing is dialled.
 			return
 		default:
 		}
@@ -1582,8 +1593,8 @@ func (c *Client) writeWorkerMetadata(ctx context.Context, conn *websocket.Conn) 
 // workerMetadata is the payload sent to engine::workers::register, built like the Node
 // SDK's registerWorkerMetadata (sdk/packages/node/iii/src/iii.ts). Optional fields use
 // omitempty to match the engine's skip_serializing_if discipline, except isolation,
-// which Node always sends (null when III_ISOLATION is unset). fx is the ceiling from
-// III_FX (fx_env.go), absent without it.
+// which Node always sends (null when III_ISOLATION is unset). fx carries the
+// resolved grade ceiling and/or dispatch tiers and is absent when unconfigured.
 type workerMetadata struct {
 	Runtime     string          `json:"runtime"`
 	Version     string          `json:"version"`

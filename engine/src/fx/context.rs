@@ -47,7 +47,54 @@ impl FxReference {
 
 /// Engine-owned ordered limits, never decoded from the invocation payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FxPath(Arc<[ScopeLimit]>);
+pub(crate) struct FxPath {
+    scopes: Arc<[ScopeLimit]>,
+    calls: Arc<[String]>,
+    entered_worker: bool,
+}
+
+impl FxPath {
+    pub(crate) fn root(scope: &ScopeLimit) -> Self {
+        Self {
+            scopes: Arc::from([scope.clone()]),
+            calls: Arc::from([]),
+            entered_worker: false,
+        }
+    }
+
+    pub(crate) fn with_worker(path: Option<Self>, scope: Option<&ScopeLimit>) -> Option<Self> {
+        match (path, scope) {
+            (None, None) => None,
+            (Some(path), None) => Some(path),
+            (None, Some(scope)) => Some(Self::root(scope)),
+            (Some(path), Some(scope)) if path.scopes.contains(scope) => Some(path),
+            (Some(mut path), Some(scope)) => {
+                let mut scopes = path.scopes.to_vec();
+                scopes.push(scope.clone());
+                path.scopes = scopes.into();
+                Some(path)
+            }
+        }
+    }
+
+    pub(crate) fn calls(&self) -> &[String] {
+        &self.calls
+    }
+
+    pub(crate) fn is_entry(&self) -> bool {
+        !self.entered_worker
+    }
+
+    pub(crate) fn entered(&self, function_id: &str, worker: bool) -> Self {
+        let mut calls = self.calls.to_vec();
+        calls.push(function_id.to_owned());
+        Self {
+            scopes: self.scopes.clone(),
+            calls: calls.into(),
+            entered_worker: self.entered_worker || worker,
+        }
+    }
+}
 impl TryFrom<Vec<ScopeLimit>> for FxPath {
     type Error = &'static str;
 
@@ -55,13 +102,17 @@ impl TryFrom<Vec<ScopeLimit>> for FxPath {
         if scopes.is_empty() {
             return Err("a restricted path requires at least one scope");
         }
-        Ok(Self(scopes.into()))
+        Ok(Self {
+            scopes: scopes.into(),
+            calls: Arc::from([]),
+            entered_worker: false,
+        })
     }
 }
 
 impl AsRef<[ScopeLimit]> for FxPath {
     fn as_ref(&self) -> &[ScopeLimit] {
-        &self.0
+        &self.scopes
     }
 }
 
@@ -188,6 +239,10 @@ impl FxDelivery {
             state: Mutex::new(DeliveryState::Pending),
         }))
     }
+    pub(crate) fn path(&self) -> &FxPath {
+        &self.0.path
+    }
+
     pub(crate) fn for_destination(&self, namespace: &str) -> Self {
         Self::new(self.0.path.clone(), namespace)
     }

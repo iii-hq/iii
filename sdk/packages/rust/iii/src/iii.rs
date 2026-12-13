@@ -1985,8 +1985,8 @@ pub(crate) struct IIIInner {
     worker_metadata: Mutex<Option<WorkerMetadata>>,
     /// iii fx: the `interface.json` of the worker, read once at the start.
     interface: crate::interface::Interface,
-    /// iii fx: the `fx` of `engine::workers::register`, from `III_FX`, read
-    /// once at the start. `None`: no `fx` key.
+    /// The `fx` of `engine::workers::register`, resolved before connecting.
+    /// `None`: no `fx` key.
     fx: Option<Value>,
     connection_state: Mutex<IIIConnectionState>,
     /// Set when the engine rejects registration (fatal, no reconnect).
@@ -2072,7 +2072,7 @@ impl IIIClient {
     ///
     /// When `III_FX` is bad, as [`register_worker`](crate::register_worker).
     pub fn with_metadata(address: &str, metadata: WorkerMetadata) -> Self {
-        Self::with_identity(address, metadata, WorkerIdentityMode::Managed)
+        Self::with_identity(address, metadata, WorkerIdentityMode::Managed, None)
     }
 
     /// Create a client with explicit control over managed environment identity.
@@ -2080,9 +2080,9 @@ impl IIIClient {
         address: &str,
         metadata: WorkerMetadata,
         identity_mode: WorkerIdentityMode,
+        fx: Option<Value>,
     ) -> Self {
-        // iii fx: a bad `III_FX` panics here, before anything starts.
-        let fx = crate::fx_env::from_env();
+        let fx = crate::fx_env::resolve(fx);
         let (interface, warning) = crate::interface::Interface::from_env();
         if let Some(warning) = warning {
             tracing::warn!("{warning}");
@@ -3238,7 +3238,7 @@ impl IIIClient {
     }
 
     /// Built from the same snapshot as the upgrade header, never queued across sockets.
-    /// `fx` is the ceiling from `III_FX`, beside `isolation`.
+    /// Optional `fx` configuration is sent beside `isolation`.
     fn worker_announcement(
         mut metadata: WorkerMetadata,
         fx: Option<&Value>,
@@ -5965,8 +5965,12 @@ mod tests {
             name: "remote-bridge".to_string(),
             ..WorkerMetadata::default()
         };
-        let iii =
-            IIIClient::with_identity("ws://127.0.0.1:0", metadata, WorkerIdentityMode::Explicit);
+        let iii = IIIClient::with_identity(
+            "ws://127.0.0.1:0",
+            metadata,
+            WorkerIdentityMode::Explicit,
+            None,
+        );
         let resolved_name = iii
             .inner
             .worker_metadata
@@ -5988,8 +5992,12 @@ mod tests {
             namespace: Some("remote-namespace".to_string()),
             ..WorkerMetadata::default()
         };
-        let iii =
-            IIIClient::with_identity("ws://127.0.0.1:0", metadata, WorkerIdentityMode::Explicit);
+        let iii = IIIClient::with_identity(
+            "ws://127.0.0.1:0",
+            metadata,
+            WorkerIdentityMode::Explicit,
+            None,
+        );
 
         assert_eq!(iii.namespace().as_deref(), Some("remote-namespace"));
     }

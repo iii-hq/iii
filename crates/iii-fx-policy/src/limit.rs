@@ -10,8 +10,9 @@
 //! - A list holds each name once. `unknown` is `all` or a list of function ids.
 //! - The grade is a policy grade (`self-declared` to `proven`), never `unknown`.
 
-use serde::Deserialize;
-use serde::de::Deserializer;
+use serde::de::{Deserializer, MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Serialize};
+use std::{fmt, marker::PhantomData};
 
 use crate::error::PolicyError;
 use crate::grade::PolicyGrade;
@@ -43,6 +44,15 @@ pub enum Grant<T> {
     All,
     /// Exactly these, sorted and each once.
     Named(Vec<T>),
+}
+
+impl<T: Serialize> Serialize for Grant<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::All => serializer.serialize_str("all"),
+            Self::Named(names) => names.serialize(serializer),
+        }
+    }
 }
 
 impl<T> Grant<T> {
@@ -100,6 +110,26 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+// A derived struct visitor can also accept arrays in field order. On the
+// policy wire, named tier blocks and their effects must both be objects.
+fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    d.deserialize_map(Object(PhantomData))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawLimit {
@@ -116,12 +146,17 @@ pub(crate) struct RawLimit {
 }
 
 /// The effects a tier allows. `None` is a key that was left out (closed).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Limit {
+    #[serde(skip_serializing_if = "Option::is_none")]
     read: Option<Grant<Selector>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     write: Option<Grant<Selector>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     delete: Option<Grant<Selector>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     io: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     connects: Option<Grant<Connection>>,
 }
 
@@ -159,6 +194,15 @@ impl Limit {
         })
     }
 
+    /// An observer reads the source worker, not just one of its resource types.
+    /// Higher grants cover read, but a named type does not cover the worker.
+    pub fn covers_worker_read(&self, worker: &Name) -> bool {
+        [&self.read, &self.write, &self.delete]
+            .into_iter()
+            .flatten()
+            .any(|grant| grant.admits(|selector| selector.as_str() == worker.as_str()))
+    }
+
     /// Whether this limit allows the `io` flag.
     pub fn io(&self) -> bool {
         self.io
@@ -179,11 +223,13 @@ impl Limit {
 
 /// A named tier: a limit with the grade the chain must meet, and the unknown
 /// functions it admits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NamedTier {
     name: Name,
+    #[serde(rename = "effects")]
     limit: Limit,
     grade: PolicyGrade,
+    #[serde(skip_serializing_if = "Option::is_none")]
     unknown: Option<Grant<FunctionId>>,
 }
 
@@ -191,6 +237,7 @@ pub struct NamedTier {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawNamedTier {
     name: Name,
+    #[serde(deserialize_with = "object")]
     effects: RawLimit,
     grade: PolicyGrade,
     #[serde(default, deserialize_with = "present")]
@@ -212,7 +259,7 @@ impl TryFrom<RawNamedTier> for NamedTier {
 
 impl<'de> Deserialize<'de> for NamedTier {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = RawNamedTier::deserialize(deserializer)?;
+        let raw: RawNamedTier = object(deserializer)?;
         NamedTier::try_from(raw).map_err(serde::de::Error::custom)
     }
 }

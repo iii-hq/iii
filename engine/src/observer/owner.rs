@@ -1599,14 +1599,21 @@ impl ObserverRegistry {
                     continue;
                 }
                 // The function's set is rebuilt once for all of them below.
-                if let Some(transition) = self.transition(&observer, |flags| {
+                let update = |flags: &mut super::lifecycle::Flags| {
                     flags.function_available = registered;
                     flags.owner_acked = acked;
                     flags.announced = None;
                     flags.rejected_by_owner = false;
-                }) && self
-                    .settle_deferring_refresh(&observer, transition)
-                    .disposed
+                };
+                let transition = if registered {
+                    self.transition_with_fx(&observer, update)
+                } else {
+                    self.transition(&observer, update)
+                };
+                if let Some(transition) = transition
+                    && self
+                        .settle_deferring_refresh(&observer, transition)
+                        .disposed
                 {
                     disposed.push(observer);
                 }
@@ -1639,9 +1646,13 @@ impl ObserverRegistry {
                 self.fail(observer, error);
                 continue;
             }
-            if let Some(transition) =
-                self.transition(observer, |flags| flags.target_available = registered)
-            {
+            let update = |flags: &mut super::lifecycle::Flags| flags.target_available = registered;
+            let transition = if registered {
+                self.transition_with_fx(observer, update)
+            } else {
+                self.transition(observer, update)
+            };
+            if let Some(transition) = transition {
                 let settled = self.settle_deferring_refresh(observer, transition);
                 if settled.refresh {
                     changed.push(observer.clone());
@@ -2415,6 +2426,7 @@ mod tests {
             Arc::new(crate::worker_connections::WorkerConnectionRegistry::new()),
             Arc::downgrade(&invocations),
             owners,
+            Arc::default(),
         );
         let (namespace, function_id) = key();
         assert!(registry.route(&namespace, &function_id, None).is_ok());
