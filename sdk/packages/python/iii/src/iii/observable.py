@@ -575,7 +575,10 @@ class FunctionObservers:
         self.confirmed_epoch = -1
         #: The connection (epoch) the ``registerfunction`` went out on.
         self.sent_epoch = -1
-        self.policy_registration_send: asyncio.Future[None] | None = None
+        # Policy readiness is synchronous with the exact publication's ack,
+        # independent of the async observer hooks run to apply its snapshot.
+        self.policy_ack_epoch = -1
+        self.policy_rejection: tuple[int, str] | None = None
         #: In-process dispatch: ``functionregistered.local_dispatch`` ∧ the option. Survives a disconnect.
         self.local_dispatch = False
         #: The namespace the engine registered the function in.

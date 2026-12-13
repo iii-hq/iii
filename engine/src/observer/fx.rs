@@ -21,7 +21,7 @@ use super::{Deps, FnKey, Observer, ObserverRegistry};
 use crate::{
     engine::fx_graph::{RouteEvidence, RouteInput},
     function::HandlerFn,
-    fx::context::FxPath,
+    fx::{context::FxPath, function_policy::ReferencePlan},
     protocol::ErrorBody,
     worker_connections::WorkerConnection,
 };
@@ -217,10 +217,20 @@ impl ObserverRegistry {
             let Some(handler) = deps.functions.get_handler(&key.0, &key.1) else {
                 continue;
             };
-            // Read the marker before checking; missing evidence may settle later.
-            let in_progress = deps
+            // Decide whether to wait before checking policy. Looking for evidence
+            // again after a denial can misclassify a publication that just finished.
+            if deps
                 .functions
-                .handler_is_publishing(&key.0, &key.1, &handler);
+                .handler_is_publishing(&key.0, &key.1, &handler)
+                && deps.fx.route_evidence(&key.0, &key.1, &handler).is_none()
+                && !(scope.is_none()
+                    && deps
+                        .functions
+                        .publishing_without_fx_policy(&key.0, &key.1, &handler))
+            {
+                publishing.get_or_insert_with(|| missing_evidence(key));
+                continue;
+            }
             let result = if let (true, Some(scope)) = (reading, scope) {
                 let evidence = deps.fx.route_evidence(&key.0, &key.1, &handler);
                 SourceProvenance::from_evidence(deps, key, evidence).check_read(key, scope)
@@ -235,13 +245,7 @@ impl ObserverRegistry {
                     )
                     .map(|_| ())
             };
-            if let Err(error) = result {
-                if in_progress && deps.fx.route_evidence(&key.0, &key.1, &handler).is_none() {
-                    publishing.get_or_insert(error);
-                } else {
-                    return Err(error);
-                }
-            }
+            result?;
         }
         Ok(publishing)
     }
@@ -291,7 +295,7 @@ impl ObserverRegistry {
         observer: &Observer,
         source: &SourceProvenance,
         handler: &Arc<HandlerFn>,
-        project: &mut dyn FnMut() -> serde_json::Value,
+        project: &mut dyn FnMut(&ReferencePlan) -> serde_json::Value,
     ) -> Result<Option<FxPath>, ErrorBody> {
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
@@ -317,14 +321,21 @@ impl ObserverRegistry {
         producer: Uuid,
         parent: Option<FxPath>,
         payload: &serde_json::Value,
-    ) -> Result<Option<CheckedObserverRoute>, ErrorBody> {
-        let Some(deps) = self.deps.get() else {
-            return if parent.is_some() {
-                Err(missing_evidence(&observer.target))
+    ) -> Result<CheckedObserverRoute, ErrorBody> {
+        let target = &*observer.target;
+        let deps = self.deps.get().ok_or_else(|| {
+            if parent.is_some() {
+                missing_evidence(target)
             } else {
-                Ok(None)
-            };
-        };
+                ErrorBody::new("invocation_error", "the engine is shutting down")
+            }
+        })?;
+        // Pin the exact handler before reading the sticky policy bit. A new
+        // policy registration must never be selected after an unchecked fast path.
+        let handler = deps
+            .functions
+            .get_handler(&target.0, &target.1)
+            .ok_or_else(|| target_not_found(target))?;
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
             self.current_source(&observer.function)
@@ -333,18 +344,13 @@ impl ObserverRegistry {
         }
         let path = FxPath::with_worker(parent, scope.as_deref());
         if path.is_none() && !deps.fx.has_policy() {
-            return Ok(None);
+            return Ok((handler, None));
         }
-        let target = &*observer.target;
         self.route(
             &target.0,
             &target.1,
             (!observer.is_engine_owned()).then(|| observer.observing_connection()),
         )?;
-        let handler = deps
-            .functions
-            .get_handler(&target.0, &target.1)
-            .ok_or_else(|| target_not_found(target))?;
         let path = deps.fx.check_route(
             &target.0,
             &target.1,
@@ -352,7 +358,7 @@ impl ObserverRegistry {
             path.as_ref(),
             RouteInput::Payload(payload),
         )?;
-        Ok(Some((handler, path)))
+        Ok((handler, path))
     }
 }
 

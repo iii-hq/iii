@@ -6,7 +6,7 @@ import hashlib
 import json
 import struct
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import websockets
@@ -21,6 +21,8 @@ from iii.iii import (
     _json_fragments,
     _ObserveHost,
 )
+
+from iii.iii_types import CallActionVoid
 
 
 def compact(value):
@@ -37,7 +39,8 @@ def client():
     sdk._functions = {}
     sdk._engine_features = frozenset()
     sdk._registered_on_connection = False
-    sdk._policy_negotiated = asyncio.Event()
+    sdk._policy_changed = asyncio.Event()
+    sdk._registration_replies = {}
     sdk._connection_epoch = 0
     sdk._held_observe_frames = []
     sdk._observers, sdk._observe_sent = {}, {}
@@ -623,6 +626,89 @@ async def test_oversized_invocation_keeps_pending_cleanup_guarantee():
         await sdk.call_async({"function_id": "f", "payload": "x" * (_MAX_JSON_OUTBOUND_BYTES + 1)})
     assert sdk._pending == {}
     sdk._ws.send.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_stage", ["write", "result"])
+async def test_routed_invocation_shares_deadline_with_fragmented_write(monkeypatch, blocked_stage):
+    sdk = client()
+    loop = asyncio.get_running_loop()
+    now = 100.0
+    sdk._loop = SimpleNamespace(time=lambda: now, create_future=loop.create_future)
+    sdk._options = SimpleNamespace(invocation_timeout_ms=5000)
+    sdk._pending = {}
+    sdk._inject_traceparent = sdk._inject_baggage = lambda: None
+    sdk._ws.protocol = SimpleNamespace(expect_continuation_frame=False)
+    sdk._ws.transport = SimpleNamespace(abort=Mock())
+    monkeypatch.setattr("iii.iii._MAX_JSON_FRAME_BYTES", 64)
+    monkeypatch.setattr("iii.iii._JSON_FRAGMENT_BYTES", 32)
+    on_sent = Mock()
+    budgets = []
+    result_future = None
+
+    async def send(fragments):
+        nonlocal now, result_future
+        assert budgets == [5.0]
+        result_future = sdk._pending["tracked"].future
+        assert next(fragments)
+        sdk._ws.protocol.expect_continuation_frame = True
+        if blocked_stage == "write":
+            await loop.create_future()
+        assert list(fragments)
+        sdk._ws.protocol.expect_continuation_frame = False
+        now += 4.0
+
+    real_wait_for = asyncio.wait_for
+
+    async def expire_if_blocked(awaitable, timeout):
+        # Let the operation start and expire it if it is still blocked, without sleeping for the budget.
+        budgets.append(timeout)
+        task = asyncio.ensure_future(awaitable)
+        await asyncio.sleep(0)
+        return await real_wait_for(task, timeout=0)
+
+    sdk._ws.send.side_effect = send
+    monkeypatch.setattr(asyncio, "wait_for", expire_if_blocked)
+    with pytest.raises(InvocationError) as raised:
+        await sdk._invoke_remote("f", "x" * 64, None, None, None, None, on_sent=on_sent, invocation_id="tracked")
+    assert raised.value.code == "TIMEOUT"
+    assert raised.value.invocation_id == "tracked"
+    assert sdk._pending == {}
+    assert result_future is not None and result_future.cancelled()
+    if blocked_stage == "write":
+        assert budgets == [5.0]
+        sdk._ws.transport.abort.assert_called_once_with()
+        on_sent.assert_not_called()
+    else:
+        assert budgets == [5.0, 1.0]
+        sdk._ws.transport.abort.assert_not_called()
+        on_sent.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_routed_void_keeps_untracked_write(monkeypatch):
+    sdk = client()
+    sdk._loop = asyncio.get_running_loop()
+    sdk._options = SimpleNamespace(invocation_timeout_ms=1)
+    sdk._pending = {}
+    sdk._inject_traceparent = sdk._inject_baggage = lambda: None
+    on_sent = Mock()
+    wait_for = AsyncMock(side_effect=AssertionError("untracked void must not start a timeout wait"))
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+
+    async def send(payload):
+        message = json.loads(payload)
+        assert message["action"] == {"type": "void"}
+        assert "invocation_id" not in message
+        assert sdk._pending == {}
+        on_sent.assert_not_called()
+
+    sdk._ws.send.side_effect = send
+    assert await sdk._invoke_remote("f", {}, CallActionVoid(), None, None, None, on_sent=on_sent) is None
+    sdk._ws.send.assert_awaited_once()
+    on_sent.assert_called_once_with()
+    wait_for.assert_not_called()
+    assert sdk._pending == {}
 
 
 @pytest.mark.asyncio

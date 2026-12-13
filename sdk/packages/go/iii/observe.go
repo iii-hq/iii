@@ -301,19 +301,18 @@ func (c *Client) registeredLocked(epoch uint64) bool {
 	return c.state == StateConnected && c.registeredOnConnection && c.epoch == epoch
 }
 
-// observeFrame is an observe or unobserve frame meant for connection epoch.
+// observeFrame is a frame on the observe/function FIFO for connection epoch.
 type observeFrame struct {
-	data           []byte
-	epoch          uint64
-	unobserveID    string
-	functionID     string
-	functionChange uint64
-	invoke         *orderedInvoke
+	data        []byte
+	epoch       uint64
+	unobserveID string
+	functionID  string
+	invoke      *orderedInvoke
+	publication *functionPublication
+	withdrawal  bool
 }
 
-// queueObserveFrameLocked hands a frame to the observe pump: one goroutine pushes
-// them to the writer in order, so observeMu (which the read loop takes too) is never
-// held across a blocking send. The caller holds observeMu.
+// queueObserveFrameLocked hands a frame to the pump. The caller holds observeMu.
 func (c *Client) queueObserveFrameLocked(f observeFrame) {
 	c.observeQueue = append(c.observeQueue, f)
 	if !c.observePumping {
@@ -322,50 +321,91 @@ func (c *Client) queueObserveFrameLocked(f observeFrame) {
 	}
 }
 
+func (c *Client) wakeObservePump() {
+	select {
+	case c.observeSpace <- struct{}{}:
+	default:
+	}
+}
+
 func (c *Client) pumpObserveFrames() {
 	for {
 		c.observeMu.Lock()
-		if len(c.observeQueue) == 0 {
+		if len(c.observeQueue) == 0 || c.observePumpStopped() {
 			c.observePumping = false
 			c.observeMu.Unlock()
 			return
 		}
 		f := c.observeQueue[0]
-		c.observeQueue[0] = observeFrame{}
-		c.observeQueue = c.observeQueue[1:]
-		c.observeMu.Unlock()
-
 		c.mu.Lock()
 		send := c.registeredLocked(f.epoch)
-		c.mu.Unlock()
 		if !send {
-			c.missedObserveFrame(f)
-			continue
+			c.finishObserveFrameLocked(f, ErrNotConnected)
 		}
-		// the writer checks the epoch again when it writes the frame
-		select {
-		case c.observeOut <- f:
-		case <-c.shutdown:
-			return
+		c.mu.Unlock()
+		if send {
+			// No frame is in flight outside the queue or channel: teardown can drain
+			// both once the writer stops, even if the pump is waiting for space.
+			select {
+			case c.observeOut <- f:
+			default:
+				c.observeMu.Unlock()
+				select {
+				case <-c.observeSpace:
+				case <-c.shutdown:
+				}
+				continue
+			}
 		}
+		c.observeQueue[0] = observeFrame{}
+		c.observeQueue = c.observeQueue[1:]
+		if len(c.observeQueue) == 0 {
+			c.observeQueue = nil
+		}
+		if !send && f.unobserveID != "" {
+			c.routeUnobserveLocked(f.unobserveID)
+		}
+		c.observeMu.Unlock()
 	}
 }
 
-// missedObserveFrame handles a frame whose connection is gone. An observe is dropped:
-// the current connection's replay sends every live observer. An unobserve is
-// re-routed to the current connection, synchronously, so an observe of the same id
-// queued after it cannot overtake it. Called from the writer and the pump: no holder
-// of observeMu ever waits on either (they only append to the queue).
+func (c *Client) observePumpStopped() bool {
+	select {
+	case <-c.shutdown:
+		return true
+	default:
+		return false
+	}
+}
+
+// discardObserveFramesLocked runs after the writer has stopped, under observeMu and
+// mu. Keep only unobserves that the next connection must replay after reattachment.
+func (c *Client) discardObserveFramesLocked(reconnecting bool) {
+	discard := func(f observeFrame) {
+		c.finishObserveFrameLocked(f, ErrNotConnected)
+		if reconnecting && f.unobserveID != "" {
+			c.pendingUnobserve = append(c.pendingUnobserve, f.unobserveID)
+		}
+	}
+	for len(c.observeOut) > 0 {
+		discard(<-c.observeOut)
+	}
+	for _, f := range c.observeQueue {
+		discard(f)
+	}
+	c.observeQueue = nil
+	c.wakeObservePump()
+}
+
+// The writer owns this popped frame. Stale observes will be replayed from the
+// registry; stale unobserves are re-routed so a disposed observer cannot survive.
 func (c *Client) missedObserveFrame(f observeFrame) {
-	if f.invoke != nil {
-		c.finishOrderedInvoke(f.invoke, ErrNotConnected)
+	c.finishObserveFrame(f, ErrNotConnected)
+	if f.unobserveID != "" {
+		c.observeMu.Lock()
+		defer c.observeMu.Unlock()
+		c.routeUnobserveLocked(f.unobserveID)
 	}
-	if f.unobserveID == "" {
-		return
-	}
-	c.observeMu.Lock()
-	defer c.observeMu.Unlock()
-	c.routeUnobserveLocked(f.unobserveID)
 }
 
 // detachReply detaches the current connection's reply channel: no new send can start
@@ -384,7 +424,11 @@ func (c *Client) detachReply() (reply chan []byte, done chan struct{}, senders *
 // as onWorkerRegistered does while it drains the parked ones.
 func (c *Client) routeUnobserveLocked(id string) {
 	c.mu.Lock()
-	if !(c.state == StateConnected && c.registeredOnConnection) {
+	if c.terminating || c.state == StateFailed {
+		c.mu.Unlock()
+		return
+	}
+	if !c.registeredLocked(c.epoch) {
 		c.pendingUnobserve = append(c.pendingUnobserve, id)
 		c.mu.Unlock()
 		return
@@ -452,6 +496,10 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	c.observeMu.Lock()
 	defer c.observeMu.Unlock()
 	c.mu.Lock()
+	if c.terminating || c.state != StateConnected {
+		c.mu.Unlock()
+		return
+	}
 	c.workerID = msg.WorkerID
 	c.reattachToken = msg.ReattachToken
 	c.engineFeatures = map[string]bool{}
@@ -460,6 +508,9 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	}
 	c.registeredOnConnection = true
 	supported, epoch := c.engineFeatures[FeatureObserveV1], c.epoch
+	if !supported {
+		clear(c.registrationReplies)
+	}
 	handles := make([]*ObserverHandle, 0, len(c.observers))
 	for _, h := range c.observers {
 		// a refused handle has its final answer: it is not sent again
@@ -494,11 +545,7 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	// only appends here, a full socket cannot block negotiation on the read loop.
 	for _, fn := range held {
 		if frame, err := prepareJSON(fn.message); err == nil {
-			if fn.policy {
-				c.queueFunctionChangeLocked(fn.message.ID, frame)
-			} else {
-				c.queueObserveFrameLocked(observeFrame{data: frame, epoch: epoch})
-			}
+			c.publishFunctionLocked(fn, frame)
 		}
 	}
 	c.replayPolicyInvokesLocked()
@@ -747,16 +794,7 @@ func (c *Client) dispatchObserve(dec *DecodedMessage) {
 	case MsgFunctionRegistered:
 		msg := dec.FunctionRegistered
 		c.warnLegacyViews(msg.Observers...)
-		c.mu.Lock()
-		epoch := c.epoch
-		fn, ok := c.functions[msg.ID]
-		c.mu.Unlock()
-		// The answer to a registration withdrawn on this connection (a function that
-		// needs observe.v2, on an engine without it) is ignored: it stays unregistered.
-		if ok && !fn.observe.heldOn(epoch) {
-			// held reports go once the set is applied and acked (applySet kicks)
-			fn.observe.onFunctionRegistered(msg, epoch)
-		}
+		c.onFunctionRegistered(msg)
 	case MsgObserverAdded:
 		msg := dec.ObserverAdded
 		c.warnLegacyViews(msg.Observer)

@@ -545,6 +545,21 @@ async fn creation_waits_for_the_exact_visible_target_to_finish_publication() {
     tokio::time::timeout(WAIT, entered.notified())
         .await
         .unwrap();
+    let (blocked, _socket) = worker(&engine, "blocked", &[]);
+    register(&engine, &blocked, SOURCE, json!([])).await;
+    let denial = observe(
+        &engine,
+        &creator,
+        &mut replies,
+        SOURCE,
+        ObserverState::Error,
+    )
+    .await
+    .unwrap();
+    assert_eq!(denial.code, "FX_DENIED");
+    assert_eq!(denial.details.unwrap()["function_id"], SOURCE);
+    assert!(engine.observers.get(OBSERVER).is_none());
+
     assert!(
         observe(
             &engine,
@@ -779,21 +794,51 @@ async fn queued_remote_activation_checks_marked_fields_and_ships_the_original_js
         r#"{"cfg":{"cb":"test::callback","\u0063b":1e9999}}"#,
     )
     .await;
-    wait_until(|| denied(&engine)).await;
+    for (i, invalid) in [
+        r#"{"cfg":{}}"#,
+        r#"{"cfg":null}"#,
+        r#"{"cfg":{"cb":"test::missing"}}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        report(&engine, &source, invalid).await;
+        wait_until(|| {
+            engine
+                .observers
+                .get(OBSERVER)
+                .unwrap()
+                .failure_snapshot()
+                .get("FX_DENIED")
+                == Some(&((i + 2) as u64))
+        })
+        .await;
+    }
     assert!(sink.try_recv().is_err());
 
     let first = r#"{"cfg":{"cb":"test::callback"}, "n": 1e9999}"#;
-    let second = r#"{"n": -1e9999, "cfg": {"cb": "test::callb\u0061ck"}}"#;
+    let big = "x".repeat(9 * 1024 * 1024);
+    let second = format!(r#"{{"unrelated":"{big}", "cfg": {{"cb": "test::callb\u0061ck"}}}}"#);
     assert!(serde_json::from_str::<Value>(first).is_err());
     report(&engine, &source, first).await;
     let first_id = encoded(&mut sink, first).await;
-    report(&engine, &source, second).await;
+    report(&engine, &source, &second).await;
     wait_until(|| engine.observers.in_flight(OBSERVER) == Some((1, 1))).await;
+    assert!(engine.observers.queued_bytes_for_test() >= second.len());
     send(&engine, &target, json!({"type":"invocationresult", "invocation_id":first_id, "function_id":TARGET, "result":true})).await;
-    let second_id = encoded(&mut sink, second).await;
+    let second_id = encoded(&mut sink, &second).await;
     send(&engine, &target, json!({"type":"invocationresult", "invocation_id":second_id, "function_id":TARGET, "result":true})).await;
     wait_until(|| engine.observers.in_flight(OBSERVER) == Some((0, 0))).await;
-    assert!(denied(&engine), "only the wrong-typed reference was denied");
+    assert_eq!(engine.observers.queued_bytes_for_test(), 0);
+    assert_eq!(
+        engine
+            .observers
+            .get(OBSERVER)
+            .unwrap()
+            .failure_snapshot()
+            .get("FX_DENIED"),
+        Some(&4)
+    );
 }
 
 #[tokio::test]

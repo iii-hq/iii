@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { FxFunctionBound, IIIClient, PayloadFunctionRef } from '../src/index'
 import type { FakeSocket } from './observe-fake-engine'
@@ -9,6 +10,7 @@ vi.mock('ws', async () => (await import('./observe-fake-engine')).wsModule())
 // The default CI setup imports the real SDK before this suite installs its socket mock.
 vi.resetModules()
 const fake = await import('./observe-fake-engine')
+const { inputFromRef, outputFromRef } = await import('../src/call-streams')
 const { CallAction, callFunctionRef, fn, functionRefSchema, payloadFunctionRef, registerWorker } = await import(
   '../src/index'
 )
@@ -290,7 +292,7 @@ it('does not create or choose a client for a payload reference when the current 
   expect(calls(second)).toEqual([])
 })
 
-it('holds owned policy calls made before and after open, then sends them in order after WorkerRegistered', async () => {
+it('holds owned policy calls until the exact publication is confirmed, then sends them in order', async () => {
   const { sdk, socket } = worker()
   const target = vi.fn(handler)
   const function_id = 'orders::marked'
@@ -306,7 +308,11 @@ it('holds owned policy calls made before and after open, then sends them in orde
 
   socket.clear()
   acknowledge(socket, supported)
-  // No FunctionRegistered acknowledgement is needed, and no handler ran locally.
+  expect(socket.frames()).toEqual([expect.objectContaining({ type: 'registerfunction', id: function_id })])
+  socket.deliver(fake.functionRegistered(function_id, [], { namespace: 'elsewhere' }))
+  socket.deliver(fake.functionRegistered('orders::ordinary'))
+  expect(calls(socket)).toEqual([])
+  socket.deliver(fake.functionRegistered(function_id, [], { revision: 1 }))
   expect(socket.frames()).toMatchObject([
     { type: 'registerfunction', id: function_id },
     { type: 'invokefunction', function_id, data: 'first', invocation_id: expect.any(String) },
@@ -342,6 +348,7 @@ it('does not let old capabilities or a failed registration write release a self-
   const function_id = 'orders::bounded'
   sdk.registerFunction(function_id, handler, { bound: 'read-only' })
   socket.open(supported)
+  socket.deliver(fake.functionRegistered(function_id))
   socket.drop()
   const call = sdk.call({ function_id, payload: null, action: CallAction.Void() })
   await fake.elapse(30)
@@ -364,6 +371,9 @@ it('does not let old capabilities or a failed registration write release a self-
   expect(calls(third)).toEqual([])
   third.clear()
   acknowledge(third, supported)
+  socket.deliver(fake.functionRegistered(function_id))
+  expect(calls(third)).toEqual([])
+  third.deliver(fake.functionRegistered(function_id))
   await expect(call).resolves.toBeUndefined()
   expect(third.frames()).toMatchObject([
     { type: 'registerfunction', id: function_id },
@@ -420,4 +430,257 @@ it('bounds held calls and never sends timed-out, unregistered, or shutdown calls
   await pending.sdk.shutdown()
   await shutdown
   expect(calls(pending.socket)).toEqual([])
+})
+
+function refuse(socket: FakeSocket, id: string, code: string) {
+  socket.deliver({
+    type: 'registrationrejected',
+    function_id: id,
+    namespace: 'default',
+    code,
+    owner_worker_id: 'other',
+  })
+}
+
+it.each([
+  'FUNCTION_NAMESPACE_CONFLICT',
+  'INVALID_FUNCTION_POLICY',
+])('fails held and later calls locally on %s', async (code) => {
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  const { sdk, socket } = worker()
+  socket.open(supported)
+  const function_id = 'orders::bounded'
+  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const pending = expect(sdk.call({ function_id, payload: null })).rejects.toMatchObject({ code, function_id })
+  refuse(socket, function_id, code)
+  await pending
+  await expect(sdk.call({ function_id, payload: null, action: CallAction.Void() })).rejects.toMatchObject({ code })
+  await sdk.call({ function_id: 'orders::ordinary', payload: 'ready', action: CallAction.Void() })
+  expect(calls(socket)).toMatchObject([{ function_id: 'orders::ordinary', data: 'ready' }])
+})
+
+it.each([
+  'ack',
+  'rejection',
+  'ordinary ack',
+])('does not confirm a replacement from the old publication: %s', async (reply) => {
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  const { sdk, socket } = worker()
+  socket.open(supported)
+  const function_id = 'orders::reused'
+  const old = sdk.registerFunction(function_id, handler, reply === 'ordinary ack' ? {} : { bound: 'read-only' })
+  old.unregister()
+  sdk.registerFunction(function_id, handler, { bound: 'enforced' })
+  const call = sdk.call({ function_id, payload: 'new', action: CallAction.Void() })
+  expect(ids(socket)).toEqual([function_id])
+  if (reply === 'rejection') refuse(socket, function_id, 'FUNCTION_NAMESPACE_CONFLICT')
+  else socket.deliver(fake.functionRegistered(function_id, [], { revision: 1 }))
+  expect(ids(socket)).toEqual([function_id, function_id])
+  expect(calls(socket)).toEqual([])
+  // The engine can drop an unused observer entry, so revisions can restart.
+  socket.deliver(fake.functionRegistered(function_id, [], { revision: 1 }))
+  await expect(call).resolves.toBeUndefined()
+  expect(calls(socket)).toMatchObject([{ function_id, data: 'new' }])
+})
+
+it('does not wait for an ack for plain HTTP, but observes refusal for policy on HTTP', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  const { sdk, socket } = worker()
+  socket.open(supported)
+  const invocation = { url: 'https://unused.invalid' }
+  const plain = sdk.registerFunction('orders::http', invocation)
+  await sdk.call({ function_id: plain.id, payload: null, action: CallAction.Void() })
+  const policy = sdk.registerFunction('orders::http-policy', invocation, { bound: 'read-only' })
+  const held = expect(sdk.call({ function_id: policy.id, payload: null })).rejects.toMatchObject({
+    code: 'INVALID_FUNCTION_POLICY',
+  })
+  refuse(socket, policy.id, 'INVALID_FUNCTION_POLICY')
+  await held
+  expect(calls(socket)).toMatchObject([{ function_id: plain.id }])
+})
+
+it('waits for a fresh socket if the previous use of a policy id was unacknowledged HTTP', async () => {
+  fake.fakeClock()
+  const { sdk, socket } = worker()
+  socket.open(supported)
+  const function_id = 'orders::http-to-handler'
+  sdk.registerFunction(function_id, { url: 'https://unused.invalid' }).unregister()
+  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const request = { function_id, payload: null, action: CallAction.Void() }
+  const expired = expect(sdk.call({ ...request, timeoutMs: 10 })).rejects.toMatchObject({ code: 'TIMEOUT' })
+  await fake.elapse(10)
+  await expired
+  expect(ids(socket)).toEqual([function_id])
+  expect(calls(socket)).toEqual([])
+  socket.drop()
+  await fake.elapse(30)
+  const next = fake.lastSocket()
+  next.open(supported)
+  const live = sdk.call(request)
+  expect(calls(next)).toEqual([])
+  next.deliver(fake.functionRegistered(function_id))
+  await expect(live).resolves.toBeUndefined()
+  expect(calls(next)).toHaveLength(1)
+})
+
+it('releases a pipe allocated after another pipe in the same unsent call failed', async () => {
+  const { sdk, socket } = worker()
+  socket.open(supported)
+  const result = expect(
+    sdk.call({ function_id: 'orders::remote', payload: [Readable.from(['first']), Readable.from(['second'])] }),
+  ).rejects.toMatchObject({ code: 'pipe_error' })
+  const [first, second] = calls(socket)
+  socket.deliver({
+    type: 'invocationresult',
+    invocation_id: first.invocation_id,
+    error: { code: 'pipe_error', message: 'pipe creation refused' },
+  })
+  await result
+  socket.deliver({
+    type: 'invocationresult',
+    invocation_id: second.invocation_id,
+    result: {
+      reader: { direction: 'read', channel_id: 'late-pipe', access_key: 'r' },
+      writer: { direction: 'write', channel_id: 'late-pipe', access_key: 'w' },
+    },
+  })
+  await fake.settle()
+  const channel = fake.lastSocket()
+  expect(channel.url).toContain('/ws/channels/late-pipe?')
+  const close = vi.spyOn(channel, 'close')
+  channel.readyState = 1
+  channel.emit('open')
+  await fake.settle()
+  expect(close).toHaveBeenCalledWith(1011, expect.any(String))
+  expect(calls(socket).map((call) => call.function_id)).toEqual([
+    'engine::channels::create',
+    'engine::channels::create',
+  ])
+})
+
+it('does not send a policy call to a replacement installed while its pipe was being created', async () => {
+  const { sdk, socket } = worker()
+  socket.open(supported)
+  const function_id = 'orders::stream'
+  const old = sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  socket.deliver(fake.functionRegistered(function_id))
+  const source = Readable.from(['not sent'])
+  const result = expect(sdk.call({ function_id, payload: source })).rejects.toMatchObject({
+    code: 'function_not_found',
+  })
+  const [create] = calls(socket)
+  expect(create.function_id).toBe('engine::channels::create')
+  old.unregister()
+  sdk.registerFunction(function_id, handler)
+  socket.deliver(fake.functionRegistered(function_id))
+  socket.deliver({
+    type: 'invocationresult',
+    invocation_id: create.invocation_id,
+    result: {
+      reader: { direction: 'read', channel_id: 'new-pipe', access_key: 'r' },
+      writer: { direction: 'write', channel_id: 'new-pipe', access_key: 'w' },
+    },
+  })
+  await result
+  expect(calls(socket)).toHaveLength(1)
+  expect(source.destroyed).toBe(true)
+  const channel = fake.lastSocket()
+  expect(channel.url).toContain('/ws/channels/new-pipe?')
+  const close = vi.spyOn(channel, 'close')
+  channel.readyState = 1
+  channel.emit('open')
+  await fake.settle()
+  expect(close).toHaveBeenCalledWith(1011, expect.any(String))
+})
+
+it('releases both forwarded ends when a held invocation is refused without being sent', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  const { sdk, socket } = worker()
+  socket.open(supported)
+  const function_id = 'orders::stream'
+  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const binding = { wsBase: 'ws://function-policy.test' }
+  const source = inputFromRef({ direction: 'read', channel_id: 'read-end', access_key: 'r' }, binding)
+  const sink = outputFromRef({ direction: 'write', channel_id: 'write-end', access_key: 'w' }, binding)
+  const result = expect(sdk.call({ function_id, payload: { source, sink } })).rejects.toMatchObject({
+    code: 'FUNCTION_NAMESPACE_CONFLICT',
+  })
+  await fake.settle()
+  expect(fake.lastSocket()).toBe(socket)
+  refuse(socket, function_id, 'FUNCTION_NAMESPACE_CONFLICT')
+  await result
+  expect(calls(socket)).toEqual([])
+  const [reader, writer] = fake.sockets().slice(-2)
+  expect(reader.url).toContain('/ws/channels/read-end?')
+  expect(writer.url).toContain('/ws/channels/write-end?')
+  const readerClose = vi.spyOn(reader, 'close')
+  const writerClose = vi.spyOn(writer, 'close')
+  for (const end of [reader, writer]) {
+    end.readyState = 1
+    end.emit('open')
+  }
+  await fake.settle()
+  expect(readerClose).toHaveBeenCalledWith(1000, 'channel_close')
+  expect(writerClose).toHaveBeenCalledWith(1011, expect.any(String))
+})
+
+it('waits for a tracked void write callback, fails without replay, and leaves ordinary void unchanged', async () => {
+  fake.fakeClock()
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  const { sdk, socket } = worker()
+  socket.open(supported)
+  const function_id = 'orders::bounded'
+  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const callbacks: Array<(error?: Error | null) => void> = []
+  vi.spyOn(socket, 'send').mockImplementation((data, cb) => {
+    socket.sent.push(String(data))
+    if (cb) callbacks.push(cb)
+  })
+  const action = CallAction.Void()
+  const error = new Error('write failed')
+  const done = vi.fn()
+  const call = sdk.call({ function_id, payload: null, action }).finally(done)
+  const result = expect(call).rejects.toBe(error)
+  await expect(sdk.call({ function_id: 'orders::ordinary', payload: null, action })).resolves.toBeUndefined()
+  socket.deliver(fake.functionRegistered(function_id))
+  expect(calls(socket)).toHaveLength(2)
+  expect(calls(socket)[1]).not.toHaveProperty('invocation_id')
+  await fake.settle()
+  expect(done).not.toHaveBeenCalled()
+  callbacks[1](error)
+  await result
+  callbacks[0](error)
+  socket.drop()
+  await fake.elapse(30)
+  const next = fake.lastSocket()
+  next.open(supported)
+  next.deliver(fake.functionRegistered(function_id))
+  expect(calls(next)).toEqual([])
+})
+
+it.each(['success', 'failed fragment'])('tracks every fragment of a void write: %s', async (outcome) => {
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  const { sdk, socket } = worker()
+  socket.open(supported)
+  const function_id = 'orders::bounded'
+  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  socket.deliver(fake.functionRegistered(function_id))
+  const callbacks: Array<(error?: Error) => void> = []
+  const writes = vi.fn((_data: Buffer, _options: { fin?: boolean }, callback: (error?: Error) => void) => {
+    callbacks.push(callback)
+  })
+  vi.spyOn(socket, 'send').mockImplementation(writes as unknown as FakeSocket['send'])
+  const done = vi.fn()
+  const call = sdk.call({ function_id, payload: 'x'.repeat(16 * 1024 * 1024), action: CallAction.Void() }).finally(done)
+  const error = new Error('fragment failed')
+  const result = outcome === 'success' ? expect(call).resolves.toBeUndefined() : expect(call).rejects.toBe(error)
+  expect(callbacks.length).toBeGreaterThan(1)
+  expect(writes.mock.lastCall?.[1]).toMatchObject({ fin: true })
+  callbacks.pop()?.() // Completing the final fragment alone is not enough.
+  await fake.settle()
+  expect(done).not.toHaveBeenCalled()
+  if (outcome !== 'success') callbacks.shift()?.(error)
+  for (const callback of callbacks) callback()
+  await result
 })

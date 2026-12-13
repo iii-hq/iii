@@ -181,6 +181,26 @@ struct Compiler<'a> {
 }
 
 impl ReferencePlan {
+    pub(crate) fn property(&self, name: &str) -> Option<(&str, &Self)> {
+        let Self::Object(properties) = self else {
+            return None;
+        };
+        let index = properties
+            .binary_search_by(|p| p.name.as_str().cmp(name))
+            .ok()?;
+        let property = &properties[index];
+        Some((&property.name, &property.plan))
+    }
+
+    pub(crate) fn properties(&self) -> impl Iterator<Item = (&str, &Self)> {
+        match self {
+            Self::Reference => &[][..],
+            Self::Object(properties) => properties.as_slice(),
+        }
+        .iter()
+        .map(|p| (p.name.as_str(), &p.plan))
+    }
+
     fn compile(schema: &Value) -> Result<Option<Self>, &'static str> {
         if !has_declaration(schema) {
             return Ok(None);
@@ -308,6 +328,7 @@ impl<'a> Compiler<'a> {
                 {
                     return Err(UNSUPPORTED);
                 }
+                paths.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 candidates.push(ReferencePlan::Object(paths));
             }
         }

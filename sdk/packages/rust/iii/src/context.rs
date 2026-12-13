@@ -22,7 +22,12 @@
 //! The frame also has the client that runs the handler: [`current_client`]
 //! gives it, so code called from a handler needs no client argument.
 
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use serde_json::Value;
 
@@ -90,6 +95,7 @@ pub(crate) fn continuation(client: &IIIClient) -> Result<Option<FxBinding>, Erro
         .unwrap_or(Ok(None))
 }
 
+#[derive(Clone)]
 pub(crate) struct Frame {
     pub fx: Option<FxBinding>,
     /// `None` inside `scope(None, ..)`: no invocation, but the nesting stays.
@@ -154,28 +160,78 @@ where
     };
     // Clearing caller metadata must not erase the private routing restriction.
     let fx = parent.and_then(|frame| frame.fx.clone());
-    let mut frame = Frame {
+    let frame = Arc::new(Frame {
         fx,
         ctx,
         local_depth: local_depth(),
         client,
         streams,
-    };
+    });
     async move {
-        // A scope future prepared outside a handler can still be polled inside one.
-        if let Ok(Some(ambient)) =
-            CURRENT.try_with(|frame| frame.as_ref().and_then(|f| f.fx.clone()))
-        {
-            if let Some(captured) = &mut frame.fx {
-                // A future prepared in one invocation cannot run under another's authority.
-                if !captured.invocation.ptr_eq(&ambient.invocation) {
-                    captured.invocation = std::sync::Weak::new();
+        let future = std::pin::pin!(Some(fut));
+        InvocationScope { frame, future }.await
+    }
+}
+
+struct InvocationScope<'a, F> {
+    frame: Arc<Frame>,
+    future: Pin<&'a mut Option<F>>,
+}
+
+impl<F> InvocationScope<'_, F> {
+    fn merge_binding(&mut self) {
+        // A future can be created outside a handler or polled under a
+        // different handler after yielding. Never shed a restriction it
+        // has inherited, and never substitute one authority for another.
+        let _ = CURRENT.try_with(|ambient| {
+            let Some(ambient) = ambient.as_ref().and_then(|f| f.fx.as_ref()) else {
+                return;
+            };
+            match &self.frame.fx {
+                None => Arc::make_mut(&mut self.frame).fx = Some(ambient.clone()),
+                Some(captured)
+                    if !captured.invocation.ptr_eq(&ambient.invocation)
+                        || !captured.client.ptr_eq(&ambient.client)
+                        || captured.epoch != ambient.epoch =>
+                {
+                    if let Some(captured) = &mut Arc::make_mut(&mut self.frame).fx {
+                        captured.invocation = std::sync::Weak::new();
+                    }
                 }
-            } else {
-                frame.fx = Some(ambient);
+                Some(_) => {}
             }
+        });
+    }
+}
+
+impl<F: Future> Future for InvocationScope<'_, F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.merge_binding();
+        CURRENT.sync_scope(Some(self.frame.clone()), || {
+            let result = self
+                .future
+                .as_mut()
+                .as_pin_mut()
+                .expect("scope polled after completion")
+                .poll(cx);
+            if result.is_ready() {
+                self.future.set(None);
+            }
+            result
+        })
+    }
+}
+
+impl<F> Drop for InvocationScope<'_, F> {
+    fn drop(&mut self) {
+        if self.future.is_some() {
+            // Like Tokio's task-local scope, dispose the inner future in its
+            // scope even when the caller cancels it while suspended.
+            self.merge_binding();
+            CURRENT.sync_scope(Some(self.frame.clone()), || self.future.set(None));
         }
-        CURRENT.scope(Some(Arc::new(frame)), fut).await
     }
 }
 
@@ -344,6 +400,82 @@ mod tests {
             streams: None,
         });
         scope_frame(frame, prepared).await;
+    }
+
+    #[test]
+    fn scope_rechecks_ambient_fx_on_every_poll() {
+        use std::task::{Context, Poll, Waker};
+
+        let first = Arc::new(());
+        let second = Arc::new(());
+        let ambient = |token: &Arc<()>| {
+            Some(Arc::new(Frame {
+                fx: Some(FxBinding {
+                    reference: serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4()))
+                        .unwrap(),
+                    epoch: 1,
+                    invocation: Arc::downgrade(token),
+                    client: std::sync::Weak::new(),
+                }),
+                ctx: Some(ctx("ambient::handler")),
+                local_depth: 0,
+                client: None,
+                streams: None,
+            }))
+        };
+        let mut polls = 0;
+        let future = scope(
+            None,
+            std::future::poll_fn(|_| {
+                assert!(current_invocation().is_none());
+                let binding = CURRENT.with(|frame| frame.as_ref().unwrap().fx.clone());
+                polls += 1;
+                match polls {
+                    1 => assert!(binding.is_none()),
+                    2 | 3 => assert!(binding.unwrap().invocation.ptr_eq(&Arc::downgrade(&first))),
+                    4 => {
+                        assert!(binding.unwrap().invocation.upgrade().is_none());
+                        return Poll::Ready(());
+                    }
+                    _ => unreachable!(),
+                }
+                Poll::Pending
+            }),
+        );
+        tokio::pin!(future);
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(future.as_mut().poll(cx).is_pending());
+        assert!(
+            CURRENT
+                .sync_scope(ambient(&first), || future.as_mut().poll(cx))
+                .is_pending()
+        );
+        assert!(future.as_mut().poll(cx).is_pending());
+        assert!(
+            CURRENT
+                .sync_scope(ambient(&second), || future.as_mut().poll(cx))
+                .is_ready()
+        );
+    }
+
+    #[test]
+    fn a_cancelled_scope_drops_the_inner_future_in_its_frame() {
+        struct ObserveDrop;
+        impl Drop for ObserveDrop {
+            fn drop(&mut self) {
+                assert_eq!(current_invocation().unwrap().function_id, "a::b");
+            }
+        }
+
+        let guard = ObserveDrop;
+        let mut future = Box::pin(scope(ctx("a::b"), async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        }));
+        let cx = &mut Context::from_waker(std::task::Waker::noop());
+        assert!(future.as_mut().poll(cx).is_pending());
+        assert!(current_invocation().is_none());
+        drop(future);
     }
 
     #[tokio::test]

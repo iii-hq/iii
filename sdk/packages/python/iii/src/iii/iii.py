@@ -320,6 +320,8 @@ class _Request:
     timeout_ms: int
     #: A call through this observer: it runs the observer's target.
     observer_id: str | None = None
+    #: The exact policy-bearing registration selected before crossing to the SDK loop.
+    policy: RemoteFunctionData | None = None
     #: The local function when the call runs in-process.
     local: RemoteFunctionData | None = None
     state: FunctionObservers | None = None
@@ -722,7 +724,10 @@ class III:
         self._legacy_on_warned = False
         # `WorkerRegistered` arrived on the current connection.
         self._registered_on_connection = False
-        self._policy_negotiated = asyncio.Event()
+        self._policy_changed = asyncio.Event()
+        # Replies carry a function id, not a publication token. Keep a withdrawn
+        # write until its reply arrives; None marks an ambiguous id for this socket.
+        self._registration_replies: dict[str, RemoteFunctionData | None] = {}
         # Bumped on every connection: `functionregistered` confirms a function on one.
         self._connection_epoch = 0
         # Observe-family frames queued while disconnected, held until the new
@@ -903,7 +908,8 @@ class III:
     async def _shutdown_on_loop(self) -> None:
         remove_client(self)
         self._running = False
-        self._policy_negotiated.set()
+        self._registration_replies.clear()
+        self._policy_changed.set()
         self._remove_process_marker()
 
         for task in (self._initial_connect_task, self._reconnect_task, self._receiver_task):
@@ -1049,7 +1055,7 @@ class III:
                 config.max_retries != -1
                 and self._reconnect_attempt >= config.max_retries
             ):
-                self._policy_negotiated.set()
+                self._policy_changed.set()
                 self._set_connection_state("failed")
                 log.error(
                     f"Max reconnection retries ({config.max_retries}) reached, giving up"
@@ -1075,7 +1081,7 @@ class III:
     async def _on_connected(self, ws: ClientConnection, metadata: dict[str, Any]) -> None:
         self._connection_epoch += 1
         self._registered_on_connection = False
-        self._policy_negotiated.clear()
+        self._registration_replies.clear()
         # The engine answers the observes of this connection only.
         self._observe_sent.clear()
         # Reconnect: present the previous engine-assigned identity BEFORE the
@@ -1107,7 +1113,7 @@ class III:
                 or replayed.sent_epoch == self._connection_epoch
             ):
                 continue
-            replayed.sent_epoch = self._connection_epoch
+            self._note_registration_write(function_data)
             await self._send(function_data.message)
 
         # Flush queue (swap to avoid O(n^2) pop(0))
@@ -1150,6 +1156,8 @@ class III:
             return
         try:
             async for msg in ws:
+                if self._ws is not ws:
+                    return  # A previous socket cannot settle this socket's publications.
                 try:
                     await self._handle_message(msg)
                 except Exception:
@@ -1174,7 +1182,8 @@ class III:
         # Local dispatch and the active observer sets survive; what was sent on
         # this connection is replayed on the next one.
         self._registered_on_connection = False
-        self._policy_negotiated.clear()
+        self._registration_replies.clear()
+        self._policy_changed.set()
         # INFO with the close code: a proxy-initiated close (e.g. 1001 on a
         # reload) followed by a reconnect should be visible without debug logs.
         log.info(
@@ -1343,23 +1352,7 @@ class III:
         elif msg_type == MessageType.FUNCTION_REGISTERED.value:
             registered = FunctionRegisteredMessage.model_validate(data)
             self._warn_legacy_views(registered.observers)
-            state = self._observe_state(registered.id)
-            if state is not None and state.sent_epoch != self._connection_epoch:
-                # The answer to a registration this connection withdrew (a
-                # function that needs observe.v2 on an engine without it): the
-                # function stays unregistered.
-                log.debug("functionregistered for a withdrawn registration of %r ignored", registered.id)
-                return
-            if state is not None:
-                state.on_function_registered(
-                    registered.namespace,
-                    registered.revision,
-                    registered.local_dispatch,
-                    registered.observers,
-                    self._connection_epoch,
-                )
-            # Reports held for this function across a reconnect can go now.
-            self._reporter.flush()
+            self._confirm_function_registration(registered)
         elif msg_type == MessageType.OBSERVER_ADDED.value:
             added = ObserverAddedMessage.model_validate(data)
             self._warn_legacy_views([added.observer])
@@ -1393,6 +1386,56 @@ class III:
         elif msg_type == MessageType.REGISTRATION_REJECTED.value:
             self._handle_registration_rejected(data)
 
+    def _confirm_function_registration(self, registered: FunctionRegisteredMessage) -> None:
+        function_id = registered.id
+        if registered.namespace != self._socket_namespace:
+            return
+        pending = self._registration_replies.get(function_id)
+        # An external HTTP function does not get this acknowledgment. In
+        # particular, its slot cannot be consumed by a late worker-function ack.
+        matches_write = pending is not None and pending.message.invocation is None
+        if matches_write:
+            del self._registration_replies[function_id]
+        current = self._functions.get(function_id)
+        if current is not None:
+            state = cast(FunctionObservers, current.observe)
+            epoch = self._connection_epoch
+            if state.sent_epoch == epoch and (
+                (matches_write and pending is current)
+                or (not current.needs_fx_function_policy and (pending is None or pending is current))
+            ):
+                if current.needs_fx_function_policy:
+                    state.policy_ack_epoch = epoch
+                    self._policy_changed.set()
+                state.on_function_registered(
+                    registered.namespace, registered.revision, registered.local_dispatch, registered.observers, epoch,
+                )
+        if matches_write:
+            self._sync_registration(function_id)
+        self._reporter.flush()
+
+    def _reject_function_registration(self, rejected: RegistrationRejectedMessage, function_id: str) -> None:
+        if rejected.namespace != self._socket_namespace:
+            return
+        pending = self._registration_replies.get(function_id)
+        if pending is not None:
+            if rejected.code == "FUNCTION_NAMESPACE_CONFLICT" and rejected.owner_worker_id == "":
+                # An engine-owned source can revoke a previous publication out
+                # of band. This need not be the reply to the write in flight.
+                self._registration_replies[function_id] = None
+            else:
+                del self._registration_replies[function_id]
+        current = self._functions.get(function_id)
+        if current is not None and (pending is None or pending is current):
+            state = cast(FunctionObservers, current.observe)
+            if state.sent_epoch == self._connection_epoch:
+                if current.needs_fx_function_policy:
+                    state.policy_rejection = (self._connection_epoch, rejected.code)
+                state.on_registration_rejected(self._connection_epoch)
+        if pending is not None and pending is not current:
+            self._sync_registration(function_id)
+        self._policy_changed.set()
+
     def _handle_registration_rejected(self, data: dict[str, Any]) -> None:
         """Handle a ``registrationrejected`` push from the engine.
 
@@ -1414,10 +1457,7 @@ class III:
 
         if code in _FUNCTION_REJECTIONS and rejected.function_id:
             function_id = rejected.function_id
-            # The engine refused it: no local dispatch, no observers for it here.
-            state = self._observe_state(function_id)
-            if state is not None:
-                state.on_registration_rejected(self._connection_epoch)
+            self._reject_function_registration(rejected, function_id)
             if code == "FUNCTION_NAMESPACE_CONFLICT":
                 log.warning(
                     "Function registration rejected (%s): namespace=%r "
@@ -1459,7 +1499,7 @@ class III:
         reconnect = self._reconnect_task
         if reconnect and reconnect is not asyncio.current_task() and not reconnect.done():
             reconnect.cancel()
-        self._policy_negotiated.set()
+        self._policy_changed.set()
         self._set_connection_state("failed")
         # Fail in-flight invocations; they will never resolve on a dead link.
         for invocation_id, pending in list(self._pending.items()):
@@ -1501,7 +1541,9 @@ class III:
         """
         self._engine_features = frozenset(features)
         self._registered_on_connection = True
-        self._policy_negotiated.set()
+        if FEATURE_OBSERVE_V1 not in self._engine_features:
+            self._registration_replies.clear()
+        self._policy_changed.set()
         for function_id in list(self._functions):
             self._sync_registration(function_id)
         self._schedule_hook_id_check()
@@ -1605,6 +1647,7 @@ class III:
         engine (it dropped the previous connection's functions), and a later
         one already replaced it there (a re-claim by the same worker), which a
         withdrawal would remove. A closed connection sends nothing."""
+        self._policy_changed.set()  # A captured registration may have been removed.
         epoch = self._connection_epoch
         if cast(FunctionObservers, data.observe).sent_epoch != epoch:
             return
@@ -1612,6 +1655,22 @@ class III:
         if later is not None and cast(FunctionObservers, later.observe).sent_epoch == epoch:
             return
         self._send_frame(self._prepare_json(UnregisterFunctionMessage(id=function_id)))
+
+    def _note_registration_write(self, data: RemoteFunctionData) -> None:
+        cast(FunctionObservers, data.observe).sent_epoch = self._connection_epoch
+        if not self._registered_on_connection or FEATURE_OBSERVE_V1 in self._engine_features:
+            function_id = data.message.id
+            self._registration_replies[function_id] = (
+                None if function_id in self._registration_replies else data
+            )
+
+    def _missing_policy_feature(self, function_id: str, data: RemoteFunctionData) -> str | None:
+        for feature in (FEATURE_FX_FUNCTION_POLICY_V1, FEATURE_OBSERVE_V1):
+            if feature not in self._engine_features:
+                return feature
+        if self._needs_v2(function_id, data) and FEATURE_OBSERVE_V2 not in self._engine_features:
+            return FEATURE_OBSERVE_V2
+        return None
 
     def _sync_registration(self, function_id: str, data_of: RemoteFunctionData | None = None) -> None:
         """SDK loop: sends a function's ``registerfunction`` on the current
@@ -1627,23 +1686,36 @@ class III:
         if data.needs_fx_function_policy:
             if not self._registered_on_connection:
                 return  # a feature from the previous socket is not sufficient
-            if FEATURE_FX_FUNCTION_POLICY_V1 not in self._engine_features:
-                if state.released_epoch != epoch:
-                    log.error(
-                        "Function %r needs %s (UNSUPPORTED): it stays unregistered. Upgrade the engine.",
-                        function_id, FEATURE_FX_FUNCTION_POLICY_V1,
-                    )
-                    state.on_registration_rejected(epoch)
+            if state.released_epoch == epoch:
+                return  # A refused publication is not retried on this connection.
+            missing = self._missing_policy_feature(function_id, data)
+            if missing is not None:
+                if state.sent_epoch == epoch:
+                    self._send_frame(self._prepare_json(UnregisterFunctionMessage(id=function_id)))
+                state.on_registration_rejected(epoch)
+                self._policy_changed.set()
+                log.error(
+                    "Function %r needs %s (UNSUPPORTED): it stays unregistered. Upgrade the engine.",
+                    function_id, missing,
+                )
                 return
         if not self._needs_v2(function_id, data) or (
             self._registered_on_connection and FEATURE_OBSERVE_V2 in self._engine_features
         ):
             if state.sent_epoch != epoch:
-                send = self._send_frame(self._prepare_json(data.message))
-                if send is not None:
-                    state.sent_epoch = epoch
-                    if data.needs_fx_function_policy:
-                        state.policy_registration_send = send
+                pending = self._registration_replies.get(function_id)
+                if (data.needs_fx_function_policy and function_id in self._registration_replies) or (
+                    pending is not None and pending.needs_fx_function_policy
+                ):
+                    return  # A silent refusal (or an HTTP write) cannot shift reply attribution.
+
+                def failed(_error: BaseException) -> None:
+                    if self._connection_epoch == epoch and data.needs_fx_function_policy:
+                        state.policy_rejection = (epoch, "NOT_CONNECTED")
+                        self._policy_changed.set()
+
+                if self._send_frame(self._prepare_json(data.message), on_failure=failed) is not None:
+                    self._note_registration_write(data)
             return
         if not self._registered_on_connection:
             return  # held until this connection's WorkerRegistered
@@ -3284,6 +3356,14 @@ class III:
             raise InvocationError(code="FX_CONTEXT_UNAVAILABLE", message="Restricted invocation context is unavailable")
         return scope.reference
 
+    def _owned_policy(self, function_id: str, namespace: str | None) -> RemoteFunctionData | None:
+        data = self._functions.get(function_id)
+        if data is None or not data.needs_fx_function_policy:
+            return None
+        if namespace is not None and namespace != self._destination_worker_namespace():
+            return None
+        return data
+
     def _prepare_call(self, request: "dict[str, Any] | CallRequest", sync: bool = False) -> _Request:
         """Normalizes a call request and picks the path (local or routed). ``sync``:
         the caller blocks its thread (``call()``) while the call runs."""
@@ -3354,12 +3434,16 @@ class III:
             metadata=req.get("metadata"),
             namespace=namespace,
             timeout_ms=timeout_ms,
+            policy=self._owned_policy(function_id, namespace),
             streams=scan.streams,
         )
         # Local dispatch: a function this worker hosts, confirmed by the engine
         # for in-process calls, in the namespace it registered in. `enqueue`
         # expects a queue receipt and an inherited FX scope needs the engine's policy check.
-        if fx_reference is None and dispatch != "remote" and not isinstance(action, CallActionEnqueue):
+        if (
+            call.policy is None and fx_reference is None and dispatch != "remote"
+            and not isinstance(action, CallActionEnqueue)
+        ):
             fn = self._functions.get(function_id)
             state = fn.observe if fn is not None else None
             if (
@@ -3388,12 +3472,36 @@ class III:
         invocation_id = str(uuid.uuid4())
         plan: _streams.Outbound | None = None
         payload = call.payload
+        sent = False
+
+        def start_streams() -> None:
+            nonlocal sent
+            sent = True
+            assert plan is not None
+            plan.start()
+
         if call.streams:
             # A pipe that cannot be made fails the call before it is sent.
             plan = _streams.plan_outbound(payload)
-            await plan.create_pipes(self._create_pipe, self._stream_binding)
+            pipes = plan.create_pipes(self._create_pipe, self._stream_binding)
+            if call.policy is None:
+                await pipes
+            else:
+                try:
+                    await asyncio.wait_for(pipes, max(0.0, deadline - self._loop.time()))
+                except asyncio.TimeoutError:
+                    plan.restore()  # The pipe coroutine may not have started.
+                    raise InvocationError(
+                        code="TIMEOUT", message=f"invocation timed out after {call.timeout_ms}ms",
+                        function_id=call.function_id, invocation_id=invocation_id,
+                    ) from None
             payload = plan.value
         try:
+            if (
+                call.streams and activation is None
+                and self._owned_policy(call.function_id, call.namespace) is not call.policy
+            ):
+                raise self._changed_policy_registration(call.function_id)
             result = await self._invoke_remote(
                 call.function_id,
                 payload,
@@ -3402,12 +3510,14 @@ class III:
                 call.namespace,
                 call.timeout_ms,
                 activation=activation,
-                on_sent=plan.start if plan is not None else None,
+                on_sent=start_streams if plan is not None else None,
                 invocation_id=invocation_id,
+                policy=call.policy,
+                deadline=deadline if call.policy is not None else None,
             )
         except BaseException as error:
             if plan is not None:
-                await plan.cancel(_streams._reason(error))
+                await plan.cancel(_streams._reason(error), release_forwarded=call.policy is not None and not sent)
                 failed = plan.sink_failure()
                 if failed is not None and not isinstance(error, asyncio.CancelledError):
                     # The caller's own sink failed: the function's writes failed after it.
@@ -3439,37 +3549,48 @@ class III:
             return result
         return self._materialize(result)
 
-    async def _policy_invocation_socket(self, function_id: str) -> ClientConnection | None:
-        """Wait for a self-call's registration to be written on the socket that will carry it."""
-        while True:
-            data = self._functions.get(function_id)
-            if data is None or not data.needs_fx_function_policy:
-                return None
-            if self._fatal_error is not None:
-                raise self._fatal_error
-            if not self._running or self._connection_state == "failed":
-                raise InvocationError(code="NOT_CONNECTED", message="Worker is not connected", function_id=function_id)
-            ws = self._ws
-            if ws is None or ws.state.name != "OPEN" or not self._registered_on_connection:
-                self._policy_negotiated.clear()
-                await self._policy_negotiated.wait()
-                continue
-            if FEATURE_FX_FUNCTION_POLICY_V1 not in self._engine_features or (
-                self._needs_v2(function_id, data) and FEATURE_OBSERVE_V2 not in self._engine_features
-            ):
-                raise InvocationError(
-                    code="UNSUPPORTED", message="Engine does not support this function's registration",
-                    function_id=function_id,
-                )
-            self._sync_registration(function_id, data)
-            state = cast(FunctionObservers, data.observe)
-            if self._functions.get(function_id) is not data or ws.state.name != "OPEN":
-                continue
-            send = state.policy_registration_send
-            assert send is not None
-            await asyncio.shield(send)
-            if self._ws is ws and ws.state.name == "OPEN" and self._functions.get(function_id) is data:
-                return ws
+    @staticmethod
+    def _changed_policy_registration(function_id: str) -> InvocationError:
+        return InvocationError(
+            code="function_not_found", message="The owned policy-bearing registration changed", function_id=function_id,
+        )
+
+    def _policy_registration_ready(
+        self, function_id: str, data: RemoteFunctionData, namespace: str | None
+    ) -> bool:
+        if self._functions.get(function_id) is not data:
+            raise self._changed_policy_registration(function_id)
+        if self._fatal_error is not None:
+            raise self._fatal_error
+        if not self._running or self._connection_state == "failed":
+            raise InvocationError(code="NOT_CONNECTED", message="Worker is not connected", function_id=function_id)
+        if not self._is_open() or not self._registered_on_connection:
+            return False
+        if namespace is not None and namespace != self._socket_namespace:
+            raise self._changed_policy_registration(function_id)
+        missing = self._missing_policy_feature(function_id, data)
+        if missing is not None:
+            raise InvocationError(
+                code="UNSUPPORTED", message=f"Engine does not support {missing}", function_id=function_id,
+            )
+        state = cast(FunctionObservers, data.observe)
+        epoch = self._connection_epoch
+        rejection = state.policy_rejection
+        if rejection is not None and rejection[0] == epoch:
+            raise InvocationError(
+                code=rejection[1], message="The owned policy-bearing registration failed", function_id=function_id,
+            )
+        return state.sent_epoch == epoch and state.policy_ack_epoch == epoch and state.released_epoch != epoch
+
+    async def _policy_invocation_socket(
+        self, function_id: str, data: RemoteFunctionData, namespace: str | None
+    ) -> ClientConnection:
+        """Wait for this registration's ack on the socket that will carry the call."""
+        while not self._policy_registration_ready(function_id, data, namespace):
+            self._policy_changed.clear()
+            await self._policy_changed.wait()
+        assert self._ws is not None
+        return self._ws
 
     async def _invoke_remote(
         self,
@@ -3482,6 +3603,8 @@ class III:
         activation: dict[str, Any] | None = None,
         on_sent: Callable[[], None] | None = None,
         invocation_id: str | None = None,
+        policy: RemoteFunctionData | None = None,
+        deadline: float | None = None,
     ) -> Any:
         """The routed path (SDK loop): an ``InvokeFunction`` through the engine.
         ``on_sent`` runs once the message went out; ``invocation_id`` is the id to
@@ -3489,15 +3612,18 @@ class III:
         if self._fatal_error is not None:
             raise self._fatal_error
         timeout_ms = timeout_ms or self._options.invocation_timeout_ms
-        deadline = self._loop.time() + timeout_ms / 1000.0
+        expires_at = deadline if deadline is not None else self._loop.time() + timeout_ms / 1000.0
+
+        def remaining_timeout() -> float:
+            return max(0.0, expires_at - self._loop.time())
+
         fx_reference = self._fx_reference()
         ws = None
-        owned = self._functions.get(function_id) if activation is None else None
-        if owned is not None and owned.needs_fx_function_policy and (
-            namespace is None or namespace == self._destination_worker_namespace()
-        ):
+        if policy is not None:
             try:
-                ws = await asyncio.wait_for(self._policy_invocation_socket(function_id), timeout_ms / 1000.0)
+                ws = await asyncio.wait_for(
+                    self._policy_invocation_socket(function_id, policy, namespace), timeout=remaining_timeout(),
+                )
             except asyncio.TimeoutError:
                 raise InvocationError(
                     code="TIMEOUT", message=f"invocation timed out after {timeout_ms}ms",
@@ -3506,11 +3632,17 @@ class III:
             fx_reference = self._fx_reference()
 
         async def send_invocation(message: InvokeFunctionMessage) -> None:
-            if ws is None:
+            if policy is None:
                 await self._send(message)
-            else:
-                # Never queue behind a different socket if this one closed after the wait.
-                await self._send_json(ws, self._prepare_json(message))
+                return
+            assert ws is not None
+            frame = self._prepare_json(message)
+            # Serialization and scheduling can run other code. Recheck at the
+            # write, and never queue a policy call on a different connection.
+            if not self._policy_registration_ready(function_id, policy, namespace) or self._ws is not ws:
+                raise InvocationError(code="NOT_CONNECTED", message="Registration socket changed", function_id=function_id)
+            self._fx_reference()
+            await self._send_json(ws, frame)
 
         caller, observe_depth = self._outgoing_observe_fields()
         observe_fields: dict[str, Any] = {
@@ -3520,20 +3652,29 @@ class III:
             "activation": ActivationWire.model_validate(activation) if activation is not None else None,
         }
 
-        # Void: fire-and-forget, no response expected
+        # Ordinary void remains fire-and-forget. A policy void must write on
+        # the confirmed socket within the same deadline as the ack wait.
         if isinstance(action, CallActionVoid):
-            await send_invocation(
-                InvokeFunctionMessage(
-                    function_id=function_id,
-                    data=payload,
-                    metadata=metadata,
-                    traceparent=self._inject_traceparent(),
-                    baggage=self._inject_baggage(),
-                    action=action,
-                    namespace=namespace,
-                    **observe_fields,
-                )
+            message = InvokeFunctionMessage(
+                function_id=function_id,
+                data=payload,
+                metadata=metadata,
+                traceparent=self._inject_traceparent(),
+                baggage=self._inject_baggage(),
+                action=action,
+                namespace=namespace,
+                **observe_fields,
             )
+            if policy is None:
+                await send_invocation(message)
+            else:
+                try:
+                    await asyncio.wait_for(send_invocation(message), timeout=remaining_timeout())
+                except asyncio.TimeoutError:
+                    raise InvocationError(
+                        code="TIMEOUT", message=f"invocation timed out after {timeout_ms}ms",
+                        function_id=function_id, invocation_id=invocation_id,
+                    ) from None
             if on_sent is not None:
                 on_sent()
             return None
@@ -3551,37 +3692,41 @@ class III:
                 action if isinstance(action, CallActionEnqueue) else None
             )
 
-            await send_invocation(
-                InvokeFunctionMessage(
-                    function_id=function_id,
-                    data=payload,
-                    metadata=metadata,
-                    invocation_id=invocation_id,
-                    traceparent=self._inject_traceparent(),
-                    baggage=self._inject_baggage(),
-                    action=enqueue_action,
-                    namespace=namespace,
-                    **observe_fields,
-                )
+            message = InvokeFunctionMessage(
+                function_id=function_id,
+                data=payload,
+                metadata=metadata,
+                invocation_id=invocation_id,
+                traceparent=self._inject_traceparent(),
+                baggage=self._inject_baggage(),
+                action=enqueue_action,
+                namespace=namespace,
+                **observe_fields,
             )
+            # A backpressured write spends the same budget as the result wait.
+            await asyncio.wait_for(send_invocation(message), timeout=remaining_timeout())
             if on_sent is not None:
                 on_sent()
 
-            try:
-                return await asyncio.wait_for(future, timeout=max(0.0, deadline - self._loop.time()))
-            except asyncio.TimeoutError:
-                raise InvocationError(
-                    code="TIMEOUT",
-                    message=f"invocation timed out after {timeout_ms}ms",
-                    function_id=function_id,
-                    invocation_id=invocation_id,
-                )
+            return await asyncio.wait_for(future, timeout=remaining_timeout())
+        except asyncio.TimeoutError:
+            raise InvocationError(
+                code="TIMEOUT",
+                message=f"invocation timed out after {timeout_ms}ms",
+                function_id=function_id,
+                invocation_id=invocation_id,
+            ) from None
         finally:
             # Drop the entry on every exit once it is registered: a failed or
             # cancelled send, a timeout, or the caller's await being cancelled
             # (e.g. an outer asyncio.wait_for shorter than this timeout), so a
             # late result finds nothing left to settle.
             self._pending.pop(invocation_id, None)
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                # A reply or disconnect may have settled it while the write was blocked.
+                future.exception()
 
     # the local path
 

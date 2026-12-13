@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -12,13 +15,16 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 import iii._fn as fn_module
 import iii.invocation_context as invocation_context
-from iii import FxInlineBound, InvocationError, PayloadFunctionRef, fn
+from iii import FxInlineBound, InvocationError, OutputStream, PayloadFunctionRef, fn
+from iii._channels import ChannelReader, ChannelWriter
 from iii._interface import INTERFACE_ENV
 from iii.function_ref import FunctionRef
 from iii.iii import III
-from iii.iii_types import RegisterFunctionMessage
+from iii.iii_types import HttpInvocationConfig, RegisterFunctionMessage, StreamChannelRef
 
 POLICY = "fx.function-policy.v1"
+OBSERVE = "observe.v1"
+POLICY_FEATURES = [OBSERVE, POLICY]
 CONTEXT = "fx.context.v1"
 SCALAR = {"type": "string", "x-iii-function-ref": True}
 
@@ -112,7 +118,7 @@ def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
         engine.deliver({"type": "workerregistered", "worker_id": "test", "features": features})
         settle(client, engine)
 
-    ack([CONTEXT, POLICY])
+    ack([CONTEXT, *POLICY_FEATURES])
     first = registrations(engine)
     assert first["orders::bounded"]["bound"] == {
         "grade": "confirmed", "effects": {"read": ["orders"]}, "unknown": [],
@@ -135,7 +141,7 @@ def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
     settle(client, engine)
     assert "orders::named" not in registrations(engine)
 
-    engine.features = [POLICY, CONTEXT]
+    engine.features = [CONTEXT, *POLICY_FEATURES]
     engine.drop()
     wait_until(lambda: len(engine.sockets) == 3 and client._registered_on_connection)
     settle(client, engine)
@@ -227,7 +233,29 @@ def test_owned_policy_call_waits_for_registration_on_each_socket(
         assert exc.value.code == "TIMEOUT"
         settle(client, engine)
         assert target not in registrations(engine) and not call.done()
-        engine.deliver({"type": "workerregistered", "worker_id": "test", "features": [POLICY]})
+        engine.deliver({"type": "workerregistered", "worker_id": "test", "features": POLICY_FEATURES})
+        settle(client, engine)
+        assert target in registrations(engine) and not call.done()
+        if value == 2:
+            # Simulate the previous receive loop yielding a buffered frame after
+            # this connection already owns the SDK (the old wire is closed).
+            async def deliver_from_old_socket() -> None:
+                current = client._ws
+
+                class OldSocket:
+                    async def __aiter__(self):
+                        client._ws = current
+                        yield json.dumps(function_registered(target, namespace="scoped"))
+
+                client._ws = OldSocket()
+                await client._receive_loop()
+
+            client._run_on_loop(deliver_from_old_socket())
+        engine.deliver(function_registered(target, namespace="elsewhere"))
+        settle(client, engine)
+        assert not call.done()
+        assert not any(frame.get("namespace") == "scoped" for frame in calls_to(engine, target, -1))
+        engine.deliver(function_registered(target, namespace="scoped"))
         assert call.result(5) == value
         frames = [(f["type"], f.get("id"), f.get("data")) for f in engine.frames(-1)
                   if f.get("id") == target or (f.get("function_id") == target and f.get("namespace") == "scoped")]
@@ -248,14 +276,21 @@ def test_engine_policy_refusal_does_not_disconnect_worker(
     engine_factory: Callable[..., FakeEngine], connect: Callable[..., III],
     caplog: pytest.LogCaptureFixture, options: dict[str, Any],
 ) -> None:
-    engine = engine_factory([POLICY])
+    engine = engine_factory(POLICY_FEATURES)
     client = connect(engine)
-    engine.on_frame = lambda frame: (
-        [rejected("orders::invalid", code="INVALID_FUNCTION_POLICY")]
-        if frame.get("id") == "orders::invalid" else []
-    )
-    client.register_function("orders::invalid", lambda value: value, **options)
+    target = "orders::invalid"
+    client.register_function(target, lambda value: value, **options)
+    call = start_call(client, target)
     settle(client, engine)
+    assert not call.done()
+    engine.deliver(rejected(target, code="INVALID_FUNCTION_POLICY"))
+    with pytest.raises(InvocationError) as exc:
+        call.result(5)
+    assert exc.value.code == "INVALID_FUNCTION_POLICY"
+    engine.deliver(function_registered(target))
+    settle(client, engine)
+    assert not calls_to(engine, target)
+    assert client._pending == {}
     assert "INVALID_FUNCTION_POLICY" in caplog.text
     assert client._functions["orders::invalid"].observe.released_epoch == client._connection_epoch
     ordinary = client.register_function("orders::plain", lambda value: value)
@@ -264,3 +299,168 @@ def test_engine_policy_refusal_does_not_disconnect_worker(
     engine.deliver(invoke(ordinary.id, "still serving", "plain"))
     [reply] = engine.wait_for(lambda: answers(engine, "plain"))
     assert reply["result"] == "still serving"
+
+
+def calls_to(engine: FakeEngine, target: str, connection: int | None = None) -> list[dict[str, Any]]:
+    return [frame for frame in engine.frames_of("invokefunction", connection) if frame.get("function_id") == target]
+
+
+def start_call(client: III, target: str, **request: Any):
+    return asyncio.run_coroutine_threadsafe(
+        client.call_async({"function_id": target, "payload": 1, "timeout_ms": 3000, **request}), client._loop,
+    )
+
+
+def echo(frame: dict[str, Any]) -> list[dict[str, Any]]:
+    if frame.get("type") == "invokefunction" and "invocation_id" in frame:
+        return [{"type": "invocationresult", "invocation_id": frame["invocation_id"], "result": frame["data"]}]
+    return []
+
+
+def test_policy_requires_observe_v1_but_plain_void_does_not(engine_factory, connect) -> None:
+    engine = engine_factory([POLICY])
+    client = connect(engine)
+    client.register_function("orders::plain", lambda value: value)
+    client.register_function("orders::bounded", lambda value: value, bound="read-only")
+    with pytest.raises(InvocationError) as exc:
+        client.call({"function_id": "orders::bounded", "payload": None, "action": {"type": "void"}})
+    assert exc.value.code == "UNSUPPORTED"
+    assert client.call({"function_id": "orders::plain", "payload": None, "action": {"type": "void"}}) is None
+    settle(client, engine)
+    assert set(registrations(engine)) == {"orders::plain"}
+    assert not calls_to(engine, "orders::bounded")
+    [plain] = calls_to(engine, "orders::plain")
+    assert "invocation_id" not in plain
+
+
+def test_withdrawn_ack_cannot_accept_replacement_on_same_socket(engine_factory, connect) -> None:
+    engine = engine_factory(POLICY_FEATURES)
+    engine.on_frame = echo
+    client = connect(engine)
+    target = "orders::swap"
+    first = client.register_function(target, lambda value: value, bound="old")
+    old_call = start_call(client, target)
+    settle(client, engine)
+    assert not old_call.done()
+    first.unregister()
+    client.register_function(target, lambda value: value, bound="new")
+    new_call = start_call(client, target, action={"type": "void"})
+    with pytest.raises(InvocationError) as exc:
+        old_call.result(5)
+    assert exc.value.code == "function_not_found"
+    settle(client, engine)
+    assert registrations(engine)[target]["bound"] == "old"
+    engine.deliver(function_registered(target))
+    settle(client, engine)
+    assert registrations(engine)[target]["bound"] == "new"
+    assert not calls_to(engine, target) and not new_call.done()
+    engine.deliver(function_registered(target))
+    assert new_call.result(5) is None
+    settle(client, engine)
+    [frame] = calls_to(engine, target)
+    assert frame["action"] == {"type": "void"} and "invocation_id" not in frame
+
+
+@pytest.mark.parametrize("ambiguous", ["overlap", "external-http"])
+def test_ambiguous_registration_does_not_release_policy_or_block_unrelated_calls(engine_factory, connect, ambiguous):
+    engine = engine_factory(POLICY_FEATURES)
+    engine.on_frame = echo
+    client = connect(engine)
+    target = "orders::ambiguous"
+    if ambiguous == "external-http":
+        with pytest.warns(FutureWarning):
+            ref = client.register_function(target, HttpInvocationConfig(url="https://example.invalid/external"))
+    else:
+        ref = client.register_function(target, lambda value: value)
+    settle(client, engine)
+    ref.unregister()
+    if ambiguous == "overlap":
+        ref = client.register_function(target, lambda value: value)
+        settle(client, engine)
+        ref.unregister()
+    client.register_function(target, lambda value: value, bound="read-only")
+    engine.deliver(function_registered(target))
+    settle(client, engine)
+    assert "bound" not in registrations(engine)[target]
+    with pytest.raises(InvocationError) as exc:
+        client.call({"function_id": target, "payload": 3, "timeout_ms": 30})
+    assert exc.value.code == "TIMEOUT"
+    assert client.call({"function_id": "orders::remote", "payload": 4}) == 4
+    assert not calls_to(engine, target)
+
+
+def test_replacement_during_pipe_allocation_cancels_original_call(engine_factory, connect, monkeypatch) -> None:
+    engine = engine_factory(POLICY_FEATURES)
+    engine.on_frame = echo
+    client = connect(engine)
+    target = "orders::streams"
+    old = client.register_function(target, lambda value: value, bound="old")
+    settle(client, engine)
+    engine.deliver(function_registered(target))
+    settle(client, engine)
+    creating = threading.Event()
+    resume = asyncio.Event()
+    released = threading.Event()
+
+    async def create_pipe():
+        creating.set()
+        await resume.wait()
+        return (
+            StreamChannelRef(channel_id="mock", access_key="writer", direction="write"),
+            StreamChannelRef(channel_id="mock", access_key="reader", direction="read"),
+        )
+
+    async def close(_reader, *, open_first: bool = False):
+        assert open_first
+        released.set()
+
+    monkeypatch.setattr(client, "_create_pipe", create_pipe)
+    monkeypatch.setattr(ChannelReader, "close", close)
+    sink = OutputStream.to(io.BytesIO())
+    call = start_call(client, target, payload=sink)
+    assert creating.wait(5)
+    old.unregister()
+    client.register_function(target, lambda value: value, bound="new")
+    settle(client, engine)
+    engine.deliver(function_registered(target))
+    settle(client, engine)
+    client._loop.call_soon_threadsafe(resume.set)
+    with pytest.raises(InvocationError) as exc:
+        call.result(5)
+    assert exc.value.code == "function_not_found"
+    assert released.wait(5) and sink._aborted is not None
+    assert not calls_to(engine, target)
+    assert client._pending == {}
+
+
+def test_policy_deadline_cleans_up_partial_pipe_allocation(engine_factory, connect, monkeypatch) -> None:
+    engine = engine_factory(POLICY_FEATURES)
+    client = connect(engine)
+    target = "orders::pipe-timeout"
+    client.register_function(target, lambda value: value, bound="read-only")
+    released = threading.Event()
+    requests = 0
+
+    async def create_pipe():
+        nonlocal requests
+        requests += 1
+        if requests == 2:
+            await asyncio.Future()
+        return (
+            StreamChannelRef(channel_id="partial", access_key="writer", direction="write"),
+            StreamChannelRef(channel_id="partial", access_key="reader", direction="read"),
+        )
+
+    async def abort(_writer, _reason: str):
+        released.set()
+
+    monkeypatch.setattr(client, "_create_pipe", create_pipe)
+    monkeypatch.setattr(ChannelWriter, "abort", abort)
+    sinks = [OutputStream.to(io.BytesIO()), OutputStream.to(io.BytesIO())]
+    with pytest.raises(InvocationError) as exc:
+        client.call({"function_id": target, "payload": sinks, "timeout_ms": 100})
+    assert exc.value.code == "TIMEOUT"
+    assert released.wait(5)
+    assert not any(sink._transferred for sink in sinks)
+    assert not calls_to(engine, target)
+    assert client._pending == {}

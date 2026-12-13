@@ -602,6 +602,22 @@ fn restricted_middleware_refusal() -> ErrorBody {
     )
 }
 
+fn middleware_input(
+    namespace: &str,
+    function_id: &str,
+    payload: &Value,
+    action: Option<&crate::protocol::CallAction>,
+    session: &Session,
+) -> Value {
+    serde_json::json!({
+        "function_id": function_id,
+        "payload": payload,
+        "action": action,
+        "context": session.context,
+        "namespace": namespace,
+    })
+}
+
 fn stamp_invocation_input(data: &mut Value, worker: Uuid) {
     if let Some(obj) = data.as_object_mut() {
         obj.insert(
@@ -2506,13 +2522,8 @@ impl Engine {
                         // it that namespace, so a namespaced invoke reaches the
                         // matching middleware and can re-target the same namespace.
                         let ns = effective_namespace(namespace).to_string();
-                        let middleware_input = serde_json::json!({
-                            "function_id": function_id,
-                            "payload": data,
-                            "action": action,
-                            "context": session.context,
-                            "namespace": ns,
-                        });
+                        let middleware_input =
+                            middleware_input(&ns, function_id, data, action.as_ref(), session);
                         let engine = self.clone();
                         let w = worker.clone();
                         let middleware_id = middleware_id.to_owned();

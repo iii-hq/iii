@@ -46,7 +46,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     hash::{BuildHasher, RandomState},
     sync::{
         Arc, OnceLock,
@@ -73,7 +73,7 @@ use super::{
     owner::{ActiveSet, Needs},
 };
 use crate::{
-    fx::context::FxPath,
+    fx::{context::FxPath, function_policy::ReferencePlan},
     invocation::{
         DeliveryRefusal, Dispatch, ObserverDelivery, RoutedInvocationId,
         encoded::{EncodedJson, ObjectWriter},
@@ -1319,6 +1319,11 @@ impl ObserverRegistry {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn queued_bytes_for_test(&self) -> usize {
+        self.queue_budget.bytes.load(Ordering::Acquire)
+    }
+
     /// How many times the routed hook copied an invocation's input. Zero as
     /// long as nothing that needs the input is observed.
     pub fn payload_copies(&self) -> u64 {
@@ -1786,9 +1791,9 @@ impl ObserverRegistry {
                 return false;
             };
             if let Err(error) =
-                self.check_fx_activation(deps, observer, &completed.source, &handler, &mut || {
+                self.check_fx_activation(deps, observer, &completed.source, &handler, &mut |plan| {
                     let id = fx_activation_id.get_or_insert_with(|| super::new_uuid().to_string());
-                    project_fx(observer, completed, id, encoded.is_some())
+                    project_fx(observer, completed, id, encoded.is_some(), plan)
                 })
             {
                 tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
@@ -1899,12 +1904,13 @@ impl ObserverRegistry {
             observer,
             &pending.event.source,
             &handler,
-            &mut || {
+            &mut |plan| {
                 project_fx(
                     observer,
                     &pending.event,
                     &activation_id,
                     encoded_handler.is_some(),
+                    plan,
                 )
             },
         ) {
@@ -2537,7 +2543,7 @@ impl ObserverRegistry {
         observer: &Arc<Observer>,
         call: ObserverCall,
         depth: u32,
-        checked: Option<CheckedObserverRoute>,
+        (handler, fx_path): CheckedObserverRoute,
     ) -> Result<Option<Value>, ErrorBody> {
         let Some(deps) = self.deps.get() else {
             return Err(ErrorBody::new(
@@ -2552,19 +2558,6 @@ impl ObserverRegistry {
             ));
         };
         let (target_namespace, target_function) = &*observer.target;
-        let (handler, fx_path) = match checked {
-            Some((handler, path)) => (handler, path),
-            None => match deps
-                .functions
-                .get_handler(target_namespace, target_function)
-            {
-                Some(handler) => (handler, None),
-                None => {
-                    count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
-                    return Err(super::fx::target_not_found(&observer.target));
-                }
-            },
-        };
         if let Some(metrics) = super::metrics() {
             metrics.observer_activations_total.add(
                 1,
@@ -2980,29 +2973,52 @@ fn build_payload(
         Deliver::Output => return part(Part::Output).unwrap_or(Value::Null),
         Deliver::Payload => {}
     }
+    build_envelope(
+        observer,
+        completed,
+        activation_id,
+        |_| true,
+        |_, which| part(which),
+    )
+}
+
+fn build_envelope(
+    observer: &Observer,
+    completed: &Completed,
+    activation_id: &str,
+    include: impl Fn(&str) -> bool,
+    mut part: impl FnMut(&str, Part) -> Option<Value>,
+) -> Value {
     let capture = observer.capture;
     let mut envelope = Map::new();
-    envelope.insert("observer_id".into(), observer.id.clone().into());
-    envelope.insert("activation_id".into(), activation_id.into());
-    envelope.insert("function_id".into(), completed.function.1.clone().into());
-    envelope.insert("namespace".into(), completed.function.0.clone().into());
-    envelope.insert(
-        "invocation_id".into(),
-        completed.invocation_id.to_string().into(),
-    );
-    envelope.insert(
-        "status".into(),
+    let mut field = |key: &str, value: &dyn Fn() -> Value| {
+        if include(key) {
+            envelope.insert(key.into(), value());
+        }
+    };
+    field("observer_id", &|| observer.id.clone().into());
+    field("activation_id", &|| activation_id.into());
+    field("function_id", &|| completed.function.1.clone().into());
+    field("namespace", &|| completed.function.0.clone().into());
+    field("invocation_id", &|| {
+        completed.invocation_id.to_string().into()
+    });
+    field("status", &|| {
         if completed.success {
             "success"
         } else {
             "error"
         }
-        .into(),
-    );
+        .into()
+    });
+    field("started_at_ms", &|| completed.started_at_ms.into());
+    field("duration_ms", &|| {
+        serde_json::Number::from_f64(completed.duration_ms)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    });
     // `output` applies to a success and `error` to a failure, whatever a report
     // carries: a payload never has both. A field with no value is left out.
-    // Each part is read only when captured: a payload held as text is decoded
-    // then.
     for (wanted, key, which) in [
         (capture.input, "input", Part::Input),
         (capture.output && completed.success, "output", Part::Output),
@@ -3010,49 +3026,60 @@ fn build_payload(
         (capture.caller, "caller", Part::Caller),
         (capture.metadata, "metadata", Part::Metadata),
     ] {
-        if wanted && let Some(value) = part(which) {
+        if wanted
+            && include(key)
+            && let Some(value) = part(key, which)
+        {
             envelope.insert(key.into(), value);
         }
     }
-    envelope.insert("started_at_ms".into(), completed.started_at_ms.into());
-    envelope.insert(
-        "duration_ms".into(),
-        serde_json::Number::from_f64(completed.duration_ms)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-    );
     Value::Object(envelope)
 }
 
-/// The reference plan only traverses object members and reads strings. For
-/// encoded delivery, project those shapes without interpreting any numbers
-/// (or traversing arrays, which cannot contain a marked path). This never
-/// changes the bytes sent to a remote target or populates an event cache.
-fn project_fx(observer: &Observer, event: &Completed, id: &str, encoded: bool) -> Value {
+/// Project only the plan's marked paths. Encoded delivery does not interpret
+/// unrelated values, change the bytes sent to the target, or cache a decoded event.
+fn project_fx(
+    observer: &Observer,
+    event: &Completed,
+    id: &str,
+    encoded: bool,
+    plan: &ReferencePlan,
+) -> Value {
     let mut budget = ProjectionBudget {
         scan: EVALUATOR_BYTES,
         shape: 8 * 1024 * 1024,
     };
     let mut failed = false;
-    let payload = build_payload(observer, event, id, |part| {
+    let mut part = |which, plan: &ReferencePlan, depth| {
         if failed {
             return None;
         }
-        let value = match event.payload_part(part) {
-            Some(Payload::Text(raw)) if encoded => budget.raw_shape(&raw.text, 0),
-            Some(Payload::Text(raw)) => budget
-                .scan(&raw.text)
-                .and_then(|()| serde_json::from_str(&raw.text).map_err(|_| ())),
-            _ => match event.part_value(part) {
-                Some(value) => budget.value_shape(&value, 0),
+        let value = match event.payload_part(which) {
+            Some(Payload::Text(raw)) if encoded => budget.raw_shape(&raw.text, plan, depth),
+            Some(Payload::Text(raw)) => budget.scan(&raw.text).and_then(|()| {
+                let value = serde_json::from_str(&raw.text).map_err(|_| ())?;
+                budget.value_shape(&value, plan, depth)
+            }),
+            _ => match event.part_value(which) {
+                Some(value) => budget.value_shape(&value, plan, depth),
                 None => return None,
             },
         };
         failed = value.is_err();
         value.ok()
-    });
-    // Any reference plan requires a string or object at the root. Return a
-    // rejecting root on failure, never an absent (possibly optional) member.
+    };
+    let payload = match observer.deliver {
+        Deliver::Input => part(Part::Input, plan, 0).unwrap_or(Value::Null),
+        Deliver::Output => part(Part::Output, plan, 0).unwrap_or(Value::Null),
+        Deliver::Payload => build_envelope(
+            observer,
+            event,
+            id,
+            |key| plan.property(key).is_some(),
+            |key, which| part(which, plan.property(key)?.1, 1),
+        ),
+    };
+    // A projection failure is a rejecting root, not an absent optional member.
     if failed { Value::Null } else { payload }
 }
 
@@ -3067,18 +3094,25 @@ fn debit(remaining: &mut usize, cost: usize) -> Result<(), ()> {
 }
 
 impl ProjectionBudget {
-    fn value_shape(&mut self, value: &Value, depth: usize) -> Result<Value, ()> {
+    fn value_shape(
+        &mut self,
+        value: &Value,
+        plan: &ReferencePlan,
+        depth: usize,
+    ) -> Result<Value, ()> {
         self.node(depth)?;
-        match value {
-            Value::String(string) => {
+        match (plan, value) {
+            (ReferencePlan::Reference, Value::String(string)) => {
                 debit(&mut self.shape, string.len())?;
                 Ok(Value::String(string.clone()))
             }
-            Value::Object(fields) => {
+            (ReferencePlan::Object(_), Value::Object(fields)) => {
                 let mut object = Map::new();
-                for (key, value) in fields {
-                    debit(&mut self.shape, key.len())?;
-                    object.insert(key.clone(), self.value_shape(value, depth + 1)?);
+                for (key, child) in plan.properties() {
+                    if let Some(value) = fields.get(key) {
+                        debit(&mut self.shape, key.len())?;
+                        object.insert(key.into(), self.value_shape(value, child, depth + 1)?);
+                    }
                 }
                 Ok(Value::Object(object))
             }
@@ -3086,8 +3120,6 @@ impl ProjectionBudget {
         }
     }
 
-    // A separate recursion limit from serde's raw-value scanner, in the
-    // same range as the compiled reference plan's maximum depth.
     fn node(&mut self, depth: usize) -> Result<(), ()> {
         if depth > 64 {
             return Err(());
@@ -3099,41 +3131,68 @@ impl ProjectionBudget {
         debit(&mut self.scan, text.len())
     }
 
-    fn raw_shape(&mut self, text: &str, depth: usize) -> Result<Value, ()> {
+    fn raw_shape(&mut self, text: &str, plan: &ReferencePlan, depth: usize) -> Result<Value, ()> {
         use serde::Deserializer;
 
         self.node(depth)?;
-        // Charge each scan of a borrowed subtree, including its whitespace.
+        // Bound actual scanning of each selected object, including bytes that
+        // must be skipped. Skipped members do not spend the allocation budget.
         self.scan(text)?;
         let text = text.trim_start_matches([' ', '\r', '\n', '\t']);
-        match text.as_bytes().first() {
-            Some(b'{') => {
+        match (plan, text.as_bytes().first()) {
+            (ReferencePlan::Object(_), Some(b'{')) => {
                 let mut parser = serde_json::Deserializer::from_str(text);
                 let object = (&mut parser)
                     .deserialize_map(ProjectionObject {
                         budget: self,
                         depth,
+                        plan,
                     })
                     .map_err(|_| ())?;
                 parser.end().map_err(|_| ())?;
                 Ok(Value::Object(object))
             }
-            Some(b'"') => {
+            (ReferencePlan::Reference, Some(b'"')) => {
                 debit(&mut self.shape, text.len())?;
                 serde_json::from_str::<String>(text)
                     .map(Value::String)
                     .map_err(|_| ())
             }
-            // RawValue has validated this token. Keep a wrong-typed member
-            // present: a supplied non-string/non-object must still be denied.
+            // RawValue validated the token. Preserve the presence of the
+            // wrong-typed member so even an optional reference is denied.
             _ => Ok(Value::Null),
         }
+    }
+}
+
+struct ProjectionKey<'a>(&'a ReferencePlan);
+
+type MarkedProperty<'a> = Option<(&'a str, &'a ReferencePlan)>;
+
+impl<'a, 'de> serde::de::DeserializeSeed<'de> for ProjectionKey<'a> {
+    type Value = MarkedProperty<'a>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_str(self)
+    }
+}
+
+impl<'a> serde::de::Visitor<'_> for ProjectionKey<'a> {
+    type Value = MarkedProperty<'a>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a member name")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(self.0.property(key))
     }
 }
 
 struct ProjectionObject<'a> {
     budget: &'a mut ProjectionBudget,
     depth: usize,
+    plan: &'a ReferencePlan,
 }
 
 impl<'de> serde::de::Visitor<'de> for ProjectionObject<'_> {
@@ -3146,19 +3205,27 @@ impl<'de> serde::de::Visitor<'de> for ProjectionObject<'_> {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let exhausted =
             |_| serde::de::Error::custom("observer reference projection limit exceeded");
-        let mut object = Map::new();
-        while let Some(key) = map.next_key_seed(Key)? {
-            debit(&mut self.budget.shape, key.len()).map_err(exhausted)?;
-            let value: &RawValue = map.next_value()?;
-            let value = self
-                .budget
-                .raw_shape(value.get(), self.depth + 1)
-                .map_err(exhausted)?;
-            // Match serde_json::Value's last-key-wins semantics, also for
-            // escaped or duplicate keys and for supplied wrong-typed values.
-            object.insert(key.into_owned(), value);
+        let mut selected = BTreeMap::new();
+        while let Some(property) = map.next_key_seed(ProjectionKey(self.plan))? {
+            if let Some((key, plan)) = property {
+                let raw: &RawValue = map.next_value()?;
+                // Project only the last value, including for escaped names.
+                selected.insert(key, (plan, raw));
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
         }
-        Ok(object)
+        selected
+            .into_iter()
+            .map(|(key, (plan, raw))| {
+                debit(&mut self.budget.shape, key.len()).map_err(exhausted)?;
+                let value = self
+                    .budget
+                    .raw_shape(raw.get(), plan, self.depth + 1)
+                    .map_err(exhausted)?;
+                Ok((key.into(), value))
+            })
+            .collect()
     }
 }
 
@@ -5540,11 +5607,85 @@ mod tests {
 
     #[test]
     fn raw_fx_projection_refuses_incomplete_shapes_at_its_limit() {
+        let policy = crate::fx::function_policy::FunctionPolicy::compile(
+            "test::target",
+            None,
+            Some(&json!({"properties": {
+                "optional": {"type":"string", "x-iii-function-ref":true}
+            }})),
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let plan = policy.references.as_ref().unwrap();
+        let input = r#"{"unused":[{"x":"ignored"}],"optional":"test::call"}"#;
+        for (scan, shape) in [(input.len() - 1, 200), (1024, 128)] {
+            let mut budget = super::ProjectionBudget { scan, shape };
+            assert!(budget.raw_shape(input, plan, 0).is_err());
+        }
         let mut budget = super::ProjectionBudget {
             scan: 1024,
-            shape: 128,
+            shape: 200,
         };
-        assert!(budget.raw_shape(r#"{"optional":"test::call"}"#, 0).is_err());
+        assert_eq!(
+            budget.raw_shape(input, plan, 0).unwrap(),
+            json!({"optional":"test::call"})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_observer_call_keeps_the_handler_selected_before_policy_is_enabled() {
+        let engine = Arc::new(Engine::new());
+        source(&engine);
+        let mut original = test_support::capture(&engine, "test::dst");
+        let (worker, _socket) = test_support::worker(&engine);
+        let req = test_support::request("pin", "test::src", "test::dst", None);
+        test_support::observe_request(&engine, &worker, req).await;
+        let observer = engine.observers.get("pin").unwrap();
+        let checked = engine
+            .observers
+            .prepare_fx_observer_call(&observer, worker.id, None, &Value::Null)
+            .unwrap();
+        assert!(checked.1.is_none());
+
+        // Remove the hosted registration before its remote replacement can claim the id.
+        engine.functions.remove(DEFAULT_NAMESPACE, "test::dst");
+        let registration = serde_json::from_value(json!({
+            "type":"registerfunction", "id":"test::dst", "bound":"read-only"
+        }))
+        .unwrap();
+        let (replacement, mut frames) = test_support::worker(&engine);
+        engine
+            .router_msg(&replacement, &registration)
+            .await
+            .unwrap();
+        let current = engine
+            .functions
+            .get_handler(DEFAULT_NAMESPACE, "test::dst")
+            .unwrap();
+        assert!(!Arc::ptr_eq(&checked.0, &current));
+        assert!(engine.function_has_policy(DEFAULT_NAMESPACE, "test::dst"));
+        let call = super::ObserverCall {
+            invocation_id: Some(Uuid::new_v4()),
+            data: json!("pinned"),
+            caller: None,
+            observe_depth: None,
+            activation: crate::protocol::Activation {
+                observer_id: "pin".into(),
+                activation_id: None,
+            },
+            traceparent: None,
+            baggage: None,
+            fire_and_forget: false,
+        };
+        engine
+            .observers
+            .route_observer_call(&worker, &observer, call, 0, checked)
+            .await
+            .unwrap();
+        assert_eq!(test_support::next(&mut original).await, "pinned");
+        assert!(frames.try_recv().is_err());
     }
 
     /// Queue charges do not grow when another activation reads the event.

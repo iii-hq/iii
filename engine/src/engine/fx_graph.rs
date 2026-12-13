@@ -131,7 +131,31 @@ impl FxGraphs {
     /// A reference-only policy needs payload checks on the eventual direct
     /// route, but does not itself start a restricted continuation.
     pub(super) fn may_start_restricted_route(&self, namespace: &str, function_id: &str) -> bool {
-        self.classify_policy(namespace, function_id, |policy| policy.bound.is_some())
+        let Some(functions) = self.functions.upgrade() else {
+            return self.has_policy();
+        };
+        let Some(handler) = functions.get_handler(namespace, function_id) else {
+            return false;
+        };
+        if !self.has_policy() {
+            return false;
+        }
+        let published = self.namespaces.get(namespace).and_then(|state| {
+            state
+                .publications
+                .get(function_id)
+                .filter(|p| p.matches(&handler))
+                .map(|p| {
+                    p.policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.bound.is_some())
+                })
+        });
+        // Read the publication marker without holding a registry or graph guard.
+        // Only the exact handler's immutable flag can prove this is not a bound.
+        published.unwrap_or_else(|| {
+            !functions.publishing_without_fx_policy(namespace, function_id, &handler)
+        })
     }
 
     /// At a route seam, missing evidence for a visible handler is uncertain.
@@ -376,7 +400,7 @@ impl FxGraphs {
 pub(crate) enum RouteInput<'a> {
     Static,
     Payload(&'a Value),
-    Projected(&'a mut dyn FnMut() -> Value),
+    Projected(&'a mut dyn FnMut(&crate::fx::function_policy::ReferencePlan) -> Value),
 }
 
 type CheckedRoute = (Option<FxPath>, Option<(Uuid, InvocationKind)>);
@@ -464,7 +488,7 @@ impl FxGraphs {
             let payload = match input {
                 RouteInput::Static => None,
                 RouteInput::Payload(value) => Some(Cow::Borrowed(value)),
-                RouteInput::Projected(project) => Some(Cow::Owned(project())),
+                RouteInput::Projected(project) => Some(Cow::Owned(project(plan))),
             };
             if let Some(payload) = payload {
                 let unresolved = || {

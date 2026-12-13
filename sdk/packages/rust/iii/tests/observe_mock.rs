@@ -311,16 +311,18 @@ async fn restricted_continuations_are_private_and_socket_bound() {
     let other_mock = MockEngine::start().await;
     let iii = worker(&mock, "owner");
     let other = worker(&other_mock, "other");
-    connected(&mock, &iii, true).await;
-    hello_with(
-        &mock,
-        json!([
-            "observe.v1",
-            "observe.v2",
-            "local-dispatch.v1",
-            "fx.context.v1"
-        ]),
-    );
+    let connect_fx = async || {
+        frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
+        hello_with(
+            &mock,
+            json!(["observe.v2", "local-dispatch.v1", "fx.context.v1"]),
+        );
+        until("the FX hello", || {
+            iii.engine_supports_observe() == Some(true)
+        })
+        .await;
+    };
+    connect_fx().await;
     connected(&other_mock, &other, true).await;
     hosted(&other_mock, &other, "fx::local", echo(), json!([])).await;
     let gate = Arc::new(tokio::sync::Barrier::new(2));
@@ -347,7 +349,7 @@ async fn restricted_continuations_are_private_and_socket_bound() {
                 if input == "stale" {
                     entered.notify_one();
                     resume.notified().await;
-                } else if input != "unrestricted" {
+                } else if input != "unrestricted" && input != "fresh" {
                     gate.wait().await;
                     for target in ["fx::local", "fx::remote"] {
                         let source = iii_sdk::InputStream::from_bytes("still owned");
@@ -413,7 +415,25 @@ async fn restricted_continuations_are_private_and_socket_bound() {
     tokio::time::timeout(WAIT, entered.notified())
         .await
         .unwrap();
-    reconnected(&mock, &iii).await;
+    mock.clear();
+    mock.close_active_connection();
+    until("the disconnect", || iii.engine_supports_observe().is_none()).await;
+    connect_fx().await;
+    frame(&mock, registered("fx::leaf")).await;
+    let mut fresh = stale.clone();
+    let fresh_id = uuid::Uuid::new_v4().to_string();
+    let fresh_fx = uuid::Uuid::new_v4();
+    fresh["invocation_id"] = json!(fresh_id);
+    fresh["fx_context"] = json!(fresh_fx);
+    fresh["data"] = json!("fresh");
+    mock.send_to_client(fresh);
+    let child = frame(&mock, |m| {
+        m["function_id"] == "fx::remote" && m["data"] == "fresh"
+    })
+    .await;
+    assert_eq!(child["fx_context"], json!(fresh_fx));
+    assert!(answer_to(&mock, &fresh_id).await.get("error").is_none());
+
     resume.notify_one();
     let answer = answer_to(&mock, stale["invocation_id"].as_str().unwrap()).await;
     assert!(
@@ -426,7 +446,7 @@ async fn restricted_continuations_are_private_and_socket_bound() {
         !mock
             .received_messages()
             .iter()
-            .any(|m| m["function_id"] == "fx::remote")
+            .any(|m| m["function_id"] == "fx::remote" && m["data"] == "stale")
     );
     iii.shutdown_async().await;
     other.shutdown_async().await;

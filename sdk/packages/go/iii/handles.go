@@ -43,20 +43,12 @@ func (r *FunctionRef) Unregister() error {
 	c.mu.Lock()
 	fn, ok := c.functions[r.ID]
 	current := ok && fn.observe == r.observe
-	msg := &UnregisterFunctionMessage{ID: r.ID}
-	ordered := fn.policy || c.functionChanges[r.ID] != 0
+	var ordinary outboundFrame
 	if current {
 		delete(c.functions, r.ID)
 		c.observeByID.Delete(r.ID)
 		delete(c.unsupportedWarned, r.ID)
-		if fn.policy {
-			c.discardHeldPolicyInvokesLocked(func(call *orderedInvoke) bool { return call.definition == fn.observe }, changedPolicyDefinition(r.ID))
-		}
-		if ordered && c.registeredLocked(c.epoch) && c.missingFunctionFeatureLocked(fn) == "" {
-			if frame, err := prepareJSON(msg); err == nil {
-				c.queueFunctionChangeLocked(r.ID, frame)
-			}
-		}
+		ordinary = c.withdrawFunctionLocked(fn)
 	}
 	c.mu.Unlock()
 	c.observeMu.Unlock()
@@ -64,8 +56,8 @@ func (r *FunctionRef) Unregister() error {
 		return nil
 	}
 	r.observe.dispose()
-	if !ordered {
-		c.sendUnregistration(msg)
+	if ordinary.data != nil {
+		c.sendOrdinaryRegistration(ordinary)
 	}
 	return nil
 }
@@ -100,23 +92,26 @@ func (r *FunctionRef) Observers() []*Observer {
 	return r.observe.observers()
 }
 
-// sendUnregistration hands an unregister frame to the writer when connected and drops
-// it otherwise. Unlike enqueueOutbound it never parks the frame in the offline buffer,
-// which is flushed after the next connection's replay: there, it could remove a
-// registration made again under the same id while disconnected.
-func (c *Client) sendUnregistration(msg any) {
-	frame, err := prepareJSON(msg)
+// withdrawFunctionLocked only withdraws a definition published (or queued) in
+// this epoch. The desired hooks can change before the wire catches up. The caller
+// holds observeMu and mu, and sends any returned ordinary frame outside the locks.
+func (c *Client) withdrawFunctionLocked(fn registeredFunction) outboundFrame {
+	id := fn.message.ID
+	if fn.policy {
+		c.discardHeldPolicyInvokesLocked(func(call *orderedInvoke) bool { return call.definition == fn.observe }, changedPolicyDefinition(id))
+	}
+	p := c.publishedFunctions[id]
+	if c.terminating || c.state != StateConnected || p == nil || p.definition != fn.observe {
+		return outboundFrame{}
+	}
+	frame, err := prepareJSON(&UnregisterFunctionMessage{ID: id})
 	if err != nil {
-		return
+		return outboundFrame{}
 	}
-	c.mu.Lock()
-	connected := c.state == StateConnected
-	c.mu.Unlock()
-	if !connected {
-		return
+	delete(c.publishedFunctions, id)
+	if fn.policy || c.functionOrder[id] != 0 {
+		c.queueFunctionFrameLocked(id, observeFrame{data: frame, publication: p, withdrawal: true})
+		return outboundFrame{}
 	}
-	select {
-	case c.outbound <- frame:
-	case <-c.shutdown:
-	}
+	return outboundFrame{data: frame, epoch: c.epoch}
 }

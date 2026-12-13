@@ -474,11 +474,17 @@ type DeferredPolicyCall = {
   data: string
   bytes: number
   isVoid: boolean
+  onSent?: () => void
 }
 
 class Sdk implements IIIClient {
   private ws?: WebSocket
   private functions = new Map<string, RemoteFunctionData>()
+  // Replies have no client registration token. Keep withdrawn sends here until
+  // their reply arrives. Null means ordinary writes overlapped, so no policy
+  // publication can be safely correlated for this id until reconnect.
+  private registrationReplies = new Map<string, RemoteFunctionData | null>()
+  private policyRegistrations = new WeakMap<RemoteFunctionData, { epoch: number; rejection?: InvocationError }>()
   private invocations = new Map<string, Invocation & { timeout?: NodeJS.Timeout }>()
   private messagesToSend: Record<string, unknown>[] = []
   private deferredPolicyCalls = new Map<string, DeferredPolicyCall>()
@@ -717,7 +723,7 @@ class Sdk implements IIIClient {
       fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler)
     }
     this.functions.set(functionId, fn)
-    if (this.mayRegister(functionId, fn) && this.sendMessageRaw(frame)) fn.sentEpoch = this.connectionEpoch
+    if (this.mayRegister(functionId, fn)) this.publishRegistration(fn, frame)
     if (
       this.registeredOnConnection &&
       !this.engineFeatures.has(FEATURE_OBSERVE_V1) &&
@@ -751,7 +757,7 @@ class Sdk implements IIIClient {
         // A stale ref (the id was unregistered and registered again) must not
         // touch the registration that replaced it: nothing to do.
         if (this.functions.get(functionId) !== fn) return
-        if (!requiresFunctionPolicy || fn.sentEpoch === this.connectionEpoch) {
+        if (fn.sentEpoch === this.connectionEpoch) {
           this.sendMessage(MessageType.UnregisterFunction, { id: functionId }, true)
         }
         this.functions.delete(functionId)
@@ -858,6 +864,9 @@ class Sdk implements IIIClient {
     if (fn.requiresFunctionPolicy && !this.engineFeatures.has(FEATURE_FX_FUNCTION_POLICY)) {
       return FEATURE_FX_FUNCTION_POLICY
     }
+    if (fn.requiresFunctionPolicy && !this.engineFeatures.has(FEATURE_OBSERVE_V1)) {
+      return FEATURE_OBSERVE_V1
+    }
     if (this.needsObserveV2(functionId, fn) && !this.engineFeatures.has(FEATURE_OBSERVE_V2)) {
       return FEATURE_OBSERVE_V2
     }
@@ -866,6 +875,10 @@ class Sdk implements IIIClient {
   /** Only feature-dependent registrations wait for this socket's WorkerRegistered. */
   private mayRegister(functionId: string, fn: RemoteFunctionData): boolean {
     if (!this.isOpen()) return false
+    const previous = this.registrationReplies.get(functionId)
+    // A silent refusal or an HTTP publication without an ack must not shift a
+    // queue of replies. A policy registration waits for an unambiguous slot.
+    if ((fn.requiresFunctionPolicy && previous !== undefined) || previous?.requiresFunctionPolicy) return false
     if (!fn.requiresFunctionPolicy && !this.needsObserveV2(functionId, fn)) return true
     if (!this.registeredOnConnection) return false
     const missing = this.missingRegistrationFeature(functionId, fn)
@@ -903,10 +916,10 @@ class Sdk implements IIIClient {
     if (sent && missing) {
       this.sendMessage(MessageType.UnregisterFunction, { id: functionId }, true)
       fn.sentEpoch = undefined
+      this.policyRegistrations.delete(fn)
       this.holdUnsupported(functionId, fn, missing)
-    } else if (!sent && !missing) {
+    } else if (!sent && !missing && this.mayRegister(functionId, fn)) {
       this.replayRegistration(fn)
-      if (fn.sentEpoch === this.connectionEpoch) this.flushPolicyCalls()
     }
   }
 
@@ -1330,36 +1343,45 @@ class Sdk implements IIIClient {
       detach(entry.stream)
     }
     for (const entry of forwarded) markTransferred(entry.stream)
-    let pipes: Array<{ writer: StreamChannelRef; reader: StreamChannelRef }>
-    try {
-      pipes = await Promise.all(piped.map(() => this.createPipeRefs()))
-    } catch (error) {
-      // Nothing was sent, and nothing else holds what this call took: its sources are released, its sinks
-      // aborted, and so are the ends it would have forwarded (marked sent above, nobody else ends them).
-      for (const { stream } of piped) {
-        if (stream instanceof OutputStream) void stream.abort(errorText(error))
+    const releaseUnstarted = (reason: string) => {
+      for (const { stream } of forwarded) void releaseUnsent(stream, reason)
+      for (const { stream, end } of piped) {
+        if (end) void releaseUnsent(end, reason)
+        if (stream instanceof OutputStream) void stream.abort(reason)
         else void releaseInput(stream)
       }
-      for (const { stream } of forwarded) void releaseUnsent(stream, errorText(error))
-      throw error
     }
     const binding = this.streamBinding()
-    piped.forEach((entry, i) => {
-      const { reader, writer } = pipes[i]
-      // A sink gets the writer ref and is fed from the reader end; a source gets the reader ref and feeds the writer end.
-      const sink = entry.stream instanceof OutputStream
-      entry.ref = wireRef(sink ? writer : reader)
-      entry.end = sink ? inputFromRef(reader, binding) : outputFromRef(writer, binding)
-    })
-    const replaced = mapStreams(value, (slot, kind) => (kind === 'ref' ? slot : slots.get(slot)?.ref))
+    let preparationFailure: string | undefined
+    let replaced: unknown
+    try {
+      await Promise.all(
+        piped.map(async (entry) => {
+          const { reader, writer } = await this.createPipeRefs()
+          // A sink gets a writer ref and is fed from the reader end; a source gets the reverse.
+          const sink = entry.stream instanceof OutputStream
+          entry.ref = wireRef(sink ? writer : reader)
+          entry.end = sink ? inputFromRef(reader, binding) : outputFromRef(writer, binding)
+          // Another pipe may have failed while this one was still being allocated.
+          if (preparationFailure !== undefined) void releaseUnsent(entry.end, preparationFailure)
+        }),
+      )
+      replaced = mapStreams(value, (slot, kind) => (kind === 'ref' ? slot : slots.get(slot)?.ref))
+    } catch (error) {
+      preparationFailure = errorText(error)
+      releaseUnstarted(preparationFailure)
+      throw error
+    }
 
     const running: Array<{ pump: Promise<void>; stop: (error: unknown) => void; sink: boolean }> = []
+    let started = false
     return {
       value: replaced,
       sinks: piped
         .map((entry) => entry.stream)
         .filter((stream): stream is OutputStream => stream instanceof OutputStream),
       start: () => {
+        started = true
         for (const { stream, end } of piped) {
           if (stream instanceof OutputStream) {
             const input = end as InputStream
@@ -1396,13 +1418,8 @@ class Sdk implements IIIClient {
       },
       cancel: (error) => {
         for (const { stop } of running) stop(error)
-        // Not started: nothing reads the sources nor feeds the sinks; they are released here.
-        if (running.length === 0) {
-          for (const { stream } of piped) {
-            if (stream instanceof OutputStream) void stream.abort(errorText(error))
-            else void releaseInput(stream)
-          }
-        }
+        // No envelope left: neither forwarded ends nor the new pipes have a peer to clean them up.
+        if (!started) releaseUnstarted(errorText(error))
       },
     }
   }
@@ -1524,29 +1541,31 @@ class Sdk implements IIIClient {
     namespace: string | undefined,
     activation?: ActivationWire,
   ): Promise<TOutput> {
+    // Pipe creation yields to user code and to the engine. Keep the policy
+    // registration selected at call entry, not whichever one now owns the id.
+    const policy = !activation ? this.ownedPolicy(request.function_id, namespace) : undefined
     if (!containsStreams(request.payload)) {
-      return this.inbound(await this.invokeRemote(request, namespace, activation)) as TOutput
+      return this.inbound(await this.invokeRemote(request, namespace, activation, policy)) as TOutput
     }
     const outbound = await this.prepareOutbound(request.payload)
     // The call's timeout runs from here, as the invocation's own (invokeRemote starts it now).
     const timeoutMs = request.timeoutMs ?? this.invocationTimeoutMs
     const startedAt = performance.now()
-    let sent: Promise<unknown>
-    try {
-      sent = this.invokeRemote<unknown>({ ...request, payload: outbound.value }, namespace, activation)
-    } catch (error) {
-      // A fire-and-forget call is sent at once: one that cannot go out (too large) releases its streams.
-      outbound.cancel(error)
-      throw error
-    }
-    const sinks = outbound.start()
-    if (request.action?.type === 'void') {
-      for (const sink of sinks)
-        sink.catch((error) => this.logError(`Stream sink of ${request.function_id} failed`, error))
+    let sinks: Promise<void>[] = []
+    const start = () => {
+      sinks = outbound.start()
+      if (request.action?.type === 'void') {
+        for (const sink of sinks)
+          sink.catch((error) => this.logError(`Stream sink of ${request.function_id} failed`, error))
+      }
     }
     let result: unknown
     try {
-      result = await sent
+      if (!activation && this.ownedPolicy(request.function_id, namespace) !== policy) {
+        throw this.cancelledPolicyCall(request.function_id)
+      }
+      const onSent = policy ? AsyncLocalStorage.bind(start) : start
+      result = await this.invokeRemote({ ...request, payload: outbound.value }, namespace, activation, policy, onSent)
     } catch (error) {
       outbound.cancel(error)
       // The caller's own sink failed: that is why the call failed (the function's writes failed after it).
@@ -1803,8 +1822,14 @@ class Sdk implements IIIClient {
     })
   }
 
+  private ownedPolicy(functionId: string, namespace: string | undefined): RemoteFunctionData | undefined {
+    if ((namespace ?? 'default') !== (this.namespace ?? 'default')) return undefined
+    const fn = this.functions.get(functionId)
+    return fn?.requiresFunctionPolicy ? fn : undefined
+  }
+
   /** Try once on the current socket. Never send a held call to a replacement registration. */
-  private trySendPolicyCall(call: DeferredPolicyCall): boolean {
+  private trySendPolicyCall(id: string, call: DeferredPolicyCall): boolean {
     const { functionId, registration, data } = call
     if (this.functions.get(functionId) !== registration) throw this.cancelledPolicyCall(functionId)
     if (this.isShuttingDown) throw new Error('iii is shutting down')
@@ -1817,7 +1842,18 @@ class Sdk implements IIIClient {
         function_id: functionId,
       })
     }
-    return registration.sentEpoch === this.connectionEpoch && this.sendMessageRaw(data)
+    const publication = this.policyRegistrations.get(registration)
+    if (publication?.epoch !== this.connectionEpoch || registration.sentEpoch !== this.connectionEpoch) return false
+    if (publication.rejection) throw publication.rejection
+    const invocation = this.invocations.get(id)
+    if (!invocation) return true // Serialization can run user code and cancel the invocation.
+    const written = call.isVoid
+      ? (error?: Error) => (error ? invocation.reject(error) : invocation.resolve(undefined))
+      : undefined
+    // Once attempted, do not queue the write again: the transport may have accepted part of it.
+    if (!this.sendMessageRaw(data, written)) throw new Error('Failed to send policy-bearing invocation')
+    call.onSent?.()
+    return true
   }
 
   private removeDeferredPolicyCall(id: string): void {
@@ -1835,9 +1871,8 @@ class Sdk implements IIIClient {
         continue
       }
       try {
-        if (!this.trySendPolicyCall(call)) continue
+        if (!this.trySendPolicyCall(id, call)) continue
         this.removeDeferredPolicyCall(id)
-        if (call.isVoid) invocation.resolve(undefined)
       } catch (error) {
         invocation.reject(error)
       }
@@ -1849,6 +1884,8 @@ class Sdk implements IIIClient {
     request: { function_id: string; payload: unknown; action?: CallActionType; timeoutMs?: number; metadata?: unknown },
     namespace: string | undefined,
     activation?: ActivationWire,
+    policy?: RemoteFunctionData,
+    onSent?: () => void,
   ): Promise<TOutput> {
     // The engine refused this worker for good: nothing reaches it.
     if (this.fatalError) return Promise.reject(this.fatalError)
@@ -1856,14 +1893,7 @@ class Sdk implements IIIClient {
     const effectiveTimeout = timeoutMs ?? this.invocationTimeoutMs
     const fx_context = this.#fxReference()
     const isVoid = action?.type === 'void'
-    // Observer calls route by observer id, and other namespaces can own the
-    // same function id independently of this worker's registration.
-    const owned =
-      !activation && (namespace ?? 'default') === (this.namespace ?? 'default')
-        ? this.functions.get(function_id)
-        : undefined
-    const policy = owned?.requiresFunctionPolicy ? owned : undefined
-    const send = (id?: string): boolean => {
+    const send = (id?: string): void => {
       const message = buildInvokeFunction({
         fx_context,
         invocation_id: isVoid ? undefined : id,
@@ -1879,7 +1909,8 @@ class Sdk implements IIIClient {
       }) as Omit<IIIMessage, 'message_type'>
       if (!policy && fx_context === undefined) {
         this.sendMessage(MessageType.InvokeFunction, message)
-        return true
+        onSent?.()
+        return
       }
       const data = this.prepareJson(this.toWireFormat(MessageType.InvokeFunction, message))
       // Serialization can run user code. Recheck the scoped socket and never
@@ -1891,11 +1922,17 @@ class Sdk implements IIIClient {
         data,
         bytes: Buffer.byteLength(data),
         isVoid,
+        onSent,
       }
-      if (call ? this.trySendPolicyCall(call) : this.sendMessageRaw(data)) return true
-      if (fx_context !== undefined || !call || id === undefined) {
-        throw new Error('Restricted invocation context is unavailable on this connection')
+      if (!call) {
+        if (!this.sendMessageRaw(data))
+          throw new Error('Restricted invocation context is unavailable on this connection')
+        onSent?.()
+        return
       }
+      if (id === undefined) throw new Error('Policy-bearing invocation is not tracked')
+      if (this.trySendPolicyCall(id, call)) return
+      if (fx_context !== undefined) throw new Error('Restricted invocation context is unavailable on this connection')
       if (
         this.deferredPolicyCalls.size >= MAX_DEFERRED_POLICY_CALLS ||
         this.deferredPolicyBytes + call.bytes > MAX_JSON_MESSAGE_BYTES
@@ -1908,7 +1945,6 @@ class Sdk implements IIIClient {
       }
       this.deferredPolicyCalls.set(id, call)
       this.deferredPolicyBytes += call.bytes
-      return false
     }
 
     // Ordinary void calls keep their fire-and-forget behavior. A policy void
@@ -1936,7 +1972,7 @@ class Sdk implements IIIClient {
       const timeout = setTimeout(() => fail(this.timeoutError(function_id, effectiveTimeout)), effectiveTimeout)
       this.invocations.set(id, { resolve: succeed, reject: fail, function_id, timeout })
       try {
-        if (send(id) && isVoid) succeed(undefined as TOutput)
+        send(id)
       } catch (error) {
         fail(error)
       }
@@ -2450,6 +2486,7 @@ class Sdk implements IIIClient {
     // this connection is replayed on the next one.
     this.registeredOnConnection = false
     this.observesSent.clear()
+    this.registrationReplies.clear()
 
     this.setConnectionState('disconnected')
     this.stopMetricsReporting()
@@ -2463,8 +2500,12 @@ class Sdk implements IIIClient {
     this.connectionEpoch++
     this.registeredOnConnection = false
     this.observesSent.clear()
+    this.registrationReplies.clear()
 
-    this.ws?.on('message', this.onMessage.bind(this))
+    const socket = this.ws
+    socket?.on('message', (message) => {
+      if (this.ws === socket) this.onMessage(message)
+    })
 
     // Reset the idle deadline on any inbound frame (message/ping/pong), Rust SDK parity
     const touch = () => {
@@ -2531,9 +2572,20 @@ class Sdk implements IIIClient {
     return JSON.parse(JSON.stringify(message)) as T
   }
 
+  private publishRegistration(fn: RemoteFunctionData, data?: string): void {
+    const sent =
+      data === undefined ? this.sendMessage(MessageType.RegisterFunction, fn.message, true) : this.sendMessageRaw(data)
+    if (!sent) return
+    fn.sentEpoch = this.connectionEpoch
+    if (!this.registeredOnConnection || this.engineFeatures.has(FEATURE_OBSERVE_V1)) {
+      const { id } = fn.message
+      this.registrationReplies.set(id, this.registrationReplies.has(id) ? null : fn)
+    }
+  }
+
   private replayRegistration(fn: RemoteFunctionData): void {
     try {
-      if (this.sendMessage(MessageType.RegisterFunction, fn.message, true)) fn.sentEpoch = this.connectionEpoch
+      this.publishRegistration(fn)
     } catch (error) {
       if (!(error instanceof InvocationError) || error.code !== 'payload_too_large') throw error
       this.logError('Registration JSON envelope rejected', error)
@@ -2585,42 +2637,48 @@ class Sdk implements IIIClient {
   }
 
   /** Whether the open socket accepted the write; ws sends frames in call order. */
-  private sendMessageRaw(data: string): boolean {
+  private sendMessageRaw(data: string, onWritten?: (error?: Error) => void): boolean {
     // Reattach and queue flush bypass sendMessage.
     if (Buffer.byteLength(data, 'utf8') > MAX_JSON_MESSAGE_BYTES) {
       data = this.prepareJson(JSON.parse(data))
     }
-    if (this.ws && this.isOpen()) {
-      let offset = 0
-      try {
-        const size = Buffer.byteLength(data, 'utf8')
-        if (size <= MAX_JSON_FRAME_BYTES) {
-          this.ws.send(data, (err) => {
-            if (err) {
-              this.logError('Failed to send message', err)
-            }
-          })
-          return true
-        }
-
-        const bytes = Buffer.from(data, 'utf8')
-        // Keep this loop synchronous: ws queues sends in call order, so no data
-        // frame from another message can appear between these fragments.
-        for (; offset < bytes.length; offset += MAX_JSON_FRAGMENT_BYTES) {
-          const end = Math.min(offset + MAX_JSON_FRAGMENT_BYTES, bytes.length)
-          this.ws.send(bytes.subarray(offset, end), { binary: false, fin: end === bytes.length }, (err) => {
-            if (err) {
-              this.logError('Failed to send message', err)
-            }
-          })
-        }
-        return true
-      } catch (error) {
-        if (offset > 0) this.ws?.terminate()
-        this.logError('Exception while sending message', error)
-      }
+    const socket = this.ws
+    if (!socket || !this.isOpen()) return false
+    const size = Buffer.byteLength(data, 'utf8')
+    let pending = size <= MAX_JSON_FRAME_BYTES ? 1 : Math.ceil(size / MAX_JSON_FRAGMENT_BYTES)
+    let completed = false
+    const finish = (error?: Error) => {
+      if (completed) return
+      completed = true
+      onWritten?.(error)
     }
-    return false
+    const written = (error?: Error | null) => {
+      if (error) {
+        this.logError('Failed to send message', error)
+        finish(error)
+      } else if (--pending === 0) finish()
+    }
+    let offset = 0
+    try {
+      if (size <= MAX_JSON_FRAME_BYTES) {
+        socket.send(data, written)
+        return true
+      }
+
+      const bytes = Buffer.from(data, 'utf8')
+      // Keep this loop synchronous: ws queues sends in call order, so no data
+      // frame from another message can appear between these fragments.
+      for (; offset < bytes.length; offset += MAX_JSON_FRAGMENT_BYTES) {
+        const end = Math.min(offset + MAX_JSON_FRAGMENT_BYTES, bytes.length)
+        socket.send(bytes.subarray(offset, end), { binary: false, fin: end === bytes.length }, written)
+      }
+      return true
+    } catch (error) {
+      if (offset > 0) socket.terminate()
+      this.logError('Exception while sending message', error)
+      finish(error instanceof Error ? error : new Error(errorText(error)))
+      return false
+    }
   }
 
   private toWireFormat(messageType: MessageType, message: Omit<IIIMessage, 'message_type'>): Record<string, unknown> {
@@ -2678,6 +2736,40 @@ class Sdk implements IIIClient {
     }
   }
 
+  private rejectFunctionRegistration(init: {
+    function_id?: string
+    namespace: string
+    code: string
+    owner_worker_id: string
+  }): void {
+    const id = init.function_id
+    if (id === undefined || init.namespace !== (this.namespace ?? 'default')) return
+    const pending = this.registrationReplies.get(id)
+    if (pending) {
+      // An engine-hosted source can revoke a prior publication out of band.
+      // That conflict (no owner id) may not be the pending publication's reply.
+      if (init.code === FUNCTION_NAMESPACE_CONFLICT && init.owner_worker_id === '') {
+        this.registrationReplies.set(id, null)
+      } else {
+        this.registrationReplies.delete(id)
+      }
+    }
+    const fn = this.functions.get(id)
+    if (fn?.sentEpoch === this.connectionEpoch && (!pending || pending === fn)) {
+      fn.observe.onRegistrationRejected(this.connectionEpoch)
+      if (fn.requiresFunctionPolicy) {
+        const rejection = new InvocationError({
+          code: init.code,
+          message: 'The engine rejected the owned policy-bearing registration',
+          function_id: id,
+        })
+        this.policyRegistrations.set(fn, { epoch: this.connectionEpoch, rejection })
+      }
+    }
+    if (pending) this.reconcileRegistration(id)
+    this.flushPolicyCalls()
+  }
+
   /**
    * Handle a `registrationrejected` from the engine. The `code` decides the
    * severity:
@@ -2702,16 +2794,14 @@ class Sdk implements IIIClient {
     owner_worker_id: string
   }): void {
     if (init.code === FUNCTION_NAMESPACE_CONFLICT) {
-      const fn = init.function_id !== undefined ? this.functions.get(init.function_id) : undefined
-      // The engine refused it: no local dispatch, no observers for it here.
-      fn?.observe.onRegistrationRejected(this.connectionEpoch)
+      this.rejectFunctionRegistration(init)
       this.logWarn(
         `Function registration rejected: function "${init.function_id ?? '<unknown>'}" in namespace "${init.namespace}" is already exported by worker ${init.owner_worker_id}. The worker stays connected and keeps serving its other functions.`,
       )
       return
     }
     if (FUNCTION_REJECTIONS.has(init.code) && init.function_id !== undefined) {
-      this.functions.get(init.function_id)?.observe.onRegistrationRejected(this.connectionEpoch)
+      this.rejectFunctionRegistration(init)
       this.logError(
         `Function registration rejected with ${init.code}: function "${init.function_id}" in namespace "${init.namespace}" is not registered. The worker stays connected and keeps serving its other functions.`,
       )
@@ -3004,12 +3094,13 @@ class Sdk implements IIIClient {
   private onEngineFeatures(features: string[]): void {
     this.engineFeatures = new Set(features)
     this.registeredOnConnection = true
+    if (!this.engineFeatures.has(FEATURE_OBSERVE_V1)) this.registrationReplies.clear()
     this.sendRegistrations()
     for (const [functionId, fn] of this.functions) {
       if (fn.sentEpoch === this.connectionEpoch) this.reconcileRegistration(functionId)
     }
-    // WebSocket write order puts registrations ahead of these calls; no
-    // per-function acknowledgement is required to release them.
+    // Calls can fail on capability negotiation, but only a non-ambiguous
+    // FunctionRegistered on this socket releases a policy call to the wire.
     this.flushPolicyCalls()
     this.warnUnregisteredHookIds()
     const queued = this.observeQueue
@@ -3165,13 +3256,22 @@ class Sdk implements IIIClient {
     } else if (msgType === MessageType.FunctionRegistered) {
       const msg = decodeFunctionRegistered(message)
       this.noteLegacyViews(msg.observers)
+      const pending = this.registrationReplies.get(msg.id)
       const fn = this.functions.get(msg.id)
-      // Only a registration sent on this connection is confirmed: not one
-      // unregistered since (a match or deliver hook against an engine without observe.v2).
-      if (fn && fn.sentEpoch === this.connectionEpoch) {
-        // Its reports held across a reconnect are flushed once the set is acked.
-        fn.observe.onFunctionRegistered(msg, this.connectionEpoch)
+      const matchesPublication =
+        pending && !pending.message.invocation && msg.namespace === (this.namespace ?? 'default')
+      if (matchesPublication) this.registrationReplies.delete(msg.id)
+      if (fn?.sentEpoch === this.connectionEpoch) {
+        if (!fn.requiresFunctionPolicy && (!pending || pending === fn)) {
+          fn.observe.onFunctionRegistered(msg, this.connectionEpoch)
+        } else if (matchesPublication && pending === fn) {
+          // The revision describes the observer set, not a client publication token.
+          this.policyRegistrations.set(fn, { epoch: this.connectionEpoch })
+          fn.observe.onFunctionRegistered(msg, this.connectionEpoch)
+          this.flushPolicyCalls()
+        }
       }
+      if (matchesPublication) this.reconcileRegistration(msg.id)
     } else if (msgType === MessageType.ObserverAdded) {
       const msg = decodeObserverAdded(message)
       this.noteLegacyViews([msg.observer])

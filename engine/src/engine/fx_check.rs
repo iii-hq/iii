@@ -252,8 +252,19 @@ impl Engine {
                 if self.middleware_refuses_fx_route(namespace, function_id, path) {
                     return Err(super::restricted_middleware_refusal());
                 }
-                self.internal_function_handler(namespace, middleware)?;
+                let handler = self.internal_function_handler(namespace, middleware)?;
                 self.observers.route(namespace, middleware, None)?;
+                if self.fx_graphs.has_policy() {
+                    let envelope =
+                        super::middleware_input(namespace, function_id, &payload, None, session);
+                    self.fx_graphs.check_route(
+                        namespace,
+                        middleware,
+                        &handler,
+                        None,
+                        RouteInput::Payload(&envelope),
+                    )?;
+                }
                 return Err(ErrorBody::new(
                     "route_undetermined",
                     "Middleware must run to decide this route",

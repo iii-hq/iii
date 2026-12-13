@@ -92,22 +92,23 @@ func policyOrderTranscript(t *testing.T, frames []map[string]json.RawMessage) (o
 
 func TestPolicyWireOrder(t *testing.T) {
 	fe := newFakeEngine(t)
-	fe.setFeatures(featureFXFunctionPolicy)
+	fe.setFeatures(FeatureObserveV1, featureFXFunctionPolicy)
 	c := fe.client()
 	resume := parkPolicyOrderPump(t, c)
 	policy := registerOrderedPolicy(t, c)
 	voidPolicyOrderCall(t, c, policyOrderID, "", `"first"`)
-	if err := policy.Unregister(); err != nil {
-		t.Fatal(err)
-	}
-	registerPolicyOrderHost(t, c, policyOrderID)
-	voidPolicyOrderCall(t, c, policyOrderID, "", `"last"`)
 	voidPolicyOrderCall(t, c, "unrelated::barrier", "", `null`)
 	fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == "unrelated::barrier" })
 	if got := policyOrderTranscript(t, fe.m.receivedMessages()); len(got) != 0 {
 		t.Fatalf("frames bypassed the parked function lane: %v", got)
 	}
 	resume()
+	fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return string(d.InvokeFunction.Data) == `"first"` })
+	if err := policy.Unregister(); err != nil {
+		t.Fatal(err)
+	}
+	registerPolicyOrderHost(t, c, policyOrderID)
+	voidPolicyOrderCall(t, c, policyOrderID, "", `"last"`)
 	fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return string(d.InvokeFunction.Data) == `"last"` })
 	want := []string{"register policy", `"first"`, "withdraw", "register ordinary", `"last"`}
 	if got := policyOrderTranscript(t, fe.m.receivedMessages()); !slices.Equal(got, want) {
@@ -156,7 +157,7 @@ func TestPolicyBufferedInvokesWaitForNegotiation(t *testing.T) {
 			}
 			fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.Namespace == "other" })
 			voidPolicyOrderCall(t, c, policyOrderID, "", `"pre-ack"`)
-			features := []string{FeatureObserveV2}
+			features := []string{FeatureObserveV1, FeatureObserveV2}
 			if tc.missing == "" {
 				features = append(features, featureFXFunctionPolicy)
 			}
@@ -193,7 +194,7 @@ func TestPolicyBufferedInvokesWaitForNegotiation(t *testing.T) {
 
 func TestPolicyOrderedInvokesStayOnTheirSocket(t *testing.T) {
 	fe := newFakeEngine(t)
-	fe.setFeatures(FeatureObserveV2, featureFXFunctionPolicy)
+	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, featureFXFunctionPolicy)
 	c := fe.newClient()
 	registerPolicyOrderHost(t, c, "replay::barrier", RegisterFunctionOptions{ArgsFormat: json.RawMessage(`{"type":"object"}`)})
 	fe.connect(c)

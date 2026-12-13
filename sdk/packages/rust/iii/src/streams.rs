@@ -1863,17 +1863,28 @@ pub struct Pipe {
 /// `iii.call`, type-erased by a plain function: a call can run a handler
 /// whose result needs a pipe, so the call's future would otherwise contain
 /// itself.
-fn call_erased(iii: &IIIClient, request: CallRequest) -> BoxFuture<'_, Result<Value, Error>> {
-    Box::pin(iii.call(request))
+fn call_erased(
+    iii: &IIIClient,
+    request: CallRequest,
+    deadline: Option<tokio::time::Instant>,
+) -> BoxFuture<'_, Result<Value, Error>> {
+    match deadline {
+        Some(deadline) => Box::pin(iii.call_until(request.into(), deadline)),
+        None => Box::pin(iii.call(request)),
+    }
 }
 
-async fn create_pipe(iii: &IIIClient) -> Result<(StreamChannelRef, StreamChannelRef), Error> {
+async fn create_pipe(
+    iii: &IIIClient,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(StreamChannelRef, StreamChannelRef), Error> {
     let mut result = call_erased(
         iii,
         CallRequest::new(
             "engine::channels::create",
             json!({ "buffer_size": Value::Null }),
         ),
+        deadline,
     )
     .await?;
     let mut end = |key: &str| -> Result<StreamChannelRef, Error> {
@@ -1889,7 +1900,7 @@ async fn create_pipe(iii: &IIIClient) -> Result<(StreamChannelRef, StreamChannel
 }
 
 pub(crate) async fn pipe(iii: &IIIClient) -> Result<Pipe, Error> {
-    let (writer, reader) = create_pipe(iii).await?;
+    let (writer, reader) = create_pipe(iii, None).await?;
     Ok(Pipe {
         input: InputStream::from_channel(reader, iii),
         output: OutputStream::from_channel(writer, iii),
@@ -2509,15 +2520,60 @@ enum Claimed {
 /// of its pipe, the reader end of each pipe into its sink. The pipes are
 /// created in parallel; a failure fails before anything is sent.
 pub(crate) async fn prepare(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Error> {
+    prepare_routed(iii, value, None).await
+}
+
+pub(crate) async fn prepare_until(
+    iii: &IIIClient,
+    value: &mut Value,
+    deadline: tokio::time::Instant,
+) -> Result<Pumps, Error> {
+    let result = prepare_routed(iii, value, Some(deadline)).await;
+    if result.is_err() {
+        release(value);
+    }
+    result
+}
+
+async fn prepare_routed(
+    iii: &IIIClient,
+    value: &mut Value,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Pumps, Error> {
+    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        return Err(Error::Timeout);
+    }
     if !placeholders_used() {
         return Ok(Pumps::default());
     }
     // Boxed: its state (a dial among it) would otherwise grow every call's
     // future, streams or not.
-    Box::pin(prepare_streams(iii, value)).await
+    Box::pin(prepare_streams(iii, value, deadline)).await
 }
 
-async fn prepare_streams(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Error> {
+// Successful allocations must be aborted if their siblings fail before any
+// of the refs can be handed off. Create responses that never arrive are left
+// to the engine's channel expiry.
+struct UnsentPipe<'a> {
+    iii: &'a IIIClient,
+    ends: Option<(StreamChannelRef, StreamChannelRef)>,
+}
+
+impl Drop for UnsentPipe<'_> {
+    fn drop(&mut self) {
+        if let Some((writer, _)) = self.ends.take() {
+            OutputStream::from_channel(writer, self.iii)
+                .inner
+                .abort_soon("stream setup did not complete");
+        }
+    }
+}
+
+async fn prepare_streams(
+    iii: &IIIClient,
+    value: &mut Value,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Pumps, Error> {
     let mut tokens = Vec::new();
     visit_placeholders(value, &mut |token, direction| {
         tokens.push((token.to_string(), direction))
@@ -2575,7 +2631,13 @@ async fn prepare_streams(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Er
         }
     }
 
-    let pipes = futures_util::future::try_join_all(claimed.iter().map(|_| create_pipe(iii))).await;
+    let pipes = futures_util::future::try_join_all(claimed.iter().map(|_| async {
+        Ok(UnsentPipe {
+            iii,
+            ends: Some(create_pipe(iii, deadline).await?),
+        })
+    }))
+    .await;
     let pipes = match pipes {
         Ok(pipes) => pipes,
         Err(error) => {
@@ -2586,7 +2648,8 @@ async fn prepare_streams(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Er
 
     let mut refs = HashMap::with_capacity(claimed.len());
     let mut pumps = Pumps::default();
-    for ((token, taken), (writer, reader)) in claimed.into_iter().zip(pipes) {
+    for ((token, taken), mut pipe) in claimed.into_iter().zip(pipes) {
+        let (writer, reader) = pipe.ends.take().expect("an allocated pipe has both ends");
         let (cancel, signal) = oneshot::channel();
         match taken {
             Claimed::Source(frames) => {

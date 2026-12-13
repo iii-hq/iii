@@ -120,6 +120,120 @@ mod json_size_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_published_policy_call_cannot_enter_the_queue_after_shutdown() {
+        let sdk = IIIClient::new("ws://127.0.0.1:0");
+        sdk.inner.running.store(true, Ordering::SeqCst);
+        let registration = sdk.register_function(
+            "size::echo",
+            RegisterFunction::new(|input: Value| Ok(input)).bound("read-only"),
+        );
+        let epoch = sdk.connection_epoch();
+        registration.state.mark_sent(epoch);
+        registration.state.set_policy_reply(Some((epoch, Ok(()))));
+        sdk.shutdown_async().await;
+        let mut receiver = sdk.inner.receiver.lock_or_recover().take().unwrap();
+        assert!(matches!(receiver.try_recv(), Ok(Outbound::Message(_))));
+        assert!(matches!(receiver.try_recv(), Ok(Outbound::Shutdown)));
+        let mut message = invocation(String::new());
+        if let Message::InvokeFunction {
+            invocation_id,
+            action,
+            ..
+        } = &mut message
+        {
+            *invocation_id = None;
+            *action = Some(CallAction::Void);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(matches!(
+            sdk.send_message_for_call(
+                message,
+                Some(PolicyPublication {
+                    entry: registration.state,
+                    epoch,
+                    void_receipt: None
+                }),
+                Some(deadline)
+            ),
+            Err(Error::NotConnected)
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn queued_policy_void_reports_removal_or_socket_change_without_writing() {
+        for disconnected in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                ws.next().await.unwrap().unwrap()
+            });
+            let (stream, _) = connect_async(format!("ws://{address}")).await.unwrap();
+            let (mut writer, _reader) = stream.split();
+            let sdk = IIIClient::new("ws://127.0.0.1:0");
+            sdk.next_connection_epoch(None);
+            sdk.inner.running.store(true, Ordering::SeqCst);
+            sdk.inner
+                .engine_features
+                .store(ENGINE_WITH_OBSERVE, Ordering::SeqCst);
+            sdk.inner
+                .engine_function_policy
+                .store(true, Ordering::Release);
+            sdk.set_connection_state(IIIConnectionState::Connected);
+            let registration = sdk.register_function(
+                "size::echo",
+                RegisterFunction::new(Ok::<Value, Error>).bound("read-only"),
+            );
+            let epoch = sdk.connection_epoch();
+            registration.state.mark_sent(epoch);
+            registration.state.set_policy_reply(Some((epoch, Ok(()))));
+            let mut receiver = sdk.inner.receiver.lock_or_recover().take().unwrap();
+            assert!(matches!(receiver.try_recv(), Ok(Outbound::Message(_))));
+
+            let call = sdk.call(
+                crate::protocol::CallRequest::new("size::echo", Value::Null)
+                    .dispatch(Dispatch::Remote)
+                    .action(CallAction::Void),
+            );
+            tokio::pin!(call);
+            assert!(futures_util::poll!(&mut call).is_pending());
+            let Outbound::Message(queued) = receiver.try_recv().unwrap() else {
+                panic!("the accepted call should be queued");
+            };
+            if disconnected {
+                sdk.next_connection_epoch(None);
+            } else {
+                registration.unregister();
+            }
+            sdk.send_ws(&mut writer, &queued).await.unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(2), call)
+                .await
+                .unwrap()
+                .unwrap_err();
+            if disconnected {
+                assert!(matches!(error, Error::NotConnected));
+            } else {
+                assert_eq!(error.code(), Some("function_not_found"));
+            }
+            assert!(sdk.inner.pending.lock_or_recover().is_empty());
+            sdk.send_ws(
+                &mut writer,
+                &IIIClient::prepare_envelope(&Message::Pong).unwrap(),
+            )
+            .await
+            .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.to_text().unwrap(), r#"{"type":"pong"}"#);
+            sdk.shutdown_async().await;
+        }
+    }
+
     fn invocation(data: String) -> Message {
         Message::InvokeFunction {
             fx_context: None,
@@ -533,7 +647,7 @@ mod json_size_tests {
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -625,11 +739,12 @@ pub(crate) fn parent_of(caller: &Caller) -> Option<ParentCaller> {
 }
 
 /// An invocation sent through the engine.
-pub(crate) struct RemoteCall {
+struct RemoteCall {
     pub function_id: String,
     pub payload: Value,
     pub action: Option<CallAction>,
-    pub timeout: Option<Duration>,
+    deadline: tokio::time::Instant,
+    policy: Option<Arc<FunctionEntry>>,
     pub metadata: Option<Value>,
     pub namespace: Option<String>,
     pub caller: Option<Box<Caller>>,
@@ -1095,6 +1210,10 @@ impl std::fmt::Debug for PreparedEnvelope {
 }
 pub(crate) struct PreparedEnvelope {
     restricted: Option<(u64, Option<Uuid>)>,
+    call_deadline: Option<tokio::time::Instant>,
+    required_policy: Option<Arc<FunctionEntry>>,
+    /// A local write completion for a policy-dependent void call, not a wire ID.
+    void_receipt: Option<Uuid>,
     pub(crate) payload: Utf8Bytes,
     registration_key: Option<String>,
     /// An observe message (`observe`, `unobserve`, `observerack`, reports,
@@ -1106,13 +1225,48 @@ pub(crate) struct PreparedEnvelope {
     /// The `registerfunction` of a function that needs `observe.v2`: sent
     /// again once the next connection's engine advertises it.
     v2_registration: bool,
-    /// Checked and marked sent only by the socket writer, after its own ack.
-    policy_registration: Option<Arc<FunctionEntry>>,
+    /// Identity of the publication, not the current entry for its wire ID.
+    registration: Option<RegistrationFrame>,
     /// A write of it failed: it may have reached the peer anyway.
     write_failed: bool,
     // The payload is dropped before its lease; send_ws borrows the envelope
     // throughout its shared-byte clone and network await.
     _spare_capacity: Option<SpareCapacityLease>,
+}
+
+struct PolicyPublication {
+    entry: Arc<FunctionEntry>,
+    epoch: u64,
+    void_receipt: Option<Uuid>,
+}
+
+struct RegistrationFrame {
+    entry: Arc<FunctionEntry>,
+    http: bool,
+}
+
+/// The protocol has no publication token. Keep an unresolved predecessor
+/// until its reply arrives; never guess when two writes could own a reply.
+enum RegistrationReplySlot {
+    Pending {
+        entry: Weak<FunctionEntry>,
+        http: bool,
+    },
+    Ambiguous,
+}
+
+#[derive(Default)]
+struct RegistrationReplies {
+    namespace: Option<String>,
+    slots: HashMap<String, RegistrationReplySlot>,
+}
+
+impl RegistrationReplies {
+    fn namespace(&self) -> &str {
+        self.namespace
+            .as_deref()
+            .unwrap_or(crate::protocol::DEFAULT_NAMESPACE)
+    }
 }
 
 fn outbound_ws_frames(message: &PreparedEnvelope) -> Vec<WsMessage> {
@@ -1154,12 +1308,15 @@ impl PreparedEnvelope {
         }
         Self {
             restricted: None,
+            call_deadline: None,
+            required_policy: None,
+            void_receipt: None,
             payload: payload.into(),
             registration_key,
             observe_family: false,
             report_lease: None,
             v2_registration: false,
-            policy_registration: None,
+            registration: None,
             write_failed: false,
             _spare_capacity: lease,
         }
@@ -1319,6 +1476,17 @@ pub(crate) enum Outbound {
 }
 
 type PendingInvocation = oneshot::Sender<Result<Value, Error>>;
+
+struct PendingCall<'a> {
+    id: Uuid,
+    pending: &'a Mutex<HashMap<Uuid, PendingInvocation>>,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.pending.lock_or_recover().remove(&self.id);
+    }
+}
 
 // WebSocket transmitter type alias
 type WsTx = futures_util::stream::SplitSink<WsStream, WsMessage>;
@@ -2020,6 +2188,7 @@ pub(crate) struct IIIInner {
     reattach_token: Mutex<Option<String>>,
     identity_mode: WorkerIdentityMode,
     registration_changed: Notify,
+    registration_replies: Mutex<RegistrationReplies>,
     /// The observers this worker created and the engine's answers to them.
     observers: Mutex<ObserverBook>,
     /// `ENGINE_*` on the current connection: unknown until `WorkerRegistered`.
@@ -2041,7 +2210,7 @@ pub(crate) struct IIIInner {
     /// an older one waits for its new `functionregistered`.
     pub(crate) connection_epoch: AtomicU64,
     pub(crate) engine_fx_context: AtomicBool,
-    /// Cleared on socket change; set solely by that socket's `WorkerRegistered`.
+    /// This socket advertised both FX function policy and the reply protocol (`observe.v1`).
     engine_function_policy: AtomicBool,
     /// This worker as a caller: `worker_id` from the engine, `worker_name`.
     identity: ArcSwap<Caller>,
@@ -2143,6 +2312,7 @@ impl IIIClient {
             reattach_token: Mutex::new(None),
             identity_mode,
             registration_changed: Notify::new(),
+            registration_replies: Mutex::new(RegistrationReplies::default()),
             observers: Mutex::new(ObserverBook::default()),
             engine_features: AtomicU8::new(ENGINE_FEATURES_UNKNOWN),
             engine_observe_last: AtomicBool::new(false),
@@ -2241,12 +2411,19 @@ impl IIIClient {
     /// A connection was established or lost: the observes that went out on
     /// the one before get no more answers here, and the next engine takes
     /// new ones once its held frames went out.
-    fn next_connection_epoch(&self) {
+    fn next_connection_epoch(&self, namespace: Option<String>) {
         self.inner.engine_fx_context.store(false, Ordering::Release);
         self.inner
             .engine_function_policy
             .store(false, Ordering::Release);
+        let mut replies = self.inner.registration_replies.lock_or_recover();
         self.inner.connection_epoch.fetch_add(1, Ordering::AcqRel);
+        *replies = RegistrationReplies {
+            namespace,
+            ..RegistrationReplies::default()
+        };
+        drop(replies);
+        self.inner.registration_changed.notify_waiters();
         self.inner.observers.lock_or_recover().next_connection();
     }
 
@@ -2634,6 +2811,7 @@ impl IIIClient {
                 .with_function_policy(function_policy),
             )
         };
+        let http = message.invocation.is_some();
         let envelope = match Self::prepare_envelope(&message.to_message()) {
             Ok(envelope) => envelope,
             Err(error) => {
@@ -2668,20 +2846,29 @@ impl IIIClient {
             }
             state
         };
-        self.send_registration(&state, envelope);
+        self.send_registration(&state, http, envelope);
 
         let iii = self.clone();
-        let unregister_id = id.clone();
+        let registered = state.clone();
         let unregister_fn = Arc::new(move || {
-            let removed = iii.inner.functions.lock_or_recover().remove(&unregister_id);
-            if let Some(data) = removed {
-                data.observe.release();
-                data.observe.enqueue(&iii, HookOp::Reset { last: true });
-                iii.reporter().discard(&unregister_id);
+            let mut functions = iii.functions();
+            if !functions
+                .get(&registered.id)
+                .is_some_and(|data| Arc::ptr_eq(&data.observe, &registered))
+            {
+                return;
             }
+            let removed = functions.remove(&registered.id);
+            // Queue removal before a replacement can register under the same id.
             let _ = iii.send_message(Message::UnregisterFunction {
-                id: unregister_id.clone(),
+                id: registered.id.clone(),
             });
+            drop(functions);
+            iii.inner.registration_changed.notify_waiters();
+            registered.release();
+            registered.enqueue(&iii, HookOp::Reset { last: true });
+            iii.reporter().discard(&registered.id);
+            drop(removed);
         });
 
         // No observer of it is acked before this returns.
@@ -2697,9 +2884,17 @@ impl IIIClient {
     /// Sends a function's `registerfunction` on the current connection. One
     /// that needs `observe.v2` waits for this connection's `workerregistered`
     /// to advertise it, and stays unregistered on an engine without it.
-    fn send_registration(&self, entry: &Arc<FunctionEntry>, mut envelope: PreparedEnvelope) {
+    fn send_registration(
+        &self,
+        entry: &Arc<FunctionEntry>,
+        http: bool,
+        mut envelope: PreparedEnvelope,
+    ) {
+        envelope.registration = Some(RegistrationFrame {
+            entry: entry.clone(),
+            http,
+        });
         if entry.function_policy {
-            envelope.policy_registration = Some(entry.clone());
             let _ = self.send_prepared(envelope);
             return;
         }
@@ -2739,12 +2934,14 @@ impl IIIClient {
             }
             return;
         }
-        let message = match self.functions().get(&entry.id) {
-            Some(data) if Arc::ptr_eq(&data.observe, entry) => data.message.to_message(),
+        let (message, http) = match self.functions().get(&entry.id) {
+            Some(data) if Arc::ptr_eq(&data.observe, entry) => {
+                (data.message.to_message(), data.message.invocation.is_some())
+            }
             _ => return,
         };
         match Self::prepare_envelope(&message) {
-            Ok(envelope) => self.send_registration(entry, envelope),
+            Ok(envelope) => self.send_registration(entry, http, envelope),
             Err(error) => tracing::warn!(error = %error, "registration rejected locally"),
         }
     }
@@ -2902,13 +3099,24 @@ impl IIIClient {
     /// # }
     /// ```
     pub async fn call(&self, request: impl Into<CallRequestWithMetadata>) -> Result<Value, Error> {
+        let request = request.into();
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(request.request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
+        self.call_until(request, deadline).await
+    }
+
+    pub(crate) async fn call_until(
+        &self,
+        request: CallRequestWithMetadata,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, Error> {
         let CallRequestWithMetadata {
             request: req,
             metadata,
             namespace,
             dispatch,
             observer,
-        } = request.into();
+        } = request;
         // `null` metadata is no metadata, local or routed (decision 54).
         let metadata = metadata.filter(|metadata| !metadata.is_null());
         let mut req = req;
@@ -2977,42 +3185,13 @@ impl IIIClient {
             crate::streams::release(&req.payload);
             return Err(Error::NotConnected);
         }
-        // The call's timeout bounds its wait for the sinks it passes, too.
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(req.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
-
-        // Through an observer: the engine routes to the observer's stored
-        // target, whatever namespace a request names, and checks that this
-        // connection hosts the observer's function.
-        if let Some(observer_id) = observer {
-            let (caller, observe_depth) = self.outgoing_caller();
-            let detach = matches!(req.action, Some(CallAction::Void));
-            let pumps = crate::streams::prepare(self, &mut req.payload).await?;
-            let result = self
-                .invoke_remote(RemoteCall {
-                    function_id: req.function_id,
-                    payload: req.payload,
-                    action: req.action,
-                    timeout: req.timeout_ms.map(Duration::from_millis),
-                    metadata: None,
-                    namespace: None,
-                    caller,
-                    observe_depth,
-                    activation: Some(Activation {
-                        observer_id,
-                        activation_id: None,
-                    }),
-                })
-                .await;
-            return pumps.settle(result, detach, deadline).await;
-        }
-
         // Local dispatch: a function this worker hosts, confirmed by the
         // engine, runs in-process. `enqueue` keeps its queue receipt, and a
         // call nested too deep in local calls (a function recursing into
         // itself) goes through the engine rather than deeper into the stack.
         // An inherited FX scope also needs the engine's policy check.
-        if fx.is_none()
+        if observer.is_none()
+            && fx.is_none()
             && dispatch == Dispatch::Auto
             && !matches!(req.action, Some(CallAction::Enqueue { .. }))
             && crate::context::local_depth() < crate::dispatch::MAX_LOCAL_DEPTH
@@ -3028,19 +3207,36 @@ impl IIIClient {
         // and the call resolves once every sink it passed got its stream.
         // A void call does not wait: its pumps run on their own.
         let detach = matches!(req.action, Some(CallAction::Void));
-        let pumps = crate::streams::prepare(self, &mut req.payload).await?;
+        let policy = if observer.is_none()
+            && namespace.as_deref().is_none_or(|target| {
+                target
+                    == self
+                        .namespace()
+                        .as_deref()
+                        .unwrap_or(crate::protocol::DEFAULT_NAMESPACE)
+            }) {
+            self.function_entry(&req.function_id)
+                .filter(|entry| entry.function_policy)
+        } else {
+            None
+        };
+        let pumps = crate::streams::prepare_until(self, &mut req.payload, deadline).await?;
         let (caller, observe_depth) = self.outgoing_caller();
         let result = self
             .invoke_remote(RemoteCall {
                 function_id: req.function_id,
                 payload: req.payload,
                 action: req.action,
-                timeout: req.timeout_ms.map(Duration::from_millis),
+                deadline,
+                policy,
                 metadata,
                 namespace,
                 caller,
                 observe_depth,
-                activation: None,
+                activation: observer.map(|observer_id| Activation {
+                    observer_id,
+                    activation_id: None,
+                }),
             })
             .await;
         pumps.settle(result, detach, deadline).await
@@ -3085,36 +3281,69 @@ impl IIIClient {
         self.call(request).await
     }
 
-    /// Wait until the socket writer has published this worker's own policy.
-    /// The returned epoch also prevents the invocation from replaying ahead of
-    /// the registration if the connection drops after this wait.
+    fn removed_policy_registration() -> Error {
+        Error::Remote {
+            code: "function_not_found".into(),
+            message:
+                "The owned policy-bearing registration was removed before the call could be sent"
+                    .into(),
+            stacktrace: None,
+            details: None,
+        }
+    }
+
+    fn owns_registration(&self, entry: &Arc<FunctionEntry>) -> bool {
+        self.functions()
+            .get(&entry.id)
+            .is_some_and(|data| Arc::ptr_eq(&data.observe, entry))
+    }
+
+    fn policy_reply(entry: &FunctionEntry, epoch: u64) -> Option<Result<(), Error>> {
+        entry.policy_reply_on(epoch).map(|reply| {
+            reply.map_err(|code| Error::Remote {
+                code,
+                message: "The engine rejected the owned policy-bearing registration".into(),
+                stacktrace: None,
+                details: None,
+            })
+        })
+    }
+
+    /// Wait for the engine to accept this exact publication on its socket.
     async fn await_policy_registration(
         &self,
-        function_id: &str,
+        entry: &Arc<FunctionEntry>,
+        namespace: Option<&str>,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<u64>, Error> {
+    ) -> Result<u64, Error> {
         loop {
             let notified = self.inner.registration_changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let Some(entry) = self
-                .function_entry(function_id)
-                .filter(|entry| entry.function_policy)
-            else {
-                return Ok(None);
-            };
             if let Some(error) = self.fatal_error() {
                 return Err(error);
             }
             if !self.is_running() {
                 return Err(Error::NotConnected);
             }
+            if !self.owns_registration(entry) {
+                return Err(Self::removed_policy_registration());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
             let epoch = self.connection_epoch();
             if self.is_connected()
                 && self.inner.engine_features.load(Ordering::SeqCst) != ENGINE_FEATURES_UNKNOWN
             {
-                if entry.sent_on(epoch) {
-                    return Ok(Some(epoch));
+                if self
+                    .inner
+                    .registration_replies
+                    .lock_or_recover()
+                    .namespace()
+                    != namespace.unwrap_or(crate::protocol::DEFAULT_NAMESPACE)
+                {
+                    return Err(Error::NotConnected);
                 }
                 if !self.inner.engine_function_policy.load(Ordering::Acquire)
                     || (entry.needs_v2() && !self.engine_observes_v2())
@@ -3126,6 +3355,9 @@ impl IIIClient {
                         details: None,
                     });
                 }
+                if let Some(reply) = Self::policy_reply(entry, epoch) {
+                    return reply.map(|()| epoch);
+                }
             }
             tokio::time::timeout_at(deadline, notified)
                 .await
@@ -3134,90 +3366,69 @@ impl IIIClient {
     }
 
     /// Sends an invocation through the engine and waits for its result (or
-    /// its queue receipt), or returns at once for a `void` one.
-    pub(crate) async fn invoke_remote(&self, call: RemoteCall) -> Result<Value, Error> {
+    /// its queue receipt). Ordinary `void` calls return on enqueue; a
+    /// policy-dependent `void` waits for the guarded write, not a wire reply.
+    async fn invoke_remote(&self, call: RemoteCall) -> Result<Value, Error> {
         crate::context::continuation(self)?;
         let RemoteCall {
             function_id,
             payload,
             action,
-            timeout,
+            deadline,
+            policy,
             metadata,
             namespace,
             caller,
             observe_depth,
             activation,
         } = call;
-        let (tp, bg) = inject_trace_headers();
-        // The engine refused this worker for good: nothing reaches it.
         if let Some(error) = self.fatal_error() {
             return Err(error);
         }
-
-        let timeout = timeout.unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS));
-        let deadline = tokio::time::Instant::now() + timeout;
-        let policy_epoch = if activation.is_none()
-            && self
-                .function_entry(&function_id)
-                .is_some_and(|entry| entry.function_policy)
-            && namespace.as_deref().is_none_or(|target| {
-                target
-                    == self
-                        .namespace()
-                        .as_deref()
-                        .unwrap_or(crate::protocol::DEFAULT_NAMESPACE)
-            }) {
-            self.await_policy_registration(&function_id, deadline)
-                .await?
-        } else {
-            None
+        let is_void = matches!(action, Some(CallAction::Void));
+        let registration = match policy {
+            Some(entry) => {
+                let epoch = self
+                    .await_policy_registration(&entry, namespace.as_deref(), deadline)
+                    .await?;
+                Some(PolicyPublication {
+                    entry,
+                    epoch,
+                    void_receipt: is_void.then(Uuid::new_v4),
+                })
+            }
+            None => None,
         };
-        let fx_context = crate::context::continuation(self)?.map(|binding| binding.reference);
-
-        // Void is fire-and-forget, no invocation_id, no response
-        if matches!(action, Some(CallAction::Void)) {
-            self.send_message_on_epoch(
-                Message::InvokeFunction {
-                    fx_context,
-                    invocation_id: None,
-                    function_id,
-                    data: payload,
-                    traceparent: tp,
-                    baggage: bg,
-                    action,
-                    metadata,
-                    namespace,
-                    caller,
-                    observe_depth,
-                    activation,
-                },
-                policy_epoch,
-            )?;
-            return Ok(Value::Null);
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::Timeout);
         }
-
-        // Enqueue and default: use invocation_id to receive acknowledgement/result
-        let invocation_id = Uuid::new_v4();
-        let (tx, rx) = oneshot::channel();
-
-        self.inner
-            .pending
-            .lock_or_recover()
-            .insert(invocation_id, tx);
-        // A fatal rejection that drained `pending` before the entry went in.
+        let fx_context = crate::context::continuation(self)?.map(|binding| binding.reference);
+        let (traceparent, baggage) = inject_trace_headers();
+        let response_id = if is_void {
+            registration
+                .as_ref()
+                .and_then(|publication| publication.void_receipt)
+        } else {
+            Some(Uuid::new_v4())
+        };
+        let response = response_id.map(|id| {
+            let (tx, rx) = oneshot::channel();
+            let pending = &self.inner.pending;
+            pending.lock_or_recover().insert(id, tx);
+            (PendingCall { id, pending }, rx)
+        });
+        // A fatal rejection may have drained `pending` before insertion.
         if let Some(error) = self.fatal_error() {
-            self.inner.pending.lock_or_recover().remove(&invocation_id);
             return Err(error);
         }
-
-        if let Err(error) = self.send_message_on_epoch(
+        self.send_message_for_call(
             Message::InvokeFunction {
                 fx_context,
-                invocation_id: Some(invocation_id),
+                invocation_id: if is_void { None } else { response_id },
                 function_id,
                 data: payload,
-                traceparent: tp,
-                baggage: bg,
+                traceparent,
+                baggage,
                 action,
                 metadata,
                 namespace,
@@ -3225,19 +3436,16 @@ impl IIIClient {
                 observe_depth,
                 activation,
             },
-            policy_epoch,
-        ) {
-            self.inner.pending.lock_or_recover().remove(&invocation_id);
-            return Err(error);
-        }
-
+            registration,
+            Some(deadline),
+        )?;
+        let Some((_pending, rx)) = response else {
+            return Ok(Value::Null);
+        };
         match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::NotConnected),
-            Err(_) => {
-                self.inner.pending.lock_or_recover().remove(&invocation_id);
-                Err(Error::Timeout)
-            }
+            Err(_) => Err(Error::Timeout),
         }
     }
 
@@ -3477,13 +3685,14 @@ impl IIIClient {
     }
 
     pub(crate) fn send_message(&self, message: Message) -> Result<(), Error> {
-        self.send_message_on_epoch(message, None)
+        self.send_message_for_call(message, None, None)
     }
 
-    fn send_message_on_epoch(
+    fn send_message_for_call(
         &self,
         message: Message,
-        policy_epoch: Option<u64>,
+        registration: Option<PolicyPublication>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<(), Error> {
         // A stream placeholder is replaced by a pipe ref before a call or a
         // result is sent: one on the wire is a bug.
@@ -3520,6 +3729,10 @@ impl IIIClient {
             } else {
                 None
             };
+            let policy_epoch = registration.as_ref().map(|publication| publication.epoch);
+            envelope.void_receipt = registration
+                .as_ref()
+                .and_then(|publication| publication.void_receipt);
             if let (Some(policy), Some(fx)) = (policy_epoch, fx_epoch) {
                 if policy != fx {
                     return Err(Error::NotConnected);
@@ -3527,9 +3740,29 @@ impl IIIClient {
             }
             envelope.restricted = policy_epoch
                 .or(fx_epoch)
-                .map(|epoch| (epoch, invocation_id));
+                .map(|epoch| (epoch, invocation_id.or(envelope.void_receipt)));
         }
-        self.send_prepared(envelope)?;
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(Error::Timeout);
+        }
+        envelope.call_deadline = deadline;
+        if let Some(PolicyPublication { entry, epoch, .. }) = registration {
+            let functions = self.functions();
+            if !functions
+                .get(&entry.id)
+                .is_some_and(|data| Arc::ptr_eq(&data.observe, &entry))
+            {
+                return Err(Self::removed_policy_registration());
+            }
+            if epoch != self.connection_epoch() {
+                return Err(Error::NotConnected);
+            }
+            Self::policy_reply(&entry, epoch).ok_or(Error::NotConnected)??;
+            envelope.required_policy = Some(entry);
+            self.send_prepared(envelope)?;
+        } else {
+            self.send_prepared(envelope)?;
+        }
         if let Message::InvokeFunction { data, .. } = &message {
             crate::streams::mark_transferred(data);
         }
@@ -3544,7 +3777,11 @@ impl IIIClient {
                     .reporter
                     .count_frame(envelope.payload.as_str(), observe_codes::INACTIVE);
             }
-            return Ok(());
+            return if envelope.call_deadline.is_some() || envelope.restricted.is_some() {
+                Err(Error::NotConnected)
+            } else {
+                Ok(())
+            };
         }
 
         self.inner
@@ -3612,7 +3849,7 @@ impl IIIClient {
                     self.inner
                         .engine_features
                         .store(ENGINE_FEATURES_UNKNOWN, Ordering::SeqCst);
-                    self.next_connection_epoch();
+                    self.next_connection_epoch(metadata.namespace.clone());
                     self.set_connection_state(IIIConnectionState::Connected);
                     let (mut ws_tx, mut ws_rx) = stream.split();
 
@@ -3790,7 +4027,7 @@ impl IIIClient {
                         // behind a dead socket, and every function waits for
                         // its confirmation on the next connection.
                         self.set_connection_state(IIIConnectionState::Reconnecting);
-                        self.next_connection_epoch();
+                        self.next_connection_epoch(None);
                         self.inner
                             .engine_features
                             .store(ENGINE_FEATURES_UNKNOWN, Ordering::SeqCst);
@@ -3854,7 +4091,7 @@ impl IIIClient {
     /// or FX function policy wait for the engine's `WorkerRegistered`.
     fn collect_registrations(&self) -> Vec<PreparedEnvelope> {
         let epoch = self.connection_epoch();
-        let messages: Vec<Message> = self
+        let messages: Vec<_> = self
             .inner
             .functions
             .lock_or_recover()
@@ -3862,19 +4099,30 @@ impl IIIClient {
             .filter(|function| !function.observe.needs_v2() && !function.observe.function_policy)
             .map(|function| {
                 function.observe.mark_sent(epoch);
-                function.message.to_message()
+                (
+                    function.message.to_message(),
+                    RegistrationFrame {
+                        entry: function.observe.clone(),
+                        http: function.message.invocation.is_some(),
+                    },
+                )
             })
             .collect();
 
         messages
             .into_iter()
-            .filter_map(|message| match Self::prepare_envelope(&message) {
-                Ok(envelope) => Some(envelope),
-                Err(error) => {
-                    tracing::warn!(error = %error, "registration replay rejected locally");
-                    None
-                }
-            })
+            .filter_map(
+                |(message, registration)| match Self::prepare_envelope(&message) {
+                    Ok(mut envelope) => {
+                        envelope.registration = Some(registration);
+                        Some(envelope)
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "registration replay rejected locally");
+                        None
+                    }
+                },
+            )
             .collect()
     }
 
@@ -3907,7 +4155,10 @@ impl IIIClient {
         let mut kept = Vec::with_capacity(queue.len());
         for envelope in queue.drain(..) {
             let replayed = envelope.v2_registration
-                || envelope.policy_registration.is_some()
+                || envelope
+                    .registration
+                    .as_ref()
+                    .is_some_and(|frame| frame.entry.function_policy)
                 || envelope
                     .registration_key
                     .as_deref()
@@ -4040,21 +4291,48 @@ impl IIIClient {
 
     async fn send_ws(&self, ws_tx: &mut WsTx, message: &PreparedEnvelope) -> Result<(), Error> {
         if let Some((epoch, id)) = message.restricted {
-            if epoch != self.connection_epoch() {
+            let refusal = if epoch != self.connection_epoch() {
+                Some(Error::NotConnected)
+            } else if let Some(entry) = &message.required_policy {
+                if !self.is_running() {
+                    Some(Error::NotConnected)
+                } else if !self.owns_registration(entry) {
+                    Some(Self::removed_policy_registration())
+                } else {
+                    Self::policy_reply(entry, epoch)
+                        .unwrap_or(Err(Error::NotConnected))
+                        .err()
+                }
+            } else {
+                None
+            };
+            if let Some(error) = refusal {
                 if let Some(id) = id {
-                    self.inner.pending.lock_or_recover().remove(&id);
+                    self.complete_pending_call(id, Err(error));
                 }
                 return Ok(());
             }
         }
-        if let Some(entry) = &message.policy_registration {
+        if message
+            .void_receipt
+            .is_some_and(|id| !self.inner.pending.lock_or_recover().contains_key(&id))
+        {
+            return Ok(());
+        }
+        if message
+            .call_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Ok(());
+        }
+        let policy = message
+            .registration
+            .as_ref()
+            .filter(|frame| frame.entry.function_policy);
+        if let Some(RegistrationFrame { entry, .. }) = policy {
             // This runs on the socket loop, which also receives WorkerRegistered.
             // Replayed/racing envelopes cannot authorize a write on a new socket.
-            if !self
-                .functions()
-                .get(&entry.id)
-                .is_some_and(|data| Arc::ptr_eq(&data.observe, entry))
-            {
+            if !self.owns_registration(entry) {
                 return Ok(());
             }
             if !self.inner.engine_function_policy.load(Ordering::Acquire) {
@@ -4063,7 +4341,7 @@ impl IIIClient {
                         self.release_function(entry);
                     }
                     tracing::warn!(function_id = %entry.id, code = observe_codes::UNSUPPORTED,
-                        "Function stays unregistered: the engine does not advertise {FEATURE_FX_FUNCTION_POLICY_V1}");
+                        "Function stays unregistered: the engine must advertise {FEATURE_FX_FUNCTION_POLICY_V1} and {FEATURE_OBSERVE_V1}");
                 }
                 return Ok(());
             }
@@ -4071,17 +4349,71 @@ impl IIIClient {
                 self.warn_unsupported(vec![entry.id.clone()]);
                 return Ok(());
             }
-            if entry.sent_on(self.connection_epoch()) {
+            if entry.sent_on(self.connection_epoch())
+                || self
+                    .inner
+                    .registration_replies
+                    .lock_or_recover()
+                    .slots
+                    .contains_key(&entry.id)
+            {
+                return Ok(());
+            }
+        } else if let Some(frame) = &message.registration {
+            // A stale ordinary replay must not overwrite a live policy export.
+            if self
+                .function_entry(&frame.entry.id)
+                .is_some_and(|current| current.function_policy)
+            {
                 return Ok(());
             }
         }
-        let timeout = self.inner.timings.lock_or_recover().idle_timeout;
-        for frame in outbound_ws_frames(message) {
-            self.send_ws_frame(ws_tx, frame, timeout).await?;
+        let idle_timeout = self.inner.timings.lock_or_recover().idle_timeout;
+        for (index, frame) in outbound_ws_frames(message).into_iter().enumerate() {
+            let timeout = if let Some(deadline) = message.call_deadline {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    // No fragment has been sent yet, or the socket must be
+                    // closed so a later frame cannot follow a partial message.
+                    return if index == 0 {
+                        Ok(())
+                    } else {
+                        Err(Error::Timeout)
+                    };
+                }
+                idle_timeout.min(remaining)
+            } else {
+                idle_timeout
+            };
+            if let Err(error) = self.send_ws_frame(ws_tx, frame, timeout).await {
+                if let Some(id) = message.void_receipt {
+                    self.complete_pending_call(id, Err(error.clone()));
+                }
+                return Err(error);
+            }
         }
-        if let Some(entry) = &message.policy_registration {
-            entry.mark_sent(self.connection_epoch());
-            self.inner.registration_changed.notify_waiters();
+        if let Some(id) = message.void_receipt {
+            self.complete_pending_call(id, Ok(Value::Null));
+        }
+        if let Some(RegistrationFrame { entry, http }) = &message.registration {
+            // Keep the predecessor even if it has already been removed locally.
+            // Only this socket loop writes registrations and processes replies.
+            if self.inner.engine_features.load(Ordering::SeqCst) != ENGINE_WITHOUT_OBSERVE {
+                self.inner
+                    .registration_replies
+                    .lock_or_recover()
+                    .slots
+                    .entry(entry.id.clone())
+                    .and_modify(|slot| *slot = RegistrationReplySlot::Ambiguous)
+                    .or_insert_with(|| RegistrationReplySlot::Pending {
+                        entry: Arc::downgrade(entry),
+                        http: *http,
+                    });
+            }
+            if entry.function_policy {
+                entry.set_policy_reply(None);
+                entry.mark_sent(self.connection_epoch());
+            }
         }
         Ok(())
     }
@@ -4180,7 +4512,8 @@ impl IIIClient {
                     Ordering::Release,
                 );
                 self.inner.engine_function_policy.store(
-                    features.iter().any(|f| f == FEATURE_FX_FUNCTION_POLICY_V1),
+                    features.iter().any(|f| f == FEATURE_FX_FUNCTION_POLICY_V1)
+                        && features.iter().any(|f| f == FEATURE_OBSERVE_V1),
                     Ordering::Release,
                 );
                 // stored before the replay `on_engine_features` starts
@@ -4199,27 +4532,26 @@ impl IIIClient {
                 revision,
                 local_dispatch,
                 observers,
-            } => match self.warned_function_entry(&id, &observers) {
-                // The answer to a registration this connection withdrew: the
-                // function stays unregistered.
-                Some(entry) if !entry.sent_on(self.connection_epoch()) => {
-                    tracing::debug!(function_id = %id, "functionregistered for a withdrawn registration ignored")
+            } => {
+                let entry = self.warned_function_entry(&id, &observers);
+                let accepted = self.confirm_registration(&id, &namespace, entry.as_ref());
+                if let Some(entry) = entry {
+                    let epoch = self.connection_epoch();
+                    if entry.sent_on(epoch) && (!entry.function_policy || accepted) {
+                        entry.enqueue(
+                            self,
+                            HookOp::Registered {
+                                revocation: entry.revocation(),
+                                epoch,
+                                namespace,
+                                revision,
+                                local_dispatch,
+                                observers,
+                            },
+                        );
+                    }
                 }
-                Some(entry) => entry.enqueue(
-                    self,
-                    HookOp::Registered {
-                        revocation: entry.revocation(),
-                        epoch: self.connection_epoch(),
-                        namespace,
-                        revision,
-                        local_dispatch,
-                        observers,
-                    },
-                ),
-                None => {
-                    tracing::debug!(function_id = %id, "functionregistered for a function no longer registered")
-                }
-            },
+            }
             Message::ObserverAdded {
                 function_id,
                 namespace,
@@ -4305,6 +4637,97 @@ impl IIIClient {
         Ok(())
     }
 
+    /// Consume only an unambiguous reply for this socket's namespace. A
+    /// regular HTTP export has no success reply; a policy HTTP export can
+    /// only get a refusal. Neither can consume a `FunctionRegistered`.
+    fn confirm_registration(
+        &self,
+        id: &str,
+        namespace: &str,
+        current: Option<&Arc<FunctionEntry>>,
+    ) -> bool {
+        let pending = {
+            let mut replies = self.inner.registration_replies.lock_or_recover();
+            if replies.namespace() != namespace
+                || !matches!(
+                    replies.slots.get(id),
+                    Some(RegistrationReplySlot::Pending { http: false, .. })
+                )
+            {
+                return false;
+            }
+            replies.slots.remove(id)
+        };
+        let epoch = self.connection_epoch();
+        let accepted = current.is_some_and(|entry| {
+            let matches = matches!(pending, Some(RegistrationReplySlot::Pending { entry: ref written, .. })
+                if std::ptr::eq(written.as_ptr(), Arc::as_ptr(entry)));
+            if matches && entry.function_policy && entry.sent_on(epoch) {
+                entry.set_policy_reply(Some((epoch, Ok(()))));
+                self.inner.registration_changed.notify_waiters();
+            }
+            matches
+        });
+        if let Some(entry) = current {
+            // The reply may have belonged to a removed predecessor. The
+            // replacement can now publish, but must get its own confirmation.
+            self.reconcile_registration(entry);
+        }
+        accepted
+    }
+
+    fn reject_function_registration(
+        &self,
+        id: &str,
+        namespace: &str,
+        code: &str,
+        owner_worker_id: &str,
+    ) {
+        let current = self.function_entry(id);
+        let (matches_namespace, predecessor, retired) = {
+            let mut replies = self.inner.registration_replies.lock_or_recover();
+            if replies.namespace() != namespace {
+                (false, None, false)
+            } else {
+                match replies.slots.get_mut(id) {
+                    Some(slot @ RegistrationReplySlot::Pending { .. })
+                        if code == FUNCTION_NAMESPACE_CONFLICT && owner_worker_id.is_empty() =>
+                    {
+                        // An engine-owned export can revoke a registration out
+                        // of band. This need not be the pending write's reply.
+                        (
+                            true,
+                            Some(std::mem::replace(slot, RegistrationReplySlot::Ambiguous)),
+                            false,
+                        )
+                    }
+                    Some(RegistrationReplySlot::Pending { .. }) => {
+                        (true, replies.slots.remove(id), true)
+                    }
+                    _ => (true, None, false),
+                }
+            }
+        };
+        let Some(entry) = current else { return };
+        let epoch = self.connection_epoch();
+        if !entry.function_policy {
+            self.release_function(&entry);
+        } else if matches_namespace
+            && entry.sent_on(epoch)
+            && predecessor.as_ref().is_none_or(|slot| {
+                matches!(slot, RegistrationReplySlot::Pending { entry: written, .. }
+                    if std::ptr::eq(written.as_ptr(), Arc::as_ptr(&entry)))
+            })
+        {
+            entry.set_policy_reply(Some((epoch, Err(code.to_owned()))));
+            self.release_function(&entry);
+            self.inner.registration_changed.notify_waiters();
+        }
+        if retired && entry.function_policy {
+            self.reconcile_registration(&entry);
+        }
+    }
+
     /// Dispatch a `RegistrationRejected` message by its `code`.
     ///
     /// A worker-name conflict is fatal: the engine has closed the connection
@@ -4333,22 +4756,19 @@ impl IIIClient {
                 );
             }
             (FUNCTION_NAMESPACE_CONFLICT, _) => {
-                let entry = function_id
-                    .as_deref()
-                    .and_then(|id| self.function_entry(id));
-                let function_id = function_id.as_deref().unwrap_or("<unknown>");
+                let id = function_id.as_deref();
                 // Another worker hosts it: calls go through the engine to
                 // that host, and this worker's observer set is void.
                 tracing::warn!(
                     code = %code,
                     namespace = %namespace,
-                    function_id = %function_id,
+                    function_id = %id.unwrap_or("<unknown>"),
                     owner_worker_id = %owner_worker_id,
                     "function registration rejected: another worker in this namespace already \
                      hosts this function id; the worker keeps serving its other functions"
                 );
-                if let Some(entry) = entry {
-                    self.release_function(&entry);
+                if let Some(id) = id {
+                    self.reject_function_registration(id, &namespace, &code, &owner_worker_id);
                 }
             }
             (_, Some(id)) => {
@@ -4359,9 +4779,7 @@ impl IIIClient {
                     "function registration rejected ({code}): {id} is not registered; the \
                      worker keeps serving its other functions"
                 );
-                if let Some(entry) = self.function_entry(id) {
-                    self.release_function(&entry);
-                }
+                self.reject_function_registration(id, &namespace, &code, &owner_worker_id);
             }
             (_, None) => {
                 tracing::error!(
@@ -4437,17 +4855,21 @@ impl IIIClient {
         result: Option<Value>,
         error: Option<ErrorBody>,
     ) {
-        let sender = self.inner.pending.lock_or_recover().remove(&invocation_id);
+        let result = match error {
+            Some(error) => Err(Error::Remote {
+                code: error.code,
+                message: error.message,
+                stacktrace: error.stacktrace,
+                details: error.details.map(Box::new),
+            }),
+            None => Ok(result.unwrap_or(Value::Null)),
+        };
+        self.complete_pending_call(invocation_id, result);
+    }
+
+    fn complete_pending_call(&self, id: Uuid, result: Result<Value, Error>) {
+        let sender = self.inner.pending.lock_or_recover().remove(&id);
         if let Some(sender) = sender {
-            let result = match error {
-                Some(error) => Err(Error::Remote {
-                    code: error.code,
-                    message: error.message,
-                    stacktrace: error.stacktrace,
-                    details: error.details.map(Box::new),
-                }),
-                None => Ok(result.unwrap_or(Value::Null)),
-            };
             let _ = sender.send(result);
         }
     }
@@ -4635,6 +5057,13 @@ impl IIIClient {
         self.inner
             .engine_observe_last
             .store(observe, Ordering::Relaxed);
+        if !observe {
+            self.inner
+                .registration_replies
+                .lock_or_recover()
+                .slots
+                .clear();
+        }
         self.register_negotiated_functions(v2);
         let epoch = self.connection_epoch();
         let held = std::mem::take(&mut *self.inner.held_frames.lock_or_recover());
@@ -4713,17 +5142,23 @@ impl IIIClient {
     /// Recompute registrations that needed to wait for this socket's ack.
     fn register_negotiated_functions(&self, v2: bool) {
         let epoch = self.connection_epoch();
-        let pending: Vec<(Arc<FunctionEntry>, Message)> = self
+        let pending: Vec<_> = self
             .functions()
             .values()
             .filter(|data| data.observe.needs_v2() || data.observe.function_policy)
-            .map(|data| (data.observe.clone(), data.message.to_message()))
+            .map(|data| {
+                (
+                    data.observe.clone(),
+                    data.message.to_message(),
+                    data.message.invocation.is_some(),
+                )
+            })
             .collect();
         if v2 {
             self.inner.warned_unsupported.lock_or_recover().clear();
         }
         let mut unsupported = Vec::new();
-        for (entry, message) in pending {
+        for (entry, message, http) in pending {
             if entry.needs_v2() && !v2 {
                 if entry.sent_on(epoch) {
                     self.withdraw_registration(&entry);
@@ -4734,7 +5169,7 @@ impl IIIClient {
                 unsupported.push(entry.id.clone());
             } else {
                 match Self::prepare_envelope(&message) {
-                    Ok(envelope) => self.send_registration(&entry, envelope),
+                    Ok(envelope) => self.send_registration(&entry, http, envelope),
                     Err(error) => tracing::warn!(error = %error, "registration rejected locally"),
                 }
             }
@@ -4747,6 +5182,8 @@ impl IIIClient {
     /// with local dispatch off and its observers removed here.
     fn withdraw_registration(&self, entry: &Arc<FunctionEntry>) {
         entry.unmark_sent();
+        entry.set_policy_reply(None);
+        self.inner.registration_changed.notify_waiters();
         let _ = self.send_message(Message::UnregisterFunction {
             id: entry.id.clone(),
         });

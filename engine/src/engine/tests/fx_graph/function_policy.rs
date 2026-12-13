@@ -390,7 +390,9 @@ async fn no_reference_legacy_route_does_not_project_or_create_context() {
     let (legacy, mut frames) = connect(&engine, NS).await;
     register(&engine, &legacy, "legacy::run", None).await;
     let handler = engine.functions.get_handler(NS, "legacy::run").unwrap();
-    let mut project = || panic!("the no-reference route must not project payloads");
+    let mut project = |_: &crate::fx::function_policy::ReferencePlan| {
+        panic!("the no-reference route must not project payloads")
+    };
     for active in [false, true] {
         if active {
             let (host, _) = connect(&engine, NS).await;
@@ -628,6 +630,63 @@ async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
     denied(&mut replies).await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert!(frames.try_recv().is_err());
+
+    engine.functions.remove(NS, "flow::middleware");
+    let marker = json!({"type":"string", "x-iii-function-ref":true});
+    policy(
+        &engine,
+        &selector,
+        "flow::middleware",
+        None,
+        Some(
+            json!({"type":"object", "required":["function_id", "payload"], "properties":{
+                "function_id": marker,
+                "payload": {"type":"object", "required":["cb"], "properties":{"cb": marker}}
+            }}),
+        ),
+    )
+    .await;
+    let mut preview = call(FX_CHECK, None, None);
+    if let Message::InvokeFunction { data, .. } = &mut preview {
+        *data = json!({"calls":[
+            {"function_id": SELECT, "namespace": NS, "payload": {}},
+            {"function_id": SELECT, "namespace": NS, "payload": {"cb": bounded}}
+        ]});
+    }
+    engine.router_msg(&caller, &preview).await.unwrap();
+    let Message::InvocationResult {
+        result: Some(result),
+        ..
+    } = next_protocol_frame(&mut replies).await
+    else {
+        panic!("expected FX check results for the middleware");
+    };
+    assert_eq!(result["decisions"][0]["error"]["code"], "FX_DENIED");
+    assert_eq!(
+        result["decisions"][1]["error"]["code"],
+        "route_undetermined"
+    );
+    assert!(frames.try_recv().is_err());
+    engine
+        .router_msg(&caller, &invoke(SELECT, json!({}), None, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        result["decisions"][0]["error"],
+        json!(denied(&mut replies).await)
+    );
+    assert!(frames.try_recv().is_err());
+    engine
+        .router_msg(&caller, &invoke(SELECT, json!({"cb": bounded}), None, None))
+        .await
+        .unwrap();
+    let (id, reference) = delivery(&mut frames, "flow::middleware").await;
+    assert!(reference.is_none());
+    answer(&engine, &selector, id, "flow::middleware").await;
+    assert!(matches!(
+        next_protocol_frame(&mut replies).await,
+        Message::InvocationResult { error: None, .. }
+    ));
 }
 
 #[tokio::test]
@@ -645,6 +704,25 @@ async fn only_the_exact_policy_free_replacement_can_run_before_publication() {
     )
     .await;
     policy(&engine, &owner, SELECT, None, None).await;
+    let (tx, mut proxied_replies) = mpsc::channel(32);
+    let mut session = super::super::session_with_hooks(None, None);
+    session.namespaces.insert(NS.into(), vec![SELECT.into()]);
+    Arc::make_mut(&mut session.config).middleware_function_id = Some("flow::middleware".into());
+    let proxied = WorkerConnection::with_session(tx, session);
+    engine.worker_registry.register_worker(proxied.clone());
+    engine.register_function_handler_ns(
+        NS,
+        make_request("flow::middleware"),
+        Handler::new(|input| async move { FunctionResult::Success(Some(input)) }),
+    );
+    assign(
+        &engine,
+        &owner,
+        "declared",
+        json!({"read":"all","connects":"all"}),
+    );
+    let scope = owner.fx_scope.current.load_full().unwrap();
+    let path = crate::fx::context::FxPath::root(&scope);
 
     let listener = engine.functions.observer_listener_for_test();
     for marked in [false, true] {
@@ -678,7 +756,30 @@ async fn only_the_exact_policy_free_replacement_can_run_before_publication() {
         let new = engine.functions.get_handler(NS, SELECT).unwrap();
         assert!(!Arc::ptr_eq(&new, &old));
         assert!(engine.fx_graphs.route_evidence(NS, SELECT, &new).is_none());
-        assert!(engine.middleware_refuses_fx_route(NS, SELECT, None));
+        assert_eq!(engine.middleware_refuses_fx_route(NS, SELECT, None), marked);
+        assert!(engine.middleware_refuses_fx_route(NS, SELECT, Some(&path)));
+        assert!(
+            engine
+                .fx_graphs
+                .check_route(NS, SELECT, &new, Some(&path), RouteInput::Static)
+                .is_err()
+        );
+        engine
+            .router_msg(&proxied, &invoke(SELECT, json!({}), None, None))
+            .await
+            .unwrap();
+        if marked {
+            denied(&mut proxied_replies).await;
+        } else {
+            let Message::InvocationResult {
+                result: Some(envelope),
+                ..
+            } = next_protocol_frame(&mut proxied_replies).await
+            else {
+                panic!("the proven policy-free handler must not block middleware");
+            };
+            assert_eq!(envelope["function_id"], SELECT);
+        }
 
         let preview = preview_one(&engine, json!({}));
         assert_eq!(preview["allowed"], !marked);
