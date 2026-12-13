@@ -110,7 +110,10 @@ fn unpack(bundle: &[u8], dir: &Path, to: &Path) -> Result<(), String> {
                 .map_err(|e| format!("{name} could not be linked into the bundle's copy: {e}"))?;
         }
     }
-    Ok(())
+    // The copy sits inside the project, and python-dotenv's `load_dotenv()` looks for a `.env` up
+    // the parent folders: an empty one here (the bundle never holds one) stops it at the copy.
+    std::fs::write(to.join(".env"), "")
+        .map_err(|e| format!("the bundle's copy could not be written: {e}"))
 }
 
 #[cfg(unix)]
@@ -190,12 +193,19 @@ async fn with_engine(
         .build()
         .await
         .map_err(failed)?;
+    let mut started = Ok(());
     for worker in engine.running() {
-        worker
+        started = worker
             .worker
             .start_background_tasks(worker.shutdown_tx.subscribe(), worker.shutdown_tx.clone())
-            .await
-            .map_err(failed)?;
+            .await;
+        if started.is_err() {
+            break;
+        }
+    }
+    if let Err(e) = started {
+        let _ = engine.destroy().await;
+        return Err(failed(e));
     }
     let url = format!("ws://127.0.0.1:{port}");
     let reader = iii_sdk::register_worker(
@@ -343,6 +353,8 @@ fn summary(stderr: &str) -> String {
 /// stderr is read as it comes (a full pipe would stall it), keeping the end.
 struct Worker {
     child: tokio::process::Child,
+    /// The process group, kept after the shell exits: what it spawned may still run.
+    group: Option<u32>,
     stderr: Arc<Mutex<Vec<u8>>>,
     reading: tokio::task::JoinHandle<()>,
 }
@@ -378,7 +390,8 @@ impl Worker {
         let mut child = command
             .spawn()
             .map_err(|e| format!("`{start}` did not start: {e}"))?;
-        *RUNNING.lock().unwrap() = child.id();
+        let group = child.id();
+        *RUNNING.lock().unwrap() = group;
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let mut pipe = child.stderr.take();
         let kept = stderr.clone();
@@ -394,6 +407,7 @@ impl Worker {
         });
         Ok(Self {
             child,
+            group,
             stderr,
             reading,
         })
@@ -415,11 +429,14 @@ impl Worker {
     }
 
     fn stop(&mut self) {
-        RUNNING.lock().unwrap().take();
+        // Held through the kill, so an interrupt that exits the build waits for it.
+        let mut running = RUNNING.lock().unwrap();
         #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            kill_group(pid);
+        if let Some(group) = self.group {
+            kill_group(group);
         }
+        running.take();
+        drop(running);
         let _ = self.child.start_kill();
     }
 }
@@ -555,6 +572,32 @@ mod tests {
             loud.contains("exited") && loud.contains("Error: boom"),
             "{loud:.300}"
         );
+
+        // The shell exits and leaves a child behind: its group is still stopped.
+        let pid_file = dir.path().join("sleeper.pid");
+        let orphan = capture(
+            dir.path(),
+            &bundle,
+            &format!("sleep 300 & echo $! > {}; exit 3", pid_file.display()),
+            &dir.path().join(".iii"),
+            FIRST,
+        )
+        .await
+        .unwrap_err();
+        assert!(orphan.contains("exited"), "{orphan}");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        for _ in 0..50 {
+            if !alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!alive(), "the worker's child {pid} still runs");
     }
 
     #[cfg(unix)]
@@ -574,7 +617,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            said.contains("files: index.mjs node_modules written deps: iii-sdk"),
+            said.contains("files: .env index.mjs node_modules written deps: iii-sdk"),
             "{said}"
         );
         assert!(

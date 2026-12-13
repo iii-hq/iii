@@ -70,8 +70,8 @@ pub fn detect(dir: &Path) -> Result<Option<Lang>, CliError> {
     if own.is_file() {
         let text = std::fs::read_to_string(&own)
             .map_err(|e| CliError::failed(format!("cannot read {}: {e}", own.display())))?;
-        // A manifest that is not YAML is reported by the bundle path.
-        let doc: Value = serde_yaml::from_str(&text).unwrap_or(Value::Null);
+        let doc: Value = serde_yaml::from_str(&text)
+            .map_err(|e| CliError::usage(format!("{} is not valid YAML: {e}", own.display())))?;
         deploy = doc.get("deploy").and_then(Value::as_str).map(String::from);
         bin = doc.get("bin").and_then(Value::as_str).map(String::from);
     }
@@ -250,7 +250,13 @@ pub fn compile(lang: &Lang, dir: &Path, target: &str) -> Result<Vec<u8>, CliErro
             let bytes = std::fs::read(&out)
                 .map_err(|e| CliError::failed(format!("cannot read {}: {e}", out.display())));
             let _ = std::fs::remove_file(&out);
-            bytes
+            // `go build -o` of a package other than `main` succeeds with an `ar` archive.
+            match bytes {
+                Ok(b) if b.starts_with(b"!<arch>\n") => Err(CliError::failed(format!(
+                    "go build for {target} made a library, not a program: the worker's folder must hold `package main`"
+                ))),
+                other => other,
+            }
         }
     }
 }
@@ -456,5 +462,12 @@ mod tests {
         assert_eq!(d(&[]), None);
         let none = project(&[("iii.worker.yaml", "deploy: binary\n")]);
         assert_eq!(detect(none.path()).unwrap_err().code, 2);
+        let broken = project(&[("iii.worker.yaml", "deploy: [binary\n"), ("go.mod", "")]);
+        let error = detect(broken.path()).unwrap_err();
+        assert!(
+            error.message.contains("not valid YAML"),
+            "{}",
+            error.message
+        );
     }
 }
