@@ -7,7 +7,9 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Compose sets III_FX for each worker that it starts. New reads it once.
@@ -28,14 +30,28 @@ func parseFxEnv(env string) (*workerFx, error) {
 	if env == "" {
 		return nil, nil
 	}
+	// Check JSON syntax without decoding strings: encoding/json replaces invalid
+	// UTF-8 and unpaired surrogates with U+FFFD when it decodes text.
 	decoder := json.NewDecoder(strings.NewReader(env))
+	var raw json.RawMessage
+	if err := decoder.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("%s is not valid JSON: %w", fxEnv, err)
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return nil, fmt.Errorf("%s is not valid JSON: extra data after the first value", fxEnv)
+	}
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("%s is not valid JSON: invalid UTF-8", fxEnv)
+	}
+	if hasLoneFxSurrogate(raw) {
+		return nil, fmt.Errorf("%s is not valid JSON: unpaired UTF-16 surrogate", fxEnv)
+	}
+
+	decoder = json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {
 		return nil, fmt.Errorf("%s is not valid JSON: %w", fxEnv, err)
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return nil, fmt.Errorf("%s is not valid JSON: extra data after the first value", fxEnv)
 	}
 	object, ok := value.(map[string]any)
 	if !ok {
@@ -68,6 +84,34 @@ func parseFxEnv(env string) (*workerFx, error) {
 		}
 	}
 	return fx, nil
+}
+
+// hasLoneFxSurrogate scans syntax-checked JSON, so every backslash starts a
+// string escape and every Unicode escape has four hex digits.
+func hasLoneFxSurrogate(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++ // Consume the escape, including a literal backslash before a u.
+		if raw[i] != 'u' {
+			continue
+		}
+		unit, _ := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+		i += 4
+		if unit < 0xd800 || unit > 0xdfff {
+			continue
+		}
+		if unit >= 0xdc00 || len(raw)-i < 7 || raw[i+1] != '\\' || raw[i+2] != 'u' {
+			return true
+		}
+		low, _ := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
+		if low < 0xdc00 || low > 0xdfff {
+			return true
+		}
+		i += 6 // Consume the matching low surrogate.
+	}
+	return false
 }
 
 func fxUnexpectedKey(object map[string]any, allowed ...string) (key string, found bool) {

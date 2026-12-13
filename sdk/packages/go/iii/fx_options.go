@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 )
 
 // FxOptions configures the worker's dispatch tiers. At least one tier is required.
@@ -60,6 +61,12 @@ func (g FxGrant) MarshalJSON() ([]byte, error) {
 	}
 	if g.Names == nil {
 		return []byte(`[]`), nil
+	}
+	// Check the original names before json.Marshal replaces invalid UTF-8.
+	for _, name := range g.Names {
+		if !utf8.ValidString(name) {
+			return nil, fmt.Errorf("FxGrant name %q is not valid UTF-8", name)
+		}
 	}
 	return json.Marshal(g.Names)
 }

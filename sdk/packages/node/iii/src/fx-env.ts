@@ -60,7 +60,9 @@ function isOneOf<T extends string>(choices: readonly T[], value: unknown): value
 // Keep the checks in sync with crates/iii-fx-policy/src/{names,limit}.rs.
 function isSelector(value: string): boolean {
   const parts = value.split(':')
-  return parts.length === 1 ? NAME.test(value) : parts.length === 2 && parts.every((part) => part.length > 0)
+  if (parts.length === 1) return NAME.test(value)
+  // JSON.parse accepts lone surrogates; the Unicode flag leaves valid pairs intact.
+  return parts.length === 2 && parts.every((part) => part.length > 0) && !/[\uD800-\uDFFF]/u.test(value)
 }
 
 function isConnection(value: string): boolean {

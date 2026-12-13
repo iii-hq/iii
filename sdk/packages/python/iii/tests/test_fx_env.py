@@ -117,7 +117,7 @@ def test_option_tiers_fill_missing_env_tiers(
     else:
         monkeypatch.setenv(FX_ENV, json.dumps({"ceiling": ceiling}))
     monkeypatch.setenv("III_ISOLATION", "mock-isolation")
-    read = ["order_items-2", "Audit:Events"]
+    read = ["order_items-2.v2", "Audit:Events", "orders:🐱", "orders:\ufffd", "orders:e\u0301"]
     fx: FxOptions = {
         "tiers": [
             {
@@ -188,6 +188,16 @@ def test_env_tiers_are_registered_and_win_over_option_tiers(
         (None, {"tiers": [], "ceiling": "confirmed"}, "InitOptions.fx"),
         (None, {}, "InitOptions.fx"),
         (None, {"tiers": None}, 'InitOptions.fx "tiers"'),
+        (
+            json.dumps({"tiers": [{"name": "tier", "grade": "declared", "effects": {"read": ["orders:\ud800"]}}]}),
+            None,
+            'III_FX "tiers"',
+        ),
+        (
+            None,
+            {"tiers": [{"name": "tier", "grade": "declared", "effects": {"write": ["\udc00:Events"]}}]},
+            'InitOptions.fx "tiers"',
+        ),
         ('{"tiers":[{"name":"env","grade":"declared","effects":{}}]}', {"tiers": []}, 'InitOptions.fx "tiers"'),
         ('{"tiers":null}', {"tiers": [{"name": "opt", "grade": "declared", "effects": {}}]}, 'III_FX "tiers"'),
     ],
@@ -196,7 +206,7 @@ def test_invalid_fx_fails_before_startup(
     engine: FakeEngine,
     monkeypatch: pytest.MonkeyPatch,
     env: str | None,
-    option: FxOptions,
+    option: FxOptions | None,
     error: str,
 ) -> None:
     if env is None:

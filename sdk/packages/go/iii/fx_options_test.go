@@ -13,7 +13,7 @@ func testFxOptions() FxOptions {
 		Name:  "option-tier",
 		Grade: FxGradeSelfDeclared,
 		Effects: FxEffects{
-			Read:     &FxGrant{Names: []string{"orders", "Mixed Worker:Kind/Value"}},
+			Read:     &FxGrant{Names: []string{"orders", "Mixed Worker:Kind/Value", "orders:�"}},
 			Write:    &FxGrant{},
 			Delete:   &FxGrant{All: true},
 			Connects: &FxGrant{Names: []string{"orders:PRIMARY.DB-1"}},
@@ -24,7 +24,7 @@ func testFxOptions() FxOptions {
 }
 
 func TestFxRegistrationWire(t *testing.T) {
-	const optionTiers = `[{"name":"option-tier","grade":"self-declared","effects":{"read":["orders","Mixed Worker:Kind/Value"],"write":[],"delete":"all","connects":["orders:PRIMARY.DB-1"],"io":true},"unknown":["Legacy::module_1::get-2"]}]`
+	const optionTiers = `[{"name":"option-tier","grade":"self-declared","effects":{"read":["orders","Mixed Worker:Kind/Value","orders:�"],"write":[],"delete":"all","connects":["orders:PRIMARY.DB-1"],"io":true},"unknown":["Legacy::module_1::get-2"]}]`
 	const envTiers = `[{"name":"env-tier","grade":"proven","effects":{"read":"all"},"unknown":"all"}]`
 	const warning = `III_FX "tiers" take precedence over WithFx tiers`
 	for _, tc := range []struct {
@@ -94,12 +94,17 @@ func TestFxInvalidStartup(t *testing.T) {
 	falseIO.Tiers[0].Effects.IO = new(false)
 	badGrant := testFxOptions()
 	badGrant.Tiers[0].Effects.Read.All = true
+	invalidBytes := testFxOptions()
+	invalidBytes.Tiers[0].Effects.Read.Names = []string{"orders:\xff"}
 	for _, tc := range []struct {
 		name, env, want string
 		option          Option
 	}{
 		{name: "malformed env despite valid option", env: `{"tiers":`, option: validOption, want: "III_FX is not valid JSON"},
 		{name: "invalid env tiers despite valid option", env: `{"tiers":null}`, option: validOption, want: `III_FX "tiers"`},
+		{name: "invalid UTF-8 in env selector", env: fxEnvWithReadSelector("\"orders:\xff\""), option: validOption, want: "invalid UTF-8"},
+		{name: "lone surrogate in env selector", env: fxEnvWithReadSelector(`"orders:\uD800"`), option: validOption, want: "unpaired UTF-16 surrogate"},
+		{name: "invalid UTF-8 option despite valid env tiers", env: envTier, option: WithFx(invalidBytes), want: `FxGrant name "orders:\xff" is not valid UTF-8`},
 		{name: "invalid option despite valid env tiers", env: envTier, option: WithFx(badGrade), want: `WithFx "tiers"`},
 		{name: "empty option", option: WithFx(FxOptions{Tiers: []FxTier{}}), want: "nonempty array"},
 		{name: "false option io", option: WithFx(falseIO), want: `"io" must be true or omitted`},

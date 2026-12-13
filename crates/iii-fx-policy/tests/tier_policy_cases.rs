@@ -4,7 +4,7 @@
 //! `evaluate`, and compares the result with the expected JSON. A denial is
 //! compared as the JSON of `Denial`, so its field names are part of the contract.
 
-use iii_fx_policy::{CallSummary, Denial, NamedTier, ScopeLimit, builtin, evaluate};
+use iii_fx_policy::{CallSummary, Denial, NamedTier, PolicyError, ScopeLimit, builtin, evaluate};
 use serde_json::{Value, json};
 
 const FIXTURE: &str = include_str!("../../../sdk/fixtures/fx/tier-policy-cases.json");
@@ -122,4 +122,26 @@ fn built_in_read_only_reads_but_does_not_write() {
     }))
     .expect("call parses");
     assert!(evaluate(&read_only, &write).is_err());
+}
+
+fn tier(name: &str) -> NamedTier {
+    serde_json::from_value(json!({"name": name, "effects": {}, "grade": "declared"}))
+        .expect("valid tier")
+}
+
+#[test]
+fn tier_validation_reports_the_first_repeated_name_in_input_order() {
+    let tiers = [tier("a"), tier("z"), tier("z"), tier("a")];
+    assert!(matches!(
+        ScopeLimit::validate_tiers(&tiers),
+        Err(PolicyError::Repeated { what: "tier name", value }) if value == "z"
+    ));
+}
+
+#[test]
+fn scope_preserves_the_written_order_of_unique_tiers() {
+    let origin = serde_json::from_value(json!({"worker": "support"})).expect("origin");
+    let tiers = vec![tier("z"), tier("a")];
+    let scope = ScopeLimit::new(origin, tiers.clone()).expect("unique tiers");
+    assert_eq!(scope.tiers(), tiers);
 }

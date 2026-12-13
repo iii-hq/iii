@@ -250,15 +250,8 @@ impl FxGraphs {
                 view.hop.effective_grade(),
             )
         };
-        outcome.map_err(|denial| {
-            denial_error(
-                &denial,
-                path.as_ref(),
-                grade,
-                entered.calls(),
-                snapshot.version(),
-            )
-        })?;
+        outcome
+            .map_err(|denial| denial_error(&denial, grade, entered.calls(), snapshot.version()))?;
         Ok(entered)
     }
 }

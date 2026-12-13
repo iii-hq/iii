@@ -3,7 +3,7 @@
 //! origin. The evaluator intersects the scopes and never lets a scope without a
 //! limit clear an ancestor's restriction: such a scope is simply not in the path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
 use serde::ser::{Serialize, SerializeMap, Serializer};
@@ -90,11 +90,9 @@ impl ScopeLimit {
         if tiers.is_empty() {
             return Err(PolicyError::Empty { what: "tiers" });
         }
-        for (index, tier) in tiers.iter().enumerate() {
-            if tiers[..index]
-                .iter()
-                .any(|earlier| earlier.name() == tier.name())
-            {
+        let mut names = HashSet::with_capacity(tiers.len());
+        for tier in tiers {
+            if !names.insert(tier.name()) {
                 return Err(PolicyError::Repeated {
                     what: "tier name",
                     value: tier.name().to_string(),

@@ -88,7 +88,12 @@ const makeWorker = (fx?: FxOptions) =>
 const optionTier = {
   name: 'app.1-default',
   grade: 'proven',
-  effects: { read: ['orders', 'Any Worker:A Type'], write: [], connects: ['orders:DB.URL-1'], io: true },
+  effects: {
+    read: ['orders.v2', 'Any Worker:A Type', 'orders:🐱', 'orders:\uFFFD', 'orders:e\u0301'],
+    write: [],
+    connects: ['orders:DB.URL-1'],
+    io: true,
+  },
   unknown: ['legacy::V1::get_by-id'],
 } as const satisfies FxTier
 const envTier = {
@@ -230,8 +235,11 @@ describe('III_FX in engine::workers::register', () => {
     }
   })
 
-  it('rejects malformed env before dialing, even with valid option tiers', () => {
-    vi.stubEnv('III_FX', '{"ceiling":"confirmed","tiers":{}}')
+  it.each([
+    '{"ceiling":"confirmed","tiers":{}}',
+    JSON.stringify({ tiers: [{ ...optionTier, effects: { read: ['orders:\uD800'] } }] }),
+  ])('rejects malformed env before dialing, even with valid option tiers: %s', (env) => {
+    vi.stubEnv('III_FX', env)
     expect(() => makeWorker({ tiers: [optionTier] })).toThrow('III_FX "tiers"')
     expect(sockets).toHaveLength(0)
   })
@@ -245,6 +253,7 @@ describe('III_FX in engine::workers::register', () => {
     { label: 'null grant', fx: { tiers: [{ ...optionTier, effects: { write: null } }] } },
     { label: 'null unknown', fx: { tiers: [{ ...optionTier, unknown: null }] } },
     { label: 'multi-colon selector', fx: { tiers: [{ ...optionTier, effects: { delete: ['a:b:c'] } }] } },
+    { label: 'lone surrogate selector', fx: { tiers: [{ ...optionTier, effects: { write: ['\uDC00:Events'] } }] } },
     { label: 'wrong connection worker', fx: { tiers: [{ ...optionTier, effects: { connects: ['UPPER:DB'] } }] } },
     { label: 'wrong connection key', fx: { tiers: [{ ...optionTier, effects: { connects: ['a:b:c'] } }] } },
     { label: 'empty function segment', fx: { tiers: [{ ...optionTier, unknown: ['a::::b'] }] } },

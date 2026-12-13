@@ -65,6 +65,11 @@ const REATTACH_EVICT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// bounded by the legacy grace timer (explicit namespace or name wait).
 const MAX_WAITING_REGISTRATION_BYTES: usize = crate::workers::worker::MAX_JSON_MESSAGE_BYTES;
 
+/// Bound the staging overhead even when a peer sends empty or tiny frames.
+const MAX_FX_ADMISSION_FRAMES: usize = 4096;
+
+type FxAdmission = futures_util::future::BoxFuture<'static, anyhow::Result<()>>;
+
 /// Function provided by the standalone `queue` worker in each project
 /// namespace. The engine owns receipt generation and uses this function only
 /// as the durable transport boundary.
@@ -1909,6 +1914,7 @@ impl Engine {
         worker: &WorkerConnection,
         msg: Message,
         hold: &mut crate::observer::ReportHold,
+        admission: &mut Option<FxAdmission>,
     ) -> anyhow::Result<()> {
         match msg {
             Message::InvocationsObserved { items } => {
@@ -1941,6 +1947,10 @@ impl Engine {
                     None => self.router_msg_owned(worker, msg).await,
                 }
             }
+            msg @ Message::InvokeFunction { .. } => {
+                self.dispatch_msg_inner(worker, Cow::Owned(msg), Some(admission))
+                    .await
+            }
             msg => self.router_msg_owned(worker, msg).await,
         }
     }
@@ -1971,19 +1981,21 @@ impl Engine {
             );
             return Ok(());
         }
-        self.dispatch_msg_inner(worker, Cow::Owned(msg)).await
+        self.dispatch_msg_inner(worker, Cow::Owned(msg), None).await
     }
 
     /// Applies `msg` unconditionally. The drain calls this directly to bypass
     /// the buffer check that `router_msg` performs.
     async fn dispatch_msg(&self, worker: &WorkerConnection, msg: &Message) -> anyhow::Result<()> {
-        self.dispatch_msg_inner(worker, Cow::Borrowed(msg)).await
+        self.dispatch_msg_inner(worker, Cow::Borrowed(msg), None)
+            .await
     }
 
     async fn dispatch_msg_inner(
         &self,
         worker: &WorkerConnection,
         msg: Cow<'_, Message>,
+        socket_admission: Option<&mut Option<FxAdmission>>,
     ) -> anyhow::Result<()> {
         match msg.as_ref() {
             Message::InvokeFunction {
@@ -2616,8 +2628,8 @@ impl Engine {
                     }
 
                     Some(crate::protocol::CallAction::Void) | None => {
-                        // A tiered SDK announces with void and can send its first call
-                        // immediately. Do not read the next frame before installing its limit.
+                        // A tiered SDK can send its first call immediately. Do not
+                        // dispatch subsequent frames until its limit is installed.
                         let tier_announcement = function_id == "engine::workers::register"
                             && data.get("fx").is_some_and(|fx| fx.get("tiers").is_some())
                             && self.is_engine_owned_builtin(
@@ -2644,8 +2656,10 @@ impl Engine {
                         else {
                             unreachable!("matched InvokeFunction above");
                         };
-                        let installed =
-                            tier_announcement.then(|| worker.fx_scope.installed.notified());
+                        // Subscribe before spawning: publication can happen before
+                        // the socket first polls its admission future.
+                        let installed = tier_announcement
+                            .then(|| worker.fx_scope.installed.clone().notified_owned());
                         let task = self.spawn_invoke_function(
                             worker,
                             function_id,
@@ -2660,16 +2674,24 @@ impl Engine {
                             fx_path,
                         );
                         if let Some(installed) = installed {
-                            // The rest of the registration may replay observers or
-                            // dispatch hooks that need this socket to read again.
-                            tokio::select! {
-                                biased;
-                                _ = installed => {},
-                                result = task => {
-                                    result?;
-                                    self.abort_namespace_resolution(worker);
-                                    return Err(anyhow::anyhow!("FX worker announcement did not install its limit"));
+                            let admission = async move {
+                                // The rest of registration may replay observers or run hooks
+                                // that need the socket to dispatch replies. Wait for scope
+                                // publication, not for the whole registration task.
+                                tokio::select! {
+                                    biased;
+                                    _ = installed => Ok(()),
+                                    result = task => {
+                                        result?;
+                                        anyhow::bail!("FX worker announcement did not install its limit");
+                                    }
                                 }
+                            };
+                            if let Some(slot) = socket_admission {
+                                *slot = Some(Box::pin(admission));
+                            } else if let Err(error) = admission.await {
+                                self.abort_namespace_resolution(worker);
+                                return Err(error);
                             }
                         }
                         Ok(())
@@ -3813,107 +3835,146 @@ impl Engine {
         let mut oversized_warnings = OversizedWarnings::default();
         let mut report_hold = crate::observer::ReportHold::default();
         let watchdog = idle.map(|idle| self.spawn_idle_watchdog(&worker, peer, idle, ping));
-        loop {
-            tokio::select! {
-                // `biased` + eviction first: once a reattaching successor
-                // evicts this connection, the loop must exit at the very next
-                // iteration instead of draining more buffered frames — a
-                // stale registration replayed from this socket after eviction
-                // would re-claim ids for a retired identity.
+        let mut admission: Option<FxAdmission> = None;
+        let mut staged = VecDeque::new();
+        let mut staged_bytes = 0;
+        let result = loop {
+            let waiting = admission.is_some();
+            let frame = tokio::select! {
+                // Keep cancellation ahead of socket traffic and replay. A
+                // ready admission result dispatches nothing; checking it
+                // first preserves an error when eviction is also ready.
                 biased;
+                admitted = async {
+                    match &mut admission {
+                        Some(wait) => wait.await,
+                        None => std::future::pending().await,
+                    }
+                }, if waiting => {
+                    if let Err(error) = admitted {
+                        break Err(error);
+                    }
+                    admission = None;
+                    continue;
+                }
                 _ = worker.evict.notified() => {
                     tracing::info!(worker_id = %worker.id, peer = %peer, "Worker evicted (reattaching successor or idle_timeout_ms)");
-                    break;
+                    break Ok(());
                 }
                 _ = shutdown_rx.changed() => {
                     tracing::info!(peer = %peer, "Shutdown signal received, closing worker connection");
-                    break;
+                    break Ok(());
                 }
-                frame = ws_rx.next() => {
-                    let frame = match frame {
-                        Some(Ok(Inbound::Message(message))) => Some(Ok(message)),
-                        Some(Ok(Inbound::Oversized(message))) => {
-                            self.answer_oversized(&worker, peer, message, &mut oversized_warnings)
-                                .await;
-                            continue;
-                        }
-                        Some(Err(error)) => Some(Err(error)),
-                        None => None,
-                    };
-                    match frame {
-                        Some(Ok(WsMessage::Text(text))) => {
-                            if text.trim().is_empty() {
-                                continue;
-                            }
-                            match Message::from_frame(&text) {
-                                Ok(msg) => self.route_frame(&worker, msg, &mut report_hold).await?,
-                                Err(err) => {
-                                    self.undecodable_frame(&worker, peer, text.as_bytes(), &err)
-                                        .await;
-                                }
-                            }
-                        }
-                        Some(Ok(WsMessage::Binary(bytes))) => {
-                            // Check for OTEL telemetry frames (OTLP, MTRC, LOGS prefixes).
-                            // Records ingested while the worker handles an
-                            // activation carry its depth, for the loop guard of
-                            // `observability::on-log`.
-                            let handled = match worker.inflight_depth() {
-                                Some(depth) => {
-                                    crate::observer::InvocationCtx::scope(
-                                        Arc::new(
-                                            crate::observer::InvocationCtx::engine_internal_at(
-                                                depth,
-                                            ),
-                                        ),
-                                        handle_telemetry_frame(&bytes, &peer),
-                                    )
-                                    .await
-                                }
-                                None => handle_telemetry_frame(&bytes, &peer).await,
-                            };
-                            if !handled {
-                                // Not a telemetry frame, try to decode as regular protocol message
-                                match Message::from_frame_bytes(&bytes) {
-                                    Ok(msg) => self.route_frame(&worker, msg, &mut report_hold).await?,
-                                    Err(err) => {
-                                        self.undecodable_frame(&worker, peer, &bytes, &err).await;
-                                    }
-                                }
-                            }
-                        }
-                        Some(Ok(WsMessage::Close(_))) => {
-                            tracing::debug!(peer = %peer, "Worker disconnected");
-                            break;
-                        }
-                        Some(Ok(WsMessage::Ping(payload))) => {
-                            let _ = tx.send(Outbound::Raw(WsMessage::Pong(payload))).await;
-                        }
-                        Some(Ok(WsMessage::Pong(_))) => {}
-                        // Reads always yield whole messages, never raw frames.
-                        Some(Ok(WsMessage::Frame(_))) => {}
-                        Some(Err(error)) => {
-                            tracing::warn!(
-                                worker_id = %worker.id,
-                                peer = %peer,
-                                error = %error,
-                                "Worker WebSocket read failed"
-                            );
-                            break;
-                        }
-                        None => break,
+                frame = async {
+                    if !waiting && let Some((inbound, bytes)) = staged.pop_front() {
+                        staged_bytes -= bytes;
+                        Some(Ok(inbound))
+                    } else {
+                        ws_rx.next().await
                     }
+                } => frame,
+            };
+            let inbound = match frame {
+                Some(Ok(inbound)) => inbound,
+                Some(Err(error)) => {
+                    tracing::warn!(worker_id = %worker.id, peer = %peer, error = %error, "Worker WebSocket read failed");
+                    break Ok(());
+                }
+                None => break Ok(()),
+            };
+            // A name holder can stay connected indefinitely. Read control frames
+            // and disconnects now, but stage raw data in wire order so a call or
+            // observer cannot run under the old (possibly absent) scope. The
+            // namespace drain still handles registrations after publication.
+            if waiting {
+                let bytes = match &inbound {
+                    Inbound::Message(WsMessage::Text(text)) => Some(text.len()),
+                    Inbound::Message(WsMessage::Binary(bytes)) => Some(bytes.len()),
+                    Inbound::Oversized(message) => {
+                        Some(message.head.capacity() + message.tail.capacity())
+                    }
+                    _ => None,
+                };
+                if let Some(bytes) = bytes {
+                    if staged.len() >= MAX_FX_ADMISSION_FRAMES
+                        || staged_bytes + bytes > MAX_WAITING_REGISTRATION_BYTES
+                    {
+                        break Err(anyhow::anyhow!("FX admission staging limit exceeded"));
+                    }
+                    staged_bytes += bytes;
+                    staged.push_back((inbound, bytes));
+                    continue;
                 }
             }
-        }
+            let (decoded, bytes) = match inbound {
+                Inbound::Oversized(message) => {
+                    self.answer_oversized(&worker, peer, message, &mut oversized_warnings)
+                        .await;
+                    continue;
+                }
+                Inbound::Message(WsMessage::Text(text)) => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    (Message::from_frame(&text), text.into())
+                }
+                Inbound::Message(WsMessage::Binary(bytes)) => {
+                    // Telemetry sent during an activation carries its depth for
+                    // the `observability::on-log` loop guard.
+                    let handled = match worker.inflight_depth() {
+                        Some(depth) => {
+                            crate::observer::InvocationCtx::scope(
+                                Arc::new(crate::observer::InvocationCtx::engine_internal_at(depth)),
+                                handle_telemetry_frame(&bytes, &peer),
+                            )
+                            .await
+                        }
+                        None => handle_telemetry_frame(&bytes, &peer).await,
+                    };
+                    if handled {
+                        continue;
+                    }
+                    (Message::from_frame_bytes(&bytes), bytes)
+                }
+                Inbound::Message(WsMessage::Close(_)) => {
+                    tracing::debug!(peer = %peer, "Worker disconnected");
+                    break Ok(());
+                }
+                Inbound::Message(WsMessage::Ping(payload)) => {
+                    let pong = Outbound::Raw(WsMessage::Pong(payload));
+                    if waiting {
+                        // Do not let a backed-up writer stall cancellation here.
+                        let _ = tx.try_send(pong);
+                    } else {
+                        let _ = tx.send(pong).await;
+                    }
+                    continue;
+                }
+                Inbound::Message(WsMessage::Pong(_) | WsMessage::Frame(_)) => continue,
+            };
+            match decoded {
+                Ok(msg) => {
+                    if let Err(error) = self
+                        .route_frame(&worker, msg, &mut report_hold, &mut admission)
+                        .await
+                    {
+                        break Err(error);
+                    }
+                }
+                Err(error) => self.undecodable_frame(&worker, peer, &bytes, &error).await,
+            }
+        };
 
         if let Some(watchdog) = watchdog {
             watchdog.abort();
         }
         writer.abort();
+        drop(ws_rx);
+        drop(staged);
+        drop(admission);
         self.cleanup_worker(&worker).await;
         tracing::debug!(peer = %peer, "Worker disconnected (writer aborted)");
-        Ok(())
+        result
     }
 
     /// Closes `worker`'s session once its peer has sent no byte for `idle`,
@@ -4014,10 +4075,7 @@ impl Engine {
                     matched: None,
                     delivered: false,
                 };
-                // A result never waits on report backpressure, so it takes a
-                // hold of its own.
-                let mut hold = crate::observer::ReportHold::default();
-                if let Err(error) = self.route_frame(worker, result, &mut hold).await {
+                if let Err(error) = self.router_msg_owned(worker, result).await {
                     tracing::warn!(worker_id = %worker.id, error = ?error, "Failed to complete an invocation whose result was too large");
                 }
                 "completed the invocation"
@@ -5049,6 +5107,350 @@ fn protocol_message_type(message: &Message) -> &'static str {
 mod tests {
     mod error_details;
     mod fx_graph;
+
+    mod fx_admission {
+        use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+        use axum::{
+            Router,
+            extract::ConnectInfo,
+            http::{HeaderMap, Uri},
+            routing::get,
+        };
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{Value, json};
+        use tokio::{
+            io::AsyncWriteExt,
+            net::{TcpListener, TcpStream},
+            sync::{mpsc, watch},
+            time::{sleep, timeout},
+        };
+        use tokio_tungstenite::{
+            MaybeTlsStream, WebSocketStream, tungstenite::Message as WsMessage,
+        };
+        use uuid::Uuid;
+
+        use crate::{
+            engine::Engine,
+            protocol::DEFAULT_NAMESPACE,
+            worker_connections::WorkerConnection,
+            workers::{
+                engine_fn::EngineFunctionsWorker,
+                observability::metrics::ensure_default_meter,
+                traits::Worker,
+                worker::{
+                    WorkerManagerConfig, WorkerNameConflict, worker_socket::WorkerSocketUpgrade,
+                },
+            },
+        };
+
+        const DEADLINE: Duration = Duration::from_secs(3);
+
+        struct Peer {
+            ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+            worker: WorkerConnection,
+            shutdown: watch::Sender<bool>,
+            finished: mpsc::Receiver<anyhow::Result<()>>,
+            listener: tokio::task::AbortHandle,
+        }
+
+        impl Drop for Peer {
+            fn drop(&mut self) {
+                self.listener.abort();
+            }
+        }
+
+        impl Peer {
+            async fn connect(engine: &Engine) -> Self {
+                // Use the real upgrade and socket handler without starting the
+                // worker manager (which writes a process marker under ~/.iii).
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (shutdown, shutdown_rx) = watch::channel(false);
+                let (done, finished) = mpsc::channel(1);
+                let handler_engine = engine.clone();
+                let app = Router::new().route(
+                    "/",
+                    get(
+                        move |ws: WorkerSocketUpgrade,
+                              ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                              uri: Uri,
+                              headers: HeaderMap| {
+                            let engine = handler_engine.clone();
+                            let shutdown = shutdown_rx.clone();
+                            let done = done.clone();
+                            async move {
+                                ws.on_upgrade(move |socket| async move {
+                                    let result = engine
+                                        .handle_worker(
+                                            socket,
+                                            peer,
+                                            uri,
+                                            headers,
+                                            Arc::new(WorkerManagerConfig {
+                                                worker_name_conflict: WorkerNameConflict::Wait,
+                                                idle_timeout_ms: 0,
+                                                ..Default::default()
+                                            }),
+                                            shutdown,
+                                        )
+                                        .await;
+                                    let _ = done.send(result).await;
+                                })
+                            }
+                        },
+                    ),
+                );
+                let server = tokio::spawn(async move {
+                    axum::serve(
+                        listener,
+                        app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await
+                    .unwrap();
+                });
+                let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+                    .await
+                    .unwrap();
+                let welcome = timeout(DEADLINE, ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let welcome: Value = serde_json::from_str(welcome.to_text().unwrap()).unwrap();
+                assert_eq!(welcome["type"], "workerregistered");
+                let id: Uuid = welcome["worker_id"].as_str().unwrap().parse().unwrap();
+                Self {
+                    ws,
+                    worker: engine.worker_registry.get_worker(&id).unwrap(),
+                    shutdown,
+                    finished,
+                    listener: server.abort_handle(),
+                }
+            }
+
+            async fn send(&mut self, frame: Value) {
+                self.ws
+                    .send(WsMessage::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            async fn pong(&mut self) {
+                let ping = WsMessage::Ping(b"after-registration".to_vec().into());
+                self.ws.send(ping.clone()).await.unwrap();
+                assert_eq!(
+                    timeout(DEADLINE, self.ws.next())
+                        .await
+                        .expect("ping answered during admission")
+                        .unwrap()
+                        .unwrap(),
+                    WsMessage::Pong(ping.into_data()),
+                );
+            }
+
+            async fn finished(&mut self) -> anyhow::Result<()> {
+                timeout(DEADLINE, self.finished.recv())
+                    .await
+                    .expect("socket handler must exit without waiting for the name holder")
+                    .unwrap()
+            }
+
+            async fn assert_socket_closed(&mut self) {
+                let frame = timeout(DEADLINE, self.ws.next())
+                    .await
+                    .expect("socket must close");
+                assert!(
+                    matches!(frame, None | Some(Err(_)) | Some(Ok(WsMessage::Close(_)))),
+                    "{frame:?}"
+                );
+            }
+        }
+
+        async fn engine() -> Engine {
+            ensure_default_meter();
+            let engine = Arc::new(Engine::new());
+            engine.set_registration_namespace_grace_ms(60_000);
+            EngineFunctionsWorker::create(engine.clone(), None)
+                .await
+                .unwrap()
+                .register_functions(engine.clone());
+            (*engine).clone()
+        }
+
+        fn announcement(name: &str, fx: Option<Value>) -> Value {
+            let mut data = json!({"name": name, "runtime": "test"});
+            if let Some(fx) = fx {
+                data["fx"] = fx;
+            }
+            json!({"type":"invokefunction", "function_id":"engine::workers::register", "action":{"type":"void"}, "data":data})
+        }
+
+        fn read_only() -> Value {
+            json!({"tiers":[{"name":"read-only", "grade":"declared", "effects":{"read":"all", "connects":"all"}}]})
+        }
+
+        async fn until(mut condition: impl FnMut() -> bool) {
+            timeout(DEADLINE, async {
+                while !condition() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("engine state did not reach the expected condition");
+        }
+
+        async fn holder(engine: &Engine) -> Peer {
+            let mut peer = Peer::connect(engine).await;
+            peer.send(announcement("support", None)).await;
+            until(|| {
+                engine
+                    .worker_registry
+                    .get_worker_name(&peer.worker.id)
+                    .as_deref()
+                    == Some("support")
+            })
+            .await;
+            peer
+        }
+
+        #[tokio::test]
+        async fn invalid_fx_on_a_registered_socket_runs_normal_cleanup() {
+            let engine = engine().await;
+            // Invalid tiers explicitly evict; malformed builtin parameters
+            // also exercise an error without the builtin calling end_session.
+            for (binary, malformed_params) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mut peer = holder(&engine).await;
+                let id = peer.worker.id;
+                peer.send(json!({"type":"registerfunction", "id":"support::run"}))
+                    .await;
+                until(|| {
+                    engine
+                        .functions
+                        .get(DEFAULT_NAMESPACE, "support::run")
+                        .is_some()
+                })
+                .await;
+                let mut invalid = announcement("support", Some(json!({"tiers":[]})));
+                if malformed_params {
+                    invalid["data"]["name"] = json!(123);
+                }
+                let wire = invalid.to_string();
+                let message = if binary {
+                    WsMessage::Binary(wire.into_bytes().into())
+                } else {
+                    WsMessage::Text(wire.into())
+                };
+                peer.ws.send(message).await.unwrap();
+                let result = peer.finished().await;
+                if malformed_params {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "FX worker announcement did not install its limit"
+                    );
+                }
+                peer.assert_socket_closed().await;
+                assert!(*peer.worker.cleanup_done.borrow());
+                assert!(engine.worker_registry.get_worker(&id).is_none());
+                assert!(
+                    engine
+                        .functions
+                        .get(DEFAULT_NAMESPACE, "support::run")
+                        .is_none()
+                );
+                assert!(
+                    !engine
+                        .worker_name_owners
+                        .contains_key(&(DEFAULT_NAMESPACE.to_string(), "support".to_string()))
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn name_wait_defers_the_next_call_and_observer_until_scope_publication() {
+            let engine = engine().await;
+            let mut holder = holder(&engine).await;
+            let mut orders = Peer::connect(&engine).await;
+            orders.send(announcement("orders", None)).await;
+            for (id, kind) in [("orders::get", "read"), ("orders::create", "write")] {
+                orders.send(json!({"type":"registerfunction", "id":id, "effects":{"grade":"confirmed", "list":[{"kind":kind, "name":"orders:Orders"}]}})).await;
+                until(|| engine.functions.get(DEFAULT_NAMESPACE, id).is_some()).await;
+            }
+            let mut waiter = Peer::connect(&engine).await;
+            waiter
+                .send(announcement("support", Some(read_only())))
+                .await;
+            let invocation_id = Uuid::new_v4().to_string();
+            waiter.send(json!({"type":"invokefunction", "function_id":"orders::create", "data":{}, "invocation_id":invocation_id})).await;
+            waiter.send(json!({"type":"observe", "id":"staged-observer", "source":{"function_id":"orders::get"}, "target":{"function_id":"orders::create"}})).await;
+            // The Pong follows both data frames even though the holder has not
+            // released its name. Neither frame may have been dispatched.
+            waiter.pong().await;
+            assert!(engine.observers.get("staged-observer").is_none());
+            assert!(waiter.worker.fx_scope.current.load().is_none());
+            holder.ws.send(WsMessage::Close(None)).await.unwrap();
+            holder.finished().await.unwrap();
+
+            let mut saw_call = false;
+            let mut saw_observer = false;
+            timeout(DEADLINE, async {
+                while !(saw_call && saw_observer) {
+                    let frame = waiter.ws.next().await.unwrap().unwrap();
+                    let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    match frame["type"].as_str() {
+                        Some("invocationresult") if frame["invocation_id"] == invocation_id => {
+                            assert_eq!(frame["error"]["code"], "FX_DENIED", "{frame}");
+                            saw_call = true;
+                        }
+                        Some("observeresult") if frame["id"] == "staged-observer" => {
+                            assert_eq!(frame["error"]["code"], "FX_DENIED", "{frame}");
+                            saw_observer = true;
+                        }
+                        _ => panic!("unexpected frame: {frame}"),
+                    }
+                }
+            })
+            .await
+            .expect("the staged call and observe both complete under the installed tier");
+        }
+
+        #[tokio::test]
+        async fn eviction_shutdown_close_and_eof_retire_a_waiter_before_the_holder_leaves() {
+            let engine = engine().await;
+            let holder = holder(&engine).await;
+            for stop in ["evict", "shutdown", "close", "eof"] {
+                let mut waiter = Peer::connect(&engine).await;
+                waiter
+                    .send(announcement("support", Some(read_only())))
+                    .await;
+                let id = waiter.worker.id;
+                // Registration canceled its grace timer and cannot get past
+                // the name claim while this holder is present.
+                until(|| !engine.namespace_grace_tasks.contains_key(&id)).await;
+                assert!(waiter.worker.fx_scope.current.load().is_none());
+                match stop {
+                    "evict" => waiter.worker.evict.notify_one(),
+                    "shutdown" => waiter.shutdown.send(true).unwrap(),
+                    "close" => waiter.ws.send(WsMessage::Close(None)).await.unwrap(),
+                    "eof" => waiter.ws.get_mut().shutdown().await.unwrap(),
+                    _ => unreachable!(),
+                }
+                waiter.assert_socket_closed().await;
+                waiter.finished().await.unwrap();
+                assert!(*waiter.worker.cleanup_done.borrow());
+                assert!(engine.worker_registry.get_worker(&id).is_none());
+                assert_eq!(
+                    engine
+                        .worker_registry
+                        .get_worker_name(&holder.worker.id)
+                        .as_deref(),
+                    Some("support")
+                );
+            }
+        }
+    }
 
     use std::{
         collections::HashMap,

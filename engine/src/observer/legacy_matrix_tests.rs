@@ -55,6 +55,7 @@ const CONNECTIONS: [(&str, &[&str]); 3] = [
 fn completed(success: bool, with_output: bool) -> Completed {
     let value = |value: Value| Payload::Value(Arc::new(value));
     Completed {
+        source: Default::default(),
         delivery: Delivery::Engine,
         function: Arc::new((DEFAULT_NAMESPACE.to_string(), "test::src".to_string())),
         invocation_id: InvocationId::Reported("1".to_string()),
@@ -68,8 +69,7 @@ fn completed(success: bool, with_output: bool) -> Completed {
         started_at_ms: 0,
         duration_ms: 0.0,
         depth: 0,
-        traceparent: None,
-        baggage: None,
+        trace: None,
         queues: AtomicUsize::new(0),
         charged: AtomicUsize::new(0),
         encoded: once_cell::race::OnceBox::new(),

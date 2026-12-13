@@ -3,6 +3,7 @@ package iii
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -68,6 +69,30 @@ func TestFxEnvSharedCases(t *testing.T) {
 				t.Errorf("fx = %s, want %s", sent, tc.Expect.FX)
 			}
 		})
+	}
+}
+
+func fxEnvWithReadSelector(rawJSON string) string {
+	return `{"tiers":[{"name":"a","grade":"declared","effects":{"read":[` + rawJSON + `]}}]}`
+}
+
+func TestFxEnvUnicodeEscapes(t *testing.T) {
+	const literalEscape = `"orders:\\uD800"`
+	fx, err := parseFxEnv(fxEnvWithReadSelector(literalEscape))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(fx.Tiers), literalEscape) {
+		t.Fatalf("tiers = %s, want literal selector %s", fx.Tiers, literalEscape)
+	}
+	for _, selector := range []string{`"orders:\uDC00"`, `"orders:\uD800\uFFFD"`, `"orders:\uD800\\uDC00"`} {
+		if _, err := parseFxEnv(fxEnvWithReadSelector(selector)); err == nil || !strings.Contains(err.Error(), "unpaired UTF-16 surrogate") {
+			t.Errorf("selector %s: error = %v, want an unpaired surrogate error", selector, err)
+		}
+	}
+	var syntaxErr *json.SyntaxError
+	if _, err := parseFxEnv(fxEnvWithReadSelector(`"orders:\uD80x"`)); !errors.As(err, &syntaxErr) {
+		t.Errorf("error = %v, want a JSON syntax error", err)
 	}
 }
 

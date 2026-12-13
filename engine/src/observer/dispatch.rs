@@ -65,7 +65,7 @@ use uuid::Uuid;
 use super::{
     FnKey, ObserverRegistry,
     context::{ENGINE_CALLER_NAME, InvocationCtx},
-    fx::CheckedObserverRoute,
+    fx::{CheckedObserverRoute, SourceProvenance},
     lifecycle::{
         CANCELLED, Deliver, INVALID_REPORT, Observer, PendingActivation, failure_reasons, lock,
         now_ms,
@@ -95,6 +95,12 @@ pub struct ObservedCall {
 }
 
 impl ObservedCall {
+    pub(crate) fn confirm_executor(&mut self, executor: Uuid) {
+        if let Some(call) = &mut self.inner {
+            call.source = std::mem::take(&mut call.source).for_worker(executor);
+        }
+    }
+
     pub(crate) fn active_set(&self) -> Option<Arc<ActiveSet>> {
         self.inner.as_ref().map(|call| Arc::clone(&call.set))
     }
@@ -102,6 +108,7 @@ impl ObservedCall {
 
 struct Tracked {
     set: Arc<ActiveSet>,
+    source: SourceProvenance,
     /// The function's host declared `observe.v2`: only its answer says how
     /// the call is delivered.
     host_delivers: bool,
@@ -760,6 +767,7 @@ fn is_listed(ids: &[String], id: &str) -> bool {
 /// as is and that is decoded, once, for a target that takes a value. A
 /// report's payloads stay the text its host sent.
 pub(crate) struct Completed {
+    source: SourceProvenance,
     /// Who matched it, as the `delivery` label of
     /// `iii.observer.activations.total`: [`ENGINE_DELIVERY`] or
     /// [`HOST_DELIVERY`].
@@ -780,9 +788,8 @@ pub(crate) struct Completed {
     started_at_ms: u64,
     duration_ms: f64,
     depth: u32,
-    /// The call's trace context, boxed: no spare capacity to hold.
-    traceparent: Option<Box<str>>,
-    baggage: Option<Box<str>>,
+    /// Most events have no trace context. Store both fields behind one pointer.
+    trace: Option<Box<EventTrace>>,
     /// Queues holding it now (see [`QueueBudget`]).
     queues: AtomicUsize,
     /// What it was charged when the first of them took it (or would have
@@ -794,6 +801,22 @@ pub(crate) struct Completed {
     /// that only in-process targets read holds none. One pointer: two first
     /// activations racing may both allocate it, and the loser's is dropped.
     encoded: OnceBox<EncodedParts>,
+}
+
+struct EventTrace {
+    parent: Option<Box<str>>,
+    baggage: Option<Box<str>>,
+}
+
+impl EventTrace {
+    fn capture(parent: Option<String>, baggage: Option<String>) -> Option<Box<Self>> {
+        (parent.is_some() || baggage.is_some()).then(|| {
+            Box::new(Self {
+                parent: parent.map(String::into_boxed_str),
+                baggage: baggage.map(String::into_boxed_str),
+            })
+        })
+    }
 }
 
 /// A completion's `invocation_id`: the engine's own id kept as a [`Uuid`]
@@ -1088,15 +1111,16 @@ impl Completed {
     fn cost(&self) -> usize {
         let payloads = shared_size([&self.input, &self.output, &self.error, &self.metadata])
             + self.caller.as_deref().map_or(0, approx_size);
-        let text = [&self.traceparent, &self.baggage]
-            .into_iter()
-            .filter_map(|value| value.as_deref())
-            .map(str::len)
-            .sum::<usize>();
+        let text = self.trace.as_ref().map_or(0, |trace| {
+            std::mem::size_of::<EventTrace>()
+                + trace.parent.as_deref().map_or(0, str::len)
+                + trace.baggage.as_deref().map_or(0, str::len)
+        });
         EVENT_OVERHEAD
             + self.function.0.len()
             + self.function.1.len()
             + self.invocation_id.len()
+            + self.source.heap_bytes()
             + text
             + payloads
     }
@@ -1224,6 +1248,12 @@ impl ObserverRegistry {
             }
             return None;
         }
+        // `emit` is for engine event producers only; never credit a worker-owned
+        // key as its source. Capture before the builder (which can run arbitrary code).
+        let source = match self.current_source(&set.function) {
+            SourceProvenance::Hosted => SourceProvenance::Hosted,
+            _ => SourceProvenance::Unknown,
+        };
         let event = if set.needs.input || set.needs.output {
             self.events_built.fetch_add(1, Ordering::Relaxed);
             Some(Arc::new(build()?))
@@ -1234,6 +1264,7 @@ impl ObserverRegistry {
         Some(Evaluation {
             bytes: event.as_deref().map_or(0, approx_size),
             completed: Completed {
+                source,
                 delivery: Delivery::Engine,
                 function: set.function.clone(),
                 invocation_id: InvocationId::Uuid(super::new_uuid()),
@@ -1250,8 +1281,7 @@ impl ObserverRegistry {
                 started_at_ms: now_ms(),
                 duration_ms: 0.0,
                 depth,
-                traceparent: emission.traceparent.map(String::into_boxed_str),
-                baggage: None,
+                trace: EventTrace::capture(emission.traceparent, None),
                 queues: AtomicUsize::new(0),
                 charged: AtomicUsize::new(0),
                 encoded: OnceBox::new(),
@@ -1261,6 +1291,23 @@ impl ObserverRegistry {
             error: None,
             ctx: None,
         })
+    }
+
+    pub(crate) fn begin_routed(
+        &self,
+        set: Arc<ActiveSet>,
+        body: &Value,
+        metadata: &Option<Arc<Value>>,
+        traceparent: &Option<String>,
+        baggage: &Option<String>,
+        handler: &Arc<crate::function::HandlerFn>,
+    ) -> ObservedCall {
+        let source = self.resolved_source(&set.function, handler);
+        let mut observed = self.begin(set, body, metadata, traceparent, baggage);
+        if let Some(call) = &mut observed.inner {
+            call.source = source;
+        }
+        observed
     }
 
     /// Starts tracking an observed invocation: keeps the input and metadata
@@ -1314,6 +1361,7 @@ impl ObserverRegistry {
         ObservedCall {
             inner: Some(Tracked {
                 set,
+                source: SourceProvenance::Unknown,
                 host_delivers,
                 needs,
                 admitted,
@@ -1468,6 +1516,7 @@ impl ObserverRegistry {
         let evaluation = Evaluation {
             bytes,
             completed: Completed {
+                source: call.source,
                 delivery: matching.delivery(),
                 function: call.set.function.clone(),
                 invocation_id: InvocationId::Uuid(invocation_id),
@@ -1481,8 +1530,7 @@ impl ObserverRegistry {
                 started_at_ms: call.started_at_ms,
                 duration_ms: call.started.elapsed().as_secs_f64() * 1000.0,
                 depth: ctx.observe_depth,
-                traceparent: call.traceparent.map(String::into_boxed_str),
-                baggage: call.baggage.map(String::into_boxed_str),
+                trace: EventTrace::capture(call.traceparent, call.baggage),
                 queues: AtomicUsize::new(0),
                 charged: AtomicUsize::new(0),
                 encoded: OnceBox::new(),
@@ -1792,6 +1840,13 @@ impl ObserverRegistry {
             drop_event(observer, observe_codes::INACTIVE);
             return false;
         }
+        if let Some(deps) = self.deps.get()
+            && let Err(error) = self.check_fx_activation(deps, observer, &completed.source, None)
+        {
+            tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
+            count_failure(observer, failure_reasons::FX_DENIED);
+            return false;
+        }
         // With `max_fires`, the fire is taken first, so a spent observer drops
         // as `MAX_FIRES`; without it, the fire is counted under the flow lock
         // once the activation has room, and a full queue's drop counts nothing
@@ -1883,15 +1938,12 @@ impl ObserverRegistry {
             count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
             return;
         };
-        let fx_path = match self
-            .fx_observer_path(deps, observer, None)
-            .and_then(|path| {
-                path.map(|path| {
-                    deps.fx
-                        .check_route(target_namespace, target_function, &handler, &path)
-                })
-                .transpose()
-            }) {
+        let fx_path = match self.check_fx_activation(
+            deps,
+            observer,
+            &pending.event.source,
+            Some(&handler),
+        ) {
             Ok(path) => path,
             Err(error) => {
                 tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
@@ -1915,8 +1967,9 @@ impl ObserverRegistry {
         // the JSON text every activation of the event shares; any other gets
         // its own values, moved out of the event when it is the last holder.
         let dispatch = match encoded_handler {
-            Some(handler) => Dispatch::Encoded {
-                handler,
+            Some(encoded) => Dispatch::Encoded {
+                handler: encoded,
+                registration: handler,
                 body: project_encoded(observer, &event, &activation_id),
             },
             None => Dispatch::Value {
@@ -1941,10 +1994,12 @@ impl ObserverRegistry {
             Some(path) => ctx.with_fx_path(path, target_namespace),
             None => ctx,
         };
-        let (traceparent, baggage) = (
-            event.traceparent.as_deref().map(String::from),
-            event.baggage.as_deref().map(String::from),
-        );
+        let (traceparent, baggage) = event.trace.as_ref().map_or((None, None), |trace| {
+            (
+                trace.parent.as_deref().map(String::from),
+                trace.baggage.as_deref().map(String::from),
+            )
+        });
         drop(event);
         let invocation_id = super::new_uuid();
         let call = invocations.handle_activation(
@@ -2142,6 +2197,9 @@ impl ObserverRegistry {
                 self.drop_matched(&key, &matched, observe_codes::REPORTER_NOT_OWNER);
                 continue;
             }
+            // The protocol authenticates the reporting socket. Match it to FX
+            // publication evidence as well: an owner handoff cannot relabel this event.
+            let source = self.current_source(&key).for_worker(connection);
             let parsed = Uuid::parse_str(&invocation_id).ok();
             let routed = parsed.is_some_and(|id| {
                 answered.contains(&id)
@@ -2191,6 +2249,7 @@ impl ObserverRegistry {
                 None => Arc::new(key),
             };
             let completed = Arc::new(Completed {
+                source,
                 delivery: Delivery::Host,
                 function: key.clone(),
                 invocation_id: InvocationId::reported(invocation_id, parsed),
@@ -2204,8 +2263,7 @@ impl ObserverRegistry {
                 started_at_ms,
                 duration_ms,
                 depth: observe_depth,
-                traceparent: traceparent.map(String::into_boxed_str),
-                baggage: baggage.map(String::into_boxed_str),
+                trace: EventTrace::capture(traceparent, baggage),
                 queues: AtomicUsize::new(0),
                 charged: AtomicUsize::new(0),
                 encoded: OnceBox::new(),
@@ -2332,7 +2390,7 @@ impl ObserverRegistry {
             .and_then(|observer| {
                 let depth = call.observe_depth.unwrap_or(0);
                 let checked = self
-                    .prepare_fx_observer_call(&observer, parent)
+                    .prepare_fx_observer_call(&observer, worker.id, parent)
                     .inspect_err(|error| {
                         if error.code == "FX_DENIED" {
                             count_failure(&observer, failure_reasons::FX_DENIED);
@@ -3809,6 +3867,7 @@ mod tests {
 
     fn event(n: u64) -> Arc<super::Completed> {
         Arc::new(super::Completed {
+            source: Default::default(),
             delivery: super::Delivery::Engine,
             function: Arc::new((DEFAULT_NAMESPACE.to_string(), "test::src".to_string())),
             invocation_id: super::InvocationId::Reported(n.to_string()),
@@ -3822,8 +3881,7 @@ mod tests {
             started_at_ms: 0,
             duration_ms: 0.0,
             depth: 0,
-            traceparent: None,
-            baggage: None,
+            trace: None,
             queues: AtomicUsize::new(0),
             charged: AtomicUsize::new(0),
             encoded: once_cell::race::OnceBox::new(),
@@ -4822,6 +4880,7 @@ mod tests {
         ) -> super::Completed {
             let [input, output, error, caller, metadata] = parts;
             super::Completed {
+                source: Default::default(),
                 delivery: super::Delivery::Engine,
                 function: Arc::new((DEFAULT_NAMESPACE.to_string(), "test::src".to_string())),
                 invocation_id: super::InvocationId::Reported("i-\"1\"".to_string()),
@@ -4835,8 +4894,7 @@ mod tests {
                 started_at_ms: 1_700_000_000_123,
                 duration_ms,
                 depth: 0,
-                traceparent: None,
-                baggage: None,
+                trace: None,
                 queues: AtomicUsize::new(0),
                 charged: AtomicUsize::new(0),
                 encoded: once_cell::race::OnceBox::new(),

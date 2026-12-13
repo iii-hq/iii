@@ -7,14 +7,12 @@
 //! Structured diagnostics for R6 tier policy refusals.
 //!
 //! [`denial_error`] turns one [`Denial`] from `iii_fx_policy::evaluate` into the
-//! caller-facing `FX_DENIED` [`ErrorBody`]. It reads only the denial, the scopes of
-//! the call path, the earned grade, the authorized path and the graph version. It
-//! never reads or includes a payload, authentication context, credentials or
-//! resolved connection addresses, and it attaches no stacktrace.
+//! caller-facing `FX_DENIED` [`ErrorBody`]. It reads only the denial, the earned
+//! grade, the authorized path and the graph version. It never reads or includes
+//! a payload, authentication context, credentials or resolved connection
+//! addresses, and it attaches no stacktrace.
 
-use iii_fx_policy::{
-    Denial, EarnedGrade, GradeSource, Level, Name, Origin, PolicyGrade, Reason, ScopeLimit,
-};
+use iii_fx_policy::{Denial, EarnedGrade, GradeSource, Level, Origin, PolicyGrade, Reason};
 use serde_json::{Map, Value};
 
 use crate::protocol::ErrorBody;
@@ -25,14 +23,10 @@ const CODE: &str = "FX_DENIED";
 /// Builds the `FX_DENIED` error for a refused call.
 ///
 /// `path` is the full authorized traversal in order, including the refused target.
-/// `grade_found` is the grade the chain earned; a grade refusal carries its own
-/// found grade, which is used instead. For a refusal that is not about grade, the
-/// required grade is read from the tier named by the denial, in the scope with the
-/// same origin. It falls back to `self-declared` only when no matching scope was
-/// provided.
+/// `grade_found` is the grade the chain earned. A grade refusal uses the grades
+/// in its reason; all other refusals use the named tier's configured grade.
 pub(crate) fn denial_error(
     denial: &Denial,
-    scopes: &[ScopeLimit],
     grade_found: EarnedGrade,
     path: &[String],
     graph_version: &str,
@@ -42,10 +36,7 @@ pub(crate) fn denial_error(
         Reason::Grade {
             required, found, ..
         } => (*required, *found),
-        _ => (
-            lookup_grade(scopes, &denial.origin, &denial.tier),
-            grade_found,
-        ),
+        _ => (denial.tier_grade, grade_found),
     };
     let message = missing_text(denial, &origin);
 
@@ -106,17 +97,6 @@ fn origin_label(origin: &Origin) -> String {
 /// The origin as written in the policy: `{"worker": "support"}`.
 fn tier_from(origin: &Origin) -> Value {
     serde_json::to_value(origin).unwrap_or(Value::Null)
-}
-
-/// The grade of the tier named by the denial, in the scope with the same origin.
-/// Falls back to the lowest policy grade when no such scope was provided.
-fn lookup_grade(scopes: &[ScopeLimit], origin: &Origin, tier: &Name) -> PolicyGrade {
-    scopes
-        .iter()
-        .filter(|scope| scope.origin() == origin)
-        .flat_map(|scope| scope.tiers())
-        .find(|named| named.name() == tier)
-        .map_or(PolicyGrade::SelfDeclared, |named| named.grade())
 }
 
 fn missing_text(denial: &Denial, origin: &str) -> String {
@@ -240,41 +220,26 @@ fn earned_label(grade: EarnedGrade) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use iii_fx_policy::{EffectName, FunctionId};
+    use iii_fx_policy::{CallSummary, ScopeLimit, evaluate};
     use serde_json::json;
 
     use super::*;
 
-    fn scope(value: Value) -> ScopeLimit {
-        serde_json::from_value(value)
-            .ok()
-            .expect("valid test scope")
-    }
-
-    fn worker_origin() -> Origin {
-        Origin::Worker(Name::new("support").ok().expect("valid test name"))
-    }
-
-    fn denial(reason: Reason) -> Denial {
-        Denial {
-            function_id: FunctionId::new("orders::delete")
-                .ok()
-                .expect("valid test id"),
-            origin: worker_origin(),
-            tier: Name::new("read-only").ok().expect("valid test name"),
-            reason,
-        }
-    }
-
-    fn support_scopes(grade: &str) -> Vec<ScopeLimit> {
-        vec![scope(json!({
+    fn support_scope(effects: Value, grade: &str) -> ScopeLimit {
+        serde_json::from_value(json!({
             "origin": {"worker": "support"},
-            "tiers": [{
-                "name": "read-only",
-                "effects": {"read": ["orders"]},
-                "grade": grade,
-            }],
-        }))]
+            "tiers": [{"name": "orders", "effects": effects, "grade": grade}],
+        }))
+        .expect("valid test scope")
+    }
+
+    fn call(write: &[&str], connects: &[&str], grade: &str) -> CallSummary {
+        serde_json::from_value(json!({
+            "function_id": "orders::delete",
+            "read": [], "write": write, "delete": [], "connects": connects,
+            "io": false, "grade": grade, "unknown": [],
+        }))
+        .expect("valid test call")
     }
 
     fn path() -> Vec<String> {
@@ -287,25 +252,16 @@ mod tests {
 
     #[test]
     fn effect_denial_names_the_missing_effect_and_scope_grade() {
-        let effect = Reason::Effect {
-            level: Level::Write,
-            name: EffectName::new("orders:Orders")
-                .ok()
-                .expect("valid test effect"),
-        };
-        let error = denial_error(
-            &denial(effect),
-            &support_scopes("declared"),
-            EarnedGrade::SelfDeclared,
-            &path(),
-            "graph-v1",
-        );
+        let scopes = [support_scope(json!({"read": ["orders"]}), "declared")];
+        let call = call(&["orders:Orders"], &[], "self-declared");
+        let denial = evaluate(&scopes, &call).expect_err("write is not allowed");
+        let error = denial_error(&denial, call.effective_grade(), &path(), "graph-v1");
         let details = details_of(&error);
 
         assert_eq!(error.code, "FX_DENIED");
         assert!(error.stacktrace.is_none());
         assert_eq!(details["function_id"], "orders::delete");
-        assert_eq!(details["tier"], "read-only");
+        assert_eq!(details["tier"], "orders");
         assert_eq!(details["tier_from"], json!({"worker": "support"}));
         assert_eq!(details["grade_required"], "declared");
         assert_eq!(details["grade_found"], "self-declared");
@@ -330,23 +286,14 @@ mod tests {
 
     #[test]
     fn grade_denial_uses_reason_grades_and_omits_missing_effect() {
-        let grade = Reason::Grade {
-            required: PolicyGrade::Confirmed,
-            found: EarnedGrade::Declared,
-            source: GradeSource::Effect {
-                level: Level::Write,
-                name: EffectName::new("orders:Orders")
-                    .ok()
-                    .expect("valid test effect"),
-            },
-        };
-        let error = denial_error(
-            &denial(grade),
-            &support_scopes("confirmed"),
-            EarnedGrade::Declared,
-            &path(),
-            "graph-v1",
-        );
+        let scopes = [support_scope(
+            json!({"connects": ["orders:DATABASE_URL"]}),
+            "declared",
+        )];
+        let call = call(&[], &["orders:DATABASE_URL"], "declared");
+        let denial = evaluate(&scopes, &call).expect_err("listed connection needs confirmed");
+        assert_eq!(denial.tier_grade, PolicyGrade::Declared);
+        let error = denial_error(&denial, EarnedGrade::Unknown, &path(), "graph-v1");
         let details = details_of(&error);
 
         assert_eq!(details["grade_required"], "confirmed");
@@ -361,21 +308,17 @@ mod tests {
     }
 
     #[test]
-    fn effect_denial_falls_back_to_self_declared_without_matching_scope() {
-        let effect = Reason::Effect {
-            level: Level::Read,
-            name: EffectName::new("orders:Orders")
-                .ok()
-                .expect("valid test effect"),
-        };
-        let error = denial_error(
-            &denial(effect),
-            &[],
-            EarnedGrade::Unknown,
-            &path(),
-            "graph-v1",
-        );
+    fn effect_denial_uses_the_denying_scope_when_origin_and_tier_name_repeat() {
+        let old = support_scope(json!({"write": ["orders"], "connects": "all"}), "declared");
+        let new = support_scope(json!({"read": ["orders"]}), "enforced");
+        let call = call(&["orders:Orders"], &[], "declared");
 
-        assert_eq!(details_of(&error)["grade_required"], "self-declared");
+        assert!(evaluate(std::slice::from_ref(&old), &call).is_ok());
+        let denial = evaluate(&[old, new], &call).expect_err("only the new scope refuses");
+        let error = denial_error(&denial, call.effective_grade(), &path(), "graph-v1");
+        let details = details_of(&error);
+        assert_eq!(details["tier_from"], json!({"worker": "support"}));
+        assert_eq!(details["tier"], "orders");
+        assert_eq!(details["grade_required"], "enforced");
     }
 }

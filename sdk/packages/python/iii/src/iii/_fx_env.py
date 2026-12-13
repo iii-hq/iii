@@ -17,8 +17,9 @@ FX_ENV = "III_FX"
 # Policy tiers can demand higher grades, but cannot award them as a ceiling.
 _CEILING_GRADES = ("unknown", "self-declared", "declared", "confirmed")
 _TIER_GRADES = (*_CEILING_GRADES[1:], "enforced", "proven")
-_TIER_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*")
-_WORKER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
+# The policy engine uses the same ASCII syntax for worker and tier names.
+_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _CONNECTION_KEY = re.compile(r"[A-Za-z0-9_.-]+")
 _FUNCTION_ID = re.compile(r"[A-Za-z0-9_-]+(?:::[A-Za-z0-9_-]+)+")
 
@@ -44,13 +45,14 @@ def _json(value: Any) -> str:
 def _effect_selector(value: str) -> bool:
     left, sep, right = value.partition(":")
     if sep:
-        return bool(left and right and ":" not in right)
-    return _WORKER_NAME.fullmatch(value) is not None
+        # json.loads accepts lone surrogates, which the engine cannot decode.
+        return bool(left and right and ":" not in right and _SURROGATE.search(value) is None)
+    return _NAME.fullmatch(value) is not None
 
 
 def _connection(value: str) -> bool:
     name, _, key = value.partition(":")
-    return _TIER_NAME.fullmatch(name) is not None and _CONNECTION_KEY.fullmatch(key) is not None
+    return _NAME.fullmatch(name) is not None and _CONNECTION_KEY.fullmatch(key) is not None
 
 
 def _validate_grant(value: object, path: str, valid: Callable[[str], object]) -> None:
@@ -77,8 +79,8 @@ def _parse_tiers(value: object, path: str) -> list[FxTier]:
         if not isinstance(tier, dict) or not required <= tier.keys() <= required | {"unknown"}:
             raise ValueError(f'{item} must contain "name", "grade", "effects" and optionally "unknown"')
         name = tier["name"]
-        if not isinstance(name, str) or _TIER_NAME.fullmatch(name) is None:
-            raise ValueError(f'{item} "name" must match {_TIER_NAME.pattern}')
+        if not isinstance(name, str) or _NAME.fullmatch(name) is None:
+            raise ValueError(f'{item} "name" must match {_NAME.pattern}')
         if name in names:
             raise ValueError(f'{item} has a duplicate "name": {name!r}')
         names.add(name)

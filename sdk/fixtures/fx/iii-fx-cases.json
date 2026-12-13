@@ -96,6 +96,16 @@
       "env": "{\"ceiling\":\"self-declared\",\"tiers\":[{\"name\":\"first\",\"grade\":\"confirmed\",\"effects\":{\"read\":[\"orders\",\"audit:Events\"],\"connects\":[\"orders:DATABASE_URL\"],\"io\":true},\"unknown\":[\"legacy::get\"]},{\"name\":\"second\",\"grade\":\"enforced\",\"effects\":{\"write\":[]}}]}",
       "expect": { "fx": { "ceiling": "self-declared", "tiers": [{ "name": "first", "grade": "confirmed", "effects": { "read": ["orders", "audit:Events"], "connects": ["orders:DATABASE_URL"], "io": true }, "unknown": ["legacy::get"] }, { "name": "second", "grade": "enforced", "effects": { "write": [] } }] } }
     },
+    {
+      "name": "dotted worker name and exact Unicode selectors",
+      "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders.v2\",\"orders:\\ud83d\\udc31\",\"orders:�\"]}}]}",
+      "expect": { "fx": { "tiers": [{ "name": "a", "grade": "declared", "effects": { "read": ["orders.v2", "orders:🐱", "orders:�"] } }] } }
+    },
+    {
+      "name": "lone escaped surrogate in a selector",
+      "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders:\\ud800\"]}}]}",
+      "expect": { "error": "III_FX" }
+    },
     { "name": "empty tiers", "env": "{\"tiers\":[]}", "expect": { "error": "III_FX \"tiers\"" } },
     { "name": "null tiers", "env": "{\"tiers\":null}", "expect": { "error": "III_FX \"tiers\"" } },
     { "name": "duplicate tier names", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{}},{\"name\":\"a\",\"grade\":\"confirmed\",\"effects\":{}}]}", "expect": { "error": "III_FX \"tiers\"" } },

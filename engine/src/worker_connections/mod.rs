@@ -571,7 +571,8 @@ pub type PendingReattach = (Uuid, Option<String>);
 #[derive(Default)]
 pub(crate) struct WorkerFxScope {
     pub current: arc_swap::ArcSwapOption<iii_fx_policy::ScopeLimit>,
-    pub installed: Notify,
+    /// Owned by the socket's admission future until this limit is published.
+    pub installed: Arc<Notify>,
 }
 
 impl WorkerConnection {

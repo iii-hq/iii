@@ -35,25 +35,30 @@ pub mod url_validator;
 
 // Keep the handler snapshot until its callback returns, and transfer the payload
 // to it even when dispatch subsequently waits for a deferred worker response.
-async fn call_handler_with_metadata<H: AsRef<HandlerFn> + Send>(
-    handler: H,
+async fn call_handler_with_metadata(
+    handler: Arc<HandlerFn>,
     invocation_id: Option<Uuid>,
     data: Value,
     session: Option<Arc<Session>>,
     metadata: Option<Arc<Value>>,
 ) -> FunctionResult<Option<Value>, ErrorBody> {
-    (handler.as_ref())(invocation_id, data, session, metadata).await
+    handler(invocation_id, data, session, metadata).await
 }
 
 /// What a call runs, with its input.
-pub(crate) enum Dispatch<H> {
+pub(crate) enum Dispatch {
     /// `handler`, with `body`.
-    Value { handler: H, body: Value },
+    Value {
+        handler: Arc<HandlerFn>,
+        body: Value,
+    },
     /// A handler that sends its input on as JSON text (a worker connection),
     /// with the input already encoded: an observer activation's argument,
     /// which shares the event's encoded payloads with its other activations.
     Encoded {
         handler: Arc<EncodedHandlerFn>,
+        /// The publication identity of this encoded handler, resolved alongside it.
+        registration: Arc<HandlerFn>,
         body: encoded::EncodedJson,
     },
 }
@@ -305,7 +310,7 @@ impl InvocationHandler {
             function_id,
             crate::protocol::DEFAULT_NAMESPACE,
             Dispatch::Value {
-                handler: function_handler,
+                handler: function_handler.handler,
                 body,
             },
             traceparent,
@@ -363,7 +368,7 @@ impl InvocationHandler {
         invocation_id: Uuid,
         function_id: String,
         namespace: &str,
-        dispatch: Dispatch<Arc<HandlerFn>>,
+        dispatch: Dispatch,
         traceparent: Option<String>,
         baggage: Option<String>,
         session: Option<Arc<Session>>,
@@ -432,7 +437,7 @@ impl InvocationHandler {
     /// whose call a private function checks (the calling connection, or the
     /// observing one for a call through an observer).
     #[allow(clippy::too_many_arguments)]
-    async fn handle_invocation_inner<H: AsRef<HandlerFn> + Send>(
+    async fn handle_invocation_inner(
         &self,
         invocation_id: Option<RoutedInvocationId>,
         worker_id: Option<Uuid>,
@@ -440,7 +445,7 @@ impl InvocationHandler {
         routed_as: Option<Uuid>,
         function_id: String,
         namespace: &str,
-        dispatch: Dispatch<H>,
+        dispatch: Dispatch,
         traceparent: Option<String>,
         baggage: Option<String>,
         session: Option<Arc<Session>>,
@@ -469,7 +474,11 @@ impl InvocationHandler {
                     }
                     Dispatch::Encoded { .. } => &Value::Null,
                 };
-                Some(registry.begin(set, body, &metadata, &traceparent, &baggage))
+                let handler = match &dispatch {
+                    Dispatch::Value { handler, .. } => handler,
+                    Dispatch::Encoded { registration, .. } => registration,
+                };
+                Some(registry.begin_routed(set, body, &metadata, &traceparent, &baggage, handler))
             }
             Some(Ok((_, None))) | None => None,
         };
@@ -642,14 +651,14 @@ impl InvocationHandler {
                         metadata,
                     ))
                 }
-                Dispatch::Encoded { handler, body } => futures::future::Either::Right(handler(
+                Dispatch::Encoded { handler, body, .. } => futures::future::Either::Right(handler(
                     Some(invocation_id),
                     body,
                     session,
                     metadata,
                 )),
             };
-            let result = DELIVERY_INDEX.scope(index, async {
+            let result = DELIVERY_INDEX.scope(index.clone(), async {
                 match &ctx {
                     Some(ctx) => InvocationCtx::scope(ctx.clone(), handler).await,
                     None => handler.await,
@@ -777,7 +786,10 @@ impl InvocationHandler {
             if let Some(registry) = observers {
                 match observed {
                     // An observed call always keeps its context.
-                    Some(observed) => {
+                    Some(mut observed) => {
+                        if let Some(executor) = index.executor.get() {
+                            observed.confirm_executor(executor.id);
+                        }
                         if let Some(ctx) = &ctx {
                             registry.complete(
                                 observed,
