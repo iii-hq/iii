@@ -668,7 +668,7 @@ impl ObserverRegistry {
         // insert; the listener only sees observers it can find.
         let function_available = self.is_registered(&observer.function);
         let target_available = self.is_registered(&observer.target);
-        self.update(&observer, |flags| {
+        self.update_with_fx(&observer, |flags| {
             flags.function_available = function_available;
             flags.target_available = target_available;
         });
@@ -710,43 +710,48 @@ impl ObserverRegistry {
         // Under the status lock, which a transition takes: it is reported
         // after these, and a disposal, which finds the observer by its id,
         // finds its index entries too.
-        let published = observer.with_state(|state, reason| {
-            let took_id = match self.by_id.entry(ById(observer.clone())) {
-                dashmap::mapref::entry::Entry::Occupied(held) => {
-                    // The observer just disposed stays in `by_id` until it
-                    // is settled below.
-                    let took = replaced
-                        .as_ref()
-                        .is_some_and(|(previous, _)| Arc::ptr_eq(&held.key().0, previous));
-                    if took {
-                        held.replace_entry(());
+        let published = observer.with_initial_state(
+            self,
+            || {
+                let took_id = match self.by_id.entry(ById(observer.clone())) {
+                    dashmap::mapref::entry::Entry::Occupied(held) => {
+                        // The observer just disposed stays in `by_id` until it
+                        // is settled below.
+                        let took = replaced
+                            .as_ref()
+                            .is_some_and(|(previous, _)| Arc::ptr_eq(&held.key().0, previous));
+                        if took {
+                            held.replace_entry(());
+                        }
+                        took
                     }
-                    took
+                    dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                        vacant.insert(());
+                        true
+                    }
+                };
+                if took_id {
+                    self.index(observer, connection);
                 }
-                dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                    vacant.insert(());
-                    true
+                took_id
+            },
+            |state, reason| {
+                self.state_counts.enter(state);
+                // The engine hears nothing about the observers it owns.
+                if !observer.is_engine_owned() {
+                    self.notify(
+                        connection,
+                        Message::ObserveResult {
+                            id: observer.id.clone(),
+                            state: state.clone(),
+                            error: None,
+                            warnings,
+                        },
+                    );
                 }
-            };
-            if !took_id {
-                return None;
-            }
-            self.index(observer, connection);
-            self.state_counts.enter(state);
-            // The engine hears nothing about the observers it owns.
-            if !observer.is_engine_owned() {
-                self.notify(
-                    connection,
-                    Message::ObserveResult {
-                        id: observer.id.clone(),
-                        state: state.clone(),
-                        error: None,
-                        warnings,
-                    },
-                );
-            }
-            Some(self.observer_changed(observer, state, reason))
-        });
+                self.observer_changed(observer, state, reason)
+            },
+        );
         if let Some((previous, transition)) = replaced {
             self.settle(previous, transition);
         }
@@ -1265,7 +1270,7 @@ impl ObserverRegistry {
                     continue;
                 }
             }
-            self.update(&observer, |flags| {
+            self.update_with_fx(&observer, |flags| {
                 flags.observing_connected = true;
                 flags.returning = true;
             });

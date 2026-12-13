@@ -75,7 +75,7 @@ use super::{
 use crate::{
     fx::context::FxPath,
     invocation::{
-        Dispatch, RoutedInvocationId,
+        DeliveryRefusal, Dispatch, ObserverDelivery, RoutedInvocationId,
         encoded::{EncodedJson, ObjectWriter},
     },
     protocol::{
@@ -84,6 +84,9 @@ use crate::{
     },
     worker_connections::WorkerConnection,
 };
+
+#[cfg(test)]
+mod fx_refusals;
 
 /// An invocation of an observed function, from before its handler runs until
 /// its result is known. Dropped without a result (the invocation was
@@ -2001,9 +2004,9 @@ impl ObserverRegistry {
             )
         });
         drop(event);
-        let invocation_id = super::new_uuid();
+        let mut delivery = ObserverDelivery::default();
         let call = invocations.handle_activation(
-            invocation_id,
+            super::new_uuid(),
             target_function.clone(),
             target_namespace,
             dispatch,
@@ -2012,10 +2015,11 @@ impl ObserverRegistry {
             observer.observing_session(),
             observer.metadata.clone().map(Arc::new),
             ctx,
+            &mut delivery,
         );
         let timeout = Duration::from_millis(self.config.load().activation_timeout_ms);
         let outcome = tokio::time::timeout(timeout, call).await;
-        if self.not_sent_too_large(observer, invocation_id, &outcome) {
+        if self.count_delivery_refusal(observer, delivery, &outcome) {
             return;
         }
         if let Some(reason) = failure_of(&outcome) {
@@ -2049,20 +2053,25 @@ impl ObserverRegistry {
         });
     }
 
-    /// Counts a `TOO_LARGE` drop when `outcome` is the engine refusing to send
-    /// the activation `invocation_id` (see [`Self::refused_send`]).
-    fn not_sent_too_large(
+    /// Accounts only for a refusal by the engine before delivery, not a
+    /// target's result with an identical error code.
+    fn count_delivery_refusal(
         &self,
         observer: &Observer,
-        invocation_id: Uuid,
+        delivery: ObserverDelivery,
         outcome: &ActivationOutcome,
     ) -> bool {
-        let Ok(Ok(Err(error))) = outcome else {
-            return false;
-        };
-        if error.code != PAYLOAD_TOO_LARGE {
+        if !matches!(outcome, Ok(Ok(Err(_)))) {
             return false;
         }
+        let invocation_id = match delivery.refusal {
+            Some(DeliveryRefusal::FxDenied) => {
+                count_failure(observer, failure_reasons::FX_DENIED);
+                return true;
+            }
+            Some(DeliveryRefusal::Oversize(id)) => id,
+            None => return false,
+        };
         let refused = {
             let mut refused = lock(&self.refused_sends);
             refused
@@ -2632,6 +2641,7 @@ impl ObserverRegistry {
         // the observing worker chose the target, so the host's authority
         // never reaches the target (decisions 49, 57).
         let observing = observer.observing();
+        let mut delivery = ObserverDelivery::default();
         let invocation = invocations.handle_observer_call(
             invocation_id,
             worker,
@@ -2645,6 +2655,7 @@ impl ObserverRegistry {
             observing.session,
             observer.metadata.clone().map(Arc::new),
             ctx,
+            &mut delivery,
         );
         let timeout = Duration::from_millis(self.config().activation_timeout_ms);
         let outcome = tokio::time::timeout(timeout, invocation).await;
@@ -2653,13 +2664,12 @@ impl ObserverRegistry {
         let host_gone = worker
             .cleanup_claimed
             .load(std::sync::atomic::Ordering::SeqCst);
-        match failure_of(&outcome) {
-            Some(failure_reasons::TARGET_UNAVAILABLE) if host_gone => {}
-            // Not sent: the observer counts a drop, and the host still gets
-            // the `payload_too_large` error below.
-            Some(_) if self.not_sent_too_large(observer, invocation_id.value(), &outcome) => {}
-            Some(reason) => count_failure(observer, reason),
-            None => {}
+        if !self.count_delivery_refusal(observer, delivery, &outcome) {
+            match failure_of(&outcome) {
+                Some(failure_reasons::TARGET_UNAVAILABLE) if host_gone => {}
+                Some(reason) => count_failure(observer, reason),
+                None => {}
+            }
         }
         match outcome {
             Ok(Ok(result)) => result,
@@ -2798,10 +2808,6 @@ fn try_fire(observer: &Observer) -> Option<u64> {
 /// An activation's result, as its invoker sees it.
 type ActivationOutcome =
     Result<Result<Result<Option<Value>, ErrorBody>, RecvError>, tokio::time::error::Elapsed>;
-
-/// The code the engine answers a call with when it does not send the call
-/// because the target worker cannot receive it (`Engine::guard_outbound`).
-const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
 
 /// An invocation the engine did not send (see
 /// [`ObserverRegistry::refused_send`]).

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::{Engine, InvocationKind};
 use crate::{
-    function::{FunctionChange, HandlerFn},
+    function::{FunctionChange, FunctionsRegistry, HandlerFn},
     fx::{
         FunctionEffects, WorkerFx,
         context::FxPath,
@@ -119,6 +119,18 @@ impl FxGraphs {
             });
             return;
         }
+        self.publish(namespace, function_id, handler, owners, workers);
+        FunctionsRegistry::finish_fx_publication(handler);
+    }
+
+    fn publish(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        owners: &Owners,
+        workers: &WorkerConnectionRegistry,
+    ) {
         let Ok(ns) = Namespace::new(namespace) else {
             return;
         };
@@ -220,15 +232,27 @@ impl FxGraphs {
         handler: &Arc<HandlerFn>,
         path: &FxPath,
     ) -> Result<FxPath, ErrorBody> {
+        Self::check_evidence(
+            namespace,
+            function_id,
+            self.route_evidence(namespace, function_id, handler),
+            path,
+        )
+    }
+
+    pub(crate) fn check_evidence(
+        namespace: &str,
+        function_id: &str,
+        evidence: Option<RouteEvidence>,
+        path: &FxPath,
+    ) -> Result<FxPath, ErrorBody> {
         let unavailable = || {
             ErrorBody::new(
                 "FX_DENIED",
                 format!("No current FX policy evidence for {function_id} in namespace {namespace}"),
             )
         };
-        let evidence = self
-            .route_evidence(namespace, function_id, handler)
-            .ok_or_else(unavailable)?;
+        let evidence = evidence.ok_or_else(unavailable)?;
         let RouteEvidence::Worker { owner, snapshot } = evidence else {
             return Ok(path.entered(function_id, false));
         };
@@ -277,6 +301,7 @@ impl Engine {
                 .set_owner_ceiling(&worker_id.to_string(), current.into());
         }
         if let Some(installed) = installed {
+            self.observers.refresh_pending_fx(*worker_id);
             installed.installed.notify_waiters();
         }
     }

@@ -19,7 +19,10 @@ use uuid::Uuid;
 
 use super::{Deps, FnKey, Observer, ObserverRegistry};
 use crate::{
-    engine::fx_graph::RouteEvidence, function::HandlerFn, fx::context::FxPath, protocol::ErrorBody,
+    engine::fx_graph::{FxGraphs, RouteEvidence},
+    function::HandlerFn,
+    fx::context::FxPath,
+    protocol::ErrorBody,
     worker_connections::WorkerConnection,
 };
 
@@ -45,7 +48,12 @@ pub(super) struct WorkerSource {
 
 impl SourceProvenance {
     fn capture(deps: &Deps, source: &FnKey, handler: &Arc<HandlerFn>) -> Self {
-        match deps.fx.route_evidence(&source.0, &source.1, handler) {
+        let evidence = deps.fx.route_evidence(&source.0, &source.1, handler);
+        Self::from_evidence(deps, source, evidence)
+    }
+
+    fn from_evidence(deps: &Deps, source: &FnKey, evidence: Option<RouteEvidence>) -> Self {
+        match evidence {
             Some(RouteEvidence::Hosted) => Self::Hosted,
             Some(RouteEvidence::Worker { owner, snapshot }) => {
                 let owner_id = owner.to_string();
@@ -147,16 +155,15 @@ impl ObserverRegistry {
         source: &FnKey,
         handler: &Arc<HandlerFn>,
     ) -> SourceProvenance {
-        self.deps
-            .get()
-            .filter(|deps| deps.workers.has_fx_scope())
-            .map_or(SourceProvenance::Unknown, |deps| {
-                SourceProvenance::capture(deps, source, handler)
-            })
+        // An already observed call may finish or drain after the first tier
+        // arrives. Capture the actual producer even when no tier exists yet.
+        self.deps.get().map_or(SourceProvenance::Unknown, |deps| {
+            SourceProvenance::capture(deps, source, handler)
+        })
     }
 
     pub(super) fn current_source(&self, source: &FnKey) -> SourceProvenance {
-        let Some(deps) = self.deps.get().filter(|deps| deps.workers.has_fx_scope()) else {
+        let Some(deps) = self.deps.get() else {
             return SourceProvenance::Unknown;
         };
         deps.functions
@@ -182,16 +189,58 @@ impl ObserverRegistry {
             return Ok(());
         };
         let deps = self.deps.get().ok_or_else(|| missing_evidence(source))?;
-        // An absent endpoint is pending, not denied. An available endpoint with
-        // missing evidence or a denial is not pending, even if the other is absent.
-        if let Some(handler) = deps.functions.get_handler(&source.0, &source.1) {
-            SourceProvenance::capture(deps, source, &handler).check_read(source, scope)?;
+        Self::check_fx_endpoints(deps, source, target, scope).map(|_| ())
+    }
+
+    // Missing endpoints or an exact handler still awaiting FX publication
+    // can settle later. A definitive denial at either endpoint still rejects
+    // creation, even if the other endpoint is not ready.
+    fn check_fx_endpoints(
+        deps: &Deps,
+        source: &FnKey,
+        target: &FnKey,
+        scope: &ScopeLimit,
+    ) -> Result<Option<ErrorBody>, ErrorBody> {
+        let mut publishing = None;
+        for (key, reading) in [(source, true), (target, false)] {
+            let Some(handler) = deps.functions.get_handler(&key.0, &key.1) else {
+                continue;
+            };
+            // Read the marker first: once it is cleared, the graph callback
+            // has already either published evidence or found it invalid.
+            let in_progress = deps
+                .functions
+                .handler_is_publishing(&key.0, &key.1, &handler);
+            let evidence = deps.fx.route_evidence(&key.0, &key.1, &handler);
+            if evidence.is_none() && in_progress {
+                publishing.get_or_insert_with(|| missing_evidence(key));
+            } else if reading {
+                SourceProvenance::from_evidence(deps, key, evidence).check_read(key, scope)?;
+            } else {
+                FxGraphs::check_evidence(&key.0, &key.1, evidence, &FxPath::root(scope))?;
+            }
         }
-        if let Some(handler) = deps.functions.get_handler(&target.0, &target.1) {
-            deps.fx
-                .check_route(&target.0, &target.1, &handler, &FxPath::root(scope))?;
+        Ok(publishing)
+    }
+
+    pub(super) fn pending_fx_reason(
+        &self,
+        observer: &Observer,
+        connection: Uuid,
+    ) -> Option<ErrorBody> {
+        let deps = self.deps.get()?;
+        if observer.is_engine_owned() || !deps.workers.has_fx_scope() {
+            return None;
         }
-        Ok(())
+        let scope = match deps.workers.fx_scope(&connection) {
+            Some(Some(scope)) => scope,
+            Some(None) => return None,
+            None => return Some(creator_gone()),
+        };
+        match Self::check_fx_endpoints(deps, &observer.function, &observer.target, &scope) {
+            Ok(reason) => reason,
+            Err(denied) => Some(denied),
+        }
     }
 
     fn fx_observer_scope(
@@ -204,12 +253,7 @@ impl ObserverRegistry {
         }
         deps.workers
             .fx_scope(&observer.observing_connection())
-            .ok_or_else(|| {
-                ErrorBody::new(
-                    "FX_DENIED",
-                    "The observer's creating connection is no longer live",
-                )
-            })
+            .ok_or_else(creator_gone)
     }
 
     /// Check an event before it can consume a fire or enter the activation queue,
@@ -278,6 +322,13 @@ impl ObserverRegistry {
         let path = deps.fx.check_route(&target.0, &target.1, &handler, &path)?;
         Ok(Some((handler, path)))
     }
+}
+
+fn creator_gone() -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        "The observer's creating connection is no longer live",
+    )
 }
 
 fn missing_evidence(key: &FnKey) -> ErrorBody {

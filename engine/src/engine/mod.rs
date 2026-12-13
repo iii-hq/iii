@@ -5,7 +5,10 @@
 // See LICENSE and PATENTS files for details.
 
 pub(crate) mod fx_graph;
-use std::{borrow::Cow, collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow, collections::VecDeque, net::SocketAddr, ops::ControlFlow, sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     extract::ws::WebSocket,
@@ -16,7 +19,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot::error::RecvError};
+use tokio::sync::{mpsc, oneshot, oneshot::error::RecvError};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -60,6 +63,9 @@ const LOGS_WS_PREFIX: &[u8] = b"LOGS";
 /// loop to exit and finish its own cleanup before tearing the connection
 /// down directly (wedged reader guard).
 const REATTACH_EVICT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Total time allowed to enqueue and flush a fatal worker-name rejection.
+const REGISTRATION_REJECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Maximum queued registration bytes for a connection whose admission is not
 /// bounded by the legacy grace timer (explicit namespace or name wait).
@@ -271,6 +277,11 @@ pub enum Outbound {
         frame: crate::invocation::encoded::EncodedJson,
     },
     Raw(WsMessage),
+    /// Write the rejection followed by a Close, flush them, and stop the writer.
+    RegistrationRejection {
+        message: Message,
+        flushed: oneshot::Sender<()>,
+    },
 }
 
 impl Outbound {
@@ -278,7 +289,9 @@ impl Outbound {
     /// decoded; `None` for a raw frame.
     pub fn into_message(self) -> Option<Message> {
         match self {
-            Outbound::Protocol(message) => Some(message),
+            Outbound::Protocol(message) | Outbound::RegistrationRejection { message, .. } => {
+                Some(message)
+            }
             Outbound::Invoke { frame, .. } => serde_json::from_str(&frame.into_text()).ok(),
             Outbound::Raw(_) => None,
         }
@@ -1108,43 +1121,59 @@ impl Engine {
         }
     }
 
-    /// Queues `outbound` on `sink` without flushing it: what the writer task
-    /// does with each message of a batch. A message too large for the worker
-    /// is answered for instead (see [`Self::guard_outbound`]).
+    /// Feeds one message of a batch, or flushes and stops at a terminal worker
+    /// rejection. Oversized messages are handled by the outbound size guard.
     async fn feed_outbound<S>(
         &self,
         worker: &WorkerConnection,
         sink: &mut S,
         outbound: Outbound,
         peer: SocketAddr,
-    ) -> Result<(), S::Error>
+    ) -> Result<ControlFlow<()>, S::Error>
     where
         S: futures_util::Sink<WsMessage> + Unpin,
     {
         use crate::workers::worker::worker_socket::{feed_encoded, feed_json};
-        match outbound {
-            Outbound::Protocol(msg) => {
-                let serialized = match serde_json::to_string(&msg) {
-                    Ok(payload) => payload,
-                    Err(err) => {
-                        tracing::error!(peer = %peer, error = ?err, "serialize error");
-                        return Ok(());
-                    }
-                };
-                match self.guard_outbound(worker, msg, serialized).await {
-                    Some((_msg, payload)) => feed_json(sink, payload).await,
-                    None => Ok(()),
-                }
-            }
+        let (message, flushed) = match outbound {
+            Outbound::Protocol(message) => (message, None),
+            Outbound::RegistrationRejection { message, flushed } => (message, Some(flushed)),
             Outbound::Invoke {
                 invocation_id,
                 frame,
-            } => match self.guard_invoke_frame(worker, invocation_id, frame).await {
-                Some(frame) => feed_encoded(sink, frame).await,
-                None => Ok(()),
-            },
-            Outbound::Raw(frame) => sink.feed(frame).await,
+            } => {
+                if let Some(frame) = self.guard_invoke_frame(worker, invocation_id, frame).await {
+                    feed_encoded(sink, frame).await?;
+                }
+                return Ok(ControlFlow::Continue(()));
+            }
+            Outbound::Raw(frame) => {
+                sink.feed(frame).await?;
+                return Ok(ControlFlow::Continue(()));
+            }
+        };
+        let payload = match serde_json::to_string(&message) {
+            Ok(payload) => self.guard_outbound(worker, message, payload).await,
+            Err(err) => {
+                tracing::error!(peer = %peer, error = ?err, "serialize error");
+                None
+            }
+        };
+        let fed = if let Some((_message, payload)) = payload {
+            feed_json(sink, payload).await?;
+            true
+        } else {
+            false
+        };
+        if let Some(flushed) = flushed {
+            // `send` flushes the rejection before completing the Close write.
+            // A failed write drops the acknowledgment instead of signaling it.
+            sink.send(WsMessage::Close(None)).await?;
+            if fed {
+                let _ = flushed.send(());
+            }
+            return Ok(ControlFlow::Break(()));
         }
+        Ok(ControlFlow::Continue(()))
     }
 
     /// [`Self::guard_outbound`] for an encoded `invokefunction` frame.
@@ -3771,22 +3800,20 @@ impl Engine {
                 };
                 let mut next = Some(outbound);
                 let mut queued = 0;
-                let mut failed = false;
                 while let Some(outbound) = next.take() {
-                    if writer_engine
+                    match writer_engine
                         .feed_outbound(&writer_worker, &mut ws_tx, outbound, peer)
                         .await
-                        .is_err()
                     {
-                        failed = true;
-                        break;
+                        Ok(ControlFlow::Continue(())) => {}
+                        Ok(ControlFlow::Break(())) | Err(_) => return,
                     }
                     queued += 1;
                     if queued < WRITER_BATCH {
                         next = rx.try_recv().ok();
                     }
                 }
-                if failed || ws_tx.flush().await.is_err() {
+                if ws_tx.flush().await.is_err() {
                     break;
                 }
             }
@@ -4639,23 +4666,43 @@ impl Engine {
             worker_name = %conflict.name,
             "Worker name already held by a live worker in this namespace — registration rejected"
         );
-        self.send_msg(
-            &worker,
-            Message::RegistrationRejected {
-                code: WORKER_NAMESPACE_CONFLICT.to_string(),
-                namespace: conflict.namespace,
-                worker_name: Some(conflict.name),
-                function_id: None,
-                owner_worker_id: conflict.owner_worker_id,
-            },
-        )
-        .await;
-        // Close the connection: the writer task forwards this Close frame, the
-        // read loop then ends and `cleanup_worker` runs.
-        let _ = worker
-            .channel
-            .send(Outbound::Raw(WsMessage::Close(None)))
-            .await;
+        let message = Message::RegistrationRejected {
+            code: WORKER_NAMESPACE_CONFLICT.to_string(),
+            namespace: conflict.namespace,
+            worker_name: Some(conflict.name),
+            function_id: None,
+            owner_worker_id: conflict.owner_worker_id,
+        };
+        if worker.writer.get().is_none() {
+            // In-process connections do not have a WebSocket writer to acknowledge.
+            self.send_msg(&worker, message).await;
+            let _ = worker
+                .channel
+                .send(Outbound::Raw(WsMessage::Close(None)))
+                .await;
+            return;
+        }
+
+        self.record_rejected(&message, || self.worker_label(&worker));
+        let (flushed, written) = oneshot::channel();
+        // Tier admission waits for this task on failure, not just for queueing
+        // the rejection. The reader keeps staging data and listening for peer
+        // disconnects, eviction and shutdown while the writer has its chance.
+        let write = async {
+            worker
+                .channel
+                .send(Outbound::RegistrationRejection { message, flushed })
+                .await
+                .is_ok()
+                && written.await.is_ok()
+        };
+        match tokio::time::timeout(REGISTRATION_REJECTION_WRITE_TIMEOUT, write).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(%worker_id, "Writer did not flush the worker-name rejection")
+            }
+            Err(_) => tracing::debug!(%worker_id, "Timed out writing the worker-name rejection"),
+        }
     }
 
     async fn reject_function_claim(&self, worker: &WorkerConnection, conflict: NamespaceConflict) {
@@ -4976,11 +5023,12 @@ impl EngineTrait for Engine {
         let handler_arc: Arc<H> = Arc::new(handler.f);
 
         let function = Function {
-            handler: Arc::new(move |_id, input, _session, _metadata| {
+            handler: Arc::new(move |id, input, _session, _metadata| {
                 if external
                     && crate::observer::InvocationCtx::current()
                         .is_some_and(|ctx| ctx.fx_delivery().is_some())
                 {
+                    crate::invocation::mark_fx_delivery_denied(id);
                     return Box::pin(async {
                         FunctionResult::Failure(ErrorBody::new(
                             "FX_DENIED",
@@ -5162,6 +5210,13 @@ mod tests {
 
         impl Peer {
             async fn connect(engine: &Engine) -> Self {
+                Self::connect_with_conflict(engine, WorkerNameConflict::Wait).await
+            }
+
+            async fn connect_with_conflict(
+                engine: &Engine,
+                worker_name_conflict: WorkerNameConflict,
+            ) -> Self {
                 // Use the real upgrade and socket handler without starting the
                 // worker manager (which writes a process marker under ~/.iii).
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5188,7 +5243,7 @@ mod tests {
                                             uri,
                                             headers,
                                             Arc::new(WorkerManagerConfig {
-                                                worker_name_conflict: WorkerNameConflict::Wait,
+                                                worker_name_conflict,
                                                 idle_timeout_ms: 0,
                                                 ..Default::default()
                                             }),
@@ -5312,6 +5367,130 @@ mod tests {
             })
             .await;
             peer
+        }
+
+        #[tokio::test]
+        async fn tier_name_conflict_flushes_rejection_and_close_before_cleanup() {
+            let engine = engine().await;
+            let mut holder = holder(&engine).await;
+            let function_id = "support::run";
+            holder
+                .send(json!({"type":"registerfunction", "id":function_id}))
+                .await;
+            until(|| {
+                engine
+                    .functions
+                    .get(DEFAULT_NAMESPACE, function_id)
+                    .is_some()
+            })
+            .await;
+
+            let mut rejected =
+                Peer::connect_with_conflict(&engine, WorkerNameConflict::Reject).await;
+            let call = json!({"type":"invokefunction", "function_id":function_id, "data":{}, "invocation_id":Uuid::new_v4()});
+            for frame in [announcement("support", Some(read_only())), call] {
+                rejected
+                    .ws
+                    .feed(WsMessage::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            rejected.ws.flush().await.unwrap();
+
+            let reason = timeout(DEADLINE, rejected.ws.next())
+                .await
+                .expect("rejection did not reach the peer")
+                .unwrap()
+                .unwrap();
+            let reason: Value = serde_json::from_str(reason.to_text().unwrap()).unwrap();
+            assert_eq!(reason["type"], "registrationrejected");
+            assert_eq!(reason["code"], crate::protocol::WORKER_NAMESPACE_CONFLICT);
+            assert_eq!(reason["namespace"], DEFAULT_NAMESPACE);
+            assert_eq!(reason["worker_name"], "support");
+            assert_eq!(reason["owner_worker_id"], holder.worker.id.to_string());
+            assert_eq!(
+                timeout(DEADLINE, rejected.ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                WsMessage::Close(None),
+            );
+            // Do not flush the client's automatic Close reply: cleanup must not
+            // require a peer to acknowledge the server's Close.
+            assert_eq!(
+                rejected.finished().await.unwrap_err().to_string(),
+                "FX worker announcement did not install its limit"
+            );
+            assert!(*rejected.worker.cleanup_done.borrow());
+            assert!(
+                engine
+                    .worker_registry
+                    .get_worker(&rejected.worker.id)
+                    .is_none()
+            );
+            assert!(rejected.worker.fx_scope.current.load().is_none());
+            assert_eq!(
+                engine
+                    .worker_name_owners
+                    .get(&(DEFAULT_NAMESPACE.to_string(), "support".to_string()))
+                    .map(|id| *id),
+                Some(holder.worker.id)
+            );
+            assert!(
+                engine
+                    .functions
+                    .get(DEFAULT_NAMESPACE, function_id)
+                    .is_some()
+            );
+            holder.pong().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn terminal_rejection_waits_for_flush_but_not_past_its_deadline() {
+            use super::super::{NamespaceConflict, Outbound, REGISTRATION_REJECTION_WRITE_TIMEOUT};
+            use tokio::time::Instant;
+
+            let engine = engine().await;
+            for outcome in ["flush", "failure", "timeout"] {
+                let (tx, mut rx) = mpsc::channel(2);
+                let worker = WorkerConnection::new(tx);
+                let writer = tokio::spawn(async {});
+                worker.writer.set(writer.abort_handle()).unwrap();
+                engine.worker_registry.register_worker(worker.clone());
+                let started = Instant::now();
+                let mut reject = std::pin::pin!(engine.reject_worker_registration(
+                    worker.id,
+                    NamespaceConflict {
+                        namespace: DEFAULT_NAMESPACE.to_string(),
+                        name: "support".to_string(),
+                        owner_worker_id: Uuid::new_v4().to_string(),
+                    },
+                ));
+                assert!(
+                    futures_util::poll!(&mut reject).is_pending(),
+                    "queueing is not flushing"
+                );
+                let Outbound::RegistrationRejection { flushed, .. } = rx.try_recv().unwrap() else {
+                    panic!("expected terminal rejection");
+                };
+                match outcome {
+                    "flush" => {
+                        flushed.send(()).unwrap();
+                        assert!(futures_util::poll!(&mut reject).is_ready());
+                    }
+                    "failure" => {
+                        drop(flushed);
+                        assert!(futures_util::poll!(&mut reject).is_ready());
+                    }
+                    "timeout" => {
+                        timeout(DEADLINE, reject).await.unwrap();
+                        assert!(started.elapsed() >= REGISTRATION_REJECTION_WRITE_TIMEOUT);
+                        assert!(flushed.is_closed());
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
 
         #[tokio::test]

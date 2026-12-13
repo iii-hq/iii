@@ -25,8 +25,12 @@ const OBSERVER: &str = "fx-observer";
 const WAIT: Duration = Duration::from_secs(5);
 
 fn tier(engine: &Engine, creator: &WorkerConnection, read: Value) {
+    tier_effects(engine, creator, json!({"read": read, "connects": "all"}));
+}
+
+fn tier_effects(engine: &Engine, creator: &WorkerConnection, effects: Value) {
     let fx = WorkerFx::parse(&json!({"tiers": [{
-        "name": "reader", "grade": "declared", "effects": {"read": read, "connects": "all"}
+        "name": "reader", "grade": "declared", "effects": effects
     }]}))
     .unwrap();
     let scope = fx.scope(Some("viewer"), &creator.id.to_string()).unwrap();
@@ -168,7 +172,7 @@ async fn missing_target_is_pending_then_an_allowed_target_delivers() {
 }
 
 #[tokio::test]
-async fn a_later_denied_target_never_gets_the_event() {
+async fn a_later_denied_target_stays_pending_until_the_creator_can_call_it() {
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
     let (target, mut sink) = worker(&engine, "sink", &[crate::protocol::FEATURE_FX_CONTEXT_V1]);
@@ -190,10 +194,142 @@ async fn a_later_denied_target_never_gets_the_event() {
         json!([{"kind":"write", "name":"sink:events"}]),
     )
     .await;
+    assert_fx_pending(&engine);
+    assert!(
+        matches!(next(&mut replies).await, Message::ObserverStateChanged {
+        state: ObserverState::Pending, reason: Some(reason), ..
+    } if reason.code == "FX_DENIED")
+    );
     emit(&engine, ON_WORKERS_CHANGED);
-    wait_until(|| denied(&engine)).await;
     assert_eq!(engine.observers.in_flight(OBSERVER), Some((0, 0)));
     assert!(sink.try_recv().is_err());
+
+    tier_effects(
+        &engine,
+        &creator,
+        json!({"read": [], "write": ["sink"], "connects": "all"}),
+    );
+    assert_state(&engine, ObserverState::Active);
+    emit(&engine, ON_WORKERS_CHANGED);
+    assert!(
+        matches!(next(&mut sink).await, Message::InvokeFunction { function_id, .. } if function_id == TARGET)
+    );
+}
+
+fn assert_fx_pending(engine: &Engine) {
+    let (state, reason) = engine.observers.get(OBSERVER).unwrap().snapshot_state();
+    assert_eq!(state, ObserverState::Pending);
+    assert_eq!(reason.unwrap().code, "FX_DENIED");
+    assert!(
+        engine
+            .observers
+            .watch(DEFAULT_NAMESPACE, ON_WORKERS_CHANGED)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_denied_source_is_rechecked_on_source_and_target_reregistration() {
+    let engine = Arc::new(Engine::new());
+    let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
+    let (host, _socket) = worker(&engine, "alpha", &[]);
+    let _target = test_support::capture(&engine, TARGET);
+    tier(&engine, &creator, json!([]));
+    observe(
+        &engine,
+        &creator,
+        &mut replies,
+        SOURCE,
+        ObserverState::Pending,
+    )
+    .await;
+    register(&engine, &host, SOURCE, json!([])).await;
+    assert_fx_pending(&engine);
+    assert!(engine.observers.watch(DEFAULT_NAMESPACE, SOURCE).is_none());
+
+    let (target, _socket) = worker(&engine, "sink", &[]);
+    register(&engine, &target, TARGET, json!([])).await;
+    assert_fx_pending(&engine);
+    send(
+        &engine,
+        &host,
+        json!({"type":"unregisterfunction", "id":SOURCE}),
+    )
+    .await;
+    let _now_hosted = test_support::capture(&engine, SOURCE);
+    assert_state(&engine, ObserverState::Active);
+}
+
+#[tokio::test]
+async fn creation_waits_for_the_exact_visible_target_to_finish_publication() {
+    let engine = Arc::new(Engine::new());
+    let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
+    tier(&engine, &creator, json!([]));
+    register_engine_event_sources(&engine);
+    let listener = engine.functions.observer_listener_for_test();
+    let entered = Arc::new(Notify::new());
+    let (release, wait) = std::sync::mpsc::channel();
+    engine.functions.set_observer_listener(Arc::new({
+        let entered = entered.clone();
+        let wait = std::sync::Mutex::new(wait);
+        move |change, ns, id, handler| {
+            if id == TARGET {
+                entered.notify_one();
+                wait.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+            listener(change, ns, id, handler);
+        }
+    }));
+    let publishing = tokio::task::spawn_blocking({
+        let engine = engine.clone();
+        move || test_support::capture(&engine, TARGET)
+    });
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .unwrap();
+    assert!(
+        observe(
+            &engine,
+            &creator,
+            &mut replies,
+            ON_WORKERS_CHANGED,
+            ObserverState::Pending
+        )
+        .await
+        .is_none()
+    );
+    assert_fx_pending(&engine);
+    release.send(()).unwrap();
+    let mut sink = publishing.await.unwrap();
+    assert_state(&engine, ObserverState::Active);
+    emit(&engine, ON_WORKERS_CHANGED);
+    assert_eq!(test_support::next(&mut sink).await["worker_id"], "test");
+}
+
+#[tokio::test]
+async fn creation_rejects_an_exposed_target_whose_publication_produced_no_evidence() {
+    let engine = Arc::new(Engine::new());
+    let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
+    tier(&engine, &creator, json!([]));
+    register_engine_event_sources(&engine);
+    // A graph callback can finish without evidence (e.g. a stale worker claim).
+    engine
+        .functions
+        .set_observer_listener(Arc::new(|_, _, _, handler| {
+            crate::function::FunctionsRegistry::finish_fx_publication(handler);
+        }));
+    let _sink = test_support::capture(&engine, TARGET);
+    let error = observe(
+        &engine,
+        &creator,
+        &mut replies,
+        ON_WORKERS_CHANGED,
+        ObserverState::Error,
+    )
+    .await
+    .unwrap();
+    assert_eq!(error.code, "FX_DENIED");
+    assert!(engine.observers.get(OBSERVER).is_none());
 }
 
 #[tokio::test]
@@ -282,6 +418,40 @@ async fn routed(
     );
 }
 
+#[tokio::test]
+async fn a_call_in_flight_before_the_first_tier_keeps_its_allowed_producer() {
+    let engine = Arc::new(Engine::new());
+    let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
+    let (host, mut socket) = worker(&engine, "alpha", &[]);
+    let (invoker, mut invoker_rx) = worker(&engine, "invoker", &[]);
+    register(&engine, &host, SOURCE, json!([])).await;
+    let mut sink = test_support::capture(&engine, TARGET);
+    observe(
+        &engine,
+        &creator,
+        &mut replies,
+        SOURCE,
+        ObserverState::Active,
+    )
+    .await;
+
+    let request = Uuid::new_v4();
+    send(&engine, &invoker, json!({"type":"invokefunction", "function_id":SOURCE, "invocation_id":request, "data":"before-tier"})).await;
+    let Message::InvokeFunction {
+        invocation_id: Some(execution),
+        ..
+    } = next(&mut socket).await
+    else {
+        panic!("expected the source to receive the call before tier installation");
+    };
+    tier(&engine, &creator, json!(["alpha"]));
+    send(&engine, &host, json!({"type":"invocationresult", "function_id":SOURCE, "invocation_id":execution, "result":true})).await;
+    assert!(
+        matches!(next(&mut invoker_rx).await, Message::InvocationResult { invocation_id, error: None, .. } if invocation_id == request)
+    );
+    assert_eq!(test_support::next(&mut sink).await, "before-tier");
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Producer {
     LegacyRouted,
@@ -308,7 +478,6 @@ async fn a_queued_event_keeps_its_actual_producer_through_an_owner_round_trip() 
             },
         );
         let (invoker, mut invoker_rx) = worker(&engine, "invoker", &[]);
-        tier(&engine, &creator, json!(["alpha", "beta"]));
         register(&engine, &alpha, SOURCE, json!([])).await;
         let gate = Arc::new(Notify::new());
         let (inputs, mut received) = mpsc::unbounded_channel::<Value>();
