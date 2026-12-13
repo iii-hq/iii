@@ -1211,9 +1211,7 @@ impl std::fmt::Debug for PreparedEnvelope {
 pub(crate) struct PreparedEnvelope {
     restricted: Option<(u64, Option<Uuid>)>,
     call_deadline: Option<tokio::time::Instant>,
-    required_policy: Option<Arc<FunctionEntry>>,
-    /// A local write completion for a policy-dependent void call, not a wire ID.
-    void_receipt: Option<Uuid>,
+    required_policy: Option<Box<PolicyPublication>>,
     pub(crate) payload: Utf8Bytes,
     registration_key: Option<String>,
     /// An observe message (`observe`, `unobserve`, `observerack`, reports,
@@ -1237,6 +1235,7 @@ pub(crate) struct PreparedEnvelope {
 struct PolicyPublication {
     entry: Arc<FunctionEntry>,
     epoch: u64,
+    /// A local write completion for a policy-dependent void call, not a wire ID.
     void_receipt: Option<Uuid>,
 }
 
@@ -1310,7 +1309,6 @@ impl PreparedEnvelope {
             restricted: None,
             call_deadline: None,
             required_policy: None,
-            void_receipt: None,
             payload: payload.into(),
             registration_key,
             observe_family: false,
@@ -3730,7 +3728,7 @@ impl IIIClient {
                 None
             };
             let policy_epoch = registration.as_ref().map(|publication| publication.epoch);
-            envelope.void_receipt = registration
+            let void_receipt = registration
                 .as_ref()
                 .and_then(|publication| publication.void_receipt);
             if let (Some(policy), Some(fx)) = (policy_epoch, fx_epoch) {
@@ -3740,25 +3738,26 @@ impl IIIClient {
             }
             envelope.restricted = policy_epoch
                 .or(fx_epoch)
-                .map(|epoch| (epoch, invocation_id.or(envelope.void_receipt)));
+                .map(|epoch| (epoch, invocation_id.or(void_receipt)));
         }
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return Err(Error::Timeout);
         }
         envelope.call_deadline = deadline;
-        if let Some(PolicyPublication { entry, epoch, .. }) = registration {
+        if let Some(publication) = registration {
+            let PolicyPublication { entry, epoch, .. } = &publication;
             let functions = self.functions();
             if !functions
                 .get(&entry.id)
-                .is_some_and(|data| Arc::ptr_eq(&data.observe, &entry))
+                .is_some_and(|data| Arc::ptr_eq(&data.observe, entry))
             {
                 return Err(Self::removed_policy_registration());
             }
-            if epoch != self.connection_epoch() {
+            if *epoch != self.connection_epoch() {
                 return Err(Error::NotConnected);
             }
-            Self::policy_reply(&entry, epoch).ok_or(Error::NotConnected)??;
-            envelope.required_policy = Some(entry);
+            Self::policy_reply(entry, *epoch).ok_or(Error::NotConnected)??;
+            envelope.required_policy = Some(Box::new(publication));
             self.send_prepared(envelope)?;
         } else {
             self.send_prepared(envelope)?;
@@ -4290,10 +4289,15 @@ impl IIIClient {
     }
 
     async fn send_ws(&self, ws_tx: &mut WsTx, message: &PreparedEnvelope) -> Result<(), Error> {
+        let void_receipt = message
+            .required_policy
+            .as_ref()
+            .and_then(|policy| policy.void_receipt);
         if let Some((epoch, id)) = message.restricted {
             let refusal = if epoch != self.connection_epoch() {
                 Some(Error::NotConnected)
-            } else if let Some(entry) = &message.required_policy {
+            } else if let Some(policy) = &message.required_policy {
+                let entry = &policy.entry;
                 if !self.is_running() {
                     Some(Error::NotConnected)
                 } else if !self.owns_registration(entry) {
@@ -4313,10 +4317,7 @@ impl IIIClient {
                 return Ok(());
             }
         }
-        if message
-            .void_receipt
-            .is_some_and(|id| !self.inner.pending.lock_or_recover().contains_key(&id))
-        {
+        if void_receipt.is_some_and(|id| !self.inner.pending.lock_or_recover().contains_key(&id)) {
             return Ok(());
         }
         if message
@@ -4386,13 +4387,13 @@ impl IIIClient {
                 idle_timeout
             };
             if let Err(error) = self.send_ws_frame(ws_tx, frame, timeout).await {
-                if let Some(id) = message.void_receipt {
+                if let Some(id) = void_receipt {
                     self.complete_pending_call(id, Err(error.clone()));
                 }
                 return Err(error);
             }
         }
-        if let Some(id) = message.void_receipt {
+        if let Some(id) = void_receipt {
             self.complete_pending_call(id, Ok(Value::Null));
         }
         if let Some(RegistrationFrame { entry, http }) = &message.registration {

@@ -3640,7 +3640,9 @@ class III:
             # Serialization and scheduling can run other code. Recheck at the
             # write, and never queue a policy call on a different connection.
             if not self._policy_registration_ready(function_id, policy, namespace) or self._ws is not ws:
-                raise InvocationError(code="NOT_CONNECTED", message="Registration socket changed", function_id=function_id)
+                raise InvocationError(
+                    code="NOT_CONNECTED", message="Registration socket changed", function_id=function_id,
+                )
             self._fx_reference()
             await self._send_json(ws, frame)
 
