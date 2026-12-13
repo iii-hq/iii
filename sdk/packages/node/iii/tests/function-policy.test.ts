@@ -6,6 +6,8 @@ import type { FxFunctionBound, IIIClient, PayloadFunctionRef } from '../src/inde
 import type { FakeSocket } from './observe-fake-engine'
 
 vi.mock('ws', async () => (await import('./observe-fake-engine')).wsModule())
+// The default CI setup imports the real SDK before this suite installs its socket mock.
+vi.resetModules()
 const fake = await import('./observe-fake-engine')
 const { CallAction, callFunctionRef, fn, functionRefSchema, payloadFunctionRef, registerWorker } = await import(
   '../src/index'
