@@ -37,6 +37,7 @@ def client():
     sdk._functions = {}
     sdk._engine_features = frozenset()
     sdk._registered_on_connection = False
+    sdk._policy_negotiated = asyncio.Event()
     sdk._connection_epoch = 0
     sdk._held_observe_frames = []
     sdk._observers, sdk._observe_sent = {}, {}
