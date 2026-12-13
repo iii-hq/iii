@@ -27,7 +27,7 @@ use tokio::{io::AsyncReadExt, process::Command};
 const FIRST: Duration = Duration::from_secs(30);
 /// How long its list must stay the same to count as complete.
 const SETTLED: Duration = Duration::from_secs(2);
-/// How long after `FIRST` a list that keeps changing is read anyway.
+/// How long after `FIRST` a list may keep changing before the read gives up.
 const MOST: Duration = Duration::from_secs(30);
 /// What the worker may see of this process's environment: enough to find its runtime and its
 /// installed dependencies.
@@ -260,9 +260,11 @@ async fn run(
         } else if !seen.is_empty() && since.elapsed() >= SETTLED {
             break;
         }
-        // A worker whose functions never stop changing keeps what it had by then.
         if !seen.is_empty() && started.elapsed() > first + MOST {
-            break;
+            return Err(format!(
+                "its functions kept changing for {} s",
+                (first + MOST).as_secs()
+            ));
         }
         if seen.is_empty() && started.elapsed() > first {
             return Err(format!(
@@ -647,9 +649,14 @@ mod tests {
             );
             (worker, create)
         };
-        let (rows, (worker, _create)) = tokio::join!(reading, registering);
+        // A read that ends first (the engine did not start) says why instead of a wait forever.
+        tokio::pin!(reading);
+        let (worker, _create) = tokio::select! {
+            read = &mut reading => panic!("the read ended before the worker registered: {read:?}"),
+            registered = registering => registered,
+        };
+        let rows = reading.await.unwrap();
         worker.shutdown_async().await;
-        let rows = rows.unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["name"], "orders::create");
         assert_eq!(rows[0]["description"], "Creates an order");
