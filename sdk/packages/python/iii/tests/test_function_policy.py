@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 
@@ -11,7 +12,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 import iii._fn as fn_module
 import iii.invocation_context as invocation_context
-from iii import FxInlineBound, PayloadFunctionRef, fn
+from iii import FxInlineBound, InvocationError, PayloadFunctionRef, fn
 from iii._interface import INTERFACE_ENV
 from iii.function_ref import FunctionRef
 from iii.iii import III
@@ -147,12 +148,15 @@ def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
 
 
 def test_reference_calls_use_the_active_client_and_invocation_correlation(
-    engine_factory: Callable[..., FakeEngine], connect: Callable[..., III]
+    engine_factory: Callable[..., FakeEngine], connect: Callable[..., III], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     other = engine_factory([CONTEXT, POLICY])
     engine = engine_factory([CONTEXT, POLICY, "observe.v1", "local-dispatch.v1"])
+    monkeypatch.delenv("III_NAMESPACE", raising=False)
     other_client = connect(other)
     client = connect(engine, namespace="scoped")
+    # The already-connected client announced the default namespace.
+    monkeypatch.setenv("III_NAMESPACE", "next-connection")
 
     @fn(function_id="orders::async")
     async def relay(data: Request) -> str:
@@ -163,21 +167,24 @@ def test_reference_calls_use_the_active_client_and_invocation_correlation(
         return ref.call(8)
 
     def answer(frame: dict[str, Any]) -> list[dict[str, Any]]:
-        if frame.get("function_id") != "orders::callback":
+        if frame.get("function_id") not in {"configuration::custom", "engine::queue::list_topics"}:
             return []
         return [{"type": "invocationresult", "invocation_id": frame["invocation_id"], "result": str(frame["data"])}]
 
-    client.register_function("orders::callback", lambda value: "wrong local handler")
+    client.register_function("configuration::custom", lambda value: "wrong local handler")
     engine.on_frame = other.on_frame = answer
     settle(client, engine)
-    engine.deliver(function_registered("orders::callback", local_dispatch=True, namespace="scoped"))
+    engine.deliver(function_registered("configuration::custom", local_dispatch=True, namespace="scoped"))
     engine.deliver(function_registered("orders::async", local_dispatch=True, namespace="scoped"))
     settle(client, engine)
-    assert client._functions["orders::callback"].observe.local_dispatch
+    assert client._functions["configuration::custom"].observe.local_dispatch
     assert not client._functions["orders::async"].observe.local_dispatch
-    ref = PayloadFunctionRef[int, str]("orders::callback")
-    assert ref.call(3, client=other_client) == "3"
-    for mode, payload, value in (("async", {"nested": {"onDone": ref}}, 12), ("sync", ref, 8)):
+    config_ref = PayloadFunctionRef[int, str]("configuration::custom")
+    engine_ref = PayloadFunctionRef[int, str]("engine::queue::list_topics")
+    assert config_ref.call(3, client=other_client) == "3"
+    assert asyncio.run(engine_ref.call_async(4, client=other_client)) == "4"
+    for mode, ref, value in (("async", engine_ref, 12), ("sync", config_ref, 8)):
+        payload = {"nested": {"onDone": ref}} if mode == "async" else ref
         engine.deliver(invoke(f"orders::{mode}", payload, mode, fx_context=f"scope-{mode}"))
         [reply] = engine.wait_for(lambda: answers(engine, mode))
         assert reply["result"] == str(value)
@@ -188,7 +195,46 @@ def test_reference_calls_use_the_active_client_and_invocation_correlation(
         assert child["caller"]["invocation_id"] == mode
         assert child["invocation_id"] != mode
         assert child.get("metadata") == ({"sidecar": True} if mode == "async" else None)
-    assert len([frame for frame in other.frames() if frame.get("function_id") == ref.id]) == 1
+    explicit = {frame["function_id"]: frame["namespace"] for frame in other.frames_of("invokefunction")
+                if frame.get("function_id") in {config_ref.id, engine_ref.id}}
+    assert explicit == {config_ref.id: "default", engine_ref.id: "default"}
+
+
+def test_owned_policy_call_waits_for_registration_on_each_socket(
+    engine_factory: Callable[..., FakeEngine], connect: Callable[..., III]
+) -> None:
+    engine = engine_factory("silent")
+    client = connect(engine, wait_registered=False, namespace="scoped")
+    target = "orders::bounded"
+    client.register_function(target, lambda value: value, bound="read-only")
+
+    def answer(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("type") != "invokefunction" or frame.get("function_id") != target:
+            return []
+        if frame.get("namespace") == "elsewhere" or target in registrations(engine):
+            return [{"type": "invocationresult", "invocation_id": frame["invocation_id"], "result": frame["data"]}]
+        return [{"type": "invocationresult", "invocation_id": frame["invocation_id"],
+                 "error": {"code": "function_not_found", "message": "Registration not received"}}]
+
+    engine.on_frame = answer
+    for value in (1, 2):
+        call = asyncio.run_coroutine_threadsafe(
+            client.call_async({"function_id": target, "payload": value}), client._loop,
+        )
+        assert client.call({"function_id": target, "namespace": "elsewhere", "payload": 3}) == 3
+        with pytest.raises(InvocationError) as exc:
+            client.call({"function_id": target, "payload": 4, "timeout_ms": 30})
+        assert exc.value.code == "TIMEOUT"
+        settle(client, engine)
+        assert target not in registrations(engine) and not call.done()
+        engine.deliver({"type": "workerregistered", "worker_id": "test", "features": [POLICY]})
+        assert call.result(5) == value
+        frames = [(f["type"], f.get("id"), f.get("data")) for f in engine.frames(-1)
+                  if f.get("id") == target or (f.get("function_id") == target and f.get("namespace") == "scoped")]
+        assert frames == [("registerfunction", target, None), ("invokefunction", None, value)]
+        if value == 1:
+            engine.drop()
+            wait_until(lambda: len(engine.sockets) == 2 and not client._registered_on_connection)
 
 
 @pytest.mark.parametrize(

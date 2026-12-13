@@ -575,6 +575,7 @@ class FunctionObservers:
         self.confirmed_epoch = -1
         #: The connection (epoch) the ``registerfunction`` went out on.
         self.sent_epoch = -1
+        self.policy_registration_send: asyncio.Future[None] | None = None
         #: In-process dispatch: ``functionregistered.local_dispatch`` ∧ the option. Survives a disconnect.
         self.local_dispatch = False
         #: The namespace the engine registered the function in.

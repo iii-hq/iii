@@ -2627,7 +2627,7 @@ impl IIIClient {
                     id.clone(),
                     message.declares_v2(),
                     handler.is_some(),
-                    local_dispatch,
+                    local_dispatch && !function_policy,
                     deliver,
                     matching.map(Matcher::new),
                 )
@@ -3011,14 +3011,16 @@ impl IIIClient {
         // engine, runs in-process. `enqueue` keeps its queue receipt, and a
         // call nested too deep in local calls (a function recursing into
         // itself) goes through the engine rather than deeper into the stack.
-        if dispatch == Dispatch::Auto
+        // An inherited FX scope also needs the engine's policy check.
+        if fx.is_none()
+            && dispatch == Dispatch::Auto
             && !matches!(req.action, Some(CallAction::Enqueue { .. }))
             && crate::context::local_depth() < crate::dispatch::MAX_LOCAL_DEPTH
         {
             if let Some((handler, entry)) =
                 self.local_target(&req.function_id, namespace.as_deref())
             {
-                return self.invoke_local(handler, entry, req, metadata, fx).await;
+                return self.invoke_local(handler, entry, req, metadata).await;
             }
         }
 
@@ -3083,10 +3085,58 @@ impl IIIClient {
         self.call(request).await
     }
 
+    /// Wait until the socket writer has published this worker's own policy.
+    /// The returned epoch also prevents the invocation from replaying ahead of
+    /// the registration if the connection drops after this wait.
+    async fn await_policy_registration(
+        &self,
+        function_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<u64>, Error> {
+        loop {
+            let notified = self.inner.registration_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let Some(entry) = self
+                .function_entry(function_id)
+                .filter(|entry| entry.function_policy)
+            else {
+                return Ok(None);
+            };
+            if let Some(error) = self.fatal_error() {
+                return Err(error);
+            }
+            if !self.is_running() {
+                return Err(Error::NotConnected);
+            }
+            let epoch = self.connection_epoch();
+            if self.is_connected()
+                && self.inner.engine_features.load(Ordering::SeqCst) != ENGINE_FEATURES_UNKNOWN
+            {
+                if entry.sent_on(epoch) {
+                    return Ok(Some(epoch));
+                }
+                if !self.inner.engine_function_policy.load(Ordering::Acquire)
+                    || (entry.needs_v2() && !self.engine_observes_v2())
+                {
+                    return Err(Error::Remote {
+                        code: "UNSUPPORTED".into(),
+                        message: "Engine does not support this function's registration".into(),
+                        stacktrace: None,
+                        details: None,
+                    });
+                }
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .map_err(|_| Error::Timeout)?;
+        }
+    }
+
     /// Sends an invocation through the engine and waits for its result (or
     /// its queue receipt), or returns at once for a `void` one.
     pub(crate) async fn invoke_remote(&self, call: RemoteCall) -> Result<Value, Error> {
-        let fx_context = crate::context::continuation(self)?.map(|binding| binding.reference);
+        crate::context::continuation(self)?;
         let RemoteCall {
             function_id,
             payload,
@@ -3104,27 +3154,49 @@ impl IIIClient {
             return Err(error);
         }
 
+        let timeout = timeout.unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS));
+        let deadline = tokio::time::Instant::now() + timeout;
+        let policy_epoch = if activation.is_none()
+            && self
+                .function_entry(&function_id)
+                .is_some_and(|entry| entry.function_policy)
+            && namespace.as_deref().is_none_or(|target| {
+                target
+                    == self
+                        .namespace()
+                        .as_deref()
+                        .unwrap_or(crate::protocol::DEFAULT_NAMESPACE)
+            }) {
+            self.await_policy_registration(&function_id, deadline)
+                .await?
+        } else {
+            None
+        };
+        let fx_context = crate::context::continuation(self)?.map(|binding| binding.reference);
+
         // Void is fire-and-forget, no invocation_id, no response
         if matches!(action, Some(CallAction::Void)) {
-            self.send_message(Message::InvokeFunction {
-                fx_context,
-                invocation_id: None,
-                function_id,
-                data: payload,
-                traceparent: tp,
-                baggage: bg,
-                action,
-                metadata,
-                namespace,
-                caller,
-                observe_depth,
-                activation,
-            })?;
+            self.send_message_on_epoch(
+                Message::InvokeFunction {
+                    fx_context,
+                    invocation_id: None,
+                    function_id,
+                    data: payload,
+                    traceparent: tp,
+                    baggage: bg,
+                    action,
+                    metadata,
+                    namespace,
+                    caller,
+                    observe_depth,
+                    activation,
+                },
+                policy_epoch,
+            )?;
             return Ok(Value::Null);
         }
 
         // Enqueue and default: use invocation_id to receive acknowledgement/result
-        let timeout = timeout.unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS));
         let invocation_id = Uuid::new_v4();
         let (tx, rx) = oneshot::channel();
 
@@ -3138,25 +3210,28 @@ impl IIIClient {
             return Err(error);
         }
 
-        if let Err(error) = self.send_message(Message::InvokeFunction {
-            fx_context,
-            invocation_id: Some(invocation_id),
-            function_id,
-            data: payload,
-            traceparent: tp,
-            baggage: bg,
-            action,
-            metadata,
-            namespace,
-            caller,
-            observe_depth,
-            activation,
-        }) {
+        if let Err(error) = self.send_message_on_epoch(
+            Message::InvokeFunction {
+                fx_context,
+                invocation_id: Some(invocation_id),
+                function_id,
+                data: payload,
+                traceparent: tp,
+                baggage: bg,
+                action,
+                metadata,
+                namespace,
+                caller,
+                observe_depth,
+                activation,
+            },
+            policy_epoch,
+        ) {
             self.inner.pending.lock_or_recover().remove(&invocation_id);
             return Err(error);
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::NotConnected),
             Err(_) => {
@@ -3402,6 +3477,14 @@ impl IIIClient {
     }
 
     pub(crate) fn send_message(&self, message: Message) -> Result<(), Error> {
+        self.send_message_on_epoch(message, None)
+    }
+
+    fn send_message_on_epoch(
+        &self,
+        message: Message,
+        policy_epoch: Option<u64>,
+    ) -> Result<(), Error> {
         // A stream placeholder is replaced by a pipe ref before a call or a
         // result is sent: one on the wire is a bug.
         debug_assert!(
@@ -3423,15 +3506,28 @@ impl IIIClient {
             }
         };
         if let Message::InvokeFunction {
-            fx_context: Some(_),
+            ref fx_context,
             invocation_id,
             ..
         } = message
         {
-            let epoch = crate::context::continuation(self)?
-                .ok_or(Error::NotConnected)?
-                .epoch;
-            envelope.restricted = Some((epoch, invocation_id));
+            let fx_epoch = if fx_context.is_some() {
+                Some(
+                    crate::context::continuation(self)?
+                        .ok_or(Error::NotConnected)?
+                        .epoch,
+                )
+            } else {
+                None
+            };
+            if let (Some(policy), Some(fx)) = (policy_epoch, fx_epoch) {
+                if policy != fx {
+                    return Err(Error::NotConnected);
+                }
+            }
+            envelope.restricted = policy_epoch
+                .or(fx_epoch)
+                .map(|epoch| (epoch, invocation_id));
         }
         self.send_prepared(envelope)?;
         if let Message::InvokeFunction { data, .. } = &message {
@@ -3975,13 +4071,17 @@ impl IIIClient {
                 self.warn_unsupported(vec![entry.id.clone()]);
                 return Ok(());
             }
-            if !entry.mark_sent(self.connection_epoch()) {
+            if entry.sent_on(self.connection_epoch()) {
                 return Ok(());
             }
         }
         let timeout = self.inner.timings.lock_or_recover().idle_timeout;
         for frame in outbound_ws_frames(message) {
             self.send_ws_frame(ws_tx, frame, timeout).await?;
+        }
+        if let Some(entry) = &message.policy_registration {
+            entry.mark_sent(self.connection_epoch());
+            self.inner.registration_changed.notify_waiters();
         }
         Ok(())
     }
@@ -4378,6 +4478,7 @@ impl IIIClient {
                     reference,
                     epoch: self.connection_epoch(),
                     invocation: Arc::downgrade(owner),
+                    client: Arc::downgrade(&self.inner),
                 });
         let reply_to = invocation_id;
 

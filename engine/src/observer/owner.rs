@@ -1762,14 +1762,6 @@ impl ObserverRegistry {
         }
         self.remember_runtime();
         let key: FnKey = (namespace.to_string(), function_id.to_string());
-        let local_dispatch = self.config().local_dispatch
-            && !engine.function_has_policy(namespace, function_id)
-            && worker.session.as_ref().is_none_or(|session| {
-                (session.config.middleware_function_id.is_none()
-                    || self.hosts_privately(namespace, function_id, worker.id))
-                    && engine.is_function_allowed(session, Some(namespace), function_id)
-            });
-
         let announced = self.with_owner_sync(&key, |entry, sync, owner| {
             // Under `sync`: a teardown that releases the function clears the
             // announcement under it too, so it cannot land between this check
@@ -1812,6 +1804,26 @@ impl ObserverRegistry {
             for observer in &observers {
                 self.announce(observer, worker.id, revision);
             }
+            // Late feature catch-up can race a same-owner replacement. Do
+            // not sample permission before taking the announcement lock,
+            // or grant it for a handler replaced during the policy/RBAC checks.
+            let checked = if self.config().local_dispatch {
+                engine.functions.get_handler(namespace, function_id)
+            } else {
+                None
+            };
+            let local_dispatch = checked.is_some_and(|checked| {
+                !engine.function_has_policy(namespace, function_id)
+                    && worker.session.as_ref().is_none_or(|session| {
+                        (session.config.middleware_function_id.is_none()
+                            || self.hosts_privately(namespace, function_id, worker.id))
+                            && engine.is_function_allowed(session, Some(namespace), function_id)
+                    })
+                    && engine
+                        .functions
+                        .get_handler(namespace, function_id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &checked))
+            });
             self.notify(
                 worker.id,
                 Message::FunctionRegistered {
@@ -1822,9 +1834,9 @@ impl ObserverRegistry {
                     observers: observers.iter().map(|o| view(o, host_view)).collect(),
                 },
             );
-            Some((revision, observers.len()))
+            Some((revision, observers.len(), local_dispatch))
         });
-        let Some((revision, observers)) = announced else {
+        let Some((revision, observers, local_dispatch)) = announced else {
             // Not the owner (or announced already): an entry made just for
             // this call goes again.
             self.drop_entry_if_unused(&key);

@@ -485,7 +485,7 @@ class _ObserveHost:
         return "ready" if state.confirmed_epoch == client._connection_epoch else "wait"
 
     def send_frame(self, data: str, on_failure: Callable[[BaseException], None] | None = None) -> bool:
-        return self._client._send_frame(data, on_failure)
+        return self._client._send_frame(data, on_failure) is not None
 
     def unsent_bytes(self) -> int:
         return self._client._unsent_bytes()
@@ -631,6 +631,12 @@ class III:
             return "default"
         return namespace
 
+    def _destination_worker_namespace(self) -> str:
+        """The announced namespace of this socket, or the one used on connect."""
+        if self._ws is not None:
+            return self._socket_namespace
+        return self._worker_namespace() or "default"
+
     def _worker_namespace(self) -> str | None:
         """Effective worker namespace: explicit option, then ``III_NAMESPACE`` env,
         else ``None`` (the engine applies its ``default`` namespace).
@@ -678,6 +684,7 @@ class III:
             else:
                 self._fx["tiers"] = option_tiers
         self._ws: ClientConnection | None = None
+        self._socket_namespace = "default"
         self._functions: dict[str, RemoteFunctionData] = {}
         self._pending: dict[str, _PendingInvocation] = {}
         self._queue: list[dict[str, Any]] = []
@@ -715,6 +722,7 @@ class III:
         self._legacy_on_warned = False
         # `WorkerRegistered` arrived on the current connection.
         self._registered_on_connection = False
+        self._policy_negotiated = asyncio.Event()
         # Bumped on every connection: `functionregistered` confirms a function on one.
         self._connection_epoch = 0
         # Observe-family frames queued while disconnected, held until the new
@@ -895,6 +903,7 @@ class III:
     async def _shutdown_on_loop(self) -> None:
         remove_client(self)
         self._running = False
+        self._policy_negotiated.set()
         self._remove_process_marker()
 
         for task in (self._initial_connect_task, self._reconnect_task, self._receiver_task):
@@ -1040,6 +1049,7 @@ class III:
                 config.max_retries != -1
                 and self._reconnect_attempt >= config.max_retries
             ):
+                self._policy_negotiated.set()
                 self._set_connection_state("failed")
                 log.error(
                     f"Max reconnection retries ({config.max_retries}) reached, giving up"
@@ -1065,6 +1075,7 @@ class III:
     async def _on_connected(self, ws: ClientConnection, metadata: dict[str, Any]) -> None:
         self._connection_epoch += 1
         self._registered_on_connection = False
+        self._policy_negotiated.clear()
         # The engine answers the observes of this connection only.
         self._observe_sent.clear()
         # Reconnect: present the previous engine-assigned identity BEFORE the
@@ -1082,6 +1093,7 @@ class III:
         # Until the identity is on the wire, concurrent application sends must
         # queue instead of overtaking it on this socket.
         await self._register_worker_metadata(ws, metadata)
+        self._socket_namespace = cast(str | None, metadata.get("namespace")) or "default"
         self._ws = ws
         # Re-register (snapshot to avoid mutation from caller thread). A
         # function that needs observe.v2 or FX function policy waits for this
@@ -1162,6 +1174,7 @@ class III:
         # Local dispatch and the active observer sets survive; what was sent on
         # this connection is replayed on the next one.
         self._registered_on_connection = False
+        self._policy_negotiated.clear()
         # INFO with the close code: a proxy-initiated close (e.g. 1001 on a
         # reload) followed by a reconnect should be visible without debug logs.
         log.info(
@@ -1446,6 +1459,7 @@ class III:
         reconnect = self._reconnect_task
         if reconnect and reconnect is not asyncio.current_task() and not reconnect.done():
             reconnect.cancel()
+        self._policy_negotiated.set()
         self._set_connection_state("failed")
         # Fail in-flight invocations; they will never resolve on a dead link.
         for invocation_id, pending in list(self._pending.items()):
@@ -1487,6 +1501,7 @@ class III:
         """
         self._engine_features = frozenset(features)
         self._registered_on_connection = True
+        self._policy_negotiated.set()
         for function_id in list(self._functions):
             self._sync_registration(function_id)
         self._schedule_hook_id_check()
@@ -1623,8 +1638,12 @@ class III:
         if not self._needs_v2(function_id, data) or (
             self._registered_on_connection and FEATURE_OBSERVE_V2 in self._engine_features
         ):
-            if state.sent_epoch != epoch and self._send_frame(self._prepare_json(data.message)):
-                state.sent_epoch = epoch
+            if state.sent_epoch != epoch:
+                send = self._send_frame(self._prepare_json(data.message))
+                if send is not None:
+                    state.sent_epoch = epoch
+                    if data.needs_fx_function_policy:
+                        state.policy_registration_send = send
             return
         if not self._registered_on_connection:
             return  # held until this connection's WorkerRegistered
@@ -1820,13 +1839,13 @@ class III:
         data: str,
         on_failure: Callable[[BaseException], None] | None = None,
         on_sent: Callable[[], None] | None = None,
-    ) -> bool:
-        """SDK loop: sends one prepared JSON frame when the socket is open.
+    ) -> asyncio.Future[None] | None:
+        """SDK loop: schedules one prepared JSON frame when the socket is open.
         Its bytes count as unsent until the socket took them; ``on_failure``
         runs if the write fails, ``on_sent`` once it succeeded."""
         ws = self._ws
         if ws is None or ws.state.name != "OPEN":
-            return False
+            return None
         size = len(data.encode("utf-8", "surrogatepass"))
         self._inflight_bytes += size
 
@@ -1846,7 +1865,7 @@ class III:
         self._frame_sends.add(task)
         task.add_done_callback(self._frame_sends.discard)
         task.add_done_callback(self._background_done)
-        return True
+        return task
 
     def _unsent_bytes(self) -> int:
         """Frames handed to the socket but not written yet: sends still waiting,
@@ -3268,7 +3287,7 @@ class III:
     def _prepare_call(self, request: "dict[str, Any] | CallRequest", sync: bool = False) -> _Request:
         """Normalizes a call request and picks the path (local or routed). ``sync``:
         the caller blocks its thread (``call()``) while the call runs."""
-        self._fx_reference()
+        fx_reference = self._fx_reference()
         if self._fatal_error is not None:
             raise self._fatal_error
         # Read field by field: `observer` is an Observer, not something to dump.
@@ -3339,8 +3358,8 @@ class III:
         )
         # Local dispatch: a function this worker hosts, confirmed by the engine
         # for in-process calls, in the namespace it registered in. `enqueue`
-        # expects a queue receipt, so it always goes to the engine.
-        if dispatch != "remote" and not isinstance(action, CallActionEnqueue):
+        # expects a queue receipt and an inherited FX scope needs the engine's policy check.
+        if fx_reference is None and dispatch != "remote" and not isinstance(action, CallActionEnqueue):
             fn = self._functions.get(function_id)
             state = fn.observe if fn is not None else None
             if (
@@ -3420,6 +3439,38 @@ class III:
             return result
         return self._materialize(result)
 
+    async def _policy_invocation_socket(self, function_id: str) -> ClientConnection | None:
+        """Wait for a self-call's registration to be written on the socket that will carry it."""
+        while True:
+            data = self._functions.get(function_id)
+            if data is None or not data.needs_fx_function_policy:
+                return None
+            if self._fatal_error is not None:
+                raise self._fatal_error
+            if not self._running or self._connection_state == "failed":
+                raise InvocationError(code="NOT_CONNECTED", message="Worker is not connected", function_id=function_id)
+            ws = self._ws
+            if ws is None or ws.state.name != "OPEN" or not self._registered_on_connection:
+                self._policy_negotiated.clear()
+                await self._policy_negotiated.wait()
+                continue
+            if FEATURE_FX_FUNCTION_POLICY_V1 not in self._engine_features or (
+                self._needs_v2(function_id, data) and FEATURE_OBSERVE_V2 not in self._engine_features
+            ):
+                raise InvocationError(
+                    code="UNSUPPORTED", message="Engine does not support this function's registration",
+                    function_id=function_id,
+                )
+            self._sync_registration(function_id, data)
+            state = cast(FunctionObservers, data.observe)
+            if self._functions.get(function_id) is not data or ws.state.name != "OPEN":
+                continue
+            send = state.policy_registration_send
+            assert send is not None
+            await asyncio.shield(send)
+            if self._ws is ws and ws.state.name == "OPEN" and self._functions.get(function_id) is data:
+                return ws
+
     async def _invoke_remote(
         self,
         function_id: str,
@@ -3438,10 +3489,32 @@ class III:
         if self._fatal_error is not None:
             raise self._fatal_error
         timeout_ms = timeout_ms or self._options.invocation_timeout_ms
-        timeout_secs = timeout_ms / 1000.0
+        deadline = self._loop.time() + timeout_ms / 1000.0
+        fx_reference = self._fx_reference()
+        ws = None
+        owned = self._functions.get(function_id) if activation is None else None
+        if owned is not None and owned.needs_fx_function_policy and (
+            namespace is None or namespace == self._destination_worker_namespace()
+        ):
+            try:
+                ws = await asyncio.wait_for(self._policy_invocation_socket(function_id), timeout_ms / 1000.0)
+            except asyncio.TimeoutError:
+                raise InvocationError(
+                    code="TIMEOUT", message=f"invocation timed out after {timeout_ms}ms",
+                    function_id=function_id, invocation_id=invocation_id,
+                ) from None
+            fx_reference = self._fx_reference()
+
+        async def send_invocation(message: InvokeFunctionMessage) -> None:
+            if ws is None:
+                await self._send(message)
+            else:
+                # Never queue behind a different socket if this one closed after the wait.
+                await self._send_json(ws, self._prepare_json(message))
+
         caller, observe_depth = self._outgoing_observe_fields()
         observe_fields: dict[str, Any] = {
-            "fx_context": self._fx_reference(),
+            "fx_context": fx_reference,
             "caller": CallerWire.model_validate(caller) if caller is not None else None,
             "observe_depth": observe_depth,
             "activation": ActivationWire.model_validate(activation) if activation is not None else None,
@@ -3449,7 +3522,7 @@ class III:
 
         # Void: fire-and-forget, no response expected
         if isinstance(action, CallActionVoid):
-            await self._send(
+            await send_invocation(
                 InvokeFunctionMessage(
                     function_id=function_id,
                     data=payload,
@@ -3478,7 +3551,7 @@ class III:
                 action if isinstance(action, CallActionEnqueue) else None
             )
 
-            await self._send(
+            await send_invocation(
                 InvokeFunctionMessage(
                     function_id=function_id,
                     data=payload,
@@ -3495,7 +3568,7 @@ class III:
                 on_sent()
 
             try:
-                return await asyncio.wait_for(future, timeout=timeout_secs)
+                return await asyncio.wait_for(future, timeout=max(0.0, deadline - self._loop.time()))
             except asyncio.TimeoutError:
                 raise InvocationError(
                     code="TIMEOUT",

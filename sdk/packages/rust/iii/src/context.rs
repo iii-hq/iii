@@ -62,6 +62,7 @@ pub(crate) struct FxBinding {
     pub reference: crate::protocol::FxReference,
     pub epoch: u64,
     pub invocation: std::sync::Weak<()>,
+    pub client: std::sync::Weak<crate::iii::IIIInner>,
 }
 
 pub(crate) fn continuation(client: &IIIClient) -> Result<Option<FxBinding>, Error> {
@@ -78,10 +79,7 @@ pub(crate) fn continuation(client: &IIIClient) -> Result<Option<FxBinding>, Erro
                     .inner
                     .engine_fx_context
                     .load(std::sync::atomic::Ordering::Acquire)
-                || !frame
-                    .client
-                    .as_ref()
-                    .is_some_and(|owner| Arc::ptr_eq(&owner.inner, &client.inner))
+                || !std::ptr::eq(binding.client.as_ptr(), Arc::as_ptr(&client.inner))
             {
                 return Err(Error::Runtime(
                     "restricted continuation requires its original connection".into(),
@@ -134,8 +132,9 @@ pub fn current_invocation() -> Option<InvocationCtx> {
 
 /// Runs `fut` with `ctx` as its current invocation. Use it to keep the
 /// handler's context in a task it spawns; `None` runs `fut` outside any
-/// invocation. The local-call nesting of the calling task is carried too, so
-/// recursing through spawned tasks stays bounded.
+/// public invocation. Any inherited FX restriction still applies. The
+/// local-call nesting of the calling task is carried too, so recursing through
+/// spawned tasks stays bounded.
 ///
 /// With an invocation, the calling handler's client and its stream guard are
 /// carried as well: a stream deserialized in the task binds to that client,
@@ -148,26 +147,36 @@ where
     F: Future,
 {
     let ctx = ctx.into();
-    let (client, streams, fx) = if ctx.is_some() {
-        CURRENT
-            .try_with(|frame| {
-                frame
-                    .as_ref()
-                    .map(|f| (f.client.clone(), f.streams.clone(), f.fx.clone()))
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default()
-    } else {
-        (None, None, None)
+    let parent = CURRENT.try_with(|frame| frame.clone()).ok().flatten();
+    let (client, streams) = match &parent {
+        Some(frame) if ctx.is_some() => (frame.client.clone(), frame.streams.clone()),
+        _ => (None, None),
     };
-    let frame = Frame {
+    // Clearing caller metadata must not erase the private routing restriction.
+    let fx = parent.and_then(|frame| frame.fx.clone());
+    let mut frame = Frame {
         fx,
         ctx,
         local_depth: local_depth(),
         client,
         streams,
     };
-    CURRENT.scope(Some(Arc::new(frame)), fut)
+    async move {
+        // A scope future prepared outside a handler can still be polled inside one.
+        if let Ok(Some(ambient)) =
+            CURRENT.try_with(|frame| frame.as_ref().and_then(|f| f.fx.clone()))
+        {
+            if let Some(captured) = &mut frame.fx {
+                // A future prepared in one invocation cannot run under another's authority.
+                if !captured.invocation.ptr_eq(&ambient.invocation) {
+                    captured.invocation = std::sync::Weak::new();
+                }
+            } else {
+                frame.fx = Some(ambient);
+            }
+        }
+        CURRENT.scope(Some(Arc::new(frame)), fut).await
+    }
 }
 
 /// The client of the handler the calling task runs for.
@@ -313,6 +322,28 @@ mod tests {
             assert_eq!(without.await.unwrap(), (7, true));
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn prebuilt_scope_cannot_clear_ambient_fx() {
+        let prepared = scope(None, async {
+            assert!(current_invocation().is_none());
+            let epoch = CURRENT.with(|frame| frame.as_ref().unwrap().fx.as_ref().unwrap().epoch);
+            assert_eq!(epoch, 1);
+        });
+        let frame = Arc::new(Frame {
+            fx: Some(FxBinding {
+                reference: serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4())).unwrap(),
+                epoch: 1,
+                invocation: std::sync::Weak::new(),
+                client: std::sync::Weak::new(),
+            }),
+            ctx: Some(ctx("a::b")),
+            local_depth: 0,
+            client: None,
+            streams: None,
+        });
+        scope_frame(frame, prepared).await;
     }
 
     #[tokio::test]

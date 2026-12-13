@@ -6,10 +6,14 @@
 
 use super::*;
 use crate::{
-    engine::{FX_CHECK, fx_graph::RouteInput},
+    engine::{FX_CHECK, Handler, fx_graph::RouteInput},
     fx::{WorkerFx, context::FxReference},
     protocol::{CallAction, FEATURE_FX_CONTEXT_V1},
     workers::{engine_fn::EngineFunctionsWorker, traits::Worker},
+};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -495,4 +499,209 @@ async fn enqueue_rejects_before_queue_routing_and_preflight_never_allows_unresol
         &snapshot,
         &engine.fx_graphs.snapshot(NS).unwrap()
     ));
+}
+
+fn preview_one(engine: &Engine, payload: Value) -> Value {
+    let input = serde_json::from_value(json!({"calls":[{
+        "function_id": SELECT, "namespace": NS, "payload": payload
+    }]}))
+    .unwrap();
+    json!(engine.fx_check(input, None))["decisions"][0].clone()
+}
+
+#[tokio::test]
+async fn unscoped_marked_calls_match_preview_without_evaluating_effects() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (client, mut replies) = connect(&engine, NS).await;
+    let (selector, mut frames) = connect(&engine, NS).await;
+    let (leaf, _rx) = connect(&engine, NS).await;
+    policy(&engine, &selector, SELECT, None, Some(schema())).await;
+    register(&engine, &leaf, WRITE, None).await;
+
+    let preview = |payload| preview_one(&engine, payload);
+    for payload in [
+        json!({}),
+        json!({"cb":"secret::absent"}),
+        json!({"cb":WRITE,"optional":null}),
+    ] {
+        let decision = preview(payload.clone());
+        engine
+            .router_msg(&client, &invoke(SELECT, payload, None, None))
+            .await
+            .unwrap();
+        let error = denied(&mut replies).await;
+        assert_eq!(decision["error"], json!(error));
+        assert!(!decision.to_string().contains("secret::absent"));
+        assert!(frames.try_recv().is_err());
+    }
+
+    // The named function is live, but its effects are Unknown. Resolving the
+    // reference without a scope neither evaluates those effects nor mints a lease.
+    let payload = json!({"cb":WRITE});
+    assert_eq!(preview(payload.clone())["allowed"], true);
+    engine
+        .router_msg(&client, &invoke(SELECT, payload, None, None))
+        .await
+        .unwrap();
+    let (id, reference) = delivery(&mut frames, SELECT).await;
+    assert!(reference.is_none());
+    assert!(selector.fx_bindings.unused());
+    answer(&engine, &selector, id, SELECT).await;
+    assert!(matches!(
+        next_protocol_frame(&mut replies).await,
+        Message::InvocationResult { error: None, .. }
+    ));
+}
+
+#[tokio::test]
+async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
+    ensure_default_meter();
+    let engine = Arc::new(Engine::new());
+    EngineFunctionsWorker::create(engine.clone(), None)
+        .await
+        .unwrap()
+        .register_functions(engine.clone());
+    let (tx, mut replies) = mpsc::channel(32);
+    let bounded = "flow::bounded";
+    let mut session = super::super::session_with_hooks(None, None);
+    session
+        .namespaces
+        .insert(NS.into(), vec![SELECT.into(), bounded.into()]);
+    Arc::make_mut(&mut session.config).middleware_function_id = Some("flow::middleware".into());
+    let caller = WorkerConnection::with_session(tx, session);
+    engine.worker_registry.register_worker(caller.clone());
+    let (selector, mut frames) = connect(&engine, NS).await;
+    policy(&engine, &selector, SELECT, None, Some(schema())).await;
+    policy(&engine, &selector, bounded, Some(json!("read-only")), None).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let middleware_calls = calls.clone();
+    engine.register_function_handler_ns(
+        NS,
+        make_request("flow::middleware"),
+        Handler::new(move |input| {
+            middleware_calls.fetch_add(1, Ordering::Relaxed);
+            async move { FunctionResult::Success(Some(input)) }
+        }),
+    );
+    let payload = json!({"as_sent":true});
+    let mut preview = call(FX_CHECK, None, None);
+    if let Message::InvokeFunction { data, .. } = &mut preview {
+        *data = json!({"calls":[
+            {"function_id":SELECT, "namespace":NS, "payload":payload},
+            {"function_id":bounded, "namespace":NS}
+        ]});
+    }
+    engine.router_msg(&caller, &preview).await.unwrap();
+    let Message::InvocationResult {
+        result: Some(result),
+        ..
+    } = next_protocol_frame(&mut replies).await
+    else {
+        panic!("expected FX check results");
+    };
+    assert_eq!(
+        result["decisions"][0]["error"]["code"],
+        "route_undetermined"
+    );
+    assert_eq!(result["decisions"][1]["error"]["code"], "FX_DENIED");
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    engine
+        .router_msg(&caller, &invoke(SELECT, payload.clone(), None, None))
+        .await
+        .unwrap();
+    let Message::InvocationResult {
+        result: Some(result),
+        ..
+    } = next_protocol_frame(&mut replies).await
+    else {
+        panic!("expected middleware result");
+    };
+    assert_eq!(result["function_id"], SELECT);
+    assert_eq!(result["namespace"], NS);
+    assert_eq!(result["payload"], payload);
+    engine
+        .router_msg(&caller, &invoke(bounded, json!({}), None, None))
+        .await
+        .unwrap();
+    denied(&mut replies).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(frames.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn only_the_exact_policy_free_replacement_can_run_before_publication() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (client, mut replies) = connect(&engine, NS).await;
+    let (owner, mut frames) = connect(&engine, NS).await;
+    policy(
+        &engine,
+        &owner,
+        "flow::unrelated",
+        Some(json!("read-only")),
+        None,
+    )
+    .await;
+    policy(&engine, &owner, SELECT, None, None).await;
+
+    let listener = engine.functions.observer_listener_for_test();
+    for marked in [false, true] {
+        let old = engine.functions.get_handler(NS, SELECT).unwrap();
+        let (entered, visible) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let pause = std::sync::Mutex::new(Some((entered, resume)));
+        let original = listener.clone();
+        engine
+            .functions
+            .set_observer_listener(Arc::new(move |change, ns, id, handler| {
+                if ns == NS
+                    && id == SELECT
+                    && let Some((entered, resume)) = pause.lock().unwrap().take()
+                {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                original(change, ns, id, handler);
+            }));
+        let runtime = tokio::runtime::Handle::current();
+        let registration = tokio::task::spawn_blocking({
+            let engine = engine.clone();
+            let owner = owner.clone();
+            move || runtime.block_on(policy(&engine, &owner, SELECT, None, marked.then(schema)))
+        });
+        tokio::time::timeout(Duration::from_secs(10), visible)
+            .await
+            .unwrap()
+            .unwrap();
+        let new = engine.functions.get_handler(NS, SELECT).unwrap();
+        assert!(!Arc::ptr_eq(&new, &old));
+        assert!(engine.fx_graphs.route_evidence(NS, SELECT, &new).is_none());
+        assert!(engine.middleware_refuses_fx_route(NS, SELECT, None));
+
+        let preview = preview_one(&engine, json!({}));
+        assert_eq!(preview["allowed"], !marked);
+        engine
+            .router_msg(&client, &invoke(SELECT, json!({}), None, None))
+            .await
+            .unwrap();
+        if marked {
+            let error = denied(&mut replies).await;
+            assert_eq!(preview["error"], json!(error));
+            assert!(error.message.starts_with("No current FX policy evidence"));
+            assert!(frames.try_recv().is_err());
+        } else {
+            let (id, reference) = delivery(&mut frames, SELECT).await;
+            assert!(reference.is_none());
+            answer(&engine, &owner, id, SELECT).await;
+            assert!(matches!(
+                next_protocol_frame(&mut replies).await,
+                Message::InvocationResult { error: None, .. }
+            ));
+        }
+        release.send(()).unwrap();
+        registration.await.unwrap();
+        assert!(engine.fx_graphs.route_evidence(NS, SELECT, &new).is_some());
+    }
 }

@@ -123,9 +123,24 @@ impl FxGraphs {
         self.has_policy.load(Ordering::Acquire)
     }
 
-    /// Used to withhold SDK-local dispatch and fail closed at middleware/mock seams.
-    /// A visible handler not yet mirrored in the graph cannot prove absence of policy.
+    /// Used to withhold SDK-local dispatch, mocks and unchecked enqueue admission.
     pub(super) fn policy_bearing(&self, namespace: &str, function_id: &str) -> bool {
+        self.classify_policy(namespace, function_id, |_| true)
+    }
+
+    /// A reference-only policy needs payload checks on the eventual direct
+    /// route, but does not itself start a restricted continuation.
+    pub(super) fn may_start_restricted_route(&self, namespace: &str, function_id: &str) -> bool {
+        self.classify_policy(namespace, function_id, |policy| policy.bound.is_some())
+    }
+
+    /// At a route seam, missing evidence for a visible handler is uncertain.
+    fn classify_policy(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        matches: impl FnOnce(&FunctionPolicy) -> bool,
+    ) -> bool {
         self.has_policy()
             && self.functions.upgrade().is_some_and(|functions| {
                 functions.with_function(namespace, function_id, |function| {
@@ -137,7 +152,7 @@ impl FxGraphs {
                                     .publications
                                     .get(function_id)
                                     .filter(|p| p.matches(&function.handler))
-                                    .map(|p| p.policy.is_some())
+                                    .map(|p| p.policy.as_deref().is_some_and(matches))
                             })
                             .unwrap_or(true)
                     })
@@ -362,7 +377,6 @@ pub(crate) enum RouteInput<'a> {
     Static,
     Payload(&'a Value),
     Projected(&'a mut dyn FnMut() -> Value),
-    Preview(&'a Value),
 }
 
 type CheckedRoute = (Option<FxPath>, Option<(Uuid, InvocationKind)>);
@@ -390,7 +404,12 @@ impl FxGraphs {
         path: Option<&FxPath>,
         input: RouteInput<'_>,
     ) -> Result<CheckedRoute, ErrorBody> {
-        if path.is_none() && !self.has_policy() {
+        if path.is_none()
+            && (!self.has_policy()
+                || self.functions.upgrade().is_some_and(|functions| {
+                    functions.publishing_without_fx_policy(namespace, function_id, handler)
+                }))
+        {
             return Ok((None, None));
         }
         let unavailable = || {
@@ -420,7 +439,7 @@ impl FxGraphs {
             let policy = publication.policy.clone();
             if path.is_none()
                 && policy.as_ref().is_none_or(|policy| {
-                    policy.bound.is_none() && !matches!(input, RouteInput::Preview(_))
+                    policy.bound.is_none() && matches!(input, RouteInput::Static)
                 })
             {
                 return Ok((None, None));
@@ -444,9 +463,7 @@ impl FxGraphs {
         if let Some(plan) = policy.as_ref().and_then(|p| p.references.as_ref()) {
             let payload = match input {
                 RouteInput::Static => None,
-                RouteInput::Payload(value) | RouteInput::Preview(value) => {
-                    Some(Cow::Borrowed(value))
-                }
+                RouteInput::Payload(value) => Some(Cow::Borrowed(value)),
                 RouteInput::Projected(project) => Some(Cow::Owned(project())),
             };
             if let Some(payload) = payload {

@@ -663,7 +663,6 @@ impl IIIClient {
         entry: Arc<FunctionEntry>,
         mut request: CallRequest,
         metadata: Option<Value>,
-        fx: Option<crate::context::FxBinding>,
     ) -> Result<Value, Error> {
         crate::streams::mark_transferred(&request.payload);
         let ctx = self.local_ctx(&request.function_id, metadata);
@@ -684,7 +683,6 @@ impl IIIClient {
             handler,
             entry,
             ctx,
-            fx,
             depth,
             OtelContext::current(),
             request.payload,
@@ -739,7 +737,6 @@ impl IIIClient {
         handler: RemoteFunctionHandlerWithMetadata,
         entry: Arc<FunctionEntry>,
         ctx: InvocationCtx,
-        fx: Option<crate::context::FxBinding>,
         local_depth: u32,
         parent_cx: OtelContext,
         payload: Value,
@@ -750,7 +747,7 @@ impl IIIClient {
                 handler,
                 entry,
                 ctx,
-                fx,
+                fx: None,
                 local_depth,
                 parent_cx,
                 payload,

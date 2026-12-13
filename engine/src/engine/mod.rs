@@ -693,8 +693,17 @@ impl Engine {
             effects,
         };
 
-        self.functions
-            .register_function_ns(namespace, function_id, function);
+        let requires_fx_publication = fx_graph::PUBLICATION
+            .try_with(|p| {
+                p.namespace == namespace && p.function_id == function_id && p.policy.is_some()
+            })
+            .unwrap_or(false);
+        self.functions.register_function_with_fx_ns(
+            namespace,
+            function_id,
+            function,
+            requires_fx_publication,
+        );
         crate::workers::telemetry::collector::track_function_registered();
     }
 
@@ -1405,6 +1414,18 @@ impl Engine {
                         .observers
                         .hosts_privately(namespace, function_id, caller)
             })
+    }
+
+    fn middleware_refuses_fx_route(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        path: Option<&crate::fx::context::FxPath>,
+    ) -> bool {
+        path.is_some()
+            || self
+                .fx_graphs
+                .may_start_restricted_route(namespace, function_id)
     }
 
     fn resolve_function_with<T>(
@@ -2455,11 +2476,11 @@ impl Engine {
                         worker.id,
                     ) {
                         // This forwarding path cannot carry a restricted continuation.
-                        if fx_path.is_some()
-                            || self
-                                .fx_graphs
-                                .policy_bearing(effective_namespace(namespace), function_id)
-                        {
+                        if self.middleware_refuses_fx_route(
+                            effective_namespace(namespace),
+                            function_id,
+                            fx_path.as_ref(),
+                        ) {
                             if let Some(id) = invocation_id.filter(|_| {
                                 !matches!(action, Some(crate::protocol::CallAction::Void))
                             }) {

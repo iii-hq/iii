@@ -303,9 +303,12 @@ func (c *Client) registeredLocked(epoch uint64) bool {
 
 // observeFrame is an observe or unobserve frame meant for connection epoch.
 type observeFrame struct {
-	data        []byte
-	epoch       uint64
-	unobserveID string
+	data           []byte
+	epoch          uint64
+	unobserveID    string
+	functionID     string
+	functionChange uint64
+	invoke         *orderedInvoke
 }
 
 // queueObserveFrameLocked hands a frame to the observe pump: one goroutine pushes
@@ -354,6 +357,9 @@ func (c *Client) pumpObserveFrames() {
 // queued after it cannot overtake it. Called from the writer and the pump: no holder
 // of observeMu ever waits on either (they only append to the queue).
 func (c *Client) missedObserveFrame(f observeFrame) {
+	if f.invoke != nil {
+		c.finishOrderedInvoke(f.invoke, ErrNotConnected)
+	}
 	if f.unobserveID == "" {
 		return
 	}
@@ -463,7 +469,7 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	}
 	unobserve := c.pendingUnobserve
 	c.pendingUnobserve = nil
-	var held []*RegisterFunctionMessage
+	var held []registeredFunction
 	var unsupported []registeredFunction
 	var warn []string
 	missing := map[string]string{}
@@ -473,7 +479,7 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 		}
 		feature := c.missingFunctionFeatureLocked(fn)
 		if feature == "" {
-			held = append(held, fn.message)
+			held = append(held, fn)
 			continue
 		}
 		unsupported = append(unsupported, fn)
@@ -483,16 +489,22 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 		}
 	}
 	c.checkHookIDsLater(epoch)
+	slices.SortFunc(held, func(a, b registeredFunction) int { return cmp.Compare(a.message.ID, b.message.ID) })
+	// Publish held definitions before admitting dependent calls. Because the pump
+	// only appends here, a full socket cannot block negotiation on the read loop.
+	for _, fn := range held {
+		if frame, err := prepareJSON(fn.message); err == nil {
+			if fn.policy {
+				c.queueFunctionChangeLocked(fn.message.ID, frame)
+			} else {
+				c.queueObserveFrameLocked(observeFrame{data: frame, epoch: epoch})
+			}
+		}
+	}
+	c.replayPolicyInvokesLocked()
 	c.mu.Unlock()
 	slices.SortFunc(handles, func(a, b *ObserverHandle) int { return cmp.Compare(a.seq, b.seq) })
-	slices.SortFunc(held, func(a, b *RegisterFunctionMessage) int { return cmp.Compare(a.ID, b.ID) })
 	slices.Sort(warn)
-
-	// The held registrations go through the observe pump, on this connection only and
-	// ahead of the observers that may name them as targets.
-	for _, m := range held {
-		c.queueRegistrationOnEpochLocked(m, epoch)
-	}
 	for _, id := range warn {
 		logUnsupported(id, missing[id])
 	}

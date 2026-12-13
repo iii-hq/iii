@@ -50,13 +50,14 @@ class PayloadFunctionRef(str, Generic[InputT, OutputT]):
     def __get_pydantic_json_schema__(cls, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
         return {**handler(schema), FUNCTION_REF_MARKER: True}
 
-    def _request(self, payload: InputT, timeout_ms: int | None, metadata: Any) -> dict[str, Any]:
+    def _request(self, sdk: III, payload: InputT, timeout_ms: int | None, metadata: Any) -> dict[str, Any]:
         return {
             "function_id": self.id,
             "payload": payload,
             "timeout_ms": timeout_ms,
             "metadata": metadata,
             "dispatch": "remote",
+            "namespace": sdk._destination_worker_namespace(),
         }
 
     def call(
@@ -64,14 +65,14 @@ class PayloadFunctionRef(str, Generic[InputT, OutputT]):
     ) -> OutputT:
         """Make a routed request/response call using the current or explicit client."""
         sdk = current_client() if client is None else client
-        return cast(OutputT, sdk.call(self._request(payload, timeout_ms, metadata)))
+        return cast(OutputT, sdk.call(self._request(sdk, payload, timeout_ms, metadata)))
 
     async def call_async(
         self, payload: InputT, *, client: III | None = None, timeout_ms: int | None = None, metadata: Any = None
     ) -> OutputT:
         """Make the same routed call without blocking the calling event loop."""
         sdk = current_client() if client is None else client
-        return cast(OutputT, await sdk.call_async(self._request(payload, timeout_ms, metadata)))
+        return cast(OutputT, await sdk.call_async(self._request(sdk, payload, timeout_ms, metadata)))
 
 
 def has_function_ref(schema: Any) -> bool:

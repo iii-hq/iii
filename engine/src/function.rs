@@ -137,6 +137,7 @@ tokio::task_local! {
 
 struct PublishingHandler {
     handler: Arc<HandlerFn>,
+    requires_fx_publication: bool,
     in_progress: AtomicBool,
 }
 
@@ -288,6 +289,16 @@ impl FunctionsRegistry {
     }
 
     pub fn register_function_ns(&self, namespace: &str, function_id: String, function: Function) {
+        self.register_function_with_fx_ns(namespace, function_id, function, false);
+    }
+
+    pub(crate) fn register_function_with_fx_ns(
+        &self,
+        namespace: &str,
+        function_id: String,
+        function: Function,
+        requires_fx_publication: bool,
+    ) {
         tracing::info!(
             "{} Function {} in namespace {}",
             "[REGISTERED]".green(),
@@ -305,6 +316,7 @@ impl FunctionsRegistry {
         let handler = function.handler.clone();
         let marker = Arc::new(PublishingHandler {
             handler: handler.clone(),
+            requires_fx_publication,
             in_progress: AtomicBool::new(true),
         });
         {
@@ -346,6 +358,22 @@ impl FunctionsRegistry {
         {
             builder.function_ids.push(function_id);
         }
+    }
+
+    /// The registry exposes this immutable flag with the exact handler, before
+    /// the listener can supply graph evidence. An old marker cannot vouch for
+    /// its replacement. The publishing guard pins the flag through the read.
+    pub(crate) fn publishing_without_fx_policy(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+    ) -> bool {
+        self.publishing
+            .get(&(namespace, function_id) as &dyn FunctionKey)
+            .is_some_and(|marker| {
+                !marker.requires_fx_publication && Arc::ptr_eq(&marker.handler, handler)
+            })
     }
 
     /// True only while this exact, currently exposed handler awaits FX publication.

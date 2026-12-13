@@ -1410,7 +1410,7 @@ impl ObserverRegistry {
         if !self
             .deps
             .get()
-            .is_some_and(|deps| deps.workers.has_fx_scope())
+            .is_some_and(|deps| deps.workers.has_fx_scope() || deps.fx.has_policy())
         {
             return;
         }

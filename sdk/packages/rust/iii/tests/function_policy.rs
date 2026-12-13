@@ -6,7 +6,8 @@ mod mock_engine;
 use std::time::Duration;
 
 use iii_sdk::{
-    Error, InitOptions, PayloadFunctionRef, RegisterFunction, WorkerIdentityMode,
+    CallAction, CallRequest, Error, InitOptions, PayloadFunctionRef, RegisterFunction,
+    WorkerIdentityMode,
     protocol::{FEATURE_FX_CONTEXT_V1, FEATURE_FX_FUNCTION_POLICY_V1, FEATURE_OBSERVE_V2},
     register_worker,
     runtime::{FunctionRef, WorkerMetadata},
@@ -128,10 +129,8 @@ async fn reconnect(mock: &MockEngine) {
     assert_registration_set(&barrier(mock).await, &[LEGACY]);
 }
 
-#[tokio::test]
-async fn policy_waits_for_each_socket_ack_while_ordinary_registration_does_not() {
-    let mock = MockEngine::start().await;
-    let client = register_worker(
+fn client_for(mock: &MockEngine) -> iii_sdk::IIIClient {
+    register_worker(
         mock.url(),
         InitOptions {
             identity: WorkerIdentityMode::Explicit,
@@ -146,7 +145,13 @@ async fn policy_waits_for_each_socket_ack_while_ordinary_registration_does_not()
             }),
             ..InitOptions::default()
         },
-    );
+    )
+}
+
+#[tokio::test]
+async fn policy_waits_for_each_socket_ack_while_ordinary_registration_does_not() {
+    let mock = MockEngine::start().await;
+    let client = client_for(&mock);
     let echo = || RegisterFunction::new(|input: Value| Ok(input));
     let unmarked = json!({
         "type":"object", "properties":{"x-iii-function-ref":{"type":"string"}},
@@ -230,5 +235,145 @@ async fn policy_waits_for_each_socket_ack_while_ordinary_registration_does_not()
     assert_registration_set(&messages, &[LEGACY, TYPED, INLINE, NAMED, LATE]);
     let replayed = messages.iter().find(|m| m["id"] == INLINE).unwrap();
     assert_eq!(replayed["bound"], inline());
+    client.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn local_target_routes_through_engine_only_under_inherited_fx() {
+    let mock = MockEngine::start().await;
+    let client = client_for(&mock);
+    let target =
+        client.register_function(LEGACY, RegisterFunction::new(|_: Value| Ok(json!("local"))));
+    let caller = client.clone();
+    client.register_function(
+        "test::entry",
+        RegisterFunction::new_async(move |value| {
+            let caller = caller.clone();
+            async move {
+                if value == "cleared" {
+                    iii_sdk::scope(None, async {
+                        assert!(iii_sdk::current_invocation().is_none());
+                        caller.call(CallRequest::new(LEGACY, value)).await
+                    })
+                    .await
+                } else {
+                    caller.call(CallRequest::new(LEGACY, value)).await
+                }
+            }
+        }),
+    );
+    wait_for_announcement(&mock).await;
+    ack(&mock, true);
+    mock.send_to_client(json!({
+        "type":"functionregistered", "id":LEGACY, "namespace":"mock-ns",
+        "revision":1, "local_dispatch":true, "observers":[]
+    }));
+    barrier(&mock).await;
+    assert!(target.local_dispatch_active());
+    assert_eq!(
+        client
+            .call(CallRequest::new(LEGACY, Value::Null))
+            .await
+            .unwrap(),
+        "local"
+    );
+
+    for mode in ["retained", "cleared"] {
+        mock.clear();
+        let parent = Uuid::new_v4();
+        let scope = Uuid::new_v4();
+        mock.send_to_client(json!({
+            "type":"invokefunction", "function_id":"test::entry", "invocation_id":parent,
+            "fx_context":scope, "data":mode
+        }));
+        let is_target = |f: &Value| f["type"] == "invokefunction" && f["function_id"] == LEGACY;
+        let frames = mock
+            .wait_for(|frames| frames.iter().any(is_target), WAIT)
+            .await;
+        let child = frames
+            .iter()
+            .find(|f| is_target(f))
+            .expect("scoped call must reach the engine");
+        assert_eq!(child["data"], mode);
+        assert_eq!(child["fx_context"], json!(scope));
+        mock.send_to_client(json!({
+            "type":"invocationresult", "function_id":LEGACY,
+            "invocation_id":child["invocation_id"], "error":{"code":"FX_DENIED", "message":"not permitted"}
+        }));
+        let is_answer =
+            |f: &Value| f["type"] == "invocationresult" && f["invocation_id"] == json!(parent);
+        let frames = mock
+            .wait_for(|frames| frames.iter().any(is_answer), WAIT)
+            .await;
+        assert_eq!(
+            frames.iter().find(|f| is_answer(f)).unwrap()["error"]["code"],
+            "FX_DENIED"
+        );
+    }
+    client.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn owned_policy_call_waits_for_registration_on_each_socket() {
+    let mock = MockEngine::start().await;
+    let client = client_for(&mock);
+    client.register_function(
+        NAMED,
+        RegisterFunction::new(|value: Value| Ok(value)).bound("read-only"),
+    );
+    for value in [1, 2] {
+        wait_for_announcement(&mock).await;
+        let call = client.call(CallRequest::new(NAMED, json!(value)));
+        tokio::pin!(call);
+        tokio::select! {
+            biased;
+            result = &mut call => panic!("self-call resolved before negotiation: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        // A call to the same id in a different namespace must not wait.
+        client
+            .call(
+                CallRequest::new(NAMED, Value::Null)
+                    .namespace("elsewhere")
+                    .action(CallAction::Void),
+            )
+            .await
+            .unwrap();
+        let is_external = |f: &Value| f["function_id"] == NAMED && f["namespace"] == "elsewhere";
+        let frames = mock
+            .wait_for(|frames| frames.iter().any(is_external), WAIT)
+            .await;
+        assert!(frames.iter().any(is_external));
+        let is_own_call = |f: &Value| {
+            f["type"] == "invokefunction"
+                && f["function_id"] == NAMED
+                && f["namespace"] == "mock-ns"
+        };
+        assert!(!frames.iter().any(is_own_call));
+        assert_eq!(count_register(&frames, "registerfunction", NAMED), 0);
+
+        ack(&mock, true);
+        let respond = async {
+            let frames = mock
+                .wait_for(|frames| frames.iter().any(is_own_call), WAIT)
+                .await;
+            let registration = frames
+                .iter()
+                .position(|f| f["type"] == "registerfunction" && f["id"] == NAMED)
+                .unwrap();
+            let invocation = frames.iter().position(is_own_call).unwrap();
+            assert!(registration < invocation);
+            mock.send_to_client(json!({
+                "type":"invocationresult", "function_id":NAMED,
+                "invocation_id":frames[invocation]["invocation_id"], "result":value
+            }));
+        };
+        let (result, ()) = tokio::join!(call, respond);
+        assert_eq!(result.unwrap(), value);
+        if value == 1 {
+            mock.clear();
+            mock.close_active_connection();
+        }
+    }
     client.shutdown_async().await;
 }

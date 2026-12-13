@@ -161,6 +161,7 @@ containers:
         &["orders::named-read", "orders::plain-write"],
     );
     limited["bound"] = json!("source-reader");
+    limited["request"] = json!({"type":"string", "x-iii-function-ref":true});
     let open = caller(
         "help::open",
         &[
@@ -185,7 +186,13 @@ containers:
     let result = project.inspect(Some("support"));
     let sources = &result["workers"][0]["sources"];
     let limited = &sources[0]["calls"];
-    assert_eq!(limited[0]["status"], "allowed");
+    assert_eq!(sources[0]["source"], "help::limited");
+    assert_eq!(
+        limited[0],
+        json!({"function_id":"orders::named-read", "status":"allowed"})
+    );
+    assert_eq!(limited[1]["function_id"], "orders::plain-write");
+    assert_eq!(limited[1]["status"], "denied");
     assert_eq!(
         limited[1]["error"]["details"]["tier_from"],
         json!({"bound":"help::limited"})
@@ -251,14 +258,22 @@ containers:
     let result = project.inspect(Some("support"));
     let sources = &result["workers"][0]["sources"];
     let open = sources[0]["calls"].as_array().unwrap();
-    assert_eq!(open[0]["status"], "allowed");
-    for (decision, reason) in open[1..].iter().zip([
-        "invalid function bound",
-        "not assigned to container 'orders'",
-        "invalid function bound",
-        "needs actual payload",
-        "is private; its function bound is unavailable",
+    assert_eq!(
+        open[0],
+        json!({"function_id":"orders::legacy", "status":"allowed"})
+    );
+    assert_eq!(open.len(), 6);
+    for (decision, (id, reason)) in open[1..].iter().zip([
+        ("orders::no-grade", "invalid function bound"),
+        ("orders::not-assigned", "not assigned to container 'orders'"),
+        ("orders::null", "invalid function bound"),
+        ("orders::payload", "needs actual payload"),
+        (
+            "orders::private",
+            "is private; its function bound is unavailable",
+        ),
     ]) {
+        assert_eq!(decision["function_id"], id);
         assert_eq!(decision["status"], "unknown", "{decision}");
         assert!(
             decision["reason"].as_str().unwrap().contains(reason),
@@ -310,10 +325,15 @@ fn deeper_bounds_need_exact_hop_context_unless_a_static_refusal_already_stands()
     let calls = result["workers"][0]["sources"][0]["calls"]
         .as_array()
         .unwrap();
-    for (decision, expected) in calls
-        .iter()
-        .zip(["unknown", "allowed", "unknown", "denied", "allowed"])
-    {
+    assert_eq!(calls.len(), 5);
+    for (decision, (id, expected)) in calls.iter().zip([
+        ("orders::bridge", "unknown"),
+        ("orders::copied", "allowed"),
+        ("orders::cycle", "unknown"),
+        ("orders::denied", "denied"),
+        ("orders::leaf", "allowed"),
+    ]) {
+        assert_eq!(decision["function_id"], id);
         assert_eq!(decision["status"], expected, "{decision}");
     }
     for (index, id) in [(0, "orders::leaf"), (2, "orders::cycle")] {
@@ -400,9 +420,10 @@ fn marked_request_schemas_need_payload_evidence_without_hiding_static_effect_den
     let calls = result["workers"][0]["sources"][0]["calls"]
         .as_array()
         .unwrap();
-    for (decision, status) in calls.iter().zip([
+    for ((decision, id), status) in calls.iter().zip(targets).zip([
         "unknown", "denied", "allowed", "unknown", "denied", "allowed",
     ]) {
+        assert_eq!(decision["function_id"], format!("orders::{id}"));
         assert_eq!(decision["status"], status, "{decision}");
         if status == "unknown" {
             let reason = decision["reason"].as_str().unwrap();

@@ -43,24 +43,28 @@ func (r *FunctionRef) Unregister() error {
 	c.mu.Lock()
 	fn, ok := c.functions[r.ID]
 	current := ok && fn.observe == r.observe
+	msg := &UnregisterFunctionMessage{ID: r.ID}
+	ordered := fn.policy || c.functionChanges[r.ID] != 0
 	if current {
 		delete(c.functions, r.ID)
 		c.observeByID.Delete(r.ID)
 		delete(c.unsupportedWarned, r.ID)
+		if fn.policy {
+			c.discardHeldPolicyInvokesLocked(func(call *orderedInvoke) bool { return call.definition == fn.observe }, changedPolicyDefinition(r.ID))
+		}
+		if ordered && c.registeredLocked(c.epoch) && c.missingFunctionFeatureLocked(fn) == "" {
+			if frame, err := prepareJSON(msg); err == nil {
+				c.queueFunctionChangeLocked(r.ID, frame)
+			}
+		}
 	}
-	epoch := c.epoch
-	withdraw := current && fn.policy && c.registeredLocked(epoch) && c.missingFunctionFeatureLocked(fn) == ""
 	c.mu.Unlock()
-	msg := &UnregisterFunctionMessage{ID: r.ID}
-	if withdraw {
-		c.queueRegistrationOnEpochLocked(msg, epoch)
-	}
 	c.observeMu.Unlock()
 	if !current {
 		return nil
 	}
 	r.observe.dispose()
-	if !fn.policy {
+	if !ordered {
 		c.sendUnregistration(msg)
 	}
 	return nil

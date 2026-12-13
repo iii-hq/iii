@@ -37,7 +37,7 @@ use iii_sandbox_contract::{
 };
 use iii_sdk::{IIIClient, InitOptions, WorkerIdentityMode, protocol::CallRequest};
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::boundary::Boundary;
@@ -753,7 +753,7 @@ pub enum CallEvent {
 }
 
 /// A worker registered a function.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Registered {
     pub function_id: String,
     /// The worker's name, or its connection id before it has one.
@@ -803,8 +803,9 @@ pub struct Rejected {
 #[derive(Clone, Debug, Default)]
 pub struct CallsReader {
     after: u64,
-    /// Each function a worker registered, with the worker, in the order of the record.
-    registered: IndexMap<String, String>,
+    /// For each bare function ID, the latest publication by each exact
+    /// (namespace, worker) pair. Different pairs are ambiguous, not replacements.
+    registered: IndexMap<String, BTreeMap<(String, String), Option<String>>>,
     rejected: Vec<Rejected>,
 }
 
@@ -815,10 +816,17 @@ impl CallsReader {
 
     /// The calls since the last read.
     pub async fn read(&mut self, client: &IIIClient) -> Result<Vec<RecordedCall>, FxError> {
-        let events = read_pages("engine::calls::events", &mut self.after, |after| {
-            calls_page(client, after)
-        })
-        .await?;
+        self.read_with(|after| calls_page(client, after)).await
+    }
+
+    async fn read_with<F, Fut>(&mut self, fetch: F) -> Result<Vec<RecordedCall>, FxError>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: Future<Output = Result<Page<CallEvent>, FxError>>,
+    {
+        let mut after = self.after;
+        let events = read_pages("engine::calls::events", &mut after, fetch).await?;
+        self.after = after;
         Ok(self.take(events))
     }
 
@@ -828,8 +836,7 @@ impl CallsReader {
         for event in events {
             match event {
                 CallEvent::Register(registered) => {
-                    self.registered
-                        .insert(registered.function_id, registered.worker);
+                    self.record(registered);
                 }
                 CallEvent::Call(call) => calls.push(call),
                 CallEvent::Rejected(rejected) => self.rejected.push(rejected),
@@ -839,16 +846,39 @@ impl CallsReader {
         calls
     }
 
-    /// `{function id: worker}`.
-    pub fn registered(&self) -> &IndexMap<String, String> {
-        &self.registered
+    pub(super) fn record(&mut self, row: Registered) {
+        self.registered
+            .entry(row.function_id)
+            .or_default()
+            .insert((row.namespace, row.worker), row.owner_id);
+    }
+
+    /// The only recorded publication for a bare ID, if its owner is unambiguous.
+    pub(super) fn publication(&self, function_id: &str) -> Option<(&str, &str, Option<&str>)> {
+        let publications = self.registered.get(function_id)?;
+        if publications.len() != 1 {
+            return None;
+        }
+        let ((namespace, worker), connection) = publications.first_key_value()?;
+        Some((namespace, worker, connection.as_deref()))
+    }
+
+    /// `{function id: worker}` for unambiguous owners, in record order.
+    pub fn registered(&self) -> IndexMap<String, String> {
+        self.registered
+            .keys()
+            .filter_map(|id| {
+                self.publication(id)
+                    .map(|(_, worker, _)| (id.clone(), worker.into()))
+            })
+            .collect()
     }
 
     /// The functions that `worker` registered.
     pub fn functions_of(&self, worker: &str) -> BTreeSet<String> {
         self.registered
             .iter()
-            .filter(|(_, by)| by.as_str() == worker)
+            .filter(|(_, owners)| owners.keys().any(|(_, by)| by == worker))
             .map(|(function_id, _)| function_id.clone())
             .collect()
     }
@@ -869,9 +899,9 @@ impl CallsReader {
     /// dependency is up.
     pub fn has_any_of(&self, worker: &str) -> bool {
         let prefix = format!("{worker}::");
-        self.registered
-            .iter()
-            .any(|(function_id, by)| by == worker || function_id.starts_with(&prefix))
+        self.registered.iter().any(|(function_id, owners)| {
+            function_id.starts_with(&prefix) || owners.keys().any(|(_, by)| by == worker)
+        })
     }
 
     /// The engine refused a client of `worker`: another live client has its name.
@@ -1254,6 +1284,85 @@ mod tests {
                 // Engine mocks 1 and 0 are the case's mocks 2 and 1.
                 used: [1, 2].into(),
             }
+        );
+    }
+
+    fn registration(namespace: &str, worker: &str, connection: &str) -> CallEvent {
+        CallEvent::Register(Registered {
+            function_id: "w::f".into(),
+            namespace: namespace.into(),
+            worker: worker.into(),
+            owner_id: Some(connection.into()),
+        })
+    }
+
+    #[test]
+    fn a_republication_supersedes_only_the_same_namespace_and_worker() {
+        let mut reader = CallsReader::new();
+        reader.take(vec![registration("chosen", "w", "first")]);
+        assert_eq!(
+            reader.publication("w::f"),
+            Some(("chosen", "w", Some("first")))
+        );
+        // Reattach can preserve the ID; a new connection can republish the function.
+        reader.take(vec![
+            registration("chosen", "w", "first"),
+            registration("chosen", "w", "next"),
+        ]);
+        assert_eq!(
+            reader.publication("w::f"),
+            Some(("chosen", "w", Some("next")))
+        );
+        for (namespace, worker) in [("default", "w"), ("chosen", "other")] {
+            let mut ambiguous = reader.clone();
+            ambiguous.take(vec![registration(namespace, worker, "foreign")]);
+            assert_eq!(ambiguous.publication("w::f"), None);
+            assert!(!ambiguous.registered().contains_key("w::f"));
+            assert!(ambiguous.functions_of("w").contains("w::f"));
+        }
+    }
+
+    #[test]
+    fn consumed_events_can_roll_out_but_missing_events_lose_the_record() {
+        let mut reader = CallsReader::new();
+        let read = |first: u64, events: Vec<CallEvent>, reader: &mut CallsReader| {
+            let retained = events.len() as u64;
+            block_on(reader.read_with(|after| {
+                let skip = after.saturating_sub(first - 1).min(retained);
+                std::future::ready(Ok(Page {
+                    events: events[skip as usize..].to_vec(),
+                    next: first - 1 + retained,
+                    dropped: (first - 1).saturating_sub(after),
+                }))
+            }))
+        };
+        read(1, vec![registration("chosen", "w", "first")], &mut reader).unwrap();
+        let event = CallEvent::Call(RecordedCall {
+            function_id: "other::run".into(),
+            namespace: "chosen".into(),
+            caller: Caller {
+                worker: "w".into(),
+                function_id: Some("w::f".into()),
+            },
+            observer: None,
+            mock: None,
+        });
+        // Event 1 was already consumed; the ring now starts at 2. Its registration
+        // is still evidence and the call read for the catalog is delivered once.
+        let calls = read(2, vec![event.clone()], &mut reader).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function_id, "other::run");
+        assert_eq!(
+            reader.publication("w::f"),
+            Some(("chosen", "w", Some("first")))
+        );
+        assert!(read(2, vec![event], &mut reader).unwrap().is_empty());
+        let error = read(4, vec![registration("chosen", "w", "next")], &mut reader).unwrap_err();
+        assert!(matches!(error, FxError::RecordLost { count: 1, .. }));
+        assert_eq!(reader.after, 2);
+        assert_eq!(
+            reader.publication("w::f"),
+            Some(("chosen", "w", Some("first")))
         );
     }
 

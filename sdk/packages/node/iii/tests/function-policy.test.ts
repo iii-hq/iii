@@ -289,3 +289,135 @@ it('does not create or choose a client for a payload reference when the current 
   expect(calls(first)).toEqual([])
   expect(calls(second)).toEqual([])
 })
+
+it('holds owned policy calls made before and after open, then sends them in order after WorkerRegistered', async () => {
+  const { sdk, socket } = worker()
+  const target = vi.fn(handler)
+  const function_id = 'orders::marked'
+  sdk.registerFunction(function_id, target, { request_format: functionRefSchema() })
+  const first = sdk.call({ function_id, payload: 'first' })
+  await sdk.call({ function_id: 'orders::ordinary', payload: null, action: CallAction.Void() })
+  socket.open(null)
+  const afterOpen = sdk.call({ function_id, payload: 'second', action: CallAction.Void() })
+  const enqueued = sdk.call({ function_id, payload: 'third', action: CallAction.Enqueue({ queue: 'jobs' }) })
+  await sdk.call({ function_id, namespace: 'elsewhere', payload: null, action: CallAction.Void() })
+  expect(regs(socket)).toEqual([])
+  expect(calls(socket)).toMatchObject([{ function_id: 'orders::ordinary' }, { function_id, namespace: 'elsewhere' }])
+
+  socket.clear()
+  acknowledge(socket, supported)
+  // No FunctionRegistered acknowledgement is needed, and no handler ran locally.
+  expect(socket.frames()).toMatchObject([
+    { type: 'registerfunction', id: function_id },
+    { type: 'invokefunction', function_id, data: 'first', invocation_id: expect.any(String) },
+    { type: 'invokefunction', function_id, data: 'second', action: { type: 'void' } },
+    {
+      type: 'invokefunction',
+      function_id,
+      data: 'third',
+      action: { type: 'enqueue' },
+      invocation_id: expect.any(String),
+    },
+  ])
+  expect(calls(socket)[1]).not.toHaveProperty('invocation_id')
+  expect(target).not.toHaveBeenCalled()
+  const [direct, , enqueue] = calls(socket)
+  socket.deliver({ type: 'invocationresult', invocation_id: direct.invocation_id, result: 'ok' })
+  socket.deliver({
+    type: 'invocationresult',
+    invocation_id: enqueue.invocation_id,
+    result: { messageReceiptId: 'job' },
+  })
+  await expect(Promise.all([first, afterOpen, enqueued])).resolves.toEqual([
+    'ok',
+    undefined,
+    { messageReceiptId: 'job' },
+  ])
+})
+
+it('does not let old capabilities or a failed registration write release a self-call on reconnect', async () => {
+  fake.fakeClock()
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  const { sdk, socket } = worker()
+  const function_id = 'orders::bounded'
+  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  socket.open(supported)
+  socket.drop()
+  const call = sdk.call({ function_id, payload: null, action: CallAction.Void() })
+  await fake.elapse(30)
+  const second = fake.lastSocket()
+  second.open(null)
+  expect(ids(second)).toEqual([])
+  expect(calls(second)).toEqual([])
+  vi.spyOn(second, 'send').mockImplementationOnce(() => {
+    throw new Error('write failed')
+  })
+  acknowledge(second, supported)
+  expect(ids(second)).toEqual([])
+  expect(calls(second)).toEqual([])
+
+  second.drop()
+  await fake.elapse(30)
+  const third = fake.lastSocket()
+  third.open(null)
+  expect(ids(third)).toEqual([])
+  expect(calls(third)).toEqual([])
+  third.clear()
+  acknowledge(third, supported)
+  await expect(call).resolves.toBeUndefined()
+  expect(third.frames()).toMatchObject([
+    { type: 'registerfunction', id: function_id },
+    { type: 'invokefunction', function_id, action: { type: 'void' } },
+  ])
+})
+
+it('refuses owned policy calls on downgrade without sending them or replaying them on upgrade', async () => {
+  fake.fakeClock()
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  const { sdk, socket } = worker()
+  const target = vi.fn(handler)
+  const function_id = 'orders::bounded'
+  sdk.registerFunction(function_id, target, { bound: 'read-only' })
+  const request = { function_id, payload: null }
+  const before = expect(sdk.call(request)).rejects.toMatchObject({ code: 'UNSUPPORTED', function_id })
+  socket.open([...fake.ENGINE_FEATURES, CONTEXT])
+  await before
+  await expect(sdk.call({ ...request, action: CallAction.Void() })).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+  expect(ids(socket)).toEqual([])
+  expect(calls(socket)).toEqual([])
+  expect(target).not.toHaveBeenCalled()
+  socket.drop()
+  await fake.elapse(30)
+  const next = fake.lastSocket()
+  next.open(supported)
+  expect(ids(next)).toEqual([function_id])
+  expect(calls(next)).toEqual([])
+})
+
+it('bounds held calls and never sends timed-out, unregistered, or shutdown calls', async () => {
+  fake.fakeClock()
+  const { sdk, socket } = worker()
+  const function_id = 'orders::bounded'
+  const ref = sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const request = { function_id, payload: null }
+  const timedOut = Promise.allSettled(Array.from({ length: 256 }, () => sdk.call({ ...request, timeoutMs: 10 })))
+  await expect(sdk.call(request)).rejects.toMatchObject({ code: 'QUEUE_FULL' })
+  socket.open(null)
+  await fake.elapse(10)
+  expect(await timedOut).toEqual(
+    Array.from({ length: 256 }, () => ({ status: 'rejected', reason: expect.objectContaining({ code: 'TIMEOUT' }) })),
+  )
+  const cancelled = expect(sdk.call(request)).rejects.toMatchObject({ code: 'function_not_found' })
+  ref.unregister()
+  await cancelled
+  sdk.registerFunction(function_id, handler)
+  acknowledge(socket, supported)
+  expect(calls(socket)).toEqual([])
+
+  const pending = worker()
+  pending.sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const shutdown = expect(pending.sdk.call(request)).rejects.toThrow('iii is shutting down')
+  await pending.sdk.shutdown()
+  await shutdown
+  expect(calls(pending.socket)).toEqual([])
+})

@@ -290,7 +290,7 @@ impl ObserverRegistry {
         deps: &Deps,
         observer: &Observer,
         source: &SourceProvenance,
-        target_handler: Option<&Arc<HandlerFn>>,
+        handler: &Arc<HandlerFn>,
         project: &mut dyn FnMut() -> serde_json::Value,
     ) -> Result<Option<FxPath>, ErrorBody> {
         let scope = self.fx_observer_scope(deps, observer)?;
@@ -300,20 +300,6 @@ impl ObserverRegistry {
             return Ok(None);
         }
         let target = &*observer.target;
-        let resolved;
-        let handler = if let Some(handler) = target_handler {
-            handler
-        } else {
-            let Some(handler) = deps.functions.get_handler(&target.0, &target.1) else {
-                return if scope.is_some() {
-                    Err(missing_evidence(target))
-                } else {
-                    Ok(None)
-                };
-            };
-            resolved = handler;
-            &resolved
-        };
         deps.fx.check_route(
             &target.0,
             &target.1,
@@ -358,7 +344,7 @@ impl ObserverRegistry {
         let handler = deps
             .functions
             .get_handler(&target.0, &target.1)
-            .ok_or_else(|| missing_evidence(target))?;
+            .ok_or_else(|| target_not_found(target))?;
         let path = deps.fx.check_route(
             &target.0,
             &target.1,
@@ -368,6 +354,13 @@ impl ObserverRegistry {
         )?;
         Ok(Some((handler, path)))
     }
+}
+
+pub(super) fn target_not_found((namespace, function): &FnKey) -> ErrorBody {
+    ErrorBody::new(
+        "function_not_found",
+        format!("Function {function} not found in namespace {namespace}."),
+    )
 }
 
 fn creator_gone() -> ErrorBody {

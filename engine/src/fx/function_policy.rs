@@ -4,6 +4,8 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+use std::collections::HashSet;
+
 use iii_fx_policy::{FunctionId, NamedTier, Origin, ScopeLimit, builtin};
 use serde_json::{Map, Value};
 
@@ -266,18 +268,24 @@ impl<'a> Compiler<'a> {
         }
         if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
             let mut paths = Vec::new();
+            let mut required = None;
             for (name, child) in properties {
                 if let Some(plan) = self.visit(child)? {
-                    let required = match schema.get("required") {
-                        None => false,
-                        Some(Value::Array(required)) if required.iter().all(Value::is_string) => {
-                            required.iter().any(|field| field == name)
-                        }
-                        _ => return Err(UNSUPPORTED),
-                    };
+                    if required.is_none() {
+                        required = Some(match schema.get("required") {
+                            None => HashSet::new(),
+                            Some(Value::Array(fields)) => fields
+                                .iter()
+                                .map(|field| field.as_str().ok_or(UNSUPPORTED))
+                                .collect::<Result<HashSet<_>, _>>()?,
+                            _ => return Err(UNSUPPORTED),
+                        });
+                    }
                     paths.push(Property {
                         name: name.clone(),
-                        required,
+                        required: required
+                            .as_ref()
+                            .is_some_and(|names| names.contains(name.as_str())),
                         plan,
                     });
                 }
@@ -362,5 +370,37 @@ impl<'a> Compiler<'a> {
             return Err(UNSUPPORTED);
         }
         Ok(candidates.pop())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn required_names_apply_only_to_objects_with_marked_properties() {
+        let marker = json!({"type":"string", "x-iii-function-ref":true});
+        let mut schema = json!({
+            "properties": {
+                "first": marker,
+                "second": marker,
+                "optional": marker,
+                "untouched": {"properties": {"plain":{"type":"string"}}, "required":[42]}
+            },
+            "required":["first", "second", "second"]
+        });
+        let plan = ReferencePlan::compile(&schema).unwrap().unwrap();
+        let input = json!({"first":"a::read", "second":"b::read"});
+        let mut ids = Vec::new();
+        plan.resolve(&input, &mut ids).unwrap();
+        assert_eq!(ids, ["a::read", "b::read"]);
+        assert!(
+            plan.resolve(&json!({"first":"a::read"}), &mut Vec::new())
+                .is_err()
+        );
+
+        schema["required"] = json!(["first", "second", 42]);
+        assert!(matches!(ReferencePlan::compile(&schema), Err(UNSUPPORTED)));
     }
 }

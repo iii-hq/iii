@@ -11,6 +11,7 @@ import (
 
 func fxQueueClient() (*Client, context.Context) {
 	c := New("ws://localhost:0")
+	c.state = StateConnected
 	c.registeredOnConnection = true
 	c.engineFeatures[featureFXContext] = true
 	c.epoch, c.replyEpoch = 1, 1

@@ -249,7 +249,7 @@ impl Engine {
             if let Some(middleware) =
                 self.invoke_middleware(session, namespace, function_id, caller)
             {
-                if path.is_some() || self.function_has_policy(namespace, function_id) {
+                if self.middleware_refuses_fx_route(namespace, function_id, path) {
                     return Err(super::restricted_middleware_refusal());
                 }
                 self.internal_function_handler(namespace, middleware)?;
@@ -271,7 +271,7 @@ impl Engine {
                 function_id,
                 &handler,
                 path,
-                RouteInput::Preview(&payload),
+                RouteInput::Payload(&payload),
             )?;
             match transport {
                 Some((_, InvocationKind::External)) => return Err(super::restricted_http_refusal()),

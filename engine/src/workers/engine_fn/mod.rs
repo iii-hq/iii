@@ -882,6 +882,52 @@ impl EngineFunctionsWorker {
         )
     }
 
+    fn function_info_target(
+        &self,
+        explicit_ns: Option<&str>,
+        function_id: &str,
+        session: Option<&Session>,
+    ) -> Result<String, ErrorBody> {
+        let namespace = self
+            .info_namespace(explicit_ns, function_id)
+            .ok_or_else(|| self.function_not_found(function_id))?;
+        if let Some(session) = session {
+            // Reject hidden functions without waiting on unrelated worker locks.
+            // A successful precheck never authorizes a later publication.
+            self.engine
+                .functions
+                .with_function(&namespace, function_id, |function| {
+                    function.map(|function| {
+                        Self::check_function_info_visibility(
+                            Some(session),
+                            &namespace,
+                            function_id,
+                            function,
+                        )
+                    })
+                })
+                .ok_or_else(|| self.function_not_found(function_id))??;
+        }
+        Ok(namespace)
+    }
+
+    fn check_function_info_visibility(
+        session: Option<&Session>,
+        namespace: &str,
+        function_id: &str,
+        function: &Function,
+    ) -> Result<(), ErrorBody> {
+        if let Some(session) = session
+            && !Self::session_allows_function_data(session, namespace, function_id, Some(function))
+        {
+            return Err(ErrorBody::new(
+                "FORBIDDEN",
+                format!("Function '{function_id}' is not visible to this session."),
+            ));
+        }
+        Ok(())
+    }
+
     fn build_function_detail_indexed(
         &self,
         index: &HashMap<(String, String), String>,
@@ -894,14 +940,7 @@ impl EngineFunctionsWorker {
         };
         // Match metadata-based grants against the same Function used for the
         // detail, after the async owner index has been built.
-        if let Some(session) = session
-            && !Self::session_allows_function_data(session, namespace, function_id, Some(&function))
-        {
-            return Err(ErrorBody::new(
-                "FORBIDDEN",
-                format!("Function '{function_id}' is not visible to this session."),
-            ));
-        }
+        Self::check_function_info_visibility(session, namespace, function_id, &function)?;
         let publication =
             self.engine
                 .published_public_bound(namespace, function_id, &function.handler);
@@ -1452,9 +1491,13 @@ impl EngineFunctionsWorker {
             }
             // Single id: keep the historical flat shape and error codes.
             (Some(function_id), None) => {
-                let Some(namespace) = self.info_namespace(explicit_ns.as_deref(), &function_id)
-                else {
-                    return FunctionResult::Failure(self.function_not_found(&function_id));
+                let namespace = match self.function_info_target(
+                    explicit_ns.as_deref(),
+                    &function_id,
+                    session.as_deref(),
+                ) {
+                    Ok(namespace) => namespace,
+                    Err(error) => return FunctionResult::Failure(error),
                 };
                 let index = self.function_owner_index().await;
                 return match self.build_function_detail_indexed(
@@ -1498,33 +1541,42 @@ impl EngineFunctionsWorker {
             });
         }
 
-        let index = self.function_owner_index().await;
-        let functions = ids
+        let targets: Vec<_> = ids
             .into_iter()
             .map(|function_id| {
-                // Unresolvable (absent, or ambiguous across several non-default
-                // namespaces) is reported per-id, exactly like the single path.
-                let Some(namespace) = self.info_namespace(explicit_ns.as_deref(), &function_id)
-                else {
-                    return FunctionInfoEntry::Unavailable {
-                        function_id,
-                        error: "not_found".into(),
-                    };
-                };
-                match self.build_function_detail_indexed(
-                    &index,
-                    &namespace,
+                let target = self.function_info_target(
+                    explicit_ns.as_deref(),
                     &function_id,
                     session.as_deref(),
-                ) {
+                );
+                (function_id, target)
+            })
+            .collect();
+        let index = if targets.iter().any(|(_, target)| target.is_ok()) {
+            self.function_owner_index().await
+        } else {
+            HashMap::new()
+        };
+        let functions = targets
+            .into_iter()
+            .map(|(function_id, target)| {
+                let detail = target.and_then(|namespace| {
+                    self.build_function_detail_indexed(
+                        &index,
+                        &namespace,
+                        &function_id,
+                        session.as_deref(),
+                    )
+                });
+                match detail {
                     Ok(Some(detail)) => FunctionInfoEntry::Detail(Box::new(detail)),
                     Ok(None) => FunctionInfoEntry::Unavailable {
                         function_id,
                         error: "not_found".into(),
                     },
-                    Err(_) => FunctionInfoEntry::Unavailable {
+                    Err(error) => FunctionInfoEntry::Unavailable {
                         function_id,
-                        error: "forbidden".into(),
+                        error: error.code.to_ascii_lowercase(),
                     },
                 }
             })
@@ -3483,35 +3535,46 @@ mod tests {
             FunctionResult::Success(FunctionInfoOutput::Single(detail)) if detail.bound == Some(json!("read-only")))
         );
 
+        let batch_input = FunctionInfoInput {
+            function_id: None,
+            function_ids: Some(vec![id.into()]),
+            namespace: None,
+        };
         let held = index_worker.function_ids.write().await;
-        let mut lookup = std::pin::pin!(module.functions_info(input, Some(session.clone())));
+        let mut lookup =
+            std::pin::pin!(module.functions_info(input.clone(), Some(session.clone())));
+        let mut batch_lookup =
+            std::pin::pin!(module.functions_info(batch_input.clone(), Some(session.clone())));
         assert!(futures::poll!(lookup.as_mut()).is_pending());
+        assert!(futures::poll!(batch_lookup.as_mut()).is_pending());
         let replacement = register_catalog_bound(id, Some(json!("enforced")), false, false);
         engine.router_msg(&worker, &replacement).await.unwrap();
+
+        // The same lock is still held: requests starting after the hidden
+        // replacement must finish without reaching the owner index.
+        let mut forbidden = std::pin::pin!(module.functions_info(input, Some(session.clone())));
+        assert!(matches!(
+            futures::poll!(forbidden.as_mut()),
+            std::task::Poll::Ready(FunctionResult::Failure(error)) if error.code == "FORBIDDEN"
+        ));
+        let mut forbidden_batch =
+            std::pin::pin!(module.functions_info(batch_input, Some(session.clone())));
+        let std::task::Poll::Ready(FunctionResult::Success(FunctionInfoOutput::Batch(batch))) =
+            futures::poll!(forbidden_batch.as_mut())
+        else {
+            panic!("expected the forbidden batch to finish without the owner index");
+        };
+        let expected = json!({"functions": [{"function_id": id, "error": "forbidden"}]});
+        assert_eq!(serde_json::to_value(batch).unwrap(), expected);
+
         drop(held);
         assert!(
             matches!(lookup.await, FunctionResult::Failure(error) if error.code == "FORBIDDEN")
         );
-
-        let result = module
-            .functions_info(
-                FunctionInfoInput {
-                    function_id: None,
-                    function_ids: Some(vec![id.into()]),
-                    namespace: None,
-                },
-                Some(session),
-            )
-            .await;
-        let FunctionResult::Success(FunctionInfoOutput::Batch(batch)) = result else {
+        let FunctionResult::Success(FunctionInfoOutput::Batch(batch)) = batch_lookup.await else {
             panic!("expected catalog batch");
         };
-        assert_eq!(
-            serde_json::to_value(batch).unwrap(),
-            json!({
-                "functions": [{"function_id": id, "error": "forbidden"}]
-            })
-        );
+        assert_eq!(serde_json::to_value(batch).unwrap(), expected);
     }
 
     async fn worker_detail(module: &EngineFunctionsWorker, name: &str) -> Value {

@@ -72,6 +72,24 @@ async fn register(engine: &Engine, worker: &WorkerConnection, key: &str, effects
     send(engine, worker, json!({"type":"registerfunction", "id":key, "effects":{"grade":"confirmed", "list":effects}})).await;
 }
 
+async fn register_bound(
+    engine: &Engine,
+    worker: &WorkerConnection,
+    key: &str,
+    list: Value,
+    schema: Value,
+) {
+    send(
+        engine,
+        worker,
+        json!({
+            "type":"registerfunction", "id":key, "bound":"read-only",
+            "effects":{"grade":"confirmed", "list":list}, "request_format":schema,
+        }),
+    )
+    .await;
+}
+
 async fn observe(
     engine: &Arc<Engine>,
     creator: &WorkerConnection,
@@ -324,6 +342,43 @@ async fn a_late_transitive_target_dependency_activates_a_pending_observer() {
         matches!(next(&mut sink).await, Message::InvokeFunction { function_id, .. }
         if function_id == TARGET)
     );
+}
+
+#[tokio::test]
+async fn a_target_bound_refreshes_when_a_dependency_arrives_without_any_creator_scope() {
+    const LEAF: &str = "dependency::leaf";
+    let engine = Arc::new(Engine::new());
+    let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
+    let (target, mut sink) = worker(&engine, "sink", &[crate::protocol::FEATURE_FX_CONTEXT_V1]);
+    let (dependency, _socket) = worker(&engine, "dependency", &[]);
+    register_engine_event_sources(&engine);
+    observe(
+        &engine,
+        &creator,
+        &mut replies,
+        ON_WORKERS_CHANGED,
+        ObserverState::Pending,
+    )
+    .await;
+
+    register_bound(
+        &engine,
+        &target,
+        TARGET,
+        json!([{"kind":"call", "function":LEAF}]),
+        Value::Null,
+    )
+    .await;
+    assert!(!engine.worker_registry.has_fx_scope());
+    assert_fx_pending(&engine);
+    next_fx_denial(&mut replies).await;
+
+    register(&engine, &dependency, LEAF, json!([])).await;
+    assert_state(&engine, ObserverState::Active);
+    emit(&engine, ON_WORKERS_CHANGED);
+    assert!(matches!(next(&mut sink).await, Message::InvokeFunction {
+        function_id, fx_context: Some(_), ..
+    } if function_id == TARGET));
 }
 
 #[tokio::test]
@@ -653,6 +708,168 @@ async fn a_call_in_flight_before_the_first_tier_keeps_its_allowed_producer() {
         matches!(next(&mut invoker_rx).await, Message::InvocationResult { invocation_id, error: None, .. } if invocation_id == request)
     );
     assert_eq!(test_support::next(&mut sink).await, "before-tier");
+}
+
+#[tokio::test]
+async fn queued_remote_activation_checks_marked_fields_and_ships_the_original_json() {
+    const LEAF: &str = "test::callback";
+    let engine = Arc::new(Engine::new());
+    let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
+    let (source, _reports) = worker(&engine, "producer", &[]);
+    let (target, mut sink) = worker(&engine, "sink", &[crate::protocol::FEATURE_FX_CONTEXT_V1]);
+    let _leaf = test_support::capture(&engine, LEAF);
+    register(&engine, &source, SOURCE, json!([])).await;
+    register_bound(
+        &engine,
+        &target,
+        TARGET,
+        json!([]),
+        json!({
+            "type":"object", "required":["cfg"], "properties":{
+                "cfg":{"type":"object", "required":["cb"], "properties":{
+                    "cb":{"type":"string", "x-iii-function-ref":true}
+                }}
+            }
+        }),
+    )
+    .await;
+    observe(
+        &engine,
+        &creator,
+        &mut replies,
+        SOURCE,
+        ObserverState::Active,
+    )
+    .await;
+
+    async fn report(engine: &Engine, source: &WorkerConnection, input: &str) {
+        let frame = format!(
+            r#"{{"type":"invocationsobserved","items":[{{
+            "function_id":"{SOURCE}", "invocation_id":"{}", "matched":["{OBSERVER}"],
+            "status":"success", "started_at_ms":1, "duration_ms":0, "input":{input}
+        }}]}}"#,
+            Uuid::new_v4()
+        );
+        let message = Message::from_frame(&frame).unwrap();
+        engine.router_msg(source, &message).await.unwrap();
+    }
+
+    async fn encoded(rx: &mut mpsc::Receiver<Outbound>, original: &str) -> Uuid {
+        let Outbound::Invoke {
+            invocation_id: Some(id),
+            frame,
+        } = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected an encoded observer activation");
+        };
+        let frame = frame.into_text();
+        assert!(frame.contains(&format!(r#""data":{original}"#)), "{frame}");
+        assert!(frame.contains(r#""fx_context":"#), "{frame}");
+        id
+    }
+
+    // A supplied wrong-typed reference is not the earlier valid value or an
+    // omitted key, even when its spelling uses a JSON escape.
+    report(
+        &engine,
+        &source,
+        r#"{"cfg":{"cb":"test::callback","\u0063b":1e9999}}"#,
+    )
+    .await;
+    wait_until(|| denied(&engine)).await;
+    assert!(sink.try_recv().is_err());
+
+    let first = r#"{"cfg":{"cb":"test::callback"}, "n": 1e9999}"#;
+    let second = r#"{"n": -1e9999, "cfg": {"cb": "test::callb\u0061ck"}}"#;
+    assert!(serde_json::from_str::<Value>(first).is_err());
+    report(&engine, &source, first).await;
+    let first_id = encoded(&mut sink, first).await;
+    report(&engine, &source, second).await;
+    wait_until(|| engine.observers.in_flight(OBSERVER) == Some((1, 1))).await;
+    send(&engine, &target, json!({"type":"invocationresult", "invocation_id":first_id, "function_id":TARGET, "result":true})).await;
+    let second_id = encoded(&mut sink, second).await;
+    send(&engine, &target, json!({"type":"invocationresult", "invocation_id":second_id, "function_id":TARGET, "result":true})).await;
+    wait_until(|| engine.observers.in_flight(OBSERVER) == Some((0, 0))).await;
+    assert!(denied(&engine), "only the wrong-typed reference was denied");
+}
+
+#[tokio::test]
+async fn a_missing_ordinary_target_remains_unavailable_when_fx_is_enabled_elsewhere() {
+    use crate::observer::dispatch::ObserverCall;
+
+    let engine = Arc::new(Engine::new());
+    let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
+    let (source, _socket) = worker(&engine, "producer", &[]);
+    register(&engine, &source, SOURCE, json!([])).await;
+    let _sink = test_support::capture(&engine, TARGET);
+    register_bound(&engine, &source, "test::unrelated", json!([]), Value::Null).await;
+    observe(
+        &engine,
+        &creator,
+        &mut replies,
+        SOURCE,
+        ObserverState::Active,
+    )
+    .await;
+
+    // The router can miss the target before the unregister callback has
+    // moved the observer to Pending. Model that exact gap.
+    engine
+        .functions
+        .set_observer_listener(Arc::new(|_, _, _, _| {}));
+    engine.functions.remove(DEFAULT_NAMESPACE, TARGET);
+    let result = engine
+        .observers
+        .observer_call(
+            &source,
+            ObserverCall {
+                invocation_id: Some(Uuid::new_v4()),
+                data: Value::Null,
+                caller: None,
+                observe_depth: None,
+                activation: crate::protocol::Activation {
+                    observer_id: OBSERVER.into(),
+                    activation_id: None,
+                },
+                traceparent: None,
+                baggage: None,
+                fire_and_forget: false,
+            },
+        )
+        .await;
+    assert_eq!(result.unwrap_err().code, "function_not_found");
+    emit(&engine, SOURCE);
+    let observer = engine.observers.get(OBSERVER).unwrap();
+    wait_until(|| observer.failure_snapshot().get("TARGET_UNAVAILABLE") == Some(&2)).await;
+    assert_eq!(observer.failure_snapshot().get("FX_DENIED"), None);
+}
+
+#[tokio::test]
+async fn a_same_owner_policy_replacement_revokes_then_restores_local_dispatch() {
+    let engine = Arc::new(Engine::new());
+    let (owner, mut socket) = worker(&engine, "owner", test_support::CURRENT_SDK);
+    let mut previous = 0;
+    for (bound, expected) in [(false, true), (true, false), (false, true)] {
+        if bound {
+            register_bound(&engine, &owner, TARGET, json!([]), Value::Null).await;
+        } else {
+            register(&engine, &owner, TARGET, json!([])).await;
+        }
+        let Message::FunctionRegistered {
+            revision,
+            local_dispatch,
+            ..
+        } = next(&mut socket).await
+        else {
+            panic!("expected an acknowledgement for the replacement");
+        };
+        assert!(revision > previous);
+        assert_eq!(local_dispatch, expected);
+        previous = revision;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

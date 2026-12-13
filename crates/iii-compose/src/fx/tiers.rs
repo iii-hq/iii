@@ -35,7 +35,7 @@ pub use wire::{
 pub const FUNCTION_ID: &str = "fx::tiers";
 const DESCRIPTION: &str = "Preview Compose worker tiers and their declared outbound calls using only local files. No workers run, and nothing is installed or written. Offline tier decisions are not live authorization.";
 const GRANT_UNION: &str = "Within a worker, grants add per effect; the lowest applicable minimum grade wins. No assigned tiers means no worker-tier restriction.";
-const LIMITATIONS: &str = "Decisions describe only the Compose files and recorded interface facts. They do not establish live ownership, hosted routes, RBAC, learned or dynamic calls, or upstream scopes. Recorded source and immediate-target bounds narrow the entry independently. Bounds at deeper declared hops need exact hop context (copies are not hops); private bounds are unavailable. A recorded request with marked FunctionRef requires actual payload data. A local interface without a source fingerprint is used as recorded; packages use matching lock entries and installed receipts, not source fingerprint comparison or rehashing of extracted bytes.";
+const LIMITATIONS: &str = "Decisions describe only the Compose files and recorded interface facts. They do not establish live ownership, hosted routes, RBAC, learned or dynamic calls, or upstream scopes. Recorded source and immediate-target bounds narrow the entry independently. Bounds at deeper declared hops need exact hop context (copies are not hops); private bounds are unavailable. Marked FunctionRef requests at the target or a deeper declared hop require actual payload data. A local interface without a source fingerprint is used as recorded; packages use matching lock entries and installed receipts, not source fingerprint comparison or rehashing of extracted bytes.";
 
 /// Read only local files. `container` filters the report, not the dependency graph.
 pub fn inspect(request: &TiersRequest, place: &Place) -> Result<TiersResult, FxError> {
@@ -164,6 +164,8 @@ fn decide(
             Ok(None) => (),
         }
     }
+    // The source's request affects admission to that source, not the
+    // static scopes it carries into this independently recorded call.
     let payload_unknown = |id: &FunctionId| Decision::Unknown {
         reason: format!(
             "'{id}' needs actual payload function references (x-iii-function-ref); their effects cannot be checked offline"
@@ -180,10 +182,7 @@ fn decide(
                 Decision::Unknown {
                     reason: reason.clone(),
                 }
-            } else if let Some(id) = entry
-                .needs_payload
-                .or(source_record.needs_payload.then_some(source))
-            {
+            } else if let Some(id) = entry.needs_payload {
                 payload_unknown(id)
             } else if let Some(id) = entry.bound_hop {
                 Decision::Unknown {

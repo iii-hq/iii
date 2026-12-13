@@ -385,6 +385,10 @@ async fn restricted_continuations_are_private_and_socket_bound() {
     for case in cases {
         let mut msg = case["frame"].clone();
         msg["data"] = case["name"].clone();
+        if msg.get("fx_context").is_some() {
+            // The engine, not an in-process call, delivers FX-scoped hops.
+            msg["function_id"] = json!("fx::leaf");
+        }
         mock.send_to_client(msg);
     }
     for case in cases {
@@ -404,6 +408,7 @@ async fn restricted_continuations_are_private_and_socket_bound() {
     assert_eq!(invocations(&other_mock), 0);
     let mut stale = cases[1]["frame"].clone();
     stale["data"] = json!("stale");
+    stale["function_id"] = json!("fx::leaf");
     mock.send_to_client(stale.clone());
     tokio::time::timeout(WAIT, entered.notified())
         .await

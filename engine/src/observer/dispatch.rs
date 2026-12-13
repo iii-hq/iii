@@ -893,32 +893,22 @@ const TEXT_ABOVE: usize = 2 * 1024;
 
 /// One payload of an event (its input, output, error or metadata), held
 /// once: as a value, or as its JSON text alone, when the call kept it so (see
-/// [`TEXT_ABOVE`]) or a report carried it. A value is built from the text only for what reads one: the
-/// observers' filters, for their evaluation alone (see [`Payload::filtered`]),
-/// and the activations whose target takes a value, which share the one the
-/// first of them decodes (see [`Payload::value`]).
+/// [`TEXT_ABOVE`]) or a report carried it. Readers decode into transient
+/// values; running activations must not enlarge an event still held by a queue.
 enum Payload {
     Value(Arc<Value>),
-    /// Boxed, so that a payload is a pointer and a tag: most events hold
-    /// small payloads, as values.
+    // Keep the enum pointer-sized apart from its tag.
     Text(Box<PayloadText>),
 }
 
-/// A payload held as its JSON text.
 struct PayloadText {
     text: Arc<str>,
-    /// Decoded from `text` when the first activation that takes a value
-    /// starts; `None` inside when the text does not decode.
-    value: OnceLock<Option<Arc<Value>>>,
 }
 
 impl Payload {
     /// `text`, a JSON value's text, held as it is.
     fn text(text: Arc<str>) -> Self {
-        Payload::Text(Box::new(PayloadText {
-            text,
-            value: OnceLock::new(),
-        }))
+        Payload::Text(Box::new(PayloadText { text }))
     }
 
     /// `value` as observers see it (see [`unstamped`]): copied, or encoded
@@ -931,48 +921,27 @@ impl Payload {
         }
     }
 
-    /// Its value, for an activation whose target takes one: the value it
-    /// holds, or the one the first such activation decodes from its text,
-    /// kept from then on for the event's other activations.
-    fn value(&self) -> Option<&Arc<Value>> {
-        match self {
-            Payload::Value(value) => Some(value),
-            Payload::Text(text) => text
-                .value
-                .get_or_init(|| serde_json::from_str(&text.text).ok().map(Arc::new))
-                .as_ref(),
-        }
-    }
-
-    /// Its value, for the observers' filters: the value it holds, or, when
-    /// it holds text that a filter reads (`read`), the value an activation
-    /// already decoded, or else one decoded for the evaluation alone, which
-    /// the event does not keep. Text no filter reads is not decoded.
-    fn filtered(&self, read: bool) -> Option<Cow<'_, Value>> {
+    /// Its value, for just this filter evaluation or activation.
+    fn value(&self) -> Option<Cow<'_, Value>> {
         match self {
             Payload::Value(value) => Some(Cow::Borrowed(value)),
-            Payload::Text(_) if !read => None,
-            Payload::Text(text) => match text.value.get() {
-                Some(decoded) => decoded.as_deref().map(Cow::Borrowed),
-                None => serde_json::from_str(&text.text).ok().map(Cow::Owned),
-            },
+            Payload::Text(text) => serde_json::from_str(&text.text).ok().map(Cow::Owned),
         }
     }
 
-    /// Roughly what holding it costs (see [`QUEUED_BYTES`] and
-    /// [`EVALUATOR_BYTES`]): its value's [`approx_size`], or its text's
-    /// length, plus the value decoded from it once there is one.
+    /// Text no filter reads need not be decoded.
+    fn filtered(&self, read: bool) -> Option<Cow<'_, Value>> {
+        if !read && matches!(self, Payload::Text(_)) {
+            return None;
+        }
+        self.value()
+    }
+
+    /// Roughly what holding it costs (see [`QUEUED_BYTES`] and [`EVALUATOR_BYTES`]).
     fn size(&self) -> usize {
         match self {
             Payload::Value(value) => approx_size(value),
-            Payload::Text(text) => {
-                24 + text.text.len()
-                    + text
-                        .value
-                        .get()
-                        .and_then(Option::as_deref)
-                        .map_or(0, approx_size)
-            }
+            Payload::Text(text) => 24 + text.text.len(),
         }
     }
 }
@@ -1021,25 +990,9 @@ impl Completed {
         self.encoded.get_or_init(Box::default)
     }
 
-    /// The input as a value, for a target that takes one (see
-    /// [`Payload::value`]).
-    fn input_value(&self) -> Option<&Value> {
-        self.input
-            .as_ref()
-            .and_then(Payload::value)
-            .map(Arc::as_ref)
-    }
-
-    /// The output as a value, for a target that takes one: the input's when
-    /// it is the input, decoded once for both.
-    fn output_value(&self) -> Option<&Value> {
-        if self.output_is_input {
-            return self.input_value();
-        }
-        self.output
-            .as_ref()
-            .and_then(Payload::value)
-            .map(Arc::as_ref)
+    #[cfg(test)]
+    fn input_value(&self) -> Option<Cow<'_, Value>> {
+        self.input.as_ref().and_then(Payload::value)
     }
 
     /// `payload`'s JSON text: the text it holds, or its value's, encoded
@@ -1086,26 +1039,6 @@ impl Completed {
 
     fn encoded_metadata(&self) -> Option<Arc<str>> {
         self.encode_payload(self.metadata.as_ref(), |parts| &parts.metadata)
-    }
-
-    /// The error as a value, for a target that takes one.
-    fn error_value(&self) -> Option<&Value> {
-        self.error
-            .as_ref()
-            .and_then(Payload::value)
-            .map(Arc::as_ref)
-    }
-
-    fn caller_value(&self) -> Option<&Value> {
-        self.caller.as_deref()
-    }
-
-    /// The metadata as a value, for a target that takes one.
-    fn metadata_value(&self) -> Option<&Value> {
-        self.metadata
-            .as_ref()
-            .and_then(Payload::value)
-            .map(Arc::as_ref)
     }
 
     /// Roughly what holding the event costs (see [`QUEUED_BYTES`]): a
@@ -1845,15 +1778,23 @@ impl ObserverRegistry {
         }
         let mut fx_activation_id = None;
         if let Some(deps) = self.deps.get()
-            && let Err(error) =
-                self.check_fx_activation(deps, observer, &completed.source, None, &mut || {
-                    let id = fx_activation_id.get_or_insert_with(|| super::new_uuid().to_string());
-                    payload(observer, completed, id, None)
-                })
+            && (deps.workers.has_fx_scope() || deps.fx.has_policy())
         {
-            tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
-            count_failure(observer, failure_reasons::FX_DENIED);
-            return false;
+            let (namespace, target) = &*observer.target;
+            let Some((handler, encoded)) = deps.functions.get_handlers(namespace, target) else {
+                count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
+                return false;
+            };
+            if let Err(error) =
+                self.check_fx_activation(deps, observer, &completed.source, &handler, &mut || {
+                    let id = fx_activation_id.get_or_insert_with(|| super::new_uuid().to_string());
+                    project_fx(observer, completed, id, encoded.is_some())
+                })
+            {
+                tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
+                count_failure(observer, failure_reasons::FX_DENIED);
+                return false;
+            }
         }
         // With `max_fires`, the fire is taken first, so a spent observer drops
         // as `MAX_FIRES`; without it, the fire is counted under the flow lock
@@ -1957,8 +1898,15 @@ impl ObserverRegistry {
             deps,
             observer,
             &pending.event.source,
-            Some(&handler),
-            &mut || payload(observer, &pending.event, &activation_id, None),
+            &handler,
+            &mut || {
+                project_fx(
+                    observer,
+                    &pending.event,
+                    &activation_id,
+                    encoded_handler.is_some(),
+                )
+            },
         ) {
             Ok(path) => path,
             Err(error) => {
@@ -2413,10 +2361,12 @@ impl ObserverRegistry {
                 let depth = call.observe_depth.unwrap_or(0);
                 let checked = self
                     .prepare_fx_observer_call(&observer, worker.id, parent, &call.data)
-                    .inspect_err(|error| {
-                        if error.code == "FX_DENIED" {
-                            count_failure(&observer, failure_reasons::FX_DENIED);
+                    .inspect_err(|error| match error.code.as_str() {
+                        "FX_DENIED" => count_failure(&observer, failure_reasons::FX_DENIED),
+                        "function_not_found" => {
+                            count_failure(&observer, failure_reasons::TARGET_UNAVAILABLE)
                         }
+                        _ => {}
                     })?;
                 self.admit_observer_call(&observer, depth, call.fire_and_forget)
                     .map(|slot| (observer, slot, depth, checked))
@@ -2611,12 +2561,7 @@ impl ObserverRegistry {
                 Some(handler) => (handler, None),
                 None => {
                     count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
-                    return Err(ErrorBody::new(
-                        "function_not_found",
-                        format!(
-                            "Function {target_function} not found in namespace {target_namespace}."
-                        ),
-                    ));
+                    return Err(super::fx::target_not_found(&observer.target));
                 }
             },
         };
@@ -2908,15 +2853,21 @@ enum Part {
 }
 
 impl Completed {
-    /// `part` as a value, for a target that takes one (see
-    /// [`Payload::value`]).
-    fn part_value(&self, part: Part) -> Option<&Value> {
+    fn payload_part(&self, part: Part) -> Option<&Payload> {
         match part {
-            Part::Input => self.input_value(),
-            Part::Output => self.output_value(),
-            Part::Error => self.error_value(),
-            Part::Caller => self.caller_value(),
-            Part::Metadata => self.metadata_value(),
+            Part::Input => self.input.as_ref(),
+            Part::Output if self.output_is_input => self.input.as_ref(),
+            Part::Output => self.output.as_ref(),
+            Part::Error => self.error.as_ref(),
+            Part::Caller => None,
+            Part::Metadata => self.metadata.as_ref(),
+        }
+    }
+
+    fn part_value(&self, part: Part) -> Option<Cow<'_, Value>> {
+        match part {
+            Part::Caller => self.caller.as_deref().map(Cow::Borrowed),
+            _ => self.payload_part(part).and_then(Payload::value),
         }
     }
 }
@@ -2949,11 +2900,11 @@ impl Taken {
     /// copied, so that the output can still move it.
     fn take(&mut self, part: Part) -> Option<Value> {
         match part {
-            Part::Input if self.output_is_input => self
-                .input
-                .as_ref()
-                .and_then(Payload::value)
-                .map(|value| Value::clone(value)),
+            Part::Input if self.output_is_input => {
+                let input = self.input.take()?.into_value()?;
+                self.input = Some(Payload::Value(Arc::new(input.clone())));
+                Some(input)
+            }
             Part::Input => self.input.take().and_then(Payload::into_value),
             Part::Output if self.output_is_input => self.input.take().and_then(Payload::into_value),
             Part::Output => self.output.take().and_then(Payload::into_value),
@@ -2969,10 +2920,7 @@ impl Payload {
     fn into_value(self) -> Option<Value> {
         match self {
             Payload::Value(value) => Some(Arc::unwrap_or_clone(value)),
-            Payload::Text(text) => match text.value.into_inner() {
-                Some(decoded) => decoded.map(Arc::unwrap_or_clone),
-                None => serde_json::from_str(&text.text).ok(),
-            },
+            Payload::Text(text) => serde_json::from_str(&text.text).ok(),
         }
     }
 }
@@ -3004,19 +2952,29 @@ fn project_owned(
 /// `deliver: input`, the observed input alone; for its `deliver: output`, the
 /// observed output alone, `null` when there is none (on a failure too), as
 /// v0.25 did.
-///
-/// A payload the event holds as text is decoded once, for all of its
-/// activations that take a value (see [`Payload::value`]).
 fn payload(
     observer: &Observer,
     completed: &Completed,
     activation_id: &str,
     mut taken: Option<Taken>,
 ) -> Value {
-    let mut part = |part: Part| match &mut taken {
-        Some(taken) => taken.take(part),
-        None => completed.part_value(part).cloned(),
-    };
+    build_payload(
+        observer,
+        completed,
+        activation_id,
+        |part| match &mut taken {
+            Some(taken) => taken.take(part),
+            None => completed.part_value(part).map(Cow::into_owned),
+        },
+    )
+}
+
+fn build_payload(
+    observer: &Observer,
+    completed: &Completed,
+    activation_id: &str,
+    mut part: impl FnMut(Part) -> Option<Value>,
+) -> Value {
     match observer.deliver {
         Deliver::Input => return part(Part::Input).unwrap_or(Value::Null),
         Deliver::Output => return part(Part::Output).unwrap_or(Value::Null),
@@ -3064,6 +3022,144 @@ fn payload(
             .unwrap_or(Value::Null),
     );
     Value::Object(envelope)
+}
+
+/// The reference plan only traverses object members and reads strings. For
+/// encoded delivery, project those shapes without interpreting any numbers
+/// (or traversing arrays, which cannot contain a marked path). This never
+/// changes the bytes sent to a remote target or populates an event cache.
+fn project_fx(observer: &Observer, event: &Completed, id: &str, encoded: bool) -> Value {
+    let mut budget = ProjectionBudget {
+        scan: EVALUATOR_BYTES,
+        shape: 8 * 1024 * 1024,
+    };
+    let mut failed = false;
+    let payload = build_payload(observer, event, id, |part| {
+        if failed {
+            return None;
+        }
+        let value = match event.payload_part(part) {
+            Some(Payload::Text(raw)) if encoded => budget.raw_shape(&raw.text, 0),
+            Some(Payload::Text(raw)) => budget
+                .scan(&raw.text)
+                .and_then(|()| serde_json::from_str(&raw.text).map_err(|_| ())),
+            _ => match event.part_value(part) {
+                Some(value) => budget.value_shape(&value, 0),
+                None => return None,
+            },
+        };
+        failed = value.is_err();
+        value.ok()
+    });
+    // Any reference plan requires a string or object at the root. Return a
+    // rejecting root on failure, never an absent (possibly optional) member.
+    if failed { Value::Null } else { payload }
+}
+
+struct ProjectionBudget {
+    scan: usize,
+    shape: usize,
+}
+
+fn debit(remaining: &mut usize, cost: usize) -> Result<(), ()> {
+    *remaining = remaining.checked_sub(cost).ok_or(())?;
+    Ok(())
+}
+
+impl ProjectionBudget {
+    fn value_shape(&mut self, value: &Value, depth: usize) -> Result<Value, ()> {
+        self.node(depth)?;
+        match value {
+            Value::String(string) => {
+                debit(&mut self.shape, string.len())?;
+                Ok(Value::String(string.clone()))
+            }
+            Value::Object(fields) => {
+                let mut object = Map::new();
+                for (key, value) in fields {
+                    debit(&mut self.shape, key.len())?;
+                    object.insert(key.clone(), self.value_shape(value, depth + 1)?);
+                }
+                Ok(Value::Object(object))
+            }
+            _ => Ok(Value::Null),
+        }
+    }
+
+    // A separate recursion limit from serde's raw-value scanner, in the
+    // same range as the compiled reference plan's maximum depth.
+    fn node(&mut self, depth: usize) -> Result<(), ()> {
+        if depth > 64 {
+            return Err(());
+        }
+        debit(&mut self.shape, 64)
+    }
+
+    fn scan(&mut self, text: &str) -> Result<(), ()> {
+        debit(&mut self.scan, text.len())
+    }
+
+    fn raw_shape(&mut self, text: &str, depth: usize) -> Result<Value, ()> {
+        use serde::Deserializer;
+
+        self.node(depth)?;
+        // Charge each scan of a borrowed subtree, including its whitespace.
+        self.scan(text)?;
+        let text = text.trim_start_matches([' ', '\r', '\n', '\t']);
+        match text.as_bytes().first() {
+            Some(b'{') => {
+                let mut parser = serde_json::Deserializer::from_str(text);
+                let object = (&mut parser)
+                    .deserialize_map(ProjectionObject {
+                        budget: self,
+                        depth,
+                    })
+                    .map_err(|_| ())?;
+                parser.end().map_err(|_| ())?;
+                Ok(Value::Object(object))
+            }
+            Some(b'"') => {
+                debit(&mut self.shape, text.len())?;
+                serde_json::from_str::<String>(text)
+                    .map(Value::String)
+                    .map_err(|_| ())
+            }
+            // RawValue has validated this token. Keep a wrong-typed member
+            // present: a supplied non-string/non-object must still be denied.
+            _ => Ok(Value::Null),
+        }
+    }
+}
+
+struct ProjectionObject<'a> {
+    budget: &'a mut ProjectionBudget,
+    depth: usize,
+}
+
+impl<'de> serde::de::Visitor<'de> for ProjectionObject<'_> {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let exhausted =
+            |_| serde::de::Error::custom("observer reference projection limit exceeded");
+        let mut object = Map::new();
+        while let Some(key) = map.next_key_seed(Key)? {
+            debit(&mut self.budget.shape, key.len()).map_err(exhausted)?;
+            let value: &RawValue = map.next_value()?;
+            let value = self
+                .budget
+                .raw_shape(value.get(), self.depth + 1)
+                .map_err(exhausted)?;
+            // Match serde_json::Value's last-key-wins semantics, also for
+            // escaped or duplicate keys and for supplied wrong-typed values.
+            object.insert(key.into_owned(), value);
+        }
+        Ok(object)
+    }
 }
 
 /// Reads one of a completion's payloads as JSON text.
@@ -5002,26 +5098,20 @@ mod tests {
             .expect("encoded for a worker's target");
         assert!(text.input.get().is_some_and(Option::is_some));
         assert!(text.output.get().is_none());
-        // A payload kept as text is sent as it is, and decoded once for the
-        // projections that take a value.
-        for payload in [&events[3].input, &events[3].output] {
-            let Some(super::Payload::Text(text)) = payload else {
-                panic!("kept as text");
-            };
-            assert!(text.value.get().is_some_and(Option::is_some));
-        }
+        // Value and encoded projections have not replaced the queued text.
+        assert!(matches!(events[3].input, Some(super::Payload::Text(_))));
+        assert!(matches!(events[3].output, Some(super::Payload::Text(_))));
         assert!(events[3].encoded.get().is_none(), "nothing to encode");
-        // A report's text is sent as it is (only its caller is encoded),
-        // and its input decoded once, for its output too.
+        // A report's text is sent as it is (only its caller is encoded).
         let text = events[4].encoded.get().expect("the caller encoded");
         assert!(text.caller.get().is_some_and(Option::is_some));
         for part in [&text.input, &text.output, &text.error, &text.metadata] {
             assert!(part.get().is_none());
         }
-        assert!(std::ptr::eq(
-            events[4].input_value().unwrap(),
-            events[4].output_value().unwrap()
-        ));
+        assert_eq!(
+            events[4].input_value(),
+            events[4].part_value(super::Part::Output)
+        );
     }
 
     /// An event holds each of its payloads as a `Payload` (a tag and a
@@ -5448,11 +5538,16 @@ mod tests {
         }
     }
 
-    /// A payload held as text costs the queues and the evaluators its
-    /// text's length, and the value decoded from it as well once an
-    /// activation decoded one. The filters read a value decoded for them
-    /// alone, which the payload does not keep, and none when they do not
-    /// read it.
+    #[test]
+    fn raw_fx_projection_refuses_incomplete_shapes_at_its_limit() {
+        let mut budget = super::ProjectionBudget {
+            scan: 1024,
+            shape: 128,
+        };
+        assert!(budget.raw_shape(r#"{"optional":"test::call"}"#, 0).is_err());
+    }
+
+    /// Queue charges do not grow when another activation reads the event.
     #[test]
     fn a_payload_held_as_text_costs_its_length() {
         let large = json!({ "big": "x".repeat(4096), "n": [1, 2, 3] });
@@ -5471,12 +5566,16 @@ mod tests {
         let read = payload.filtered(true).unwrap();
         assert!(matches!(read, std::borrow::Cow::Owned(_)));
         assert_eq!(*read, large);
-        assert!(text.value.get().is_none(), "not kept for the filters");
-
-        assert_eq!(payload.value().map(|value| &**value), Some(&large));
-        assert_eq!(payload.size(), length + super::approx_size(&large));
-        let read = payload.filtered(true).unwrap();
-        assert!(matches!(read, std::borrow::Cow::Borrowed(_)));
+        let kept = Arc::new(kept);
+        let budget = Arc::new(super::QueueBudget::default());
+        assert!(budget.charge(&kept));
+        let _queued = super::PendingActivation::queued(kept.clone(), budget.clone());
+        let charged = budget.bytes.load(Ordering::Acquire);
+        let read = kept.input_value().unwrap();
+        assert!(matches!(read, std::borrow::Cow::Owned(_)));
+        assert_eq!(*read, large);
+        assert_eq!(kept.cost(), charged);
+        assert_eq!(payload.size(), length);
     }
 
     /// A call that keeps a large input as its JSON text makes an event that
@@ -5513,11 +5612,8 @@ mod tests {
         for id in ["a", "b"] {
             let observer = engine.observers.get(id).unwrap();
             for pending in &observer.flow.write().queue {
-                let Some(super::Payload::Text(text)) = &pending.event.input else {
-                    panic!("kept as text");
-                };
                 assert!(
-                    text.value.get().is_none(),
+                    matches!(pending.event.input, Some(super::Payload::Text(_))),
                     "{id}: a queued event holds the text alone"
                 );
             }
@@ -5537,8 +5633,7 @@ mod tests {
     /// A report's payloads stay the text its host sent: the queued event
     /// holds no value, a worker's activation sends that text (less a
     /// top-level caller stamp, the other members as written) and an
-    /// in-process target gets the value it decodes to, decoded once and
-    /// shared with `output_is_input`'s output. The queues charge the text,
+    /// in-process target gets a transient decoded value. The queues charge the text,
     /// once. An item that does not decode is set aside alone.
     #[tokio::test]
     async fn a_reports_payloads_stay_the_text_its_host_sent() {
@@ -5615,7 +5710,6 @@ mod tests {
             Some(super::Payload::Text(held)) => Some(held.text.clone()),
             _ => None,
         };
-        let decoded = |payload: &Option<super::Payload>| matches!(payload, Some(super::Payload::Text(held)) if held.value.get().is_some());
         let held = |needle: &str| {
             events
                 .iter()
@@ -5625,10 +5719,6 @@ mod tests {
         };
         let (echoed, plain) = (held("table"), held("\\u00e9"));
         for event in [&echoed, &plain] {
-            assert!(
-                !decoded(&event.input) && !decoded(&event.output),
-                "no value"
-            );
             assert!(event.encoded.get().is_none(), "nothing encoded");
         }
         let input = text(&echoed.input).unwrap();
@@ -5663,11 +5753,8 @@ mod tests {
                 assert!(sent.contains(&format!(r#""input":{raw}"#)), "{sent}");
             }
         }
-        assert!(decoded(&echoed.input));
-        assert!(std::ptr::eq(
-            echoed.input_value().unwrap(),
-            echoed.output_value().unwrap()
-        ));
+        assert_eq!(echoed.input_value(), echoed.part_value(super::Part::Output));
+        assert_eq!(text(&echoed.input).as_deref(), Some(input.as_ref()));
         drop(events);
 
         gate.add_permits(3);
