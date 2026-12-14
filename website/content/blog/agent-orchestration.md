@@ -1,5 +1,6 @@
 ---
-title: "How agent orchestration connects tools,\u00A0state, and execution"
+title: 'How agent orchestration connects tools, state, and execution'
+titleLines: ['How agent orchestration', 'connects tools, state,', 'and execution']
 seoTitle: 'What Is Agent Orchestration and How Does It Work?'
 description: 'Follow a refund request through the iii harness to see how agent orchestration connects tool calls, tracks task state, and pauses for human approval.'
 pubDate: 2026-12-14
@@ -90,11 +91,11 @@ A transcript summary might say that a customer requested a refund without saying
 
 Keep the customer's messages in the transcript and the order in the shop database. Give the refund task its own record: the order and charge IDs, the current status, any pending approval, and the refund ID once the provider returns it.
 
-Save an idempotency key and the refund parameters before sending the request. Record the refund ID when the provider returns it. A crash can occur after the provider acts but before the [local write commits](https://www.sqlite.org/transactional.html).
+Save an idempotency key, a unique operation ID and the refund parameters before sending the request, and send the operation ID in the refund's metadata. Record the refund ID when the provider returns it. A crash can occur after the provider acts but before the [local write commits](https://www.sqlite.org/transactional.html).
 
 On restart, you need to reconcile that operation before issuing it again. For a Stripe refund, for example, the right approach is to retry the same logical request with the same idempotency key and parameters. [Stripe's idempotency documentation](https://docs.stripe.com/api/idempotent_requests) explains the 24-hour boundary for API v1: Stripe can prune a key once it's at least 24 hours old.
 
-Reusing a pruned key creates a new request. If the outcome is still unknown after that window, retrieve the refund by ID. If you lost the ID, list the refunds for the charge and match the original operation before issuing another refund.
+Reusing a pruned key creates a new request. If the outcome is still unknown after that window, retrieve the refund by ID. If you lost the ID, list the refunds for the charge and match the operation ID in their metadata before issuing another refund. Don't match on amount: 2 partial refunds can share a charge and an amount.
 
 Save a pending approval before pausing the turn. If the application restarts, it can show the reviewer the same request without issuing the refund.
 
@@ -215,6 +216,8 @@ async def stripe_webhook(req):
 
     refund = event["data"]["object"]
     order_id = await sget("refund-orders", refund["id"])
+    if order_id is None:                             # mapping not saved yet
+        return resp(503, {"error": "unknown refund"})  # not marked seen, so Stripe retries
     if refund["status"] == "succeeded":
         await sset("task", f"{order_id}:refundStatus", "succeeded")
     await sset("webhook-seen", event["id"], True)    # mark seen after the work
@@ -228,7 +231,7 @@ worker.observe({"function_id": "state::on-changed",
                 "capture": ["input"]}, "shop::notify")
 ```
 
-In production, verify the signature with the Stripe SDK's `construct_event` on the original request body. A crash after the status write but before the seen-event write can cause another delivery to repeat the update.
+A webhook can arrive before the refund handler saves the refund-to-order mapping. Then the handler returns a 503 without marking the event seen, and Stripe retries the delivery later. In production, verify the signature with the Stripe SDK's `construct_event` on the original request body. A crash after the status write but before the seen-event write can cause another delivery to repeat the update.
 
 The observer runs on every write of `succeeded`, even when the value hasn't changed. Make the notification idempotent. At-most-once delivery applies to each change, not to the whole refund. Track whether the notification went out separately from the refund's status in Stripe.
 

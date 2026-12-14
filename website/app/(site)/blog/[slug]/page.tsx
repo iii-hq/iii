@@ -1,5 +1,6 @@
 import type { Metadata } from 'next'
 import { notFound } from 'next/navigation'
+import { Fragment } from 'react'
 
 import styles from '@/components/article/article.module.css'
 import { PageHead } from '@/components/article/page-head'
@@ -126,7 +127,21 @@ export default async function BlogPost({ params }: { params: Promise<Params> }) 
       <main>
         <div className={cn(wideContainer, styles.page, styles.layout, styles.layoutTocStart)}>
           <article aria-labelledby="post-title" className={styles.main}>
-            <PageHead eyebrow="Blog" eyebrowHref={links.blog} title={post.title} titleId="post-title">
+            <PageHead
+              eyebrow="Blog"
+              eyebrowHref={links.blog}
+              title={
+                post.titleLines
+                  ? post.titleLines.map((line, i) => (
+                      <Fragment key={line}>
+                        {i > 0 ? <br /> : null}
+                        {line}
+                      </Fragment>
+                    ))
+                  : post.title
+              }
+              titleId="post-title"
+            >
               <p className={styles.meta}>
                 <time dateTime={post.date}>{formatDate(post.date)}</time>
                 {post.author ? (

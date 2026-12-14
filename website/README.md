@@ -71,6 +71,10 @@ Optional SEO fields: `seoTitle` replaces the `<title>` and share-card title when
 heading (the heading stays `title`); `faq` is a list of `{ q, a }` entries emitted as FAQPage JSON-LD next to the
 BlogPosting entry, so keep the answers plain text and in sync with the section they summarise.
 
+`titleLines` sets where the heading on the page breaks, for a title that balanced wrapping splits mid-phrase. It is a
+list of strings that joins with spaces into exactly `title` (otherwise it is ignored), and only the on-page heading
+uses it; `<title>`, RSS, `llms.txt` and the `.md` export keep the plain `title`.
+
 Images: put the files in `public/blog/<slug>/` and reference them as `../../assets/blog/<slug>/<file>` in the
 markdown (the historical path, rewritten at render time and in the `.md` export).
 
