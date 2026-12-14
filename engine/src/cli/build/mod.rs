@@ -22,6 +22,7 @@ use colored::Colorize;
 use iii_compose::{ComposeFile, WorkerSource};
 use semver::Version;
 use serde_yaml::Value;
+use sha2::{Digest, Sha256};
 
 pub use super::cloud::CliError;
 use super::cloud::{BuiltFrom, CloudUrlArgs};
@@ -93,6 +94,153 @@ struct Published {
     resolved: iii_compose::registry::ResolvedPackage,
 }
 
+/// What the lock of the last publish says of a container: its source hash, the worker it
+/// published and the version it locked.
+type Previous = BTreeMap<String, (String, String, Version)>;
+
+const HASH_LINE: &str = "# source-hash: ";
+
+/// The hashes and versions of the last `iii build --publish`. A missing, unreadable or
+/// hash-less lock gives nothing, and every container is built.
+///
+/// The hashes are comment lines at the end of the lock, because iii cloud reads the lock with
+/// `deny_unknown_fields`: a new key would make it refuse the lock, a comment is not seen.
+fn previous_lock(lock: &Path) -> Previous {
+    let Ok(text) = std::fs::read_to_string(lock) else {
+        return Previous::new();
+    };
+    let Ok(doc) = serde_yaml::from_str::<Value>(&text) else {
+        return Previous::new();
+    };
+    text.lines()
+        .filter_map(|l| l.strip_prefix(HASH_LINE)?.split_once(' '))
+        .filter_map(|(key, hash)| {
+            let entry = &doc["containers"][key];
+            let worker = entry["worker"].as_str()?.strip_prefix("package://")?;
+            let version = Version::parse(entry["resolved"]["version"].as_str()?).ok()?;
+            Some((
+                key.to_string(),
+                (hash.to_string(), worker.to_string(), version),
+            ))
+        })
+        .collect()
+}
+
+fn record_hashes(lock: &Path, hashes: &BTreeMap<String, String>) -> Result<(), CliError> {
+    use std::io::Write;
+    let io = |e: std::io::Error| CliError::failed(format!("cannot write {}: {e}", lock.display()));
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(lock)
+        .map_err(io)?;
+    for (key, hash) in hashes {
+        writeln!(file, "{HASH_LINE}{key} {hash}").map_err(io)?;
+    }
+    Ok(())
+}
+
+/// The version the last publish locked for `key`, when its source hash is `hash` and the
+/// registry still has it; `None` builds the container. It asks the registry (one request, the
+/// same one that fills the lock) rather than trusting the lock: a version that was deleted must
+/// be published again.
+async fn keeps(
+    previous: &Previous,
+    key: &str,
+    name: &str,
+    hash: &str,
+    registry: &Registry,
+    target: Option<&str>,
+) -> Option<Published> {
+    let (was, worker, version) = previous.get(key)?;
+    if was != hash || worker != name {
+        return None;
+    }
+    let resolved = registry.resolve(name, version, target).await.ok()?;
+    Some(Published {
+        name: name.to_string(),
+        version: version.clone(),
+        resolved,
+    })
+}
+
+/// A digest of everything that decides what a container builds to: the files that are the
+/// source (not `.git`, `.iii`, what `.gitignore` names, nor `target/` and the other directories
+/// that hold the machine's own output), the published name, the kind, the targets, the compose
+/// fields the build reads and this iii. `None` when the build reads outside the folder.
+fn source_hash(
+    compose: &ComposeFile,
+    key: &str,
+    dir: &Path,
+    name: &str,
+    kind: &str,
+    targets: &[String],
+    lang: Option<&binary::Lang>,
+) -> Option<String> {
+    // ponytail: a Cargo workspace member (no `Cargo.lock` of its own), a `path =` dependency, a Go
+    // `replace` to a folder or a `go.work` above it reads files outside `dir`, which this does not
+    // see: such a container is always built. A gitignored file the bundle ships but no build
+    // makes is not seen either; ignore build output only.
+    let outside = |file: &str, marks: &[&str]| {
+        std::fs::read_to_string(dir.join(file))
+            .map_or(true, |t| marks.iter().any(|m| t.contains(m)))
+    };
+    match lang {
+        Some(binary::Lang::Rust { .. })
+            if !dir.join("Cargo.lock").is_file()
+                || outside("Cargo.toml", &["path", "workspace"]) =>
+        {
+            return None;
+        }
+        Some(binary::Lang::Go)
+            if dir.ancestors().any(|a| a.join("go.work").is_file())
+                || outside("go.mod", &["=> .", "=> /"]) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    let c = &compose.containers[key];
+    let mut sha = Sha256::new();
+    let mut feed = |part: &[u8]| {
+        sha.update((part.len() as u64).to_le_bytes());
+        sha.update(part);
+    };
+    for part in [
+        env!("CARGO_PKG_VERSION"),
+        name,
+        kind,
+        &targets.join(","),
+        c.scripts.build_command().unwrap_or(""),
+        c.scripts.run.as_deref().unwrap_or(""),
+        c.base_image.as_deref().unwrap_or(""),
+    ] {
+        feed(part.as_bytes());
+    }
+    let walk = ignore::WalkBuilder::new(dir)
+        .hidden(false)
+        .require_git(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .filter_entry(|e| {
+            !matches!(
+                e.file_name().to_str(),
+                Some(".git" | ".iii" | "target" | "node_modules" | ".venv" | "__pycache__")
+            )
+        })
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .build();
+    for entry in walk {
+        let entry = entry.ok()?;
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            let rel = entry.path().strip_prefix(dir).ok()?;
+            feed(rel.to_string_lossy().as_bytes());
+            feed(&std::fs::read(entry.path()).ok()?);
+        }
+    }
+    Some(hex::encode(sha.finalize()))
+}
+
 /// A worker name is lowercase letters, digits, `-` and `_`, starting with a letter or digit.
 fn is_worker_name(key: &str) -> bool {
     key.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -161,6 +309,7 @@ async fn build(
             binary::DEFAULT_TARGET
         )));
     }
+    let mut previous = BTreeMap::new();
     let registry = if args.publish {
         let registry = match registry {
             Some(registry) => registry,
@@ -177,6 +326,7 @@ async fn build(
         println!("{}", registry.signed_in_with());
         // Nothing of an earlier publish stays: both files are written together, at the end.
         let cloud_dir = compose.base_dir.join(".iii/cloud");
+        previous = previous_lock(&cloud_dir.join("worker-compose.lock"));
         match std::fs::remove_dir_all(&cloud_dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -193,6 +343,7 @@ async fn build(
     };
 
     let mut published = BTreeMap::new();
+    let mut hashes = BTreeMap::new();
     for (key, dir) in &containers {
         let run = compose.containers[key].scripts.run.clone();
         let image = compose.containers[key].base_image.clone();
@@ -211,6 +362,31 @@ async fn build(
             }
             None => key.clone(),
         };
+        if let Some((_, registry)) = &registry {
+            let kind = format!("{:?}", kinds[key]);
+            let hash = source_hash(
+                &compose,
+                key,
+                dir,
+                &name,
+                &kind,
+                &targets,
+                kinds[key].as_ref(),
+            );
+            if let Some(hash) = hash {
+                let target = kinds[key].as_ref().and(cloud_target);
+                if let Some(p) = keeps(&previous, key, &name, &hash, registry, target).await {
+                    println!(
+                        "{key}  source unchanged since {}@{}: not built, keeps it",
+                        p.name, p.version
+                    );
+                    published.insert(key.clone(), p);
+                    hashes.insert(key.clone(), hash);
+                    continue;
+                }
+                hashes.insert(key.clone(), hash);
+            }
+        }
         if let Some(lang) = &kinds[key] {
             let built = build_binary(
                 &compose,
@@ -316,7 +492,7 @@ async fn build(
     }
 
     if registry.is_some() {
-        write_cloud_files(&text, &compose, published).await?;
+        write_cloud_files(&text, &compose, published, &hashes).await?;
     }
     Ok(())
 }
@@ -449,6 +625,7 @@ async fn write_cloud_files(
     text: &str,
     compose: &ComposeFile,
     published: BTreeMap<String, Published>,
+    hashes: &BTreeMap<String, String>,
 ) -> Result<(), CliError> {
     let source = Path::new(compose.path.file_name().unwrap_or_default());
     let built = BuiltFrom::of(&compose.base_dir, source)?;
@@ -459,6 +636,7 @@ async fn write_cloud_files(
     let out = compose.base_dir.join(".iii/cloud/worker-compose.yaml");
     write(&out, publish_compose(text, &built, &names)?.as_bytes())?;
     let result = lock_cloud(compose, &out, published).await;
+    let result = result.and_then(|()| record_hashes(&out.with_extension("lock"), hashes));
     if result.is_err() {
         // Never leave a compose without its lock.
         let _ = std::fs::remove_dir_all(compose.base_dir.join(".iii/cloud"));
@@ -713,6 +891,129 @@ containers:
                 .iter()
                 .all(|r| r.url.path() != "/publish" && !r.url.path().ends_with("/releases"))
         );
+    }
+
+    /// A publish of `dir` against a fresh registry; the paths it was asked.
+    async fn publish_paths(dir: &tempfile::TempDir) -> Vec<String> {
+        let server = registry(Json::Null, "").await;
+        let first = Registry::new(&server.uri(), "wk_1".into());
+        build(&args(dir, true), Some(first), binary::compile)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        requests.iter().map(|r| r.url.path().to_string()).collect()
+    }
+
+    fn cloud_lock(dir: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(dir.path().join(".iii/cloud/worker-compose.lock")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_source_is_not_built_or_published_and_keeps_its_lock() {
+        let dir = project();
+        std::fs::write(dir.path().join("orders/.gitignore"), "built.txt\n").unwrap();
+        let first = publish_paths(&dir).await;
+        assert!(first.iter().any(|p| p == "/publish"));
+        let lock = cloud_lock(&dir);
+        // Only the hash is recorded, as a comment: iii cloud refuses an unknown key.
+        assert!(lock.contains("# source-hash: orders "), "{lock}");
+        std::fs::remove_file(dir.path().join("orders/built.txt")).unwrap();
+
+        let second = publish_paths(&dir).await;
+        assert!(
+            second
+                .iter()
+                .all(|p| p != "/publish" && !p.ends_with("/releases")),
+            "{second:?}"
+        );
+        assert!(
+            !dir.path().join("orders/built.txt").exists(),
+            "scripts.build ran"
+        );
+        assert_eq!(cloud_lock(&dir), lock);
+    }
+
+    #[tokio::test]
+    async fn a_changed_file_is_built_again() {
+        let dir = project();
+        std::fs::write(dir.path().join("orders/.gitignore"), "built.txt\n").unwrap();
+        publish_paths(&dir).await;
+        std::fs::remove_file(dir.path().join("orders/built.txt")).unwrap();
+        std::fs::write(dir.path().join("orders/index.js"), "console.log(2)").unwrap();
+
+        let second = publish_paths(&dir).await;
+        assert!(second.iter().any(|p| p == "/publish"), "{second:?}");
+        assert!(dir.path().join("orders/built.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_lock_without_hashes_or_none_gives_a_full_build() {
+        let dir = project();
+        std::fs::write(dir.path().join("orders/.gitignore"), "built.txt\n").unwrap();
+        publish_paths(&dir).await;
+        let lock = cloud_lock(&dir);
+        let bare: String = lock
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(dir.path().join(".iii/cloud/worker-compose.lock"), bare).unwrap();
+        assert!(publish_paths(&dir).await.iter().any(|p| p == "/publish"));
+
+        std::fs::write(
+            dir.path().join(".iii/cloud/worker-compose.lock"),
+            "not: [a lock",
+        )
+        .unwrap();
+        assert!(publish_paths(&dir).await.iter().any(|p| p == "/publish"));
+
+        std::fs::remove_dir_all(dir.path().join(".iii")).unwrap();
+        assert!(publish_paths(&dir).await.iter().any(|p| p == "/publish"));
+    }
+
+    #[test]
+    fn the_hash_follows_the_source_the_name_and_the_build_not_the_output() {
+        let dir = project();
+        let compose = ComposeFile::load(&dir.path().join("worker-compose.yaml")).unwrap();
+        let orders = dir.path().join("orders");
+        let hash = |name: &str, targets: &[&str]| {
+            let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
+            source_hash(&compose, "orders", &orders, name, "None", &targets, None).unwrap()
+        };
+        let base = hash("@acme/orders", &["a-b-c"]);
+        assert_eq!(base, hash("@acme/orders", &["a-b-c"]));
+        assert_ne!(base, hash("@other/orders", &["a-b-c"]));
+        assert_ne!(base, hash("@acme/orders", &["a-b-d"]));
+        // Output of the machine, not source.
+        for ignored in [
+            "node_modules/x/index.js",
+            "target/debug/orders",
+            ".iii/build/a",
+        ] {
+            let file = orders.join(ignored);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        assert_eq!(base, hash("@acme/orders", &["a-b-c"]));
+        std::fs::write(orders.join(".gitignore"), "dist\n").unwrap();
+        let with_ignore = hash("@acme/orders", &["a-b-c"]);
+        std::fs::create_dir_all(orders.join("dist")).unwrap();
+        std::fs::write(orders.join("dist/out.js"), "x").unwrap();
+        assert_eq!(with_ignore, hash("@acme/orders", &["a-b-c"]));
+        // A Rust crate is hashed with its own Cargo.lock; a workspace member (none) or a path
+        // dependency reads outside its folder.
+        let rust = binary::Lang::Rust { bin: None };
+        let rust_hash = || source_hash(&compose, "orders", &orders, "n", "k", &[], Some(&rust));
+        std::fs::write(orders.join("Cargo.toml"), "[dependencies]\nserde = \"1\"").unwrap();
+        assert!(rust_hash().is_none());
+        std::fs::write(orders.join("Cargo.lock"), "version = 4").unwrap();
+        assert!(rust_hash().is_some());
+        std::fs::write(
+            orders.join("Cargo.toml"),
+            "[dependencies]\nx = { path = \"../x\" }",
+        )
+        .unwrap();
+        assert!(rust_hash().is_none());
     }
 
     #[tokio::test]
