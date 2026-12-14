@@ -241,6 +241,26 @@ fn source_hash(
     Some(hex::encode(sha.finalize()))
 }
 
+/// Runs `scripts.build` of `key` on this machine, unless it is `iii call sandbox::build`: that one
+/// makes the image of the local VM `iii compose` runs the worker in (what `compose::add` writes for
+/// a worker with a `runtime.base_image`), needs the engine, and is not what iii cloud installs: it
+/// builds its own image from the archive.
+async fn host_build(compose: &ComposeFile, key: &str) -> Result<(), CliError> {
+    let Some(command) = compose.containers[key].scripts.build_command() else {
+        return Ok(());
+    };
+    if iii_compose::sandbox::is_sandbox_build(command) {
+        println!(
+            "{key}  scripts.build `{command}` makes the local VM image, not the archive: not run"
+        );
+        return Ok(());
+    }
+    println!("{key}  running scripts.build");
+    iii_compose::run_host_build(compose, key)
+        .await
+        .map_err(|e| CliError::failed(e.to_string()))
+}
+
 /// A worker name is lowercase letters, digits, `-` and `_`, starting with a letter or digit.
 fn is_worker_name(key: &str) -> bool {
     key.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -406,12 +426,7 @@ async fn build(
         }
         // Refused before the build runs: a manifest that is no bundle.
         bundle::manifest_for(dir, &name, run.as_deref(), image.as_deref()).map_err(fail)?;
-        if compose.containers[key].scripts.build_command().is_some() {
-            println!("{key}  running scripts.build");
-            iii_compose::run_host_build(&compose, key)
-                .await
-                .map_err(|e| CliError::failed(format!("{key}: {e}")))?;
-        }
+        host_build(&compose, key).await?;
         let (manifest, added) =
             bundle::manifest_for(dir, &name, run.as_deref(), image.as_deref()).map_err(fail)?;
         if let Some(install) = &added {
@@ -511,12 +526,7 @@ async fn build_binary(
     registry: &Option<(String, Registry)>,
     compile: binary::Compile,
 ) -> Result<Option<Published>, CliError> {
-    if compose.containers[key].scripts.build_command().is_some() {
-        println!("{key}  running scripts.build");
-        iii_compose::run_host_build(compose, key)
-            .await
-            .map_err(|e| CliError::failed(e.to_string()))?;
-    }
+    host_build(compose, key).await?;
     let mut built = Vec::new();
     for target in targets {
         println!("{key}  compiling for {target}");
@@ -783,6 +793,27 @@ containers:
         let packed = std::fs::read(dir.path().join(".iii/build/orders.tar.gz")).unwrap();
         assert_eq!(&packed[..2], [0x1f, 0x8b]);
         assert!(!dir.path().join(".iii/cloud").exists());
+    }
+
+    /// What `compose::add` writes for a worker that runs in a local VM (the quickstart's): its
+    /// `scripts.build` needs the engine and makes no archive, so `iii build` does not run it.
+    #[tokio::test]
+    async fn the_local_vm_image_build_is_not_run() {
+        let dir = project();
+        std::fs::write(
+            dir.path().join("worker-compose.yaml"),
+            "containers:\n  orders:\n    worker: path://./orders\n    scripts:\n      build: iii call sandbox::build worker=orders\n      run: iii call sandbox::start worker=orders\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("orders/iii.worker.yaml"),
+            "name: orders\ndeploy: bundle\nscripts:\n  start: node index.js\n",
+        )
+        .unwrap();
+        build(&args(&dir, false), None, binary::compile)
+            .await
+            .unwrap();
+        assert!(dir.path().join(".iii/build/orders.tar.gz").is_file());
     }
 
     async fn registry(versions: Json, sha: &str) -> MockServer {
