@@ -138,8 +138,11 @@ The request carries `auth`, `state_key`, `worker_name`, `source`, `env`, `engine
 verify both restrictions before any untrusted worker code runs; if either cannot be enforced, fail the start.
 
 - `seal.mounts` is the complete mount list. Each entry names `host_path`, `guest_path`, `kind`
-  (`file` or `directory`), and `read_only`. Check the actual source kind and path restrictions at
-  runtime; reject overlapping mounts and never expose a parent directory to grant one file.
+  (`file` or `directory`), and `read_only`. Before starting the worker, authorize each source,
+  resolve it under the adapter's allowed roots, and pin the resolved object. Check the kind of
+  that object and mount it without resolving the path again. Keep the object pinned and enforce
+  its access mode for the lifetime of the run. Reject overlapping mounts; never expose a parent
+  directory to grant access to one file.
 - `seal.network` is the complete list of permitted `{host, port}` destinations. Match an exact DNS
   name or IP address and port; no wildcards, port-only grants, or implicit redirect targets. Trusted
   Compose must include the guest-visible engine destination when needed: `engine_url` routes the
