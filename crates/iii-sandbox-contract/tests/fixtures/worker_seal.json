@@ -1,0 +1,39 @@
+{
+  "feature": "worker.seal",
+  "start": {
+    "auth": "example-project-token",
+    "state_key": "orders-state",
+    "worker_name": "orders",
+    "source": { "kind": "local", "host_path": "/project/orders", "run_override": "node app.js" },
+    "env": {},
+    "engine_url": "ws://127.0.0.1:49134",
+    "seal": {
+      "seal_id": "00000000000040008000000000000001",
+      "network": [{ "host": "127.0.0.1", "port": 49134 }, { "host": "api.example.test", "port": 443 }],
+      "mounts": [
+        { "host_path": "/project/data/orders", "guest_path": "/data/orders", "kind": "directory", "read_only": false },
+        { "host_path": "/project/config/rates.json", "guest_path": "/config/rates.json", "kind": "file", "read_only": true }
+      ]
+    }
+  },
+  "ready": {
+    "run": { "vm_id": "orders-sandbox", "instance": 3, "seal_id": "00000000000040008000000000000001" },
+    "boundary": "vm"
+  },
+  "breach": {
+    "run": { "vm_id": "orders-sandbox", "instance": 3, "seal_id": "00000000000040008000000000000001" },
+    "event": { "sequence": 2, "at_ms": 1700000000000, "host": "203.0.113.9", "port": 443 }
+  },
+  "events_request": {
+    "auth": "example-project-token",
+    "state_key": "orders-state",
+    "run": { "vm_id": "orders-sandbox", "instance": 3, "seal_id": "00000000000040008000000000000001" },
+    "after": 0
+  },
+  "events_response": {
+    "run": { "vm_id": "orders-sandbox", "instance": 3, "seal_id": "00000000000040008000000000000001" },
+    "events": [{ "sequence": 2, "at_ms": 1700000000000, "host": "203.0.113.9", "port": 443 }],
+    "next": 2,
+    "dropped": 1
+  }
+}

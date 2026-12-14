@@ -392,7 +392,7 @@ fn router_info_unbound_json() {
     };
     assert_eq!(
         to_value(unbound).unwrap(),
-        json!({"adapter": null, "namespace": null, "contract": {"major": 1, "minor": 7}, "info": null})
+        json!({"adapter": null, "namespace": null, "contract": {"major": 1, "minor": 8}, "info": null})
     );
 }
 
@@ -401,8 +401,8 @@ fn wire_examples() -> BTreeMap<String, Value> {
 }
 
 #[test]
-fn contract_1_7_announces_its_features() {
-    assert_eq!((CONTRACT_MAJOR, CONTRACT_MINOR), (1, 7));
+fn contract_1_8_announces_its_features() {
+    assert_eq!((CONTRACT_MAJOR, CONTRACT_MINOR), (1, 8));
     assert_eq!(FEATURE_BUILD, "worker.build");
     assert_eq!(FEATURE_BINARY, "worker.binary");
     assert_eq!(FEATURE_PRUNE, "worker.prune");
@@ -425,6 +425,9 @@ fn contract_1_7_announces_its_features() {
     assert!(info.supports(FEATURE_PRUNE));
     assert!(info.supports(FEATURE_NETWORK_POLICY));
     assert!(info.supports(FEATURE_MOUNTS));
+    assert!(info.supports_worker_seal());
+    let old: AdapterInfo = from_value(examples["AdapterInfo@1.7"].clone()).unwrap();
+    assert!(!old.supports_worker_seal());
     assert_eq!(
         info.boundaries.as_deref(),
         Some(&["vm".into(), "jail".into()][..])

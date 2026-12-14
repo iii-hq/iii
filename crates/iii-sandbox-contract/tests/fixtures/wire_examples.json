@@ -1,10 +1,10 @@
 {
-  "ContractVersion": { "major": 1, "minor": 7 },
+  "ContractVersion": { "major": 1, "minor": 8 },
   "AdapterInfoRequest": {},
   "AdapterInfo": {
     "adapter": "sandbox-libkrun",
     "adapter_version": "1.0.0",
-    "contract": { "major": 1, "minor": 7 },
+    "contract": { "major": 1, "minor": 8 },
     "features": [
       "worker.scoped_auth",
       "worker.lease",
@@ -13,8 +13,16 @@
       "worker.binary",
       "worker.prune",
       "network.policy",
-      "worker.mounts"
+      "worker.mounts",
+      "worker.seal"
     ],
+    "boundaries": ["vm", "jail"]
+  },
+  "AdapterInfo@1.7": {
+    "adapter": "sandbox-libkrun",
+    "adapter_version": "0.5.4",
+    "contract": { "major": 1, "minor": 7 },
+    "features": ["worker.scoped_auth", "worker.lease", "worker.logs_from_end", "worker.build", "worker.binary", "worker.prune", "network.policy", "worker.mounts"],
     "boundaries": ["vm", "jail"]
   },
   "AdapterInfo@1.6": {
@@ -35,11 +43,11 @@
   "RouterInfo": {
     "adapter": "sandbox-libkrun",
     "namespace": "sandbox-libkrun",
-    "contract": { "major": 1, "minor": 7 },
+    "contract": { "major": 1, "minor": 8 },
     "info": {
       "adapter": "sandbox-libkrun",
       "adapter_version": "1.0.0",
-      "contract": { "major": 1, "minor": 7 },
+      "contract": { "major": 1, "minor": 8 },
       "features": ["worker.scoped_auth"],
       "boundaries": ["vm"]
     }

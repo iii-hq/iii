@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const CONTRACT_MAJOR: u32 = 1;
-pub const CONTRACT_MINOR: u32 = 7;
+pub const CONTRACT_MINOR: u32 = 8;
 
 /// `worker::*` accepts a token scoped to one VM, [`crate::scoped_auth_token`], besides the
 /// project token. Since contract 1.2.
@@ -37,6 +37,10 @@ pub const FEATURE_NETWORK_POLICY: &str = "network.policy";
 /// `worker::build` and `worker::start` take `mounts`: host folders the guest sees (see
 /// [`crate::WorkerMount`]). Since contract 1.6.
 pub const FEATURE_MOUNTS: &str = "worker.mounts";
+/// The adapter can enforce a production worker seal before starting worker code and can
+/// report refused connections for the exact instance. Contract 1.8 defines the wire types;
+/// only an adapter implementing the whole capability may advertise it.
+pub const FEATURE_WORKER_SEAL: &str = "worker.seal";
 
 /// The boundary of a microVM. The default of an adapter before contract 1.7, which makes no other.
 pub const BOUNDARY_VM: &str = "vm";
@@ -85,6 +89,14 @@ impl AdapterInfo {
     /// Whether the adapter announced `feature`.
     pub fn supports(&self, feature: &str) -> bool {
         self.features.iter().any(|announced| announced == feature)
+    }
+
+    /// Sealed starts require both the compatible contract and an explicit capability. Old
+    /// adapters may ignore unknown fields on ordinary start; never use it as a fallback.
+    pub fn supports_worker_seal(&self) -> bool {
+        self.contract.major == CONTRACT_MAJOR
+            && self.contract.minor >= 8
+            && self.supports(FEATURE_WORKER_SEAL)
     }
 
     /// Whether `sandbox::create` makes `boundary` here: a listed one, or a VM from an adapter
