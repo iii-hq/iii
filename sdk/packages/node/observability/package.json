@@ -1,6 +1,6 @@
 {
   "name": "@iii-dev/observability",
-  "version": "0.28.0",
+  "version": "0.28.1-rc.1",
   "private": false,
   "repository": {
     "type": "git",
