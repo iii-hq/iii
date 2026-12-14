@@ -359,10 +359,10 @@ with that handler's trace. Each call stores one record (instrumentation scope `i
 
 ### Logs API
 
-| Function              | Description                                                                                                                             |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `engine::logs::list`  | Query stored log entries. Filters: `start_time`, `end_time`, `trace_id`, `span_id`, `severity_min`, `severity_text`, `offset`, `limit`. |
-| `engine::logs::clear` | Clear all stored log entries from memory.                                                                                               |
+| Function              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `engine::logs::list`  | Query stored log entries. Filters: `start_time`, `end_time`, `trace_id`, `span_id`, `severity_min`, `severity_text`, `service_name` (case-insensitive substring of the record's service name), `attributes` (`[key, value]` pairs, all must match; a key that names no attribute exactly is a path, as in filters, so `log\.data.order_id` reaches into the `log.data` object), `exclude_attributes` (any match leaves the entry out), `offset`, `limit`. |
+| `engine::logs::clear` | Clear all stored log entries from memory.                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 ### Traces API
 
