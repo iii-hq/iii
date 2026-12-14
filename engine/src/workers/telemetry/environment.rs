@@ -267,11 +267,11 @@ fn generate_new_device_id() -> String {
     format!("fallback-{}", uuid::Uuid::new_v4())
 }
 
-fn build_fresh_v2_yaml() -> TelemetryYaml {
+fn build_fresh_v2_yaml(device_id: String) -> TelemetryYaml {
     TelemetryYaml {
         version: Some(TELEMETRY_SCHEMA_VERSION),
         identity: IdentitySection {
-            device_id: Some(generate_new_device_id()),
+            device_id: Some(device_id),
         },
         state: StateSection::default(),
         iii_execution_context: Some(EXECUTION_CONTEXT_YAML_DEFAULT.to_string()),
@@ -290,14 +290,35 @@ fn write_telemetry_yaml(state: &TelemetryYaml) {
 }
 
 /// Serializes reading and creating `~/.iii/telemetry.yaml` within this
-/// process. Events can be built concurrently (a compose start and its finish),
-/// and on a first run with no readable machine id each caller would otherwise
-/// read the missing file and generate its own random fallback id, so the two
-/// events would carry different `distinct_id`s.
-static TELEMETRY_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// process, and holds the last device id generated for a state path.
+///
+/// Events can be built concurrently (a compose start and its finish). On a
+/// first run with no readable machine id each caller would otherwise read the
+/// missing file and generate its own random fallback id, so the two events
+/// would carry different `distinct_id`s. The remembered id covers the case
+/// where the file cannot be written at all: later callers in this process
+/// reuse it instead of generating another.
+static TELEMETRY_STATE_LOCK: std::sync::Mutex<Option<(std::path::PathBuf, String)>> =
+    std::sync::Mutex::new(None);
+
+/// A new device id for `path`: the one this process already generated for it
+/// when there is one (its file could not be written), else a fresh one.
+fn new_device_id_for(
+    generated: &mut Option<(std::path::PathBuf, String)>,
+    path: &std::path::Path,
+) -> String {
+    if let Some((for_path, id)) = generated.as_ref()
+        && for_path == path
+    {
+        return id.clone();
+    }
+    let id = generate_new_device_id();
+    *generated = Some((path.to_path_buf(), id.clone()));
+    id
+}
 
 fn load_or_migrate_v2_state() -> TelemetryYaml {
-    let _guard = TELEMETRY_STATE_LOCK
+    let mut generated = TELEMETRY_STATE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = telemetry_config_path();
@@ -313,7 +334,7 @@ fn load_or_migrate_v2_state() -> TelemetryYaml {
             .as_deref()
             .is_none_or(|id| id.trim().is_empty())
         {
-            state.identity.device_id = Some(generate_new_device_id());
+            state.identity.device_id = Some(new_device_id_for(&mut generated, &path));
             changed = true;
         }
         if state.iii_execution_context.is_none() {
@@ -326,7 +347,7 @@ fn load_or_migrate_v2_state() -> TelemetryYaml {
         return state;
     }
 
-    let fresh = build_fresh_v2_yaml();
+    let fresh = build_fresh_v2_yaml(new_device_id_for(&mut generated, &path));
     write_telemetry_yaml(&fresh);
     fresh
 }
@@ -632,6 +653,29 @@ mod tests {
         }
         assert!(ids.iter().all(|id| !id.is_empty() && id == &ids[0]));
         assert_eq!(stored.as_deref(), Some(ids[0].as_str()));
+    }
+
+    #[test]
+    #[serial]
+    fn an_unwritable_state_file_keeps_one_device_id_in_this_process() {
+        // HOME is a regular file, so `~/.iii/telemetry.yaml` cannot be created
+        // and every load finds no stored id. The process must still give every
+        // event the same id rather than a new random one each time.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("not-a-directory");
+        std::fs::write(&home, "").unwrap();
+        unsafe {
+            env::set_var("HOME", &home);
+        }
+        let first = ensure_device_id();
+        let second = ensure_device_id();
+        let persisted = telemetry_config_path().exists();
+        unsafe {
+            env::remove_var("HOME");
+        }
+        assert!(!persisted, "the state file could not be written");
+        assert!(!first.is_empty());
+        assert_eq!(first, second);
     }
 
     #[test]
