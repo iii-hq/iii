@@ -296,10 +296,27 @@ impl std::fmt::Debug for FxReference {
     }
 }
 
+// An explicitly invalid field is not a legacy omission. Nil can never match
+// a locally minted v4 attempt; retain that distinction to answer FX_DENIED.
+fn read_publication_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
+    let value = Value::deserialize(d)?;
+    let token = value.as_str().and_then(|s| {
+        let uuid = Uuid::parse_str(s).ok()?;
+        (uuid.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == s).then_some(uuid)
+    });
+    Ok(Some(token.unwrap_or_else(Uuid::nil)))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Message {
     RegisterFunction {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "read_publication_id"
+        )]
+        publication_id: Option<Uuid>,
         id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
@@ -334,11 +351,24 @@ pub enum Message {
         /// the worker's `interface.json`, `{"list", "grade", "laws"}`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effects: Option<Value>,
+        /// Named or inline FX input bound. A present null is invalid.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "function_bound"
+        )]
+        bound: Option<Value>,
     },
     UnregisterFunction {
         id: String,
     },
     InvokeFunction {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "read_publication_id"
+        )]
+        publication_id: Option<Uuid>,
         /// Opaque engine-issued transport reference for restricted continuations.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fx_context: Option<FxReference>,
@@ -453,6 +483,12 @@ pub enum Message {
     /// [`observe_codes::INVALID_ARGS_FORMAT`], [`observe_codes::UNSUPPORTED`])
     /// refuses that one function and keeps the connection open.
     RegistrationRejected {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "read_publication_id"
+        )]
+        publication_id: Option<Uuid>,
         code: String,
         namespace: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,6 +548,12 @@ pub enum Message {
     /// Engine → host: the `registerfunction` success ack, with the full
     /// current observer set. Enables local dispatch for this function.
     FunctionRegistered {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "read_publication_id"
+        )]
+        publication_id: Option<Uuid>,
         id: String,
         #[serde(
             default = "default_namespace",
@@ -606,12 +648,17 @@ pub const FEATURE_LOCAL_DISPATCH_V1: &str = "local-dispatch.v1";
 /// [`WorkerMetadata::version`](crate::iii::WorkerMetadata::version) reports.
 pub const FEATURE_LARGE_MESSAGES_V1: &str = "large-messages.v1";
 pub const FEATURE_FX_CONTEXT_V1: &str = "fx.context.v1";
+/// Engine advertisement for function bounds and annotated payload references.
+pub const FEATURE_FX_FUNCTION_POLICY_V1: &str = "fx.function-policy.v1";
+/// Negotiated per-registration identity, echoed on outcomes and sensitive deliveries.
+pub const FEATURE_FX_PUBLICATION_V1: &str = "fx.publication.v1";
 /// What this SDK declares in the `engine::workers::register` payload.
-pub const SDK_FEATURES: [&str; 6] = [
+pub const SDK_FEATURES: [&str; 7] = [
     FEATURE_OBSERVE_V1,
     FEATURE_OBSERVE_V2,
     FEATURE_OBSERVE_CAPTURE,
     FEATURE_FX_CONTEXT_V1,
+    FEATURE_FX_PUBLICATION_V1,
     FEATURE_LOCAL_DISPATCH_V1,
     FEATURE_LARGE_MESSAGES_V1,
 ];
@@ -1158,6 +1205,35 @@ pub struct RegisterFunctionMessage {
     /// it. A malformed value registers the function as `unknown`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<Value>,
+    /// See [`RegisterFunction::bound`](crate::RegisterFunction::bound).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "function_bound"
+    )]
+    pub bound: Option<Value>,
+}
+
+mod function_bound {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &Option<Value>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        if let Some(value) = value {
+            crate::fx_env::validate_bound(value).map_err(serde::ser::Error::custom)?;
+        }
+        value.serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Value>, D::Error> {
+        let value = Value::deserialize(d)?;
+        crate::fx_env::validate_bound(&value).map_err(serde::de::Error::custom)?;
+        Ok(Some(value))
+    }
 }
 
 impl RegisterFunctionMessage {
@@ -1173,6 +1249,7 @@ impl RegisterFunctionMessage {
             private: false,
             observable: true,
             effects: None,
+            bound: None,
         }
     }
     pub fn with_description(mut self, description: String) -> Self {
@@ -1182,6 +1259,7 @@ impl RegisterFunctionMessage {
     pub fn to_message(&self) -> Message {
         Message::RegisterFunction {
             id: self.id.clone(),
+            publication_id: None,
             description: self.description.clone(),
             request_format: self.request_format.clone(),
             response_format: self.response_format.clone(),
@@ -1191,6 +1269,7 @@ impl RegisterFunctionMessage {
             private: self.private,
             observable: self.observable,
             effects: self.effects.clone(),
+            bound: self.bound.clone(),
         }
     }
 
@@ -1257,6 +1336,7 @@ mod tests {
             private: false,
             observable: true,
             effects: None,
+            bound: None,
         };
 
         let message = msg.to_message();
@@ -1298,6 +1378,52 @@ mod tests {
     }
 
     #[test]
+    fn function_bound_is_optional_but_strict_when_present_on_both_representations() {
+        use serde_json::json;
+
+        let mut registration = RegisterFunctionMessage::with_id("test::bound".into());
+        let plain = serde_json::to_value(&registration).unwrap();
+        let frame = serde_json::to_value(registration.to_message()).unwrap();
+        assert!(plain.get("bound").is_none());
+        assert!(frame.get("bound").is_none());
+        let good = [
+            json!("read-only"),
+            json!({"grade":"declared", "effects":{}, "unknown":"all"}),
+        ];
+        for bound in good {
+            registration.bound = Some(bound.clone());
+            let frame = serde_json::to_value(registration.to_message()).unwrap();
+            assert_eq!(frame["bound"], bound);
+            let message = serde_json::from_value::<Message>(frame.clone()).unwrap();
+            assert!(
+                matches!(message, Message::RegisterFunction { bound: Some(b), .. } if b == bound)
+            );
+            let descriptor = serde_json::from_value::<RegisterFunctionMessage>(frame).unwrap();
+            assert_eq!(descriptor.bound, Some(bound));
+        }
+        for bound in [
+            Value::Null,
+            json!(""),
+            json!("invalid name"),
+            json!({"effects":{}}),
+            json!({"grade":"declared"}),
+            json!({"grade":"unknown", "effects":{}}),
+            json!({"grade":"declared", "effects":{}, "unknown":null}),
+            json!({"grade":"declared", "effects":{"read":null}}),
+            json!({"grade":"declared", "effects":{"io":false}}),
+            json!({"grade":"declared", "effects":{}, "extra":true}),
+        ] {
+            let frame = json!({"type":"registerfunction", "id":"test::bound", "bound":bound});
+            let message = serde_json::from_value::<Message>(frame.clone());
+            assert!(message.is_err(), "{frame}");
+            assert!(serde_json::from_value::<RegisterFunctionMessage>(frame).is_err());
+            registration.bound = Some(bound);
+            assert!(serde_json::to_value(&registration).is_err());
+            assert!(serde_json::to_value(registration.to_message()).is_err());
+        }
+    }
+
+    #[test]
     fn register_http_function_serializes_invocation() {
         use iii_helpers::http::{HttpInvocationConfig, HttpMethod};
 
@@ -1318,6 +1444,7 @@ mod tests {
             private: false,
             observable: true,
             effects: None,
+            bound: None,
         };
 
         let serialized = serde_json::to_value(msg.to_message()).unwrap();

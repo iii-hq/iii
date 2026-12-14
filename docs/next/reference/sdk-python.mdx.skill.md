@@ -10,6 +10,18 @@
 pip install iii-sdk
 ```
 
+## Function bounds and payload references
+
+`@fn` and `register_function` accept `bound="read-only"` or an inline dictionary with explicit
+`grade` and `effects`. Omit the argument for an unbounded registration; `None` is not a bound.
+The existing `FunctionRef` registration handle is unchanged. Policy-bearing registrations wait
+for engine support on every connection and do not use local dispatch.
+
+Annotate a Pydantic field with `PayloadFunctionRef[Input, Output]` to describe a function ID in
+request data. The reference serializes as its ID string; `ref.call(...)` and
+`await ref.call_async(...)` use the current client and route with its invocation context. See
+[function bounds and payload references](./engine-protocol#function-bounds-and-payload-references).
+
 ## Initialization
 
 ### register_worker

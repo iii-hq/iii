@@ -10,9 +10,10 @@ import re
 from copy import deepcopy
 from typing import Any, Callable, NoReturn, TypedDict, cast
 
-from .iii_constants import FxTier
+from .iii_constants import FxFunctionBound, FxInlineBound, FxTier
 
 FX_ENV = "III_FX"
+BOUND_UNSET: Any = object()
 
 # Policy tiers can demand higher grades, but cannot award them as a ceiling.
 _CEILING_GRADES = ("unknown", "self-declared", "declared", "confirmed")
@@ -69,6 +70,39 @@ def _validate_grant(value: object, path: str, valid: Callable[[str], object]) ->
         seen.add(entry)
 
 
+def _validate_policy(policy: dict[str, Any], path: str) -> None:
+    grade = policy["grade"]
+    if not isinstance(grade, str) or grade not in _TIER_GRADES:
+        raise ValueError(f'{path} "grade" must be one of {", ".join(_TIER_GRADES)}')
+    effects = policy["effects"]
+    if not isinstance(effects, dict):
+        raise ValueError(f'{path} "effects" must be an object')
+    for key, grant in effects.items():
+        effect = f'{path} "effects" {key!r}'
+        if key in ("read", "write", "delete"):
+            _validate_grant(grant, effect, _effect_selector)
+        elif key == "connects":
+            _validate_grant(grant, effect, _connection)
+        elif key == "io":
+            if grant is not True:
+                raise ValueError(f"{effect} must be true or absent")
+        else:
+            raise ValueError(f'{path} "effects" has an unknown key {key!r}')
+    if "unknown" in policy:
+        _validate_grant(policy["unknown"], f'{path} "unknown"', _FUNCTION_ID.fullmatch)
+
+
+def parse_function_bound(value: object) -> FxFunctionBound:
+    """Snapshot a strict inline policy or a tier name resolved by the engine."""
+    if isinstance(value, str) and _NAME.fullmatch(value) is not None:
+        return value
+    required = {"grade", "effects"}
+    if not isinstance(value, dict) or not required <= value.keys() <= required | {"unknown"}:
+        raise ValueError('bound must be a tier name or an object with "grade", "effects" and optionally "unknown"')
+    _validate_policy(value, "bound")
+    return deepcopy(cast(FxInlineBound, value))
+
+
 def _parse_tiers(value: object, path: str) -> list[FxTier]:
     if not isinstance(value, list) or not value:
         raise ValueError(f"{path} must be a nonempty array")
@@ -84,25 +118,7 @@ def _parse_tiers(value: object, path: str) -> list[FxTier]:
         if name in names:
             raise ValueError(f'{item} has a duplicate "name": {name!r}')
         names.add(name)
-        grade = tier["grade"]
-        if not isinstance(grade, str) or grade not in _TIER_GRADES:
-            raise ValueError(f'{item} "grade" must be one of {", ".join(_TIER_GRADES)}')
-        effects = tier["effects"]
-        if not isinstance(effects, dict):
-            raise ValueError(f'{item} "effects" must be an object')
-        for key, grant in effects.items():
-            effect = f'{item} "effects" {key!r}'
-            if key in ("read", "write", "delete"):
-                _validate_grant(grant, effect, _effect_selector)
-            elif key == "connects":
-                _validate_grant(grant, effect, _connection)
-            elif key == "io":
-                if grant is not True:
-                    raise ValueError(f"{effect} must be true or absent")
-            else:
-                raise ValueError(f'{item} "effects" has an unknown key {key!r}')
-        if "unknown" in tier:
-            _validate_grant(tier["unknown"], f'{item} "unknown"', _FUNCTION_ID.fullmatch)
+        _validate_policy(tier, item)
     return deepcopy(cast(list[FxTier], value))
 
 

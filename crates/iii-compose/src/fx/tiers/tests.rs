@@ -143,6 +143,377 @@ fn previews_known_calls_with_live_refusal_fields_and_valid_schemas() {
 }
 
 #[test]
+fn source_and_root_bounds_intersect_using_their_own_assigned_tiers() {
+    let project = Project::new(
+        "\
+fx:
+  tiers:
+    source-reader: {grade: declared, effects: {read: all, connects: all}}
+    source-writer: {grade: declared, effects: {write: all, connects: all}}
+    target-reader: {grade: declared, effects: {read: all, connects: all}}
+containers:
+  support: {worker: path://./support, fx: {tiers: [source-reader, source-writer]}}
+  orders: {worker: path://./orders, fx: {tiers: [target-reader]}}
+",
+    );
+    let mut limited = caller(
+        "help::limited",
+        &["orders::named-read", "orders::plain-write"],
+    );
+    limited["bound"] = json!("source-reader");
+    limited["request"] = json!({"type":"string", "x-iii-function-ref":true});
+    let open = caller(
+        "help::open",
+        &[
+            "orders::inline-floor",
+            "orders::named-read",
+            "orders::named-write",
+            "orders::plain-write",
+        ],
+    );
+    project.interface("support", json!([limited, open]));
+    let record = |id, kind| function(id, "declared", json!([effect(kind, "orders:Table")]));
+    let mut inline = record("orders::inline-floor", "read");
+    inline["bound"] = json!({"grade":"confirmed", "effects":{"read":"all", "connects":"all"}});
+    let mut read = record("orders::named-read", "read");
+    read["bound"] = json!("target-reader");
+    let mut write = record("orders::named-write", "write");
+    write["bound"] = json!("target-reader");
+    project.interface(
+        "orders",
+        json!([inline, read, write, record("orders::plain-write", "write")]),
+    );
+    let result = project.inspect(Some("support"));
+    let sources = &result["workers"][0]["sources"];
+    let limited = &sources[0]["calls"];
+    assert_eq!(sources[0]["source"], "help::limited");
+    assert_eq!(
+        limited[0],
+        json!({"function_id":"orders::named-read", "status":"allowed"})
+    );
+    assert_eq!(limited[1]["function_id"], "orders::plain-write");
+    assert_eq!(limited[1]["status"], "denied");
+    assert_eq!(
+        limited[1]["error"]["details"]["tier_from"],
+        json!({"bound":"help::limited"})
+    );
+    let open = &sources[1]["calls"];
+    assert_eq!(open[0]["status"], "denied");
+    assert_eq!(open[0]["error"]["details"]["grade_required"], "confirmed");
+    assert_eq!(open[1]["status"], "allowed");
+    assert_eq!(
+        open[2]["error"]["details"]["tier_from"],
+        json!({"bound":"orders::named-write"})
+    );
+    assert_eq!(
+        open[3],
+        json!({"function_id":"orders::plain-write", "status":"allowed"})
+    );
+}
+
+fn caller(id: &str, targets: &[&str]) -> Value {
+    function(
+        id,
+        "declared",
+        Value::Array(targets.iter().map(|id| call(id)).collect()),
+    )
+}
+
+#[test]
+fn unresolved_private_or_malformed_bounds_and_marked_payloads_are_not_permission() {
+    let project = Project::new(
+        "\
+fx: {tiers: {only-source: {grade: declared, effects: {connects: all}}}}
+containers:
+  support: {worker: path://./support, fx: {tiers: [only-source]}}
+  orders: {worker: path://./orders}
+",
+    );
+    let open = caller(
+        "help::open",
+        &[
+            "orders::legacy",
+            "orders::no-grade",
+            "orders::not-assigned",
+            "orders::null",
+            "orders::payload",
+            "orders::private",
+        ],
+    );
+    let mut unresolved = caller("help::unresolved", &["orders::legacy"]);
+    unresolved["bound"] = json!("absent");
+    project.interface("support", json!([open, unresolved]));
+    project.interface(
+        "orders",
+        json!([
+            {"id":"orders::legacy", "grade":"confirmed", "effects":[]},
+            {"id":"orders::no-grade", "grade":"confirmed", "effects":[], "bound":{"effects":{}}},
+            {"id":"orders::not-assigned", "grade":"confirmed", "effects":[], "bound":"only-source"},
+            {"id":"orders::null", "grade":"confirmed", "effects":[], "bound":null},
+            {"id":"orders::payload", "grade":"confirmed", "effects":[], "bound":"read-only",
+                "request":{"type":"string", "x-iii-function-ref":true}},
+            {"id":"orders::private", "grade":"confirmed", "effects":[], "private":true},
+        ]),
+    );
+    let result = project.inspect(Some("support"));
+    let sources = &result["workers"][0]["sources"];
+    let open = sources[0]["calls"].as_array().unwrap();
+    assert_eq!(
+        open[0],
+        json!({"function_id":"orders::legacy", "status":"allowed"})
+    );
+    assert_eq!(open.len(), 6);
+    for (decision, (id, reason)) in open[1..].iter().zip([
+        ("orders::no-grade", "invalid function bound"),
+        ("orders::not-assigned", "not assigned to container 'orders'"),
+        ("orders::null", "invalid function bound"),
+        ("orders::payload", "needs actual payload"),
+        (
+            "orders::private",
+            "is private; its function bound is unavailable",
+        ),
+    ]) {
+        assert_eq!(decision["function_id"], id);
+        assert_eq!(decision["status"], "unknown", "{decision}");
+        assert!(
+            decision["reason"].as_str().unwrap().contains(reason),
+            "{decision}"
+        );
+    }
+    let unresolved = &sources[1]["calls"][0];
+    assert_eq!(unresolved["status"], "unknown");
+    assert!(
+        unresolved["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not assigned to container 'support'")
+    );
+}
+
+#[test]
+fn deeper_bounds_need_exact_hop_context_unless_a_static_refusal_already_stands() {
+    let project = Project::new(PROJECT);
+    let source = caller(
+        "help::handle",
+        &[
+            "orders::bridge",
+            "orders::copied",
+            "orders::cycle",
+            "orders::denied",
+            "orders::leaf",
+        ],
+    );
+    project.interface("support", json!([source]));
+    let entry = |id, effects| function(id, "confirmed", effects);
+    let mut cycle = entry("orders::cycle", json!([call("orders::cycle")]));
+    cycle["bound"] = json!("read-only");
+    let mut leaf = entry("orders::leaf", json!([effect("read", "orders:Table")]));
+    leaf["bound"] = json!("read-only");
+    project.interface(
+        "orders",
+        json!([
+            entry("orders::bridge", json!([call("orders::leaf")])),
+            entry("orders::copied", json!([{
+                "kind":"call", "function":"orders::leaf", "from":{"function":"orders::bridge", "grade":"confirmed"}
+            }])),
+            cycle,
+            entry("orders::denied", json!([call("orders::leaf"), effect("write", "orders:Table")])),
+            leaf,
+        ]),
+    );
+    let result = project.inspect(Some("support"));
+    let calls = result["workers"][0]["sources"][0]["calls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(calls.len(), 5);
+    for (decision, (id, expected)) in calls.iter().zip([
+        ("orders::bridge", "unknown"),
+        ("orders::copied", "allowed"),
+        ("orders::cycle", "unknown"),
+        ("orders::denied", "denied"),
+        ("orders::leaf", "allowed"),
+    ]) {
+        assert_eq!(decision["function_id"], id);
+        assert_eq!(decision["status"], expected, "{decision}");
+    }
+    for (index, id) in [(0, "orders::leaf"), (2, "orders::cycle")] {
+        let reason = calls[index]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(id) && reason.contains("exact hop context"),
+            "{reason}"
+        );
+    }
+    assert_eq!(
+        calls[3]["error"]["details"]["tier_from"],
+        json!({"worker":"support"})
+    );
+}
+
+#[test]
+fn marked_request_schemas_need_payload_evidence_without_hiding_static_effect_denials() {
+    let project = Project::new(PROJECT);
+    let targets = [
+        "bridge",
+        "bridge-denied",
+        "copied",
+        "direct",
+        "direct-denied",
+        "plain",
+    ];
+    let calls = targets.map(|name| call(&format!("orders::{name}")));
+    project.interface(
+        "support",
+        json!([function("help::handle", "declared", json!(calls))]),
+    );
+    let marker = json!({"type": "string", "x-iii-function-ref": true});
+    let mut direct = function("orders::direct", "confirmed", json!([]));
+    direct["request"] = json!({
+        "type": "object",
+        "properties": {"callback": {"allOf": [{"$ref": "#/$defs/Callback"}]}},
+        "$defs": {"Callback": marker}
+    });
+    let mut direct_denied = function(
+        "orders::direct-denied",
+        "confirmed",
+        json!([effect("write", "orders:Table")]),
+    );
+    direct_denied["request"] = marker.clone();
+    let mut plain = function("orders::plain", "confirmed", json!([]));
+    plain["request"] = json!({
+        "type": "object",
+        "properties": {
+            "x-iii-function-ref": {"type": "boolean"},
+            "callback": {"type": "string", "default": "orders::direct"},
+            "shape": {"const": marker}
+        },
+        "examples": [{"properties": {"callback": marker}}],
+        "default": {"x-iii-function-ref": true}
+    });
+    plain["response"] = marker;
+    project.interface(
+        "orders",
+        json!([
+            direct,
+            direct_denied,
+            plain,
+            function(
+                "orders::bridge",
+                "confirmed",
+                json!([call("orders::direct")])
+            ),
+            function(
+                "orders::bridge-denied",
+                "confirmed",
+                json!([call("orders::direct"), effect("write", "orders:Table")])
+            ),
+            function(
+                "orders::copied",
+                "confirmed",
+                json!([{
+                    "kind": "call", "function": "orders::direct",
+                    "from": {"function": "orders::bridge", "grade": "confirmed"}
+                }])
+            )
+        ]),
+    );
+    let result = project.inspect(Some("support"));
+    let calls = result["workers"][0]["sources"][0]["calls"]
+        .as_array()
+        .unwrap();
+    for ((decision, id), status) in calls.iter().zip(targets).zip([
+        "unknown", "denied", "allowed", "unknown", "denied", "allowed",
+    ]) {
+        assert_eq!(decision["function_id"], format!("orders::{id}"));
+        assert_eq!(decision["status"], status, "{decision}");
+        if status == "unknown" {
+            let reason = decision["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("'orders::direct' needs actual payload function references"),
+                "{reason}"
+            );
+        }
+    }
+    assert_eq!(calls.len(), targets.len());
+    assert_eq!(
+        calls[5],
+        json!({"function_id": "orders::plain", "status": "allowed"})
+    );
+}
+
+#[test]
+fn marked_request_does_not_preview_green_without_any_compose_tiers() {
+    let compose = PROJECT.replace(", fx: {tiers: [read-only]}", "");
+    let project = Project::new(&compose);
+    project.interface(
+        "support",
+        json!([function(
+            "help::handle",
+            "declared",
+            json!([call("orders::get")])
+        )]),
+    );
+    project.interface("orders", json!([{
+        "id": "orders::get", "grade": "confirmed", "effects": [],
+        "request": {"definitions": {"Callback": {"type": "string", "x-iii-function-ref": true}}, "$ref": "#/definitions/Callback"}
+    }]));
+    let result = project.inspect(Some("support"));
+    let worker = &result["workers"][0];
+    assert_eq!(worker["tiers"], json!([]));
+    assert_eq!(worker["sources"][0]["calls"][0]["status"], "unknown");
+}
+
+#[test]
+fn a_root_reference_may_change_an_empty_chain_denial_with_an_unknown_exception() {
+    let project = Project::new(
+        "\
+fx: {tiers: {exception: {grade: declared, effects: {connects: all}, unknown: [orders::get]}}}
+containers:
+  support: {worker: path://./support, fx: {tiers: [exception]}}
+  orders: {worker: path://./orders}
+",
+    );
+    project.interface(
+        "support",
+        json!([function(
+            "help::handle",
+            "declared",
+            json!([call("orders::get")])
+        )]),
+    );
+    let root = function("orders::get", "self-declared", json!([]));
+    let reference = function(
+        "orders::arg",
+        "declared",
+        json!([{"kind": "unknown", "function": "orders::get"}]),
+    );
+    project.interface("orders", json!([root, reference]));
+    let result = project.inspect(Some("support"));
+    assert_eq!(
+        result["workers"][0]["sources"][0]["calls"][0]["status"],
+        "denied"
+    );
+
+    let mut marked = root;
+    marked["request"] = json!({"type": "string", "x-iii-function-ref": true});
+    project.interface("orders", json!([marked.clone(), reference.clone()]));
+    let result = project.inspect(Some("support"));
+    assert_eq!(
+        result["workers"][0]["sources"][0]["calls"][0]["status"],
+        "unknown"
+    );
+
+    marked["bound"] = json!("read-only");
+    project.interface("orders", json!([marked, reference]));
+    let result = project.inspect(Some("support"));
+    let decision = &result["workers"][0]["sources"][0]["calls"][0];
+    assert_eq!(decision["status"], "denied");
+    assert_eq!(
+        decision["error"]["details"]["tier_from"],
+        json!({"bound":"orders::get"})
+    );
+}
+
+#[test]
 fn applies_tiers_to_compose_keys_outside_the_policy_name_grammar() {
     let project = Project::new(
         "\
@@ -479,7 +850,14 @@ containers:
             json!([call("orders::get"), call("skipped::get")])
         )]),
     );
-    project.interface_with("orders", json!({"source":{"gone.py":"sha256:old"}, "functions":[function("orders::get", "confirmed", json!([]))]}));
+    project.interface_with(
+        "orders",
+        json!({
+            "source": {"gone.py": "sha256:old"},
+            "functions": [{"id": "orders::get", "grade": "confirmed", "effects": [], "bound": "read-only",
+                "request": {"type": "string", "x-iii-function-ref": true}}]
+        }),
+    );
     project.interface_with(
         "skipped",
         json!({"source":{}, "functions":[function("skipped::get", "confirmed", json!([]))]}),

@@ -50,16 +50,24 @@ class FxEffects(TypedDict, total=False):
     io: Literal[True]
 
 
-class _FxTierRequired(TypedDict):
-    name: str
+class _FxPolicyRequired(TypedDict):
     grade: FxTierGrade
     effects: FxEffects
 
 
-class FxTier(_FxTierRequired, total=False):
-    """A named policy tier with an optional grant for unknown functions."""
+class FxInlineBound(_FxPolicyRequired, total=False):
+    """An inline function bound with explicit grade and effects."""
 
     unknown: FxGrant
+
+
+class FxTier(FxInlineBound):
+    """A named policy tier with an optional grant for unknown functions."""
+
+    name: str
+
+
+FxFunctionBound = str | FxInlineBound
 
 
 class FxOptions(TypedDict):

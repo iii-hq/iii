@@ -140,6 +140,14 @@ func schemaOf(t reflect.Type) (schema json.RawMessage, err error) {
 // DoNotReference output. When t itself is recursive, its body is inlined at the root and
 // also listed in "$defs" for the inner references, as the Rust SDK's schemars does.
 func buildSchema(t reflect.Type) *jsonschema.Schema {
+	// A root function reference is the same scalar schema as a nested one.
+	base := t
+	for base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+	if ref, ok := reflect.Zero(base).Interface().(payloadFunctionSchema); ok {
+		return ref.JSONSchema()
+	}
 	b := &schemaBuilder{
 		recursive: recursiveTypes(t),
 		names:     map[reflect.Type]string{},

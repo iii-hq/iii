@@ -390,8 +390,8 @@ fn the_sdk_declares_the_native_feature_list() {
     let (fx, legacy): (Vec<_>, Vec<_>) = SDK_FEATURES
         .iter()
         .copied()
-        .partition(|name| *name == "fx.context.v1");
-    assert_eq!(fx, ["fx.context.v1"]);
+        .partition(|name| name.starts_with("fx."));
+    assert_eq!(fx, ["fx.context.v1", "fx.publication.v1"]);
     assert_eq!(json!(legacy), register["data"]["features"]);
 }
 
@@ -411,6 +411,7 @@ fn registerfunction_messages_build_the_fixtures() {
         private: false,
         observable: true,
         effects: None,
+        bound: None,
     };
     assert_eq!(
         serde_json::to_value(plain.to_message()).unwrap(),

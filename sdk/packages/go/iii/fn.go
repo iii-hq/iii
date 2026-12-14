@@ -2,6 +2,7 @@ package iii
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -17,7 +18,8 @@ import (
 // This file defines functions at package level with Fn: the definitions of the process,
 // the id that Fn infers, and the name of the worker that it reads from iii.worker.yaml.
 
-// FnDef is a function defined with [Fn]. Every [Client] of the process registers it.
+// FnDef is a function defined with [Fn] or [FnWithBound]. Every [Client] of the
+// process registers it.
 type FnDef struct {
 	// ID is the function's id: [RegisterFunctionOptions].FunctionID, else the id that
 	// Fn inferred.
@@ -27,6 +29,7 @@ type FnDef struct {
 	id string
 	// cfg has the inferred schemas; each client builds its message from it.
 	cfg     RegisterFunctionOptions
+	bound   json.RawMessage
 	handler Handler
 }
 
@@ -58,7 +61,23 @@ type FnDef struct {
 // type has no JSON Schema, and when the id is defined already or a live client
 // registered it already.
 func Fn[Req any, Resp any](handler TypedHandler[Req, Resp], opts ...RegisterFunctionOptions) *FnDef {
-	def, err := newFnDef(handler, opts)
+	return defineFn(handler, nil, opts)
+}
+
+// FnWithBound defines a function like [Fn] and snapshots a [NamedFnBound] or
+// [InlineFnBound] for its routed call tree. It panics if the bound is nil or
+// invalid. The function is withheld until the current engine connection
+// advertises function policy support, and it never runs through local dispatch.
+func FnWithBound[Req any, Resp any](handler TypedHandler[Req, Resp], bound FnBound, opts ...RegisterFunctionOptions) *FnDef {
+	wire, err := snapshotFnBound(bound)
+	if err != nil {
+		panic(fmt.Errorf("iii: FnWithBound: invalid bound: %w", err))
+	}
+	return defineFn(handler, wire, opts)
+}
+
+func defineFn[Req any, Resp any](handler TypedHandler[Req, Resp], bound json.RawMessage, opts []RegisterFunctionOptions) *FnDef {
+	def, err := newFnDef(handler, bound, opts)
 	if err != nil {
 		panic(err)
 	}
@@ -69,7 +88,7 @@ func Fn[Req any, Resp any](handler TypedHandler[Req, Resp], opts ...RegisterFunc
 }
 
 // newFnDef checks a definition and makes it, without adding it to the process.
-func newFnDef[Req any, Resp any](handler TypedHandler[Req, Resp], opts []RegisterFunctionOptions) (*FnDef, error) {
+func newFnDef[Req any, Resp any](handler TypedHandler[Req, Resp], bound json.RawMessage, opts []RegisterFunctionOptions) (*FnDef, error) {
 	if handler == nil {
 		return nil, errors.New("iii: Fn: handler is nil")
 	}
@@ -112,10 +131,11 @@ func newFnDef[Req any, Resp any](handler TypedHandler[Req, Resp], opts []Registe
 	if err != nil {
 		return nil, err
 	}
+	msg.Bound = bound
 	if _, err := prepareJSON(msg); err != nil {
 		return nil, fmt.Errorf("iii: Fn(%q): %w", id, err)
 	}
-	return &FnDef{ID: id, id: id, cfg: cfg, handler: raw}, nil
+	return &FnDef{ID: id, id: id, cfg: cfg, bound: bound, handler: raw}, nil
 }
 
 // fnDefs are the definitions of the process, in order. mu also orders a client that
@@ -155,6 +175,7 @@ func (d *FnDef) define() error {
 func (d *FnDef) registerOn(c *Client) {
 	msg, err := registerFunctionMessage("Fn", d.id, d.cfg)
 	if err == nil {
+		msg.Bound = d.bound
 		_, err = c.storeFunction("Fn", d.id, msg, d.handler, d.cfg)
 	}
 	if err != nil {

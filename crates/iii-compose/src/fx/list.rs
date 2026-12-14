@@ -498,6 +498,26 @@ pub fn interface_of(
         let mut entry = fx_obj! { "id" => function_id.as_str() };
         if plan.private.contains(function_id) || detail.get("private").is_some_and(Json::truthy) {
             entry.insert("private".into(), true.into()); // only its own worker calls it
+        } else if let Some(bound) = detail.get("bound") {
+            // The driver has already verified the connection against the
+            // recording. Check that the detail still describes this plan entry.
+            if detail.get("function_id").and_then(Json::as_str) == Some(function_id.as_str())
+                && detail.get("worker_name").and_then(Json::as_str) == Some(plan.name.as_str())
+                && detail
+                    .get("namespace")
+                    .and_then(Json::as_str)
+                    .is_some_and(|ns| !ns.trim().is_empty())
+                && detail
+                    .get("bound_owner_id")
+                    .and_then(Json::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+                && matches!(detail.get("private"), None | Some(Json::Bool(false)))
+                && serde_json::to_value(bound)
+                    .ok()
+                    .is_some_and(|value| super::tiers::bound::Bound::parse(&value).is_ok())
+            {
+                entry.insert("bound".into(), bound.clone());
+            }
         }
         entry.insert(
             "description".into(),
@@ -1177,6 +1197,42 @@ mod tests {
             .cloned()
             .collect();
         text(&items)
+    }
+
+    #[test]
+    fn interface_keeps_optional_public_bounds_and_private_effects() {
+        let (plan, list, mut catalog) = plan_and_list();
+        let named = obj(
+            r#"{"function_id":"a::f","namespace":"default","worker_name":"a","bound_owner_id":"connection-a","bound":"read-only"}"#,
+        );
+        let inline = obj(
+            r#"{"function_id":"a::h","namespace":"default","worker_name":"a","bound_owner_id":"connection-a","bound":{"grade":"declared","effects":{"read":"all"},"unknown":["a::f"]}}"#,
+        );
+        let hosted = BTreeSet::from(["engine::x".to_string()]);
+        let entry = |interface: &Obj, id| {
+            entries_of(interface)
+                .find(|e| e.get("id").and_then(Json::as_str) == Some(id))
+                .unwrap()
+                .clone()
+        };
+        let (legacy, _) = interface_of(&plan, &list, &catalog, &[], &hosted, &IndexMap::new());
+        assert!(!entry(&legacy, "a::f").contains_key("bound"));
+        catalog.insert("a::f".into(), Json::Object(named.clone()));
+        catalog.insert("a::h".into(), Json::Object(inline.clone()));
+        let (public, _) = interface_of(&plan, &list, &catalog, &[], &hosted, &IndexMap::new());
+        assert_eq!(entry(&public, "a::f").get("bound"), named.get("bound"));
+        assert_eq!(entry(&public, "a::h").get("bound"), inline.get("bound"));
+        let mut private = named;
+        private.insert("private".into(), true.into());
+        catalog.insert("a::f".into(), Json::Object(private));
+        let (new, _) = interface_of(&plan, &list, &catalog, &[], &hosted, &IndexMap::new());
+        let private = entry(&new, "a::f");
+        assert_eq!(private.get("private"), Some(&Json::Bool(true)));
+        assert!(!private.contains_key("bound"));
+        assert_eq!(
+            private.get("effects"),
+            entry(&public, "a::f").get("effects")
+        );
     }
 
     #[test]

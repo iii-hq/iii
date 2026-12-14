@@ -19,7 +19,8 @@ use iii_compose::fx::error::FxError;
 use iii_compose::fx::json::{Json, Obj};
 use iii_compose::fx::list::Checked;
 use iii_compose::fx::report::Progress;
-use iii_compose::fx::run::{FileChange, Observed, Replay, check};
+use iii_compose::fx::run::{FileChange, Observed, Replay, RunError, check};
+use iii_compose::fx::stack::Registered;
 use iii_compose::fx::{Bench, CheckRequest, Place, check_request};
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -236,6 +237,80 @@ async fn run<B: Bench>(bench: &B, request: &CheckRequest, place: &Place) -> Resu
     check_request(request, place, bench, &Progress::default())
         .await
         .map(|result| serde_json::to_value(result).expect("JSON"))
+}
+
+#[tokio::test]
+async fn replay_requires_the_exact_bound_publication_not_just_catalog_names() {
+    let fixture = Fixture::new("state");
+    let mut observed: Observed = fixture.json("observed.json");
+    let id = "state::get";
+    let mut detail = observed.catalog[id].as_obj().unwrap().clone();
+    let namespace = detail["namespace"].as_str().unwrap().to_owned();
+    let worker = observed.worker.clone();
+    assert_eq!(detail["function_id"].as_str(), Some(id));
+    assert_eq!(detail["worker_name"].as_str(), Some(worker.as_str()));
+    detail.insert("bound".into(), "read-only".into());
+    detail.insert("bound_owner_id".into(), "current".into());
+    observed.catalog.insert(id.into(), Json::Object(detail));
+    observed.registered.insert(id.into(), worker.clone());
+
+    let registration =
+        |function_id: &str, namespace: &str, worker: &str, owner_id: &str| Registered {
+            function_id: function_id.into(),
+            namespace: namespace.into(),
+            worker: worker.into(),
+            owner_id: Some(owner_id.into()),
+        };
+    let exact = registration(id, &namespace, &worker, "current");
+    let prior = registration(id, &namespace, &worker, "prior");
+    let ambiguous = "no unambiguous recorded namespace and owner";
+    for (publications, reason) in [
+        (vec![], ambiguous),
+        (
+            vec![prior.clone()],
+            "cannot prove that the bound belongs to the recorded connection",
+        ),
+        (
+            vec![registration("state::set", &namespace, &worker, "current")],
+            ambiguous,
+        ),
+        (
+            vec![registration(id, "other-namespace", &worker, "current")],
+            "catalog identity does not match the recorded publication",
+        ),
+        (
+            vec![registration(id, &namespace, "other-worker", "current")],
+            ambiguous,
+        ),
+        (
+            vec![
+                exact.clone(),
+                registration(id, "other-namespace", &worker, "current"),
+            ],
+            ambiguous,
+        ),
+    ] {
+        observed.publications = publications;
+        let plan = fixture.plan(&observed);
+        let error = check(&plan, &mut Replay::new(observed.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RunError::Replay(message) if message == format!("catalog for `{id}`: {reason}"))
+        );
+    }
+    observed.publications = vec![prior, exact];
+    let plan = fixture.plan(&observed);
+    let checked = check(&plan, &mut Replay::new(observed)).await.unwrap();
+    let interface = serde_json::to_value(checked.interface).unwrap();
+    let entry = interface["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap();
+    assert_eq!(entry["bound"], "read-only");
+    assert!(entry.get("bound_owner_id").is_none());
 }
 
 #[tokio::test]

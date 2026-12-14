@@ -48,6 +48,8 @@ class RemoteFunctionData(BaseModel):
     call_sync: Callable[[Any, Any], Any] | None = None
     #: Holds back ``registerfunction`` until the engine advertised ``observe.v2``.
     needs_v2: bool = False
+    #: Holds policy-bearing registrations until this socket's acknowledgment.
+    needs_fx_function_policy: bool = False
 
 
 class Invocation(Generic[TOutput]):

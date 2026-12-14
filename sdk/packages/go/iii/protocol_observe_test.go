@@ -295,7 +295,7 @@ func TestObserveFixturesBuiltBySDK(t *testing.T) {
 		}
 		_ = json.Unmarshal(data, &got)
 		// This older fixture predates FX negotiation.
-		if !slices.Equal(got.Features, append(fixture.Data.Features, featureFXContext)) {
+		if !slices.Equal(got.Features, append(fixture.Data.Features, featureFXContext, featureFXFunctionPolicy, featureFXPublication)) {
 			t.Errorf("features %v, want %v", got.Features, fixture.Data.Features)
 		}
 	})

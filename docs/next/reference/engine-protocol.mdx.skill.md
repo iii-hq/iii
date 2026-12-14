@@ -1530,13 +1530,53 @@ actually produced the event, not a later owner of the same source function. The 
 no effects to the source function's graph. Worker middleware and legacy executors that cannot
 preserve a restricted delivery are refused; unrestricted calls remain compatible.
 
+### Function bounds and payload references
+
+A WebSocket worker may include `bound` on `registerfunction`. A name resolves to a built-in or a
+named tier already assigned to that connection. An inline bound requires `grade` and `effects`,
+and may include `unknown`. For example:
+
+```json
+{"type":"registerfunction","id":"support::read","bound":{"grade":"declared","effects":{"read":"all","connects":"all"}}}
+```
+
+Omit `bound` for an unbounded function. `null`, invalid blocks, and unresolved tier names refuse
+the registration. Resolving a name does not assign a worker tier. A bound starts a restricted
+call tree when none exists, or intersects the existing scopes. The bound remains in the tree
+when a downstream handler runs. Hosted functions retain their existing behavior.
+
+A `PayloadFunctionRef` encodes as a plain function ID string. A receiving function declares the
+reference in its request schema with `{"type":"string","x-iii-function-ref":true}`. The engine
+resolves the actual value in the target namespace and joins the referenced function's entry
+effects before a restricted delivery. Mentioning a function neither grants permission to invoke
+it nor adds its own bound to the tree. A required missing reference or a supplied value that
+cannot be resolved is not permission. An absent optional field contributes nothing. Unmarked
+strings are unaffected. Unambiguous property paths and acyclic local schema definitions are
+supported; marked arrays, ambiguous unions, and external indirection are refused on registration.
+
+The four server SDKs wait for `fx.function-policy.v1` on the current connection before publishing a
+definition with a bound or a marked schema. They also negotiate `fx.publication.v1`: each wire
+registration attempt gets a fresh `publication_id` (a UUID), even when the function name stays the
+same. The engine echoes that ID in the registration outcome alongside the effective function name
+and namespace. This lets the SDK recognize its registration even when the session adds a prefix.
+
+For a delivery whose FX decision depends on the selected registration, `invokefunction` carries that
+registration's `publication_id`. The SDK checks it before running a hook or handler. If A was
+selected and the worker has since replaced A with B, the SDK returns `FX_DENIED` without running B.
+A fresh call is checked against B normally. Callers do not select the publication, and the UUID does
+not grant permission. A restricted call also requires `fx.context.v1` to preserve the limit on
+subsequent hops. A target that cannot provide the required guarantee does not receive that call.
+Ordinary legacy calls keep their wire shape; the Browser does not advertise these FX capabilities.
+`engine::functions::info` can report `bound` and `bound_owner_id` for an exact public publication;
+neither field is emitted for a private function.
+
 ### Inspect calls without running them
 
 `engine::fx::check` takes `{ "calls": [{ "function_id": "orders::get" }] }`. Each request entry
 can specify an exact `namespace`; otherwise it uses `default`, just like an ordinary routed call.
 Omit `calls` or pass `[]` to see only the current scopes. Each request accepts up to 256 calls;
-split larger lists into smaller batches. An optional `payload` is reserved for future checks and
-is currently ignored.
+split larger lists into smaller batches. Pass the actual `payload` to check marked function
+references. A preview cannot allow an unresolved required reference, even without a worker tier.
 
 The result contains `scopes` and ordered `decisions`. Each scope has `origin` and the full `tiers`.
 Each decision has `function_id`, `namespace`, `allowed`, and, when not allowed, an `error`. The
@@ -1564,7 +1604,10 @@ used to evaluate the effects.
 An offline decision is `allowed`, `denied` (with structured `FX_DENIED` details and no live
 `graph_version`), or `unknown` (with a reason). Missing, ambiguous, malformed, or stale evidence
 does not become an allow. A recorded `unknown` grade is evaluated normally if evidence is present.
-An offline allow does not establish live route availability, permissions, or upstream scopes.
+The inspector applies recorded source and immediate target bounds. Where a decision needs the
+actual payload, a private or unresolved bound, or a deeper hop's exact context, it reports
+`unknown` unless it can already prove a static refusal. An offline allow does not establish live
+route availability, permissions, or upstream scopes.
 Neither inspector replaces [`fx::check`](./fx-check), which runs a worker's cases and produces
 its `interface.json`.
 

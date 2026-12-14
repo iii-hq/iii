@@ -33,6 +33,7 @@ class MockWebSocket extends EventEmitter {
   simulateOpen(): void {
     this.readyState = MockWebSocket.OPEN
     this.emit('open')
+    this.emit('message', JSON.stringify({ type: 'workerregistered', worker_id: 'w-1' }))
   }
   registration(id: string): Record<string, unknown> | undefined {
     return this.sent

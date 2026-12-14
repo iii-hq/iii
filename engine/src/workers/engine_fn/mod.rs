@@ -16,7 +16,7 @@ use crate::{
         Engine, EngineTrait, FX_CHECK, FxCheckInput, FxCheckOutput, Handler,
         RegisterFunctionRequest, SessionHandler,
     },
-    function::FunctionResult,
+    function::{Function, FunctionResult},
     observer::FunctionOptions,
     protocol::{ErrorBody, StreamChannelRef, WorkerMetrics},
     worker_connections::{RuntimeWorkerInfo, WorkerConnection, WorkerConnectionTelemetryMeta},
@@ -282,6 +282,13 @@ pub struct FunctionDetail {
     /// `engine::workers::info`). Absent when `effects` is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grade: Option<crate::fx::Grade>,
+    /// Original validated tier name or inline bound of this public registration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound: Option<Value>,
+    /// Connection UUID that published `bound`. Compare it with `engine::workers::info`
+    /// `worker.id`; a worker name alone does not identify a publication's owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_owner_id: Option<String>,
     #[serde(flatten)]
     pub observe: FunctionObserveInfo,
 }
@@ -845,63 +852,121 @@ impl EngineFunctionsWorker {
 
     // ── Detail builders ─────────────────────────────────────────────────
 
-    /// The per-id RBAC visibility check `functions_info` applies for
-    /// session-scoped callers (single and batch paths share it).
-    ///
-    /// `namespace` must be the one the id actually resolves to. The re-fetch
-    /// here is not decorative: `is_function_allowed` reads the function's
-    /// `metadata`, and `expose_functions` is an allow-list — a `Metadata`
-    /// filter evaluated against `None` matches nothing, so re-fetching from the
-    /// wrong namespace silently DENIES a function the session is entitled to.
     fn session_allows_function(
         &self,
-        session: &Arc<Session>,
+        session: &Session,
         namespace: &str,
         function_id: &str,
     ) -> bool {
         self.engine
             .functions
             .with_function(namespace, function_id, |function| {
-                crate::workers::worker::rbac_config::is_function_allowed_ref(
-                    function_id,
-                    namespace,
-                    session.config.rbac.as_ref(),
-                    &session.namespaces,
-                    &session.allowed_functions,
-                    &session.forbidden_functions,
-                    function,
-                )
+                Self::session_allows_function_data(session, namespace, function_id, function)
             })
     }
 
-    async fn build_function_detail(
-        &self,
+    fn session_allows_function_data(
+        session: &Session,
         namespace: &str,
         function_id: &str,
-    ) -> Option<FunctionDetail> {
-        let index = self.function_owner_index().await;
-        self.build_function_detail_indexed(&index, namespace, function_id)
+        function: Option<&Function>,
+    ) -> bool {
+        crate::workers::worker::rbac_config::is_function_allowed_ref(
+            function_id,
+            namespace,
+            session.config.rbac.as_ref(),
+            &session.namespaces,
+            &session.allowed_functions,
+            &session.forbidden_functions,
+            function,
+        )
     }
 
-    /// Like [`Self::build_function_detail`] but with the owner index built
-    /// once by the caller — a `function_ids` batch would otherwise rebuild
-    /// the O(workers × functions) index per id.
+    fn function_info_target(
+        &self,
+        explicit_ns: Option<&str>,
+        function_id: &str,
+        session: Option<&Session>,
+    ) -> Result<String, ErrorBody> {
+        let namespace = self
+            .info_namespace(explicit_ns, function_id)
+            .ok_or_else(|| self.function_not_found(function_id))?;
+        if let Some(session) = session {
+            // Reject hidden functions without waiting on unrelated worker locks.
+            // A successful precheck never authorizes a later publication.
+            self.engine
+                .functions
+                .with_function(&namespace, function_id, |function| {
+                    function.map(|function| {
+                        Self::check_function_info_visibility(
+                            Some(session),
+                            &namespace,
+                            function_id,
+                            function,
+                        )
+                    })
+                })
+                .ok_or_else(|| self.function_not_found(function_id))??;
+        }
+        Ok(namespace)
+    }
+
+    fn check_function_info_visibility(
+        session: Option<&Session>,
+        namespace: &str,
+        function_id: &str,
+        function: &Function,
+    ) -> Result<(), ErrorBody> {
+        if let Some(session) = session
+            && !Self::session_allows_function_data(session, namespace, function_id, Some(function))
+        {
+            return Err(ErrorBody::new(
+                "FORBIDDEN",
+                format!("Function '{function_id}' is not visible to this session."),
+            ));
+        }
+        Ok(())
+    }
+
     fn build_function_detail_indexed(
         &self,
         index: &HashMap<(String, String), String>,
         namespace: &str,
         function_id: &str,
-    ) -> Option<FunctionDetail> {
-        let function = self.engine.functions.get(namespace, function_id)?;
-        let worker_name = Self::worker_name_for_function_id(index, namespace, function_id);
+        session: Option<&Session>,
+    ) -> Result<Option<FunctionDetail>, ErrorBody> {
+        let Some(function) = self.engine.functions.get(namespace, function_id) else {
+            return Ok(None);
+        };
+        // Match metadata-based grants against the same Function used for the
+        // detail, after the async owner index has been built.
+        Self::check_function_info_visibility(session, namespace, function_id, &function)?;
+        let publication =
+            self.engine
+                .published_public_bound(namespace, function_id, &function.handler);
+        let owner = publication.as_ref().map(|(owner, _)| owner);
+        let worker_name = match owner {
+            Some(owner) => self
+                .engine
+                .worker_registry
+                .get_worker_name(owner)
+                .unwrap_or_else(|| Self::first_segment(function_id)),
+            None => Self::worker_name_for_function_id(index, namespace, function_id),
+        };
         let effects = function.effects.as_deref().cloned();
         let grade = effects.as_ref().map(|effects| {
-            effects
-                .grade
-                .under(self.fx_ceiling_of_function(namespace, function_id))
+            let ceiling = match owner {
+                Some(owner) => self.engine.worker_registry.fx_ceiling(owner),
+                None => self.fx_ceiling_of_function(namespace, function_id),
+            };
+            effects.grade.under(ceiling)
         });
+        let (bound_owner_id, bound) = match publication {
+            Some((owner, bound)) => (Some(owner.to_string()), Some(bound)),
+            None => (None, None),
+        };
 
-        Some(FunctionDetail {
+        Ok(Some(FunctionDetail {
             function_id: function_id.to_string(),
             namespace: namespace.to_string(),
             worker_name,
@@ -911,8 +976,10 @@ impl EngineFunctionsWorker {
             metadata: function.metadata,
             effects,
             grade,
+            bound,
+            bound_owner_id,
             observe: self.observe_info(namespace, function_id),
-        })
+        }))
     }
 
     /// The ceiling of the worker that hosts `(namespace, function_id)`, read
@@ -1424,30 +1491,26 @@ impl EngineFunctionsWorker {
             }
             // Single id: keep the historical flat shape and error codes.
             (Some(function_id), None) => {
-                // Resolve once, then use the same namespace for the RBAC check
-                // and the detail — otherwise the two could disagree about which
-                // function they are talking about.
-                let Some(namespace) = self.info_namespace(explicit_ns.as_deref(), &function_id)
-                else {
-                    return FunctionResult::Failure(self.function_not_found(&function_id));
+                let namespace = match self.function_info_target(
+                    explicit_ns.as_deref(),
+                    &function_id,
+                    session.as_deref(),
+                ) {
+                    Ok(namespace) => namespace,
+                    Err(error) => return FunctionResult::Failure(error),
                 };
-                if let Some(session) = &session
-                    && !self.session_allows_function(session, &namespace, &function_id)
-                {
-                    return FunctionResult::Failure(ErrorBody {
-                        code: "FORBIDDEN".into(),
-                        message: format!(
-                            "Function '{function_id}' is not visible to this session."
-                        ),
-                        stacktrace: None,
-                        details: None,
-                    });
-                }
-                return match self.build_function_detail(&namespace, &function_id).await {
-                    Some(detail) => {
+                let index = self.function_owner_index().await;
+                return match self.build_function_detail_indexed(
+                    &index,
+                    &namespace,
+                    &function_id,
+                    session.as_deref(),
+                ) {
+                    Ok(Some(detail)) => {
                         FunctionResult::Success(FunctionInfoOutput::Single(Box::new(detail)))
                     }
-                    None => FunctionResult::Failure(self.function_not_found(&function_id)),
+                    Ok(None) => FunctionResult::Failure(self.function_not_found(&function_id)),
+                    Err(error) => FunctionResult::Failure(error),
                 };
             }
             (None, Some(function_ids)) => function_ids,
@@ -1478,32 +1541,42 @@ impl EngineFunctionsWorker {
             });
         }
 
-        let index = self.function_owner_index().await;
-        let functions = ids
+        let targets: Vec<_> = ids
             .into_iter()
             .map(|function_id| {
-                // Unresolvable (absent, or ambiguous across several non-default
-                // namespaces) is reported per-id, exactly like the single path.
-                let Some(namespace) = self.info_namespace(explicit_ns.as_deref(), &function_id)
-                else {
-                    return FunctionInfoEntry::Unavailable {
+                let target = self.function_info_target(
+                    explicit_ns.as_deref(),
+                    &function_id,
+                    session.as_deref(),
+                );
+                (function_id, target)
+            })
+            .collect();
+        let index = if targets.iter().any(|(_, target)| target.is_ok()) {
+            self.function_owner_index().await
+        } else {
+            HashMap::new()
+        };
+        let functions = targets
+            .into_iter()
+            .map(|(function_id, target)| {
+                let detail = target.and_then(|namespace| {
+                    self.build_function_detail_indexed(
+                        &index,
+                        &namespace,
+                        &function_id,
+                        session.as_deref(),
+                    )
+                });
+                match detail {
+                    Ok(Some(detail)) => FunctionInfoEntry::Detail(Box::new(detail)),
+                    Ok(None) => FunctionInfoEntry::Unavailable {
                         function_id,
                         error: "not_found".into(),
-                    };
-                };
-                if let Some(session) = &session
-                    && !self.session_allows_function(session, &namespace, &function_id)
-                {
-                    return FunctionInfoEntry::Unavailable {
+                    },
+                    Err(error) => FunctionInfoEntry::Unavailable {
                         function_id,
-                        error: "forbidden".into(),
-                    };
-                }
-                match self.build_function_detail_indexed(&index, &namespace, &function_id) {
-                    Some(detail) => FunctionInfoEntry::Detail(Box::new(detail)),
-                    None => FunctionInfoEntry::Unavailable {
-                        function_id,
-                        error: "not_found".into(),
+                        error: error.code.to_ascii_lowercase(),
                     },
                 }
             })
@@ -2373,6 +2446,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &crate::protocol::Message::RegisterFunction {
+                    publication_id: None,
                     id: "orders::create".to_string(),
                     description: None,
                     request_format: None,
@@ -2383,6 +2457,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -2421,6 +2496,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &crate::protocol::Message::RegisterFunction {
+                    publication_id: None,
                     id: "orders::create".to_string(),
                     description: None,
                     request_format: None,
@@ -2431,6 +2507,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -2489,6 +2566,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &crate::protocol::Message::RegisterFunction {
+                    publication_id: None,
                     id: "legacy::ping".to_string(),
                     description: None,
                     request_format: None,
@@ -2499,6 +2577,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
                     effects: None,
                 },
             )
@@ -3179,6 +3258,7 @@ mod tests {
         });
         let register =
             |id: &str, effects: Option<Value>| crate::protocol::Message::RegisterFunction {
+                publication_id: None,
                 id: id.to_string(),
                 description: None,
                 request_format: Some(serde_json::json!({ "type": "object" })),
@@ -3189,6 +3269,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
                 effects,
             };
         let info = |id: &str| {
@@ -3247,6 +3328,7 @@ mod tests {
 
     fn register_with_grade(id: &str, grade: Option<&str>) -> crate::protocol::Message {
         crate::protocol::Message::RegisterFunction {
+            publication_id: None,
             id: id.to_string(),
             description: None,
             request_format: None,
@@ -3257,6 +3339,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: grade.map(|grade| serde_json::json!({ "list": [], "grade": grade })),
         }
     }
@@ -3273,6 +3356,230 @@ mod tests {
             }
             _ => panic!("expected one detail of {id}"),
         }
+    }
+
+    fn register_catalog_bound(
+        id: &str,
+        bound: Option<Value>,
+        private: bool,
+        visible: bool,
+    ) -> crate::protocol::Message {
+        let mut frame = serde_json::json!({
+            "type": "registerfunction", "id": id, "private": private,
+            "metadata": {"visible": visible}
+        });
+        if let Some(bound) = bound {
+            frame["bound"] = bound;
+        }
+        serde_json::from_value(frame).unwrap()
+    }
+
+    #[tokio::test]
+    async fn functions_info_preserves_named_and_inline_bounds_with_their_owner() {
+        use serde_json::json;
+
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut worker = WorkerConnection::new(tx);
+        worker.name = Some("actual-owner".into());
+        engine.worker_registry.register_worker(worker.clone());
+        let declarations = [
+            ("catalog::named", json!("read-only")),
+            (
+                "catalog::inline",
+                json!({"grade": "confirmed", "effects": {}, "unknown": ["catalog::other"]}),
+            ),
+        ];
+        for (id, bound) in &declarations {
+            let frame = register_catalog_bound(id, Some(bound.clone()), false, true);
+            engine.router_msg(&worker, &frame).await.unwrap();
+            let detail = function_detail(&module, id).await;
+            assert_eq!(detail["bound"], *bound);
+            assert_eq!(detail["bound_owner_id"], worker.id.to_string());
+            assert_eq!(detail["worker_name"], "actual-owner");
+        }
+
+        let result = module
+            .functions_info(
+                FunctionInfoInput {
+                    function_id: None,
+                    function_ids: Some(declarations.iter().map(|(id, _)| id.to_string()).collect()),
+                    namespace: None,
+                },
+                None,
+            )
+            .await;
+        let FunctionResult::Success(FunctionInfoOutput::Batch(batch)) = result else {
+            panic!("expected catalog batch");
+        };
+        let batch = serde_json::to_value(batch).unwrap();
+        for ((id, bound), detail) in declarations
+            .iter()
+            .zip(batch["functions"].as_array().unwrap())
+        {
+            assert_eq!(detail["function_id"], *id);
+            assert_eq!(detail["bound"], *bound);
+            assert_eq!(detail["bound_owner_id"], worker.id.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn functions_info_uses_the_privacy_of_the_bound_publication() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = WorkerConnection::new(tx);
+        let id = "catalog::private";
+        let frame = register_catalog_bound(id, Some(serde_json::json!("read-only")), true, true);
+        engine.router_msg(&worker, &frame).await.unwrap();
+        let detail = function_detail(&module, id).await;
+        assert_eq!(detail["private"], true);
+        assert!(detail.get("bound").is_none());
+        assert!(detail.get("bound_owner_id").is_none());
+
+        // Observer options are keyed by id, and can already be set for a
+        // replacement before it publishes. They cannot make this bound public.
+        engine.observers.set_options(
+            crate::protocol::DEFAULT_NAMESPACE,
+            id,
+            FunctionOptions::default(),
+        );
+        let detail = function_detail(&module, id).await;
+        assert!(detail.get("bound").is_none());
+        assert!(detail.get("bound_owner_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn functions_info_drops_bounds_after_replacement_or_owner_mismatch() {
+        use crate::protocol::DEFAULT_NAMESPACE;
+        use serde_json::json;
+
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = WorkerConnection::new(tx);
+        let id = "catalog::replaced";
+        let frame = register_catalog_bound(id, Some(json!("read-only")), false, true);
+        engine.router_msg(&worker, &frame).await.unwrap();
+        let first = engine.functions.get(DEFAULT_NAMESPACE, id).unwrap();
+        assert_eq!(function_detail(&module, id).await["bound"], "read-only");
+
+        let frame = register_catalog_bound(id, Some(json!("enforced")), false, false);
+        engine.router_msg(&worker, &frame).await.unwrap();
+        assert!(
+            engine
+                .published_public_bound(DEFAULT_NAMESPACE, id, &first.handler)
+                .is_none()
+        );
+        let detail = function_detail(&module, id).await;
+        assert_eq!(detail["bound"], "enforced");
+        assert_eq!(detail["metadata"], json!({"visible": false}));
+
+        // Model a new connection having claimed the key but not yet installed
+        // its handler. The lease no longer proves the old publication's owner.
+        let key = (DEFAULT_NAMESPACE.to_owned(), id.to_owned());
+        let old = {
+            let mut lease = engine.function_owners.get_mut(&key).unwrap();
+            let old = *lease;
+            lease.0 = uuid::Uuid::new_v4();
+            old
+        };
+        let detail = function_detail(&module, id).await;
+        assert!(detail.get("bound").is_none());
+        assert!(detail.get("bound_owner_id").is_none());
+        engine.function_owners.insert(key, old);
+
+        let frame = register_catalog_bound(id, None, false, true);
+        engine.router_msg(&worker, &frame).await.unwrap();
+        let detail = function_detail(&module, id).await;
+        assert_eq!(detail["metadata"], json!({"visible": true}));
+        assert!(detail.get("bound").is_none());
+        assert!(detail.get("bound_owner_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn functions_info_checks_rbac_on_the_replacement_after_the_owner_index_await() {
+        use crate::workers::worker::{WorkerManagerConfig, rbac_session::handle_session};
+        use serde_json::json;
+
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = WorkerConnection::new(tx);
+        let (index_tx, _index_rx) = tokio::sync::mpsc::channel(8);
+        let mut index_worker = WorkerConnection::new(index_tx);
+        index_worker.name = Some("block-owner-index".into());
+        engine.worker_registry.register_worker(index_worker.clone());
+        let config = WorkerManagerConfig {
+            rbac: Some(
+                serde_json::from_value(json!({
+                    "expose_functions": [{"metadata": {"visible": true}}]
+                }))
+                .unwrap(),
+            ),
+            ..WorkerManagerConfig::default()
+        };
+        let session = Arc::new(
+            handle_session(
+                "127.0.0.1:0".parse().unwrap(),
+                engine.clone(),
+                Arc::new(config),
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let id = "catalog::scoped";
+        let frame = register_catalog_bound(id, Some(json!("read-only")), false, true);
+        engine.router_msg(&worker, &frame).await.unwrap();
+        let input = FunctionInfoInput {
+            function_id: Some(id.into()),
+            function_ids: None,
+            namespace: None,
+        };
+        assert!(
+            matches!(module.functions_info(input.clone(), Some(session.clone())).await,
+            FunctionResult::Success(FunctionInfoOutput::Single(detail)) if detail.bound == Some(json!("read-only")))
+        );
+
+        let batch_input = FunctionInfoInput {
+            function_id: None,
+            function_ids: Some(vec![id.into()]),
+            namespace: None,
+        };
+        let held = index_worker.function_ids.write().await;
+        let mut lookup =
+            std::pin::pin!(module.functions_info(input.clone(), Some(session.clone())));
+        let mut batch_lookup =
+            std::pin::pin!(module.functions_info(batch_input.clone(), Some(session.clone())));
+        assert!(futures::poll!(lookup.as_mut()).is_pending());
+        assert!(futures::poll!(batch_lookup.as_mut()).is_pending());
+        let replacement = register_catalog_bound(id, Some(json!("enforced")), false, false);
+        engine.router_msg(&worker, &replacement).await.unwrap();
+
+        // The same lock is still held: requests starting after the hidden
+        // replacement must finish without reaching the owner index.
+        let mut forbidden = std::pin::pin!(module.functions_info(input, Some(session.clone())));
+        assert!(matches!(
+            futures::poll!(forbidden.as_mut()),
+            std::task::Poll::Ready(FunctionResult::Failure(error)) if error.code == "FORBIDDEN"
+        ));
+        let mut forbidden_batch =
+            std::pin::pin!(module.functions_info(batch_input, Some(session.clone())));
+        let std::task::Poll::Ready(FunctionResult::Success(FunctionInfoOutput::Batch(batch))) =
+            futures::poll!(forbidden_batch.as_mut())
+        else {
+            panic!("expected the forbidden batch to finish without the owner index");
+        };
+        let expected = json!({"functions": [{"function_id": id, "error": "forbidden"}]});
+        assert_eq!(serde_json::to_value(batch).unwrap(), expected);
+
+        drop(held);
+        assert!(
+            matches!(lookup.await, FunctionResult::Failure(error) if error.code == "FORBIDDEN")
+        );
+        let FunctionResult::Success(FunctionInfoOutput::Batch(batch)) = batch_lookup.await else {
+            panic!("expected catalog batch");
+        };
+        assert_eq!(serde_json::to_value(batch).unwrap(), expected);
     }
 
     async fn worker_detail(module: &EngineFunctionsWorker, name: &str) -> Value {

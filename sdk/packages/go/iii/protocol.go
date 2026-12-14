@@ -179,6 +179,9 @@ type RegisterFunctionMessage struct {
 	// not an option of RegisterFunction. A malformed value registers the function as
 	// unknown.
 	Effects json.RawMessage `json:"effects,omitempty"`
+	// Bound is an optional named or inline function limit, sent only when the
+	// current engine connection supports function policy.
+	Bound json.RawMessage `json:"bound,omitempty"`
 }
 
 // UnregisterFunction removes a previously registered function.
@@ -725,15 +728,31 @@ type DecodedMessage struct {
 // UnmarshalMessage decodes a wire frame by peeking at "type" and then decoding into
 // the matching variant struct. It is the Go counterpart of serde's tag dispatch.
 func UnmarshalMessage(data []byte) (*DecodedMessage, error) {
+	out, _, err := decodeWireMessage(data)
+	return out, err
+}
+
+// Keep publication identity inside the transport codec, not in the public
+// invocation model. A present malformed field must not become ordinary traffic.
+func decodeWireMessage(data []byte) (*DecodedMessage, string, error) {
 	var envelope struct {
-		Type MessageType `json:"type"`
+		Type        MessageType     `json:"type"`
+		Publication json.RawMessage `json:"publication_id"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
-		return nil, fmt.Errorf("iii: decoding message envelope: %w", err)
+		return nil, "", fmt.Errorf("iii: decoding message envelope: %w", err)
 	}
+	var token string
+	if envelope.Publication != nil && (json.Unmarshal(envelope.Publication, &token) != nil || token == "") {
+		token = "invalid"
+	}
+	out, err := decodeVariant(data, envelope.Type)
+	return out, token, err
+}
 
-	out := &DecodedMessage{Type: envelope.Type}
-	switch envelope.Type {
+func decodeVariant(data []byte, typ MessageType) (*DecodedMessage, error) {
+	out := &DecodedMessage{Type: typ}
+	switch typ {
 	case MsgRegisterFunction:
 		out.RegisterFunction = &RegisterFunctionMessage{}
 		return out, decodeInto(data, out.RegisterFunction)
@@ -792,7 +811,7 @@ func UnmarshalMessage(data []byte) (*DecodedMessage, error) {
 		out.ObserverStateChanged = &ObserverStateChangedMessage{}
 		return out, decodeInto(data, out.ObserverStateChanged)
 	default:
-		return nil, fmt.Errorf("iii: unknown message type %q", envelope.Type)
+		return nil, fmt.Errorf("iii: unknown message type %q", typ)
 	}
 }
 

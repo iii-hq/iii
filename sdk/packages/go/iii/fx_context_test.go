@@ -4,10 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/google/uuid"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestFXContextFrames(t *testing.T) {
@@ -29,7 +30,7 @@ func TestFXContextFrames(t *testing.T) {
 		t.Fatal("unexpected fixture")
 	}
 	fe := newFakeEngine(t)
-	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, fixture.Feature)
+	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, fixture.Feature, featureFXPublication)
 	c := fe.client()
 	other := newFakeEngine(t).client()
 	type arrival struct {
@@ -63,6 +64,28 @@ func TestFXContextFrames(t *testing.T) {
 	}
 	registerLocal(t, c, "hop::one", hop("hop::two"))
 	registerLocal(t, c, "orders::get", hop("hop::one"))
+	// The same-worker hops are local-eligible. The mock routes scoped hops back to
+	// this client over the socket so they cannot skip engine policy enforcement.
+	fe.setOnFrame(func(raw map[string]json.RawMessage) {
+		if kind := messageType(raw); kind != string(MsgInvokeFunction) && kind != string(MsgInvocationResult) {
+			return
+		}
+		frame, _ := json.Marshal(raw)
+		dec, err := UnmarshalMessage(frame)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if m := dec.InvokeFunction; m != nil && (m.FunctionID == "hop::one" || m.FunctionID == "hop::two") {
+			if raw["publication_id"] != nil {
+				t.Error("caller selected a delivery stamp")
+			}
+			fe.sendPublication(m, fe.token(m.FunctionID, 1))
+		}
+		if m := dec.InvocationResult; m != nil && (m.FunctionID == "hop::one" || m.FunctionID == "hop::two") {
+			fe.send(m)
+		}
+	})
 	want := map[string]*string{}
 	var ids []uuid.UUID
 	for _, d := range fixture.Deliveries {
@@ -77,7 +100,14 @@ func TestFXContextFrames(t *testing.T) {
 		}
 		m.Data, _ = json.Marshal(d.Name)
 		want[string(m.Data)] = m.FXContext
-		ids = append(ids, fe.invoke(*m))
+		if m.FXContext != nil {
+			id := uuid.New()
+			m.InvocationID = &id
+			fe.sendPublication(m, fe.token(m.FunctionID, 1))
+			ids = append(ids, id)
+		} else {
+			ids = append(ids, fe.invoke(*m))
+		}
 	}
 	var saved context.Context
 	for range ids {
@@ -87,7 +117,7 @@ func TestFXContextFrames(t *testing.T) {
 				saved = a.ctx
 			}
 		case <-time.After(3 * time.Second):
-			t.Fatal("local hops did not overlap")
+			t.Fatal("same-worker hops did not overlap")
 		}
 	}
 	req := CallRequest{FunctionID: "remote::independent", Action: &CallAction{Type: "void"}}
@@ -105,6 +135,26 @@ func TestFXContextFrames(t *testing.T) {
 	independent := fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == req.FunctionID })
 	if independent[0].InvokeFunction.FXContext != nil {
 		t.Fatal("background inherited a reference")
+	}
+	for _, hopID := range []string{"hop::one", "hop::two"} {
+		seen := map[string]bool{}
+		for _, d := range fe.frames(MsgInvokeFunction) {
+			m := d.InvokeFunction
+			if m.FunctionID != hopID {
+				continue
+			}
+			label := string(m.Data)
+			ref := want[label]
+			if ref == nil || m.FXContext == nil || *ref != *m.FXContext || seen[label] {
+				t.Fatalf("%s: unexpected routed hop for %s", hopID, label)
+			}
+			seen[label] = true
+		}
+		for label, ref := range want {
+			if seen[label] != (ref != nil) {
+				t.Errorf("%s: routed hop for %s = %t, scoped = %t", hopID, label, seen[label], ref != nil)
+			}
+		}
 	}
 	for range ids {
 		gate <- struct{}{}

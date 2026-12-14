@@ -25,18 +25,21 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, overload
+from typing import TYPE_CHECKING, Any, TypeVar, get_origin, overload
 
 from pydantic import BaseModel
 
 from . import _wire_json
+from ._fx_env import BOUND_UNSET
 from ._interface import WORKER_FILE
 from .errors import InvocationError
 from .format_utils import python_type_to_format, resolve_hint
+from .iii_constants import FxFunctionBound
 from .iii_types import RegisterFunctionFormat, RegisterFunctionMessage
 from .invocation_context import add_client, clients
 from .observable import is_async_callable
 from .observe_wire import snapshot
+from .payload_function_ref import PayloadFunctionRef
 
 if TYPE_CHECKING:
     from .function_ref import FunctionRef
@@ -82,7 +85,7 @@ def _hints_owner(handler: Callable[..., Any]) -> Callable[..., Any]:
 def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
     """The handler, given the payload as the model of its first parameter.
 
-    The model is resolved at the first call, so a model defined after the
+    The input type is resolved at the first call, so a model defined after the
     handler counts. The wrapper has the signature of the handler (so the
     ``metadata`` argument stays as it is) and the hints of its function (for
     the schemas), also when its input has no annotation.
@@ -102,8 +105,8 @@ def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
         hint = first
     elif owner is handler:
         return handler  # nothing to convert, and its own hints are readable
-    #: The model once resolved (``None``: not a model); empty until then.
-    resolved: list[type[BaseModel] | None] = []
+    #: The conversion once resolved; empty until then.
+    resolved: list[Callable[[Any], Any] | None] = []
 
     def payload(data: Any) -> Any:
         if hint is None:
@@ -113,9 +116,17 @@ def _typed(handler: Callable[..., Any]) -> Callable[..., Any]:
                 annotation = resolve_hint(owner, hint.name, hint.annotation)
             except Exception:
                 return data  # not resolved yet: tried again on the next call
-            resolved.append(annotation if _is_model(annotation) else None)
-        model = resolved[0]
-        return data if model is None or isinstance(data, model) else model.model_validate(data)
+            if _is_model(annotation):
+                def validate_model(value: Any) -> Any:
+                    return value if isinstance(value, annotation) else annotation.model_validate(value)
+
+                resolved.append(validate_model)
+            elif (get_origin(annotation) or annotation) is PayloadFunctionRef:
+                resolved.append(PayloadFunctionRef)
+            else:
+                resolved.append(None)
+        convert = resolved[0]
+        return data if convert is None else convert(data)
 
     wrapper: Callable[..., Any]
     if is_async_callable(handler):
@@ -300,6 +311,7 @@ def _kept_options(function_id: str, options: dict[str, Any]) -> dict[str, Any]:
         request_format=options["request_format"],
         response_format=options["response_format"],
         args_format=resolved_args,
+        **({"bound": options["bound"]} if options["bound"] is not BOUND_UNSET else {}),
     )
     try:
         payload = _wire_json.dumps(message.model_dump(by_alias=True, exclude_none=True))
@@ -315,7 +327,12 @@ def _kept_options(function_id: str, options: dict[str, Any]) -> dict[str, Any]:
             message=f"@fn {function_id}: the registration is {size} bytes; the limit is {limit} bytes",
         )
     kept = copy.deepcopy({key: options[key] for key in ("metadata", "request_format", "response_format")})
-    return {**options, **kept, "args_format": resolved_args}
+    kept_options = {**options, **kept, "args_format": resolved_args}
+    if message.bound is None:
+        del kept_options["bound"]
+    else:
+        kept_options["bound"] = message.bound
+    return kept_options
 
 
 def _define(handler: H, function_id: str | None, options: dict[str, Any]) -> H:
@@ -357,6 +374,7 @@ def fn(
     private: bool = False,
     observable: bool = True,
     local_dispatch: bool = True,
+    bound: FxFunctionBound = BOUND_UNSET,
 ) -> H: ...
 @overload
 def fn(
@@ -372,6 +390,7 @@ def fn(
     private: bool = False,
     observable: bool = True,
     local_dispatch: bool = True,
+    bound: FxFunctionBound = BOUND_UNSET,
 ) -> Callable[[H], H]: ...
 def fn(
     handler: Callable[..., Any] | None = None,
@@ -386,6 +405,7 @@ def fn(
     private: bool = False,
     observable: bool = True,
     local_dispatch: bool = True,
+    bound: FxFunctionBound = BOUND_UNSET,
 ) -> Any:
     """Define a function of the worker: every client of the process registers it.
 
@@ -421,7 +441,8 @@ def fn(
         args_format: JSON Schema (or a Pydantic model) of the observers' ``args``.
         private: Only this worker may call the function.
         observable: ``False``: nobody may observe the function.
-        local_dispatch: Calls this worker makes to the function run in-process.
+        local_dispatch: Allow in-process dispatch for ordinary functions.
+        bound: A built-in or assigned tier name, or an inline FX policy.
 
     Returns:
         The handler as it is (``@fn``), or a decorator that returns it
@@ -456,6 +477,7 @@ def fn(
         "private": private,
         "observable": observable,
         "local_dispatch": local_dispatch,
+        "bound": bound,
     }
     if handler is not None:
         return _define(handler, function_id, options)

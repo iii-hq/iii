@@ -201,6 +201,32 @@ fn is_true(flag: &bool) -> bool {
     *flag
 }
 
+/// Only an absent field means no publication. Do not normalize alternative UUID
+/// spellings or include a rejected identity in a diagnostic.
+fn deserialize_publication_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Uuid>, D::Error> {
+    struct CanonicalUuid;
+    impl serde::de::Visitor<'_> for CanonicalUuid {
+        type Value = Uuid;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a canonical publication UUID")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Uuid, E> {
+            Uuid::try_parse(text)
+                .ok()
+                .filter(|id| id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == text)
+                .ok_or_else(|| E::custom("invalid publication_id"))
+        }
+    }
+    deserializer
+        .deserialize_str(CanonicalUuid)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("invalid publication_id"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Message {
@@ -246,6 +272,19 @@ pub enum Message {
         /// not its registration (see [`crate::fx::FunctionEffects::parse`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effects: Option<Value>,
+        /// A function-local scope, validated before claiming or publishing the handler.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        bound: Option<Value>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_publication_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        publication_id: Option<Uuid>,
     },
     UnregisterFunction {
         id: String,
@@ -312,6 +351,12 @@ pub enum Message {
             skip_serializing_if = "Option::is_none"
         )]
         activation: Option<Activation>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_publication_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        publication_id: Option<Uuid>,
     },
     InvocationResult {
         invocation_id: Uuid,
@@ -410,6 +455,12 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         function_id: Option<String>,
         owner_worker_id: String,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_publication_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        publication_id: Option<Uuid>,
     },
 
     // ── observe (protocol.md §2). Sent by the engine only to connections that
@@ -472,6 +523,12 @@ pub enum Message {
         local_dispatch: bool,
         #[serde(default)]
         observers: Vec<ObserverView>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_publication_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        publication_id: Option<Uuid>,
     },
     /// Engine → host: one observer attached to a function the connection
     /// hosts. Awaits `observerack`.
@@ -539,13 +596,19 @@ pub const FEATURE_OBSERVE_CAPTURE: &str = "observe.capture";
 pub const FEATURE_LOCAL_DISPATCH_V1: &str = "local-dispatch.v1";
 /// What this engine advertises in [`Message::WorkerRegistered`], in this
 /// order.
-pub const ENGINE_FEATURES: [&str; 5] = [
+pub const ENGINE_FEATURES: [&str; 7] = [
     FEATURE_OBSERVE_V1,
     FEATURE_OBSERVE_V2,
     FEATURE_OBSERVE_CAPTURE,
     FEATURE_LOCAL_DISPATCH_V1,
     FEATURE_FX_CONTEXT_V1,
+    FEATURE_FX_FUNCTION_POLICY_V1,
+    FEATURE_FX_PUBLICATION_V1,
 ];
+/// The peer can correlate a registration, its outcome and delivery to that publication.
+pub const FEATURE_FX_PUBLICATION_V1: &str = "fx.publication.v1";
+/// Engine feature: function registrations enforce bounds and marked payload references.
+pub const FEATURE_FX_FUNCTION_POLICY_V1: &str = "fx.function-policy.v1";
 /// The peer can preserve an engine-owned delivery reference across local calls.
 pub const FEATURE_FX_CONTEXT_V1: &str = "fx.context.v1";
 /// Worker feature, declared on `engine::workers::register` and never
@@ -1566,6 +1629,7 @@ pub fn invoke_frame(
         observe_depth,
         activation,
         None,
+        None,
     )
 }
 
@@ -1581,6 +1645,7 @@ pub(crate) fn invoke_frame_with_fx(
     observe_depth: Option<u32>,
     activation: Option<&Activation>,
     fx_context: Option<crate::fx::context::FxReference>,
+    publication_id: Option<Uuid>,
 ) -> Result<crate::invocation::encoded::EncodedJson, crate::invocation::encoded::EncodedJson> {
     /// Every field of `Message::InvokeFunction` but `data`, written as it
     /// writes them.
@@ -1605,6 +1670,8 @@ pub(crate) fn invoke_frame_with_fx(
         activation: Option<&'a Activation>,
         #[serde(skip_serializing_if = "Option::is_none")]
         fx_context: Option<crate::fx::context::FxReference>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        publication_id: Option<Uuid>,
     }
     let Ok(mut head) = serde_json::to_string(&Head {
         kind: "invokefunction",
@@ -1617,6 +1684,7 @@ pub(crate) fn invoke_frame_with_fx(
         observe_depth,
         activation,
         fx_context,
+        publication_id,
     }) else {
         return Err(data);
     };
@@ -1858,6 +1926,7 @@ mod tests {
     #[test]
     fn serialize_invoke_function_without_action_omits_field() {
         let msg = Message::InvokeFunction {
+            publication_id: None,
             fx_context: None,
             invocation_id: None,
             function_id: "test.fn".to_string(),
@@ -1895,6 +1964,7 @@ mod tests {
     fn invoke_function_metadata_roundtrips_and_is_backward_compatible() {
         // Present: metadata survives a serialize → deserialize round-trip.
         let msg = Message::InvokeFunction {
+            publication_id: None,
             fx_context: None,
             invocation_id: None,
             function_id: "test.fn".to_string(),
@@ -1943,6 +2013,7 @@ mod tests {
     #[test]
     fn invoke_function_serializes_namespace_when_set() {
         let msg = Message::InvokeFunction {
+            publication_id: None,
             fx_context: None,
             invocation_id: None,
             function_id: "state::get".into(),
@@ -1974,6 +2045,7 @@ mod tests {
     #[test]
     fn registration_rejected_roundtrip() {
         let worker_conflict = Message::RegistrationRejected {
+            publication_id: None,
             code: "WORKER_NAMESPACE_CONFLICT".into(),
             namespace: "orders".into(),
             worker_name: Some("state".into()),
@@ -1987,6 +2059,7 @@ mod tests {
         assert!(matches!(back, Message::RegistrationRejected { .. }));
 
         let function_conflict = Message::RegistrationRejected {
+            publication_id: None,
             code: "FUNCTION_NAMESPACE_CONFLICT".into(),
             namespace: "orders".into(),
             worker_name: None,
@@ -2082,6 +2155,7 @@ mod tests {
     #[test]
     fn default_new_fields_put_no_new_keys_on_the_wire() {
         assert_no_new_keys(&Message::InvokeFunction {
+            publication_id: None,
             fx_context: None,
             invocation_id: Some(uuid::Uuid::new_v4()),
             function_id: "orders::create".into(),
@@ -2096,6 +2170,7 @@ mod tests {
             activation: None,
         });
         assert_no_new_keys(&Message::RegisterFunction {
+            publication_id: None,
             id: "orders::create".into(),
             description: None,
             request_format: None,
@@ -2106,6 +2181,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
             effects: None,
         });
         assert_no_new_keys(&Message::InvocationResult {
@@ -2128,6 +2204,7 @@ mod tests {
     #[test]
     fn an_absent_invocation_id_stays_absent_and_a_present_one_is_sent() {
         let void = Message::InvokeFunction {
+            publication_id: None,
             fx_context: None,
             invocation_id: None,
             function_id: "audit::log".into(),
@@ -2149,6 +2226,7 @@ mod tests {
             unreachable!()
         };
         let call = Message::InvokeFunction {
+            publication_id: None,
             fx_context: None,
             invocation_id: Some(id),
             function_id: "audit::log".into(),
@@ -2169,6 +2247,7 @@ mod tests {
     #[test]
     fn invoke_function_observe_fields_round_trip() {
         let msg = Message::InvokeFunction {
+            publication_id: None,
             fx_context: None,
             invocation_id: Some(uuid::Uuid::new_v4()),
             function_id: "alerts::payment-failed".into(),
@@ -2673,7 +2752,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_advertises_observe_capture_local_dispatch_and_fx_context() {
+    fn engine_advertises_fx_context_function_policy_and_publication() {
         assert_eq!(
             super::engine_features(),
             vec![
@@ -2682,6 +2761,8 @@ mod tests {
                 "observe.capture".to_string(),
                 "local-dispatch.v1".to_string(),
                 "fx.context.v1".to_string(),
+                "fx.function-policy.v1".to_string(),
+                "fx.publication.v1".to_string(),
             ]
         );
         assert_eq!(super::FEATURE_OBSERVE_CAPTURE, "observe.capture");
@@ -2754,6 +2835,7 @@ mod tests {
         let invocation_id = uuid::Uuid::new_v4();
         let metadata = json!({ "tenant": "t" });
         let message = Message::InvokeFunction {
+            publication_id: None,
             fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "audit::record".to_string(),
@@ -2842,11 +2924,112 @@ mod tests {
                 None,
                 None,
                 *fx_context,
+                None,
             )
             .unwrap()
             .into_text();
             assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), *wire);
             assert_eq!(serde_json::to_value(&message).unwrap(), *wire);
+        }
+    }
+
+    fn publication_frames() -> Vec<Value> {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../sdk/fixtures/fx/publication-v1.json"))
+                .unwrap();
+        assert_eq!(cases["feature"], super::FEATURE_FX_PUBLICATION_V1);
+        let mut frames = vec![
+            cases["register_a"].clone(),
+            cases["register_b"].clone(),
+            cases["accepted_b"].clone(),
+            cases["rejected_a"].clone(),
+            cases["ordinary_delivery"].clone(),
+        ];
+        for delivery in cases["deliveries_after_b"].as_array().unwrap() {
+            frames.push(delivery["frame"].clone());
+        }
+        frames
+    }
+
+    #[test]
+    fn publication_v1_round_trips_with_and_without_identity() {
+        for mut wire in publication_frames() {
+            let text = wire.to_string();
+            let decoded = Message::from_frame(&text).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+
+            // Older peers omit the field altogether, including on replies.
+            wire.as_object_mut().unwrap().remove("publication_id");
+            let decoded = Message::from_frame_bytes(wire.to_string().as_bytes()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn publication_v1_requires_a_canonical_uuid_when_present() {
+        let canonical = "12345678-90ab-4cde-8fab-123456789abc";
+        let invalid = [
+            Value::Null,
+            json!(42),
+            json!({}),
+            json!("not-a-uuid"),
+            json!(canonical.to_uppercase()),
+            json!(canonical.replace('-', "")),
+            json!(format!("{{{canonical}}}")),
+            json!(format!("urn:uuid:{canonical}")),
+        ];
+        for mut wire in publication_frames() {
+            wire["publication_id"] = json!(canonical);
+            let decoded: Message = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+            for bad in &invalid {
+                wire["publication_id"] = bad.clone();
+                let error = serde_json::from_value::<Message>(wire.clone()).unwrap_err();
+                assert_eq!(error.to_string(), "invalid publication_id");
+            }
+        }
+    }
+
+    #[test]
+    fn publication_v1_encoded_writer_matches_the_shared_frames() {
+        use crate::invocation::encoded::EncodedJson;
+        use std::sync::Arc;
+
+        for wire in publication_frames() {
+            let Message::InvokeFunction {
+                invocation_id,
+                function_id,
+                data,
+                fx_context,
+                publication_id,
+                ..
+            } = serde_json::from_value(wire.clone()).unwrap()
+            else {
+                continue;
+            };
+            // Padding changes the encoding size, not the fixture's JSON value.
+            for pad in [0, super::INVOKE_FRAME_WHOLE_UP_TO] {
+                let raw: Arc<str> = format!("{data}{}", " ".repeat(pad)).into();
+                let frame = super::invoke_frame_with_fx(
+                    invocation_id,
+                    &function_id,
+                    EncodedJson::shared(raw.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    fx_context,
+                    publication_id,
+                )
+                .unwrap();
+                assert_eq!(Arc::strong_count(&raw), if pad == 0 { 1 } else { 2 });
+                assert_eq!(
+                    serde_json::from_str::<Value>(&frame.into_text()).unwrap(),
+                    wire
+                );
+            }
         }
     }
 

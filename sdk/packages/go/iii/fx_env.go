@@ -173,20 +173,25 @@ func validateFxTier(value any) (string, error) {
 	if !ok || !fxNamePattern.MatchString(name) {
 		return "", fmt.Errorf(`"name" must match [a-z0-9][a-z0-9_.-]*`)
 	}
+	return name, validateFxLimit(tier)
+}
+
+// validateFxLimit validates the fields shared by worker tiers and inline bounds.
+func validateFxLimit(tier map[string]any) error {
 	switch tier["grade"] {
 	case string(FxGradeSelfDeclared), string(FxGradeDeclared), string(FxGradeConfirmed), string(FxGradeEnforced), string(FxGradeProven):
 	default:
-		return "", fmt.Errorf(`"grade" must be self-declared, declared, confirmed, enforced, or proven`)
+		return fmt.Errorf(`"grade" must be self-declared, declared, confirmed, enforced, or proven`)
 	}
 	if err := validateFxEffects(tier["effects"]); err != nil {
-		return "", fmt.Errorf(`"effects": %w`, err)
+		return fmt.Errorf(`"effects": %w`, err)
 	}
 	if unknown, ok := tier["unknown"]; ok {
 		if err := validateFxGrant(unknown, fxFunctionIDPattern.MatchString); err != nil {
-			return "", fmt.Errorf(`"unknown": %w`, err)
+			return fmt.Errorf(`"unknown": %w`, err)
 		}
 	}
-	return name, nil
+	return nil
 }
 
 func validateFxEffects(value any) error {

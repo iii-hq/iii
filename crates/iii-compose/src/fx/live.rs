@@ -40,7 +40,9 @@ use super::list::Checked;
 use super::mocks::{FunctionMocks, Mocks, file_mocks};
 use super::places::{Given, over};
 use super::report::Progress;
-use super::run::{self, Driver, Run as CaseRun, RunError, Started, Step};
+use super::run::{
+    self, Driver, Run as CaseRun, RunError, Started, Step, publication_detail, recorded_identity,
+};
 use super::stack::{
     self, CallsReader, IMAGES, Options, RecordedCall, Sandbox, Stack, WORKER_UP, calls_of,
     set_mocks,
@@ -947,22 +949,12 @@ impl Live {
     }
 }
 
-/// The entry of a function in the catalog. A failed or odd answer is an
-/// error: the interface lists each function of the target.
-fn catalog_entry<E: std::fmt::Display>(
-    function_id: &str,
-    reply: Result<Value, E>,
-) -> Result<Json, FxError> {
-    let failed = |why: String| FxError::EngineFailed {
+fn catalog_error(function_id: &str, why: &str) -> FxError {
+    FxError::EngineFailed {
         message: format!(
             "the engine did not describe `{function_id}` (engine::functions::info): {why}"
         ),
         log: None,
-    };
-    match reply {
-        Ok(detail @ Value::Object(_)) => Ok(Json::from(&detail)),
-        Ok(other) => Err(failed(format!("it answered {other}, not an object"))),
-        Err(error) => Err(failed(error.to_string())),
     }
 }
 
@@ -1042,17 +1034,28 @@ impl Driver for Live {
         &mut self,
         functions: &BTreeSet<String>,
     ) -> Result<IndexMap<String, Json>, RunError> {
+        if functions.is_empty() {
+            return Ok(IndexMap::new());
+        }
         let stack = &self.stack;
+        // Catch republications since start using the same cursor. Calls read
+        // along the way still belong to the next step.
+        self.pending.extend(self.calls.read(stack.client()).await?);
         let mut out = IndexMap::new();
         for function_id in functions {
+            let invalid = |why| catalog_error(function_id, why);
+            let (namespace, owner_id) =
+                recorded_identity(&self.calls, function_id, &self.target).map_err(invalid)?;
             let reply = stack
                 .call(
                     "engine::functions::info",
-                    json!({ "function_id": function_id }),
+                    json!({ "function_id": function_id, "namespace": namespace }),
                     SHORT,
                 )
                 .await;
-            let detail = catalog_entry(function_id, reply)?;
+            let reply = reply.map_err(|error| catalog_error(function_id, &error.to_string()))?;
+            let detail = publication_detail(function_id, namespace, &self.target, owner_id, reply)
+                .map_err(invalid)?;
             out.insert(function_id.clone(), detail);
         }
         Ok(out)
@@ -1095,7 +1098,7 @@ impl Driver for Live {
     }
 
     async fn registered(&mut self) -> Result<IndexMap<String, String>, RunError> {
-        Ok(self.calls.registered().clone())
+        Ok(self.calls.registered())
     }
 }
 
@@ -1104,7 +1107,12 @@ impl Driver for Live {
 fn is_hosted(function_id: &str, reply: Result<Value, iii_sdk::Error>) -> Result<bool, FxError> {
     match reply {
         Err(iii_sdk::Error::Remote { code, .. }) if code == "NOT_FOUND" => Ok(false),
-        reply => catalog_entry(function_id, reply).map(|_| true),
+        Ok(Value::Object(_)) => Ok(true),
+        Ok(other) => Err(catalog_error(
+            function_id,
+            &format!("it answered {other}, not an object"),
+        )),
+        Err(error) => Err(catalog_error(function_id, &error.to_string())),
     }
 }
 
@@ -1363,17 +1371,41 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_entry_is_an_object_or_an_error_that_names_the_function() {
-        let entry = catalog_entry::<String>("w::f", Ok(json!({"description": "d"})));
-        assert_eq!(
-            entry.expect("an entry"),
-            Json::from(&json!({"description": "d"}))
-        );
-        for reply in [Ok(json!(null)), Err("TIMEOUT".to_string())] {
-            let error = catalog_entry("w::f", reply).expect_err("an error");
-            assert_eq!(error.code(), "FX_ENGINE_FAILED");
-            assert!(error.to_string().contains("`w::f`"), "{error}");
+    fn hosted_catalog_check_rejects_an_invalid_detail() {
+        assert!(is_hosted("w::f", Ok(json!({"description":"d"}))).unwrap());
+        let error = is_hosted("w::f", Ok(Value::Null)).unwrap_err();
+        assert_eq!(error.code(), "FX_ENGINE_FAILED");
+        assert!(error.to_string().contains("`w::f`"));
+    }
+
+    #[test]
+    fn a_bound_comes_only_from_the_exact_public_catalog_detail() {
+        let exact = json!({
+            "function_id":"w::f", "namespace":"chosen", "worker_name":"w",
+            "description":"d", "bound_owner_id":"owned", "bound":{"grade":"declared", "effects":{"connects":"all"}}
+        });
+        let publication = |detail| publication_detail("w::f", "chosen", "w", Some("owned"), detail);
+        let public = publication(exact.clone()).unwrap();
+        assert_eq!(public.get("bound"), Some(&Json::from(&exact["bound"])));
+        for (field, wrong) in [
+            ("function_id", json!("w::g")),
+            ("namespace", json!("default")),
+            ("worker_name", json!("other")),
+            ("private", json!("false")),
+            ("bound", Value::Null),
+            ("bound_owner_id", json!("replacement")),
+            ("bound_owner_id", Value::Null),
+        ] {
+            let mut detail = exact.clone();
+            detail[field] = wrong;
+            assert!(publication(detail).is_err(), "accepted invalid {field}");
         }
+        assert!(publication_detail("w::f", "chosen", "w", None, exact.clone()).is_err());
+        let mut private = exact;
+        private["private"] = json!(true);
+        let private = publication(private).unwrap();
+        assert!(private.get("bound").is_none());
+        assert_eq!(private.get("description"), Some(&Json::from("d")));
     }
 
     #[test]

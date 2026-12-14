@@ -1,8 +1,8 @@
-error: `bound` is not an option of `#[iii_sdk::function]`; the options are `function_id`, `description`, `metadata`, `request_format`, `response_format`, `args_format`, `args_format_value`, `private`, `observable` and `local_dispatch`
- --> tests/ui/function/options.rs:4:50
+error: `bound` is set twice
+ --> tests/ui/function/options.rs:4:71
   |
-4 | #[iii_sdk::function(function_id = "orders::get", bound = "read-only")]
-  |                                                  ^^^^^
+4 | #[iii_sdk::function(function_id = "orders::get", bound = "read-only", bound = "enforced")]
+  |                                                                       ^^^^^^^^^^^^^^^^^^
 
 error: `description` is set twice
  --> tests/ui/function/options.rs:9:69

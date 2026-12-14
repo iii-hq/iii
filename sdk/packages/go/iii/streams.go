@@ -1697,10 +1697,11 @@ func (c *Client) createPipe(ctx context.Context) (StreamChannelRef, StreamChanne
 	ctx, cancel := context.WithTimeoutCause(ctx, c.invocationTimeout, ErrTimeout)
 	defer cancel()
 	// Straight to the engine: the pipe's refs are not a result to track.
+	namespace := invocationNamespace(FnCreateChannel, "", c.namespace)
 	res, err := c.invokeRemote(ctx, CallRequest{
 		FunctionID: FnCreateChannel,
 		Payload:    json.RawMessage(`{"buffer_size":null}`),
-	}, invocationNamespace(FnCreateChannel, "", c.namespace), nil)
+	}, namespace, nil, c.ownedPolicy(FnCreateChannel, namespace, nil), nil)
 	if err != nil {
 		return StreamChannelRef{}, StreamChannelRef{}, err
 	}

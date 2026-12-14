@@ -12,6 +12,19 @@
 npm install iii-sdk
 ```
 
+## Function bounds and payload references
+
+`fn` and `registerFunction` accept `bound: 'read-only'` or an inline bound with explicit `grade`
+and `effects`. A custom name must refer to a tier assigned to the registering worker. An omitted
+bound preserves the existing registration. Policy-bearing functions wait for engine support on
+each connection and are not dispatched via the SDK's in-process fast path.
+
+The existing `FunctionRef<I, O>` is still a registration handle. Use `PayloadFunctionRef<I, O>`
+for a function ID in data. `payloadFunctionRef(id)` constructs the typed string;
+`functionRefSchema()` declares it in an explicit request schema; and `callFunctionRef(ref, input)`
+routes it with the current invocation context. A JSON decoder produces a plain string, not a
+callable object. See [function bounds and payload references](./engine-protocol#function-bounds-and-payload-references).
+
 ## Initialization
 
 ### registerWorker

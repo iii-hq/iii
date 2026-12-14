@@ -337,7 +337,10 @@ pub(crate) mod test_support {
         engine::{Engine, EngineTrait, Handler, Outbound, RegisterFunctionRequest},
         function::FunctionResult,
         observer::ObserveRequest,
-        protocol::{ObserveSource, ObserveTarget, ObserverState},
+        protocol::{
+            FEATURE_FX_CONTEXT_V1, FEATURE_FX_PUBLICATION_V1, Message, ObserveSource,
+            ObserveTarget, ObserverState,
+        },
         worker_connections::WorkerConnection,
     };
 
@@ -380,6 +383,40 @@ pub(crate) mod test_support {
     /// (decision 60) while, as a host, the connection stays one that does not speak
     /// observe (no `observe.v1`: no `functionregistered`, no acks).
     pub const CAPTURE_ONLY: &[&str] = &["observe.capture"];
+
+    pub const FX_DELIVERY: &[&str] = &[FEATURE_FX_CONTEXT_V1, FEATURE_FX_PUBLICATION_V1];
+
+    /// Publish like a negotiated socket: one fresh ID per attempt. Consume exactly
+    /// its acceptance, not an arbitrary frame that might be a refusal or delivery.
+    pub async fn publish_fx(
+        engine: &Engine,
+        worker: &WorkerConnection,
+        rx: &mut mpsc::Receiver<Outbound>,
+        mut registration: Message,
+    ) -> uuid::Uuid {
+        assert!(worker.features.fx_publication_v1());
+        let Message::RegisterFunction {
+            id, publication_id, ..
+        } = &mut registration
+        else {
+            panic!("expected a function registration");
+        };
+        let name = id.clone();
+        let attempt = uuid::Uuid::new_v4();
+        *publication_id = Some(attempt);
+        engine.router_msg(worker, &registration).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("registration ACK timeout")
+            .unwrap()
+            .into_message();
+        assert!(
+            matches!(ack, Some(Message::FunctionRegistered { id, publication_id, .. })
+            if id == name && publication_id == Some(attempt)),
+            "expected acceptance of {name}"
+        );
+        attempt
+    }
 
     /// A connected observing worker whose observers follow the capture model
     /// ([`CAPTURE_ONLY`]), and its socket (keep it alive).

@@ -4,6 +4,9 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+#[cfg(test)]
+mod transport_tests;
+
 use std::fmt;
 
 use iii_fx_policy::{NamedTier, Origin};
@@ -19,7 +22,7 @@ use serde::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Engine, InvocationKind, Session};
+use super::{Engine, Session, fx_graph::RouteInput, stamp_invocation_input};
 use crate::{
     fx::context::FxPath,
     observer::InvocationCtx,
@@ -89,10 +92,9 @@ struct FxCheckCall {
     function_id: String,
     /// Exact target namespace. Omit to check in `default`, as for a routed call.
     namespace: Option<String>,
-    /// Reserved for forward compatibility. Ignored; no payload validation or FunctionRef bounds are checked.
-    #[serde(default, rename = "payload")]
-    #[schemars(with = "serde_json::Value")]
-    _payload: IgnoredAny,
+    /// The actual input to check for marked function references. Omitted means JSON null.
+    #[serde(default)]
+    payload: Value,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -216,6 +218,7 @@ impl Engine {
                         call.namespace.as_deref(),
                         &function_id,
                         path,
+                        call.payload,
                     )
                     .err();
                 FxCheckDecision {
@@ -238,6 +241,7 @@ impl Engine {
         requested_namespace: Option<&str>,
         function_id: &str,
         path: Option<&FxPath>,
+        mut payload: Value,
     ) -> Result<(), ErrorBody> {
         let namespace = requested_namespace.unwrap_or(DEFAULT_NAMESPACE);
         if namespace.trim().is_empty() {
@@ -248,11 +252,22 @@ impl Engine {
             if let Some(middleware) =
                 self.invoke_middleware(session, namespace, function_id, caller)
             {
-                if path.is_some() {
+                if self.middleware_refuses_fx_route(namespace, function_id, path) {
                     return Err(super::restricted_middleware_refusal());
                 }
-                self.internal_function_handler(namespace, middleware)?;
+                let handler = self.internal_function_handler(namespace, middleware)?;
                 self.observers.route(namespace, middleware, None)?;
+                if self.fx_graphs.has_policy() {
+                    let envelope =
+                        super::middleware_input(namespace, function_id, &payload, None, session);
+                    self.fx_graphs.check_route(
+                        namespace,
+                        middleware,
+                        &handler,
+                        None,
+                        RouteInput::Payload(&envelope),
+                    )?;
+                }
                 return Err(ErrorBody::new(
                     "route_undetermined",
                     "Middleware must run to decide this route",
@@ -261,25 +276,17 @@ impl Engine {
         }
         let (_, handler) = self.resolve_function_handler(requested_namespace, function_id)?;
         self.observers.route(namespace, function_id, caller)?;
-        if let Some(path) = path {
-            let (_, transport) = self.fx_graphs.check_route_with_transport(
+        if path.is_some() || self.fx_graphs.has_policy() {
+            if let Some(caller) = caller {
+                stamp_invocation_input(&mut payload, caller);
+            }
+            self.fx_graphs.check_route(
                 namespace,
                 function_id,
                 &handler,
                 path,
+                RouteInput::Payload(&payload),
             )?;
-            match transport {
-                Some((_, InvocationKind::External)) => return Err(super::restricted_http_refusal()),
-                Some((owner, InvocationKind::Regular)) => {
-                    if let Some(worker) = self.worker_registry.get_worker(&owner) {
-                        let local_id = worker.local_function_id(function_id).unwrap_or(function_id);
-                        if let Some(error) = worker.fx_transport_refusal(local_id) {
-                            return Err(error);
-                        }
-                    }
-                }
-                None => {}
-            }
         }
         Ok(())
     }

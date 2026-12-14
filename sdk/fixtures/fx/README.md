@@ -14,6 +14,10 @@ Local calls do not need a new wire message. Supported SDKs keep the private cont
 
 When an engine function forwards a restricted call to a worker, it creates a new delivery for the resolved destination. The child keeps the path, not the parent's reference. Preparing a stream in a handler's result may also require a child call to allocate a pipe. The reference belongs on that call, never in the result. A cancelled caller's FX binding is revoked independently of the executor's observation depth: an executing handler keeps its depth until its own completion or disconnection.
 
+## Which publication can execute a delivery
+
+On a socket negotiating `fx.publication.v1`, each registration attempt has a fresh `publication_id`. The engine echoes it with the effective function ID and namespace. A delivery with an FX path or a selected function policy carries the ID of the registration the engine actually evaluated. If the SDK has replaced it, the old delivery fails with `FX_DENIED` before a hook or handler starts; a new call is evaluated against the replacement. A publication ID is not an invocation ID, an inherited FX context, or permission to call the function. Ordinary legacy deliveries remain untagged. [`publication-v1.json`](publication-v1.json) distinguishes stale A, current B, a missing ID on a policy handler, and an ordinary delivery.
+
 ## Who can complete a routed call
 
 Only the connection that received a worker delivery may complete it. This applies to both restricted and unrestricted calls, including legacy SDKs. A caller's own reply no longer ends its wait for another worker; a refused `observe.v2` reply from the caller is counted against the pending call's observers as `REPORTER_NOT_OWNER` without evaluating it. The real executor can still complete the call. This changes the handling of unexpected replies, not the format of existing invocation or error frames.

@@ -585,13 +585,17 @@ fn fixtures_carry_the_documented_variants() {
             FEATURE_LOCAL_DISPATCH_V1
         ]
     );
-    // This fixture predates FX contexts. Keep it byte-compatible with older peers.
+    // This fixture predates FX capability negotiation. Keep it byte-compatible with older peers.
     let mut current = features;
-    current.push(iii::protocol::FEATURE_FX_CONTEXT_V1.to_owned());
+    current.extend([
+        iii::protocol::FEATURE_FX_CONTEXT_V1.to_owned(),
+        iii::protocol::FEATURE_FX_FUNCTION_POLICY_V1.to_owned(),
+        iii::protocol::FEATURE_FX_PUBLICATION_V1.to_owned(),
+    ]);
     assert_eq!(
         current,
         engine_features(),
-        "current engine adds FX context support"
+        "current engine advertises FX context, function policy and publication support"
     );
     let Message::WorkerRegistered { features, .. } = message("workerregistered-v1") else {
         panic!("workerregistered-v1");

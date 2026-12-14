@@ -126,6 +126,18 @@ func TestFnInfersTheIDFromTheWorkerAndTheHandler(t *testing.T) {
 	}
 }
 
+// Fn can still be assigned to a function value with its original signature.
+var _ func(TypedHandler[fnTestRequest, fnTestResponse], ...RegisterFunctionOptions) *FnDef = Fn[fnTestRequest, fnTestResponse]
+
+func TestFnAcceptsRegisterFunctionOptionsSlice(t *testing.T) {
+	isolateFns(t, "")
+	opts := []RegisterFunctionOptions{{FunctionID: "fntest::slice", Description: "expanded options"}}
+	def := Fn(fnTestCreate, opts...)
+	if def.ID != opts[0].FunctionID || def.cfg.Description != opts[0].Description {
+		t.Fatalf("Fn did not apply the expanded options: %+v", def)
+	}
+}
+
 func TestFnFunctionIDReplacesTheInferredID(t *testing.T) {
 	isolateFns(t, workerDir(t, "name: orders\n"))
 	if def := Fn(fnTestCreate, RegisterFunctionOptions{FunctionID: "billing::create"}); def.ID != "billing::create" {

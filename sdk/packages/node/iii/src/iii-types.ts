@@ -1,4 +1,5 @@
 import type { HttpInvocationConfig } from '@iii-dev/helpers/http'
+import type { FxFunctionBound } from './fx-env'
 import type { Observer } from './observe-types'
 
 /**
@@ -56,6 +57,9 @@ export const FEATURE_OBSERVE_V2 = 'observe.v2'
  */
 export const FEATURE_OBSERVE_CAPTURE = 'observe.capture'
 export const FEATURE_FX_CONTEXT = 'fx.context.v1'
+export const FEATURE_FX_PUBLICATION = 'fx.publication.v1'
+/** Engine-only: it enforces bounds and marked payload function references. */
+export const FEATURE_FX_FUNCTION_POLICY = 'fx.function-policy.v1'
 export const FEATURE_LOCAL_DISPATCH_V1 = 'local-dispatch.v1'
 /**
  * Declared by the SDK only: it receives JSON messages up to 64 MiB, so the
@@ -65,6 +69,7 @@ export const FEATURE_LARGE_MESSAGES_V1 = 'large-messages.v1'
 /** What this SDK declares in `engine::workers::register`. */
 export const SDK_FEATURES: readonly string[] = [
   FEATURE_FX_CONTEXT,
+  FEATURE_FX_PUBLICATION,
   FEATURE_OBSERVE_V1,
   FEATURE_OBSERVE_V2,
   FEATURE_OBSERVE_CAPTURE,
@@ -172,6 +177,7 @@ export type ObserverInfoWire = {
 }
 
 export type FunctionRegisteredMessage = {
+  publication_id?: string
   message_type: MessageType.FunctionRegistered
   id: string
   namespace: string
@@ -292,6 +298,7 @@ export type RegisterFunctionFormat = {
 }
 
 export type RegisterFunctionMessage = {
+  publication_id?: string
   message_type: MessageType.RegisterFunction
   /**
    * The path of the function (use :: for namespacing, e.g. external::my_lambda).
@@ -351,6 +358,8 @@ export type RegisterFunctionMessage = {
    * `unknown`.
    */
   effects?: RegisterFunctionEffects
+  /** Optional limit on this function's routed call tree. Named tiers are resolved by the engine. */
+  bound?: FxFunctionBound
 }
 
 /**
@@ -465,6 +474,7 @@ export type CallRequest<TInput = unknown> =
 export type TriggerRequest<TInput = unknown> = CallRequest<TInput>
 
 export type InvokeFunctionMessage = {
+  publication_id?: string
   fx_context?: string
   message_type: MessageType.InvokeFunction
   /**
@@ -579,6 +589,7 @@ export type WorkerRegisteredMessage = {
  *   stays open.
  */
 export type RegistrationRejectedMessage = {
+  publication_id?: string
   message_type: MessageType.RegistrationRejected
   /** Machine-readable rejection code. */
   code: string

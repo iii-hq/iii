@@ -19,14 +19,14 @@ use uuid::Uuid;
 
 use super::{Deps, FnKey, Observer, ObserverRegistry};
 use crate::{
-    engine::fx_graph::{FxGraphs, RouteEvidence},
+    engine::fx_graph::{EndpointEvidence, RouteEvidence, RouteInput},
     function::HandlerFn,
-    fx::context::FxPath,
+    fx::{context::FxPath, function_policy::ReferencePlan},
     protocol::ErrorBody,
     worker_connections::WorkerConnection,
 };
 
-pub(super) type CheckedObserverRoute = (Arc<HandlerFn>, FxPath);
+pub(super) type CheckedObserverRoute = (Arc<HandlerFn>, Option<FxPath>);
 
 /// Evidence captured from the producing handler or authenticated reporting socket, not from
 /// `Caller` or a lookup during evaluation/delivery. Keep only the facts the read check needs,
@@ -83,7 +83,7 @@ impl SourceProvenance {
                     graph_version: snapshot.version().into(),
                 }))
             }
-            None => Self::Unknown,
+            Some(RouteEvidence::PolicyFree) | None => Self::Unknown,
         }
     }
 
@@ -187,11 +187,17 @@ impl ObserverRegistry {
             worker.fx_bindings.resolve(None, "")?;
         }
         let scope = worker.fx_scope.current.load();
-        let Some(scope) = scope.as_deref() else {
-            return Ok(());
+        let Some(deps) = self.deps.get() else {
+            return if scope.is_some() {
+                Err(missing_evidence(source))
+            } else {
+                Ok(())
+            };
         };
-        let deps = self.deps.get().ok_or_else(|| missing_evidence(source))?;
-        Self::check_fx_endpoints(deps, source, target, scope).map(|_| ())
+        if scope.is_none() && !deps.fx.has_policy() {
+            return Ok(());
+        }
+        Self::check_fx_endpoints(deps, source, target, scope.as_deref()).map(|_| ())
     }
 
     // Missing endpoints or an exact handler still awaiting FX publication
@@ -201,25 +207,53 @@ impl ObserverRegistry {
         deps: &Deps,
         source: &FnKey,
         target: &FnKey,
-        scope: &ScopeLimit,
+        scope: Option<&ScopeLimit>,
     ) -> Result<Option<ErrorBody>, ErrorBody> {
         let mut publishing = None;
         for (key, reading) in [(source, true), (target, false)] {
+            if reading && scope.is_none() {
+                continue;
+            }
             let Some(handler) = deps.functions.get_handler(&key.0, &key.1) else {
                 continue;
             };
-            // Read the marker first: once it is cleared, the graph callback
-            // has already either published evidence or found it invalid.
-            let in_progress = deps
-                .functions
-                .handler_is_publishing(&key.0, &key.1, &handler);
-            let evidence = deps.fx.route_evidence(&key.0, &key.1, &handler);
-            if evidence.is_none() && in_progress {
-                publishing.get_or_insert_with(|| missing_evidence(key));
-            } else if reading {
-                SourceProvenance::from_evidence(deps, key, evidence).check_read(key, scope)?;
+            // Capture the exact endpoint once. A replacement can settle later;
+            // never reread a marker after a denial and turn it into Pending.
+            let evidence = match deps.fx.endpoint_evidence(
+                &deps.functions,
+                &key.0,
+                &key.1,
+                &handler,
+                scope.is_some(),
+            ) {
+                EndpointEvidence::Pending => {
+                    publishing.get_or_insert_with(|| missing_evidence(key));
+                    continue;
+                }
+                EndpointEvidence::Settled(evidence) => evidence,
+            };
+            let result = if let (true, Some(scope)) = (reading, scope) {
+                SourceProvenance::from_evidence(deps, key, evidence).check_read(key, scope)
             } else {
-                FxGraphs::check_evidence(&key.0, &key.1, evidence, &FxPath::root(scope))?;
+                deps.fx
+                    .check_evidence(
+                        &key.0,
+                        &key.1,
+                        evidence,
+                        scope.map(FxPath::root).as_ref(),
+                        RouteInput::Static,
+                    )
+                    .map(|_| ())
+            };
+            if let Err(denied) = result {
+                // Evaluation runs outside the registry guard. Only the exact
+                // endpoint's denial is final; never retry by name here.
+                if deps.functions.with_function(&key.0, &key.1, |current| {
+                    current.is_some_and(|f| Arc::ptr_eq(&f.handler, &handler))
+                }) {
+                    return Err(denied);
+                }
+                publishing.get_or_insert_with(|| missing_evidence(key));
             }
         }
         Ok(publishing)
@@ -231,15 +265,19 @@ impl ObserverRegistry {
         connection: Uuid,
     ) -> Option<ErrorBody> {
         let deps = self.deps.get()?;
-        if observer.is_engine_owned() || !deps.workers.has_fx_scope() {
+        if observer.is_engine_owned() || (!deps.workers.has_fx_scope() && !deps.fx.has_policy()) {
             return None;
         }
-        let scope = match deps.workers.fx_scope(&connection) {
-            Some(Some(scope)) => scope,
-            Some(None) => return None,
-            None => return Some(creator_gone()),
+        let scope = if deps.workers.has_fx_scope() {
+            match deps.workers.fx_scope(&connection) {
+                Some(scope) => scope,
+                None => return Some(creator_gone()),
+            }
+        } else {
+            None
         };
-        match Self::check_fx_endpoints(deps, &observer.function, &observer.target, &scope) {
+        match Self::check_fx_endpoints(deps, &observer.function, &observer.target, scope.as_deref())
+        {
             Ok(reason) => reason,
             Err(denied) => Some(denied),
         }
@@ -265,26 +303,23 @@ impl ObserverRegistry {
         deps: &Deps,
         observer: &Observer,
         source: &SourceProvenance,
-        target_handler: Option<&Arc<HandlerFn>>,
+        handler: &Arc<HandlerFn>,
+        project: &mut dyn FnMut(&ReferencePlan) -> serde_json::Value,
     ) -> Result<Option<FxPath>, ErrorBody> {
-        let Some(scope) = self.fx_observer_scope(deps, observer)? else {
+        let scope = self.fx_observer_scope(deps, observer)?;
+        if let Some(scope) = &scope {
+            source.check_read(&observer.function, scope)?;
+        } else if !deps.fx.has_policy() {
             return Ok(None);
-        };
-        source.check_read(&observer.function, &scope)?;
+        }
         let target = &*observer.target;
-        let resolved;
-        let handler = if let Some(handler) = target_handler {
-            handler
-        } else {
-            resolved = deps
-                .functions
-                .get_handler(&target.0, &target.1)
-                .ok_or_else(|| missing_evidence(target))?;
-            &resolved
-        };
-        deps.fx
-            .check_route(&target.0, &target.1, handler, &FxPath::root(&scope))
-            .map(Some)
+        deps.fx.check_route(
+            &target.0,
+            &target.1,
+            handler,
+            scope.as_deref().map(FxPath::root).as_ref(),
+            RouteInput::Projected(project),
+        )
     }
 
     /// Resolve and check before the explicit call consumes a fire or a slot.
@@ -294,36 +329,53 @@ impl ObserverRegistry {
         observer: &Observer,
         producer: Uuid,
         parent: Option<FxPath>,
-    ) -> Result<Option<CheckedObserverRoute>, ErrorBody> {
-        let Some(deps) = self.deps.get() else {
-            return if parent.is_some() {
-                Err(missing_evidence(&observer.target))
+        payload: &serde_json::Value,
+    ) -> Result<CheckedObserverRoute, ErrorBody> {
+        let target = &*observer.target;
+        let deps = self.deps.get().ok_or_else(|| {
+            if parent.is_some() {
+                missing_evidence(target)
             } else {
-                Ok(None)
-            };
-        };
+                ErrorBody::new("invocation_error", "the engine is shutting down")
+            }
+        })?;
+        // Pin the exact handler before reading the sticky policy bit. A new
+        // policy registration must never be selected after an unchecked fast path.
+        let handler = deps
+            .functions
+            .get_handler(&target.0, &target.1)
+            .ok_or_else(|| target_not_found(target))?;
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
             self.current_source(&observer.function)
                 .for_worker(producer)
                 .check_read(&observer.function, scope)?;
         }
-        let Some(path) = FxPath::with_worker(parent, scope.as_deref()) else {
-            return Ok(None);
-        };
-        let target = &*observer.target;
+        let path = FxPath::with_worker(parent, scope.as_deref());
+        if path.is_none() && !deps.fx.has_policy() {
+            return Ok((handler, None));
+        }
         self.route(
             &target.0,
             &target.1,
             (!observer.is_engine_owned()).then(|| observer.observing_connection()),
         )?;
-        let handler = deps
-            .functions
-            .get_handler(&target.0, &target.1)
-            .ok_or_else(|| missing_evidence(target))?;
-        let path = deps.fx.check_route(&target.0, &target.1, &handler, &path)?;
-        Ok(Some((handler, path)))
+        let path = deps.fx.check_route(
+            &target.0,
+            &target.1,
+            &handler,
+            path.as_ref(),
+            RouteInput::Payload(payload),
+        )?;
+        Ok((handler, path))
     }
+}
+
+pub(super) fn target_not_found((namespace, function): &FnKey) -> ErrorBody {
+    ErrorBody::new(
+        "function_not_found",
+        format!("Function {function} not found in namespace {namespace}."),
+    )
 }
 
 fn creator_gone() -> ErrorBody {

@@ -61,12 +61,13 @@ use crate::{
         LocalFunctionStats, Message, observe_codes,
     },
     reporter::{CaptureMask, Gate, PendingItem, STATS_INTERVAL},
-    streams::StreamGuard,
+    streams::{Pumps, StreamGuard},
     types::RemoteFunctionHandlerWithMetadata,
 };
 
 /// What running a handler produced.
 pub(crate) struct Executed {
+    pub pumps: Pumps,
     pub result: Result<Value, Error>,
     /// The stacktrace recorded on the span for a non-`Remote` error.
     pub stacktrace: Option<String>,
@@ -186,12 +187,13 @@ pub(crate) async fn execute(
                 panic_message(&panic)
             )))
         });
+    let mut result_pumps = Pumps::default();
     // The streams in the result are sent: they get their pipes (and pumps)
     // first, so the guard leaves them alone. Nobody reads a void call's.
     if let Ok(value) = &mut result {
         if answered {
             match scope_frame(frame.clone(), crate::streams::prepare(client, value)).await {
-                Ok(pumps) => drop(pumps),
+                Ok(pumps) => result_pumps = pumps,
                 Err(error) => result = Err(error),
             }
         } else {
@@ -271,6 +273,7 @@ pub(crate) async fn execute(
     }
 
     Executed {
+        pumps: result_pumps,
         result,
         stacktrace,
         otel_cx,
@@ -390,6 +393,7 @@ pub(crate) struct Hosted {
 
 /// What a call of a function this worker hosts produced, once delivered.
 pub(crate) struct Answer {
+    pub pumps: Pumps,
     /// What the caller gets: the handler's outcome, or its deliver hook's.
     pub result: Result<Value, ErrorBody>,
     /// How a routed call is delivered, which its `invocationresult` says.
@@ -663,7 +667,6 @@ impl IIIClient {
         entry: Arc<FunctionEntry>,
         mut request: CallRequest,
         metadata: Option<Value>,
-        fx: Option<crate::context::FxBinding>,
     ) -> Result<Value, Error> {
         crate::streams::mark_transferred(&request.payload);
         let ctx = self.local_ctx(&request.function_id, metadata);
@@ -684,7 +687,6 @@ impl IIIClient {
             handler,
             entry,
             ctx,
-            fx,
             depth,
             OtelContext::current(),
             request.payload,
@@ -739,18 +741,17 @@ impl IIIClient {
         handler: RemoteFunctionHandlerWithMetadata,
         entry: Arc<FunctionEntry>,
         ctx: InvocationCtx,
-        fx: Option<crate::context::FxBinding>,
         local_depth: u32,
         parent_cx: OtelContext,
         payload: Value,
         answered: bool,
     ) -> Result<Value, Error> {
-        let hosted = self
+        let mut hosted = self
             .run_hosted(Hosted {
                 handler,
                 entry,
                 ctx,
-                fx,
+                fx: None,
                 local_depth,
                 parent_cx,
                 payload,
@@ -758,6 +759,7 @@ impl IIIClient {
                 answered,
             })
             .await;
+        hosted.pumps.mark_dispatched();
         hosted.result.map_err(|body| Error::Remote {
             code: body.code,
             message: body.message,
@@ -815,6 +817,7 @@ impl IIIClient {
                     .record(executed.result.is_ok(), started.elapsed());
             }
             return Answer {
+                pumps: executed.pumps,
                 result: executed
                     .result
                     .map_err(|error| error_body(error, executed.stacktrace)),
@@ -835,6 +838,7 @@ impl IIIClient {
         let started = Instant::now();
         let metadata = ctx.metadata.clone();
         let Executed {
+            mut pumps,
             result,
             stacktrace,
             otel_cx,
@@ -880,6 +884,7 @@ impl IIIClient {
             };
             self.report(&report, &view, select_compiled(&entry.id, &view, &snapshot));
             return Answer {
+                pumps,
                 result,
                 delivery: Delivery::Every,
                 otel_cx,
@@ -931,6 +936,7 @@ impl IIIClient {
                 None => Ok(call.output.take().unwrap_or(Value::Null)),
             };
             return Answer {
+                pumps,
                 result,
                 delivery,
                 otel_cx,
@@ -938,11 +944,15 @@ impl IIIClient {
         };
 
         // The hook delivers the call itself: iii delivers nothing for it.
+        // The hook receives the handler's stream references and may forward them.
+        pumps.mark_dispatched();
+        let mut hook_pumps = Pumps::default();
         let mut answer = run_deliver_hook(hook, call, matched, frame.clone(), &otel_cx).await;
         if let Ok(value) = &mut answer {
             if answered {
-                if let Err(error) = scope_frame(frame, crate::streams::prepare(self, value)).await {
-                    answer = Err(error);
+                match scope_frame(frame, crate::streams::prepare(self, value)).await {
+                    Ok(pumps) => hook_pumps = pumps,
+                    Err(error) => answer = Err(error),
                 }
             } else {
                 crate::streams::release(value);
@@ -950,6 +960,7 @@ impl IIIClient {
         }
         let result = answer.map_err(deliver_error_body);
         Answer {
+            pumps: hook_pumps,
             result,
             delivery: Delivery::Delivered,
             otel_cx,

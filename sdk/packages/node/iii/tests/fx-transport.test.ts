@@ -15,7 +15,7 @@ vi.resetModules()
 const fake = await import('./observe-fake-engine')
 const { registerWorker, CallAction } = await import('../src/index')
 const { InvocationError } = await import('../src/errors')
-const { functionRegistered, settle } = fake
+const { settle } = fake
 
 let sdk: IIIClient | undefined
 afterEach(async () => {
@@ -44,16 +44,18 @@ describe('negotiated FX invocation frames', () => {
     const { sdk, socket } = worker()
     const frame = kind === 'unrestricted' ? fxCases.deliveries[0].frame : a
     let release!: () => void
-    const gate = new Promise<void>((resolve) => { release = resolve })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
     let detached!: Promise<unknown>
     const stream = () => {
       if (kind !== 'unrestricted') detached = gate.then(() => sdk.call({ function_id: 'remote::late', payload: {} }))
       return Readable.from(['ok'])
     }
-    const ref = sdk.registerFunction(frame.function_id, () => kind === 'hook' ? null : stream())
+    const ref = sdk.registerFunction(frame.function_id, () => (kind === 'hook' ? null : stream()))
     if (kind === 'hook') ref.onObservationDeliver(stream)
-    socket.open(features)
-    socket.deliver(frame)
+    openFx(socket)
+    socket.deliver(kind === 'unrestricted' ? frame : { ...frame, publication_id: socket.publicationId(frame.function_id) })
     await settle()
     const [pipe] = invokes(socket)
     expect(pipe.function_id).toBe('engine::channels::create')
@@ -64,9 +66,14 @@ describe('negotiated FX invocation frames', () => {
       await expect(detached).rejects.toThrow('Restricted invocation context')
     }
     const reader = { channel_id: 'c', access_key: 'r', direction: 'read' }
-    socket.deliver({ type: 'invocationresult', invocation_id: pipe.invocation_id, result: {
-      reader, writer: { ...reader, access_key: 'w', direction: 'write' },
-    } })
+    socket.deliver({
+      type: 'invocationresult',
+      invocation_id: pipe.invocation_id,
+      result: {
+        reader,
+        writer: { ...reader, access_key: 'w', direction: 'write' },
+      },
+    })
     await settle()
     const [reply] = socket.framesOf('invocationresult')
     expect(reply.result).toEqual(reader)
@@ -75,53 +82,69 @@ describe('negotiated FX invocation frames', () => {
     expect(invokes(socket)).toHaveLength(1)
   })
 
-  const features = [...fake.ENGINE_FEATURES, fxCases.feature]
+  function openFx(socket: ReturnType<typeof fake.lastSocket>) {
+    socket.open([...fake.ENGINE_FEATURES, fxCases.feature, 'fx.publication.v1'])
+    for (const frame of socket.framesOf('registerfunction')) socket.accept(String(frame.id))
+  }
 
-  it('keeps interleaved executions of the same handler separate across two local hops', async () => {
+  it('routes interleaved restricted calls to an ordinary local target but still dispatches unscoped calls locally', async () => {
     const { sdk, socket } = worker()
     let release!: () => void
     const gate = new Promise<void>((resolve) => {
       release = resolve
     })
+    const target = vi.fn((name: string) => name)
+    const function_id = 'local::target'
     sdk.registerFunction(a.function_id, async (name: string) => {
       await gate
-      return sdk.call({ function_id: 'local::one', payload: name })
+      return sdk.call({ function_id, payload: name, action: name === 'void' ? CallAction.Void() : undefined })
     })
-    sdk.registerFunction('local::one', (name: string) => sdk.call({ function_id: 'local::two', payload: name }))
-    sdk.registerFunction('local::two', (name: string) =>
-      sdk.call({
-        function_id: 'remote::leaf',
-        payload: sdk.currentInvocation(),
-        action: name === 'void' ? CallAction.Void() : undefined,
-      }),
-    )
-    socket.open(features)
+    sdk.registerFunction(function_id, target)
+    openFx(socket)
     expect(socket.framesOf('invokefunction')[0].data).toMatchObject({
       features: expect.arrayContaining([fxCases.feature]),
     })
-    for (const id of ['local::one', 'local::two']) socket.deliver(functionRegistered(id))
-    socket.deliver({ ...a, data: 'normal' })
-    socket.deliver({ ...b, invocation_id: undefined, data: 'void' })
+    await expect(sdk.call({ function_id, payload: 'unscoped' })).resolves.toBe('unscoped')
+    expect(target).toHaveBeenCalledOnce()
+    expect(invokes(socket)).toEqual([])
+    target.mockClear()
+
+    socket.deliver({ ...a, publication_id: socket.publicationId(a.function_id), data: 'normal' })
+    socket.deliver({ ...b, publication_id: socket.publicationId(b.function_id), invocation_id: undefined, data: 'void' })
     await settle()
     release()
     await settle()
+    expect(target).not.toHaveBeenCalled()
     const frames = invokes(socket)
     expect(frames).toHaveLength(2)
     for (const frame of frames) {
       const isVoid = !!frame.action
-      expect(frame.fx_context).toBe(isVoid ? b.fx_context : a.fx_context)
-      expect(frame.caller).toMatchObject({ function_id: 'local::two', parent: { function_id: 'local::one' } })
-      expect(frame.data).toMatchObject({ function_id: 'local::two' })
+      expect(frame).toMatchObject({
+        function_id,
+        data: isVoid ? 'void' : 'normal',
+        fx_context: isVoid ? b.fx_context : a.fx_context,
+        caller: { function_id: a.function_id },
+      })
       const { fx_context, ...rest } = frame
       expect(JSON.stringify(rest)).not.toContain(fx_context as string)
       if (isVoid) expect(frame).not.toHaveProperty('invocation_id')
       else {
         expect(frame.invocation_id).toEqual(expect.any(String))
-        socket.deliver({ type: 'invocationresult', invocation_id: frame.invocation_id, result: true })
+        socket.deliver({
+          type: 'invocationresult',
+          invocation_id: frame.invocation_id,
+          error: { code: 'FX_DENIED', message: 'callee exceeds the inherited bound' },
+        })
       }
     }
     await settle()
-    expect(socket.framesOf('invocationresult')).toEqual([expect.objectContaining({ invocation_id: a.invocation_id })])
+    expect(target).not.toHaveBeenCalled()
+    expect(socket.framesOf('invocationresult')).toEqual([
+      expect.objectContaining({
+        invocation_id: a.invocation_id,
+        error: expect.objectContaining({ code: 'FX_DENIED' }),
+      }),
+    ])
     expect(socket.framesOf('invocationresult')[0]).not.toHaveProperty('fx_context')
   })
 
@@ -134,14 +157,17 @@ describe('negotiated FX invocation frames', () => {
         release = resolve
       })
       let detached!: Promise<unknown>
-      const request = { function_id: 'remote::leaf', payload: {}, action: CallAction.Void() }
+      const request = { function_id: 'local::target', payload: {}, action: CallAction.Void() }
+      const target = vi.fn(() => null)
+      first.sdk.registerFunction(request.function_id, target)
+      second.sdk.registerFunction(request.function_id, target)
       first.sdk.registerFunction(a.function_id, async () => {
         detached = gate.then(() => first.sdk.call(request))
         return second.sdk.call(request)
       })
-      first.socket.open(features)
-      second.socket.open(features)
-      first.socket.deliver(a)
+      openFx(first.socket)
+      openFx(second.socket)
+          first.socket.deliver({ ...a, publication_id: first.socket.publicationId(a.function_id) })
       await settle()
       expect(first.socket.framesOf('invocationresult')[0].error).toMatchObject({
         message: expect.stringContaining('Restricted invocation context'),
@@ -150,6 +176,7 @@ describe('negotiated FX invocation frames', () => {
       await expect(detached).rejects.toThrow('Restricted invocation context')
       expect(invokes(first.socket)).toEqual([])
       expect(invokes(second.socket)).toEqual([])
+      expect(target).not.toHaveBeenCalled()
     } finally {
       await first.sdk.shutdown()
     }
@@ -171,42 +198,77 @@ describe('negotiated FX invocation frames', () => {
         failure = error
       }
     })
-    socket.open(features)
-    socket.deliver(a)
+    openFx(socket)
+    socket.deliver({ ...a, publication_id: socket.publicationId(a.function_id) })
     await settle()
     socket.drop()
     await fake.elapse(50)
     const replacement = fake.lastSocket()
     expect(replacement).not.toBe(socket)
-    replacement.open(features)
+    openFx(replacement)
     release()
     await settle()
     expect(failure).toMatchObject({ message: expect.stringContaining('Restricted invocation context') })
     expect(invokes(replacement)).toEqual([])
   })
 
-  it.each([undefined, '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'])(
-    'preserves the legacy child envelope with traceparent %s',
-    async (traceparent) => {
-      injectTraceparent.mockReturnValue(traceparent)
-      const { sdk, socket } = worker()
-      const { frame } = fxCases.deliveries[0]
-      sdk.registerFunction(frame.function_id, () =>
-        sdk.call({ function_id: 'remote::leaf', payload: undefined, action: CallAction.Void() }),
-      )
-      socket.open('legacy')
-      socket.deliver(frame)
-      await settle()
-      expect(invokes(socket)).toStrictEqual([
-        {
-          type: 'invokefunction',
-          function_id: 'remote::leaf',
+  it('does not buffer a scoped invocation if its socket closes during serialization', async () => {
+    fake.fakeClock()
+    const { sdk, socket } = worker()
+    let failed: unknown
+    const function_id = 'local::target'
+    const target = vi.fn(() => null)
+    sdk.registerFunction(function_id, target)
+    sdk.registerFunction(a.function_id, async () => {
+      try {
+        await sdk.call({
+          function_id,
+          payload: {
+            toJSON: () => {
+              socket.drop()
+              return null
+            },
+          },
           action: CallAction.Void(),
-          ...(traceparent === undefined ? {} : { traceparent }),
-        },
-      ])
-    },
-  )
+        })
+      } catch (error) {
+        failed = error
+      }
+    })
+    openFx(socket)
+    socket.deliver({ ...a, publication_id: socket.publicationId(a.function_id) })
+    await settle()
+    expect(failed).toMatchObject({ message: expect.stringContaining('Restricted invocation context') })
+    expect(invokes(socket)).toEqual([])
+    await fake.elapse(50)
+    const replacement = fake.lastSocket()
+    openFx(replacement)
+    expect(invokes(replacement)).toEqual([])
+    expect(target).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    undefined,
+    '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+  ])('preserves the legacy child envelope with traceparent %s', async (traceparent) => {
+    injectTraceparent.mockReturnValue(traceparent)
+    const { sdk, socket } = worker()
+    const { frame } = fxCases.deliveries[0]
+    sdk.registerFunction(frame.function_id, () =>
+      sdk.call({ function_id: 'remote::leaf', payload: undefined, action: CallAction.Void() }),
+    )
+    socket.open('legacy')
+    socket.deliver(frame)
+    await settle()
+    expect(invokes(socket)).toStrictEqual([
+      {
+        type: 'invokefunction',
+        function_id: 'remote::leaf',
+        action: CallAction.Void(),
+        ...(traceparent === undefined ? {} : { traceparent }),
+      },
+    ])
+  })
 })
 
 describe('remote invocation failures', () => {

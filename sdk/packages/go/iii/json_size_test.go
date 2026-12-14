@@ -243,7 +243,12 @@ func TestJSONReplayWriterAndReattachGuards(t *testing.T) {
 	pending := make(chan invocationOutcome, 1)
 	c.mu.Lock()
 	c.pending[id] = pending
-	c.offline = [][]byte{raw}
+	c.offline = []offlineFrame{{data: raw}}
+	// Model fresh replay bookkeeping without replacing the socket: the test
+	// needs to see the writer continue on it after both permanent rejections.
+	clear(c.publishedFunctions)
+	clear(c.publicationByToken)
+	clear(c.publicationByID)
 	c.mu.Unlock()
 	c.onConnect(nil)
 	select {
@@ -256,9 +261,9 @@ func TestJSONReplayWriterAndReattachGuards(t *testing.T) {
 		t.Fatal("replay pending leak")
 	}
 	// Deliberately bypass enqueue to exercise the final writer guard.
-	c.outbound <- raw
+	c.outbound <- outboundFrame{data: raw}
 	small, _ := MarshalMessage(&PongMessage{})
-	c.outbound <- small
+	c.outbound <- outboundFrame{data: small}
 	select {
 	case conn := <-continued:
 		if conn != socket {
@@ -398,7 +403,7 @@ func TestJSONFunctionSchemasRejectCombinedEnvelope(t *testing.T) {
 			}
 			if connected {
 				small, _ := MarshalMessage(&PongMessage{})
-				c.outbound <- small
+				c.outbound <- outboundFrame{data: small}
 				msgs := m.waitFor(func(msgs []map[string]json.RawMessage) bool { return countType(msgs, "pong") == 1 }, 3*time.Second)
 				if countType(msgs, "pong") != 1 || countRegister(msgs, string(MsgRegisterFunction), "schemas") != 0 {
 					t.Fatal("rejected registration reached socket or continuation failed")

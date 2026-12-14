@@ -18,6 +18,7 @@ mod interface;
 pub mod observable;
 pub mod observe;
 mod observer_set;
+mod payload_function_ref;
 mod process_marker;
 pub mod protocol;
 mod reporter;
@@ -131,6 +132,7 @@ pub mod errors {
 /// | `private` | none, or `bool` | [`RegisterFunction::private`] |
 /// | `observable` | `bool` | [`RegisterFunction::observable`] |
 /// | `local_dispatch` | `bool` | [`RegisterFunction::local_dispatch`] |
+/// | `bound` | `impl Into<Value>` | [`RegisterFunction::bound`] |
 ///
 /// The values other than `function_id` are expressions, evaluated each time
 /// a client registers the function.
@@ -166,6 +168,7 @@ pub use observe::{
     Observed, ObservedError, ObserverHandle, ObserverOptions, ObserverReason, ObserverStatus,
     Source, StateListener, Target,
 };
+pub use payload_function_ref::PayloadFunctionRef;
 #[allow(deprecated)]
 pub use protocol::TriggerAction;
 pub use protocol::{

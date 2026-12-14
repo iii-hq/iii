@@ -14,6 +14,7 @@ fn build_messages() -> Vec<(&'static str, Message)> {
         (
             "RegisterFunction",
             Message::RegisterFunction {
+                publication_id: None,
                 id: "bench.echo".to_string(),
                 description: Some("benchmark echo handler".to_string()),
                 request_format: None,
@@ -24,12 +25,14 @@ fn build_messages() -> Vec<(&'static str, Message)> {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
                 effects: None,
             },
         ),
         (
             "InvokeFunction",
             Message::InvokeFunction {
+                publication_id: None,
                 fx_context: None,
                 invocation_id: Some(invocation_id),
                 function_id: "bench.echo".to_string(),

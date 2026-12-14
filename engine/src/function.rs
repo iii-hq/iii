@@ -137,7 +137,14 @@ tokio::task_local! {
 
 struct PublishingHandler {
     handler: Arc<HandlerFn>,
+    requires_fx_publication: bool,
     in_progress: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FxMarker {
+    pub requires_policy: bool,
+    pub in_progress: bool,
 }
 
 struct PublicationGuard<'a> {
@@ -288,6 +295,16 @@ impl FunctionsRegistry {
     }
 
     pub fn register_function_ns(&self, namespace: &str, function_id: String, function: Function) {
+        self.register_function_with_fx_ns(namespace, function_id, function, false);
+    }
+
+    pub(crate) fn register_function_with_fx_ns(
+        &self,
+        namespace: &str,
+        function_id: String,
+        function: Function,
+        requires_fx_publication: bool,
+    ) {
         tracing::info!(
             "{} Function {} in namespace {}",
             "[REGISTERED]".green(),
@@ -305,6 +322,7 @@ impl FunctionsRegistry {
         let handler = function.handler.clone();
         let marker = Arc::new(PublishingHandler {
             handler: handler.clone(),
+            requires_fx_publication,
             in_progress: AtomicBool::new(true),
         });
         {
@@ -348,8 +366,10 @@ impl FunctionsRegistry {
         }
     }
 
-    /// True only while this exact, currently exposed handler awaits FX publication.
-    pub(crate) fn handler_is_publishing(
+    /// The registry exposes this immutable flag with the exact handler, before
+    /// the listener can supply graph evidence. An old marker cannot vouch for
+    /// its replacement. The publishing guard pins the flag through the read.
+    pub(crate) fn publishing_without_fx_policy(
         &self,
         namespace: &str,
         function_id: &str,
@@ -358,12 +378,34 @@ impl FunctionsRegistry {
         self.publishing
             .get(&(namespace, function_id) as &dyn FunctionKey)
             .is_some_and(|marker| {
-                Arc::ptr_eq(&marker.handler, handler)
-                    && marker.in_progress.load(Ordering::Acquire)
-                    && self.with_function(namespace, function_id, |function| {
-                        function.is_some_and(|function| Arc::ptr_eq(&function.handler, handler))
-                    })
+                !marker.requires_fx_publication && Arc::ptr_eq(&marker.handler, handler)
             })
+    }
+
+    /// Pin the marker (including its absence), then the visible function, as in
+    /// publication. The reader may inspect the graph, but not reenter the registry.
+    pub(crate) fn with_fx_marker<T>(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        read: impl FnOnce(Option<&Function>, Option<FxMarker>) -> T,
+    ) -> T {
+        let entry = self
+            .publishing
+            .entry((namespace.to_owned(), function_id.to_owned()));
+        self.with_function(namespace, function_id, |function| {
+            let marker = match &entry {
+                dashmap::mapref::entry::Entry::Occupied(entry) => Some(entry.get()),
+                dashmap::mapref::entry::Entry::Vacant(_) => None,
+            };
+            let exact = marker.zip(function).and_then(|(marker, function)| {
+                Arc::ptr_eq(&marker.handler, &function.handler).then(|| FxMarker {
+                    requires_policy: marker.requires_fx_publication,
+                    in_progress: marker.in_progress.load(Ordering::Acquire),
+                })
+            });
+            read(function, exact)
+        })
     }
 
     /// Commits only the callback for the still-exposed registration. Pin both
@@ -523,17 +565,24 @@ mod tests {
         let old_handler = old.handler.clone();
         let new_handler = new.handler.clone();
         let registry_weak = Arc::downgrade(&registry);
+        let publishing =
+            |registry: &FunctionsRegistry, ns: &str, id: &str, handler: &Arc<HandlerFn>| {
+                registry.with_fx_marker(ns, id, |current, marker| {
+                    current.is_some_and(|f| Arc::ptr_eq(&f.handler, handler))
+                        && marker.is_some_and(|m| m.in_progress)
+                })
+            };
         registry.set_observer_listener(Arc::new(move |_, ns, id, handler| {
             let registry = registry_weak.upgrade().unwrap();
-            assert!(registry.handler_is_publishing(ns, id, handler));
+            assert!(publishing(&registry, ns, id, handler));
             if Arc::ptr_eq(handler, &old_handler) {
                 registry.register_function_ns(ns, id.to_owned(), new.clone());
-                assert!(!registry.handler_is_publishing(ns, id, handler));
+                assert!(!publishing(&registry, ns, id, handler));
             } else {
                 assert!(Arc::ptr_eq(handler, &new_handler));
-                assert!(!registry.handler_is_publishing(ns, id, &old_handler));
+                assert!(!publishing(&registry, ns, id, &old_handler));
                 FunctionsRegistry::finish_fx_publication(handler);
-                assert!(!registry.handler_is_publishing(ns, id, handler));
+                assert!(!publishing(&registry, ns, id, handler));
             }
         }));
         registry.register_function(old._function_id.clone(), old);

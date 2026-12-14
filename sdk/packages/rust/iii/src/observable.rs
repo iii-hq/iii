@@ -875,6 +875,8 @@ pub(crate) struct FunctionEntry {
     pub(crate) id: String,
     /// Declares `args_format`, `private` or `observable: false`.
     declares_v2: bool,
+    /// Carries an FX bound or a payload reference schema declaration.
+    pub(crate) function_policy: bool,
     /// Has a handler here and was not registered with `local_dispatch(false)`.
     wants_local: bool,
     /// The namespace the engine registered it in (`functionregistered`).
@@ -913,11 +915,15 @@ pub(crate) struct FunctionEntry {
     /// The connection its `registerfunction` was last sent on, or
     /// [`NOT_SENT`].
     sent_epoch: AtomicU64,
+    // The wire reply, independent of observer hooks and their confirmation.
+    policy_reply: Mutex<Option<PolicyReply>>,
 }
 
 /// [`FunctionEntry::sent_epoch`] of a registration not sent on any
 /// connection (epoch 0 is the one before the first connection).
 const NOT_SENT: u64 = u64::MAX;
+
+type PolicyReply = (u64, Result<(uuid::Uuid, String), String>);
 
 impl FunctionEntry {
     pub(crate) fn new(
@@ -933,6 +939,7 @@ impl FunctionEntry {
         Self {
             id,
             declares_v2,
+            function_policy: false,
             wants_local: has_handler && local_option,
             namespace: ArcSwapOption::empty(),
             local_dispatch: AtomicBool::new(false),
@@ -950,7 +957,14 @@ impl FunctionEntry {
             ops: Mutex::new(None),
             registered,
             sent_epoch: AtomicU64::new(NOT_SENT),
+            policy_reply: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_function_policy(mut self, required: bool) -> Self {
+        self.function_policy = required;
+        self.wants_local &= !required;
+        self
     }
 
     /// One atomic load.
@@ -1053,6 +1067,25 @@ impl FunctionEntry {
 
     pub(crate) fn unmark_sent(&self) {
         self.sent_epoch.store(NOT_SENT, Ordering::Release);
+    }
+
+    pub(crate) fn set_policy_reply(&self, reply: Option<PolicyReply>) {
+        *self.policy_reply.lock().unwrap_or_else(|e| e.into_inner()) = reply;
+    }
+
+    pub(crate) fn policy_reply_on(
+        &self,
+        epoch: u64,
+    ) -> Option<Result<(uuid::Uuid, String), String>> {
+        if !self.sent_on(epoch) {
+            return None;
+        }
+        self.policy_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(answered, _)| *answered == epoch)
+            .map(|(_, result)| result.clone())
     }
 
     /// `register_function` returned: its observers may be acked.

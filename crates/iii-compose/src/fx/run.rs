@@ -28,6 +28,7 @@ use iii_fx_coverage::{FileTotal, Snapshot, Tool};
 use iii_fx_scan::{Call, Inferred, Observer, START, Scan, Schemas};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::error::FxError;
 use super::json::{Json, Obj, py_str};
@@ -36,6 +37,8 @@ use super::judge::{
 };
 use super::list::{Checked, Fault, build_list, called, interface_of};
 use super::places::{Given, resolve_addresses, resolve_paths};
+use super::stack::{CallsReader, Registered};
+use super::tiers::bound::Bound;
 
 /// An outside connection of a step, without the traffic to the engine.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -171,6 +174,7 @@ pub trait Driver {
     fn start(&mut self) -> impl Future<Output = Result<Started, RunError>> + Send;
 
     /// What the engine has for each function (`engine::functions::info`), by id.
+    /// A bound here must be verified against the recorded publication's connection.
     fn catalog(
         &mut self,
         functions: &BTreeSet<String>,
@@ -235,6 +239,10 @@ pub struct Observed {
     /// Each function that a worker of the run registered, with the worker.
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub registered: IndexMap<String, String>,
+    /// Registration events through the catalog read, oldest first. Display names
+    /// in `registered` or the catalog itself are not evidence of a bound's owner.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub publications: Vec<Registered>,
 }
 
 /// The driver of a recorded run: it gives back the recorded steps, in order.
@@ -263,13 +271,29 @@ impl Driver for Replay {
         &mut self,
         functions: &BTreeSet<String>,
     ) -> Result<IndexMap<String, Json>, RunError> {
-        Ok(self
-            .observed
-            .catalog
-            .iter()
-            .filter(|(id, _)| functions.contains(*id))
-            .map(|(id, detail)| (id.clone(), detail.clone()))
-            .collect())
+        let mut publications = CallsReader::new();
+        for row in &self.observed.publications {
+            publications.record(row.clone());
+        }
+        let owner = &self.observed.worker;
+        let mut out = IndexMap::new();
+        for (id, detail) in &self.observed.catalog {
+            if !functions.contains(id) {
+                continue;
+            }
+            let detail = if detail.get("bound").is_some() {
+                let invalid = |why| RunError::Replay(format!("catalog for `{id}`: {why}"));
+                let (namespace, connection) =
+                    recorded_identity(&publications, id, owner).map_err(invalid)?;
+                let value = serde_json::to_value(detail)
+                    .map_err(|error| RunError::Replay(format!("catalog for `{id}`: {error}")))?;
+                publication_detail(id, namespace, owner, connection, value).map_err(invalid)?
+            } else {
+                detail.clone()
+            };
+            out.insert(id.clone(), detail);
+        }
+        Ok(out)
     }
 
     async fn call(&mut self, run: Run<'_>) -> Result<Step, RunError> {
@@ -320,6 +344,60 @@ impl Driver for Replay {
     async fn registered(&mut self) -> Result<IndexMap<String, String>, RunError> {
         Ok(self.observed.registered.clone())
     }
+}
+
+/// The current connection of the only exact worker/namespace that published the bare ID.
+pub(super) fn recorded_identity<'a>(
+    publications: &'a CallsReader,
+    function_id: &str,
+    owner: &str,
+) -> Result<(&'a str, Option<&'a str>), &'static str> {
+    publications
+        .publication(function_id)
+        .filter(|(namespace, worker, _)| *worker == owner && !namespace.trim().is_empty())
+        .map(|(namespace, _, connection)| (namespace, connection))
+        .ok_or("no unambiguous recorded namespace and owner")
+}
+
+pub(super) fn publication_detail(
+    function_id: &str,
+    namespace: &str,
+    owner: &str,
+    recorded_owner_id: Option<&str>,
+    mut detail: Value,
+) -> Result<Json, &'static str> {
+    if [
+        ("function_id", function_id),
+        ("namespace", namespace),
+        ("worker_name", owner),
+    ]
+    .into_iter()
+    .any(|(field, expected)| detail.get(field).and_then(Value::as_str) != Some(expected))
+    {
+        return Err("catalog identity does not match the recorded publication");
+    }
+    match detail.get("private") {
+        Some(Value::Bool(true)) => {
+            // Keep the private function's existing evidence, not its bound.
+            if let Some(fields) = detail.as_object_mut() {
+                fields.remove("bound");
+                fields.remove("bound_owner_id");
+            }
+        }
+        Some(Value::Bool(false)) | None => {
+            if let Some(bound) = detail.get("bound") {
+                let recorded = recorded_owner_id.filter(|id| !id.trim().is_empty());
+                if recorded.is_none()
+                    || detail.get("bound_owner_id").and_then(Value::as_str) != recorded
+                {
+                    return Err("cannot prove that the bound belongs to the recorded connection");
+                }
+                Bound::parse(bound)?;
+            }
+        }
+        Some(_) => return Err("invalid private flag"),
+    }
+    Ok(Json::from(&detail))
 }
 
 /// A path:// worker of the run, whose source the check reads.

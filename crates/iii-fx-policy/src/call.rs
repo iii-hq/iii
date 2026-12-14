@@ -134,6 +134,29 @@ impl CallSummary {
     pub fn unknown(&self) -> &[FunctionId] {
         &self.unknown
     }
+
+    /// Joins evidence without changing the called function's identity.
+    pub(crate) fn joined<'a>(&self, parts: impl Iterator<Item = &'a Self>) -> Self {
+        let mut summary = self.clone();
+        for part in parts {
+            summary.read.extend_from_slice(&part.read);
+            summary.write.extend_from_slice(&part.write);
+            summary.delete.extend_from_slice(&part.delete);
+            summary.connects.extend_from_slice(&part.connects);
+            summary.unnamed_connections = summary
+                .unnamed_connections
+                .saturating_add(part.unnamed_connections);
+            summary.io |= part.io;
+            summary.grade = summary.grade.min(part.grade);
+            summary.unknown.extend_from_slice(&part.unknown);
+        }
+        summary.read = normalized(summary.read);
+        summary.write = normalized(summary.write);
+        summary.delete = normalized(summary.delete);
+        summary.connects = normalized(summary.connects);
+        summary.unknown = normalized(summary.unknown);
+        summary
+    }
 }
 
 /// Builds a `CallSummary` in Rust, with the ceilings applied. The chain grade is

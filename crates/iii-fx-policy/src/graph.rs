@@ -16,6 +16,7 @@
 //! Snapshots are immutable and versioned by SHA-256 over a length-prefixed
 //! binary encoding. No timestamp, counter or random hasher takes part in a version.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -205,7 +206,43 @@ pub struct FunctionView {
     pub version: String,
 }
 
+/// Selects the called function's base evidence for summary composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryMode {
+    /// Use the called function's full entry closure.
+    Entry,
+    /// Use the called function's current hop, without its entry copies.
+    Hop,
+}
+
 impl FunctionView {
+    /// Composes `(effective, restriction_guard)` for the called function.
+    /// Every resolved reference contributes its full entry in either mode.
+    /// The guard also carries the references' entry copies, and in entry mode
+    /// the called function's entry copies. Always check the effective summary
+    /// first; the guard can only veto an otherwise allowed call.
+    ///
+    /// Reference validation and scope limits are the caller's responsibility.
+    /// With no references, both summaries are borrowed from this view.
+    #[must_use]
+    pub fn summaries_with_refs(
+        &self,
+        mode: SummaryMode,
+        references: &[&FunctionView],
+    ) -> (Cow<'_, CallSummary>, Cow<'_, CallSummary>) {
+        let (effective, guard) = match mode {
+            SummaryMode::Entry => (&self.entry, &self.guard),
+            SummaryMode::Hop => (&self.hop, &self.hop),
+        };
+        if references.is_empty() {
+            return (Cow::Borrowed(effective), Cow::Borrowed(guard));
+        }
+        (
+            Cow::Owned(effective.joined(references.iter().map(|view| &view.entry))),
+            Cow::Owned(guard.joined(references.iter().map(|view| &view.guard))),
+        )
+    }
+
     /// Decides the entry of this function. The first answer is the real entry
     /// summary; the copies then add restrictions only. The call is allowed only
     /// when both allow it, so no copy can grant, and no grant is merged in.

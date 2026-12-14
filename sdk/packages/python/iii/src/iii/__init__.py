@@ -16,7 +16,9 @@ from .iii_constants import (
     DEFAULT_ENGINE_URL,
     ConnectionStateCallback,
     FxEffects,
+    FxFunctionBound,
     FxGrant,
+    FxInlineBound,
     FxOptions,
     FxTier,
     FxTierGrade,
@@ -53,6 +55,7 @@ from .observe_types import (
     Target,
 )
 from .observer_handle import ObserverHandle
+from .payload_function_ref import PayloadFunctionRef
 from .stream import IStream
 from .streams import InputStream, OutputStream, Pipe, StreamInfo
 from .types import (
@@ -75,7 +78,9 @@ __all__ = [
     "DEFAULT_ENGINE_URL",
     "fn",
     "FxEffects",
+    "FxFunctionBound",
     "FxGrant",
+    "FxInlineBound",
     "FxOptions",
     "FxTier",
     "FxTierGrade",
@@ -96,6 +101,7 @@ __all__ = [
     "EnqueueResult",
     # Types
     "IIIClient",
+    "PayloadFunctionRef",
     "StreamRequest",
     "StreamResponse",
     # Streams

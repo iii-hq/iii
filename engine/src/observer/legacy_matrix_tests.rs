@@ -27,12 +27,15 @@
 //!   features), and from those the 19 rows keep the v0.25 result too
 //!   (decision 60).
 
-use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+use std::{
+    borrow::Cow,
+    sync::{Arc, Mutex, atomic::AtomicUsize},
+};
 
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use super::{Completed, Delivery, InvocationId, Payload, project};
+use super::{Completed, Delivery, InvocationId, Part, Payload, project};
 use crate::{
     engine::{Engine, EngineTrait, Handler, Outbound, RegisterFunctionRequest},
     function::FunctionResult,
@@ -86,10 +89,10 @@ fn old_fires(on: &str) -> (bool, bool) {
 
 /// v0.25 `dispatch::project`, transcribed.
 fn old_payload(deliver: &str, capture: [bool; 5], c: &Completed) -> Value {
-    let shipped = |v: Option<&Value>| v.cloned().unwrap_or(Value::Null);
+    let shipped = |part| c.part_value(part).map_or(Value::Null, Cow::into_owned);
     match deliver {
-        "input" => return shipped(c.input_value()),
-        "output" => return shipped(c.output_value()),
+        "input" => return shipped(Part::Input),
+        "output" => return shipped(Part::Output),
         _ => {}
     }
     let mut m = Map::new();
@@ -102,18 +105,18 @@ fn old_payload(deliver: &str, capture: [bool; 5], c: &Completed) -> Value {
         "status".into(),
         if c.success { "success" } else { "error" }.into(),
     );
-    for (wanted, key, value) in [
-        (capture[0], "input", c.input_value()),
-        (capture[2], "error", c.error_value()),
-        (capture[3], "caller", c.caller_value()),
-        (capture[4], "metadata", c.metadata_value()),
+    for (wanted, key, part) in [
+        (capture[0], "input", Part::Input),
+        (capture[2], "error", Part::Error),
+        (capture[3], "caller", Part::Caller),
+        (capture[4], "metadata", Part::Metadata),
     ] {
-        if wanted && let Some(value) = value {
-            m.insert(key.into(), value.clone());
+        if wanted && let Some(value) = c.part_value(part) {
+            m.insert(key.into(), value.into_owned());
         }
     }
     if capture[1] && c.success {
-        m.insert("output".into(), shipped(c.output_value()));
+        m.insert("output".into(), shipped(Part::Output));
     }
     m.insert("started_at_ms".into(), c.started_at_ms.into());
     m.insert(

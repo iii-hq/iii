@@ -540,6 +540,7 @@ describe('worker → engine: what the SDK builds equals the fixture', () => {
     })
     expect(features).toEqual([
       'fx.context.v1',
+      'fx.publication.v1',
       'observe.v1',
       'observe.v2',
       'observe.capture',
