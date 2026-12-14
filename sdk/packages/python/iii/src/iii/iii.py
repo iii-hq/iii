@@ -2966,9 +2966,9 @@ class III:
         handler raises, ``BaseException``s such as ``KeyboardInterrupt`` and
         ``SystemExit`` included, reaches the caller as an
         :class:`InvocationError` with the original as its ``__cause__``: an
-        ``InvocationError`` the handler raised keeps its code, anything else
-        is ``invocation_failed`` (for a ``Void`` call nothing reaches the
-        caller: the error is logged).
+        ``InvocationError`` the handler raised with a string code and message
+        keeps its code, anything else is ``invocation_failed`` (for a ``Void``
+        call nothing reaches the caller: the error is logged).
 
         ``metadata`` is any JSON value; the handler receives it beside the
         payload, and ``None`` is no metadata.

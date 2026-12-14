@@ -210,9 +210,10 @@ Keep the details the engine handled for you:
 
 - **Errors:** the engine treated a status of 400 or more as a failure and passed the `error.code`
   and `error.message` of a JSON error body to the caller. An error that a handler throws or raises
-  reaches the caller as `invocation_failed` with your message, unless it is an `InvocationError`:
-  that one keeps its code. The examples throw one with the service's code, so callers and observer
-  filters that match on service codes such as `LIMIT_EXCEEDED` keep working.
+  reaches the caller as `invocation_failed` with your message, unless it is an `InvocationError`
+  with a string code and message: that one keeps its code. The examples throw one with the service's
+  code, so callers and observer filters that match on service codes such as `LIMIT_EXCEEDED` keep
+  working.
 - **Redirects:** the engine never followed redirects, and returned a 1xx or 3xx response as a
   success with no result unless its body was JSON. The examples do the same. Following a redirect
   can also send the `Authorization` header to another host, so keep redirects off unless the
