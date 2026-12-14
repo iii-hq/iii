@@ -121,6 +121,50 @@ engine:
 
 Host requirements (hardware virtualization, the embedded guest init) belong to `sandbox-libkrun`.
 
+### Sealed worker start (adapter contract 1.8)
+
+The optional `boundary` on `sandbox::create` remains a developer check for an ephemeral sandbox.
+The production worker-start contract accepts **no boundary input**: the caller cannot select a VM,
+jail, or security tier. This is a wire contract only. It adds no public `sandbox::*` operation,
+production sealing, or CLI switch.
+
+A caller must check `AdapterInfo::supports_worker_seal()` (contract major 1, minor ≥ 8, and an
+explicit `worker.seal` capability), then call the adapter's `worker::start-sealed` directly.
+Adding fields to ordinary `worker::start` would let an older adapter ignore them and start unsealed.
+If the capability or operation is missing, or the sealed start fails, never retry as `worker::start`.
+
+The request carries `auth`, `state_key`, `worker_name`, `source`, `env`, `engine_url`, optional
+`build`, and a mandatory `seal`. Validate the request before starting any resources. Install and
+verify both restrictions before any untrusted worker code runs; if either cannot be enforced, fail the start.
+
+- `seal.mounts` is the complete mount list. Each entry names `host_path`, `guest_path`, `kind`
+  (`file` or `directory`), and `read_only`. Before starting the worker, authorize each source,
+  resolve it under the adapter's allowed roots, and pin the resolved object. Check the kind of
+  that object and mount it without resolving the path again. Keep the object pinned and enforce
+  its access mode for the lifetime of the run. Reject overlapping mounts; never expose a parent
+  directory to grant access to one file.
+- `seal.network` is the complete list of permitted `{host, port}` destinations. Match an exact DNS
+  name or IP address and port; no wildcards, port-only grants, or implicit redirect targets. Trusted
+  Compose must include the guest-visible engine destination when needed: `engine_url` routes the
+  connection but does not grant it. An empty list grants nothing for that resource.
+
+Ready returns `{run: {vm_id, instance, seal_id}, boundary}`. The caller supplies a fresh `seal_id`
+(32 lowercase hex digits) for each start; it correlates the request, not credentials or a grade.
+For the ready reply, match `seal_id` to the request. Retain all three run fields to correlate later
+notifications; never use a timestamp. A restart needs a new receipt. The returned `vm` or
+`jail` describes the mechanism the adapter actually used, for diagnostics only.
+
+Subscribe to the trusted adapter's control-plane `worker::on-seal-breach` **before** starting the
+worker; do not accept worker self-reports. A notice is `{run, event}` for a refused connection;
+`event` contains only `sequence`, `at_ms`, `host`, and `port`, not credentials, environment, or URL paths.
+Reconcile notices against the ready receipt. If catch-up is needed, call `worker::seal-events` once
+with that run and `after` (initially `0`, then the last confirmed sequence). Its response is
+`{run, events, next, dropped}`. Check run identity and sequence continuity before advancing to `next`;
+use sequence, not `at_ms`, for ordering. A missing or different run, a cursor gap, or `dropped > 0`
+means the evidence is incomplete: fail closed, even if `events` is empty.
+
+See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, denial, and catch-up with a dropped event.
+
 ## Functions
 
 All 16 functions are called with `iii.call({ function_id, payload, timeoutMs })`. Recommended `timeoutMs` is in each table; lifecycle ops have meaningful timeout pressure, filesystem ops generally don't (the daemon is local).

@@ -20,6 +20,13 @@ pub const WORKER_PREPARE: &str = "worker::prepare";
 /// publish `sandbox::worker::build`. Since contract 1.3 ([`FEATURE_BUILD`](crate::FEATURE_BUILD)).
 pub const WORKER_BUILD: &str = "worker::build";
 pub const WORKER_START: &str = "worker::start";
+/// Direct adapter operations for [`crate::FEATURE_WORKER_SEAL`]. Not ephemeral router IDs.
+/// A missing sealed-start operation must not be retried as [`WORKER_START`].
+pub const WORKER_START_SEALED: &str = "worker::start-sealed";
+/// Read retained denials after a cursor for a particular sealed instance.
+pub const WORKER_SEAL_EVENTS: &str = "worker::seal-events";
+/// Adapter-originated notification of a refused outbound connection on a sealed instance.
+pub const WORKER_ON_SEAL_BREACH: &str = "worker::on-seal-breach";
 pub const WORKER_STATUS: &str = "worker::status";
 pub const WORKER_LOGS: &str = "worker::logs";
 pub const WORKER_STOP: &str = "worker::stop";
