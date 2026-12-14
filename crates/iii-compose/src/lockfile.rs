@@ -1649,6 +1649,22 @@ mod tests {
     }
 
     #[test]
+    fn comment_lines_after_the_lock_are_not_fields() {
+        // `iii build --publish` records its source hashes this way: the readers refuse an
+        // unknown key, and none of them sees a comment.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.lock");
+        let yaml = serde_yaml::to_string(&lock()).unwrap();
+        std::fs::write(
+            &path,
+            format!("{yaml}# source-hash: state {}\n", "a".repeat(64)),
+        )
+        .unwrap();
+
+        assert_eq!(load(&path).unwrap().unwrap(), lock());
+    }
+
+    #[test]
     fn atomic_write_leaves_a_parseable_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker-compose.lock");
