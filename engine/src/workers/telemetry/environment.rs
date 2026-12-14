@@ -289,7 +289,17 @@ fn write_telemetry_yaml(state: &TelemetryYaml) {
     }
 }
 
+/// Serializes reading and creating `~/.iii/telemetry.yaml` within this
+/// process. Events can be built concurrently (a compose start and its finish),
+/// and on a first run with no readable machine id each caller would otherwise
+/// read the missing file and generate its own random fallback id, so the two
+/// events would carry different `distinct_id`s.
+static TELEMETRY_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn load_or_migrate_v2_state() -> TelemetryYaml {
+    let _guard = TELEMETRY_STATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = telemetry_config_path();
     let parsed = read_telemetry_yaml(&path);
 
@@ -297,7 +307,12 @@ fn load_or_migrate_v2_state() -> TelemetryYaml {
         && state.version == Some(TELEMETRY_SCHEMA_VERSION)
     {
         let mut changed = false;
-        if state.identity.device_id.is_none() {
+        if state
+            .identity
+            .device_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
             state.identity.device_id = Some(generate_new_device_id());
             changed = true;
         }
@@ -596,6 +611,47 @@ mod tests {
         unsafe {
             env::remove_var("HOME");
         }
+    }
+
+    #[test]
+    #[serial]
+    fn concurrent_first_runs_share_one_device_id() {
+        // A compose start and its finish can build their events at the same
+        // time on a first run. Both must see the one id the first caller made.
+        let dir = tempfile::tempdir().unwrap();
+        unsafe {
+            env::set_var("HOME", dir.path());
+        }
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8).map(|_| scope.spawn(ensure_device_id)).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let stored = read_config_key("identity", "device_id");
+        unsafe {
+            env::remove_var("HOME");
+        }
+        assert!(ids.iter().all(|id| !id.is_empty() && id == &ids[0]));
+        assert_eq!(stored.as_deref(), Some(ids[0].as_str()));
+    }
+
+    #[test]
+    #[serial]
+    fn an_empty_device_id_is_replaced_when_the_state_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        unsafe {
+            env::set_var("HOME", dir.path());
+        }
+        let path = telemetry_config_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "version: 2\nidentity:\n  device_id: \"\"\n").unwrap();
+        let loaded = load_or_migrate_v2_state();
+        let stored = read_telemetry_yaml(&path);
+        unsafe {
+            env::remove_var("HOME");
+        }
+        let id = loaded.identity.device_id.expect("an id is created");
+        assert!(!id.is_empty());
+        assert_eq!(stored.and_then(|s| s.identity.device_id), Some(id));
     }
 
     #[test]
