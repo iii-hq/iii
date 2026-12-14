@@ -72,6 +72,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          # Only main saves (2026-12-12: the cache sat at 11.7 of its 10 GB, 9.7 GB of it saved by pull requests,
+          # and 7 of 16 sampled restores missed): a pull request restores main's and does not push it out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: engine
 
       - name: Build iii (debug, all-features)
@@ -117,6 +120,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: engine-coverage
 
       - uses: taiki-e/install-action@cargo-llvm-cov
@@ -181,6 +185,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: engine-benches
 
       - name: Check benches compile
@@ -325,6 +330,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: engine
 
       - name: Regenerate CLI reference pages
@@ -360,6 +366,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: compose-test-${{ matrix.os }}
 
       # Process-group and job-object behaviour cannot be cross-checked: only the
@@ -388,6 +395,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: compose-sandbox-e2e-linux
 
       # Public GitHub-hosted Linux runners expose /dev/kvm as of April 2024
@@ -439,6 +447,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ matrix.target }}
 
       - name: Install musl tools
@@ -667,6 +676,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: sdk-rust
 
       - name: Check formatting
