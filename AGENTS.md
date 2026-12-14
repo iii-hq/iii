@@ -38,7 +38,8 @@ iii cloud login                   # sign in to iii cloud (device code; in CI set
 iii cloud whoami [--json]         # who is signed in and their teams; with III_TOKEN, what the key is for
 iii cloud logout                  # forget the saved session (~/.iii/cloud.toml)
 iii build [-f <compose>] [--publish]
-                                  # pack path:// containers as bundles; --publish: private registry workers
+                                  # pack path:// containers as bundles (Node, Python) or binaries (Rust, Go; --target <triple>);
+                                  # --publish: private registry workers
                                   # + .iii/cloud/worker-compose.yaml and .lock
 iii cloud deploy [--env <name>] [--dir <path> | --commit <sha>] [--wait [--timeout <dur>]] [--confirm] [--json]
                                   # sends the folder's code (uploads.create; .gitignore/.iiicloudignore, 100 MB,

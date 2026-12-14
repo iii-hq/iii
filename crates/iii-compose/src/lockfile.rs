@@ -107,6 +107,11 @@ impl PreparedLock {
     pub fn write_if_changed(&self) -> Result<()> {
         validate(&self.path, &self.lock)?;
         self.check_platforms()?;
+        self.write_text()
+    }
+
+    /// Writes the lock when it changed, without the checks of [`Self::write_if_changed`].
+    fn write_text(&self) -> Result<()> {
         if !self.changed {
             return Ok(());
         }
@@ -292,13 +297,15 @@ pub async fn prepare(
 /// Writes the lock beside `compose`, taking each container of `published` as already resolved
 /// (a private package the registry resolved for a publish key, which compose's own resolve, a
 /// bearer-token client, cannot do) and resolving every other `package://` container as `up`
-/// does. `iii build --publish` uses it for `.iii/cloud/worker-compose.lock`.
+/// does. `iii build --publish` uses it for `.iii/cloud/worker-compose.lock`. That lock is installed
+/// by iii cloud, not here, so a binary needs no build for this host.
 pub async fn lock_published(
     compose: &mut ComposeFile,
     published: BTreeMap<String, ResolvedPackage>,
 ) -> Result<()> {
     let prepared = prepare_metadata_with_selections(
         compose,
+        false,
         &BTreeSet::new(),
         &BTreeMap::new(),
         |key, reference, range, platform| {
@@ -319,7 +326,7 @@ pub async fn lock_published(
         },
     )
     .await?;
-    prepared.write_if_changed()
+    prepared.write_text()
 }
 
 /// Uses only the exact resolution in an existing lock.
@@ -456,6 +463,7 @@ pub(crate) async fn prepare_metadata_with_versions(
 ) -> Result<PreparedLock> {
     prepare_metadata_with_selections(
         compose,
+        true,
         force,
         selected_versions,
         |key, reference, range, platform| async move {
@@ -483,6 +491,7 @@ pub(crate) async fn prepare_metadata_reusing_selections(
     force.extend(selected_versions.keys().cloned());
     prepare_metadata_with_selections(
         compose,
+        true,
         &force,
         selected_versions,
         |key, reference, range, platform| {
@@ -541,6 +550,7 @@ pub(crate) async fn prepare_metadata_with_plan(
     force.extend(versions.keys().cloned());
     prepare_metadata_with_selections(
         compose,
+        true,
         &force,
         versions,
         |key, reference, range, platform| {
@@ -613,6 +623,7 @@ where
 {
     prepare_metadata_with_selections(
         compose,
+        true,
         force,
         versions,
         |key, reference, range, platform| {
@@ -625,6 +636,7 @@ where
 
 async fn prepare_metadata_with_selections<F, Fut>(
     compose: &mut ComposeFile,
+    check_host: bool,
     force: &BTreeSet<String>,
     selected_versions: &BTreeMap<String, String>,
     resolve: F,
@@ -711,8 +723,11 @@ where
         graphs,
     };
     validate(&path, &lock)?;
-    for (key, entry) in &lock.containers {
-        crate::registry::check_package_platform(key, &entry.resolved, entry.platform())?;
+    // A lock written for iii cloud (`lock_published`) is not installed here: iii cloud checks its builds.
+    if check_host {
+        for (key, entry) in &lock.containers {
+            crate::registry::check_package_platform(key, &entry.resolved, entry.platform())?;
+        }
     }
     attach_entries(&lock, compose);
     let changed = previous.as_ref() != Some(&lock);
@@ -1634,6 +1649,22 @@ mod tests {
     }
 
     #[test]
+    fn comment_lines_after_the_lock_are_not_fields() {
+        // `iii build --publish` records its source hashes this way: the readers refuse an
+        // unknown key, and none of them sees a comment.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.lock");
+        let yaml = serde_yaml::to_string(&lock()).unwrap();
+        std::fs::write(
+            &path,
+            format!("{yaml}# source-hash: state {}\n", "a".repeat(64)),
+        )
+        .unwrap();
+
+        assert_eq!(load(&path).unwrap().unwrap(), lock());
+    }
+
+    #[test]
     fn atomic_write_leaves_a_parseable_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker-compose.lock");
@@ -2328,5 +2359,36 @@ mod tests {
         assert_eq!(entry.resolved, package);
         // `up --frozen` and `iii cloud deploy` read it back as the declaration's own lock.
         assert!(frozen_lock(&compose).is_ok());
+    }
+
+    /// The lock iii cloud deploys is not installed here: a binary with no build for this host
+    /// (only the cloud's) is locked all the same.
+    #[tokio::test]
+    async fn a_published_binary_needs_no_build_for_this_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let mut compose = ComposeFile::parse(
+            "containers:\n  calc:\n    worker: package://@acme/calc\n    version: 0.4.2\n",
+            &path,
+        )
+        .unwrap();
+        let mut package = placed_package("binary");
+        package.name = "@acme/calc".to_string();
+        package.version = "0.4.2".to_string();
+        package.artifacts = BTreeMap::from([(
+            "riscv64gc-unknown-linux-gnu".to_string(),
+            RegistryArtifact {
+                url: "https://example.com/calc".to_string(),
+                sha256: "d".repeat(64),
+            },
+        )]);
+        lock_published(
+            &mut compose,
+            BTreeMap::from([("calc".to_string(), package.clone())]),
+        )
+        .await
+        .unwrap();
+        let locked = load(&lock_path(&path)).unwrap().unwrap();
+        assert_eq!(locked.containers["calc"].resolved, package);
     }
 }
