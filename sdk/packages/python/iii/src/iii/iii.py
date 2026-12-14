@@ -2091,11 +2091,7 @@ class III:
                     InvocationResultMessage(
                         invocation_id=invocation_id,
                         function_id=path,
-                        error={
-                            "code": "invocation_failed",
-                            "message": str(e),
-                            "stacktrace": traceback.format_exc(),
-                        },
+                        error=_handler_error_body(e),
                     )
                 )
             return

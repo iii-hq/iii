@@ -95,11 +95,11 @@ function rejectionBody(error: unknown): { code: string; message: string } {
  * The error a handler's failure becomes, the same on the local and the remote
  * path: an {@link InvocationError} (thrown by the handler, or a call it made
  * that failed, rethrown) keeps its code, message and stacktrace; anything else
- * is `invocation_failed`. The Go and Rust SDKs do the same. A code that is not
- * a string is not kept: the engine could not decode the answer.
+ * is `invocation_failed`. The Go and Rust SDKs do the same. A code or message
+ * that is not a string is not kept: the engine could not decode the answer.
  */
 export function handlerErrorBody(error: unknown): ErrorBody {
-  if (error instanceof InvocationError && typeof error.code === 'string') {
+  if (error instanceof InvocationError && typeof error.code === 'string' && typeof error.message === 'string') {
     const prefix = `${error.code}: `
     return {
       code: error.code,

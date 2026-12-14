@@ -7,7 +7,7 @@ vi.resetModules()
 const fake = await import('./observe-fake-engine')
 const { registerWorker } = await import('../src/index')
 const { InvocationError, StreamAbortedError } = await import('../src/errors')
-const { functionRegistered, invokeFunction, resultOf, settle } = fake
+const { functionRegistered, invokeFunction, observerInfo, resultOf, settle } = fake
 
 let sdk: IIIClient | undefined
 afterEach(async () => {
@@ -48,7 +48,7 @@ function worker() {
 }
 
 describe('a handler that throws an InvocationError', () => {
-  it('answers a routed call with its code, message and own stacktrace', async () => {
+  it('answers a call from the engine with its code, message and own stacktrace', async () => {
     const { socket } = worker()
     socket.deliver(invokeFunction('orders::get', {}, { invocation_id: 'i-1' }))
     socket.deliver(invokeFunction('orders::pay', {}, { invocation_id: 'i-2' }))
@@ -79,5 +79,55 @@ describe('a handler that throws an InvocationError', () => {
     expect(local).toBeInstanceOf(InvocationError)
     expect(local).toMatchObject({ code: 'NOT_FOUND', message: 'NOT_FOUND: no order o-9', function_id: 'orders::get' })
     expect(local.stacktrace).toBeUndefined()
+  })
+
+  it('answers with the code of a failed call it rethrows', async () => {
+    const { sdk, socket } = worker()
+    // the failed call's InvocationError is the handler's own rejection
+    sdk.registerFunction('orders::lookup', async () => sdk.call({ function_id: 'stock::check', payload: {} }))
+    socket.deliver(functionRegistered('orders::lookup'))
+    await settle()
+    socket.deliver(invokeFunction('orders::lookup', {}, { invocation_id: 'i-6' }))
+    await settle()
+    const out = socket.framesOf('invokefunction').find((f) => f.function_id === 'stock::check')
+    socket.deliver({
+      type: 'invocationresult',
+      invocation_id: out?.invocation_id,
+      function_id: 'stock::check',
+      error: { code: 'function_not_found', message: 'no function stock::check' },
+    })
+    await settle()
+    expect(resultOf(socket, 'i-6')?.error).toEqual({ code: 'function_not_found', message: 'no function stock::check' })
+  })
+
+  it("shows its code to a deliver hook and its observers' filters", async () => {
+    const { sdk, socket } = worker()
+    sdk
+      .registerFunction('orders::find', async () => {
+        throw new InvocationError({ code: 'NOT_FOUND', message: 'no order o-9' })
+      })
+      .onObservationDeliver(async (call, observers) => ({
+        error: call.error,
+        matched: observers.filter((obs) => obs.matches(call)).map((obs) => obs.id),
+      }))
+    socket.deliver(
+      functionRegistered('orders::find', [
+        observerInfo('missing', 'alerts::missing', {
+          capture: ['error'],
+          filters: { 'error.code': { $eq: 'NOT_FOUND' } },
+        }),
+        observerInfo('crashes', 'alerts::crashes', {
+          capture: ['error'],
+          filters: { 'error.code': { $eq: 'invocation_failed' } },
+        }),
+      ]),
+    )
+    await settle()
+    const expected = { error: { code: 'NOT_FOUND', message: 'no order o-9' }, matched: ['missing'] }
+    // the local path, and a routed call from the engine
+    await expect(sdk.call({ function_id: 'orders::find', payload: {} })).resolves.toMatchObject(expected)
+    socket.deliver(invokeFunction('orders::find', {}, { invocation_id: 'i-7' }))
+    await settle()
+    expect(resultOf(socket, 'i-7')).toMatchObject({ result: expected, delivered: true })
   })
 })
