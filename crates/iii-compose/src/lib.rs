@@ -229,7 +229,8 @@ pub async fn run(cli: ComposeCli) -> i32 {
                 // fails here without a daemon to report it. Every failure the
                 // daemon did report stays silent. A failure after the start
                 // was reported (an occupied engine port) reports the
-                // declaration that start carried, not this default.
+                // declaration and namespace that start carried, not this
+                // default.
                 if start {
                     telemetry::report_up_never_started(
                         telemetry::ProjectShape::default(),
@@ -581,7 +582,7 @@ async fn serve_project(
     // report nothing. A file that fails to parse or a stale lock never gets
     // here: the error path in `run` reports the start alongside the failure.
     if start {
-        telemetry::report_up_started(shape, frozen).await;
+        telemetry::report_up_started(shape, frozen, &daemon_namespace).await;
     }
 
     // Installed before the first owned process starts (by `serve`, before an engine update's

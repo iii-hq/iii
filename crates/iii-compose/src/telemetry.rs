@@ -175,36 +175,56 @@ pub(crate) fn up_reports(properties: Value, result: Option<&OpResult>) -> Vec<Re
 /// Set once this process has reported the start of a startup.
 static UP_STARTED_REPORTED: AtomicBool = AtomicBool::new(false);
 
-/// The declaration the start reported, so a finish sent from an error path
-/// that no longer has the parsed file reports the same one.
-static UP_STARTED_SHAPE: OnceLock<ProjectShape> = OnceLock::new();
+/// What a start reported about its project: the declaration and the
+/// namespace. A finish sent from an error path that no longer has the parsed
+/// file reports the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartedProject {
+    pub(crate) shape: ProjectShape,
+    pub(crate) namespace: Option<String>,
+}
+
+/// The project the start of this process reported.
+static UP_STARTED_PROJECT: OnceLock<StartedProject> = OnceLock::new();
 
 /// Builds the `compose_up_started` report for one startup.
-pub(crate) fn up_started_report(shape: ProjectShape, frozen: bool) -> Report {
-    (UP_STARTED.to_string(), up_started_properties(shape, frozen))
+pub(crate) fn up_started_report(
+    shape: ProjectShape,
+    frozen: bool,
+    namespace: Option<&str>,
+) -> Report {
+    (
+        UP_STARTED.to_string(),
+        up_started_properties(shape, frozen, namespace),
+    )
 }
 
 /// Claims the start of the startup for this process, once.
-fn claim_up_started(shape: ProjectShape, frozen: bool) -> Option<Report> {
+fn claim_up_started(project: StartedProject, frozen: bool) -> Option<Report> {
     if UP_STARTED_REPORTED.swap(true, Ordering::AcqRel) {
         return None;
     }
-    let _ = UP_STARTED_SHAPE.set(shape);
-    Some(up_started_report(shape, frozen))
+    let report = up_started_report(project.shape, frozen, project.namespace.as_deref());
+    let _ = UP_STARTED_PROJECT.set(project);
+    Some(report)
 }
 
-/// The declaration a failed startup reports: the one its start reported,
-/// or, when nothing reported a start, the one the error path has.
-fn failure_shape(started: Option<ProjectShape>, fallback: ProjectShape) -> ProjectShape {
-    started.unwrap_or(fallback)
+/// The project a failed startup reports: the one its start reported, or,
+/// when nothing reported a start, the one the error path has.
+fn failure_project(started: Option<&StartedProject>, fallback: StartedProject) -> StartedProject {
+    started.cloned().unwrap_or(fallback)
 }
 
 /// Reports that a startup began, unless this process already did.
 ///
 /// Never waited for: a startup must not be held or failed by its report. The
 /// send is kept, so a process that leaves early finishes it first.
-pub(crate) async fn report_up_started(shape: ProjectShape, frozen: bool) {
-    if let Some(report) = claim_up_started(shape, frozen) {
+pub(crate) async fn report_up_started(shape: ProjectShape, frozen: bool, namespace: &str) {
+    let project = StartedProject {
+        shape,
+        namespace: Some(namespace.to_string()),
+    };
+    if let Some(report) = claim_up_started(project, frozen) {
         UP_STARTED_SEND.spawn(vec![report]);
     }
 }
@@ -213,21 +233,29 @@ pub(crate) async fn report_up_started(shape: ProjectShape, frozen: bool) {
 ///
 /// A startup that failed before it reported its start sends that start in
 /// the same batch, so every finish has a start before it. One that already
-/// reported its start reports the declaration that start carried, since the
-/// error path no longer has the parsed file.
+/// reported its start reports the declaration and namespace that start
+/// carried, since the error path no longer has the parsed file.
 pub(crate) async fn report_up_never_started(shape: ProjectShape, frozen: bool, error_kind: &str) {
     if UP_REPORTED.load(Ordering::Acquire) {
         return;
     }
-    let shape = failure_shape(UP_STARTED_SHAPE.get().copied(), shape);
-    let mut reports: Vec<Report> = claim_up_started(shape, frozen).into_iter().collect();
+    // With no start reported, nothing was read, so the namespace is not known.
+    let project = failure_project(
+        UP_STARTED_PROJECT.get(),
+        StartedProject {
+            shape,
+            namespace: None,
+        },
+    );
+    let mut reports: Vec<Report> = claim_up_started(project.clone(), frozen)
+        .into_iter()
+        .collect();
     reports.extend(up_reports(
         up_properties(
             UpOutcome::Failed,
-            shape,
+            project.shape,
             frozen,
-            // Nothing was read, so the namespace is not known.
-            None,
+            project.namespace.as_deref(),
             Duration::ZERO,
             None,
             Some(error_kind),
@@ -287,17 +315,40 @@ impl UpOutcome {
     }
 }
 
-/// Properties of one `compose_up_started`: what the project declares, the
-/// same fields `compose_up_finished` carries, and nothing about an outcome.
-pub(crate) fn up_started_properties(shape: ProjectShape, frozen: bool) -> Value {
-    json!({
-        "containers_declared": shape.declared,
-        "source_local": shape.source_local,
-        "source_package": shape.source_package,
-        "managed_engine": shape.managed_engine,
-        "has_lockfile": shape.has_lockfile,
-        "frozen": frozen,
-    })
+/// The `compose_up_finished` properties a start cannot know yet.
+const OUTCOME_ONLY: [&str; 5] = [
+    "outcome",
+    "duration_ms",
+    "containers_ready",
+    "containers_failed",
+    "error_kind",
+];
+
+/// Properties of one `compose_up_started`: every property of
+/// `compose_up_finished` except those about the outcome.
+///
+/// Built from the finish's own properties, so a field the finish gains
+/// reaches the start too unless it is added to [`OUTCOME_ONLY`].
+pub(crate) fn up_started_properties(
+    shape: ProjectShape,
+    frozen: bool,
+    namespace: Option<&str>,
+) -> Value {
+    let mut properties = up_properties(
+        UpOutcome::Ready,
+        shape,
+        frozen,
+        namespace,
+        Duration::ZERO,
+        None,
+        None,
+    );
+    if let Some(object) = properties.as_object_mut() {
+        for key in OUTCOME_ONLY {
+            object.remove(key);
+        }
+    }
+    properties
 }
 
 /// Properties of one `compose_up_finished`.
@@ -659,14 +710,14 @@ mod tests {
 
     #[test]
     fn a_startup_reports_its_start_under_its_own_name() {
-        let (event, _) = up_started_report(ProjectShape::default(), false);
+        let (event, _) = up_started_report(ProjectShape::default(), false, None);
         assert_eq!(event, "compose_up_started");
         assert_eq!(event, UP_STARTED);
         assert_ne!(event, UP_FINISHED);
     }
 
     #[test]
-    fn a_start_carries_the_declaration_the_finish_carries_and_nothing_else() {
+    fn a_start_carries_everything_the_finish_carries_but_the_outcome() {
         let shape = ProjectShape {
             declared: 3,
             source_local: 1,
@@ -674,7 +725,7 @@ mod tests {
             managed_engine: true,
             has_lockfile: true,
         };
-        let started = up_started_properties(shape, true);
+        let started = up_started_properties(shape, true, Some("my-project"));
         let finished = up_properties(
             UpOutcome::Failed,
             shape,
@@ -695,22 +746,24 @@ mod tests {
                 "frozen",
                 "has_lockfile",
                 "managed_engine",
+                "namespace",
                 "source_local",
                 "source_package",
             ]
         );
-        for (key, value) in started {
-            assert_eq!(&finished[key], value, "{key} differs from the finish");
-        }
-        for absent in [
-            "outcome",
-            "error_kind",
-            "duration_ms",
-            "containers_ready",
-            "containers_failed",
-            "namespace",
-        ] {
-            assert!(!started.contains_key(absent), "{absent} reached the start");
+        assert_eq!(started["namespace"], "my-project");
+        // Every property of the finish is on the start, except the outcome.
+        let finished = finished.as_object().expect("the properties are an object");
+        for (key, value) in finished {
+            if OUTCOME_ONLY.contains(&key.as_str()) {
+                assert!(!started.contains_key(key), "{key} reached the start");
+            } else {
+                assert_eq!(
+                    started.get(key),
+                    Some(value),
+                    "{key} differs from the finish"
+                );
+            }
         }
     }
 
@@ -718,9 +771,13 @@ mod tests {
     async fn a_startup_reports_its_start_once() {
         // Whichever caller claims it first, the CLI's error path or `serve`,
         // every later claim in this process finds it already reported.
-        let _ = claim_up_started(ProjectShape::default(), false);
-        assert!(claim_up_started(ProjectShape::default(), false).is_none());
-        report_up_started(ProjectShape::default(), false).await;
+        let project = StartedProject {
+            shape: ProjectShape::default(),
+            namespace: None,
+        };
+        let _ = claim_up_started(project.clone(), false);
+        assert!(claim_up_started(project, false).is_none());
+        report_up_started(ProjectShape::default(), false, "default").await;
         assert!(UP_STARTED_REPORTED.load(Ordering::Acquire));
     }
 
@@ -745,14 +802,21 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_after_the_start_reports_the_declaration_the_start_reported() {
-        let parsed = ProjectShape {
-            declared: 1,
-            source_package: 1,
-            managed_engine: true,
-            ..ProjectShape::default()
+    fn a_failure_after_the_start_reports_the_project_the_start_reported() {
+        let parsed = StartedProject {
+            shape: ProjectShape {
+                declared: 1,
+                source_package: 1,
+                managed_engine: true,
+                ..ProjectShape::default()
+            },
+            namespace: Some("orders".to_string()),
         };
-        assert_eq!(failure_shape(Some(parsed), ProjectShape::default()), parsed);
-        assert_eq!(failure_shape(None, parsed), parsed);
+        let unread = StartedProject {
+            shape: ProjectShape::default(),
+            namespace: None,
+        };
+        assert_eq!(failure_project(Some(&parsed), unread.clone()), parsed);
+        assert_eq!(failure_project(None, unread.clone()), unread);
     }
 }
