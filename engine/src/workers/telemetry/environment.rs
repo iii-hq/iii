@@ -680,6 +680,35 @@ mod tests {
 
     #[test]
     #[serial]
+    fn an_unwritable_state_file_reuses_the_remembered_id_not_a_new_one() {
+        // Seeds the remembered id with a sentinel no generator produces, so the
+        // test proves reuse even on hosts whose generated id is deterministic
+        // (a readable machine id, or a container).
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("not-a-directory");
+        std::fs::write(&home, "").unwrap();
+        unsafe {
+            env::set_var("HOME", &home);
+        }
+        let path = telemetry_config_path();
+        *TELEMETRY_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((path.clone(), "sentinel-device-id".to_string()));
+        let id = ensure_device_id();
+        let persisted = path.exists();
+        *TELEMETRY_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        unsafe {
+            env::remove_var("HOME");
+        }
+        assert!(!persisted, "the state file could not be written");
+        assert_eq!(id, "sentinel-device-id");
+    }
+
+    #[test]
+    #[serial]
     fn an_empty_device_id_is_replaced_when_the_state_is_loaded() {
         let dir = tempfile::tempdir().unwrap();
         unsafe {
