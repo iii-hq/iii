@@ -230,6 +230,14 @@ The engine prints each line in its own output, labeled with the worker's OpenTel
 `logs_console_output: false`. It also stores each line: `iii call engine::logs::list` returns it,
 and the [console](../using-iii/ade) shows it next to the trace it was logged in.
 
+The engine keeps the last `logs_max_count` lines it received (1000 by default) in memory and drops
+lines older than `logs_retention_seconds`. Each `engine::logs::list` answer reports what the store
+has dropped since the engine started: `evicted` counts the lines those limits and
+`engine::logs::clear` removed, and `newest_evicted_unix_nano` is the newest timestamp among them
+(`null` when none had one). An answer with `start_time * 1_000_000 > newest_evicted_unix_nano` lost
+nothing the engine stored; one that reaches back to it may be missing lines. A restart empties the
+store and starts both again from zero.
+
 Under `iii compose --up`, the engine's output goes to `engine.log` in the compose state directory,
 `.iii/compose/<namespace>/` by default (see [Compose logs](../using-iii/compose#compose-logs)).
 

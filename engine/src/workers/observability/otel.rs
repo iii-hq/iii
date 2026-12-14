@@ -5192,6 +5192,13 @@ pub struct InMemoryLogStorage {
     /// Capacity limit. Atomic so the configuration-worker apply path can
     /// retune it at runtime; enforcement happens on every insert.
     max_logs: std::sync::atomic::AtomicUsize,
+    /// Records evicted since the store was created, by the capacity limit
+    /// or by retention, or removed by `clear`.
+    evicted: std::sync::atomic::AtomicU64,
+    /// The newest `timestamp_unix_nano` among those records (0 when none had
+    /// one). Only grows, so reading it after a query overstates
+    /// what the query lost, never understates it.
+    newest_evicted: std::sync::atomic::AtomicU64,
     tx: broadcast::Sender<StoredLog>,
 }
 
@@ -5203,6 +5210,8 @@ impl std::fmt::Debug for InMemoryLogStorage {
                 "max_logs",
                 &self.max_logs.load(std::sync::atomic::Ordering::Relaxed),
             )
+            .field("evicted", &self.evicted())
+            .field("newest_evicted", &self.newest_evicted())
             .finish()
     }
 }
@@ -5351,8 +5360,35 @@ impl InMemoryLogStorage {
         Self {
             logs: RwLock::new(VecDeque::with_capacity(max_logs)),
             max_logs: std::sync::atomic::AtomicUsize::new(max_logs),
+            evicted: std::sync::atomic::AtomicU64::new(0),
+            newest_evicted: std::sync::atomic::AtomicU64::new(0),
             tx,
         }
+    }
+
+    fn note_evicted(&self, log: &StoredLog) {
+        self.evicted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.newest_evicted.fetch_max(
+            log.timestamp_unix_nano,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// How many records the store has evicted since it was created, by its
+    /// capacity limit or by retention, or removed by `clear`.
+    pub fn evicted(&self) -> u64 {
+        self.evicted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The newest `timestamp_unix_nano` among the records counted by
+    /// [`Self::evicted`], or `None` when none had one. A query whose start time is
+    /// after it has lost nothing the store received.
+    pub fn newest_evicted(&self) -> Option<u64> {
+        let until = self
+            .newest_evicted
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (until > 0).then_some(until)
     }
 
     /// Retune the capacity at runtime; a shrink evicts oldest logs.
@@ -5363,7 +5399,9 @@ impl InMemoryLogStorage {
         let mut logs = self.logs.write().unwrap();
         if logs.len() > max {
             let excess = logs.len() - max;
-            logs.drain(..excess);
+            for evicted in logs.drain(..excess) {
+                self.note_evicted(&evicted);
+            }
         }
     }
 
@@ -5376,7 +5414,9 @@ impl InMemoryLogStorage {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .max(1)
         {
-            logs.pop_front();
+            if let Some(evicted) = logs.pop_front() {
+                self.note_evicted(&evicted);
+            }
         }
         logs.push_back(log.clone());
 
@@ -5393,7 +5433,9 @@ impl InMemoryLogStorage {
         for mut log in new_logs {
             strip_ansi_from_log(&mut log);
             while logs.len() >= max_logs {
-                logs.pop_front();
+                if let Some(evicted) = logs.pop_front() {
+                    self.note_evicted(&evicted);
+                }
             }
             logs.push_back(log.clone());
             let _ = self.tx.send(log);
@@ -5582,7 +5624,9 @@ impl InMemoryLogStorage {
     }
 
     pub fn clear(&self) {
-        self.logs.write().unwrap().clear();
+        for evicted in self.logs.write().unwrap().drain(..) {
+            self.note_evicted(&evicted);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -5625,7 +5669,11 @@ impl InMemoryLogStorage {
             } else {
                 log.observed_timestamp_unix_nano
             };
-            effective >= cutoff
+            let keep = effective >= cutoff;
+            if !keep {
+                self.note_evicted(log);
+            }
+            keep
         });
     }
 }
