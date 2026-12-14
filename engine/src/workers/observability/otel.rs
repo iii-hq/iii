@@ -5255,39 +5255,94 @@ pub struct LogsFilter<'a> {
     pub exclude_attributes: Option<&'a [Vec<String>]>,
 }
 
-/// Whether the record's attribute `key` equals `value`. A string attribute is
-/// compared as it is; any other value by its JSON text (`42`, `true`).
-fn log_attribute_matches(log: &StoredLog, key: &str, value: &str) -> bool {
-    match log_attribute(log, key) {
-        Some(serde_json::Value::String(s)) => s == value,
-        Some(other) => serde_json::to_string(other).is_ok_and(|text| text == value),
-        None => false,
+/// One `[key, value]` pair of `engine::logs::list`, parsed once per query.
+///
+/// A key that names an attribute exactly matches it, as on traces. Otherwise
+/// the key is a path, written as in iii's filter language: segments split at
+/// `.`, with `\.` and `\\` escaping inside a segment. The first segment
+/// names the attribute and the rest step into it: a key into an object, an
+/// index (`0`, `1`, `12`) into an array. So `log\.data.order_id` is
+/// `order_id` inside the `log.data` attribute that the SDKs' `Logger` writes.
+/// A key that is not a valid path matches only by its exact name.
+struct AttributeMatch<'a> {
+    key: &'a str,
+    path: Option<Vec<String>>,
+    value: &'a str,
+}
+
+impl<'a> AttributeMatch<'a> {
+    /// `None` for a malformed pair (not exactly `[key, value]`).
+    fn new(pair: &'a [String]) -> Option<Self> {
+        let [key, value] = pair else {
+            return None;
+        };
+        Some(Self {
+            key,
+            path: attribute_path(key),
+            value,
+        })
+    }
+
+    /// A string attribute is compared as it is; any other value by its JSON
+    /// text (`42`, `true`).
+    fn matches(&self, log: &StoredLog) -> bool {
+        match self.attribute(log) {
+            Some(serde_json::Value::String(s)) => s == self.value,
+            Some(other) => serde_json::to_string(other).is_ok_and(|text| text == self.value),
+            None => false,
+        }
+    }
+
+    fn attribute<'l>(&self, log: &'l StoredLog) -> Option<&'l serde_json::Value> {
+        if let Some(value) = log.attributes.get(self.key) {
+            return Some(value);
+        }
+        let (name, rest) = self.path.as_deref()?.split_first()?;
+        rest.iter()
+            .try_fold(log.attributes.get(name)?, |value, segment| match value {
+                serde_json::Value::Object(object) => object.get(segment),
+                serde_json::Value::Array(items) => items.get(canonical_index(segment)?),
+                _ => None,
+            })
     }
 }
 
-/// The record's attribute `key`. When no attribute has that exact name, a
-/// dotted key reaches into an object attribute: `log.data.order_id` is
-/// `order_id` inside the `log.data` attribute that the SDKs' `Logger`
-/// writes. The longest attribute name that prefixes the key is tried first.
-fn log_attribute<'a>(log: &'a StoredLog, key: &str) -> Option<&'a serde_json::Value> {
-    if let Some(value) = log.attributes.get(key) {
-        return Some(value);
+/// An array index as filter paths read one: `0`, or a decimal without a
+/// leading zero that fits a `usize`.
+fn canonical_index(segment: &str) -> Option<usize> {
+    match segment.as_bytes() {
+        [b'0'] => Some(0),
+        [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => segment.parse().ok(),
+        _ => None,
     }
-    // Candidates come from the record's own attribute names, not from every
-    // prefix of the key, so a key with many dots costs one pass over it.
-    let mut roots: Vec<(&String, &serde_json::Value)> = log
-        .attributes
-        .iter()
-        .filter(|(name, _)| {
-            key.as_bytes().get(name.len()) == Some(&b'.') && key.starts_with(name.as_str())
-        })
-        .collect();
-    roots.sort_unstable_by_key(|(name, _)| std::cmp::Reverse(name.len()));
-    roots.into_iter().find_map(|(name, root)| {
-        key[name.len() + 1..]
-            .split('.')
-            .try_fold(root, |value, segment| value.as_object()?.get(segment))
-    })
+}
+
+/// Splits `key` at unescaped dots, as iii's filter paths do. `None` for an
+/// empty segment, a dangling `\`, or an escape other than `\.` and `\\`.
+fn attribute_path(key: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = key.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                escaped @ ('.' | '\\') => current.push(escaped),
+                _ => return None,
+            },
+            '.' => {
+                if current.is_empty() {
+                    return None;
+                }
+                segments.push(std::mem::take(&mut current));
+            }
+            c => current.push(c),
+        }
+    }
+    if current.is_empty() {
+        return None;
+    }
+    segments.push(current);
+    Some(segments)
 }
 
 impl InMemoryLogStorage {
@@ -5436,6 +5491,17 @@ impl InMemoryLogStorage {
         };
 
         let service_name = filter.service_name.map(str::to_lowercase);
+        // A malformed pair in `attributes` matches nothing, and one in
+        // `exclude_attributes` is skipped, as on traces.
+        let include: Option<Option<Vec<AttributeMatch<'_>>>> = filter
+            .attributes
+            .map(|pairs| pairs.iter().map(|pair| AttributeMatch::new(pair)).collect());
+        let exclude: Vec<AttributeMatch<'_>> = filter
+            .exclude_attributes
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|pair| AttributeMatch::new(pair))
+            .collect();
         let logs = self.logs.read().unwrap();
         let mut result: Vec<StoredLog> = logs
             .iter()
@@ -5481,23 +5547,16 @@ impl InMemoryLogStorage {
                 {
                     return false;
                 }
-                // Every [key, value] pair must match (AND, exact); a
-                // malformed pair matches nothing, as on traces
-                if let Some(pairs) = filter.attributes
-                    && !pairs.iter().all(|pair| {
-                        pair.len() == 2 && log_attribute_matches(log, &pair[0], &pair[1])
-                    })
-                {
-                    return false;
+                // Every [key, value] pair must match (AND, exact)
+                match &include {
+                    Some(None) => return false,
+                    Some(Some(pairs)) if !pairs.iter().all(|pair| pair.matches(log)) => {
+                        return false;
+                    }
+                    _ => {}
                 }
-                // Any matching [key, value] pair leaves the record out (OR,
-                // exact); malformed pairs are skipped, as on traces
-                if let Some(pairs) = filter.exclude_attributes
-                    && pairs
-                        .iter()
-                        .filter(|pair| pair.len() == 2)
-                        .any(|pair| log_attribute_matches(log, &pair[0], &pair[1]))
-                {
+                // Any matching [key, value] pair leaves the record out (OR)
+                if exclude.iter().any(|pair| pair.matches(log)) {
                     return false;
                 }
                 true
@@ -9913,6 +9972,67 @@ mod tests {
         assert_eq!(attrs.get("ratio"), Some(&serde_json::json!(1.5)));
         assert_eq!(attrs.get("enabled"), Some(&serde_json::Value::Bool(true)));
         assert!(!attrs.contains_key("ignored"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_ingest_otlp_logs_stores_logger_data_as_an_object() {
+        init_log_storage(Some(8));
+        if let Some(storage) = get_log_storage() {
+            storage.clear();
+        }
+
+        // What the SDKs' `Logger` sends: its data as one kvlist attribute.
+        let payload = serde_json::json!({
+            "resourceLogs": [{
+                "resource": {
+                    "attributes": [
+                        { "key": "service.name", "value": { "stringValue": "links" } }
+                    ]
+                },
+                "scopeLogs": [{
+                    "logRecords": [{
+                        "timeUnixNano": "1",
+                        "severityText": "INFO",
+                        "body": { "stringValue": "processing link" },
+                        "attributes": [{
+                            "key": "log.data",
+                            "value": { "kvlistValue": { "values": [
+                                { "key": "slug", "value": { "stringValue": "abc" } },
+                                { "key": "clicks", "value": { "intValue": "3" } }
+                            ] } }
+                        }]
+                    }]
+                }]
+            }]
+        });
+        ingest_otlp_logs(&payload.to_string()).await.unwrap();
+
+        let storage = get_log_storage().unwrap();
+        let logs = storage.get_logs();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(
+            logs[0].attributes.get("log.data"),
+            Some(&serde_json::json!({"slug": "abc", "clicks": 3}))
+        );
+
+        for (key, value, expected) in [
+            (r"log\.data.slug", "abc", 1),
+            (r"log\.data.clicks", "3", 1),
+            (r"log\.data.slug", "other", 0),
+        ] {
+            let attrs = vec![vec![key.to_string(), value.to_string()]];
+            let (total, _) = storage.get_logs_where(
+                &LogsFilter {
+                    attributes: Some(&attrs),
+                    service_name: Some("LINKS"),
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            assert_eq!(total, expected, "{key}={value}");
+        }
     }
 
     #[tokio::test]

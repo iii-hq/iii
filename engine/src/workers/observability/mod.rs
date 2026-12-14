@@ -467,13 +467,14 @@ pub struct LogsListInput {
     pub service_name: Option<String>,
     /// Filter by log attributes (array of [key, value] pairs, AND logic,
     /// exact match). A non-string attribute matches its JSON text, e.g.
-    /// `["status", "200"]` or `["retry", "true"]`. A dotted key with no
-    /// attribute of that exact name reaches into an object attribute, e.g.
-    /// `["log.data.order_id", "42"]` for `Logger` data.
+    /// `["status", "200"]` or `["retry", "true"]`. A key that names no
+    /// attribute exactly is a path, as in iii's filters: `.` splits
+    /// segments, `\.` is a dot inside one, and an index steps into an array.
+    /// In JSON, `["log\\.data.order_id", "42"]` matches `Logger` data.
     #[serde(default)]
     pub attributes: Option<Vec<Vec<String>>>,
     /// Exclude logs whose attributes match ANY [key, value] pair (OR logic,
-    /// exact match)
+    /// exact match; keys as in `attributes`)
     #[serde(default)]
     pub exclude_attributes: Option<Vec<Vec<String>>>,
     /// Pagination offset (default: 0)
@@ -6142,92 +6143,9 @@ mod tests {
         assert_eq!(total, 0);
     }
 
-    #[test]
-    fn test_log_storage_where_dotted_key_reaches_into_an_object_attribute() {
-        // `Logger` in every SDK sends its data as one `log.data` attribute.
-        let storage = otel::InMemoryLogStorage::new(100);
-        storage.add_logs(vec![
-            make_log_with_attributes(
-                "from logger",
-                "svc",
-                1000,
-                &[(
-                    "log.data",
-                    serde_json::json!({"order": {"id": "42"}, "status": 200}),
-                )],
-            ),
-            make_log_with_attributes(
-                "flat",
-                "svc",
-                2000,
-                &[("log.data.status", serde_json::json!("flat wins"))],
-            ),
-        ]);
-        for (key, value, expected) in [
-            ("log.data.order.id", "42", vec!["from logger"]),
-            ("log.data.status", "200", vec!["from logger"]),
-            ("log.data.status", "flat wins", vec!["flat"]),
-            ("log.data.missing", "42", vec![]),
-            ("log", "42", vec![]),
-        ] {
-            let attrs = pairs(&[(key, value)]);
-            let (_, logs) = storage.get_logs_where(
-                &otel::LogsFilter {
-                    attributes: Some(&attrs),
-                    ..Default::default()
-                },
-                None,
-                None,
-            );
-            assert_eq!(bodies(&logs), expected, "{key}={value}");
-        }
-    }
-
-    #[test]
-    fn test_log_storage_where_dotted_key_falls_back_to_a_shorter_attribute_name() {
-        let storage = otel::InMemoryLogStorage::new(100);
-        storage.add_logs(vec![make_log_with_attributes(
-            "both",
-            "svc",
-            1000,
-            &[
-                (
-                    "log",
-                    serde_json::json!({"data": {"id": "outer", "other": "shadowed"}}),
-                ),
-                ("log.data", serde_json::json!({"other": "inner"})),
-            ],
-        )]);
-        for (key, value, expected) in [
-            // `log.data` is the longer name, so its `other` is the one read.
-            ("log.data.other", "inner", vec!["both"]),
-            ("log.data.other", "shadowed", vec![]),
-            // `log.data` has no `id`, so `log` is tried next.
-            ("log.data.id", "outer", vec!["both"]),
-            ("log.data.none", "outer", vec![]),
-        ] {
-            let attrs = pairs(&[(key, value)]);
-            let (_, logs) = storage.get_logs_where(
-                &otel::LogsFilter {
-                    attributes: Some(&attrs),
-                    ..Default::default()
-                },
-                None,
-                None,
-            );
-            assert_eq!(bodies(&logs), expected, "{key}={value}");
-        }
-    }
-
-    #[test]
-    fn test_log_storage_where_long_dotted_key_returns_quickly() {
-        // Many dots and no matching attribute: one pass over the key per
-        // record, not a hash of every prefix (quadratic in the key).
-        let storage = attribute_test_storage();
-        let key = "x.".repeat(128 * 1024);
-        let attrs = pairs(&[(key.as_str(), "1")]);
-        let started = std::time::Instant::now();
-        let (included, _) = storage.get_logs_where(
+    fn attribute_bodies(storage: &otel::InMemoryLogStorage, key: &str, value: &str) -> Vec<String> {
+        let attrs = pairs(&[(key, value)]);
+        let (_, logs) = storage.get_logs_where(
             &otel::LogsFilter {
                 attributes: Some(&attrs),
                 ..Default::default()
@@ -6235,16 +6153,123 @@ mod tests {
             None,
             None,
         );
-        let (kept, _) = storage.get_logs_where(
+        logs.into_iter().map(|l| l.body).collect()
+    }
+
+    #[test]
+    fn test_log_storage_where_escaped_path_reaches_into_an_object_attribute() {
+        // `Logger` in every SDK sends its data as one `log.data` attribute.
+        let storage = otel::InMemoryLogStorage::new(100);
+        storage.add_logs(vec![make_log_with_attributes(
+            "from logger",
+            "svc",
+            1000,
+            &[
+                (
+                    "log.data",
+                    serde_json::json!({
+                        "order": {"id": "42"},
+                        "status": 200,
+                        "a.b": "dotted",
+                        "a\\b": "slashed",
+                        "tags": ["x", "y"]
+                    }),
+                ),
+                ("http", serde_json::json!({"status": 200})),
+            ],
+        )]);
+        for (key, value, expected) in [
+            (r"log\.data.order.id", "42", vec!["from logger"]),
+            (r"log\.data.status", "200", vec!["from logger"]),
+            (r"log\.data.a\.b", "dotted", vec!["from logger"]),
+            (r"log\.data.a\\b", "slashed", vec!["from logger"]),
+            (r"log\.data.tags.1", "y", vec!["from logger"]),
+            // Not an index: a leading zero, as in filter paths.
+            (r"log\.data.tags.01", "y", vec![]),
+            (r"log\.data.missing", "42", vec![]),
+            // With no attribute named `log.data.status`, it is a path that
+            // steps into an attribute `log`, which this record lacks...
+            ("log.data.status", "200", vec![]),
+            // ...and an unescaped key steps into an attribute it does name.
+            ("http.status", "200", vec!["from logger"]),
+        ] {
+            assert_eq!(
+                attribute_bodies(&storage, key, value),
+                expected,
+                "{key}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_log_storage_where_exact_name_wins_over_a_path_in_one_record() {
+        let storage = otel::InMemoryLogStorage::new(100);
+        storage.add_logs(vec![make_log_with_attributes(
+            "both",
+            "svc",
+            1000,
+            &[
+                ("log.data.status", serde_json::json!("flat")),
+                ("log.data", serde_json::json!({"status": 200})),
+                // What the unescaped key would reach if read as a path.
+                ("log", serde_json::json!({"data": {"status": "nested"}})),
+            ],
+        )]);
+        for (key, value, expected) in [
+            // The flat attribute is named exactly by the key, so the key is
+            // not read as a path into `log`.
+            ("log.data.status", "flat", vec!["both"]),
+            ("log.data.status", "nested", vec![]),
+            ("log.data.status", "200", vec![]),
+            // The escaped path steps into the `log.data` object.
+            (r"log\.data.status", "200", vec!["both"]),
+            (r"log\.data.status", "flat", vec![]),
+        ] {
+            assert_eq!(
+                attribute_bodies(&storage, key, value),
+                expected,
+                "{key}={value}"
+            );
+        }
+        // A path in `exclude_attributes` leaves the record out the same way.
+        let excl = pairs(&[(r"log\.data.status", "200")]);
+        let (total, _) = storage.get_logs_where(
             &otel::LogsFilter {
-                exclude_attributes: Some(&attrs),
+                exclude_attributes: Some(&excl),
                 ..Default::default()
             },
             None,
             None,
         );
-        assert_eq!((included, kept), (0, 3));
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn test_log_storage_where_invalid_path_matches_only_by_exact_name() {
+        let storage = otel::InMemoryLogStorage::new(100);
+        storage.add_logs(vec![make_log_with_attributes(
+            "odd",
+            "svc",
+            1000,
+            &[
+                ("a..b", serde_json::json!("exact")),
+                ("log.data", serde_json::json!({"x": "1"})),
+            ],
+        )]);
+        for (key, value, expected) in [
+            ("a..b", "exact", vec!["odd"]),
+            (r"log\.data.x\", "1", vec![]),
+            // A lenient parser would read this as `x` inside `log.data`.
+            (r"log\.dat\a.x", "1", vec![]),
+            (r"log\.data..x", "1", vec![]),
+            (r".log\.data.x", "1", vec![]),
+        ] {
+            assert_eq!(
+                attribute_bodies(&storage, key, value),
+                expected,
+                "{key}={value}"
+            );
+        }
     }
 
     #[test]

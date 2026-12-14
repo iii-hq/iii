@@ -249,8 +249,10 @@ iii call engine::logs::list | grep -C 10 "processing link"
 To find a record by what it holds, filter on its attributes: each `[key, value]` pair must match
 exactly, and an attribute that is not a string matches its JSON text (`"200"`, `"true"`).
 `engine::log::*` stores the keys of its `data` as attributes. `Logger` stores its data in one
-`log.data` attribute, which a dotted key reaches into: `log.data.slug`. `exclude_attributes` leaves
-out records that match any of its pairs.
+`log.data` attribute. A key that names no attribute exactly is a path, written as in [filter
+paths](../reference/filters#paths): segments split at `.`, and `\.` is a dot inside a segment. So
+`log\.data.slug` is `slug` inside `log.data` (in JSON, `"log\\.data.slug"`). `exclude_attributes`
+leaves out records that match any of its pairs.
 
 `service_name` matches a case-insensitive part of the record's service name: the worker's
 OpenTelemetry service name (`OTEL_SERVICE_NAME`) for `Logger`, and the `service_name` argument for
@@ -265,7 +267,7 @@ iii call engine::log::info --json '{"message":"processing link","data":{"slug":"
 iii call engine::logs::list --json '{"attributes":[["slug","abc"]]}'
 
 # find what Logger logged with { slug: "abc" }
-iii call engine::logs::list --json '{"attributes":[["log.data.slug","abc"]]}'
+iii call engine::logs::list --json '{"attributes":[["log\\.data.slug","abc"]]}'
 ```
 
 <Note>
