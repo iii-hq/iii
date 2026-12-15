@@ -5296,6 +5296,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn on_log_event_without_trace_or_scope_matches_its_schema() {
+        let mut schema =
+            serde_json::to_value(schemars::schema_for!(crate::event_formats::LogEvent))
+                .expect("schema serializes");
+        // Closed, as `observer::events` registers it.
+        schema["additionalProperties"] = Value::Bool(false);
+        let validator = jsonschema::Validator::new(&schema).expect("schema compiles");
+        for log in [
+            make_log(None, None, "INFO", 9, "outside a trace", "svc", 1),
+            make_log(Some("t1"), Some("s1"), "INFO", 9, "in a trace", "svc", 2),
+        ] {
+            let event = log_event(&log);
+            let errors: Vec<String> = validator
+                .iter_errors(&event)
+                .map(|e| e.to_string())
+                .collect();
+            assert!(errors.is_empty(), "{event}: {errors:?}");
+        }
+        // The engine always sends these keys, `null` or not: an event
+        // without one is not what it sends, and does not validate.
+        let event = log_event(&make_log(None, None, "INFO", 9, "b", "svc", 3));
+        for key in [
+            "trace_id",
+            "span_id",
+            "instrumentation_scope_name",
+            "instrumentation_scope_version",
+        ] {
+            let mut missing = event.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(!validator.is_valid(&missing), "{key} must be required");
+        }
+    }
+
     fn make_test_module(engine: Arc<Engine>) -> ObservabilityWorker {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         ObservabilityWorker {
