@@ -251,6 +251,18 @@ pub struct LogsListResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<LogsListQuery>,
     pub timestamp: i64,
+    /// Records the store has evicted since the engine started, by
+    /// `logs_max_count` or `logs_retention_seconds`, or removed by
+    /// `engine::logs::clear`. Records it never stored (sampling, `level`)
+    /// are not counted.
+    pub evicted: u64,
+    /// The newest `timestamp_unix_nano` among those records. An answer with
+    /// `start_time * 1_000_000 > newest_evicted_unix_nano` lost nothing the
+    /// store received; one reaching back to it may be missing records. Null
+    /// when none had a timestamp: with `evicted` above 0, only records
+    /// without a timestamp are gone, which a `start_time` above 0 never
+    /// returns.
+    pub newest_evicted_unix_nano: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -3452,7 +3464,7 @@ impl ObservabilityWorker {
     ) -> FunctionResult<LogsListResult, ErrorBody> {
         match otel::get_log_storage() {
             Some(storage) => {
-                let (total, logs) = storage.get_logs_where(
+                let page = storage.get_logs_page(
                     &otel::LogsFilter {
                         trace_id: input.trace_id.as_deref(),
                         span_id: input.span_id.as_deref(),
@@ -3468,11 +3480,12 @@ impl ObservabilityWorker {
                     input.limit,
                 );
                 FunctionResult::Success(LogsListResult {
-                    logs: logs
+                    logs: page
+                        .logs
                         .into_iter()
                         .map(|l| serde_json::to_value(l).unwrap_or(Value::Null))
                         .collect(),
-                    total,
+                    total: page.total,
                     query: Some(LogsListQuery {
                         trace_id: input.trace_id,
                         span_id: input.span_id,
@@ -3487,6 +3500,8 @@ impl ObservabilityWorker {
                         limit: input.limit,
                     }),
                     timestamp: jiff::Timestamp::now().as_millisecond(),
+                    evicted: page.evicted,
+                    newest_evicted_unix_nano: page.newest_evicted,
                 })
             }
             None => {
@@ -3503,6 +3518,8 @@ impl ObservabilityWorker {
                     total: 0,
                     query: None,
                     timestamp: jiff::Timestamp::now().as_millisecond(),
+                    evicted: 0,
+                    newest_evicted_unix_nano: None,
                 })
             }
         }
@@ -6364,6 +6381,128 @@ mod tests {
     }
 
     // =========================================================================
+    // InMemoryLogStorage: what it has evicted
+    // =========================================================================
+
+    #[test]
+    fn test_log_storage_newest_evicted_covers_late_arrivals() {
+        let storage = otel::InMemoryLogStorage::new(2);
+        for t in [100, 200, 300] {
+            storage.store(make_log(None, None, "INFO", 9, "s", "svc", t));
+        }
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (1, Some(100))
+        );
+        // A late record with an old timestamp pushes out a newer one. The
+        // store's oldest record is now 50, yet 200 is gone: `newest_evicted`
+        // says so.
+        storage.add_logs(vec![make_log(None, None, "INFO", 9, "late", "svc", 50)]);
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (2, Some(200))
+        );
+        // A runtime shrink drops the front record (300), arrival order.
+        storage.set_max_logs(1);
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (3, Some(300))
+        );
+        // It keeps the newest of them, not the last: evicting 50 now leaves it
+        // at 300.
+        storage.store(make_log(None, None, "INFO", 9, "s", "svc", 400));
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (4, Some(300))
+        );
+    }
+
+    #[test]
+    fn test_log_storage_start_time_after_newest_evicted_misses_nothing() {
+        // Records at 1, 2 and 3 ms (1 ms is evicted by 3 ms), then a late one
+        // at 0.5 ms that evicts the 2 ms record. The oldest record held is
+        // now the late one, which would hide that 2 ms is gone.
+        let ms = 1_000_000u64;
+        let storage = otel::InMemoryLogStorage::new(2);
+        for (body, t) in [
+            ("1ms", ms),
+            ("2ms", 2 * ms),
+            ("3ms", 3 * ms),
+            ("late", ms / 2),
+        ] {
+            storage.store(make_log(None, None, "INFO", 9, body, "svc", t));
+        }
+        let until = storage.newest_evicted().unwrap();
+        assert_eq!(until, 2 * ms);
+        assert_eq!(storage.get_logs()[1].timestamp_unix_nano, ms / 2);
+        // start_time 3 ms: after `until`, so the answer is complete.
+        assert!(3 * ms > until);
+        let (total, logs) =
+            storage.get_logs_filtered(None, None, None, None, Some(3), None, None, None);
+        assert_eq!((total, logs[0].body.as_str()), (1, "3ms"));
+        // start_time 2 ms: not after `until`, and the 2 ms record is gone.
+        assert!(2 * ms <= until);
+        let (total, _) =
+            storage.get_logs_filtered(None, None, None, None, Some(2), None, None, None);
+        assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn test_log_storage_page_carries_evictions_with_the_records() {
+        let storage = otel::InMemoryLogStorage::new(1);
+        storage.store(make_log(None, None, "INFO", 9, "first", "svc", 100));
+        storage.store(make_log(None, None, "INFO", 9, "second", "svc", 200));
+        let page = storage.get_logs_page(&otel::LogsFilter::default(), None, None);
+        assert_eq!(
+            (page.total, page.evicted, page.newest_evicted),
+            (1, 1, Some(100))
+        );
+        assert_eq!(page.logs[0].body, "second");
+        // A filter that can match nothing still reports the evictions.
+        let overflow = otel::LogsFilter {
+            start_time: Some(u64::MAX),
+            ..Default::default()
+        };
+        let page = storage.get_logs_page(&overflow, None, None);
+        assert_eq!(
+            (page.total, page.evicted, page.newest_evicted),
+            (0, 1, Some(100))
+        );
+    }
+
+    #[test]
+    fn test_log_storage_counts_retention_and_clear() {
+        let storage = otel::InMemoryLogStorage::new(100);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let old = now - 7_200_000_000_000;
+        storage.add_logs(vec![
+            make_log(None, None, "INFO", 9, "old", "svc", old),
+            make_log(None, None, "INFO", 9, "new", "svc", now),
+        ]);
+        storage.apply_retention(3_600_000_000_000);
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (1, Some(old))
+        );
+        storage.clear();
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (2, Some(now))
+        );
+    }
+
+    #[test]
+    fn test_log_storage_evicted_record_without_timestamp_is_counted_only() {
+        let storage = otel::InMemoryLogStorage::new(1);
+        storage.store(make_log(None, None, "INFO", 9, "no time", "svc", 0));
+        storage.store(make_log(None, None, "INFO", 9, "next", "svc", 10));
+        assert_eq!((storage.evicted(), storage.newest_evicted()), (1, None));
+    }
+
+    // =========================================================================
     // get_logs_filtered tests
     // =========================================================================
 
@@ -8706,6 +8845,7 @@ mod tests {
             2_000_000_000,
         ));
 
+        let evicted_before = log_storage.evicted();
         let logs_result = module
             .list_logs(LogsListInput {
                 start_time: Some(1500),
@@ -8724,6 +8864,8 @@ mod tests {
                 let value = serde_json::to_value(&value).unwrap();
                 assert_eq!(value["total"], 1);
                 assert_eq!(value["logs"].as_array().unwrap().len(), 1);
+                assert!(value["evicted"].as_u64().unwrap() >= evicted_before);
+                assert!(value.get("newest_evicted_unix_nano").is_some());
             }
             _ => panic!("expected list_logs success"),
         }
@@ -8751,6 +8893,15 @@ mod tests {
         let clear_logs_result = module.clear_logs(LogsClearInput {}).await;
         assert!(matches!(clear_logs_result, FunctionResult::Success(_)));
         assert_eq!(log_storage.len(), 0);
+        // The cleared record counts. Other tests share the global store, so
+        // only a lower bound is certain.
+        match module.list_logs(LogsListInput::default()).await {
+            FunctionResult::Success(value) => {
+                let value = serde_json::to_value(&value).unwrap();
+                assert!(value["evicted"].as_u64().unwrap() > evicted_before);
+            }
+            _ => panic!("expected list_logs success"),
+        }
 
         let rollups_result = module
             .list_rollups(RollupsListInput {
