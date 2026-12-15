@@ -5196,8 +5196,9 @@ pub struct InMemoryLogStorage {
     /// or by retention, or removed by `clear`.
     evicted: std::sync::atomic::AtomicU64,
     /// The newest `timestamp_unix_nano` among those records (0 when none had
-    /// one). Only grows, so reading it after a query overstates
-    /// what the query lost, never understates it.
+    /// one). Both are updated under the write lock of `logs`, so a reader
+    /// holding its read lock sees them agree with each other and with the
+    /// records.
     newest_evicted: std::sync::atomic::AtomicU64,
     tx: broadcast::Sender<StoredLog>,
 }
@@ -5354,6 +5355,16 @@ fn attribute_path(key: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
+/// What [`InMemoryLogStorage::get_logs_page`] answers: the records matching
+/// a filter, how many matched before `offset` and `limit`, and what the store
+/// had evicted (see [`InMemoryLogStorage::evicted`]), all one snapshot.
+pub struct LogsPage {
+    pub total: usize,
+    pub logs: Vec<StoredLog>,
+    pub evicted: u64,
+    pub newest_evicted: Option<u64>,
+}
+
 impl InMemoryLogStorage {
     pub fn new(max_logs: usize) -> Self {
         let (tx, _) = broadcast::channel(1024);
@@ -5503,6 +5514,18 @@ impl InMemoryLogStorage {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> (usize, Vec<StoredLog>) {
+        let page = self.get_logs_page(filter, offset, limit);
+        (page.total, page.logs)
+    }
+
+    /// [`Self::get_logs_where`], with what the store had evicted read under
+    /// the same lock as the records.
+    pub fn get_logs_page(
+        &self,
+        filter: &LogsFilter<'_>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> LogsPage {
         // Convert time values with overflow checking before filtering
         let start_time_ns = if let Some(start) = filter.start_time {
             match start.checked_mul(1_000_000) {
@@ -5511,7 +5534,7 @@ impl InMemoryLogStorage {
                     tracing::warn!(
                         "start_time overflow when converting to nanoseconds in log filter"
                     );
-                    return (0, Vec::new());
+                    return self.empty_page();
                 }
             }
         } else {
@@ -5525,7 +5548,7 @@ impl InMemoryLogStorage {
                     tracing::warn!(
                         "end_time overflow when converting to nanoseconds in log filter"
                     );
-                    return (0, Vec::new());
+                    return self.empty_page();
                 }
             }
         } else {
@@ -5545,6 +5568,10 @@ impl InMemoryLogStorage {
             .filter_map(|pair| AttributeMatch::new(pair))
             .collect();
         let logs = self.logs.read().unwrap();
+        // Every eviction updates both under the write lock, so read under
+        // this read lock they describe the same snapshot as the records.
+        let evicted = self.evicted();
+        let newest_evicted = self.newest_evicted();
         let mut result: Vec<StoredLog> = logs
             .iter()
             .filter(|log| {
@@ -5620,7 +5647,23 @@ impl InMemoryLogStorage {
             .take(limit.unwrap_or(usize::MAX))
             .collect();
 
-        (total, paginated)
+        LogsPage {
+            total,
+            logs: paginated,
+            evicted,
+            newest_evicted,
+        }
+    }
+
+    /// A page with no records, for a filter that can match nothing.
+    fn empty_page(&self) -> LogsPage {
+        let _logs = self.logs.read().unwrap();
+        LogsPage {
+            total: 0,
+            logs: Vec::new(),
+            evicted: self.evicted(),
+            newest_evicted: self.newest_evicted(),
+        }
     }
 
     pub fn clear(&self) {

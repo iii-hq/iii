@@ -3464,7 +3464,7 @@ impl ObservabilityWorker {
     ) -> FunctionResult<LogsListResult, ErrorBody> {
         match otel::get_log_storage() {
             Some(storage) => {
-                let (total, logs) = storage.get_logs_where(
+                let page = storage.get_logs_page(
                     &otel::LogsFilter {
                         trace_id: input.trace_id.as_deref(),
                         span_id: input.span_id.as_deref(),
@@ -3480,11 +3480,12 @@ impl ObservabilityWorker {
                     input.limit,
                 );
                 FunctionResult::Success(LogsListResult {
-                    logs: logs
+                    logs: page
+                        .logs
                         .into_iter()
                         .map(|l| serde_json::to_value(l).unwrap_or(Value::Null))
                         .collect(),
-                    total,
+                    total: page.total,
                     query: Some(LogsListQuery {
                         trace_id: input.trace_id,
                         span_id: input.span_id,
@@ -3499,10 +3500,8 @@ impl ObservabilityWorker {
                         limit: input.limit,
                     }),
                     timestamp: jiff::Timestamp::now().as_millisecond(),
-                    // Read after the query: both only grow, so a drop in
-                    // between overstates what this answer lost.
-                    evicted: storage.evicted(),
-                    newest_evicted_unix_nano: storage.newest_evicted(),
+                    evicted: page.evicted,
+                    newest_evicted_unix_nano: page.newest_evicted,
                 })
             }
             None => {
@@ -6412,6 +6411,29 @@ mod tests {
         let (total, _) =
             storage.get_logs_filtered(None, None, None, None, Some(2), None, None, None);
         assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn test_log_storage_page_carries_evictions_with_the_records() {
+        let storage = otel::InMemoryLogStorage::new(1);
+        storage.store(make_log(None, None, "INFO", 9, "first", "svc", 100));
+        storage.store(make_log(None, None, "INFO", 9, "second", "svc", 200));
+        let page = storage.get_logs_page(&otel::LogsFilter::default(), None, None);
+        assert_eq!(
+            (page.total, page.evicted, page.newest_evicted),
+            (1, 1, Some(100))
+        );
+        assert_eq!(page.logs[0].body, "second");
+        // A filter that can match nothing still reports the evictions.
+        let overflow = otel::LogsFilter {
+            start_time: Some(u64::MAX),
+            ..Default::default()
+        };
+        let page = storage.get_logs_page(&overflow, None, None);
+        assert_eq!(
+            (page.total, page.evicted, page.newest_evicted),
+            (0, 1, Some(100))
+        );
     }
 
     #[test]
