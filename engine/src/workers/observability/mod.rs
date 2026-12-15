@@ -5315,6 +5315,19 @@ mod tests {
                 .collect();
             assert!(errors.is_empty(), "{event}: {errors:?}");
         }
+        // The engine always sends these keys, `null` or not: an event
+        // without one is not what it sends, and does not validate.
+        let event = log_event(&make_log(None, None, "INFO", 9, "b", "svc", 3));
+        for key in [
+            "trace_id",
+            "span_id",
+            "instrumentation_scope_name",
+            "instrumentation_scope_version",
+        ] {
+            let mut missing = event.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(!validator.is_valid(&missing), "{key} must be required");
+        }
     }
 
     fn make_test_module(engine: Arc<Engine>) -> ObservabilityWorker {
