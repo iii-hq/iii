@@ -23,7 +23,7 @@ from observe_fake_engine import (
 )
 from pydantic import BaseModel
 
-from iii import Call, CallAction, InvocationError, current_invocation
+from iii import Call, CallAction, InvocationError, StreamClosedError, current_invocation
 from iii.iii import III
 from iii.observable import same_data
 
@@ -316,6 +316,130 @@ def test_a_failing_handler_raises_the_invocation_error_the_remote_path_gives(eng
         assert raised.value.function_id == fn
         assert "ValueError: out of stock" in (raised.value.stacktrace or "")
         assert isinstance(raised.value.__cause__, ValueError)
+
+
+def test_a_handler_that_raises_an_invocation_error_keeps_its_code(engine: FakeEngine, connect: Any) -> None:
+    client = connect(engine)
+
+    def missing(data: Any) -> None:
+        raise InvocationError("NOT_FOUND", "no order o-9")
+
+    def traced(data: Any) -> None:
+        raise InvocationError("CONFLICT", "order o-1 is already paid", stacktrace="at orders.pay")
+
+    def crash(data: Any) -> None:
+        raise ValueError("out of stock")
+
+    def status(data: Any) -> None:
+        # a code the engine could not decode
+        raise InvocationError(404, "no order o-9")  # type: ignore[arg-type]
+
+    client.register_function("orders::get", missing)
+    client.register_function("orders::pay", traced)
+    client.register_function("orders::crash", crash)
+    client.register_function("orders::status", status)
+    for fn in ("orders::get", "orders::pay", "orders::crash", "orders::status"):
+        _confirm(client, engine, fn)
+    # the local path: the caller's InvocationError carries the handler's code
+    with pytest.raises(InvocationError) as raised:
+        client.call({"function_id": "orders::get", "payload": {}})
+    assert (raised.value.code, raised.value.message, raised.value.stacktrace) == ("NOT_FOUND", "no order o-9", None)
+    assert raised.value.function_id == "orders::get"
+    # the remote path: the answer's error body carries it, and the error's own stacktrace, if any
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-1", "function_id": "orders::get", "data": {}})
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-2", "function_id": "orders::pay", "data": {}})
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-3", "function_id": "orders::crash", "data": {}})
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-4", "function_id": "orders::status", "data": {}})
+    engine.wait_for(lambda: len(engine.frames_of("invocationresult")) == 4, what="the answers")
+    errors = {f["invocation_id"]: f["error"] for f in engine.frames_of("invocationresult")}
+    # any other error is still invocation_failed, with its own traceback
+    crashed = errors.pop("r-3")
+    assert (crashed["code"], crashed["message"]) == ("invocation_failed", "out of stock")
+    assert "ValueError: out of stock" in crashed["stacktrace"]
+    assert "_TraceContextError" not in crashed["stacktrace"]
+    # a code that is not a string is not kept
+    status_error = errors.pop("r-4")
+    assert (status_error["code"], status_error["message"]) == ("invocation_failed", "404: no order o-9")
+    assert errors == {
+        "r-1": {"code": "NOT_FOUND", "message": "no order o-9"},
+        "r-2": {"code": "CONFLICT", "message": "order o-1 is already paid", "stacktrace": "at orders.pay"},
+    }
+
+
+def test_a_stream_error_and_a_rethrown_failed_call_keep_their_code(engine: FakeEngine, connect: Any) -> None:
+    client = connect(engine)
+
+    def closed(data: Any) -> None:
+        raise StreamClosedError("the reader left")
+
+    async def lookup(data: Any) -> Any:
+        # the failed call's InvocationError is the handler's own error
+        return await client.call_async({"function_id": "stock::check", "payload": {}})
+
+    client.register_function("orders::export", closed)
+    client.register_function("orders::lookup", lookup)
+    _confirm(client, engine, "orders::export")
+    _confirm(client, engine, "orders::lookup")
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-1", "function_id": "orders::export", "data": {}})
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-2", "function_id": "orders::lookup", "data": {}})
+    [out] = engine.wait_for(
+        lambda: [f for f in _invocations(engine) if f["function_id"] == "stock::check"], what="the call it made"
+    )
+    engine.deliver(
+        {
+            "type": "invocationresult",
+            "invocation_id": out["invocation_id"],
+            "function_id": "stock::check",
+            "error": {"code": "function_not_found", "message": "no function stock::check"},
+        }
+    )
+    [exported] = engine.wait_for(lambda: answers(engine, "r-1"), what="the stream error")
+    [looked_up] = engine.wait_for(lambda: answers(engine, "r-2"), what="the rethrown error")
+    assert exported["error"] == {"code": "STREAM_CLOSED", "message": "the reader left"}
+    assert looked_up["error"] == {"code": "function_not_found", "message": "no function stock::check"}
+
+
+def test_a_deliver_hook_and_its_observers_filters_see_the_code(engine: FakeEngine, connect: Any) -> None:
+    client = connect(engine)
+
+    def find(data: Any) -> None:
+        raise InvocationError("NOT_FOUND", "no order o-9")
+
+    def deliver(call: Call[Any, Any], observers: Any) -> Any:
+        return {"error": call.error, "matched": [o.id for o in observers if o.matches(call)]}
+
+    def refuse(call: Call[Any, Any], observers: Any) -> Any:
+        raise InvocationError(404, "no order o-9")  # type: ignore[arg-type]
+
+    client.register_function("orders::find", find)
+    client.on_observation_deliver("orders::find", deliver)
+    client.register_function("orders::refuse", lambda data: None)
+    client.on_observation_deliver("orders::refuse", refuse)
+    client.register_function("orders::missing", find)
+    filtered = [
+        observer_info("missing", "t", capture=["error"], filters={"error.code": {"$eq": "NOT_FOUND"}}),
+        observer_info("crashes", "t", capture=["error"], filters={"error.code": {"$eq": "invocation_failed"}}),
+    ]
+    _confirm(client, engine, "orders::find", filtered)
+    _confirm(client, engine, "orders::refuse", [observer_info("all", "t")])
+    _confirm(client, engine, "orders::missing", [observer_info("all", "t", capture=["error"])])
+    expected = {"error": {"code": "NOT_FOUND", "message": "no order o-9"}, "matched": ["missing"]}
+    # the local path, and a routed call from the engine
+    assert client.call({"function_id": "orders::find", "payload": {}}) == expected
+    engine.deliver(invoke("orders::find", {}, "r-1"))
+    [found] = engine.wait_for(lambda: answers(engine, "r-1"), what="the answer")
+    assert found["result"] == expected and found["delivered"] is True
+    # a function with observers and no hook answers a routed call with the code
+    engine.deliver(invoke("orders::missing", {}, "r-3"))
+    [missing] = engine.wait_for(lambda: answers(engine, "r-3"), what="the routed answer")
+    assert missing["error"] == {"code": "NOT_FOUND", "message": "no order o-9"}
+    # a hook that raises an InvocationError whose code is not a string answers invocation_failed
+    with pytest.raises(InvocationError) as raised:
+        client.call({"function_id": "orders::refuse", "payload": {}})
+    assert (raised.value.code, raised.value.message) == ("invocation_failed", "404: no order o-9")
+    engine.deliver(invoke("orders::refuse", {}, "r-2"))
+    [refused] = engine.wait_for(lambda: answers(engine, "r-2"), what="the refusal")
+    assert (refused["error"]["code"], refused["error"]["message"]) == ("invocation_failed", "404: no order o-9")
 
 
 def test_times_out_like_the_remote_path_and_the_handler_runs_to_its_end(engine: FakeEngine, connect: Any) -> None:
