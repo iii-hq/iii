@@ -29,7 +29,7 @@ cargo clippy --workspace          # lint Rust
 
 # Run
 cargo run --release               # start engine (reads engine/config.yaml)
-pnpm dev:docs                     # docs dev server (Mintlify)
+pnpm dev:docs                     # website dev server, docs at localhost:3100/docs
 pnpm dev:website                  # website dev server
 
 # Cloud
@@ -65,7 +65,7 @@ sdk/packages/python/iii/         Python SDK (PyPI: iii-sdk)
 sdk/packages/rust/iii/           Rust SDK (crates.io: iii-sdk)
 sdk/packages/go/iii/             Go SDK (github.com/iii-hq/iii/sdk/packages/go/iii)
 skills/                          8 agent skills (auto-discovered by SkillKit)
-docs/                            Documentation site (Mintlify/MDX)
+docs/                            Documentation source (MDX), rendered by website/ at /docs
 website/                         iii.dev website
 website/roadmap/                 Tech-spec roadmap: spec pages and decks (iii.dev/roadmap/) — SOP in its README
 tech-specs/                      Markdown-only specs; frontmatter in each README.md lists it on the site

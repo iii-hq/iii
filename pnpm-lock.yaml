@@ -38,11 +38,7 @@ importers:
         specifier: ^2.9.1
         version: 2.9.1
 
-  docs:
-    devDependencies:
-      prettier:
-        specifier: 3.8.3
-        version: 3.8.3
+  docs: {}
 
   engine/src/workers/observability/ui:
     dependencies:
@@ -358,6 +354,9 @@ importers:
       '@types/three':
         specifier: ^0.186.0
         version: 0.186.0
+      docs:
+        specifier: workspace:*
+        version: link:../docs
       node-html-parser:
         specifier: ^7.0.1
         version: 7.1.0
@@ -3497,11 +3496,6 @@ packages:
   powershell-utils@0.2.1:
     resolution: {integrity: sha512-C+y9x90UElAddDZmV4qOx9W53B61PO7cIqWz2dQsWlwswuq4mr8NEwytdGKboYbQlGZ3awrkTeNvcZiZNHnQ8A==}
     engines: {node: '>=20'}
-
-  prettier@3.8.3:
-    resolution: {integrity: sha512-7igPTM53cGHMW8xWuVTydi2KO233VFiTNyF5hLJqpilHfmn8C8gPf+PS7dUT64YcXFbiMGZxS9pCSxL/Dxm/Jw==}
-    engines: {node: '>=14'}
-    hasBin: true
 
   pretty-ms@9.3.1:
     resolution: {integrity: sha512-HzMy3Geq23nVALD/M2LliU+F+M+gVNsvkQWWqeBZ8HDiCgzo6YPJ/Omrmtq24EFrIsk0a3EkQGEd7bDOo+IhGA==}
@@ -7533,8 +7527,6 @@ snapshots:
   powershell-utils@0.1.0: {}
 
   powershell-utils@0.2.1: {}
-
-  prettier@3.8.3: {}
 
   pretty-ms@9.3.1:
     dependencies:
