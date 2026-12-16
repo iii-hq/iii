@@ -1,5 +1,5 @@
 {
-  "description": "iii fx R6 PR 1: black-box cases for the pure tier evaluator (crates/iii-fx-policy). A case gives a path (ordered scopes, outermost first), a call summary, and the expected outcome: {\"allow\": true} or {\"deny\": Denial}. A Denial is compared as the JSON of the crate's Denial struct. validation_cases give one input that the crate must refuse (target: named_tier, scope or call). Every SDK or language that evaluates tiers runs these cases with the same meaning; field names follow earned-effects.md 11.4 (Limit, Tier, NamedTier, Allowed, FunctionId, EffectName, Grade, Refusal). Omitted limit keys are closed, and a known empty list also allows nothing. Earned grades reachable in R6: unknown, self-declared, declared, confirmed. Policy grades: self-declared, declared, confirmed, enforced, proven.",
+  "description": "iii fx R6 PR 1: black-box cases for the pure tier evaluator (crates/iii-fx-policy). A case gives a path (ordered scopes, outermost first), a call summary, and the expected outcome: {\"allow\": true} or {\"deny\": Denial}. A Denial is compared as the JSON of the crate's Denial struct. validation_cases give one input that the crate must refuse (target: named_tier, scope or call). Every SDK or language that evaluates tiers runs these cases with the same meaning; field names follow earned-effects.md 11.4 (Limit, Tier, NamedTier, Allowed, FunctionId, EffectName, Grade, Refusal). Omitted limit keys are closed, and a known empty list also allows nothing. A call summary carries a file grade: unknown, self-declared, declared, confirmed. Only the engine earns enforced, from a live seal; no call summary carries it. Policy grades: self-declared, declared, confirmed, enforced, proven.",
   "cases": [
     {
       "name": "an unnamed connection still needs the grade of a block that allows all connections",
@@ -100,7 +100,7 @@
       "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "read-only", "reason": {"kind": "grade", "required": "declared", "found": "self-declared", "source": {"kind": "effect", "level": "read", "name": "orders:Orders"}}}}
     },
     {
-      "name": "a policy grade enforced is never reached by an R6 chain",
+      "name": "a confirmed chain does not meet enforced",
       "path": [{"origin": {"worker": "agent"}, "tiers": [
         {"name": "sealed-only", "effects": {"read": "all", "write": "all", "delete": "all", "io": true, "connects": "all"}, "grade": "enforced", "unknown": "all"}
       ]}],
@@ -254,6 +254,7 @@
     {"name": "duplicate tier name in one scope", "target": "scope", "input": {"origin": {"worker": "support"}, "tiers": [{"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}, {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}},
     {"name": "empty tiers list", "target": "scope", "input": {"origin": {"worker": "support"}, "tiers": []}},
     {"name": "unknown key in a tier", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "sealed": true}},
+    {"name": "a tier cannot name a boundary", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "enforced", "boundary": "vm"}},
     {"name": "unknown key in a limit", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all", "tiers": 1}, "grade": "declared"}},
     {"name": "tier name in capitals", "target": "named_tier", "input": {"name": "Read-Only", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}},
     {"name": "effect name with an empty type", "target": "named_tier", "input": {"name": "a", "effects": {"write": ["orders:"], "connects": "all"}, "grade": "declared"}},

@@ -56,6 +56,7 @@ pub const OBSERVABILITY_ON_SPAN: &str = "observability::on-span";
 pub const STREAM_ON_CHANGED: &str = "stream::on-changed";
 pub const STREAM_ON_JOIN: &str = "stream::on-join";
 pub const STREAM_ON_LEAVE: &str = "stream::on-leave";
+pub const ON_FX_BREACH: &str = iii_sandbox_contract::ON_FX_BREACH;
 
 impl ObserverRegistry {
     /// One call of `engine::on-observers-changed`: `observer` became `state`
@@ -199,6 +200,15 @@ pub fn register_engine_event_sources(engine: &Engine) {
          creation, with the state it starts in, and one per state change; `reason` says why, \
          when there is one.",
         observers_changed_format(),
+    );
+    register_event_source(
+        engine,
+        ON_FX_BREACH,
+        "Engine-hosted source: a sealed worker breached its seal (iii fx). One call per refused \
+         connection (`host`, `port`), and one with `dropped` when the sandbox lost events. \
+         Every function of the worker counts as Unknown until a new package or \
+         engine::fx::clear-breach.",
+        closed(schema_of::<iii_sandbox_contract::FxBreachEvent>()),
     );
 }
 

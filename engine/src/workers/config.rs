@@ -604,8 +604,31 @@ impl EngineBuilder {
     /// engine seals nothing.
     pub fn with_fx_bootstrap(mut self, bootstrap: iii_sandbox_contract::FxBootstrap) -> Self {
         self.engine.fx_seal.set_secret(bootstrap.control.clone());
+        // Before any listener accepts: a breached worker is Unknown from its first frame.
+        self.engine
+            .fx_seal
+            .breaches
+            .load(&bootstrap.breaches, crate::fx::seal::breach::now_ms());
         self.fx_bootstrap = Some(bootstrap);
         self
+    }
+
+    /// Opens the private sealed listener of the fx bootstrap, once; `None` without a
+    /// bootstrap. [`Self::serve`] calls it before any worker listener accepts.
+    pub async fn start_sealed_listener(
+        &mut self,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<Option<std::net::SocketAddr>> {
+        let Some(bootstrap) = self.fx_bootstrap.take() else {
+            return Ok(None);
+        };
+        crate::fx::seal::listener::spawn_sealed_listener(
+            self.engine.clone(),
+            bootstrap.sealed_listener,
+            shutdown_rx,
+        )
+        .await
+        .map(Some)
     }
 
     /// Returns the config file path set via [`Self::with_config_path`], or
@@ -718,14 +741,7 @@ impl EngineBuilder {
 
         // Before any worker listener accepts. A sealed listener that cannot start leaves
         // sealing unavailable: every seal control call answers FX_SEAL_UNAVAILABLE.
-        if let Some(bootstrap) = self.fx_bootstrap.take()
-            && let Err(err) = crate::fx::seal::listener::spawn_sealed_listener(
-                engine.clone(),
-                bootstrap.sealed_listener,
-                global_shutdown_rx.clone(),
-            )
-            .await
-        {
+        if let Err(err) = self.start_sealed_listener(global_shutdown_rx.clone()).await {
             tracing::error!(error = %err, "The sealed worker listener did not start: this engine seals no worker");
         }
 

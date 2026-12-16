@@ -1,0 +1,360 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use iii_fx_policy::EarnedGrade;
+use iii_sandbox_contract::{
+    FX_BREACH_NOT_PERSISTED, FxBreachClearReason, FxBreachTable, FxBreachesRequest, SealBoundary,
+    SealRevokeReason, SealState,
+};
+use serde_json::{Value, json};
+
+use super::breach::now_ms;
+use super::testing::{self, TestSeal};
+use super::*;
+use crate::observer::events::{ON_FX_BREACH, register_engine_event_sources, test_support};
+use crate::workers::observability::metrics::ensure_default_meter;
+
+fn engine() -> Engine {
+    ensure_default_meter();
+    let engine = Engine::new();
+    testing::enable(&engine);
+    engine
+}
+
+fn engine_at(table: &Path) -> Engine {
+    let engine = engine();
+    engine.fx_seal.breaches.load(table, now_ms());
+    engine
+}
+
+fn read_table(path: &Path) -> FxBreachTable {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+async fn breach_events(engine: &Engine) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
+    let shared = Arc::new(engine.clone());
+    register_engine_event_sources(&shared);
+    let sink = test_support::capture(&shared, "test::breaches");
+    let socket = test_support::observe_input(
+        &shared,
+        "obs-breaches",
+        ON_FX_BREACH,
+        "test::breaches",
+        None,
+    )
+    .await;
+    std::mem::forget(socket);
+    sink
+}
+
+async fn live(engine: &Engine, worker: &str) -> (TestSeal, Uuid) {
+    let seal = testing::arm(engine, "orders", worker, None);
+    let (connection, rx) = testing::connect(engine, &seal).await;
+    std::mem::forget(rx);
+    testing::ready(engine, &seal, SealBoundary::Vm);
+    (seal, connection.id)
+}
+
+#[tokio::test]
+async fn refusals_breach_the_worker_keep_the_run_live_and_emit_one_event_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
+    let mut events = breach_events(&engine).await;
+    let (mut seal, connection) = live(&engine, "orders").await;
+
+    let answer = testing::page(
+        &engine,
+        &mut seal,
+        &[("203.0.113.9", 443), ("198.51.100.7", 5432)],
+        0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(answer.state, SealState::Live);
+    assert!(answer.breached);
+    assert!(
+        engine.live_seal(&connection).is_some(),
+        "the seal still holds"
+    );
+    assert_eq!(engine.effective_ceiling(&connection), EarnedGrade::Unknown);
+
+    assert_eq!(
+        test_support::next(&mut events).await,
+        json!({"namespace": "orders", "worker": "orders", "host": "203.0.113.9", "port": 443})
+    );
+    assert_eq!(
+        test_support::next(&mut events).await,
+        json!({"namespace": "orders", "worker": "orders", "host": "198.51.100.7", "port": 5432})
+    );
+
+    let written = read_table(&table);
+    let record = &written.breaches[0];
+    assert_eq!((record.count, record.dropped), (2, 0));
+    assert_eq!(
+        record.packages,
+        vec![
+            ContentDigest::try_from(format!("sha256:{}", "1".repeat(64))).unwrap(),
+            testing::package_post(),
+        ]
+    );
+    assert_eq!(record.first.as_ref().unwrap().port.get(), 443);
+    assert_eq!(record.last.as_ref().unwrap().port.get(), 5432);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&table).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(leftovers.len(), 1, "no temporary file stays: {leftovers:?}");
+}
+
+#[tokio::test]
+async fn lost_events_breach_the_worker_and_end_the_run() {
+    let engine = engine();
+    let mut events = breach_events(&engine).await;
+    let (mut seal, connection) = live(&engine, "orders").await;
+    let answer = testing::page(&engine, &mut seal, &[], 3, false).unwrap();
+    assert_eq!(answer.state, SealState::Invalid);
+    assert!(answer.breached);
+    assert!(engine.live_seal(&connection).is_none());
+    assert_eq!(
+        test_support::next(&mut events).await,
+        json!({"namespace": "orders", "worker": "orders", "dropped": 3})
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_in_the_final_page_after_revoke_is_a_breach() {
+    let engine = engine();
+    let mut events = breach_events(&engine).await;
+    let (mut seal, _) = live(&engine, "orders").await;
+    testing::renew(&engine, &mut seal);
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_UNBOUND);
+    assert!(!engine.fx_seal.is_breached("orders", "orders"));
+
+    let answer = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, true).unwrap();
+    assert_eq!(answer.state, SealState::Revoked);
+    assert!(answer.breached);
+    assert_eq!(
+        test_support::next(&mut events).await,
+        json!({"namespace": "orders", "worker": "orders", "host": "203.0.113.9", "port": 443})
+    );
+}
+
+#[tokio::test]
+async fn a_breach_reaches_unsealed_connections_of_the_worker_and_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
+    let (mut seal, _) = live(&engine, "orders").await;
+    testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap();
+
+    let restarted = engine_at(&table);
+    assert!(restarted.fx_seal.is_breached("orders", "orders"));
+    assert!(!restarted.fx_seal.is_breached("orders", "billing"));
+    let again = testing::arm(&restarted, "orders", "orders", None);
+    let answer = testing::rearm(&restarted, &again).unwrap();
+    assert!(answer.breached, "arm answers breached");
+}
+
+#[tokio::test]
+async fn only_a_start_whose_two_packages_are_new_clears_the_breach() {
+    let engine = engine();
+    let (mut seal, _) = live(&engine, "orders").await;
+    testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap();
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+
+    // Same package: arm and ready send the packages of the breached run.
+    let same = testing::arm(&engine, "orders", "orders", None);
+    assert!(testing::ready(&engine, &same, SealBoundary::Vm).breached);
+    testing::revoke(&engine, &same, SealRevokeReason::Stop);
+
+    // A new package after the start, but the same one before it, still stays.
+    let half = testing::arm(&engine, "orders", "orders", None);
+    let answer = engine
+        .fx_seal_ready(json!({
+            "control_token": ControlSecret::from_bytes([0x5d; 32]).as_str(),
+            "namespace": "orders",
+            "worker": "orders",
+            "package": format!("sha256:{}", "9".repeat(64)),
+            "receipt": {"run": half.run, "boundary": "vm"},
+        }))
+        .unwrap();
+    assert!(answer.breached);
+    testing::revoke(&engine, &half, SealRevokeReason::Stop);
+
+    // Both new: cleared, with reason new-package.
+    let fresh = testing::arm(&engine, "orders", "orders", None);
+    let mut request = json!({
+        "control_token": ControlSecret::from_bytes([0x5d; 32]).as_str(),
+        "namespace": "orders",
+        "worker": "orders",
+        "seal_id": fresh.seal_id,
+        "generation": format!("sha256:{}", "3".repeat(64)),
+        "package": format!("sha256:{}", "7".repeat(64)),
+        "token_hash": TokenHash::of("another-token"),
+        "config_name": "orders-orders",
+    });
+    testing::revoke(&engine, &fresh, SealRevokeReason::Stop);
+    let id = Uuid::new_v4().simple().to_string();
+    request["seal_id"] = json!(id);
+    engine.fx_seal_arm(request).unwrap();
+    let answer = engine
+        .fx_seal_ready(json!({
+            "control_token": ControlSecret::from_bytes([0x5d; 32]).as_str(),
+            "namespace": "orders",
+            "worker": "orders",
+            "package": format!("sha256:{}", "8".repeat(64)),
+            "receipt": {"run": {"vm_id": "orders-sandbox", "instance": 1, "seal_id": id}, "boundary": "vm"},
+        }))
+        .unwrap();
+    assert!(!answer.breached);
+    let listed = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
+    assert!(listed.breaches.is_empty());
+    assert_eq!(listed.clears[0].reason, FxBreachClearReason::NewPackage);
+    assert_eq!(
+        listed.clears[0].package.as_ref().map(ContentDigest::as_str),
+        Some(format!("sha256:{}", "8".repeat(64)).as_str())
+    );
+}
+
+#[tokio::test]
+async fn the_operator_clear_restores_the_ceiling_and_records_who() {
+    let engine = engine();
+    let (mut seal, connection) = live(&engine, "orders").await;
+    testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap();
+    assert_eq!(engine.effective_ceiling(&connection), EarnedGrade::Unknown);
+
+    let error = engine
+        .fx_clear_breach("orders".into(), "orders".into(), Some(connection))
+        .unwrap_err();
+    assert_eq!(error.code, crate::protocol::FORBIDDEN, "a sealed caller");
+
+    let operator = Uuid::new_v4();
+    assert!(
+        engine
+            .fx_clear_breach("orders".into(), "orders".into(), Some(operator))
+            .unwrap()
+    );
+    assert_eq!(
+        engine.effective_ceiling(&connection),
+        EarnedGrade::Confirmed
+    );
+    assert!(
+        !engine
+            .fx_clear_breach("orders".into(), "orders".into(), Some(operator))
+            .unwrap(),
+        "nothing left to clear"
+    );
+    let listed = engine.fx_seal.breaches.list(&FxBreachesRequest {
+        namespace: Some("orders".into()),
+        worker: Some("orders".into()),
+    });
+    assert_eq!(listed.clears.len(), 1);
+    assert_eq!(listed.clears[0].reason, FxBreachClearReason::Operator);
+    assert_eq!(listed.clears[0].by, Some(operator.to_string()));
+}
+
+#[tokio::test]
+async fn an_unreadable_table_fails_closed_until_the_operator_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, b"{not json").unwrap();
+    let engine = engine_at(&table);
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+    assert!(engine.fx_seal.is_breached("any", "worker"));
+    let aside: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains(".corrupt-"))
+        .collect();
+    assert_eq!(aside.len(), 1, "the unreadable table is kept aside");
+    assert!(read_table(&table).unreadable_since_ms.is_some());
+
+    assert!(
+        engine
+            .fx_clear_breach("orders".into(), "orders".into(), None)
+            .unwrap()
+    );
+    assert!(!engine.fx_seal.is_breached("orders", "orders"));
+    assert!(engine.fx_seal.is_breached("orders", "billing"));
+
+    let restarted = engine_at(&table);
+    assert!(!restarted.fx_seal.is_breached("orders", "orders"));
+    assert!(restarted.fx_seal.is_breached("orders", "billing"));
+    assert!(
+        restarted
+            .fx_seal
+            .breaches
+            .list(&FxBreachesRequest::default())
+            .unreadable_since_ms
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_write_keeps_the_breach_and_reports_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("file");
+    std::fs::write(&blocker, b"").unwrap();
+    let engine = engine_at(&blocker.join("fx-breaches.v1.json"));
+    let (mut seal, connection) = live(&engine, "orders").await;
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+    assert_eq!(engine.effective_ceiling(&connection), EarnedGrade::Unknown);
+
+    let error = engine
+        .fx_clear_breach("orders".into(), "orders".into(), None)
+        .unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(
+        engine.fx_seal.is_breached("orders", "orders"),
+        "a clear that is not written changes nothing"
+    );
+}
+
+#[tokio::test]
+async fn breaches_lists_active_records_and_the_last_clear_of_each_worker() {
+    let engine = engine();
+    testing::breach(&engine, "orders", "orders", true);
+    testing::breach(&engine, "orders", "billing", true);
+    testing::breach(&engine, "orders", "billing", false);
+    testing::breach(&engine, "orders", "billing", true);
+    testing::breach(&engine, "orders", "billing", false);
+    let all = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
+    assert_eq!(all.breaches.len(), 1);
+    assert_eq!(all.breaches[0].worker, "orders");
+    assert_eq!(all.clears.len(), 1, "the last clear of billing only");
+    let none = engine.fx_seal.breaches.list(&FxBreachesRequest {
+        namespace: Some("billing".into()),
+        worker: None,
+    });
+    assert!(none.breaches.is_empty() && none.clears.is_empty());
+}
+
+#[tokio::test]
+async fn a_breach_tells_the_views_of_every_connection_of_the_worker() {
+    let engine = engine();
+    let (_seal, sealed) = live(&engine, "orders").await;
+    assert_eq!(
+        engine.worker_registry.fx_owners_of("orders", "orders"),
+        vec![sealed]
+    );
+    testing::breach(&engine, "orders", "orders", true);
+    assert!(engine.fx_breached(&sealed));
+}

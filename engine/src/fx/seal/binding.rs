@@ -30,6 +30,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::SealBond;
+use super::breach::PageBreach;
 use crate::protocol::ErrorBody;
 
 pub(crate) const LEASE: Duration = Duration::from_millis(SEAL_LEASE_MS);
@@ -79,6 +80,10 @@ pub(crate) struct Outcome {
     pub state: SealState,
     pub cursor: Option<u64>,
     pub close: Vec<Uuid>,
+    /// What a page adds to the worker's breach.
+    pub breach: Option<PageBreach>,
+    /// The package identities (before, after) of a run that just went live.
+    pub started: Option<(ContentDigest, ContentDigest)>,
 }
 
 impl Outcome {
@@ -87,6 +92,8 @@ impl Outcome {
             state,
             cursor: None,
             close: Vec::new(),
+            breach: None,
+            started: None,
         }
     }
 }
@@ -192,7 +199,10 @@ impl Binding {
                 self.state = SealState::Live;
                 self.cursor = 0;
                 self.lease_until = now + LEASE;
-                Ok(Outcome::state(self.state))
+                Ok(Outcome {
+                    started: Some((self.package_pre.clone(), request.package.clone())),
+                    ..Outcome::state(self.state)
+                })
             }
             (SealState::Live | SealState::Suspended, Some(run))
                 if *run == receipt.run && self.boundary == Some(receipt.boundary) =>
@@ -210,8 +220,8 @@ impl Binding {
         }
     }
 
-    /// One relayed page. Events or lost events end the live evidence: the breach table that
-    /// records them comes with the breach intake.
+    /// One relayed page. Refusals are a breach of the worker and keep the run live; lost
+    /// events are a breach too, and the evidence is incomplete: the run is invalid.
     pub fn events(
         &mut self,
         request: &SealEventsRequest,
@@ -249,7 +259,7 @@ impl Binding {
             ));
         }
         self.cursor = request.page.next;
-        if !request.page.events.is_empty() || request.page.dropped > 0 {
+        if request.page.dropped > 0 {
             self.end(SealState::Invalid, false);
         } else {
             self.state = SealState::Live;
@@ -257,7 +267,19 @@ impl Binding {
         }
         Ok(Outcome {
             cursor: Some(self.cursor),
+            breach: self.breach_of(request),
             ..Outcome::state(self.state)
+        })
+    }
+
+    fn breach_of(&self, request: &SealEventsRequest) -> Option<PageBreach> {
+        let page = &request.page;
+        (!page.events.is_empty() || page.dropped > 0).then(|| PageBreach {
+            packages: std::iter::once(self.package_pre.clone())
+                .chain(self.package_post.clone())
+                .collect(),
+            events: page.events.clone(),
+            dropped: page.dropped,
         })
     }
 
@@ -295,6 +317,7 @@ impl Binding {
         self.cursor = request.page.next;
         Ok(Outcome {
             cursor: Some(self.cursor),
+            breach: self.breach_of(request),
             ..Outcome::state(self.state)
         })
     }

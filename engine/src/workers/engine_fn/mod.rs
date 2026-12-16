@@ -73,6 +73,32 @@ pub struct CreateChannelInput {
     pub caller_worker_id: Option<String>,
 }
 
+/// `engine::fx::clear-breach`: [`iii_sandbox_contract::FxClearBreachRequest`] and the caller.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FxClearBreachInput {
+    pub namespace: String,
+    /// The worker name (the Compose container key).
+    pub worker: String,
+    /// Injected by the engine: the calling connection, recorded as `by`.
+    #[serde(rename = "_caller_worker_id", default, skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
+}
+
+/// `engine::fx::breaches`: [`iii_sandbox_contract::FxBreachesRequest`].
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FxBreachesInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(rename = "_caller_worker_id", default, skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, JsonSchema)]
 pub struct CreateChannelOutput {
     pub writer: StreamChannelRef,
@@ -279,9 +305,10 @@ pub struct FunctionDetail {
     pub effects: Option<crate::fx::FunctionEffects>,
     /// The grade that counts (iii fx): the grade of `effects`, at most the
     /// ceiling of the worker that hosts the function (`fx.ceiling` of
-    /// `engine::workers::info`). Absent when `effects` is absent.
+    /// `engine::workers::info`), and `enforced` while a `confirmed` function's
+    /// connection has a live seal. Absent when `effects` is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub grade: Option<crate::fx::Grade>,
+    pub grade: Option<crate::fx::enforced::ShownGrade>,
     /// Original validated tier name or inline bound of this public registration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<Value>,
@@ -955,11 +982,17 @@ impl EngineFunctionsWorker {
         };
         let effects = function.effects.as_deref().cloned();
         let grade = effects.as_ref().map(|effects| {
-            let ceiling = match owner {
-                Some(owner) => self.engine.worker_registry.fx_ceiling(owner),
-                None => self.fx_ceiling_of_function(namespace, function_id),
-            };
-            effects.grade.under(ceiling)
+            let host = owner.copied().or_else(|| {
+                self.engine
+                    .function_owners
+                    .get(&(namespace.to_string(), function_id.to_string()))
+                    .map(|entry| entry.0)
+            });
+            let ceiling = host.map_or(iii_fx_policy::EarnedGrade::Confirmed, |host| {
+                self.engine.effective_ceiling(&host)
+            });
+            let sealed = host.is_some_and(|host| self.engine.live_seal(&host).is_some());
+            crate::fx::enforced::shown_grade(effects.grade, ceiling, sealed)
         });
         let (bound_owner_id, bound) = match publication {
             Some((owner, bound)) => (Some(owner.to_string()), Some(bound)),
@@ -985,19 +1018,6 @@ impl EngineFunctionsWorker {
     /// The ceiling of the worker that hosts `(namespace, function_id)`, read
     /// now: a ceiling that comes after the function applies to it too. A
     /// function of the engine has no ceiling.
-    fn fx_ceiling_of_function(
-        &self,
-        namespace: &str,
-        function_id: &str,
-    ) -> Option<crate::fx::Grade> {
-        let owner = self
-            .engine
-            .function_owners
-            .get(&(namespace.to_string(), function_id.to_string()))?
-            .0;
-        self.engine.worker_registry.fx_ceiling(&owner)
-    }
-
     fn worker_detail_envelope_from_connection(
         &self,
         w: &WorkerConnection,
@@ -1403,6 +1423,46 @@ impl EngineFunctionsWorker {
             Ok(response) => FunctionResult::Success(response),
             Err(error) => FunctionResult::Failure(error),
         }
+    }
+
+    #[function(
+        id = "engine::fx::clear-breach",
+        description = "Operator: end the iii fx breach of a worker. Its functions get their grades back at once. Recorded with reason operator and the caller."
+    )]
+    pub async fn fx_clear_breach(
+        &self,
+        input: FxClearBreachInput,
+    ) -> FunctionResult<iii_sandbox_contract::FxClearBreachResponse, ErrorBody> {
+        let caller = input
+            .caller_worker_id
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        match self
+            .engine
+            .fx_clear_breach(input.namespace, input.worker, caller)
+        {
+            Ok(cleared) => FunctionResult::Success(iii_sandbox_contract::FxClearBreachResponse {
+                cleared,
+                reason: iii_sandbox_contract::FxBreachClearReason::Operator,
+            }),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::breaches",
+        description = "List the active iii fx breaches and the last clear of each worker, with its reason (operator or new-package). Filter by namespace and worker."
+    )]
+    pub async fn fx_breaches(
+        &self,
+        input: FxBreachesInput,
+    ) -> FunctionResult<iii_sandbox_contract::FxBreachesResponse, ErrorBody> {
+        FunctionResult::Success(self.engine.fx_seal.breaches.list(
+            &iii_sandbox_contract::FxBreachesRequest {
+                namespace: input.namespace,
+                worker: input.worker,
+            },
+        ))
     }
 
     #[function(

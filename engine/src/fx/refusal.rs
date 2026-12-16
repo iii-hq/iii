@@ -6,7 +6,8 @@
 
 //! The engine wire wrapper for a tier policy refusal.
 
-use iii_fx_policy::{Denial, EarnedGrade, denial_details};
+use iii_fx_policy::{Denial, EarnedGrade, FunctionId, Reason, denial_details};
+use serde_json::Value;
 
 use crate::protocol::ErrorBody;
 
@@ -22,6 +23,41 @@ pub(crate) fn denial_error(
         .as_str()
         .expect("the denial formatter always supplies a message");
     ErrorBody::new("FX_DENIED", message).with_details(details)
+}
+
+/// Says why a function counts as unknown when its worker has a recorded breach (a
+/// connection its seal refused): an unknown function, or a call whose chain grade is
+/// unknown. `breached` answers for that function. Other refusals stay as they are.
+pub(crate) fn explain_breach(
+    mut error: ErrorBody,
+    denial: &Denial,
+    breached: impl FnOnce(&FunctionId) -> bool,
+) -> ErrorBody {
+    let function_id = match &denial.reason {
+        Reason::UnknownFunction { function_id } => function_id,
+        Reason::Grade {
+            found: EarnedGrade::Unknown,
+            ..
+        } => &denial.function_id,
+        _ => return error,
+    };
+    if !breached(function_id) {
+        return error;
+    }
+    let message = format!(
+        "{} {function_id} counts as unknown because its worker has a recorded breach.",
+        error.message
+    );
+    let change = format!(
+        "A start of the worker of {function_id} from a new package, or engine::fx::clear-breach \
+         by the operator, ends the breach. Then its functions take the grades of their entries."
+    );
+    if let Some(details) = error.details.as_mut() {
+        details.insert("missing_text".into(), Value::String(message.clone()));
+        details.insert("change".into(), Value::String(change));
+    }
+    error.message = message;
+    error
 }
 
 #[cfg(test)]
@@ -127,5 +163,81 @@ mod tests {
         assert_eq!(details["tier_from"], json!({"worker": "support"}));
         assert_eq!(details["tier"], "orders");
         assert_eq!(details["grade_required"], "enforced");
+    }
+
+    fn unknown_denial() -> Denial {
+        let scopes = [support_scope(
+            json!({"read": "all", "connects": "all"}),
+            "declared",
+        )];
+        let call: CallSummary = serde_json::from_value(json!({
+            "function_id": "orders::get", "read": [], "write": [], "delete": [],
+            "connects": [], "io": false, "grade": "confirmed", "unknown": ["orders::get"],
+        }))
+        .expect("valid test call");
+        evaluate(&scopes, &call).expect_err("unknown is not admitted")
+    }
+
+    #[test]
+    fn a_breached_unknown_function_is_explained_without_naming_a_backend() {
+        let denial = unknown_denial();
+        let plain = denial_error(&denial, EarnedGrade::Unknown, &path(), "graph-v1");
+        let error = explain_breach(plain.clone(), &denial, |id| id.as_str() == "orders::get");
+        let details = details_of(&error);
+        assert!(
+            error.message.ends_with(
+                "orders::get counts as unknown because its worker has a recorded breach."
+            )
+        );
+        assert_eq!(details["missing_text"], error.message.as_str());
+        let change = details["change"].as_str().unwrap();
+        assert!(change.contains("engine::fx::clear-breach") && change.contains("new package"));
+        for text in [error.message.as_str(), change] {
+            let lower = text.to_lowercase();
+            for word in ["vm", "jail", "microvm", "kvm", "backend", "boundary"] {
+                assert!(
+                    !lower
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|w| w == word),
+                    "{text}"
+                );
+            }
+        }
+        assert_eq!(details["grade_found"], details_of(&plain)["grade_found"]);
+    }
+
+    #[test]
+    fn other_refusals_and_unbreached_functions_are_unchanged() {
+        let denial = unknown_denial();
+        let plain = denial_error(&denial, EarnedGrade::Unknown, &path(), "graph-v1");
+        let same = explain_breach(plain.clone(), &denial, |_| false);
+        assert_eq!(same.message, plain.message);
+        assert_eq!(same.details, plain.details);
+
+        let scopes = [support_scope(json!({"read": ["orders"]}), "declared")];
+        let call = call(&["orders:Orders"], &[], "declared");
+        let effect = evaluate(&scopes, &call).expect_err("write is refused");
+        let plain = denial_error(&effect, call.effective_grade(), &path(), "graph-v1");
+        let same = explain_breach(plain.clone(), &effect, |_| panic!("not asked"));
+        assert_eq!(same.message, plain.message);
+    }
+
+    #[test]
+    fn an_unknown_chain_grade_of_a_breached_function_is_explained() {
+        let scopes = [support_scope(json!({"write": ["orders"]}), "declared")];
+        let low = call(&["orders:Orders"], &[], "unknown");
+        let grade = evaluate(&scopes, &low).expect_err("an unknown chain is refused");
+        assert!(matches!(grade.reason, Reason::Grade { .. }));
+        let plain = denial_error(&grade, low.effective_grade(), &path(), "graph-v1");
+        let explained = explain_breach(plain.clone(), &grade, |id| id.as_str() == "orders::delete");
+        assert!(
+            explained.message.ends_with(
+                "orders::delete counts as unknown because its worker has a recorded breach."
+            ),
+            "{}",
+            explained.message
+        );
+        let same = explain_breach(plain.clone(), &grade, |_| false);
+        assert_eq!(same.message, plain.message);
     }
 }

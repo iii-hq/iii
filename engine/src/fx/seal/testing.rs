@@ -226,10 +226,28 @@ pub(crate) fn revoke(
         .expect("revoke")
 }
 
-/// Breaches (`namespace`, `worker`) in memory, sealed or not, as the breach intake does
-/// after its table write; `false` clears it.
+/// Breaches (`namespace`, `worker`), sealed or not, through the breach intake (in memory
+/// without a table path); `false`: the operator clears it.
 pub(crate) fn breach(engine: &Engine, namespace: &str, worker: &str, breached: bool) {
-    engine.fx_set_breached(namespace, worker, breached);
+    if breached {
+        let page = super::breach::PageBreach {
+            packages: vec![ContentDigest::try_from(digest('1')).unwrap()],
+            events: vec![
+                serde_json::from_value(json!({
+                    "sequence": 1, "at_ms": 1_700_000_000_000_u64, "host": "203.0.113.9", "port": 443,
+                }))
+                .unwrap(),
+            ],
+            dropped: 0,
+        };
+        engine
+            .fx_breach_intake(namespace, worker, &page)
+            .expect("in memory");
+    } else {
+        engine
+            .fx_clear_breach(namespace.to_owned(), worker.to_owned(), None)
+            .expect("cleared");
+    }
 }
 
 /// The digest `ready` sends as the package after the start.

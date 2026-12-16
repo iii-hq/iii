@@ -1,8 +1,8 @@
 //! The two tiers that iii ships (earned-effects.md section 16).
 //!
 //! `read-only` allows reads of any worker at `declared` or above. `enforced` allows
-//! everything at `enforced`, which no R6 chain reaches, so R6 refuses every call
-//! through it. Neither grants `io` through `connects`.
+//! everything at `enforced`: only a chain whose every function is `confirmed`,
+//! trusted and under a live seal passes it. Neither grants `io` through `connects`.
 
 use serde_json::json;
 
