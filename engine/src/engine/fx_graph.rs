@@ -77,9 +77,16 @@ struct SealLink {
 struct PublishedGraph {
     graph: NamespaceGraph,
     publications: HashMap<String, Publication>,
-    /// The fx worker of each owner that left and still has retained nodes: a breach
-    /// recorded after it left lowers them too (C15).
-    retired: HashMap<String, (String, String)>,
+    /// Each owner that left and still has retained nodes: its fx worker and its ceiling
+    /// without a breach. A breach recorded after it left lowers them too (C15), and its
+    /// clear gives that ceiling back.
+    retired: HashMap<String, Retired>,
+}
+
+/// An owner that left, in [`PublishedGraph::retired`].
+struct Retired {
+    worker: (String, String),
+    ceiling: EarnedGrade,
 }
 
 struct Publication {
@@ -172,16 +179,21 @@ impl PublishedGraph {
         }
     }
 
-    /// Lowers the retained nodes of each retired owner whose worker is breached now,
-    /// and forgets owners with no node left. Returns whether any function changed.
-    fn lower_retired(&mut self, seals: &SealRegistry) -> bool {
+    /// Sets the retained nodes of each retired owner to its ceiling, `unknown` while its
+    /// worker is breached, and forgets owners with no node left. Returns whether any
+    /// function changed.
+    fn cap_retired(&mut self, seals: &SealRegistry) -> bool {
         let graph = &mut self.graph;
         self.retired.retain(|owner, _| graph.has_owner(owner));
         let mut changed = false;
-        for (owner, (namespace, worker)) in &self.retired {
-            if seals.is_breached(namespace, worker) {
-                changed |= graph.lower_retained_ceiling(owner, EarnedGrade::Unknown);
-            }
+        for (owner, retired) in &self.retired {
+            let (namespace, worker) = &retired.worker;
+            let ceiling = if seals.is_breached(namespace, worker) {
+                EarnedGrade::Unknown
+            } else {
+                retired.ceiling
+            };
+            changed |= graph.set_retained_ceiling(owner, ceiling);
         }
         changed
     }
@@ -265,7 +277,7 @@ impl FxGraphs {
                 .graph
                 .set_owner_ceiling(&key, ceiling_now(&seals, &workers, owner));
         }
-        changed | state.lower_retired(&seals)
+        changed | state.cap_retired(&seals)
     }
 
     /// Whether the worker that registered `id` in `snapshot` has a recorded breach. The
@@ -282,7 +294,10 @@ impl FxGraphs {
             .and_then(|owner| workers.fx_worker_of(&owner))
             .or_else(|| {
                 let state = self.namespaces.get(namespace)?;
-                state.retired.get(&view.owner).cloned()
+                state
+                    .retired
+                    .get(&view.owner)
+                    .map(|retired| retired.worker.clone())
             })
             .is_some_and(|(namespace, worker)| seals.is_breached(&namespace, &worker))
     }
@@ -569,10 +584,15 @@ impl FxGraphs {
                 Ok(true) => {
                     // The connection is still registered while it releases its functions.
                     if let Some((seals, workers)) = &link
-                        && let Some(key) = workers.fx_worker_of(owner)
+                        && let Some(worker) = workers.fx_worker_of(owner)
                     {
-                        graph.retired.insert(owner.to_string(), key);
-                        graph.lower_retired(seals);
+                        let ceiling = workers
+                            .fx_ceiling(owner)
+                            .map_or(EarnedGrade::Confirmed, Into::into);
+                        graph
+                            .retired
+                            .insert(owner.to_string(), Retired { worker, ceiling });
+                        graph.cap_retired(seals);
                     }
                 }
                 // A claim may be released before its first publication (HTTP validation).
@@ -891,7 +911,9 @@ impl Engine {
 
     /// The grade that the graph counts now for the worker function `function_id` with
     /// `handler`: its run grade, so a null list or an item the check cannot read is
-    /// `unknown` here as for every tier. `None` without a live node of it.
+    /// `unknown` here as for every tier. `None` without a live node of it. `enforced`
+    /// only while the owner's lease is live now: the snapshot keeps it until the watcher's
+    /// sync.
     pub(crate) fn fx_run_grade(
         &self,
         namespace: &str,
@@ -910,7 +932,12 @@ impl Engine {
         snapshot
             .function(&id)
             .filter(|view| view.live && view.owner == owner.to_string())
-            .map(|view| view.run_grade())
+            .map(|view| match view.run_grade() {
+                EarnedGrade::Enforced if !sealed_now(&self.fx_seal, owner) => {
+                    EarnedGrade::Confirmed
+                }
+                grade => grade,
+            })
     }
 
     /// The body of [`Engine::sync_fx_seal`]: the live seal and the effective ceiling of

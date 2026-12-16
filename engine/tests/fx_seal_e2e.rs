@@ -181,8 +181,7 @@ async fn a_breach_is_listed_survives_a_restart_and_the_operator_clears_it() {
     control.shutdown_async().await;
 
     // Same project, new engine: the table holds the breach.
-    let dir = engine.dir;
-    drop(engine.builder);
+    let dir = engine.stop().await;
     let engine = SealedEngine::start_at(dir).await;
     let control = trusted(&engine.main, "compose");
     let again = Start::new("orders", "orders");

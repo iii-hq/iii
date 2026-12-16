@@ -42,9 +42,9 @@ use std::time::Duration;
 
 use iii_fx_policy::EarnedGrade;
 use iii_sandbox_contract::{
-    ADAPTER_INFO_SUFFIX, ContentDigest, ControlSecret, FX_SEAL_FORBIDDEN, FX_SEAL_GAP,
-    FX_SEAL_INVALID, FX_SEAL_UNAVAILABLE, FX_SEAL_UNBOUND, SEAL_ARM_DEADLINE_MS, SealArmRequest,
-    SealBoundary, SealControlResponse, SealEventsRequest, SealId, SealReadyRequest,
+    ADAPTER_INFO_SUFFIX, ContentDigest, ControlSecret, FX_BREACH_NOT_PERSISTED, FX_SEAL_FORBIDDEN,
+    FX_SEAL_GAP, FX_SEAL_INVALID, FX_SEAL_UNAVAILABLE, FX_SEAL_UNBOUND, SEAL_ARM_DEADLINE_MS,
+    SealArmRequest, SealBoundary, SealControlResponse, SealEventsRequest, SealId, SealReadyRequest,
     SealRevokeRequest, SealRun, SealState, TokenHash,
 };
 use serde::de::DeserializeOwned;
@@ -181,6 +181,8 @@ struct Bindings {
 pub(crate) struct SealSync {
     pub namespace: String,
     pub owners: Vec<Uuid>,
+    /// Connections a refused control call ended (an armed deadline that passed first).
+    pub close: Vec<Uuid>,
 }
 
 impl SealSync {
@@ -192,6 +194,7 @@ impl SealSync {
         Self {
             namespace: binding.bond.namespace.clone(),
             owners,
+            close: Vec::new(),
         }
     }
 }
@@ -285,6 +288,7 @@ impl SealRegistry {
         Some((state == SealState::Live).then(|| SealSync {
             namespace: bond.namespace.clone(),
             owners: vec![connection],
+            close: Vec::new(),
         }))
     }
 
@@ -308,6 +312,7 @@ impl SealRegistry {
                 changed.push(SealSync {
                     namespace: binding.bond.namespace.clone(),
                     owners: vec![connection],
+                    close: Vec::new(),
                 });
             }
         }
@@ -468,9 +473,16 @@ impl SealRegistry {
         });
         let closed: Vec<Uuid> = match &outcome {
             Ok(outcome) => outcome.close.clone(),
-            Err(_) => expired,
+            Err(_) => expired.clone(),
         };
-        let sync = (before != binding.state).then(|| SealSync::of(binding, &closed));
+        let sync = (before != binding.state).then(|| {
+            let mut sync = SealSync::of(binding, &closed);
+            // A refused call has no outcome to carry them: the sync closes them.
+            if outcome.is_err() {
+                sync.close = expired;
+            }
+            sync
+        });
         // A suspended run can be live again: its token binds a reconnect then.
         if !binding.is_active() {
             let token = binding.token_hash.clone();
@@ -480,7 +492,8 @@ impl SealRegistry {
     }
 
     /// Applies the deadlines of the run of `bond`. Returns the connections to close, the
-    /// change, and when to look again (the lease end of a live run).
+    /// change, and when to look again: the lease end of a live run, a lease later for a
+    /// suspended one (a continuous page can make it live again).
     fn tick(
         &self,
         bond: &Arc<SealBond>,
@@ -497,7 +510,11 @@ impl SealRegistry {
         let before = binding.state;
         let close = binding.refresh(now);
         let sync = (before != binding.state).then(|| SealSync::of(binding, &close));
-        let next = (binding.state == SealState::Live).then_some(binding.lease_until);
+        let next = match binding.state {
+            SealState::Live => Some(binding.lease_until),
+            SealState::Suspended => Some(now + binding::LEASE),
+            _ => None,
+        };
         // A suspended run can be live again: its token binds a reconnect then.
         if !binding.is_active() {
             let token = binding.token_hash.clone();
@@ -601,6 +618,7 @@ impl Engine {
     fn apply_sync(&self, sync: Option<SealSync>, close: &[Uuid]) {
         if let Some(sync) = sync {
             self.sync_fx_seal(&sync.namespace, &sync.owners);
+            self.close_connections(&sync.close);
         }
         self.close_connections(close);
     }
@@ -647,13 +665,9 @@ impl Engine {
                 tokio::time::sleep_until(at).await;
                 let (close, sync, next) = engine.fx_seal.tick(&bond, Instant::now());
                 engine.apply_sync(sync, &close);
+                // Armed is watched by its own deadline.
                 at = match next {
                     Some(next) => next.max(at + Duration::from_millis(1)),
-                    // Suspended may come back with a continuous page; Armed is watched
-                    // by its own deadline.
-                    None if engine.fx_seal.state_of(&bond) == Some(SealState::Suspended) => {
-                        Instant::now() + binding::LEASE
-                    }
                     None => return,
                 };
             }
@@ -713,6 +727,16 @@ impl Engine {
             return Err(ErrorBody::new(
                 FX_SEAL_INVALID,
                 "namespace and worker must not be blank",
+            ));
+        }
+        // The guest registers under this name, cleaned as every worker name is.
+        if crate::workers::engine_fn::sanitize_worker_text(request.worker.clone()).as_deref()
+            != Some(request.worker.as_str())
+        {
+            return Err(ErrorBody::new(
+                FX_SEAL_INVALID,
+                "worker must be a name a worker can register: no control characters and no \
+                 spaces at either end",
             ));
         }
         let invalid_fx =
@@ -811,7 +835,19 @@ impl Engine {
                             events,
                             dropped,
                         };
-                        let _ = self.fx_breach_intake(&request.namespace, &request.worker, &breach);
+                        // As for a page that holds: a breach not written answers
+                        // FX_BREACH_NOT_PERSISTED, here with why the page was refused.
+                        if let Err(not_persisted) =
+                            self.fx_breach_intake(&request.namespace, &request.worker, &breach)
+                        {
+                            return Err(ErrorBody::new(
+                                FX_BREACH_NOT_PERSISTED,
+                                format!(
+                                    "{} The page was refused too ({}: {}).",
+                                    not_persisted.message, error.code, error.message
+                                ),
+                            ));
+                        }
                     }
                 }
                 return Err(error);

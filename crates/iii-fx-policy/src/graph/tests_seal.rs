@@ -188,6 +188,46 @@ fn a_confirmed_copy_from_a_sealed_function_does_not_cap_the_guard() {
 }
 
 #[test]
+fn a_confirmed_copy_from_a_breached_function_names_the_breach() {
+    let mut graph = graph_of("shop");
+    graph
+        .register(sealed(effect(
+            reg("b::run", "b", G::Confirmed),
+            Access::Write,
+            "b:B",
+        )))
+        .unwrap();
+    graph
+        .register(sealed(copy_from(
+            reg("a::run", "a", G::Confirmed),
+            "b::run",
+            "b:B",
+        )))
+        .unwrap();
+    assert!(
+        view(&graph, "a::run")
+            .evaluate_entry(&enforced_path())
+            .is_ok()
+    );
+
+    // b keeps its seal; its breach lowers its ceiling.
+    assert!(graph.set_owner_ceiling("b", G::Unknown));
+    let denial = view(&graph, "a::run")
+        .evaluate_entry(&enforced_path())
+        .expect_err("the copy is no longer enforced");
+    assert!(matches!(
+        denial.reason,
+        crate::Reason::Grade {
+            found: G::Confirmed,
+            ..
+        }
+    ));
+    let details = crate::denial_details(&denial, G::Confirmed, &["a::run".to_owned()], None);
+    let message = details["missing_text"].as_str().unwrap();
+    assert!(message.contains("recorded breach"), "{message}");
+}
+
+#[test]
 fn a_copy_from_a_missing_or_unsealed_function_stays_confirmed() {
     let mut graph = graph_of("shop");
     graph

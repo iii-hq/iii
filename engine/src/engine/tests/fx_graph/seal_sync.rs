@@ -116,3 +116,38 @@ async fn a_retained_node_of_a_worker_breached_after_it_left_counts_as_unknown() 
         EarnedGrade::Unknown
     );
 }
+
+#[tokio::test]
+async fn a_clear_gives_a_retained_node_its_own_ceiling_back() {
+    let engine = sealing_engine();
+    let (front, _frx) = connect(&engine, NS).await;
+    register(
+        &engine,
+        &front,
+        "front::order",
+        effects(json!([{"kind":"call", "function":"orders::create"}])),
+    )
+    .await;
+    let seal = testing::arm(&engine, NS, "orders", Some(json!({"ceiling": "declared"})));
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders, "orders::create", confirmed()).await;
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    engine.cleanup_worker(&orders).await;
+    assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Declared);
+
+    testing::breach(&engine, NS, "orders", true);
+    assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Unknown);
+    testing::breach(&engine, NS, "orders", false);
+    assert_eq!(
+        grade(&engine, "orders::create"),
+        EarnedGrade::Declared,
+        "its own ceiling, not confirmed"
+    );
+    assert_eq!(
+        view(&engine, NS, "front::order")
+            .unwrap()
+            .entry
+            .effective_grade(),
+        EarnedGrade::Declared
+    );
+}

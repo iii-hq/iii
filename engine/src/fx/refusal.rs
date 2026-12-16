@@ -54,12 +54,17 @@ pub(crate) fn explain_breach(
         "{} {function_id} counts as unknown because its worker has a recorded breach.",
         error.message
     );
-    let change = format!(
+    let recovery = format!(
         "A start of the worker of {function_id} from a new package, or engine::fx::clear-breach \
          by the operator, ends the breach. Then its functions take the grades of their entries."
     );
     if let Some(details) = error.details.as_mut() {
         details.insert("missing_text".into(), Value::String(message.clone()));
+        // The tier may still need more than the entries give: keep what it says.
+        let change = match details.get("change").and_then(Value::as_str) {
+            Some(grade) if !grade.is_empty() => format!("{recovery} {grade}"),
+            _ => recovery,
+        };
         details.insert("change".into(), Value::String(change));
     }
     error.message = message;
@@ -249,6 +254,18 @@ mod tests {
         );
         let same = explain_breach(plain.clone(), &grade, None, |_| false);
         assert_eq!(same.message, plain.message);
+    }
+
+    #[test]
+    fn a_breach_keeps_the_remediation_of_the_required_grade() {
+        let scopes = [support_scope(json!({"write": ["orders"]}), "proven")];
+        let low = call(&["orders:Orders"], &[], "unknown");
+        let grade = evaluate(&scopes, &low).expect_err("no chain earns proven");
+        let plain = denial_error(&grade, low.effective_grade(), &path(), "graph-v1");
+        let explained = explain_breach(plain, &grade, None, |id| id.as_str() == "orders::delete");
+        let change = details_of(&explained)["change"].as_str().unwrap();
+        assert!(change.contains("No chain earns proven"), "{change}");
+        assert!(change.contains("engine::fx::clear-breach"), "{change}");
     }
 
     #[test]

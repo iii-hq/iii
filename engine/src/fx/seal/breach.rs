@@ -95,6 +95,9 @@ pub(crate) struct BreachBook {
     book: Mutex<Book>,
     /// The unreadable table could not be kept aside: it is never written over.
     held: std::sync::atomic::AtomicBool,
+    /// Tests: every write to the table fails.
+    #[cfg(test)]
+    pub(crate) fail_writes: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -112,7 +115,8 @@ impl BreachBook {
 
     /// Reads the table at `path`, before any listener accepts. Missing: empty. Unreadable
     /// or corrupt: kept aside as `<path>.corrupt-<ms>`, and every worker counts as breached
-    /// until the operator clears it.
+    /// until the operator clears it. The unreadable file stays at `path` until the new
+    /// table replaces it: a start after a failed write fails closed again.
     pub(crate) fn load(&self, path: &Path, now_ms: u64) {
         if self.path.set(path.to_path_buf()).is_err() {
             return;
@@ -135,7 +139,7 @@ impl BreachBook {
             }
             None => {
                 let aside = PathBuf::from(format!("{}.corrupt-{now_ms}", path.display()));
-                let kept = std::fs::rename(path, &aside);
+                let kept = keep_aside(path, &aside);
                 tracing::error!(
                     path = %path.display(),
                     kept_as = %aside.display(),
@@ -161,6 +165,10 @@ impl BreachBook {
         let Some(path) = self.path.get() else {
             return Ok(());
         };
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the test refuses the write".into());
+        }
         if self.held.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(
                 "the unreadable breach table could not be kept aside, so it is not written over"
@@ -324,6 +332,16 @@ impl BreachBook {
             unreadable_since_ms: book.table.unreadable_since_ms,
         }
     }
+}
+
+/// A second name for the unreadable table at `path`, which stays in place: a link, or a
+/// copy of its bytes (a symlink, or a file system without links).
+fn keep_aside(path: &Path, aside: &Path) -> std::io::Result<()> {
+    let plain = std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink());
+    if plain && std::fs::hard_link(path, aside).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(path, aside).map(drop)
 }
 
 fn exemptions(table: &FxBreachTable) -> HashSet<WorkerKey> {

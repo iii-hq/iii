@@ -33,6 +33,7 @@ pub struct SealedEngine {
     pub sealed: SocketAddr,
     pub breaches: PathBuf,
     pub dir: tempfile::TempDir,
+    sealed_shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 fn free_port() -> u16 {
@@ -58,8 +59,12 @@ impl SealedEngine {
             sealed_listener: format!("127.0.0.1:{}", free_port()).parse().unwrap(),
             breaches: breaches.clone(),
         };
+        // The configuration store stays in `dir` too, never in the checkout.
+        let configuration =
+            json!({"adapter": {"name": "fs", "config": {"directory": dir.path().join("config")}}});
         let mut builder = EngineBuilder::new()
             .with_fx_bootstrap(bootstrap)
+            .add_worker("configuration", Some(configuration))
             .add_worker(
                 "iii-worker-manager",
                 Some(json!({"host": "127.0.0.1", "port": port})),
@@ -74,8 +79,7 @@ impl SealedEngine {
                 .await
                 .unwrap();
         }
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        std::mem::forget(_tx);
+        let (sealed_shutdown, rx) = tokio::sync::watch::channel(false);
         let sealed = builder
             .start_sealed_listener(rx)
             .await
@@ -87,7 +91,28 @@ impl SealedEngine {
             sealed,
             breaches,
             dir,
+            sealed_shutdown,
         }
+    }
+
+    /// Stops both listeners and the workers, and gives back the project folder: the next
+    /// [`Self::start_at`] is a restart, not a second engine on the same table.
+    pub async fn stop(self) -> tempfile::TempDir {
+        let _ = self.sealed_shutdown.send(true);
+        let main = self.main.trim_start_matches("ws://").to_owned();
+        let sealed = self.sealed.to_string();
+        self.builder.destroy().await.unwrap();
+        for address in [main, sealed] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::net::TcpStream::connect(&address).await.is_ok() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{address} still accepts"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.dir
     }
 
     pub fn engine(&self) -> &Arc<Engine> {
