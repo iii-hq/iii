@@ -15,30 +15,38 @@ use iii_sandbox_contract::{SealDestination, SealHost};
 use super::diagnostic::{DiagnosticCode, KeyRef};
 use super::interface::Source;
 use crate::fx::json::Json;
-use crate::fx::places::{self, AddressProblem, Given};
+use crate::fx::places::{self, AddressProblem};
 
-/// Who chose a value: the author (written in the type, or its default) or the operator.
+/// Who chose a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Origin {
+    /// The author: written in the type.
     Fixed,
+    /// The author: the type's default, or a value of the configuration that the operator did
+    /// not set (a package default, or a value stored at run time).
     Default,
+    /// The operator: the container env, or the configuration override of the compose file.
     Operator,
 }
 
-/// The values a key can read: the container env and the execution configuration.
+/// The values a key can read: the container env and the execution configuration, and the part
+/// of that configuration the operator set.
 pub(super) struct Values<'a> {
     env: &'a BTreeMap<String, String>,
-    config: Given,
+    config: Vec<(String, Json)>,
+    operator_config: Vec<(String, Json)>,
 }
 
 impl<'a> Values<'a> {
-    pub fn new(env: &'a BTreeMap<String, String>, config: &serde_json::Value) -> Self {
+    pub fn new(
+        env: &'a BTreeMap<String, String>,
+        config: &serde_json::Value,
+        operator_config: &serde_json::Value,
+    ) -> Self {
         Self {
             env,
-            config: Given {
-                env: Json::Null,
-                config: Json::from(config),
-            },
+            config: places::leaves(&Json::from(config)),
+            operator_config: places::leaves(&Json::from(operator_config)),
         }
     }
 
@@ -50,28 +58,36 @@ impl<'a> Values<'a> {
         }
     }
 
-    /// The value of `key`, else `default`. An env name that compose reserves is never read:
-    /// compose sets it, and the user env cannot hold it.
+    /// The value of `key`, else `default`. An env name that compose reserves is refused: compose
+    /// sets it, so neither the user env nor the default gives its value.
     fn value(
         &self,
         key: &KeyRef,
         default: Option<&str>,
     ) -> Result<(String, Origin), DiagnosticCode> {
         let found = match key {
-            KeyRef::Env(name) if reserved(name) => None,
-            KeyRef::Env(name) => self.env.get(name).cloned(),
-            KeyRef::Config(dotted) => {
-                match places::value_at(&self.config, "config", &Json::from(dotted.as_str())) {
-                    Json::Null => None,
-                    Json::String(value) => Some(value),
-                    _ => return Err(DiagnosticCode::ValueNotText),
+            KeyRef::Env(name) if reserved(name) => return Err(DiagnosticCode::KeyReserved),
+            KeyRef::Env(name) => self
+                .env
+                .get(name)
+                .map(|value| (value.clone(), Origin::Operator)),
+            KeyRef::Config(dotted) => match text_at(&self.config, dotted)? {
+                None => None,
+                Some(value) => {
+                    let set = text_at(&self.operator_config, dotted).ok().flatten();
+                    let origin = if set.as_ref() == Some(&value) {
+                        Origin::Operator
+                    } else {
+                        Origin::Default
+                    };
+                    Some((value, origin))
                 }
-            }
+            },
         };
         // An empty value exists: the worker reads it, so the default does not apply.
         match (found, default) {
-            (Some(value), _) if value.is_empty() => Err(DiagnosticCode::ValueEmpty),
-            (Some(value), _) => Ok((value, Origin::Operator)),
+            (Some((value, _)), _) if value.is_empty() => Err(DiagnosticCode::ValueEmpty),
+            (Some(found), _) => Ok(found),
             (None, Some("")) => Err(DiagnosticCode::ValueEmpty),
             (None, Some(default)) => Ok((default.to_string(), Origin::Default)),
             (None, None) => Err(DiagnosticCode::KeyUnset),
@@ -95,6 +111,23 @@ impl<'a> Values<'a> {
             }
         };
         sealable(host, port)
+    }
+}
+
+/// The text at a dotted key of the configuration, as the check reads it (the last leaf of that
+/// key; a null is no value). A key that holds an object, a number or a list is not a text.
+fn text_at(leaves: &[(String, Json)], dotted: &str) -> Result<Option<String>, DiagnosticCode> {
+    match leaves.iter().rev().find(|(path, _)| path == dotted) {
+        Some((_, Json::String(value))) => Ok(Some(value.clone())),
+        Some((_, Json::Null)) | None => {
+            let prefix = format!("{dotted}.");
+            if leaves.iter().any(|(path, _)| path.starts_with(&prefix)) {
+                Err(DiagnosticCode::ValueNotText)
+            } else {
+                Ok(None)
+            }
+        }
+        Some(_) => Err(DiagnosticCode::ValueNotText),
     }
 }
 

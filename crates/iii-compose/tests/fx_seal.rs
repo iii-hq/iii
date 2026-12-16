@@ -122,6 +122,7 @@ impl Case {
         let interface = self.interface(document);
         let env = self.env();
         let config = self.field("config").cloned().unwrap_or(json!({}));
+        let operator_config = self.field("operator_config").cloned().unwrap_or(json!({}));
         let compose_dir = self
             .field("compose_dir")
             .and_then(Value::as_str)
@@ -143,6 +144,7 @@ impl Case {
             ceiling: self.ceiling(),
             env: &env,
             config: &config,
+            operator_config: &operator_config,
             paths: PathBase {
                 compose_dir: &compose_dir,
                 home: home.as_deref(),
@@ -214,7 +216,7 @@ fn every_fixture_compiles_to_its_expected_seal_or_diagnostics() {
         let document = case.document();
         let (actual, _) = case.compile(document.as_ref(), &case.library());
         assert!(
-            !actual.to_string().contains("CANARY"),
+            !actual.to_string().to_lowercase().contains("canary"),
             "{}: a value reached the output: {actual}",
             case.name
         );
@@ -254,29 +256,52 @@ fn every_compiled_fixture_passes_the_contract_validation() {
     assert!(checked >= 20, "only {checked} fixtures compiled");
 }
 
-/// Functions and library mounts in reverse order give the same answer, and a seal also does
-/// with each list of items reversed (item indexes name diagnostics, so those keep theirs).
+/// Functions, items and library mounts in reverse order give the same answer. An item's
+/// diagnostics name its index, so they move with it.
 #[test]
 fn every_fixture_is_independent_of_input_order() {
     for case in cases() {
+        let mut library = case.library();
         let Some(document) = case.document() else {
+            let (expected, _) = case.compile(None, &library);
+            library.reverse();
+            assert_eq!(case.compile(None, &library).0, expected, "{}", case.name);
             continue;
         };
-        let mut library = case.library();
-        let (expected, _) = case.compile(Some(&document), &library);
+        let (mut expected, _) = case.compile(Some(&document), &library);
         library.reverse();
         let mut permuted = document.clone();
+        let mut counts = BTreeMap::new();
         if let Some(functions) = permuted["functions"].as_array_mut() {
             functions.reverse();
-            if expected.get("seal").is_some() {
-                for function in functions {
-                    if let Some(items) = function["effects"].as_array_mut() {
-                        items.reverse();
-                    }
+            for function in functions {
+                if let (Some(id), Some(items)) = (
+                    function["id"].as_str().map(str::to_string),
+                    function["effects"].as_array_mut(),
+                ) {
+                    items.reverse();
+                    counts.insert(id, items.len());
                 }
             }
         }
-        let (actual, _) = case.compile(Some(&permuted), &library);
+        let (mut actual, _) = case.compile(Some(&permuted), &library);
+        if let Some(diagnostics) = expected
+            .get_mut("diagnostics")
+            .and_then(Value::as_array_mut)
+        {
+            for diagnostic in diagnostics.iter_mut() {
+                let count = diagnostic["function"]
+                    .as_str()
+                    .and_then(|id| counts.get(id));
+                if let (Some(count), Some(item)) = (count, diagnostic["item"].as_u64()) {
+                    diagnostic["item"] = json!(*count as u64 - 1 - item);
+                }
+            }
+            diagnostics.sort_by_key(Value::to_string);
+            if let Some(actual) = actual.get_mut("diagnostics").and_then(Value::as_array_mut) {
+                actual.sort_by_key(Value::to_string);
+            }
+        }
         assert_eq!(actual, expected, "{}", case.name);
     }
 }

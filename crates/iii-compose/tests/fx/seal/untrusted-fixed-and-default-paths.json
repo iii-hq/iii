@@ -1,5 +1,5 @@
 {
-  "about": "Untrusted author: fixed paths and defaults are refused, operator values and the network are kept.",
+  "about": "Untrusted author: a fixed path, a configuration default and an env default are refused.",
   "interface": {
     "worker": "w",
     "functions": [
@@ -66,6 +66,23 @@
             "grade": "seen"
           }
         ]
+      },
+      {
+        "id": "w::j",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Cache",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "env": "CACHE_DIR",
+              "default": "cache"
+            },
+            "grade": "seen"
+          }
+        ]
       }
     ]
   },
@@ -88,6 +105,15 @@
         "effect": "w:Data",
         "key": {
           "config": "data.dir"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "w::j",
+        "item": 0,
+        "effect": "w:Cache",
+        "key": {
+          "env": "CACHE_DIR"
         }
       }
     ]

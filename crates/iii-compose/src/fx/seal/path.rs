@@ -15,7 +15,7 @@ use super::diagnostic::DiagnosticCode;
 
 /// The folders a relative path starts at.
 pub(super) struct Base {
-    compose_dir: String,
+    pub compose_dir: String,
     home: Option<String>,
 }
 
@@ -51,22 +51,42 @@ impl Base {
 }
 
 /// `path` with no empty or `.` part: `/a//b/./c/` is `/a/b/c`. A path that is not absolute, or
-/// that has a `..` part or a NUL, is refused: the contract refuses them too.
+/// that has a NUL or a `..` part, is refused: the contract refuses them too, and it reads `\` as
+/// a separator when it looks for `..`.
 pub(super) fn normalize(path: &str) -> Result<String, DiagnosticCode> {
-    if !path.starts_with('/') {
+    if !path.starts_with('/') || path.contains('\0') {
         return Err(DiagnosticCode::PathInvalid);
     }
-    if path.contains('\0') {
-        return Err(DiagnosticCode::PathInvalid);
+    if path.split(['/', '\\']).any(|part| part == "..") {
+        return Err(DiagnosticCode::PathParent);
     }
     let parts: Vec<&str> = path
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
         .collect();
-    if parts.contains(&"..") {
-        return Err(DiagnosticCode::PathParent);
-    }
     Ok(format!("/{}", parts.join("/")))
+}
+
+/// A path that compose gives, in plain form: a relative one starts at `compose_dir`, and each
+/// `..` part takes the part before it away. For the paths that a grant must keep clear of (the
+/// protected paths and the library), so a `..` in them never hides them.
+pub(super) fn fold(compose_dir: &str, path: &str) -> String {
+    let joined = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("{compose_dir}/{path}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
 }
 
 /// The reserved guest folder that `path` is at or under, or `/` for the root itself.

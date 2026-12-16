@@ -1,5 +1,5 @@
 {
-  "about": "Untrusted author: every path comes from a value the operator set.",
+  "about": "Untrusted author: operator values place their paths; the fixed path is still refused.",
   "interface": {
     "worker": "w",
     "functions": [
@@ -66,14 +66,37 @@
             "grade": "seen"
           }
         ]
+      },
+      {
+        "id": "w::j",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Cache",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "env": "CACHE_DIR",
+              "default": "cache"
+            },
+            "grade": "seen"
+          }
+        ]
       }
     ]
   },
   "ceiling": "self-declared",
   "env": {
-    "NOTES_DIR": "/srv/notes"
+    "NOTES_DIR": "/srv/notes",
+    "CACHE_DIR": "/srv/cache"
   },
   "config": {
+    "data": {
+      "dir": "/srv/data"
+    }
+  },
+  "operator_config": {
     "data": {
       "dir": "/srv/data"
     }

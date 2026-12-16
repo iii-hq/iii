@@ -14,7 +14,7 @@ use iii_sandbox_contract::{SealDestination, SealHost};
 use serde_json::json;
 
 use super::address::Origin;
-use super::path::{Base, normalize, overlap, reserved};
+use super::path::{Base, fold, normalize, overlap, reserved};
 use super::*;
 
 fn engine() -> SealDestination {
@@ -38,6 +38,7 @@ fn compile_with(
         ceiling,
         env,
         config: &config,
+        operator_config: &config,
         paths: PathBase {
             compose_dir: "/home/op/shop",
             home: Some("/home/op"),
@@ -109,6 +110,57 @@ fn reserved_and_overlapping_paths_go_part_by_part() {
     assert!(overlap("/a", "/a/b"));
     assert!(!overlap("/a/bc", "/a/b"));
     assert_eq!(normalize("/a/b/"), Ok("/a/b".into()));
+    // The contract reads `\` as a separator when it looks for `..`.
+    assert_eq!(normalize("/srv/a\\..\\b"), Err(DiagnosticCode::PathParent));
+    assert_eq!(normalize("/srv/a\\b"), Ok("/srv/a\\b".into()));
+}
+
+#[test]
+fn a_path_to_keep_clear_of_folds_its_parent_parts() {
+    assert_eq!(fold("/p", "/p/../secrets.env"), "/secrets.env");
+    assert_eq!(fold("/p", ".env"), "/p/.env");
+    assert_eq!(fold("/p", "./a/./b/../c"), "/p/a/c");
+    assert_eq!(fold("/p", "/../.."), "/");
+}
+
+#[test]
+fn only_the_override_of_the_compose_file_is_an_operator_value() {
+    let values = |config: serde_json::Value, operator: serde_json::Value| {
+        let env = BTreeMap::new();
+        let values = address::Values::new(&env, &config, &operator);
+        let source = interface::Source::Keyed {
+            key: KeyRef::Config("a.dir".into()),
+            default: Some("fallback".into()),
+        };
+        values.get(&source)
+    };
+    let set = json!({"a": {"dir": "/srv/x"}});
+    assert_eq!(
+        values(set.clone(), set.clone()),
+        Ok(("/srv/x".into(), Origin::Operator))
+    );
+    assert_eq!(
+        values(set.clone(), json!({})),
+        Ok(("/srv/x".into(), Origin::Default))
+    );
+    let other = json!({"a": {"dir": "/srv/y"}});
+    assert_eq!(values(set, other), Ok(("/srv/x".into(), Origin::Default)));
+    assert_eq!(
+        values(json!({}), json!({})),
+        Ok(("fallback".into(), Origin::Default))
+    );
+    assert_eq!(
+        values(json!({"a": {"dir": null}}), json!({})),
+        Ok(("fallback".into(), Origin::Default))
+    );
+    assert_eq!(
+        values(json!({"a": {"dir": {"x": "y"}}}), json!({})),
+        Err(DiagnosticCode::ValueNotText)
+    );
+    assert_eq!(
+        values(json!({"a": {"dir": ["/x"]}}), json!({})),
+        Err(DiagnosticCode::ValueNotText)
+    );
 }
 
 #[test]
@@ -117,7 +169,7 @@ fn a_reserved_env_name_is_never_read() {
     let env = BTreeMap::from([("III_URL".to_string(), "http://engine.example".to_string())]);
     let problems = compile_with(&one_item(item), Ceiling::Confirmed, &env).unwrap_err();
     assert_eq!(problems.len(), 1);
-    assert_eq!(problems[0].code, DiagnosticCode::KeyUnset);
+    assert_eq!(problems[0].code, DiagnosticCode::KeyReserved);
 }
 
 #[test]
@@ -164,6 +216,7 @@ fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
         ceiling: Ceiling::Confirmed,
         env: &env,
         config: &config,
+        operator_config: &config,
         paths: PathBase {
             compose_dir: "/p",
             home: None,
@@ -192,6 +245,7 @@ fn every_diagnostic_has_a_one_line_text() {
         DiagnosticCode::NoPlace,
         DiagnosticCode::PlaceConflict,
         DiagnosticCode::KeyUnset,
+        DiagnosticCode::KeyReserved,
         DiagnosticCode::ValueEmpty,
         DiagnosticCode::ValueNotText,
         DiagnosticCode::NotAnAddress,
@@ -235,6 +289,7 @@ fn a_non_text_configuration_value_is_a_diagnostic() {
         ceiling: Ceiling::Confirmed,
         env: &env,
         config: &config,
+        operator_config: &config,
         paths: PathBase {
             compose_dir: "/p",
             home: None,

@@ -93,8 +93,13 @@ pub struct SealInput<'a> {
     pub ceiling: Ceiling,
     /// The env of the worker's container: compose's own names are never read.
     pub env: &'a BTreeMap<String, String>,
-    /// The execution configuration of the worker.
+    /// The execution configuration of the worker: package defaults, the stored value, and the
+    /// override of the compose file, as compose gives it.
     pub config: &'a serde_json::Value,
+    /// The override of the compose file (`config:`) alone: the values the operator set. Only
+    /// these, and the container env, place a file or folder of an author the operator does
+    /// not trust.
+    pub operator_config: &'a serde_json::Value,
     pub paths: PathBase<'a>,
     /// The engine as the sealed guest reaches it: always granted.
     pub engine: &'a SealDestination,
@@ -113,7 +118,8 @@ pub enum SealSource {
     NoInterface,
 }
 
-/// A seal with no `seal_id`: one is made for each start.
+/// A seal with no `seal_id`: one is made for each start. Its JSON holds hosts and paths that can
+/// come from secret values: do not log it.
 #[derive(Clone, Serialize)]
 pub struct CompiledSeal {
     /// By host, then port; the engine is one of them.
@@ -155,16 +161,8 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     let Some(base) = Base::new(input.paths.compose_dir, input.paths.home) else {
         return Err(vec![SealDiagnostic::new(DiagnosticCode::ComposeDirInvalid)]);
     };
-    let bytes = match input.interface {
-        InterfaceSource::Absent => return Ok(no_interface(input)),
-        InterfaceSource::Unreadable => {
-            return Err(vec![SealDiagnostic::new(
-                DiagnosticCode::InterfaceUnreadable,
-            )]);
-        }
-        InterfaceSource::Bytes(bytes) => bytes,
-    };
-    let mut notes = Vec::new();
+    // An unbound or refused stale file says the worker may not be what its file describes: no
+    // seal, not even the one of a worker with no interface.
     match input.provenance {
         Provenance::PackageUnbound => {
             return Err(vec![SealDiagnostic::new(DiagnosticCode::InterfaceUnbound)]);
@@ -172,17 +170,29 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
         Provenance::PathStale { refuse: true } => {
             return Err(vec![SealDiagnostic::new(DiagnosticCode::InterfaceStale)]);
         }
-        Provenance::PathStale { refuse: false } => notes.push(SealNote::Stale),
-        Provenance::PathNotCompared => notes.push(SealNote::NotCompared),
-        Provenance::PathCurrent | Provenance::PackageBound => {}
+        _ => {}
     }
+    let bytes = match input.interface {
+        InterfaceSource::Absent => return Ok(no_interface(input, &base)),
+        InterfaceSource::Unreadable => {
+            return Err(vec![SealDiagnostic::new(
+                DiagnosticCode::InterfaceUnreadable,
+            )]);
+        }
+        InterfaceSource::Bytes(bytes) => bytes,
+    };
+    let notes = match input.provenance {
+        Provenance::PathStale { .. } => vec![SealNote::Stale],
+        Provenance::PathNotCompared => vec![SealNote::NotCompared],
+        _ => Vec::new(),
+    };
     let mut problems = Vec::new();
     let claims = interface::parse(bytes, &mut problems).map_err(|problem| vec![problem])?;
-    let values = Values::new(input.env, input.config);
+    let values = Values::new(input.env, input.config, input.operator_config);
     let protected: Vec<String> = input
         .protected
         .iter()
-        .map(|path| path::normalize(path).unwrap_or_else(|_| path.clone()))
+        .map(|path| path::fold(&base.compose_dir, path))
         .collect();
     let mut network = engine_only(input.engine);
     let mut wants = Vec::new();
@@ -214,7 +224,7 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
             }
         }
     }
-    let mounts = merge::mounts(wants, input.library, &mut problems);
+    let mounts = merge::mounts(wants, input.library, &base.compose_dir, &mut problems);
     if !problems.is_empty() {
         problems.sort();
         problems.dedup();
@@ -257,7 +267,7 @@ fn grant_path(
 
 /// A worker with no `interface.json` (spec section 18): the engine, each value of the
 /// container env that is an address, and the library. Compose's own names are not read.
-fn no_interface(input: &SealInput<'_>) -> CompiledSeal {
+fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
     let mut network = engine_only(input.engine);
     let mut names = Vec::new();
     for (name, value) in input.env {
@@ -274,7 +284,7 @@ fn no_interface(input: &SealInput<'_>) -> CompiledSeal {
     }
     let mut problems = Vec::new();
     // Library mounts only: no grant to merge, so no conflict.
-    let mounts = merge::mounts(Vec::new(), input.library, &mut problems);
+    let mounts = merge::mounts(Vec::new(), input.library, &base.compose_dir, &mut problems);
     let notes = vec![SealNote::EnvAddresses { names }];
     sealed(network, mounts, SealSource::NoInterface, notes)
 }

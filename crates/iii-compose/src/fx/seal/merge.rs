@@ -14,6 +14,7 @@
 //!                   ├ writable under read-only ──► NestedModeConflict (each writing item)
 //!                   ├ under a folder ────────────► dropped: the folder covers it
 //!                   └ else ──────────────────────► kept ─ overlaps the library? ► LibraryOverlap
+//!                                                    (its guest or its host path)
 //! ```
 
 use std::collections::BTreeMap;
@@ -24,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use super::diagnostic::{DiagnosticCode, SealDiagnostic};
 use super::interface::At;
-use super::path::{at_or_under, overlap, parts};
+use super::path::{at_or_under, fold, overlap, parts};
 
 /// The tag in front of the bytes of a digest, so the bytes of another format never match.
 const DIGEST_TAG: &[u8] = b"iii.fx.seal/1\n";
@@ -49,6 +50,7 @@ struct Grant<'a> {
 pub(super) fn mounts(
     mut wants: Vec<MountWant>,
     library: &[WorkerMount],
+    compose_dir: &str,
     problems: &mut Vec<SealDiagnostic>,
 ) -> Vec<SealMount> {
     wants.sort_by(|a, b| a.path.cmp(&b.path));
@@ -87,12 +89,20 @@ pub(super) fn mounts(
             Some(_) => {}
         }
     }
+    // Guest path = host path: a grant may share neither with the library, which other workers
+    // mount too.
+    let library_paths: Vec<String> = library
+        .iter()
+        .flat_map(|mount| {
+            [
+                fold(compose_dir, &mount.guest_path),
+                fold(compose_dir, &mount.host_path),
+            ]
+        })
+        .collect();
     let mut out = Vec::new();
     for grant in kept {
-        if library
-            .iter()
-            .any(|mount| overlap(grant.path, &mount.guest_path))
-        {
+        if library_paths.iter().any(|path| overlap(grant.path, path)) {
             report(problems, grant.wants.iter(), DiagnosticCode::LibraryOverlap);
             continue;
         }

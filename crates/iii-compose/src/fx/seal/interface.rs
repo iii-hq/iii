@@ -41,8 +41,9 @@ impl At {
     }
 }
 
-/// Where a value comes from: written in the type, or a key with the type's default.
-#[derive(Clone, Debug)]
+/// Where a value comes from: written in the type, or a key with the type's default. No `Debug`:
+/// a default or a fixed path can be a secret.
+#[derive(Clone)]
 pub(super) enum Source<T> {
     Fixed(T),
     Keyed {
@@ -60,7 +61,7 @@ impl<T> Source<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) enum Want {
     /// A host and a port: of a `get`, `post` or `connect`, or of the store of a table.
     Address(Source<(String, u16)>),
@@ -72,7 +73,7 @@ pub(super) enum Want {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct Claim {
     pub at: At,
     pub want: Want,

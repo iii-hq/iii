@@ -53,6 +53,9 @@ pub enum DiagnosticCode {
     PlaceConflict,
     /// The key is not set, and the type has no default.
     KeyUnset,
+    /// The env name is one that compose sets itself, so no value of the worker's config gives
+    /// it.
+    KeyReserved,
     /// The value of the key, or the default, is empty.
     ValueEmpty,
     /// The value of the configuration key is not a text.
@@ -154,6 +157,12 @@ impl fmt::Display for SealDiagnostic {
                 f.write_str("the place names more than one kind of place")
             }
             DiagnosticCode::KeyUnset => write!(f, "{key} is not set, and the type has no default"),
+            DiagnosticCode::KeyReserved => {
+                write!(
+                    f,
+                    "{key} is set by compose, so a seal cannot read its value"
+                )
+            }
             DiagnosticCode::ValueEmpty => write!(f, "the value of {key} is empty"),
             DiagnosticCode::ValueNotText => write!(f, "{key} does not hold a text"),
             DiagnosticCode::NotAnAddress => write!(f, "{key} does not hold a URL or host:port"),

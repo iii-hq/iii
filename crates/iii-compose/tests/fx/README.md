@@ -164,13 +164,15 @@ does. It also checks that the writers refuse the names that they must refuse.
 `seal/` has one file per case of the seal compiler (spec section 18). Each file
 gives the input (an interface, or `interface_file` of a worker in this folder,
 or `interface_text`, or `interface_state`: `absent` or `unreadable`; and
-`provenance`, `ceiling`, `env`, `config`, `compose_dir`, `home`, `library`,
-`protected`) and `expected`: the seal, or every diagnostic. Inputs left out
-take the defaults in `tests/fx_seal.rs`.
+`provenance`, `ceiling`, `env`, `config`, `operator_config` (the override of
+the compose file alone), `compose_dir`, `home`, `library`, `protected`) and
+`expected`: the seal, or every diagnostic. Inputs left out take the defaults in
+`tests/fx_seal.rs`.
 
 `tests/fx_seal.rs` compiles each case and compares. It also checks that no
 output holds the text `CANARY` (the cases put it in values that a diagnostic
 must not show), that the order of functions and items does not change the
-answer, and that each seal passes the validation of the sandbox contract.
+answer (the diagnostics of an item move with its index), and that each seal
+passes the validation of the sandbox contract.
 `III_SEAL_BLESS=1 cargo test -p iii-compose --test fx_seal` writes the digest of
 a case whose `expected` has `sha256:pin`, only when the rest of it matches.

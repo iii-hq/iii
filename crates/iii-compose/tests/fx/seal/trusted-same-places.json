@@ -1,5 +1,5 @@
 {
-  "about": "Trusted author: the same file gets its fixed path and its default.",
+  "about": "Trusted author: the same file gets its fixed path and its defaults.",
   "interface": {
     "worker": "w",
     "functions": [
@@ -66,6 +66,23 @@
             "grade": "seen"
           }
         ]
+      },
+      {
+        "id": "w::j",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Cache",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "env": "CACHE_DIR",
+              "default": "cache"
+            },
+            "grade": "seen"
+          }
+        ]
       }
     ]
   },
@@ -86,6 +103,12 @@
       ],
       "mounts": [
         {
+          "host_path": "/home/op/shop/cache",
+          "guest_path": "/home/op/shop/cache",
+          "kind": "directory",
+          "read_only": true
+        },
+        {
           "host_path": "/home/op/shop/data",
           "guest_path": "/home/op/shop/data",
           "kind": "directory",
@@ -104,7 +127,7 @@
           "read_only": true
         }
       ],
-      "digest": "sha256:7433fcee115eccafa43a0d8976cbbcbd0e1ef4b13bbef83c132341256f664ddd",
+      "digest": "sha256:01b61e3f7dec79291a5a2ed44a2fa208fbd75837997e7b270e2521613ecf4eaf",
       "source": "interface",
       "notes": []
     }
