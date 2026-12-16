@@ -296,6 +296,50 @@ async fn an_adapter_without_worker_seal_refuses_before_any_launch() {
     assert_eq!(fake.names(), ["adapter::info"]);
 }
 
+/// An adapter that cannot seal on its host gives its reasons in `seal_unavailable`; the refusal
+/// carries them as plain text, at most [`MAX_UNAVAILABLE_REASONS`], each one cut short.
+#[tokio::test]
+async fn an_unsupported_refusal_lists_the_adapters_reasons() {
+    let info = |reasons: Option<Value>| {
+        let mut info = json!({
+            "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+            "contract": {"major": 1, "minor": 8}, "features": [],
+        });
+        if let Some(reasons) = reasons {
+            info["seal_unavailable"] = reasons;
+        }
+        Fake::with(move |name, _, _| (name == "adapter::info").then(|| Ok(info.clone())))
+    };
+    let refuse = |fake: Arc<Fake>| async move { check_adapter(fake.as_ref()).await.unwrap_err() };
+
+    let cgroup = "cgroup: no delegated cgroup v2 parent with cpu memory pids";
+    let refusal = refuse(info(Some(json!([cgroup, "kvm: /dev/kvm is absent"])))).await;
+    assert_eq!(refusal.code, ADAPTER_UNSUPPORTED);
+    assert!(
+        refusal.reason.ends_with(&format!(
+            "; the adapter says: {cgroup}; kvm: /dev/kvm is absent"
+        )),
+        "{refusal:?}"
+    );
+
+    // No reasons, or none listed: the refusal as before.
+    let bare = refuse(info(None)).await;
+    assert!(!bare.reason.contains("the adapter says"), "{bare:?}");
+    assert_eq!(refuse(info(Some(json!([])))).await.reason, bare.reason);
+
+    // A flood stays bounded and on one line.
+    let split = refuse(info(Some(json!(["one\ntwo\r"])))).await;
+    assert!(split.reason.ends_with("says: one two "), "{split:?}");
+    let long = format!("{}\nhidden", "x".repeat(1_000));
+    let flood = refuse(info(Some(json!(vec![long; 20])))).await;
+    let said = flood.reason.split_once("; the adapter says: ").unwrap().1;
+    assert!(!flood.reason.contains('\n'), "{flood:?}");
+    assert!(!flood.reason.contains("hidden"), "{flood:?}");
+    assert_eq!(said.matches(&"x".repeat(MAX_REASON_CHARS)).count(), 8);
+    assert!(said.ends_with("; and 12 more"), "{said}");
+    assert!(flood.reason.len() < bare.reason.len() + 8 * (MAX_REASON_CHARS + 8) + 64);
+}
+
 /// An adapter that does not answer `adapter::info` (absent, down, or restarting) is unavailable:
 /// a later attempt can find it, so the refusal is not permanent.
 #[tokio::test]

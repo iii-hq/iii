@@ -178,14 +178,45 @@ pub async fn check_adapter(transport: &dyn SealTransport) -> Result<SealLimits, 
     if info.supports_worker_seal() {
         return Ok(info.seal_mount_limits());
     }
-    Err(Refusal::new(
-        ADAPTER_UNSUPPORTED,
-        format!(
-            "sandbox adapter {} {} cannot seal a worker here: a sealed worker needs contract \
-             1.8 with worker.seal, which a Linux host with a VM or jail boundary has",
-            info.adapter, info.adapter_version
-        ),
-    ))
+    let mut reason = format!(
+        "sandbox adapter {} {} cannot seal a worker here: a sealed worker needs contract 1.8 \
+         with worker.seal, which a Linux host with a VM or jail boundary has",
+        info.adapter, info.adapter_version
+    );
+    if let Some(said) = unavailable_reasons(info.seal_unavailable.as_deref().unwrap_or_default()) {
+        reason.push_str("; the adapter says: ");
+        reason.push_str(&said);
+    }
+    Err(Refusal::new(ADAPTER_UNSUPPORTED, reason))
+}
+
+/// Most `seal_unavailable` reasons a refusal shows.
+const MAX_UNAVAILABLE_REASONS: usize = 8;
+/// Most characters of one reason.
+const MAX_REASON_CHARS: usize = 200;
+
+/// The adapter's reasons on one line, bounded so it cannot flood the refusal; `None` for none.
+fn unavailable_reasons(reasons: &[String]) -> Option<String> {
+    if reasons.is_empty() {
+        return None;
+    }
+    let mut shown: Vec<String> = reasons
+        .iter()
+        .take(MAX_UNAVAILABLE_REASONS)
+        .map(|reason| {
+            let mut chars = reason.chars().map(|c| if c.is_control() { ' ' } else { c });
+            let mut line: String = chars.by_ref().take(MAX_REASON_CHARS).collect();
+            if chars.next().is_some() {
+                line.push('…');
+            }
+            line
+        })
+        .collect();
+    let more = reasons.len().saturating_sub(MAX_UNAVAILABLE_REASONS);
+    if more > 0 {
+        shown.push(format!("and {more} more"));
+    }
+    Some(shown.join("; "))
 }
 
 /// The engine code of `error` as a refusal; one Compose does not name is [`CONTROL`].

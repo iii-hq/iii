@@ -87,6 +87,11 @@ pub struct AdapterInfo {
     /// none takes [`SealLimits::FIRST_RELEASE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal_limits: Option<SealLimits>,
+    /// Why this host cannot seal a worker now, as plain text, such as `"cgroup: no delegated
+    /// cgroup v2 parent with cpu memory pids"`; sent without [`FEATURE_WORKER_SEAL`]. A
+    /// diagnostic only: [`Self::supports_worker_seal`] does not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_unavailable: Option<Vec<String>>,
 }
 
 /// The grants of [`crate::WorkerSeal::mounts`] one sealed run takes. A file grant is read-only or

@@ -1169,6 +1169,7 @@ fn fake_adapter() {
                     features: features.clone(),
                     boundaries: None,
                     seal_limits: None,
+                    seal_unavailable: None,
                 })?)
             },
         ),

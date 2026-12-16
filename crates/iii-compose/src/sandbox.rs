@@ -4157,6 +4157,7 @@ pub(crate) mod tests {
                     features: advertised.clone(),
                     boundaries: None,
                     seal_limits: None,
+                    seal_unavailable: None,
                 }),
                 "sandbox-libkrun::worker::destroy" => answered(serde_json::json!({
                     "destroyed": true,

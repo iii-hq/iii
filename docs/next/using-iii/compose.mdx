@@ -1189,6 +1189,13 @@ containers:
 | The file has an `engine:` section, so Compose starts the engine.                                                   | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
 | The adapter has contract 1.8 and the `worker.seal` feature.                                                        | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
 
+Both sealed boundaries, VM and jail, need a delegated cgroup v2 parent on the host, with the `cpu`,
+`memory`, and `pids` controllers. Without it, the adapter does not offer `worker.seal`. The adapter
+gives its reasons in `seal_unavailable` of its `adapter::info`, and `FX_SEAL_ADAPTER_UNSUPPORTED`
+lists them, for example `cgroup: no delegated cgroup v2 parent with cpu memory pids`. The error
+shows at most 8 reasons, each one cut to 200 characters. `iii call sandbox::adapter::info` shows
+them in `info.seal_unavailable` before any start.
+
 At each start, after the build, `pre_run`, and the compare, Compose makes the seal from
 `interface.json`, the worker's variables, and its configuration:
 

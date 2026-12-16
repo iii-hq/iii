@@ -174,6 +174,12 @@ current adapter sends `{"files": null, "folders": null, "mixed": true, "writable
 An adapter that sends no `seal_limits` takes one read-only folder alone, or up to 64 files
 (`SealLimits::FIRST_RELEASE`).
 
+An adapter that cannot seal on its host sends no `worker.seal` and may say why in
+`seal_unavailable`: a list of plain-text reasons, such as
+`"cgroup: no delegated cgroup v2 parent with cpu memory pids"`. It is a diagnostic only; it never
+changes whether the adapter seals. Compose adds the reasons to `FX_SEAL_ADAPTER_UNSUPPORTED`: at
+most 8, each one cut to 200 characters.
+
 See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, denial, and catch-up with a dropped event.
 
 #### How Compose starts a sealed worker (`fx.sealed`)

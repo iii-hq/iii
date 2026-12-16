@@ -501,6 +501,38 @@ fn seal_limits_without_mixed_read_as_not_mixed() {
     );
 }
 
+/// An adapter that cannot seal on its host says why in `seal_unavailable`, as plain text. The
+/// reasons are a diagnostic only: they never change whether the adapter seals.
+#[test]
+fn seal_unavailable_says_why_a_host_cannot_seal() {
+    let examples = wire_examples();
+    let unsealed: AdapterInfo = from_value(examples["RouterInfo"]["info"].clone()).unwrap();
+    assert!(!unsealed.supports_worker_seal());
+    assert_eq!(
+        unsealed.seal_unavailable.as_deref(),
+        Some(&["cgroup: no delegated cgroup v2 parent with cpu memory pids".to_string()][..])
+    );
+    assert_eq!(
+        &to_value(&unsealed).unwrap(),
+        &examples["RouterInfo"]["info"]
+    );
+
+    // Absent from a sealing adapter and from an older peer, and not sent back.
+    for key in ["AdapterInfo", "AdapterInfo@1.7", "AdapterInfo@1.6"] {
+        let info: AdapterInfo = from_value(examples[key].clone()).unwrap();
+        assert!(info.seal_unavailable.is_none(), "{key}");
+        assert!(
+            to_value(&info).unwrap().get("seal_unavailable").is_none(),
+            "{key}"
+        );
+    }
+
+    let mut sealing = examples["AdapterInfo"].clone();
+    sealing["seal_unavailable"] = json!(["jail: no root step"]);
+    let sealing: AdapterInfo = from_value(sealing).unwrap();
+    assert!(sealing.supports_worker_seal());
+}
+
 /// A 1.7 adapter lists the boundaries it can make on its host, its default first.
 #[test]
 fn an_adapter_lists_its_boundaries() {
