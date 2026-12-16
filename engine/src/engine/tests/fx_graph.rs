@@ -10,6 +10,7 @@ mod function_policy;
 mod fx_check;
 mod restricted_context;
 mod sdk_interop;
+mod seal_sync;
 mod tier_routing;
 
 use super::*;

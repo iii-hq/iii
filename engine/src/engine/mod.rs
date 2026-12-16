@@ -871,6 +871,10 @@ impl Engine {
                 }
             },
         ));
+        // From the first registration on, the graph reads live seals and breaches: a
+        // breach that the table loads at start applies before any sync.
+        let fx_seal: Arc<crate::fx::seal::SealRegistry> = Arc::default();
+        fx_graphs.attach_seals(&fx_seal, &worker_registry);
         Self {
             worker_registry,
             runtime_workers: Arc::new(DashMap::new()),
@@ -898,7 +902,7 @@ impl Engine {
             active_scope,
             registration_namespace_grace_ms: Arc::new(std::sync::OnceLock::new()),
             calls: Arc::new(crate::workers::calls_record::CallRecord::default()),
-            fx_seal: Arc::default(),
+            fx_seal,
         }
     }
 

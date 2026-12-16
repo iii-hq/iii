@@ -400,3 +400,61 @@ async fn a_sealed_call_reads_only_its_own_configuration_entry() {
         "the permission check lets the own entry through"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_read_after_the_lease_never_hides_the_transition_from_the_watcher() {
+    let registry = SealRegistry::default();
+    let seal_id = SealId::try_from("a".repeat(32)).unwrap();
+    let bond = Arc::new(SealBond {
+        namespace: "orders".into(),
+        worker: "orders".into(),
+        seal_id: seal_id.clone(),
+        fx: None,
+        config_name: None,
+    });
+    let digest = |byte: char| {
+        ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
+    };
+    let now = tokio::time::Instant::now();
+    let arming = binding::Arming {
+        bond: bond.clone(),
+        token_hash: iii_sandbox_contract::TokenHash::of("token"),
+        generation: digest('3'),
+        package: digest('1'),
+    };
+    registry.arm(arming, None, now).0.unwrap();
+    let connection = Uuid::new_v4();
+    assert!(registry.attach(&bond, connection, now).is_some());
+    let ready: iii_sandbox_contract::SealReadyRequest = serde_json::from_value(json!({
+        "control_token": "5d".repeat(32),
+        "namespace": "orders",
+        "worker": "orders",
+        "package": digest('2'),
+        "receipt": {"run": {"vm_id": "vm", "instance": 1, "seal_id": seal_id}, "boundary": "vm"},
+    }))
+    .unwrap();
+    let (outcome, sync) = registry.with_binding("orders", "orders", now, |binding| {
+        binding.ready(&ready, now)
+    });
+    assert_eq!(outcome.unwrap().state, SealState::Live);
+    assert_eq!(sync.unwrap().owners, vec![connection]);
+    assert!(registry.live_seal(connection).is_some());
+
+    tokio::time::advance(Duration::from_millis(10_001)).await;
+    assert!(registry.live_seal(connection).is_none());
+    assert_eq!(
+        registry.state("orders", "orders"),
+        Some(SealState::Suspended)
+    );
+    assert!(
+        registry
+            .bond_for("token", tokio::time::Instant::now())
+            .is_none()
+    );
+    let (_, sync, _) = registry.tick(&bond, tokio::time::Instant::now());
+    assert_eq!(
+        sync.expect("the watcher still sees Live -> Suspended")
+            .owners,
+        vec![connection]
+    );
+}

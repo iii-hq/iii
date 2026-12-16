@@ -127,6 +127,17 @@ impl Binding {
         matches!(self.state, SealState::Armed | SealState::Live)
     }
 
+    /// The state that [`Self::refresh`] would give at `now`, without changing it. Readers
+    /// use it; only the transitions (control calls, the watcher, a closed connection)
+    /// change the state, and each of them tells the fx views.
+    pub fn state_at(&self, now: Instant) -> SealState {
+        match self.state {
+            SealState::Armed if now >= self.armed_until => SealState::Revoked,
+            SealState::Live if now >= self.lease_until => SealState::Suspended,
+            state => state,
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         matches!(
             self.state,
