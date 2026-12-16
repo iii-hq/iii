@@ -162,7 +162,9 @@ to `next`; use sequence, not `at_ms`, for ordering. A missing or different run, 
 `dropped > 0` means the evidence is incomplete: fail closed, even if `events` is empty. The notice
 `worker::on-seal-breach` (`{run, event}`) is a hint to read a page sooner; a caller that reads a page
 at a fixed interval needs no subscription. After a confirmed stop (`worker::stop` answers `stopped`
-or `exited`), the adapter answers one more page of the finished run: its final page.
+or `exited`), the adapter answers one more page of the finished run: its final page. A sealed
+`worker::stop` does not use `grace_ms`: it revokes, reaps, and drains, in at most about 15 seconds.
+For a run that ended, `worker::seal-events` waits up to 30 seconds for the reap before it answers.
 
 `adapter::info` of a sealing adapter states in `seal_limits` (`{files, folders, mixed,
 writable_folders}`) which `seal.mounts` one run takes. `files` and `folders` are caps; absent or
@@ -189,6 +191,16 @@ See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/wo
   `worker::seal-events`, relayed unchanged to `engine::fx::seal::events`, and `worker::status`.
   A stop: a catch-up page, `engine::fx::seal::revoke`, `worker::stop`, then the final page with
   `"final": true`, before any new `arm` of the same worker.
+- **Budgets.** `worker::start-sealed` gets 45 seconds, so that `ready` arrives before the arm
+  deadline (`SEAL_ARM_DEADLINE_MS`, 60 seconds). Every other call gets 10 seconds. A sealed
+  `worker::stop` gets the larger of the grace and 15 seconds, plus 10 seconds. The final page gets
+  40 seconds: the adapter's reap wait, plus one call.
+- **Failures.** A failed start revokes first (`failed`), then stops the boot. When the adapter
+  does not confirm the stop of a failed start or of a run, the worker is
+  `FX_SEAL_STOP_UNCONFIRMED`, and Compose does not start it again by itself. A page call that does
+  not answer in time is sent again at the next poll, from the same cursor. When the engine answers
+  a page with `FX_BREACH_NOT_PERSISTED`, it already took the page: the next page starts at that
+  page's `next`.
 
 #### Engine evidence path (iii fx)
 

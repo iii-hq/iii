@@ -480,6 +480,27 @@ fn seal_limits_are_advertised_or_the_first_release_ones() {
     assert!(to_value(&old).unwrap().get("seal_limits").is_none());
 }
 
+/// An absent `mixed` reads as `false`: folder and file grants not together. It never breaks the
+/// read of the whole `adapter::info`, which an unsealed start also reads.
+#[test]
+fn seal_limits_without_mixed_read_as_not_mixed() {
+    let limits: SealLimits = from_value(json!({"files": 64})).unwrap();
+    assert!(!limits.mixed);
+    let mut info = wire_examples()["AdapterInfo"].clone();
+    info["seal_limits"] = json!({"writable_folders": true});
+    let info: AdapterInfo = from_value(info).unwrap();
+    let limits = info.seal_mount_limits();
+    assert_eq!(
+        (
+            limits.files,
+            limits.folders,
+            limits.mixed,
+            limits.writable_folders
+        ),
+        (None, None, false, true)
+    );
+}
+
 /// A 1.7 adapter lists the boundaries it can make on its host, its default first.
 #[test]
 fn an_adapter_lists_its_boundaries() {

@@ -24,11 +24,12 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use iii_sandbox_contract::{
     ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, ContentDigest, ControlSecret, SEAL_ARM,
-    SEAL_EVENTS, SEAL_READY, SEAL_REVOKE, SealArmRequest, SealControlResponse, SealEventsRequest,
-    SealId, SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, State,
-    TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP, WorkerBuildRef,
-    WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerSource, WorkerStartSealedRequest,
-    WorkerStartSealedResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest,
+    SEAL_ARM_DEADLINE_MS, SEAL_EVENTS, SEAL_READY, SEAL_REVOKE, SealArmRequest,
+    SealControlResponse, SealEventsRequest, SealId, SealLimits, SealReadyRequest, SealRevokeReason,
+    SealRevokeRequest, SealRun, State, TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED,
+    WORKER_STATUS, WORKER_STOP, WorkerBuildRef, WorkerSealEventsRequest, WorkerSealEventsResponse,
+    WorkerSource, WorkerStartSealedRequest, WorkerStartSealedResponse, WorkerStatus,
+    WorkerStatusRequest, WorkerStopRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -45,10 +46,33 @@ use crate::process::Outcome;
 
 /// How often a live run's events are relayed: well inside the engine's lease.
 pub const TICK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2_000 });
-/// `worker::start-sealed` boots the guest.
-const START_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Every other call's budget.
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const CALL_TIMEOUT_MS: u64 = 10_000;
+const CALL_TIMEOUT: Duration = Duration::from_millis(CALL_TIMEOUT_MS);
+/// Room for the receipt and package checks between the start and `ready`.
+const READY_MARGIN_MS: u64 = 5_000;
+/// `worker::start-sealed` boots the guest. The engine revokes an armed seal with no `ready`
+/// by its arm deadline, so the start, the checks and `ready` all end before it.
+const START_TIMEOUT: Duration =
+    Duration::from_millis(SEAL_ARM_DEADLINE_MS - CALL_TIMEOUT_MS - READY_MARGIN_MS);
+/// The adapter's own bound on a sealed `worker::stop` (revoke, reap, drain). It does not use
+/// `grace_ms`.
+const ADAPTER_SEALED_STOP: Duration = Duration::from_secs(15);
+/// The adapter waits up to this long for the reap before it answers `worker::seal-events` of a
+/// run that ended.
+const ADAPTER_REAP_WAIT_MS: u64 = 30_000;
+/// The final page's budget: the adapter's reap wait, then one call.
+const FINAL_PAGE_TIMEOUT: Duration = Duration::from_millis(ADAPTER_REAP_WAIT_MS + CALL_TIMEOUT_MS);
+
+/// How long Compose waits for a sealed `worker::stop` with `grace`.
+fn stop_wait(grace: Duration) -> Duration {
+    grace.max(ADAPTER_SEALED_STOP) + CALL_TIMEOUT
+}
+
+/// Whether the boot ended: what a confirmed `worker::stop` answers.
+fn ended(status: &WorkerStatus) -> bool {
+    matches!(status.state, State::Stopped | State::Exited)
+}
 
 /// Engine control codes a sealed start passes through unchanged.
 const ENGINE_CODES: [&str; 7] = [
@@ -169,29 +193,41 @@ fn engine_refusal(error: &CallError, what: &str) -> Refusal {
     Refusal::new(code, format!("{what}: {}", error.message))
 }
 
-/// A sealed start failed after `arm`: stop the boot, if there is one, then revoke.
+/// A sealed start failed after `arm`: revoke first, then stop the boot, if there is one. A stop
+/// the adapter does not confirm is [`STOP_UNCONFIRMED`], so no restart starts the worker again.
 async fn failed(
     transport: &dyn SealTransport,
     revoke: &SealRevokeRequest,
     boot: Option<(&str, &SealRun)>,
     refusal: Refusal,
 ) -> Refusal {
-    if let Some((auth, run)) = boot {
-        let _ = adapter_call::<WorkerStatus>(
-            transport,
-            WORKER_STOP,
-            &WorkerStopRequest {
-                auth: auth.to_string(),
-                vm_id: run.vm_id.clone(),
-                instance: run.instance.get(),
-                grace_ms: 0,
-            },
-            CALL_TIMEOUT,
-        )
-        .await;
-    }
     let _ = engine_call(transport, SEAL_REVOKE, revoke).await;
-    refusal
+    let Some((auth, run)) = boot else {
+        return refusal;
+    };
+    let stopped = adapter_call::<WorkerStatus>(
+        transport,
+        WORKER_STOP,
+        &WorkerStopRequest {
+            auth: auth.to_string(),
+            vm_id: run.vm_id.clone(),
+            instance: run.instance.get(),
+            grace_ms: 0,
+        },
+        stop_wait(Duration::ZERO),
+    )
+    .await;
+    if matches!(&stopped, Ok(status) if ended(status)) {
+        return refusal;
+    }
+    Refusal::new(
+        STOP_UNCONFIRMED,
+        format!(
+            "{}: {}; the adapter did not confirm the stop of the sealed run, so it is not started \
+             again until a start stops it",
+            refusal.code, refusal.reason
+        ),
+    )
 }
 
 /// What one sealed start needs beside the seal.
@@ -319,6 +355,19 @@ impl SealedRun {
         let receipt: WorkerStartSealedResponse =
             match adapter_call(t, WORKER_START_SEALED, &request, START_TIMEOUT).await {
                 Ok(receipt) => receipt,
+                // No answer says nothing of the boot: the adapter's lease stops one that started.
+                Err(error) if error.transient => {
+                    let refusal = Refusal::new(
+                        START_REFUSED,
+                        format!(
+                            "the adapter did not answer the sealed start ({}); the seal is \
+                             revoked, the adapter's lease stops a boot that did start, and it is \
+                             never retried unsealed",
+                            error.message
+                        ),
+                    );
+                    return Err(failed(t, &revoke, None, refusal).await);
+                }
                 Err(error) => {
                     let code = error.code.as_deref().unwrap_or("no code");
                     let refusal = Refusal::new(
@@ -493,8 +542,14 @@ impl Inner {
             run: self.run.clone(),
             after,
         };
+        // After a stop, or the guest's own end, the adapter answers once the boot is reaped.
+        let budget = if last {
+            FINAL_PAGE_TIMEOUT
+        } else {
+            CALL_TIMEOUT
+        };
         let page: WorkerSealEventsResponse =
-            match adapter_call(transport, WORKER_SEAL_EVENTS, &request, CALL_TIMEOUT).await {
+            match adapter_call(transport, WORKER_SEAL_EVENTS, &request, budget).await {
                 Ok(page) => page,
                 Err(error) if error.transient => return Ok(()),
                 Err(error) => {
@@ -530,7 +585,14 @@ impl Inner {
                 self.reestablish.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            Err(error) => Err(engine_refusal(&error, "the engine refused a page")),
+            Err(error) => {
+                // The engine took this page and moved its cursor before its breach table write
+                // failed: the next page starts there.
+                if error.is(BREACH_NOT_PERSISTED) {
+                    live.cursor = next;
+                }
+                Err(engine_refusal(&error, "the engine refused a page"))
+            }
         }
     }
 
@@ -584,11 +646,11 @@ impl Inner {
                 instance: self.run.instance.get(),
                 grace_ms: grace.as_millis() as u64,
             },
-            grace + CALL_TIMEOUT,
+            stop_wait(grace),
         )
         .await;
         let status = match stopped {
-            Ok(status) if matches!(status.state, State::Stopped | State::Exited) => {
+            Ok(status) if ended(&status) => {
                 // The final page, after the confirmed reap.
                 if !lost {
                     let _ = self.relay(&mut live, true).await;
@@ -647,7 +709,7 @@ async fn supervise(inner: Arc<Inner>) {
             }
         };
         match outcome {
-            Ok(Some(status)) if matches!(status.state, State::Stopped | State::Exited) => {
+            Ok(Some(status)) if ended(&status) => {
                 inner.exited(status).await;
                 return;
             }
@@ -831,4 +893,4 @@ impl SealTransport for ClientTransport {
 
 #[cfg(test)]
 #[path = "run_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -42,6 +42,8 @@ pub struct StartInput<'a> {
     pub library: &'a [WorkerMount],
     /// The grants one sealed run of the adapter takes.
     pub limits: SealLimits,
+    /// Compose's own state, which no grant reaches.
+    pub own_state: &'a protect::OwnState,
 }
 
 /// The checked seal of the start, or why there is none.
@@ -84,7 +86,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         .and_then(|value| serde_json::to_value(value).ok())
         .unwrap_or(serde_json::Value::Null);
     let engine = sealed_engine_destination(input.sealed_port);
-    let protected = protect::protected_paths(file);
+    let protected = protect::protected_paths(file, input.own_state);
     let protected_text: Vec<String> = protected
         .iter()
         .map(|path| path.to_string_lossy().into_owned())
@@ -219,6 +221,7 @@ mod tests {
             listener_ports: &[49_134],
             library,
             limits,
+            own_state: &protect::OwnState::default(),
         })
     }
 
@@ -338,15 +341,148 @@ mod tests {
         assert!(refused.reason.contains("MISSING"), "{refused:?}");
     }
 
+    /// A folder of Compose's own state, such as a state root that `III_COMPOSE_STATE_DIR`
+    /// moves, is never granted.
     #[test]
-    fn diagnostics_never_hold_values() {
-        let interface =
-            effects(json!([{"kind": "connect", "name": "api:db", "place": {"env": "DB"}}]));
+    fn a_grant_of_compose_state_is_refused() {
+        let interface = effects(
+            json!([{"kind": "read", "name": "api:notes", "place": {"folder": "/check/n", "env": "NOTES"}}]),
+        );
         let project = setup(
             Some(interface),
             "{worker: path://./api, fx: {sealed: true, stale: ignore}}",
         );
-        let refused = seal(&project, &[("DB", "postgres://u:CANARY@[::1")], &[]).unwrap_err();
-        assert!(!refused.reason.contains("CANARY"), "{refused:?}");
+        let dir = project.file.path.parent().unwrap();
+        let env = BTreeMap::from([("NOTES".to_string(), "data/notes".to_string())]);
+        let seal = |own_state: &protect::OwnState| {
+            seal_for_start(&StartInput {
+                file: &project.file,
+                key: "api",
+                container: &project.file.containers["api"],
+                user_env: &env,
+                home: None,
+                config: &serde_json::Value::Null,
+                package: &Err("no package".into()),
+                sealed_port: NonZeroU16::new(50_001).unwrap(),
+                listener_ports: &[49_134],
+                library: &[],
+                limits: SealLimits::FIRST_RELEASE,
+                own_state,
+            })
+        };
+        seal(&protect::OwnState::default()).unwrap();
+        for own in [
+            protect::OwnState {
+                root: Some(dir.join("data")),
+                ..Default::default()
+            },
+            protect::OwnState {
+                home: Some(dir.join("data/notes")),
+                ..Default::default()
+            },
+        ] {
+            let refused = seal(&own).unwrap_err();
+            assert!(
+                [NOT_COMPILED, crate::fx::seal::checks::PROTECTED].contains(&refused.code),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_and_logs_never_hold_values_or_the_seal_json() {
+        let interface = effects(json!([
+            {"kind": "connect", "name": "api:db", "place": {"env": "DB"}},
+            {"kind": "read", "name": "api:a", "place": {"folder": "/check/a", "env": "A"}},
+            {"kind": "read", "name": "api:b", "place": {"folder": "/check/b", "env": "B"}}
+        ]));
+        let project = setup(
+            Some(interface),
+            "{worker: path://./api, fx: {sealed: true, stale: ignore}}",
+        );
+        let dir = project.file.path.parent().unwrap().to_path_buf();
+        for name in ["CANARY-a", "CANARY-b"] {
+            std::fs::create_dir_all(dir.join("data").join(name)).unwrap();
+        }
+        let folders = [("A", "data/CANARY-a"), ("B", "data/CANARY-b")];
+        let open = SealLimits {
+            files: None,
+            folders: None,
+            mixed: true,
+            writable_folders: true,
+        };
+        let first = SealLimits::FIRST_RELEASE;
+        let cases: [(&[(&str, &str)], SealLimits); 5] = [
+            // Not compiled: a value that does not parse.
+            (
+                &[("DB", "postgres://u:CANARY@[::1"), folders[0], folders[1]],
+                open,
+            ),
+            // Network limit: IPv6.
+            (
+                &[
+                    ("DB", "postgres://u:CANARY@[2001:db8::1]:5432"),
+                    folders[0],
+                    folders[1],
+                ],
+                open,
+            ),
+            // Operator plane: the engine's main listener.
+            (
+                &[
+                    ("DB", "ws://CANARY.localhost:49134"),
+                    folders[0],
+                    folders[1],
+                ],
+                open,
+            ),
+            // Mount set: two folders, which an adapter that states no limits refuses.
+            (
+                &[
+                    ("DB", "postgres://u:CANARY@db.internal:5432"),
+                    folders[0],
+                    folders[1],
+                ],
+                first,
+            ),
+            // Protected: the compose folder's .iii.
+            (
+                &[
+                    ("DB", "postgres://u:CANARY@db.internal:5432"),
+                    ("A", ".iii"),
+                    folders[1],
+                ],
+                open,
+            ),
+        ];
+        let mut codes = Vec::new();
+        for (env, limits) in cases {
+            let refused = seal_with(&project, env, &[], limits).unwrap_err();
+            codes.push(refused.code);
+            // What the daemon logs and the operation answers: the refusal as an error.
+            let logged = crate::error::ComposeError::SealRefused {
+                container: "api".into(),
+                code: refused.code,
+                reason: refused.reason.clone(),
+            }
+            .to_string();
+            for text in [&refused.reason, &logged] {
+                assert!(!text.contains("CANARY"), "{text}");
+                assert!(!text.contains(dir.to_str().unwrap()), "{text}");
+                for json in ["host_path", "guest_path", "\"network\"", "\"mounts\""] {
+                    assert!(!text.contains(json), "{text}");
+                }
+            }
+        }
+        assert_eq!(
+            codes,
+            [
+                NOT_COMPILED,
+                crate::fx::seal::checks::NETWORK_LIMIT,
+                OPERATOR_PLANE,
+                MOUNT_SET,
+                NOT_COMPILED,
+            ]
+        );
     }
 }

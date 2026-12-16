@@ -105,3 +105,5 @@ jsonschema = { version = "0.47", default-features = false }
 wiremock = { workspace = true }
 vt100 = "0.16"
 tokio-tungstenite = "0.28"
+# Paused time for the sealed run tests.
+tokio = { workspace = true, features = ["test-util"] }
