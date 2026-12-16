@@ -18,31 +18,68 @@ use crate::fx::seal::{InterfaceSource, PathBase, Provenance, SealInput, compile}
 use crate::fx::trust::Ceiling;
 
 type Answer = Box<dyn Fn(&str, &Value, usize) -> Option<Result<Value, CallError>> + Send + Sync>;
+/// How long call `seen` of a name takes; the bool says whether `worker::stop` was called.
+type Delay = Box<dyn Fn(&str, usize, bool) -> Duration + Send + Sync>;
 
 /// Answers every call as a working adapter and engine would, unless `answer` overrides it;
-/// records each call as `"<suffix or function>"` with its payload.
-struct Fake {
+/// records each call as `"<suffix or function>"` with its payload. A call slower than its
+/// budget ends as a transient timeout, as on the daemon's connection.
+pub(crate) struct Fake {
     calls: StdMutex<Vec<(String, Value)>>,
     answer: Answer,
+    delay: Delay,
     stopped: AtomicBool,
 }
 
 impl Fake {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Self::with(|_, _, _| None)
     }
 
-    fn with(
+    pub(crate) fn with(
         answer: impl Fn(&str, &Value, usize) -> Option<Result<Value, CallError>> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::timed(answer, |_, _, _| Duration::ZERO)
+    }
+
+    fn timed(
+        answer: impl Fn(&str, &Value, usize) -> Option<Result<Value, CallError>> + Send + Sync + 'static,
+        delay: impl Fn(&str, usize, bool) -> Duration + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             calls: StdMutex::new(Vec::new()),
             answer: Box::new(answer),
+            delay: Box::new(delay),
             stopped: AtomicBool::new(false),
         })
     }
 
-    fn names(&self) -> Vec<String> {
+    fn call(
+        &self,
+        name: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<Value, CallError>> {
+        let delay = (self.delay)(name, self.count(name), self.stopped.load(Ordering::SeqCst));
+        let answer = self.reply(name, &payload);
+        Box::pin(async move {
+            if delay.is_zero() {
+                return answer;
+            }
+            if delay > timeout {
+                tokio::time::sleep(timeout).await;
+                return Err(CallError {
+                    code: None,
+                    message: "timed out".into(),
+                    transient: true,
+                });
+            }
+            tokio::time::sleep(delay).await;
+            answer
+        })
+    }
+
+    pub(crate) fn names(&self) -> Vec<String> {
         lock(&self.calls)
             .iter()
             .map(|(name, _)| name.clone())
@@ -57,7 +94,7 @@ impl Fake {
             .collect()
     }
 
-    fn count(&self, name: &str) -> usize {
+    pub(crate) fn count(&self, name: &str) -> usize {
         self.payloads(name).len()
     }
 
@@ -105,18 +142,18 @@ impl SealTransport for Fake {
         &self,
         suffix: &'static str,
         payload: Value,
-        _: Duration,
+        timeout: Duration,
     ) -> BoxFuture<'_, Result<Value, CallError>> {
-        Box::pin(async move { self.reply(suffix, &payload) })
+        self.call(suffix, payload, timeout)
     }
 
     fn engine(
         &self,
         function: &'static str,
         payload: Value,
-        _: Duration,
+        timeout: Duration,
     ) -> BoxFuture<'_, Result<Value, CallError>> {
-        Box::pin(async move { self.reply(function, &payload) })
+        self.call(function, payload, timeout)
     }
 
     fn follow_logs(&self, _: String, _: String) -> BoxFuture<'_, ()> {
@@ -128,7 +165,7 @@ impl SealTransport for Fake {
     }
 }
 
-fn refused(code: &str, transient: bool) -> Option<Result<Value, CallError>> {
+pub(crate) fn refused(code: &str, transient: bool) -> Option<Result<Value, CallError>> {
     Some(Err(CallError {
         code: Some(code.to_string()),
         message: format!("{code} said no"),
@@ -139,7 +176,7 @@ fn refused(code: &str, transient: bool) -> Option<Result<Value, CallError>> {
 const PACKAGE: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const OTHER: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 
-fn sealed_start() -> SealedStart {
+pub(crate) fn sealed_start() -> SealedStart {
     let engine = sealed_engine_destination(NonZeroU16::new(50_001).unwrap());
     let empty = BTreeMap::new();
     let seal = compile(&SealInput {
@@ -187,14 +224,19 @@ fn same_package() -> Result<ContentDigest, String> {
     Ok(ContentDigest::try_from(PACKAGE.to_string()).unwrap())
 }
 
-async fn started(fake: &Arc<Fake>) -> SealedRun {
+pub(crate) async fn started(fake: &Arc<Fake>) -> SealedRun {
     SealedRun::start(fake.clone(), sealed_start(), same_package)
         .await
         .unwrap()
 }
 
 async fn until(what: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    until_within(Duration::from_secs(5), what).await;
+}
+
+/// [`until`] with a budget: a test on paused time waits out the calls' own budgets.
+async fn until_within(budget: Duration, what: impl Fn() -> bool) {
+    tokio::time::timeout(budget, async {
         while !what() {
             tokio::time::sleep(TICK / 2).await;
         }
@@ -203,7 +245,7 @@ async fn until(what: impl Fn() -> bool) {
     .expect("condition not reached");
 }
 
-fn revoke_reasons(fake: &Fake) -> Vec<Value> {
+pub(crate) fn revoke_reasons(fake: &Fake) -> Vec<Value> {
     fake.payloads(SEAL_REVOKE)
         .into_iter()
         .map(|payload| payload["reason"].clone())
@@ -325,11 +367,64 @@ async fn a_receipt_for_another_seal_id_stops_and_revokes_failed() {
         .err()
         .unwrap();
     assert_eq!(refusal.code, RECEIPT);
+    // Revoke first on every way out, then the stop.
     assert_eq!(
         fake.names(),
-        [SEAL_ARM, WORKER_START_SEALED, WORKER_STOP, SEAL_REVOKE]
+        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
     );
     assert_eq!(revoke_reasons(&fake), [json!("failed")]);
+}
+
+#[tokio::test]
+async fn a_failed_start_whose_stop_is_not_confirmed_is_stop_unconfirmed() {
+    let fake = Fake::with(|name, _, _| match name {
+        WORKER_START_SEALED => Some(Ok(
+            json!({"run": {"vm_id": "vm-1", "instance": 1, "seal_id": "f".repeat(32)}, "boundary": "vm"}),
+        )),
+        WORKER_STOP => refused("S500", false),
+        _ => None,
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), same_package)
+        .await
+        .err()
+        .unwrap();
+    // A run that may still run is never started again by a restart policy.
+    assert_eq!(refusal.code, STOP_UNCONFIRMED);
+    assert!(refusal.reason.contains(RECEIPT), "{refusal:?}");
+    assert!(super::super::checks::PERMANENT.contains(&refusal.code));
+    assert_eq!(
+        fake.names(),
+        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
+    );
+}
+
+/// No answer to `worker::start-sealed` says nothing of the boot: the seal is revoked, and the
+/// adapter's lease stops a boot that did start.
+#[tokio::test]
+async fn a_sealed_start_without_an_answer_revokes_and_does_not_say_no_code_ran() {
+    let fake = Fake::with(|name, _, _| {
+        (name == WORKER_START_SEALED).then(|| refused("not connected", true).unwrap())
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), same_package)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code, START_REFUSED);
+    assert!(
+        !refusal.reason.contains("no worker code ran"),
+        "{refusal:?}"
+    );
+    assert!(refusal.reason.contains("lease"), "{refusal:?}");
+    assert_eq!(fake.names(), [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE]);
+    assert_eq!(revoke_reasons(&fake), [json!("failed")]);
+}
+
+/// The start and then `ready` end inside the engine's arm deadline, so a slow boot fails at the
+/// start, never at `ready` after the engine dropped the armed seal.
+#[test]
+fn the_start_budget_and_ready_end_before_the_arm_deadline() {
+    let deadline = Duration::from_millis(iii_sandbox_contract::SEAL_ARM_DEADLINE_MS);
+    assert!(START_TIMEOUT + CALL_TIMEOUT < deadline);
 }
 
 #[tokio::test]
@@ -344,7 +439,7 @@ async fn a_package_change_during_start_stops_the_run() {
     assert_eq!(refusal.code, PACKAGE_CHANGED);
     assert_eq!(
         fake.names(),
-        [SEAL_ARM, WORKER_START_SEALED, WORKER_STOP, SEAL_REVOKE]
+        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
     );
     assert_eq!(fake.count(SEAL_READY), 0);
 }
@@ -538,4 +633,102 @@ async fn the_final_page_reaches_the_engine_before_the_next_arm() {
     let arms = fake.payloads(SEAL_ARM);
     assert_ne!(arms[0]["seal_id"], arms[1]["seal_id"]);
     second.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+}
+
+/// The engine took a page and moved its cursor before the breach table write failed: the next
+/// page starts at that cursor, so the one after the revoke is not refused as a gap.
+#[tokio::test]
+async fn a_page_the_engine_took_but_did_not_persist_moves_the_cursor() {
+    let event = |sequence: u64| SealEvent {
+        sequence: std::num::NonZeroU64::new(sequence).unwrap(),
+        at_ms: 5,
+        host: SealHost::try_from("blocked.example".to_string()).unwrap(),
+        port: NonZeroU16::new(443).unwrap(),
+    };
+    let fake = Fake::with(move |name, payload, seen| match name {
+        WORKER_SEAL_EVENTS if seen == 0 => Some(Ok(json!({
+            "run": payload["run"], "events": [event(1), event(2)], "next": 2, "dropped": 0,
+        }))),
+        SEAL_EVENTS if seen == 0 => refused(BREACH_NOT_PERSISTED, false),
+        _ => None,
+    });
+    let run = started(&fake).await;
+    until(|| matches!(run.poll(), Outcome::Exited(_))).await;
+    assert_eq!(run.failure().unwrap().code, BREACH_NOT_PERSISTED);
+    let relayed = fake.payloads(SEAL_EVENTS);
+    assert!(relayed.len() >= 3, "{relayed:?}");
+    assert_eq!(relayed[0]["after"], json!(0));
+    for page in &relayed[1..] {
+        assert_eq!(page["after"], json!(2), "{relayed:?}");
+    }
+    assert_eq!(relayed.last().unwrap()["final"], json!(true));
+}
+
+/// A sealed `worker::stop` takes the adapter's own bound (revoke, reap, drain), whatever the
+/// grace: a stop with grace 0 that takes 14 s is confirmed.
+#[tokio::test(start_paused = true)]
+async fn a_sealed_stop_waits_for_the_adapter_bound_whatever_the_grace() {
+    let fake = Fake::timed(
+        |_, _, _| None,
+        |name, _, _| {
+            if name == WORKER_STOP {
+                Duration::from_secs(14)
+            } else {
+                Duration::ZERO
+            }
+        },
+    );
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    assert!(!run.stop_unconfirmed(), "{:?}", run.failure());
+    assert_eq!(fake.payloads(WORKER_STOP)[0]["grace_ms"], json!(0));
+    let pages = fake.payloads(SEAL_EVENTS);
+    assert_eq!(pages.last().unwrap()["final"], json!(true));
+}
+
+/// A page call that runs out of its budget says nothing of the run: the next poll asks again
+/// from the same cursor, and the run goes on.
+#[tokio::test(start_paused = true)]
+async fn a_page_call_that_times_out_is_asked_again_and_never_loses_the_run() {
+    let fake = Fake::timed(
+        |_, _, _| None,
+        |name, seen, _| {
+            if name == WORKER_SEAL_EVENTS && seen == 1 {
+                Duration::from_secs(11)
+            } else {
+                Duration::ZERO
+            }
+        },
+    );
+    let run = started(&fake).await;
+    until_within(Duration::from_secs(60), || {
+        fake.count(WORKER_SEAL_EVENTS) >= 3
+    })
+    .await;
+    let asked = fake.payloads(WORKER_SEAL_EVENTS);
+    assert_eq!(asked[2]["after"], asked[1]["after"]);
+    assert!(matches!(run.poll(), Outcome::Running));
+    assert!(revoke_reasons(&fake).is_empty());
+    assert!(run.failure().is_none());
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+}
+
+/// After a confirmed stop the adapter answers the final page only after the reap, up to 30 s:
+/// the final page waits for it.
+#[tokio::test(start_paused = true)]
+async fn the_final_page_waits_for_the_adapter_reap() {
+    let fake = Fake::timed(
+        |_, _, _| None,
+        |name, _, stopped| {
+            if name == WORKER_SEAL_EVENTS && stopped {
+                Duration::from_secs(29)
+            } else {
+                Duration::ZERO
+            }
+        },
+    );
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    let pages = fake.payloads(SEAL_EVENTS);
+    assert_eq!(pages.last().unwrap()["final"], json!(true), "{pages:?}");
 }
