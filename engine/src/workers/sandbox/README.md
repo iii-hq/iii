@@ -169,6 +169,8 @@ or `exited`), the adapter answers one more page of the finished run: its final p
 adapter that sends no `seal_limits` takes one read-only folder alone, or up to 64 files
 (`SealLimits::FIRST_RELEASE`). A writable folder grant is never valid.
 
+See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, denial, and catch-up with a dropped event.
+
 #### How Compose starts a sealed worker (`fx.sealed`)
 
 - **Guest environment.** `env` holds the container's own variables, without `III_*` names, and the
@@ -184,8 +186,6 @@ adapter that sends no `seal_limits` takes one read-only folder alone, or up to 6
   `worker::seal-events`, relayed unchanged to `engine::fx::seal::events`, and `worker::status`.
   A stop: a catch-up page, `engine::fx::seal::revoke`, `worker::stop`, then the final page with
   `"final": true`, before any new `arm` of the same worker.
-
-See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, denial, and catch-up with a dropped event.
 
 #### Engine evidence path (iii fx)
 
