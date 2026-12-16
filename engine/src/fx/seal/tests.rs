@@ -145,20 +145,6 @@ async fn a_gap_or_another_run_makes_the_run_invalid() {
 }
 
 #[tokio::test]
-async fn a_page_with_refusals_or_lost_events_ends_the_live_evidence() {
-    let engine = engine();
-    for (refused, dropped) in [(&[("203.0.113.9", 443)][..], 0), (&[][..], 2)] {
-        let mut seal = testing::arm(&engine, "orders", "orders", None);
-        let (worker, _rx) = testing::connect(&engine, &seal).await;
-        testing::ready(&engine, &seal, SealBoundary::Vm);
-        let answer = testing::page(&engine, &mut seal, refused, dropped, false).unwrap();
-        assert_ne!(answer.state, SealState::Live);
-        assert!(engine.live_seal(&worker.id).is_none());
-        testing::revoke(&engine, &seal, SealRevokeReason::Stop);
-    }
-}
-
-#[tokio::test]
 async fn revoke_closes_the_bound_connections_and_refuses_the_token() {
     let engine = engine();
     let seal = testing::arm(&engine, "orders", "orders", None);

@@ -506,6 +506,114 @@ fn engine_lifeline_exit_removes_its_markers() {
     assert!(other_worker.exists(), "removed another process's marker");
 }
 
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn engine_with_bootstrap(project: &std::path::Path, line: &str) -> (std::process::Child, u16) {
+    use std::io::Write;
+    let port = free_port();
+    let config = project.join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "workers:\n  - name: iii-worker-manager\n    config:\n      host: 127.0.0.1\n      port: {port}\n"
+        ),
+    )
+    .unwrap();
+    let mut engine = iii_bin()
+        .current_dir(project)
+        .env("HOME", project.join("home"))
+        .env("III_COMPOSE_ENGINE_LIFELINE_STDIN", "2")
+        .args(["--config", config.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start engine");
+    let stdin = engine.stdin.as_mut().unwrap();
+    stdin.write_all(line.as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    (engine, port)
+}
+
+/// The first status line of a plain request to the sealed listener.
+fn sealed_status(port: u16) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    response.lines().next().unwrap_or_default().to_owned()
+}
+
+#[test]
+#[serial_test::serial(managed_engine_port)]
+fn the_engine_bootstrap_opens_the_sealed_listener() {
+    let project = tempfile::tempdir().unwrap();
+    let sealed = free_port();
+    let line = format!(
+        "{{\"fx\":{{\"control\":\"{}\",\"sealed_listener\":\"127.0.0.1:{sealed}\",\"breaches\":\"{}\"}}}}\n",
+        "5d".repeat(32),
+        project.path().join("fx-breaches.v1.json").display()
+    );
+    let (mut engine, port) = engine_with_bootstrap(project.path(), &line);
+    let up = wait_for_port(sealed, Duration::from_secs(20))
+        && wait_for_port(port, Duration::from_secs(20));
+    let status = up.then(|| sealed_status(sealed));
+    drop(engine.stdin.take());
+    wait_for_exit(&mut engine, Duration::from_secs(20));
+    assert!(up, "the sealed listener never accepted");
+    let status = status.unwrap();
+    assert!(status.contains(" 401"), "no run token: {status}");
+}
+
+#[test]
+#[serial_test::serial(managed_engine_port)]
+fn a_bad_bootstrap_line_stops_the_engine() {
+    let project = tempfile::tempdir().unwrap();
+    for line in [
+        "{not json}\n".to_owned(),
+        // A public sealed listener is refused.
+        format!(
+            "{{\"fx\":{{\"control\":\"{}\",\"sealed_listener\":\"0.0.0.0:{}\",\"breaches\":\"/tmp/x.json\"}}}}\n",
+            "5d".repeat(32),
+            free_port()
+        ),
+    ] {
+        let (mut engine, port) = engine_with_bootstrap(project.path(), &line);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = engine.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let Some(status) = status else {
+            let _ = engine.kill();
+            let _ = engine.wait();
+            panic!("the engine kept running with {line:?}");
+        };
+        assert!(!status.success(), "{line:?}");
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "the main listener never opened"
+        );
+    }
+}
+
 #[test]
 #[serial_test::serial(managed_engine_port)]
 fn compose_without_engine_section_uses_and_preserves_an_external_engine() {

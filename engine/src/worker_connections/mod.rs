@@ -124,7 +124,6 @@ impl WorkerConnectionRegistry {
     }
 
     /// The connections whose fx state is the one of (`namespace`, `worker`), sealed or not.
-    #[cfg_attr(not(test), allow(dead_code))] // breach intake
     pub(crate) fn fx_owners_of(&self, namespace: &str, worker: &str) -> Vec<Uuid> {
         let mut owners: Vec<Uuid> = self
             .workers

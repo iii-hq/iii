@@ -1162,6 +1162,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_bootstrap_line_is_one_json_line_with_a_fresh_secret() {
+        let state = tempfile::tempdir().unwrap();
+        let first = SealControl::mint(state.path()).unwrap();
+        let second = SealControl::mint(state.path()).unwrap();
+        assert_ne!(first.secret().as_str(), second.secret().as_str());
+        assert!(first.sealed_listener().ip().is_loopback());
+        assert_eq!(first.breaches(), state.path().join(FX_BREACHES_FILE));
+
+        let line = first.bootstrap_line();
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1);
+        assert!(line.len() <= iii_sandbox_contract::ENGINE_BOOTSTRAP_MAX_BYTES);
+        let bootstrap: iii_sandbox_contract::EngineBootstrap =
+            serde_json::from_str(line.trim_end()).unwrap();
+        bootstrap.fx.validate().unwrap();
+        assert!(bootstrap.fx.control.matches(first.secret().as_str()));
+        assert!(!format!("{first:?}").contains(first.secret().as_str()));
+    }
+
+    #[test]
+    fn only_a_bootstrap_engine_reads_its_first_stdin_line() {
+        let marker = |bootstrap| {
+            engine_command(
+                Path::new("/usr/bin/iii"),
+                Path::new("/tmp/engine-config.yaml"),
+                "dev",
+                bootstrap,
+            )
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == ENGINE_LIFELINE_STDIN_ENV)
+            .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+        };
+        assert_eq!(marker(false).as_deref(), Some("1"));
+        assert_eq!(
+            marker(true).as_deref(),
+            Some(iii_sandbox_contract::ENGINE_LIFELINE_BOOTSTRAP)
+        );
+    }
+
+    #[test]
     fn the_managed_engine_never_inherits_a_registry_token() {
         let command = engine_command(
             Path::new("/usr/bin/iii"),

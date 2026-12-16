@@ -27,13 +27,16 @@
 //! brings it back.
 
 mod binding;
+pub(crate) mod breach;
+#[cfg(test)]
+mod breach_tests;
 pub mod listener;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -157,8 +160,6 @@ type Armed = (Outcome, Option<Instant>);
 struct Bindings {
     by_worker: HashMap<WorkerKey, Binding>,
     by_token: HashMap<TokenHash, WorkerKey>,
-    /// Breached (namespace, worker). The breach table persists them (breach intake).
-    breached: HashSet<WorkerKey>,
 }
 
 /// A change of live seal or breach state: the connections whose evidence changed.
@@ -187,6 +188,9 @@ pub struct SealRegistry {
     secret: OnceLock<ControlSecret>,
     listener: OnceLock<std::net::SocketAddr>,
     bindings: Mutex<Bindings>,
+    /// The breach table. Its lock is never taken under the bindings lock's caller chain
+    /// in the other order: bindings, when held, come first.
+    pub(crate) breaches: breach::BreachBook,
 }
 
 impl SealRegistry {
@@ -321,25 +325,7 @@ impl SealRegistry {
     /// Whether (`namespace`, `worker`) is breached: every function of the worker counts as
     /// Unknown, on every connection, sealed or not.
     pub fn is_breached(&self, namespace: &str, worker: &str) -> bool {
-        self.lock()
-            .breached
-            .contains(&(namespace.to_owned(), worker.to_owned()))
-    }
-
-    /// Marks (`namespace`, `worker`) breached in memory. Returns whether it was not before.
-    #[cfg_attr(not(test), allow(dead_code))] // breach intake
-    pub(crate) fn mark_breached(&self, namespace: &str, worker: &str) -> bool {
-        self.lock()
-            .breached
-            .insert((namespace.to_owned(), worker.to_owned()))
-    }
-
-    /// Ends the breach of (`namespace`, `worker`) in memory. Returns whether there was one.
-    #[cfg_attr(not(test), allow(dead_code))] // breach intake
-    pub(crate) fn unmark_breached(&self, namespace: &str, worker: &str) -> bool {
-        self.lock()
-            .breached
-            .remove(&(namespace.to_owned(), worker.to_owned()))
+        self.breaches.is_breached(namespace, worker)
     }
 
     fn bond_of(&self, namespace: &str, worker: &str) -> Option<Arc<SealBond>> {
@@ -542,6 +528,14 @@ impl Engine {
             && !adapter
     }
 
+    /// The connection that registered `function_id` in `namespace`: the owner the fx
+    /// queries take.
+    pub fn function_owner(&self, namespace: &str, function_id: &str) -> Option<Uuid> {
+        self.function_owners
+            .get(&(namespace.to_owned(), function_id.to_owned()))
+            .map(|owner| owner.0)
+    }
+
     /// The live seal of connection `owner`: `Some` only while its run is
     /// [`SealState::Live`].
     pub fn live_seal(&self, owner: &Uuid) -> Option<LiveSeal> {
@@ -571,21 +565,6 @@ impl Engine {
             .map_or(EarnedGrade::Confirmed, Into::into)
     }
 
-    /// Marks (`namespace`, `worker`) breached or clear in memory, and tells the fx views of
-    /// every connection of that worker. The breach table holds the change first.
-    #[cfg_attr(not(test), allow(dead_code))] // breach intake
-    pub(crate) fn fx_set_breached(&self, namespace: &str, worker: &str, breached: bool) {
-        let changed = if breached {
-            self.fx_seal.mark_breached(namespace, worker)
-        } else {
-            self.fx_seal.unmark_breached(namespace, worker)
-        };
-        if changed {
-            let owners = self.worker_registry.fx_owners_of(namespace, worker);
-            self.sync_fx_seal(namespace, &owners);
-        }
-    }
-
     fn close_connections(&self, connections: &[Uuid]) {
         for id in connections {
             if let Some(worker) = self.worker_registry.get_worker(id) {
@@ -602,23 +581,36 @@ impl Engine {
         self.close_connections(close);
     }
 
-    fn seal_answer(
+    /// Tells the fx views about a state change and closes what it ended, after the
+    /// registry lock.
+    fn settle(
         &self,
-        namespace: &str,
-        worker: &str,
         (outcome, sync): (Result<Outcome, ErrorBody>, Option<SealSync>),
-    ) -> Result<SealControlResponse, ErrorBody> {
+    ) -> Result<Outcome, ErrorBody> {
         let close = outcome
             .as_ref()
             .map(|outcome| outcome.close.clone())
             .unwrap_or_default();
         self.apply_sync(sync, &close);
-        let outcome = outcome?;
-        Ok(SealControlResponse {
+        outcome
+    }
+
+    fn respond(&self, namespace: &str, worker: &str, outcome: &Outcome) -> SealControlResponse {
+        SealControlResponse {
             state: outcome.state,
             cursor: outcome.cursor,
             breached: self.fx_seal.is_breached(namespace, worker),
-        })
+        }
+    }
+
+    fn seal_answer(
+        &self,
+        namespace: &str,
+        worker: &str,
+        answer: (Result<Outcome, ErrorBody>, Option<SealSync>),
+    ) -> Result<SealControlResponse, ErrorBody> {
+        let outcome = self.settle(answer)?;
+        Ok(self.respond(namespace, worker, &outcome))
     }
 
     /// Applies the deadlines of one run when they pass: from `first` on, each lease end
@@ -739,7 +731,11 @@ impl Engine {
         {
             self.watch_seal(bond, now + binding::LEASE);
         }
-        self.seal_answer(&request.namespace, &request.worker, answer)
+        let outcome = self.settle(answer)?;
+        if let Some((pre, post)) = &outcome.started {
+            self.fx_breach_new_package(&request.namespace, &request.worker, pre, post);
+        }
+        Ok(self.respond(&request.namespace, &request.worker, &outcome))
     }
 
     /// `engine::fx::seal::events`.
@@ -752,7 +748,11 @@ impl Engine {
                 .with_binding(&request.namespace, &request.worker, now, |binding| {
                     binding.events(&request, now)
                 });
-        self.seal_answer(&request.namespace, &request.worker, answer)
+        let outcome = self.settle(answer)?;
+        if let Some(page) = &outcome.breach {
+            self.fx_breach_intake(&request.namespace, &request.worker, page)?;
+        }
+        Ok(self.respond(&request.namespace, &request.worker, &outcome))
     }
 
     /// `engine::fx::seal::revoke`.

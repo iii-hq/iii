@@ -1,0 +1,449 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The breach table: the one fx state the engine persists. A sealed run that tried to
+//! reach a destination outside its seal, or whose adapter lost events, breaches its
+//! (namespace, worker): every function of the worker counts as Unknown, on every
+//! connection, until a sealed start from a new package or the operator clears it.
+//!
+//! ```text
+//!  page with refusals / dropped ─► record ─► write table ─► views (sync_fx_seal) ─► on-fx-breach
+//!  ready, pre and post package both new ─► clear new-package ─┐
+//!  engine::fx::clear-breach (operator) ─► clear operator ──────┴► write table ─► views
+//!  unreadable table at start ─► kept aside, every worker breached until the operator clears it
+//! ```
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use iii_sandbox_contract::{
+    ContentDigest, FX_BREACH_NOT_PERSISTED, FxBreachClear, FxBreachClearReason, FxBreachEvent,
+    FxBreachRecord, FxBreachSighting, FxBreachTable, FxBreachesRequest, FxBreachesResponse,
+    ON_FX_BREACH, SealEvent,
+};
+use uuid::Uuid;
+
+use super::WorkerKey;
+use crate::engine::Engine;
+use crate::protocol::{DEFAULT_NAMESPACE, ErrorBody};
+
+const TABLE_VERSION: u32 = 1;
+const CLEARS_KEPT: usize = 64;
+
+/// What one page adds to a breach.
+#[derive(Debug, Clone)]
+pub(crate) struct PageBreach {
+    /// The package identities of the run: before the start, and after it when known.
+    pub packages: Vec<ContentDigest>,
+    pub events: Vec<SealEvent>,
+    pub dropped: u64,
+}
+
+#[derive(Default)]
+struct Book {
+    table: FxBreachTable,
+    /// Workers the operator cleared since the table became unreadable.
+    exempt: HashSet<WorkerKey>,
+}
+
+impl Book {
+    fn record_of(&self, namespace: &str, worker: &str) -> Option<usize> {
+        self.table
+            .breaches
+            .iter()
+            .position(|record| record.namespace == namespace && record.worker == worker)
+    }
+
+    fn is_breached(&self, namespace: &str, worker: &str) -> bool {
+        self.record_of(namespace, worker).is_some()
+            || (self.table.unreadable_since_ms.is_some()
+                && !self
+                    .exempt
+                    .contains(&(namespace.to_owned(), worker.to_owned())))
+    }
+
+    fn push_clear(&mut self, clear: FxBreachClear) {
+        let since = self.table.unreadable_since_ms;
+        self.table.cleared.push(clear);
+        // An operator clear since the table became unreadable is the worker's exemption:
+        // it is never dropped.
+        let keeps = |clear: &FxBreachClear| {
+            since.is_some_and(|since| {
+                clear.reason == FxBreachClearReason::Operator && clear.at_ms >= since
+            })
+        };
+        while self.table.cleared.len() > CLEARS_KEPT {
+            match self.table.cleared.iter().position(|clear| !keeps(clear)) {
+                Some(oldest) => {
+                    self.table.cleared.remove(oldest);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// The breach table of the engine, and where it is written. Without a path (no Compose
+/// bootstrap) it lives in memory only.
+#[derive(Default)]
+pub(crate) struct BreachBook {
+    path: OnceLock<PathBuf>,
+    book: Mutex<Book>,
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+impl BreachBook {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Book> {
+        self.book
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reads the table at `path`, before any listener accepts. Missing: empty. Unreadable
+    /// or corrupt: kept aside as `<path>.corrupt-<ms>`, and every worker counts as breached
+    /// until the operator clears it.
+    pub(crate) fn load(&self, path: &Path, now_ms: u64) {
+        if self.path.set(path.to_path_buf()).is_err() {
+            return;
+        }
+        let table = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<FxBreachTable>(&bytes)
+                .ok()
+                .filter(|table| table.version == TABLE_VERSION),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(FxBreachTable {
+                version: TABLE_VERSION,
+                ..FxBreachTable::default()
+            }),
+            Err(_) => None,
+        };
+        let mut book = self.lock();
+        match table {
+            Some(table) => {
+                book.exempt = exemptions(&table);
+                book.table = table;
+            }
+            None => {
+                let aside = PathBuf::from(format!("{}.corrupt-{now_ms}", path.display()));
+                let kept = std::fs::rename(path, &aside);
+                tracing::error!(
+                    path = %path.display(),
+                    kept_as = %aside.display(),
+                    kept = kept.is_ok(),
+                    "The iii fx breach table is unreadable: every worker counts as breached until the operator clears it"
+                );
+                book.table = FxBreachTable {
+                    version: TABLE_VERSION,
+                    unreadable_since_ms: Some(now_ms),
+                    ..FxBreachTable::default()
+                };
+                book.exempt.clear();
+                if let Err(reason) = self.write(&book.table) {
+                    tracing::error!(%reason, "The iii fx breach table could not be written");
+                }
+            }
+        }
+    }
+
+    fn write(&self, table: &FxBreachTable) -> Result<(), String> {
+        let Some(path) = self.path.get() else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec_pretty(table).map_err(|error| error.to_string())?;
+        iii_compose::engine_update::record::write_atomically_with_mode(path, &bytes, Some(0o600))
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn is_breached(&self, namespace: &str, worker: &str) -> bool {
+        self.lock().is_breached(namespace, worker)
+    }
+
+    /// Adds `page` to the breach of (`namespace`, `worker`), in memory first, then in the
+    /// table. Returns whether the worker was not breached before, and the write.
+    pub(crate) fn record(
+        &self,
+        namespace: &str,
+        worker: &str,
+        page: &PageBreach,
+        now_ms: u64,
+    ) -> (bool, Result<(), String>) {
+        let mut book = self.lock();
+        let newly = !book.is_breached(namespace, worker);
+        let index = match book.record_of(namespace, worker) {
+            Some(index) => index,
+            None => {
+                book.table.breaches.push(FxBreachRecord {
+                    namespace: namespace.to_owned(),
+                    worker: worker.to_owned(),
+                    packages: Vec::new(),
+                    count: 0,
+                    dropped: 0,
+                    first: None,
+                    last: None,
+                    recorded_at_ms: now_ms,
+                });
+                book.table.breaches.len() - 1
+            }
+        };
+        let record = &mut book.table.breaches[index];
+        for package in &page.packages {
+            if !record.packages.contains(package) {
+                record.packages.push(package.clone());
+            }
+        }
+        record.count += page.events.len() as u64;
+        record.dropped += page.dropped;
+        for event in &page.events {
+            let sighting = FxBreachSighting {
+                at_ms: event.at_ms,
+                host: event.host.clone(),
+                port: event.port,
+            };
+            record.first.get_or_insert_with(|| sighting.clone());
+            record.last = Some(sighting);
+        }
+        record.recorded_at_ms = now_ms;
+        let written = self.write(&book.table);
+        (newly, written)
+    }
+
+    /// Ends the breach of (`namespace`, `worker`). The table is written first: a failed write
+    /// changes nothing. Returns whether the worker was breached.
+    pub(crate) fn clear(&self, clear: FxBreachClear) -> Result<bool, String> {
+        let mut book = self.lock();
+        if !book.is_breached(&clear.namespace, &clear.worker) {
+            return Ok(false);
+        }
+        let mut next = Book {
+            table: book.table.clone(),
+            exempt: book.exempt.clone(),
+        };
+        if let Some(index) = next.record_of(&clear.namespace, &clear.worker) {
+            next.table.breaches.remove(index);
+        }
+        if clear.reason == FxBreachClearReason::Operator && next.table.unreadable_since_ms.is_some()
+        {
+            next.exempt
+                .insert((clear.namespace.clone(), clear.worker.clone()));
+        }
+        next.push_clear(clear);
+        self.write(&next.table)?;
+        *book = next;
+        Ok(true)
+    }
+
+    /// Clears the breach for a sealed start whose packages, before and after, are both outside
+    /// the breached set. A table that was unreadable knows no set: only the operator clears.
+    pub(crate) fn clear_for_new_package(
+        &self,
+        namespace: &str,
+        worker: &str,
+        pre: &ContentDigest,
+        post: &ContentDigest,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        {
+            let book = self.lock();
+            let Some(index) = book.record_of(namespace, worker) else {
+                return Ok(false);
+            };
+            let key = (namespace.to_owned(), worker.to_owned());
+            if book.table.unreadable_since_ms.is_some() && !book.exempt.contains(&key) {
+                return Ok(false);
+            }
+            let packages = &book.table.breaches[index].packages;
+            if packages.contains(pre) || packages.contains(post) {
+                return Ok(false);
+            }
+        }
+        self.clear(FxBreachClear {
+            namespace: namespace.to_owned(),
+            worker: worker.to_owned(),
+            reason: FxBreachClearReason::NewPackage,
+            package: Some(post.clone()),
+            by: None,
+            at_ms: now_ms,
+        })
+    }
+
+    /// The active breaches and the last clear of each worker, filtered.
+    pub(crate) fn list(&self, request: &FxBreachesRequest) -> FxBreachesResponse {
+        let book = self.lock();
+        let wanted = |namespace: &str, worker: &str| {
+            request
+                .namespace
+                .as_deref()
+                .is_none_or(|ns| ns == namespace)
+                && request.worker.as_deref().is_none_or(|name| name == worker)
+        };
+        let breaches = book
+            .table
+            .breaches
+            .iter()
+            .filter(|record| wanted(&record.namespace, &record.worker))
+            .cloned()
+            .collect();
+        let mut clears: Vec<FxBreachClear> = Vec::new();
+        for clear in book.table.cleared.iter().rev() {
+            if wanted(&clear.namespace, &clear.worker)
+                && !clears
+                    .iter()
+                    .any(|seen| seen.namespace == clear.namespace && seen.worker == clear.worker)
+            {
+                clears.push(clear.clone());
+            }
+        }
+        clears.reverse();
+        FxBreachesResponse {
+            breaches,
+            clears,
+            unreadable_since_ms: book.table.unreadable_since_ms,
+        }
+    }
+}
+
+fn exemptions(table: &FxBreachTable) -> HashSet<WorkerKey> {
+    let Some(since) = table.unreadable_since_ms else {
+        return HashSet::new();
+    };
+    table
+        .cleared
+        .iter()
+        .filter(|clear| clear.reason == FxBreachClearReason::Operator && clear.at_ms >= since)
+        .map(|clear| (clear.namespace.clone(), clear.worker.clone()))
+        .collect()
+}
+
+fn not_persisted(reason: String) -> ErrorBody {
+    ErrorBody::new(
+        FX_BREACH_NOT_PERSISTED,
+        format!(
+            "the breach is kept in memory, but the breach table could not be written ({reason}): stop the worker"
+        ),
+    )
+}
+
+fn clear_not_persisted(reason: String) -> ErrorBody {
+    ErrorBody::new(
+        FX_BREACH_NOT_PERSISTED,
+        format!("the breach table could not be written ({reason}): the breach stays"),
+    )
+}
+
+impl Engine {
+    /// The views of every connection of (`namespace`, `worker`) read its breach again.
+    fn fx_breach_changed(&self, namespace: &str, worker: &str) {
+        let owners = self.worker_registry.fx_owners_of(namespace, worker);
+        self.sync_fx_seal(namespace, &owners);
+    }
+
+    /// Records `page` against (`namespace`, `worker`): table, views, then one
+    /// `engine::on-fx-breach` per refused connection and one for lost events.
+    pub(crate) fn fx_breach_intake(
+        &self,
+        namespace: &str,
+        worker: &str,
+        page: &PageBreach,
+    ) -> Result<(), ErrorBody> {
+        let (newly, written) = self
+            .fx_seal
+            .breaches
+            .record(namespace, worker, page, now_ms());
+        if let Err(reason) = &written {
+            tracing::error!(namespace, worker, %reason, "An iii fx breach was not persisted");
+        }
+        if newly {
+            self.fx_breach_changed(namespace, worker);
+        }
+        let event = |host, port, dropped| FxBreachEvent {
+            namespace: namespace.to_owned(),
+            worker: worker.to_owned(),
+            host,
+            port,
+            dropped,
+        };
+        let mut events: Vec<FxBreachEvent> = page
+            .events
+            .iter()
+            .map(|refused| event(Some(refused.host.clone()), Some(refused.port), None))
+            .collect();
+        if page.dropped > 0 {
+            events.push(event(None, None, Some(page.dropped)));
+        }
+        for event in events {
+            self.observers.emit(DEFAULT_NAMESPACE, ON_FX_BREACH, || {
+                serde_json::to_value(event).ok()
+            });
+        }
+        written.map_err(not_persisted)
+    }
+
+    /// The breach clear of a sealed start: `ready` with both packages new.
+    pub(crate) fn fx_breach_new_package(
+        &self,
+        namespace: &str,
+        worker: &str,
+        pre: &ContentDigest,
+        post: &ContentDigest,
+    ) {
+        match self
+            .fx_seal
+            .breaches
+            .clear_for_new_package(namespace, worker, pre, post, now_ms())
+        {
+            Ok(true) => self.fx_breach_changed(namespace, worker),
+            Ok(false) => {}
+            Err(reason) => {
+                tracing::error!(namespace, worker, %reason, "A new-package breach clear was not persisted: the breach stays");
+            }
+        }
+    }
+
+    /// `engine::fx::clear-breach`: the operator ends the breach of (`namespace`, `worker`).
+    /// `caller` is the calling connection, recorded as `by`. A connection bound to a sealed
+    /// run is never the operator.
+    pub(crate) fn fx_clear_breach(
+        &self,
+        namespace: String,
+        worker: String,
+        caller: Option<Uuid>,
+    ) -> Result<bool, ErrorBody> {
+        let by = match caller.and_then(|id| self.worker_registry.get_worker(&id)) {
+            Some(connection) if connection.fx_seal.is_some() => {
+                return Err(ErrorBody::new(
+                    crate::protocol::FORBIDDEN,
+                    "a sealed worker cannot clear a breach",
+                ));
+            }
+            Some(connection) => Some(match &connection.name {
+                Some(name) => format!("{name} ({})", connection.id),
+                None => connection.id.to_string(),
+            }),
+            None => caller.map(|id| id.to_string()),
+        };
+        let cleared = self
+            .fx_seal
+            .breaches
+            .clear(FxBreachClear {
+                namespace: namespace.clone(),
+                worker: worker.clone(),
+                reason: FxBreachClearReason::Operator,
+                package: None,
+                by,
+                at_ms: now_ms(),
+            })
+            .map_err(clear_not_persisted)?;
+        if cleared {
+            self.fx_breach_changed(&namespace, &worker);
+        }
+        Ok(cleared)
+    }
+}
