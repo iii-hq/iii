@@ -1509,6 +1509,11 @@ place, so the next start also counts every worker as breached. If the engine can
 never writes over the file: each later write fails, a clear included, until the file is moved aside
 and the engine starts again.
 
+When the engine cannot write a breach that it records, it keeps the breach in memory, and the
+control call that brought the breach fails with `FX_BREACH_NOT_PERSISTED`. This is also true when
+the engine refuses that page for another reason. A breach kept only in memory is lost when the
+engine restarts.
+
 | Function                   | Input                     | Output                                       |
 | -------------------------- | ------------------------- | -------------------------------------------- |
 | `engine::fx::breaches`     | `{ namespace?, worker? }` | `{ breaches, clears, unreadable_since_ms? }` |

@@ -42,9 +42,9 @@ use std::time::Duration;
 
 use iii_fx_policy::EarnedGrade;
 use iii_sandbox_contract::{
-    ADAPTER_INFO_SUFFIX, ContentDigest, ControlSecret, FX_SEAL_FORBIDDEN, FX_SEAL_GAP,
-    FX_SEAL_INVALID, FX_SEAL_UNAVAILABLE, FX_SEAL_UNBOUND, SEAL_ARM_DEADLINE_MS, SealArmRequest,
-    SealBoundary, SealControlResponse, SealEventsRequest, SealId, SealReadyRequest,
+    ADAPTER_INFO_SUFFIX, ContentDigest, ControlSecret, FX_BREACH_NOT_PERSISTED, FX_SEAL_FORBIDDEN,
+    FX_SEAL_GAP, FX_SEAL_INVALID, FX_SEAL_UNAVAILABLE, FX_SEAL_UNBOUND, SEAL_ARM_DEADLINE_MS,
+    SealArmRequest, SealBoundary, SealControlResponse, SealEventsRequest, SealId, SealReadyRequest,
     SealRevokeRequest, SealRun, SealState, TokenHash,
 };
 use serde::de::DeserializeOwned;
@@ -811,7 +811,19 @@ impl Engine {
                             events,
                             dropped,
                         };
-                        let _ = self.fx_breach_intake(&request.namespace, &request.worker, &breach);
+                        // As for a page that holds: a breach not written answers
+                        // FX_BREACH_NOT_PERSISTED, here with why the page was refused.
+                        if let Err(not_persisted) =
+                            self.fx_breach_intake(&request.namespace, &request.worker, &breach)
+                        {
+                            return Err(ErrorBody::new(
+                                FX_BREACH_NOT_PERSISTED,
+                                format!(
+                                    "{} The page was refused too ({}: {}).",
+                                    not_persisted.message, error.code, error.message
+                                ),
+                            ));
+                        }
                     }
                 }
                 return Err(error);

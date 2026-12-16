@@ -445,6 +445,29 @@ async fn a_page_refused_as_a_gap_still_records_its_refusals() {
     assert_eq!(engine.effective_ceiling(&connection), EarnedGrade::Unknown);
 }
 
+#[tokio::test]
+async fn a_refused_page_whose_breach_is_not_written_answers_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
+    let (mut seal, connection) = live(&engine, "orders").await;
+    failing_writes(&engine, true);
+    seal.cursor = 5;
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(
+        error.message.contains(iii_sandbox_contract::FX_SEAL_GAP),
+        "{}",
+        error.message
+    );
+    assert!(engine.fx_seal.is_breached("orders", "orders"), "in memory");
+    assert_eq!(engine.effective_ceiling(&connection), EarnedGrade::Unknown);
+    assert_eq!(
+        engine.fx_seal.state("orders", "orders"),
+        Some(SealState::Invalid)
+    );
+}
+
 fn count_of(engine: &Engine) -> u64 {
     let all = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
     all.breaches.iter().map(|record| record.count).sum()
