@@ -982,6 +982,13 @@ impl EngineFunctionsWorker {
         };
         let effects = function.effects.as_deref().cloned();
         let grade = effects.as_ref().map(|effects| {
+            // The graph's grade when it holds the function: the one every tier counts.
+            if let Some(grade) = self
+                .engine
+                .fx_run_grade(namespace, function_id, &function.handler)
+            {
+                return grade.into();
+            }
             let host = owner.copied().or_else(|| {
                 self.engine
                     .function_owners

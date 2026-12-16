@@ -567,3 +567,22 @@ async fn a_connection_that_takes_a_breached_worker_name_lowers_what_it_registere
     register_worker_as(&engine, &renamed, "billing").await;
     assert_eq!(grade(&engine, "notes::save"), EarnedGrade::Unknown);
 }
+
+#[tokio::test]
+async fn info_shows_the_grade_that_the_graph_counts() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    // No list, and an item the check cannot read: the graph counts both as unknown.
+    let no_list = Some(json!({"list": null, "grade": "confirmed"}));
+    register(&engine, &orders, "orders::none", no_list).await;
+    let unreadable = effects(json!([{"kind":"write","name":"orders"}]));
+    register(&engine, &orders, "orders::odd", unreadable).await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+    for name in ["orders::none", "orders::odd"] {
+        assert_eq!(grade(&engine, name), EarnedGrade::Unknown, "{name}");
+        assert_eq!(info_grade(&engine, name).await, "unknown", "{name}");
+    }
+    assert_eq!(info_grade(&engine, "orders::create").await, "enforced");
+}

@@ -889,6 +889,30 @@ impl Engine {
             })
     }
 
+    /// The grade that the graph counts now for the worker function `function_id` with
+    /// `handler`: its run grade, so a null list or an item the check cannot read is
+    /// `unknown` here as for every tier. `None` without a live node of it.
+    pub(crate) fn fx_run_grade(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+    ) -> Option<EarnedGrade> {
+        let Some(RouteEvidence::Worker {
+            owner, snapshot, ..
+        }) = self
+            .fx_graphs
+            .selected_evidence(namespace, function_id, handler, true)
+        else {
+            return None;
+        };
+        let id = FunctionId::new(function_id).ok()?;
+        snapshot
+            .function(&id)
+            .filter(|view| view.live && view.owner == owner.to_string())
+            .map(|view| view.run_grade())
+    }
+
     /// The body of [`Engine::sync_fx_seal`]: the live seal and the effective ceiling of
     /// each of `owners` again, then the observers of `namespace`.
     pub(crate) fn fx_sync_owners(&self, namespace: &str, owners: &[Uuid]) {
