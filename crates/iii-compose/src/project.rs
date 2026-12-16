@@ -1300,29 +1300,47 @@ impl Project {
             format!("{operation_id}-stop-vms"),
             &unconfirmed,
         ));
+        // iii fx: a sealed worker whose stop the adapter did not confirm may still run. This edit
+        // starts no new run of it, nor of what starts after it: held before each restart.
+        let mut held = lifecycle::held_by_unconfirmed_stops(
+            &file,
+            restarted.iter().flat_map(|result| &result.containers),
+        );
         let mut interrupted = false;
         for key in restart.iter().filter(|key| !vms.contains(key)) {
-            let result = lifecycle::restart_one_until_shutdown(
-                &ctx,
-                children,
-                &mut state.containers,
-                key,
-                format!("{operation_id}-restart-{key}"),
-                shutdown.clone(),
-            )
-            .await;
+            let restart_operation_id = format!("{operation_id}-restart-{key}");
+            let result = if held.contains(key) {
+                Some(
+                    lifecycle::stop_held(
+                        &ctx,
+                        children,
+                        &mut state.containers,
+                        key,
+                        restart_operation_id,
+                    )
+                    .await,
+                )
+            } else {
+                lifecycle::restart_one_until_shutdown(
+                    &ctx,
+                    children,
+                    &mut state.containers,
+                    key,
+                    restart_operation_id,
+                    shutdown.clone(),
+                )
+                .await
+            };
             let Some(result) = result else {
                 interrupted = true;
                 break;
             };
+            held.extend(lifecycle::held_by_unconfirmed_stops(
+                &file,
+                &result.containers,
+            ));
             restarted.push(result);
         }
-        // iii fx: a sealed worker whose stop the adapter did not confirm may still run. This edit
-        // starts no new run of it, nor of what starts after it.
-        let held = lifecycle::held_by_unconfirmed_stops(
-            &file,
-            restarted.iter().flat_map(|result| &result.containers),
-        );
         let up_operation_id = format!("{operation_id}-up");
         let up = if interrupted {
             lifecycle::cancelled_op(up_operation_id)
@@ -1522,16 +1540,26 @@ impl Project {
             .iter()
             .any(|result| result.container == key && result.state == ChildStatus::Ready);
         if ready {
+            // iii fx: what starts after a VM whose sealed stop was not confirmed only stops.
+            let mut held = std::collections::BTreeSet::new();
             for vm in &vms {
-                let bounced = self
-                    .restart_one_locked(
+                let bounced = if held.contains(vm) {
+                    self.stop_held_locked(&mut inner, vm, operation_id.clone())
+                        .await
+                } else {
+                    self.restart_one_locked(
                         &mut inner,
                         vm,
                         operation_id.clone(),
                         None,
                         shutdown.clone(),
                     )
-                    .await;
+                    .await
+                };
+                held.extend(lifecycle::held_by_unconfirmed_stops(
+                    &*self.file.read().await,
+                    &bounced.containers,
+                ));
                 result.changed |= bounced.changed;
                 result.containers.extend(bounced.containers);
                 if bounced.status == OpStatus::Failed {
@@ -1694,6 +1722,37 @@ impl Project {
         };
         report::empty_env_warnings(&empty_env_diagnostics.snapshot());
         result
+    }
+
+    /// [`lifecycle::stop_held`] under the held lock.
+    async fn stop_held_locked(
+        &self,
+        inner: &mut Inner,
+        key: &str,
+        operation_id: String,
+    ) -> OpResult {
+        let package_cache = self.package_cache();
+        let empty_env_diagnostics = crate::config::EmptyEnvDiagnostics::default();
+        let Inner {
+            children, state, ..
+        } = inner;
+        let file = self.file.read().await;
+        let ctx = LifecycleCtx {
+            shutdown: &self.shutdown,
+            file: &file,
+            engine: &self.engine,
+            post_runs: &self.post_runs,
+            compose_namespace: &self.compose_namespace,
+            project_namespace: &self.project_namespace,
+            engine_url: &self.engine_url,
+            logs: &self.logs,
+            package_cache: &package_cache,
+            state_dir: self.store.dir(),
+            sandbox_token: &self.sandbox_token,
+            empty_env_diagnostics: &empty_env_diagnostics,
+            legacy_vms: &self.legacy_vms,
+        };
+        lifecycle::stop_held(&ctx, children, &mut state.containers, key, operation_id).await
     }
 
     /// Whether container `key` runs here now.
@@ -3355,6 +3414,46 @@ mod adapter_restart_tests {
             "{stopped:?}"
         );
         fixture.assert_vm_held().await;
+        fixture.project.shutdown().await;
+    }
+
+    /// iii fx: the restart of the adapter bounces its VMs in start order. After a VM whose sealed
+    /// stop was not confirmed, it does not start again what starts after that VM.
+    #[tokio::test]
+    async fn an_adapter_restart_holds_what_starts_after_a_vm_whose_sealed_stop_is_not_confirmed() {
+        let fixture = fixture("").await;
+        fixture.seal_vm_with_unconfirmed_stop().await;
+
+        let result = fixture.project.restart_one("sb", "restart".into()).await;
+
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        fixture.assert_vm_held().await;
+        fixture.project.shutdown().await;
+    }
+
+    /// iii fx: an edit that restarts the adapter and a worker that starts after one of its VMs
+    /// does not start that worker again when the sealed stop of the VM was not confirmed.
+    #[tokio::test]
+    async fn an_adapter_edit_holds_a_restarted_dependent_of_an_unconfirmed_sealed_vm() {
+        let fixture = fixture("").await;
+        fixture.seal_vm_with_unconfirmed_stop().await;
+        let path = fixture.dir.path().join("worker-compose.yaml");
+        let text = std::fs::read_to_string(&path).unwrap().replace(
+            "api: {worker: path://./api}",
+            "api: {worker: path://./api, start_after: [vm]}",
+        );
+        std::fs::write(&path, text).unwrap();
+
+        let (_restarted, _up, interrupted) = fixture
+            .project
+            .reconcile_file(fixture.file(), &["sb".into(), "api".into()], "edit".into())
+            .await;
+
+        assert!(!interrupted);
+        fixture.assert_vm_held().await;
+        let inner = fixture.project.inner.lock().await;
+        assert!(!inner.children.contains_key("api"), "api started again");
+        drop(inner);
         fixture.project.shutdown().await;
     }
 

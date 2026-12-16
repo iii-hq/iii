@@ -2250,6 +2250,55 @@ pub(crate) fn held_by_unconfirmed_stops<'a>(
     held
 }
 
+/// iii fx: stops `key`, which starts after a sealed run whose stop the adapter did not confirm
+/// (see [`held_by_unconfirmed_stops`]), for an operation that would restart it. Its replacement
+/// does not start.
+pub(crate) async fn stop_held(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    operation_id: String,
+) -> OpResult {
+    let stop = stop_one(ctx, children, records, key).await;
+    let changed = !matches!(stop, Stop::Absent);
+    let error = stop.into_error(key);
+    match &error {
+        Some(error) => report_stop_failed(&operation_id, key, error).await,
+        None => {
+            report::stopped(key);
+            emit(
+                &operation_id,
+                key,
+                "stopped",
+                "held: it starts after a sealed run whose stop is not confirmed",
+            )
+            .await;
+        }
+    }
+    let error = error.as_ref().map(OpError::from);
+    OpResult {
+        operation_id,
+        status: if error.is_some() {
+            OpStatus::Failed
+        } else {
+            OpStatus::Ok
+        },
+        changed,
+        containers: vec![ContainerResult {
+            container: key.to_string(),
+            state: if error.is_some() {
+                ChildStatus::Failed
+            } else {
+                ChildStatus::Stopped
+            },
+            changed,
+            error: error.clone(),
+        }],
+        primary_error: error,
+    }
+}
+
 /// iii fx: the stops that [`stop_for_up`] could not confirm, as one failed operation.
 pub(crate) fn unconfirmed_stops_op(
     operation_id: String,
