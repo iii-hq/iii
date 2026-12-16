@@ -5,21 +5,29 @@
 // See LICENSE and PATENTS files for details.
 
 //! The Enforced grade: a trusted Confirmed function earns it only while its
-//! connection has a live seal, and the boundary of the seal never changes a
-//! decision.
+//! connection has a live seal, a breach makes its worker's functions unknown, and
+//! the boundary of the seal never changes a decision.
 
 use super::*;
 use crate::{
     engine::FX_CHECK,
-    fx::WorkerFx,
-    workers::{engine_fn::EngineFunctionsWorker, traits::Worker},
+    fx::{
+        WorkerFx,
+        enforced::{breached_now, ceiling_now},
+        seal::{
+            listener::{sealed_config, sealed_session},
+            testing::{self, TestSeal},
+        },
+    },
+    workers::{
+        engine_fn::{EngineFunctionsWorker, FunctionInfoInput, FunctionInfoOutput},
+        traits::Worker,
+    },
 };
-use iii_sandbox_contract::{ControlSecret, SealState, TokenHash};
+use iii_sandbox_contract::{SealBoundary, SealRevokeReason, SealState};
 use std::time::Duration;
-use tokio::time::Instant;
 use uuid::Uuid;
 
-const SECRET: [u8; 32] = [7; 32];
 const NS: &str = "shop";
 
 async fn sealing_engine() -> Arc<Engine> {
@@ -29,85 +37,66 @@ async fn sealing_engine() -> Arc<Engine> {
         .await
         .unwrap()
         .register_functions(engine.clone());
-    engine.fx_seal.set_secret(ControlSecret::from_bytes(SECRET));
-    engine.fx_seal.set_listener("127.0.0.1:9".parse().unwrap());
+    testing::enable(&engine);
     engine
 }
 
-fn control() -> String {
-    ControlSecret::from_bytes(SECRET).as_str().to_owned()
+fn arm(engine: &Engine, worker: &str, ceiling: &str) -> TestSeal {
+    testing::arm(engine, NS, worker, Some(json!({"ceiling": ceiling})))
 }
 
-fn seal_id(run: u8) -> String {
-    format!("00000000000040008000000000000{run:03}")
-}
-
-fn token(worker: &str, run: u8) -> String {
-    format!("run-token-{worker}-{run}")
-}
-
-fn digest(fill: char) -> String {
-    format!("sha256:{}", fill.to_string().repeat(64))
-}
-
-fn arm(engine: &Engine, worker: &str, run: u8, ceiling: &str) -> SealState {
-    engine
-        .fx_seal_arm(json!({
-            "control_token": control(), "namespace": NS, "worker": worker,
-            "seal_id": seal_id(run), "generation": digest('3'), "package": digest('1'),
-            "token_hash": TokenHash::of(&token(worker, run)).as_str(),
-            "fx": {"ceiling": ceiling},
-        }))
-        .unwrap()
-        .state
-}
-
-fn ready(engine: &Engine, worker: &str, run: u8, boundary: &str) -> SealState {
-    engine
-        .fx_seal_ready(json!({
-            "control_token": control(), "namespace": NS, "worker": worker,
-            "package": digest('2'),
-            "receipt": {"run": {"vm_id": format!("{worker}-sandbox"), "instance": 1,
-                "seal_id": seal_id(run)}, "boundary": boundary},
-        }))
-        .unwrap()
-        .state
-}
-
-fn revoke(engine: &Engine, worker: &str, run: u8, reason: &str) -> SealState {
-    engine
-        .fx_seal_revoke(json!({
-            "control_token": control(), "namespace": NS, "worker": worker,
-            "seal_id": seal_id(run), "reason": reason,
-        }))
-        .unwrap()
-        .state
-}
-
-/// A guest connection bound by its run token, as the sealed listener binds it.
-async fn connect_sealed(
-    engine: &Engine,
-    worker: &str,
-    run: u8,
+/// `testing::connect` with a fixed connection id, so that two engines build the
+/// same graph version.
+async fn connect_as(
+    engine: &Arc<Engine>,
+    seal: &TestSeal,
     id: Uuid,
 ) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
-    let (tx, rx) = mpsc::channel(32);
-    let mut connection = WorkerConnection::new(tx);
-    connection.id = id;
     let bond = engine
         .fx_seal
-        .bond_for(&token(worker, run), Instant::now())
-        .expect("the run is armed or live");
-    connection.fx_seal = Some(bond.clone());
-    engine
-        .worker_registry
-        .install_sealed_fx(&mut connection)
-        .unwrap();
-    assert!(engine.fx_seal.attach(&bond, connection.id, Instant::now()));
-    engine.worker_registry.register_worker(connection.clone());
-    engine.begin_namespace_resolution(&connection);
-    engine.resolve_connection_namespace(&connection, NS).await;
-    (connection, rx)
+        .bond_for(&seal.token, tokio::time::Instant::now())
+        .expect("the run accepts its token");
+    let listener = testing::LISTENER.parse().unwrap();
+    let session = sealed_session(
+        engine.clone(),
+        Arc::new(sealed_config(listener)),
+        "127.0.0.1:50000".parse().unwrap(),
+        bond.clone(),
+    );
+    let (tx, rx) = mpsc::channel(32);
+    let mut worker = WorkerConnection::with_session(tx, session);
+    worker.id = id;
+    assert!(engine.fx_seal_bind(&mut worker, &bond), "the run binds");
+    engine.worker_registry.register_worker(worker.clone());
+    engine.begin_namespace_resolution(&worker);
+    engine.resolve_connection_namespace(&worker, NS).await;
+    (worker, rx)
+}
+
+/// An unsealed connection in `NS` that registered with the worker name `name`.
+async fn connect_named(
+    engine: &Engine,
+    name: &str,
+) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
+    let (worker, rx) = connect(engine, NS).await;
+    let registration = serde_json::from_value(json!({
+        "type": "invokefunction", "function_id": "engine::workers::register",
+        "action": {"type": "void"}, "data": {"name": name, "namespace": NS},
+    }))
+    .unwrap();
+    engine.router_msg(&worker, &registration).await.unwrap();
+    // A void call runs on its own task.
+    for _ in 0..200 {
+        if engine.worker_registry.fx_worker_of(&worker.id).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        engine.worker_registry.fx_worker_of(&worker.id),
+        Some((NS.to_owned(), name.to_owned()))
+    );
+    (worker, rx)
 }
 
 fn writes_orders() -> Option<Value> {
@@ -120,7 +109,6 @@ fn grade(engine: &Engine, name: &str) -> EarnedGrade {
 }
 
 async fn info_grade(engine: &Arc<Engine>, name: &str) -> Value {
-    use crate::workers::engine_fn::{FunctionInfoInput, FunctionInfoOutput};
     let module = EngineFunctionsWorker::new(engine.clone());
     let input = FunctionInfoInput {
         function_id: Some(name.to_owned()),
@@ -162,16 +150,17 @@ async fn caller_requiring(
     (caller, rx)
 }
 
-/// The `engine::fx::check` decision for one call of `orders::create` from `source`.
+/// The `engine::fx::check` decision for one call of `target` from `source`.
 async fn preview(
     engine: &Engine,
     caller: &WorkerConnection,
     source: &str,
+    target: &str,
     replies: &mut mpsc::Receiver<Outbound>,
 ) -> Value {
     let mut frame = call(FX_CHECK, Some(DEFAULT_NAMESPACE), Some((source, caller)));
     if let Message::InvokeFunction { data, .. } = &mut frame {
-        *data = json!({"calls": [{"function_id": "orders::create", "namespace": NS}]});
+        *data = json!({"calls": [{"function_id": target, "namespace": NS}]});
     }
     engine.router_msg(caller, &frame).await.unwrap();
     match next_protocol_frame(replies).await {
@@ -184,11 +173,26 @@ async fn preview(
     }
 }
 
+/// No word of a refusal names how the seal is made.
+fn assert_names_no_boundary(value: &Value) {
+    let text = value.to_string().to_lowercase();
+    for word in [
+        "vm", "jail", "microvm", "kvm", "libkrun", "boundary", "backend",
+    ] {
+        assert!(
+            !text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == word),
+            "{text}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_trusted_confirmed_function_is_enforced_only_while_its_seal_is_live() {
     let engine = sealing_engine().await;
-    assert_eq!(arm(&engine, "orders", 1, "confirmed"), SealState::Armed);
-    let (orders, mut delivered) = connect_sealed(&engine, "orders", 1, Uuid::new_v4()).await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, mut delivered) = testing::connect(&engine, &seal).await;
     enable_fx_delivery(&orders);
     register_fx(
         &engine,
@@ -203,7 +207,14 @@ async fn a_trusted_confirmed_function_is_enforced_only_while_its_seal_is_live() 
     // Armed: bound, but no live evidence yet.
     assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Confirmed);
     assert_eq!(info_grade(&engine, "orders::create").await, "confirmed");
-    let refused = preview(&engine, &agent, "enforced::run", &mut replies).await;
+    let refused = preview(
+        &engine,
+        &agent,
+        "enforced::run",
+        "orders::create",
+        &mut replies,
+    )
+    .await;
     assert_eq!(refused["error"]["details"]["grade_found"], "confirmed");
     assert!(
         refused["error"]["message"]
@@ -212,14 +223,23 @@ async fn a_trusted_confirmed_function_is_enforced_only_while_its_seal_is_live() 
             .contains("does not run under a live seal"),
         "{refused}"
     );
+    assert_names_no_boundary(&refused);
 
-    assert_eq!(ready(&engine, "orders", 1, "vm"), SealState::Live);
+    assert_eq!(
+        testing::ready(&engine, &seal, SealBoundary::Vm).state,
+        SealState::Live
+    );
     assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Enforced);
     assert_eq!(info_grade(&engine, "orders::create").await, "enforced");
-    assert_eq!(
-        preview(&engine, &agent, "enforced::run", &mut replies).await["allowed"],
-        true
-    );
+    let allowed = preview(
+        &engine,
+        &agent,
+        "enforced::run",
+        "orders::create",
+        &mut replies,
+    )
+    .await;
+    assert_eq!(allowed["allowed"], true, "{allowed}");
     engine
         .router_msg(
             &agent,
@@ -232,32 +252,40 @@ async fn a_trusted_confirmed_function_is_enforced_only_while_its_seal_is_live() 
         Message::InvokeFunction { function_id, .. } if function_id == "orders::create"
     ));
 
-    // A lost seal lowers the grade at once, before any other change.
-    assert_eq!(revoke(&engine, "orders", 1, "lost"), SealState::Invalid);
+    // A lost seal lowers the grade at once.
+    assert_eq!(
+        testing::revoke(&engine, &seal, SealRevokeReason::Lost).state,
+        SealState::Invalid
+    );
     assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Confirmed);
     assert_eq!(info_grade(&engine, "orders::create").await, "confirmed");
-    assert_eq!(
-        preview(&engine, &agent, "enforced::run", &mut replies).await["error"]["code"],
-        "FX_DENIED"
-    );
+    let refused = preview(
+        &engine,
+        &agent,
+        "enforced::run",
+        "orders::create",
+        &mut replies,
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], "FX_DENIED");
 }
 
 #[tokio::test]
 async fn untrusted_or_declared_functions_are_never_promoted() {
     let engine = sealing_engine().await;
-    arm(&engine, "vendor", 1, "self-declared");
-    let (vendor, _vendor_rx) = connect_sealed(&engine, "vendor", 1, Uuid::new_v4()).await;
+    let vendor_seal = arm(&engine, "vendor", "self-declared");
+    let (vendor, _vendor_rx) = testing::connect(&engine, &vendor_seal).await;
     register(&engine, &vendor, "vendor::run", writes_orders()).await;
-    ready(&engine, "vendor", 1, "vm");
+    testing::ready(&engine, &vendor_seal, SealBoundary::Vm);
     assert_eq!(grade(&engine, "vendor::run"), EarnedGrade::SelfDeclared);
     assert_eq!(info_grade(&engine, "vendor::run").await, "self-declared");
 
-    arm(&engine, "notes", 2, "confirmed");
-    let (notes, _notes_rx) = connect_sealed(&engine, "notes", 2, Uuid::new_v4()).await;
+    let notes_seal = arm(&engine, "notes", "confirmed");
+    let (notes, _notes_rx) = testing::connect(&engine, &notes_seal).await;
     let declared = Some(json!({"list": [], "grade": "declared"}));
     register(&engine, &notes, "notes::run", declared).await;
     register(&engine, &notes, "notes::none", None).await;
-    ready(&engine, "notes", 2, "jail");
+    testing::ready(&engine, &notes_seal, SealBoundary::Jail);
     assert_eq!(grade(&engine, "notes::run"), EarnedGrade::Declared);
     assert_eq!(grade(&engine, "notes::none"), EarnedGrade::Unknown);
 }
@@ -267,33 +295,30 @@ async fn an_unsealed_connection_and_a_new_connection_of_a_live_run() {
     let engine = sealing_engine().await;
     let (plain, _plain_rx) = connect(&engine, NS).await;
     register(&engine, &plain, "plain::run", writes_orders()).await;
-    arm(&engine, "orders", 1, "confirmed");
-    ready(&engine, "orders", 1, "vm");
+    let seal = arm(&engine, "orders", "confirmed");
+    testing::ready(&engine, &seal, SealBoundary::Vm);
     assert_eq!(grade(&engine, "plain::run"), EarnedGrade::Confirmed);
 
     // A connection that binds while the run is live registers Enforced at once.
-    let (late, _late_rx) = connect_sealed(&engine, "orders", 1, Uuid::new_v4()).await;
+    let (late, _late_rx) = testing::connect(&engine, &seal).await;
     register(&engine, &late, "orders::late", writes_orders()).await;
     assert_eq!(grade(&engine, "orders::late"), EarnedGrade::Enforced);
 
     // A stopped run gives no live evidence, whatever its connections do next.
-    revoke(&engine, "orders", 1, "stop");
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
     assert_eq!(grade(&engine, "orders::late"), EarnedGrade::Confirmed);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lapsed_lease_lowers_and_a_continuous_page_restores() {
+async fn a_lapsed_lease_or_a_lost_control_lowers_and_a_continuous_page_restores() {
     let engine = sealing_engine().await;
-    arm(&engine, "orders", 1, "confirmed");
-    let (orders, _rx) = connect_sealed(&engine, "orders", 1, Uuid::new_v4()).await;
+    let mut seal = arm(&engine, "orders", "confirmed");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
     register(&engine, &orders, "orders::create", writes_orders()).await;
-    ready(&engine, "orders", 1, "jail");
+    testing::ready(&engine, &seal, SealBoundary::Jail);
     assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Enforced);
 
-    tokio::time::advance(Duration::from_millis(
-        iii_sandbox_contract::SEAL_LEASE_MS + 50,
-    ))
-    .await;
+    tokio::time::advance(Duration::from_millis(10_001)).await;
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
@@ -303,23 +328,96 @@ async fn a_lapsed_lease_lowers_and_a_continuous_page_restores() {
     );
     assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Confirmed);
 
-    let page = json!({"run": {"vm_id": "orders-sandbox", "instance": 1, "seal_id": seal_id(1)},
-        "events": [], "next": 0, "dropped": 0});
-    let resumed = engine
-        .fx_seal_events(json!({"control_token": control(), "namespace": NS,
-            "worker": "orders", "after": 0, "page": page}))
-        .unwrap();
-    assert_eq!(resumed.state, SealState::Live);
+    assert_eq!(testing::renew(&engine, &mut seal).state, SealState::Live);
     assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Enforced);
+
+    testing::suspend(&engine, &seal);
+    assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Confirmed);
+    assert_eq!(testing::resume(&engine, &mut seal).state, SealState::Live);
+    assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Enforced);
+}
+
+#[tokio::test]
+async fn a_breach_makes_every_function_of_the_worker_unknown_until_cleared() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (sealed, _sealed_rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &sealed, "orders::create", writes_orders()).await;
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+    let (host, _host_rx) = connect_named(&engine, "orders").await;
+    register(&engine, &host, "orders::list", writes_orders()).await;
+    let (agent, mut replies) = caller_requiring(&engine, "declared", Uuid::new_v4()).await;
+    assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Enforced);
+    assert_eq!(grade(&engine, "orders::list"), EarnedGrade::Confirmed);
+
+    testing::breach(&engine, NS, "orders", true);
+    assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Unknown);
+    assert_eq!(grade(&engine, "orders::list"), EarnedGrade::Unknown);
+    assert_eq!(info_grade(&engine, "orders::create").await, "unknown");
+    let refused = preview(
+        &engine,
+        &agent,
+        "declared::run",
+        "orders::list",
+        &mut replies,
+    )
+    .await;
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message
+            .ends_with("orders::list counts as unknown because its worker has a recorded breach."),
+        "{refused}"
+    );
+    assert_names_no_boundary(&refused);
+
+    // A function the breached worker registers now is unknown at once.
+    register(&engine, &host, "orders::count", writes_orders()).await;
+    assert_eq!(grade(&engine, "orders::count"), EarnedGrade::Unknown);
+
+    testing::breach(&engine, NS, "orders", false);
+    assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Enforced);
+    assert_eq!(grade(&engine, "orders::list"), EarnedGrade::Confirmed);
+    assert_eq!(grade(&engine, "orders::count"), EarnedGrade::Confirmed);
+}
+
+#[tokio::test]
+async fn the_graph_reads_the_same_ceiling_and_breach_as_the_engine() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "self-declared");
+    let (sealed, _sealed_rx) = testing::connect(&engine, &seal).await;
+    let (plain, _plain_rx) = connect_named(&engine, "orders").await;
+    let (other, _other_rx) = connect_named(&engine, "notes").await;
+    let fx = WorkerFx::parse(&json!({"ceiling": "declared"})).unwrap();
+    engine.set_worker_fx(&other.id, fx, None);
+    let check = |engine: &Engine| {
+        for id in [sealed.id, plain.id, other.id, Uuid::new_v4()] {
+            assert_eq!(
+                ceiling_now(&engine.fx_seal, &engine.worker_registry, &id),
+                engine.effective_ceiling(&id)
+            );
+            assert_eq!(
+                breached_now(&engine.fx_seal, &engine.worker_registry, &id),
+                engine.fx_breached(&id)
+            );
+        }
+    };
+    check(&engine);
+    assert_eq!(
+        engine.effective_ceiling(&sealed.id),
+        EarnedGrade::SelfDeclared
+    );
+    assert_eq!(engine.effective_ceiling(&other.id), EarnedGrade::Declared);
+    testing::breach(&engine, NS, "orders", true);
+    check(&engine);
+    assert_eq!(engine.effective_ceiling(&plain.id), EarnedGrade::Unknown);
 }
 
 /// One engine with one sealed `orders` run on `boundary`, fixed connection ids,
 /// and the facts a caller can see.
-async fn decisions_on(boundary: &str) -> (String, Value, Value, Value) {
+async fn decisions_on(boundary: SealBoundary) -> (String, Value, Value, Value) {
     let engine = sealing_engine().await;
-    arm(&engine, "orders", 1, "confirmed");
-    let id = Uuid::from_u128(0x0e1);
-    let (orders, mut delivered) = connect_sealed(&engine, "orders", 1, id).await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, mut delivered) = connect_as(&engine, &seal, Uuid::from_u128(0xe1)).await;
     enable_fx_delivery(&orders);
     register_fx(
         &engine,
@@ -329,12 +427,26 @@ async fn decisions_on(boundary: &str) -> (String, Value, Value, Value) {
         writes_orders(),
     )
     .await;
-    ready(&engine, "orders", 1, boundary);
+    testing::ready(&engine, &seal, boundary);
     let (enforced, mut replies) =
         caller_requiring(&engine, "enforced", Uuid::from_u128(0xa1)).await;
-    let allowed = preview(&engine, &enforced, "enforced::run", &mut replies).await;
+    let allowed = preview(
+        &engine,
+        &enforced,
+        "enforced::run",
+        "orders::create",
+        &mut replies,
+    )
+    .await;
     let (proven, mut replies) = caller_requiring(&engine, "proven", Uuid::from_u128(0xa2)).await;
-    let refused = preview(&engine, &proven, "proven::run", &mut replies).await;
+    let refused = preview(
+        &engine,
+        &proven,
+        "proven::run",
+        "orders::create",
+        &mut replies,
+    )
+    .await;
     let version = engine.fx_graphs.snapshot(NS).unwrap().version().to_owned();
     (
         version,
@@ -346,14 +458,11 @@ async fn decisions_on(boundary: &str) -> (String, Value, Value, Value) {
 
 #[tokio::test]
 async fn the_same_tier_and_call_get_the_same_decision_on_vm_and_jail() {
-    let vm = decisions_on("vm").await;
-    let jail = decisions_on("jail").await;
+    let vm = decisions_on(SealBoundary::Vm).await;
+    let jail = decisions_on(SealBoundary::Jail).await;
     assert_eq!(vm.1, "enforced");
     assert_eq!(vm.2["allowed"], true);
     assert_eq!(vm.3["error"]["details"]["grade_found"], "enforced");
     assert_eq!(vm, jail);
-    let text = serde_json::to_string(&vm.3).unwrap().to_lowercase();
-    for word in ["\"vm\"", "jail", "microvm", "boundary", "backend"] {
-        assert!(!text.contains(word), "{text}");
-    }
+    assert_names_no_boundary(&vm.3);
 }

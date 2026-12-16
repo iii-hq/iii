@@ -1564,8 +1564,14 @@ impl Engine {
         session: &Session,
         namespace: Option<&str>,
         function_id: &str,
+        data: &Value,
     ) -> Result<(), ErrorBody> {
-        if self.is_function_allowed(session, namespace, function_id) {
+        if session
+            .fx_seal
+            .as_ref()
+            .is_some_and(|bond| bond.reads_own_configuration(namespace, function_id, data))
+            || self.is_function_allowed(session, namespace, function_id)
+        {
             return Ok(());
         }
         let remediation = if session.forbidden_functions.iter().any(|f| f == function_id) {
@@ -2550,9 +2556,12 @@ impl Engine {
                     // hands RBAC `None` exactly as before, so a forbidden id that
                     // does not exist still answers FORBIDDEN rather than leaking
                     // its absence.
-                    if let Err(error) =
-                        self.check_invoke_permission(session, namespace.as_deref(), function_id)
-                    {
+                    if let Err(error) = self.check_invoke_permission(
+                        session,
+                        namespace.as_deref(),
+                        function_id,
+                        data,
+                    ) {
                         if restricted_void {
                             return Ok(());
                         }
@@ -4265,32 +4274,22 @@ impl Engine {
         let (tx, mut rx) = mpsc::channel::<Outbound>(64);
         let mut worker = WorkerConnection::with_session(tx.clone(), session);
         worker.handshake_namespace = handshake_namespace;
-        if let Some(bond) = bond {
-            // Before the first frame: the run's namespace and its operator fx hold
-            // from the first registration on.
-            worker
-                .handshake_namespace
-                .get_or_insert_with(|| Arc::from(bond.namespace.as_str()));
-            worker.fx_seal = Some(bond.clone());
-            let bound = self.worker_registry.install_sealed_fx(&mut worker).is_ok()
-                && self
-                    .fx_seal
-                    .attach(&bond, worker.id, tokio::time::Instant::now());
-            if !bound {
-                let error_msg = serde_json::json!({
-                    "type": "error",
-                    "error": {
-                        "code": iii_sandbox_contract::FX_SEAL_UNBOUND,
-                        "message": "the sealed run of this run token has ended",
-                    }
-                });
-                let _ = ws_tx
-                    .send(WsMessage::Text(error_msg.to_string().into()))
-                    .await;
-                let _ = ws_tx.send(WsMessage::Close(None)).await;
-                self.fx_seal_connection_closed(worker.id, worker.fx_seal.as_ref());
-                return Ok(());
-            }
+        if let Some(bond) = bond
+            && !self.fx_seal_bind(&mut worker, &bond)
+        {
+            let error_msg = serde_json::json!({
+                "type": "error",
+                "error": {
+                    "code": iii_sandbox_contract::FX_SEAL_UNBOUND,
+                    "message": "the sealed run of this run token has ended",
+                }
+            });
+            let _ = ws_tx
+                .send(WsMessage::Text(error_msg.to_string().into()))
+                .await;
+            let _ = ws_tx.send(WsMessage::Close(None)).await;
+            self.fx_seal_connection_closed(worker.id, worker.fx_seal.as_ref());
+            return Ok(());
         }
         worker.activity = ws_rx.activity();
         let writer_worker = worker.clone();

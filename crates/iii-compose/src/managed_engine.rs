@@ -46,6 +46,7 @@ pub struct ManagedEngine {
     remove_config_on_stop: bool,
     _lifeline: EngineLifeline,
     _namespace_lock: Option<NamespaceLock>,
+    #[allow(dead_code)] // the sealed start reads it
     seal_control: Option<SealControl>,
 }
 
@@ -53,12 +54,14 @@ pub struct ManagedEngine {
 /// of the engine's bootstrap, the private sealed listener, and the breach table. Only in
 /// memory: the engine got it on its private stdin.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // the sealed start reads it
 pub struct SealControl {
     secret: iii_sandbox_contract::ControlSecret,
     sealed_listener: std::net::SocketAddr,
     breaches: PathBuf,
 }
 
+#[allow(dead_code)] // the sealed start reads it
 impl SealControl {
     /// A fresh secret, a free loopback port for the sealed listener, and the breach table in
     /// `state_dir`.
@@ -315,6 +318,7 @@ impl ManagedEngine {
     }
 
     /// The seal control of this engine: `None` for an engine no Compose project owns.
+    #[allow(dead_code)] // the sealed start reads it
     pub fn seal_control(&self) -> Option<&SealControl> {
         self.seal_control.as_ref()
     }

@@ -4,32 +4,51 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! iii fx: the Enforced grade.
+//! iii fx: the Enforced grade of functions whose worker runs sealed.
 //!
 //! A function is Enforced while it is Confirmed, its ceiling does not cap it, and
 //! the connection that registered it has a live seal now. The seal state comes
 //! only from the engine's own seal evidence ([`SealRegistry::live_seal`]); this
 //! module reads it as one bit. The boundary of the seal (`vm` or `jail`), its run
 //! and its package never reach the policy, so the same tier and call get the same
-//! decision on every boundary.
+//! decision on every boundary. A breach sets the ceiling to Unknown.
 
 use iii_fx_policy::{EarnedGrade, run_grade};
 use schemars::JsonSchema;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::Grade;
-use super::seal::SealRegistry;
+use super::{Grade, seal::SealRegistry};
+use crate::{engine::Engine, worker_connections::WorkerConnectionRegistry};
 
-/// Whether the connection `owner` has a live seal now. The one reader of
-/// [`super::seal::LiveSeal`] for grades: everything but the bit is dropped here.
+/// Whether the connection `owner` has a live seal now: [`Engine::live_seal`] as one bit.
 pub(crate) fn sealed_now(seals: &SealRegistry, owner: Uuid) -> bool {
     seals.live_seal(owner).is_some()
 }
 
-/// [`sealed_now`] for a graph owner, which is a connection id in text.
-pub(crate) fn owner_sealed_now(seals: &SealRegistry, owner: &str) -> bool {
-    Uuid::parse_str(owner).is_ok_and(|owner| sealed_now(seals, owner))
+/// [`Engine::fx_breached`] for a reader that holds the registries, not the engine.
+pub(crate) fn breached_now(
+    seals: &SealRegistry,
+    workers: &WorkerConnectionRegistry,
+    owner: &Uuid,
+) -> bool {
+    workers
+        .fx_worker_of(owner)
+        .is_some_and(|(namespace, worker)| seals.is_breached(&namespace, &worker))
+}
+
+/// [`Engine::effective_ceiling`] for a reader that holds the registries, not the engine.
+pub(crate) fn ceiling_now(
+    seals: &SealRegistry,
+    workers: &WorkerConnectionRegistry,
+    owner: &Uuid,
+) -> EarnedGrade {
+    if breached_now(seals, workers, owner) {
+        return EarnedGrade::Unknown;
+    }
+    workers
+        .fx_ceiling(owner)
+        .map_or(EarnedGrade::Confirmed, Into::into)
 }
 
 /// The grade the engine shows for a function (`engine::functions::info`).
@@ -37,7 +56,7 @@ pub(crate) fn owner_sealed_now(seals: &SealRegistry, owner: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ShownGrade {
-    /// The check could not read the function.
+    /// The check could not read the function, or its worker has a recorded breach.
     Unknown,
     /// The author of the worker says so. Nobody that the user trusts checked it.
     SelfDeclared,
@@ -63,9 +82,20 @@ impl From<EarnedGrade> for ShownGrade {
 
 /// The grade that counts for one function: the file grade under the ceiling, and
 /// `enforced` under a live seal. The same rule as the graph (`run_grade`).
-pub(crate) fn shown_grade(entry: Grade, ceiling: Option<Grade>, sealed: bool) -> ShownGrade {
-    let ceiling = ceiling.map_or(EarnedGrade::Confirmed, Into::into);
+pub(crate) fn shown_grade(entry: Grade, ceiling: EarnedGrade, sealed: bool) -> ShownGrade {
     run_grade(entry.into(), ceiling, sealed).into()
+}
+
+impl Engine {
+    /// Called after every change of live seal or breach state of the connections `owners`
+    /// in `namespace`: arm, ready, revoke, lease loss, resume, control loss, bind while live,
+    /// unbind, breach and clear. Called outside the seal registry lock.
+    ///
+    /// Reads the live seal and the effective ceiling of each owner again, then the
+    /// observers of `namespace`: a lost seal or a breach lowers the grade at once.
+    pub(crate) fn sync_fx_seal(&self, namespace: &str, owners: &[Uuid]) {
+        self.fx_sync_owners(namespace, owners);
+    }
 }
 
 #[cfg(test)]
@@ -74,28 +104,26 @@ mod tests {
 
     #[test]
     fn shown_grade_follows_the_graph_rule() {
+        use EarnedGrade::{Confirmed, SelfDeclared, Unknown};
         assert_eq!(
-            shown_grade(Grade::Confirmed, None, true),
+            shown_grade(Grade::Confirmed, Confirmed, true),
             ShownGrade::Enforced
         );
         assert_eq!(
-            shown_grade(Grade::Confirmed, Some(Grade::Confirmed), true),
-            ShownGrade::Enforced
-        );
-        assert_eq!(
-            shown_grade(Grade::Confirmed, Some(Grade::SelfDeclared), true),
+            shown_grade(Grade::Confirmed, SelfDeclared, true),
             ShownGrade::SelfDeclared
         );
         assert_eq!(
-            shown_grade(Grade::Declared, None, true),
+            shown_grade(Grade::Declared, Confirmed, true),
             ShownGrade::Declared
         );
         assert_eq!(
-            shown_grade(Grade::Confirmed, None, false),
+            shown_grade(Grade::Confirmed, Confirmed, false),
             ShownGrade::Confirmed
         );
+        // A breach: the ceiling is Unknown, sealed or not.
         assert_eq!(
-            shown_grade(Grade::Confirmed, Some(Grade::Unknown), true),
+            shown_grade(Grade::Confirmed, Unknown, true),
             ShownGrade::Unknown
         );
         assert_eq!(
@@ -105,9 +133,15 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_without_a_binding_is_not_sealed() {
+    fn a_connection_without_a_binding_is_not_sealed_nor_breached() {
         let seals = SealRegistry::default();
-        assert!(!sealed_now(&seals, Uuid::new_v4()));
-        assert!(!owner_sealed_now(&seals, "not-a-uuid"));
+        let workers = WorkerConnectionRegistry::new();
+        let owner = Uuid::new_v4();
+        assert!(!sealed_now(&seals, owner));
+        assert!(!breached_now(&seals, &workers, &owner));
+        assert_eq!(
+            ceiling_now(&seals, &workers, &owner),
+            EarnedGrade::Confirmed
+        );
     }
 }

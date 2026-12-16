@@ -50,6 +50,7 @@ impl Arming {
             && self.generation == other.generation
             && self.package == other.package_pre
             && self.bond.fx == other.bond.fx
+            && self.bond.config_name == other.bond.config_name
     }
 }
 
@@ -69,6 +70,8 @@ pub(crate) struct Binding {
     pub control: Option<Uuid>,
     /// The guest connections bound by the run token.
     pub connections: HashSet<Uuid>,
+    /// Whether the final page after the end of the run was taken.
+    pub final_taken: bool,
 }
 
 /// The answer of a transition, and the connections the caller must close.
@@ -76,8 +79,6 @@ pub(crate) struct Outcome {
     pub state: SealState,
     pub cursor: Option<u64>,
     pub close: Vec<Uuid>,
-    /// Whether the run went into or out of [`SealState::Live`].
-    pub live_changed: bool,
 }
 
 impl Outcome {
@@ -86,7 +87,6 @@ impl Outcome {
             state,
             cursor: None,
             close: Vec::new(),
-            live_changed: false,
         }
     }
 }
@@ -111,6 +111,7 @@ impl Binding {
             lease_until: now,
             control,
             connections: HashSet::new(),
+            final_taken: false,
         }
     }
 
@@ -216,6 +217,9 @@ impl Binding {
         request: &SealEventsRequest,
         now: Instant,
     ) -> Result<Outcome, ErrorBody> {
+        if request.last {
+            return self.final_page(request);
+        }
         let Some(run) = self
             .run
             .clone()
@@ -251,6 +255,44 @@ impl Binding {
             self.state = SealState::Live;
             self.lease_until = now + LEASE;
         }
+        Ok(Outcome {
+            cursor: Some(self.cursor),
+            ..Outcome::state(self.state)
+        })
+    }
+
+    /// The one page after the end of the run: the refusals flushed during the stop. It never
+    /// changes the state, and a wrong one never touches the binding.
+    fn final_page(&mut self, request: &SealEventsRequest) -> Result<Outcome, ErrorBody> {
+        if self.is_active() {
+            return Err(error(
+                FX_SEAL_INVALID,
+                "a final page comes after revoke: the run is still armed or live",
+            ));
+        }
+        let run = match &self.run {
+            Some(run) if !self.final_taken && request.page.run == *run => run,
+            _ => {
+                return Err(error(
+                    FX_SEAL_UNBOUND,
+                    "no ended run waits for this final page",
+                ));
+            }
+        };
+        if request.after != self.cursor {
+            return Err(error(
+                FX_SEAL_GAP,
+                "the final page does not start at the cursor",
+            ));
+        }
+        if request.page.validate_cursor(run, request.after).is_err() {
+            return Err(error(
+                FX_SEAL_INVALID,
+                "the final page does not account for its interval",
+            ));
+        }
+        self.final_taken = true;
+        self.cursor = request.page.next;
         Ok(Outcome {
             cursor: Some(self.cursor),
             ..Outcome::state(self.state)

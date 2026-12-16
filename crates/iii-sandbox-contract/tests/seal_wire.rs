@@ -331,13 +331,17 @@ fn seal_control_fixture_round_trips_and_redacts_in_debug() {
     );
     let ready = round_trip::<SealReadyRequest>(&f["ready"]);
     assert_eq!(ready.receipt.run.seal_id, arm.seal_id);
-    for key in ["events_clean", "events_refused"] {
+    assert_eq!(arm.config_name.as_deref(), Some("orders-orders"));
+    for key in ["events_clean", "events_refused", "events_final"] {
         let events = round_trip::<SealEventsRequest>(&f[key]);
         events
             .page
             .validate_cursor(&ready.receipt.run, events.after)
             .unwrap();
     }
+    let last = round_trip::<SealEventsRequest>(&f["events_final"]);
+    assert!(last.last);
+    assert!(!round_trip::<SealEventsRequest>(&f["events_clean"]).last);
     round_trip::<SealRevokeRequest>(&f["revoke"]);
     round_trip::<FxBreachEvent>(&f["breach_event"]);
     let lost = round_trip::<FxBreachEvent>(&f["lost_event"]);
