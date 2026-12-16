@@ -18,7 +18,7 @@ use iii_sandbox_contract::{ContentDigest, SealLimits, WorkerMount, sealed_engine
 use super::checks::{self, LIBRARY, NOT_COMPILED, Refusal};
 use super::{CompiledSeal, InterfaceSource, PathBase, Provenance, SealInput, compile, protect};
 use crate::config::{ComposeFile, Container, FxStale, WorkerSource};
-use crate::fx::start::{Compared, compare};
+use crate::fx::start::{Compared, compare_bytes};
 use crate::fx::target::INTERFACE_FILE;
 
 /// What a sealed start of container `key` is compiled from, beside the file itself.
@@ -72,7 +72,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => InterfaceSource::Absent,
         Err(_) => InterfaceSource::Unreadable,
     };
-    let provenance = provenance(container, &folder, input.package);
+    let provenance = provenance(container, &folder, input.package, &interface);
     let compose_file = crate::spawn::canonical_compose_file(&file.path);
     let compose_dir = compose_file
         .parent()
@@ -116,11 +116,12 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
 }
 
 /// How the interface relates to what the worker runs: a package by its identity, a path
-/// worker by its `fx.stale` rule and the compare.
+/// worker by its `fx.stale` rule and the compare of `interface`, the bytes the seal compiles.
 fn provenance(
     container: &Container,
     folder: &Path,
     package: &Result<ContentDigest, String>,
+    interface: &InterfaceSource<'_>,
 ) -> Provenance {
     match &container.worker {
         WorkerSource::Package { .. } => match package {
@@ -132,7 +133,14 @@ fn provenance(
                 return Provenance::PathNotCompared;
             }
             let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-            match compare(&folder, INTERFACE_FILE) {
+            let compared = match interface {
+                InterfaceSource::Absent => Compared::NotRecorded,
+                InterfaceSource::Unreadable => {
+                    Compared::Stale(format!("cannot read {INTERFACE_FILE}"))
+                }
+                InterfaceSource::Bytes(bytes) => compare_bytes(&folder, INTERFACE_FILE, bytes),
+            };
+            match compared {
                 Compared::Current | Compared::NotRecorded => Provenance::PathCurrent,
                 Compared::Stale(_) => Provenance::PathStale {
                     refuse: container.fx.stale == FxStale::Refuse,
@@ -483,6 +491,54 @@ mod tests {
                 MOUNT_SET,
                 NOT_COMPILED,
             ]
+        );
+    }
+
+    /// The freshness check reads the same bytes the seal compiles: a current file put there
+    /// after the read does not stand for the stale bytes.
+    #[test]
+    fn freshness_is_checked_on_the_compiled_bytes() {
+        let project = setup(
+            None,
+            "{worker: path://./api, fx: {sealed: true, stale: refuse}}",
+        );
+        let folder = project.file.path.parent().unwrap().join("api");
+        let container = &project.file.containers["api"];
+        let stale =
+            serde_json::to_vec(&json!({"worker": "api", "source": {"gone.py": "sha256:0"}}))
+                .unwrap();
+        // On disk: a file with no `source`, which is not compared.
+        std::fs::write(folder.join(INTERFACE_FILE), br#"{"worker": "api"}"#).unwrap();
+        let package = Err("no package".to_string());
+        assert_eq!(
+            provenance(
+                container,
+                &folder,
+                &package,
+                &InterfaceSource::Bytes(&stale)
+            ),
+            Provenance::PathStale { refuse: true }
+        );
+        assert_eq!(
+            provenance(container, &folder, &package, &InterfaceSource::Absent),
+            Provenance::PathCurrent
+        );
+        assert_eq!(
+            provenance(container, &folder, &package, &InterfaceSource::Unreadable),
+            Provenance::PathStale { refuse: true }
+        );
+        let warn = setup(
+            None,
+            "{worker: path://./api, fx: {sealed: true, stale: warn}}",
+        );
+        assert_eq!(
+            provenance(
+                &warn.file.containers["api"],
+                &folder,
+                &package,
+                &InterfaceSource::Bytes(b"[]")
+            ),
+            Provenance::PathStale { refuse: false }
         );
     }
 }
