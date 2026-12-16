@@ -25,16 +25,21 @@ pub(crate) fn denial_error(
     ErrorBody::new("FX_DENIED", message).with_details(details)
 }
 
-/// Says why an unknown function is unknown when its worker has a recorded
-/// breach (a connection its seal refused). `breached` answers for the function
-/// that the refusal names. Other refusals stay as they are.
+/// Says why a function counts as unknown when its worker has a recorded breach (a
+/// connection its seal refused): an unknown function, or a call whose chain grade is
+/// unknown. `breached` answers for that function. Other refusals stay as they are.
 pub(crate) fn explain_breach(
     mut error: ErrorBody,
     denial: &Denial,
     breached: impl FnOnce(&FunctionId) -> bool,
 ) -> ErrorBody {
-    let Reason::UnknownFunction { function_id } = &denial.reason else {
-        return error;
+    let function_id = match &denial.reason {
+        Reason::UnknownFunction { function_id } => function_id,
+        Reason::Grade {
+            found: EarnedGrade::Unknown,
+            ..
+        } => &denial.function_id,
+        _ => return error,
     };
     if !breached(function_id) {
         return error;
@@ -214,6 +219,25 @@ mod tests {
         let effect = evaluate(&scopes, &call).expect_err("write is refused");
         let plain = denial_error(&effect, call.effective_grade(), &path(), "graph-v1");
         let same = explain_breach(plain.clone(), &effect, |_| panic!("not asked"));
+        assert_eq!(same.message, plain.message);
+    }
+
+    #[test]
+    fn an_unknown_chain_grade_of_a_breached_function_is_explained() {
+        let scopes = [support_scope(json!({"write": ["orders"]}), "declared")];
+        let low = call(&["orders:Orders"], &[], "unknown");
+        let grade = evaluate(&scopes, &low).expect_err("an unknown chain is refused");
+        assert!(matches!(grade.reason, Reason::Grade { .. }));
+        let plain = denial_error(&grade, low.effective_grade(), &path(), "graph-v1");
+        let explained = explain_breach(plain.clone(), &grade, |id| id.as_str() == "orders::delete");
+        assert!(
+            explained.message.ends_with(
+                "orders::delete counts as unknown because its worker has a recorded breach."
+            ),
+            "{}",
+            explained.message
+        );
+        let same = explain_breach(plain.clone(), &grade, |_| false);
         assert_eq!(same.message, plain.message);
     }
 }

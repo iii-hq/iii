@@ -178,15 +178,15 @@ fn decide(
     };
     // A second pass reads each `fx.sealed` worker as sealed. A seal only raises
     // grades, so it can turn only a refusal into a seal requirement.
-    let checked = view
-        .evaluate_entry(&scopes)
-        .map(|()| None)
-        .or_else(|denial| match evidence.sealed_snapshot.function(target) {
+    let checked = match view.evaluate_entry(&scopes) {
+        Ok(()) => Ok(None),
+        Err(denial) => match evidence.sealed_snapshot.function(target) {
             Some(sealed) if sealed.evaluate_entry(&scopes).is_ok() => {
                 Ok(Some(evidence.sealed_workers(target)))
             }
             _ => Err(denial),
-        });
+        },
+    };
     match checked {
         Ok(seal) => {
             if let Some(reason) = bound_problem {
