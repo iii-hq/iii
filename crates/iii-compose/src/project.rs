@@ -889,6 +889,13 @@ impl Project {
             .owner
             .as_ref()
             .is_some_and(crate::state::Owner::is_alive);
+        // This process: it reopens the project in place, and its children are its own.
+        let owner_is_this = owner_alive
+            && inner
+                .state
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.pid == std::process::id());
         // (container, process, whether the file now seals it)
         let mut left_behind: Vec<(String, Supervised, bool)> = Vec::new();
         // iii fx: a sealed worker runs only behind its seal, never as a host process.
@@ -972,8 +979,25 @@ impl Project {
                 }
                 (Reconciliation::Adopt, Some(pid), Some(birth), None) => {
                     match Supervised::adopt(pid, birth) {
-                        Some(child) if !owner_alive || sealed.contains(&key) => {
+                        Some(child) if !owner_alive => {
                             left_behind.push((key.clone(), child, sealed.contains(&key)));
+                        }
+                        // iii fx: it runs without the seal the file now asks for. This process
+                        // stops its own. Another live compose's child is not this load's: the
+                        // engine refuses this load, so the child and its record stay as they are.
+                        Some(child) if sealed.contains(&key) => {
+                            if owner_is_this {
+                                left_behind.push((key.clone(), child, true));
+                            } else {
+                                daemon_line(
+                                    &self.project_namespace,
+                                    &format!(
+                                        "{key} (pid {pid}) runs without a seal under another \
+                                         compose; left to it"
+                                    ),
+                                    Tone::Warn,
+                                );
+                            }
                         }
                         Some(child) => {
                             daemon_line(
@@ -2500,6 +2524,65 @@ mod sealed_tests {
         tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .expect("the unsealed child still runs");
+    }
+
+    /// iii fx: a load of a project whose recorded owner is another live compose leaves that
+    /// owner's child alone, even when the file now seals it: it is not this load's to stop, and
+    /// the engine refuses this load.
+    #[tokio::test]
+    async fn a_load_that_does_not_own_the_project_never_stops_a_child_the_file_seals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "stop_timeout: 100ms\ncontainers:\n  worker:\n    worker: path://.\n    \
+             fx: {sealed: true}\n    scripts: { run: sleep 60 }\n",
+        )
+        .unwrap();
+        let namespace = format!("sealed-owner-{}", uuid::Uuid::new_v4());
+        let file = ComposeFile::load(&path).unwrap();
+        let store = StateStore::for_project(&namespace, &file.path).unwrap();
+        // The incumbent compose, and the unsealed child it runs.
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("60");
+        let owner = crate::process::spawn_supervised(command).unwrap();
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("60");
+        let child = crate::process::spawn_supervised(command).unwrap();
+        let mut state = DaemonState::new(&file.path, "default");
+        state.owner = Some(crate::state::Owner {
+            pid: owner.pid,
+            birth: crate::process::birth_identity(owner.pid),
+        });
+        state.containers.insert(
+            "worker".into(),
+            crate::state::ChildRecord::from_supervised(&child, ChildStatus::Ready),
+        );
+        store.save(&state).unwrap();
+
+        let project = Project::open(
+            &namespace,
+            "default".into(),
+            file,
+            Arc::new(EngineClient::connect(
+                "ws://127.0.0.1:1/ws",
+                "compose",
+                "sealed-owner-test",
+            )),
+            "ws://127.0.0.1:1/ws".into(),
+        )
+        .await
+        .unwrap();
+        project.abandon().await;
+
+        assert!(
+            matches!(child.poll(), crate::process::Outcome::Running),
+            "this load stopped the incumbent's child"
+        );
+        let saved = store.load().unwrap().unwrap();
+        assert_eq!(saved.containers["worker"].status, ChildStatus::Ready);
+        child.stop(Duration::from_millis(100)).await;
+        owner.stop(Duration::from_millis(100)).await;
     }
 
     /// A project of one sealed worker `api` with `extra` in its entry, on a fake engine that
