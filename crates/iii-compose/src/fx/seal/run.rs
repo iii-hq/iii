@@ -12,7 +12,7 @@
 //! ```text
 //!  start: arm ─► start-sealed ─► receipt check ─► package post == pre ─► ready (Live)
 //!  every tick: seal-events ─► engine events ─► worker::status
-//!  stop:  catch-up page ─► revoke ─► worker::stop ─► final page
+//!  stop:  catch-up page ─► revoke ─► worker::stop ─► final page ("final": true)
 //!  lost:  revoke{lost} ─► worker::stop
 //! ```
 
@@ -215,6 +215,8 @@ pub struct SealedStart {
     pub package: ContentDigest,
     /// The operator's fx, the value `III_FX` would hold.
     pub fx: Option<Value>,
+    /// The guest's `III_CONFIG_NAME`: the one entry it may read with `configuration::get`.
+    pub config_name: Option<String>,
 }
 
 /// 32 random bytes as lowercase hex: the run token of a sealed start.
@@ -281,6 +283,7 @@ impl SealedRun {
             package: start.package.clone(),
             token_hash: TokenHash::of(&start.token),
             fx: start.fx.clone(),
+            config_name: start.config_name.clone(),
         };
         let revoke = SealRevokeRequest {
             control_token: start.control.clone(),
@@ -456,11 +459,12 @@ impl Inner {
         }
     }
 
-    /// Reads the page after `live.cursor` and relays it. `Err` is terminal for the run: a page
-    /// that does not hold, or an engine answer that ends the binding.
-    async fn relay(&self, live: &mut Live) -> Result<(), Refusal> {
+    /// Reads the page after `live.cursor` and relays it. `last` is the one final page after the
+    /// revoke (X3): it records breaches only. `Err` is terminal for the run: a page that does not
+    /// hold, or an engine answer that ends the binding.
+    async fn relay(&self, live: &mut Live, last: bool) -> Result<(), Refusal> {
         let transport = self.transport.as_ref();
-        if self.reestablish.load(Ordering::SeqCst) {
+        if !last && self.reestablish.load(Ordering::SeqCst) {
             for result in [
                 engine_call(transport, SEAL_ARM, &self.arm).await,
                 engine_call(transport, SEAL_READY, &self.ready).await,
@@ -509,6 +513,7 @@ impl Inner {
                 worker: self.worker.clone(),
                 after,
                 page,
+                last,
             },
         )
         .await;
@@ -563,7 +568,7 @@ impl Inner {
         let lost = reason == SealRevokeReason::Lost;
         if !lost {
             // The catch-up page: what the guest did up to now reaches the engine first.
-            let _ = self.relay(&mut live).await;
+            let _ = self.relay(&mut live, false).await;
         }
         let _ = engine_call(transport, SEAL_REVOKE, &self.revoke(reason)).await;
         let stopped = adapter_call::<WorkerStatus>(
@@ -582,7 +587,7 @@ impl Inner {
             Ok(status) if matches!(status.state, State::Stopped | State::Exited) => {
                 // The final page, after the confirmed reap.
                 if !lost {
-                    let _ = self.relay(&mut live).await;
+                    let _ = self.relay(&mut live, true).await;
                 }
                 crate::sandbox::vm_exit(status.exit_code, status.signal)
             }
@@ -602,20 +607,21 @@ impl Inner {
         let _ = self.exit.send(Some(status));
     }
 
-    /// The guest ended on its own: final page, revoke, its status.
+    /// The guest ended on its own: catch-up page, revoke, final page, its status.
     async fn exited(&self, status: WorkerStatus) {
         let mut live = self.live.lock().await;
         if live.ended {
             return;
         }
         live.ended = true;
-        let _ = self.relay(&mut live).await;
+        let _ = self.relay(&mut live, false).await;
         let _ = engine_call(
             self.transport.as_ref(),
             SEAL_REVOKE,
             &self.revoke(SealRevokeReason::Stop),
         )
         .await;
+        let _ = self.relay(&mut live, true).await;
         let _ = self.exit.send(Some(crate::sandbox::vm_exit(
             status.exit_code,
             status.signal,
@@ -631,7 +637,7 @@ async fn supervise(inner: Arc<Inner>) {
             if live.ended {
                 return;
             }
-            match inner.relay(&mut live).await {
+            match inner.relay(&mut live, false).await {
                 Err(refusal) => Err(refusal),
                 Ok(()) => inner.status().await,
             }

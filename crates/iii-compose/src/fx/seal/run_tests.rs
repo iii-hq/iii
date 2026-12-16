@@ -179,6 +179,7 @@ fn sealed_start() -> SealedStart {
         seal,
         package: ContentDigest::try_from(PACKAGE.to_string()).unwrap(),
         fx: Some(json!({"ceiling": "confirmed"})),
+        config_name: Some("shop.api".into()),
     }
 }
 
@@ -246,6 +247,7 @@ async fn order_is_arm_then_start_sealed_then_ready() {
     );
     assert_eq!(arm["package"], json!(PACKAGE));
     assert_eq!(arm["fx"], json!({"ceiling": "confirmed"}));
+    assert_eq!(arm["config_name"], json!("shop.api"));
     assert!(!arm.to_string().contains(&"ab".repeat(32)));
     assert_eq!(start["env"]["III_TOKEN"], json!("ab".repeat(32)));
     assert_eq!(start["engine_url"], json!("ws://127.0.0.1:50001"));
@@ -410,6 +412,13 @@ async fn stop_is_revoke_then_stop_then_final_page() {
     );
     assert_eq!(revoke_reasons(&fake), [json!("reconfigure")]);
     assert_eq!(fake.payloads(WORKER_STOP)[0]["grace_ms"], json!(3000));
+    // The catch-up page is a normal one; the page after the reap is the one final page.
+    let pages = fake.payloads(SEAL_EVENTS);
+    let finals: Vec<_> = pages
+        .iter()
+        .map(|page| page.get("final").cloned())
+        .collect();
+    assert_eq!(finals[finals.len() - 2..], [None, Some(json!(true))]);
     assert!(matches!(run.poll(), Outcome::Exited(_)));
     assert!(!run.stop_unconfirmed());
     // Idempotent.
@@ -446,10 +455,20 @@ async fn the_guest_exit_relays_the_final_page_and_revokes_stop() {
     assert_eq!(status.code(), Some(3));
     assert_eq!(revoke_reasons(&fake), [json!("stop")]);
     assert_eq!(fake.count(WORKER_STOP), 0);
+    // Catch-up page, revoke, then the one final page.
     let names = fake.names();
-    let last_page = names.iter().rposition(|name| name == SEAL_EVENTS).unwrap();
     let revoke = names.iter().position(|name| name == SEAL_REVOKE).unwrap();
-    assert!(last_page < revoke, "{names:?}");
+    assert_eq!(names[revoke - 1], SEAL_EVENTS, "{names:?}");
+    assert_eq!(names[revoke + 2], SEAL_EVENTS, "{names:?}");
+    let pages = fake.payloads(SEAL_EVENTS);
+    assert_eq!(pages.last().unwrap()["final"], json!(true));
+    assert_eq!(
+        pages
+            .iter()
+            .filter(|page| page.get("final").is_some())
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -468,4 +487,33 @@ async fn engine_reconnect_re_establishes_with_the_same_arm_and_receipt() {
     assert_eq!(readies[0], readies[1]);
     assert!(matches!(run.poll(), Outcome::Running));
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn the_final_page_reaches_the_engine_before_the_next_arm() {
+    let fake = Fake::new();
+    let first = started(&fake).await;
+    first
+        .stop(SealRevokeReason::Reconfigure, Duration::ZERO)
+        .await;
+    let second = started(&fake).await;
+    let calls = lock(&fake.calls).clone();
+    let final_page = calls
+        .iter()
+        .position(|(name, payload)| {
+            name == SEAL_EVENTS && payload.get("final") == Some(&json!(true))
+        })
+        .expect("a final page");
+    let second_arm = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| name == SEAL_ARM)
+        .nth(1)
+        .map(|(index, _)| index)
+        .unwrap();
+    assert!(final_page < second_arm, "{:?}", fake.names());
+    // Every start arms a new seal id.
+    let arms = fake.payloads(SEAL_ARM);
+    assert_ne!(arms[0]["seal_id"], arms[1]["seal_id"]);
+    second.stop(SealRevokeReason::Stop, Duration::ZERO).await;
 }
