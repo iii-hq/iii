@@ -45,25 +45,47 @@ export function readConsent(): Consent | null {
   }
 }
 
+// Page-local only: never persist actions while consent is undecided.
+const pending: Array<[string, AnalyticsParams | undefined]> = []
+
 export function writeConsent(value: Consent) {
   try {
     localStorage.setItem(CONSENT_KEY, value)
   } catch {
-    // storage unavailable: consent applies for this page view only
+    pending.length = 0
+    return
   }
   if (value === 'accepted') {
     window.iiiLoadGTM?.()
     window.iiiLoadCommonRoomSignals?.()
     window.iiiLoadPostHog?.()
+    flushPending()
+  } else {
+    pending.length = 0
   }
 }
 
+function flushPending() {
+  for (const args of pending.splice(0)) window.iiiTrack?.(...args)
+}
+
 /**
- * Push a named event to GTM/GA4 and PostHog. Safe no-op without consent.
+ * Buffer shared action fields only; never retain PostHog-only details like email before consent.
  * Optional `posthogOnlyParams` are attached solely to `posthog.capture` and never sent to `dataLayer` or GA4.
  */
 export function track(event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) {
   if (typeof window === 'undefined') return
+  const consent = readConsent()
+  if (consent === null) {
+    if (pending.length >= 100) pending.shift()
+    pending.push([event, params ? { ...params } : undefined])
+    return
+  }
+  if (consent === 'rejected') {
+    pending.length = 0
+    return
+  }
+  if (pending.length) flushPending()
   window.iiiTrack?.(event, params, posthogOnlyParams)
 }
 

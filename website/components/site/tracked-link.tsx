@@ -14,7 +14,7 @@ type TrackedLinkProps = ComponentProps<'a'> & {
   params: Params
 }
 
-/** A link that pushes an analytics event on click (a no-op without cookie consent). Lets server components keep links. */
+/** A link that pushes an analytics event on click (sent only after acceptance). Lets server components keep links. */
 export function TrackedLink({ href, event = 'cta_click', params, onClick, children, ...props }: TrackedLinkProps) {
   return (
     <a
