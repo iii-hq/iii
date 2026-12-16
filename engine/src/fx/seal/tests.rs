@@ -462,7 +462,7 @@ async fn a_read_after_the_lease_never_hides_the_transition_from_the_watcher() {
 #[tokio::test]
 async fn the_connection_that_relays_a_page_is_the_control_from_then_on() {
     let engine = engine();
-    let mut seal = testing::arm(&engine, "orders", "orders", None);
+    let seal = testing::arm(&engine, "orders", "orders", None);
     let (worker, _rx) = testing::connect(&engine, &seal).await;
     testing::ready(&engine, &seal, SealBoundary::Vm);
     testing::suspend(&engine, &seal);

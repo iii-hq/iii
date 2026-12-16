@@ -1463,8 +1463,9 @@ The SDK announcement shown above uses `void` and does not expect an invocation r
 
 The engine keeps the ceiling with the connection. The grade that counts for a function is the lower
 of two grades: the `effects.grade` that the function registered, and the ceiling of the worker that
-hosts it. With no ceiling, the `effects.grade` counts. The engine computes the grade when a call
-reads it, so the order of `RegisterFunction` and `engine::workers::register` does not change it.
+hosts it. With no ceiling, the `effects.grade` counts. A `null` `list`, or an item that the check
+cannot read, makes the grade `unknown`. The engine computes the grade when a call reads it, so the
+order of `RegisterFunction` and `engine::workers::register` does not change it.
 
 A function whose grade that counts is `confirmed` counts as `enforced` while the connection that
 registered it has a live seal (`fx.sealed: true`) and its worker has no recorded breach. Only the
@@ -1474,11 +1475,11 @@ namespace again. While a worker has a recorded breach, its ceiling is `unknown`:
 registers counts as `unknown`, sealed or not. The kind of sealed boundary does not change any grade
 or decision.
 
-| Surface                      | Field       | Meaning                                                                                                                                                                                    |
-| ---------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `engine::functions::info`    | `grade`     | The grade that counts: `unknown` to `confirmed`, or `enforced` under a live seal. Absent when the function has no `effects`. `effects` stays as the worker sent it.                        |
-| `engine::workers::info`      | `worker.fx` | The `fx` that the worker sent. Absent when it sent none.                                                                                                                                   |
-| `iii call <function> --help` | `Effects`   | The grade that counts. When it is lower than `effects.grade`: both, as `self-declared (file: confirmed, ceiling: self-declared)`. Under a live seal: `enforced (file: confirmed, sealed)`. |
+| Surface                      | Field       | Meaning                                                                                                                                                                                                                                                                                                |
+| ---------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `engine::functions::info`    | `grade`     | The grade that counts, the same grade the tier checks use: `unknown` to `confirmed`, or `enforced` under a live seal. Absent when the function has no `effects`. `effects` stays as the worker sent it.                                                                                                |
+| `engine::workers::info`      | `worker.fx` | The `fx` that the worker sent. Absent when it sent none.                                                                                                                                                                                                                                               |
+| `iii call <function> --help` | `Effects`   | The grade that counts. When it is lower than `effects.grade`: both, as `self-declared (file: confirmed, ceiling: self-declared)`; for `unknown`: `unknown (file: confirmed; a ceiling, a recorded breach, or an item the check cannot read)`. Under a live seal: `enforced (file: confirmed, sealed)`. |
 
 The engine validates the registration but does not independently verify that a worker's declarations
 are true. A worker tier is a guard on routed iii calls, not an OS sandbox or a seal.
@@ -1663,7 +1664,9 @@ used to evaluate the effects.
 An offline decision is `allowed`, `requires-seal`, `denied` (with structured `FX_DENIED` details and
 no live `graph_version`), or `unknown` (with a reason). `requires-seal` lists in `workers` the
 containers with `fx.sealed: true` whose seal the call needs: the call is allowed only while each of
-them runs under a live seal. The inspector reads files and never reports `enforced` as earned. Missing, ambiguous, malformed, or stale evidence
+them runs under a live seal. The inspector reads files and never reports `enforced` as earned. It
+does not read the breach table: for a breached worker it can still report `allowed` or
+`requires-seal`, while the engine counts that worker's functions as `unknown`. Missing, ambiguous, malformed, or stale evidence
 does not become an allow. A recorded `unknown` grade is evaluated normally if evidence is present.
 The inspector applies recorded source and immediate target bounds. Where a decision needs the
 actual payload, a private or unresolved bound, or a deeper hop's exact context, it reports
