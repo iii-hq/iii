@@ -42,6 +42,8 @@ pub struct StartInput<'a> {
     pub library: &'a [WorkerMount],
     /// The grants one sealed run of the adapter takes.
     pub limits: SealLimits,
+    /// Compose's own state, which no grant reaches.
+    pub own_state: &'a protect::OwnState,
 }
 
 /// The checked seal of the start, or why there is none.
@@ -84,7 +86,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         .and_then(|value| serde_json::to_value(value).ok())
         .unwrap_or(serde_json::Value::Null);
     let engine = sealed_engine_destination(input.sealed_port);
-    let protected = protect::protected_paths(file);
+    let protected = protect::protected_paths(file, input.own_state);
     let protected_text: Vec<String> = protected
         .iter()
         .map(|path| path.to_string_lossy().into_owned())
@@ -219,6 +221,7 @@ mod tests {
             listener_ports: &[49_134],
             library,
             limits,
+            own_state: &protect::OwnState::default(),
         })
     }
 
@@ -336,6 +339,54 @@ mod tests {
         let refused = seal(&project, &[], &[]).unwrap_err();
         assert_eq!(refused.code, NOT_COMPILED);
         assert!(refused.reason.contains("MISSING"), "{refused:?}");
+    }
+
+    /// A folder of Compose's own state, such as a state root that `III_COMPOSE_STATE_DIR`
+    /// moves, is never granted.
+    #[test]
+    fn a_grant_of_compose_state_is_refused() {
+        let interface = effects(
+            json!([{"kind": "read", "name": "api:notes", "place": {"folder": "/check/n", "env": "NOTES"}}]),
+        );
+        let project = setup(
+            Some(interface),
+            "{worker: path://./api, fx: {sealed: true, stale: ignore}}",
+        );
+        let dir = project.file.path.parent().unwrap();
+        let env = BTreeMap::from([("NOTES".to_string(), "data/notes".to_string())]);
+        let seal = |own_state: &protect::OwnState| {
+            seal_for_start(&StartInput {
+                file: &project.file,
+                key: "api",
+                container: &project.file.containers["api"],
+                user_env: &env,
+                home: None,
+                config: &serde_json::Value::Null,
+                package: &Err("no package".into()),
+                sealed_port: NonZeroU16::new(50_001).unwrap(),
+                listener_ports: &[49_134],
+                library: &[],
+                limits: SealLimits::FIRST_RELEASE,
+                own_state,
+            })
+        };
+        seal(&protect::OwnState::default()).unwrap();
+        for own in [
+            protect::OwnState {
+                root: Some(dir.join("data")),
+                ..Default::default()
+            },
+            protect::OwnState {
+                home: Some(dir.join("data/notes")),
+                ..Default::default()
+            },
+        ] {
+            let refused = seal(&own).unwrap_err();
+            assert!(
+                [NOT_COMPILED, crate::fx::seal::checks::PROTECTED].contains(&refused.code),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]

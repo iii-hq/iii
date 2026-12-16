@@ -1864,6 +1864,7 @@ async fn start_sealed_inner(
         listener_ports: &listener_ports,
         library: &library,
         limits,
+        own_state: &crate::fx::seal::protect::OwnState::of(ctx.file, ctx.state_dir),
     })
     .map_err(refused)?;
     let package = package.map_err(|reason| {

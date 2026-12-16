@@ -5,11 +5,12 @@
 // See LICENSE and PATENTS files for details.
 
 //! The protected project objects of a sealed start, by identity (R7 task 6). The compiler
-//! refuses a grant at, under or above a protected path by its text; this checks the objects
-//! that the adapter will mount. A grant is refused when a link is on its path, when it is a
-//! file with another hard link, or when it is, holds or is under a protected object. The
-//! adapter pins each grant with the same refusals (no symlink, one link, one file system), so
-//! the window left is a host process that moves an object between this check and the pin.
+//! refuses a grant at, under or above a protected path by its text; this checks the objects on
+//! the path of each grant. A grant is refused when a symbolic link is on its path, when it is a
+//! file with another hard link, or when it is, holds or is under a protected object, by the
+//! identity of the objects on its path. The content of a granted folder is not read: a hard link
+//! in it to a protected file is not found (hard links in a folder are allowed). The window left
+//! is a host process that moves an object between this check and the adapter's pin.
 
 use std::path::{Path, PathBuf};
 
@@ -18,9 +19,46 @@ use iii_sandbox_contract::SealMount;
 use super::checks::{PROTECTED, Refusal};
 use crate::config::ComposeFile;
 
-/// The project paths no grant may be, hold or be under: the compose file, its lock, every
-/// `env_file`, and `.iii` of the compose folder.
-pub fn protected_paths(file: &ComposeFile) -> Vec<PathBuf> {
+/// Compose's own state, also where `III_COMPOSE_STATE_DIR` moves it out of the compose folder.
+#[derive(Debug, Default)]
+pub struct OwnState {
+    /// The project state directory: every daemon namespace of the project.
+    pub project_dir: Option<PathBuf>,
+    /// This daemon's state: `state.json`, the engine config and log, the breach table.
+    pub state_dir: Option<PathBuf>,
+    /// The state root: the state of every project and the package cache.
+    pub root: Option<PathBuf>,
+    /// The operator's home: its `.iii` holds `credentials.toml` and the default state root.
+    pub home: Option<PathBuf>,
+}
+
+impl OwnState {
+    /// The state of the daemon of `file` whose state directory is `state_dir`.
+    pub fn of(file: &ComposeFile, state_dir: &Path) -> Self {
+        Self {
+            project_dir: Some(crate::state::StateStore::project_dir(&file.path)),
+            state_dir: Some(state_dir.to_path_buf()),
+            root: crate::state::StateStore::root().ok(),
+            home: dirs::home_dir(),
+        }
+    }
+
+    fn paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        [
+            self.project_dir.clone(),
+            self.state_dir.clone(),
+            self.root.clone(),
+            self.home.as_ref().map(|home| home.join(".iii")),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|path| std::path::absolute(&path).unwrap_or(path))
+    }
+}
+
+/// The paths no grant may be, hold or be under: the compose file, its lock, every `env_file`,
+/// `.iii` of the compose folder, and Compose's own state.
+pub fn protected_paths(file: &ComposeFile, own: &OwnState) -> Vec<PathBuf> {
     let compose_dir = file.path.parent().unwrap_or(Path::new("/"));
     let mut paths = vec![
         file.path.clone(),
@@ -30,6 +68,7 @@ pub fn protected_paths(file: &ComposeFile) -> Vec<PathBuf> {
     for container in file.containers.values() {
         paths.extend(container.env_file.iter().cloned());
     }
+    paths.extend(own.paths());
     paths.sort();
     paths.dedup();
     paths
@@ -45,7 +84,7 @@ fn refused(what: &str) -> Refusal {
         PROTECTED,
         format!(
             "a file or folder grant of the seal {what}; the compose file, its lock, the env \
-             files and .iii are never granted"
+             files, .iii, Compose's state and ~/.iii are never granted"
         ),
     )
 }
@@ -198,6 +237,73 @@ mod tests {
         }
     }
 
+    /// Compose's own state outside the compose folder: `~/.iii` and a state root that
+    /// `III_COMPOSE_STATE_DIR` moves. A folder grant can be writable now, so `~` or the state
+    /// root is never granted.
+    #[test]
+    fn a_grant_of_home_or_of_the_state_root_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".iii/compose/packages")).unwrap();
+        std::fs::write(home.join(".iii/credentials.toml"), "token = 'x'").unwrap();
+        std::fs::create_dir_all(home.join("notes")).unwrap();
+        let state_root = root.join("state");
+        let project_state = state_root.join("app-1234/blue");
+        std::fs::create_dir_all(&project_state).unwrap();
+        std::fs::write(project_state.join("fx-breaches.v1.json"), "{}").unwrap();
+        let file = ComposeFile::parse(
+            "containers:\n  api: {worker: path://./api}\n",
+            root.join("app/worker-compose.yaml"),
+        )
+        .unwrap();
+        let own = OwnState {
+            project_dir: Some(state_root.join("app-1234")),
+            state_dir: Some(project_state.clone()),
+            root: Some(state_root.clone()),
+            home: Some(home.clone()),
+        };
+        let protected = protected_paths(&file, &own);
+        for path in [
+            state_root.join("app-1234"),
+            project_state.clone(),
+            state_root.clone(),
+            home.join(".iii"),
+        ] {
+            assert!(
+                protected.contains(&path),
+                "{}: {protected:?}",
+                path.display()
+            );
+        }
+
+        let mut writable = grant(&home, SealMountKind::Directory);
+        writable.read_only = false;
+        check_grants(
+            &[grant(&home.join("notes"), SealMountKind::Directory)],
+            &protected,
+        )
+        .unwrap();
+        for mount in [
+            writable,
+            grant(&state_root, SealMountKind::Directory),
+            grant(&project_state, SealMountKind::Directory),
+            grant(
+                &project_state.join("fx-breaches.v1.json"),
+                SealMountKind::File,
+            ),
+            grant(&home.join(".iii/credentials.toml"), SealMountKind::File),
+            grant(
+                &home.join(".iii/compose/packages"),
+                SealMountKind::Directory,
+            ),
+        ] {
+            let error = check_grants(std::slice::from_ref(&mount), &protected).unwrap_err();
+            assert_eq!(error.code, PROTECTED, "{}", mount.host_path);
+            assert!(!error.reason.contains(root.to_str().unwrap()));
+        }
+    }
+
     #[test]
     fn protected_paths_are_the_file_the_lock_the_env_files_and_dot_iii() {
         let file = ComposeFile::parse(
@@ -205,7 +311,7 @@ mod tests {
             "/srv/app/worker-compose.yaml",
         )
         .unwrap();
-        let paths = protected_paths(&file);
+        let paths = protected_paths(&file, &OwnState::default());
         for expected in [
             "/srv/app/worker-compose.yaml",
             "/srv/app/.iii",
