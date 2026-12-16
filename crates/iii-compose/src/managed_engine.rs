@@ -41,6 +41,8 @@ const DEFAULT_WORKER_MANAGER_PORT: u16 = 49134;
 pub struct ManagedEngine {
     process: Supervised,
     logs: LogCapture,
+    /// Set once the engine's stderr says its sealed listener step ended without a port race.
+    sealed_line: tokio::sync::watch::Receiver<bool>,
     config_path: PathBuf,
     log_path: PathBuf,
     remove_config_on_stop: bool,
@@ -74,14 +76,23 @@ impl SealControl {
         listener_ports: std::result::Result<Vec<u16>, String>,
         reserved: &[u16],
     ) -> Result<Self> {
+        Self::mint_with(state_dir, listener_ports, reserved, || {
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        })
+    }
+
+    /// [`Self::mint`] with `bind` as the port probe.
+    fn mint_with(
+        state_dir: &Path,
+        listener_ports: std::result::Result<Vec<u16>, String>,
+        reserved: &[u16],
+        bind: impl FnMut() -> std::io::Result<std::net::TcpListener>,
+    ) -> Result<Self> {
         let failed = |message: String| ComposeError::EngineSpawnFailed { message };
         let mut bytes = [0_u8; 32];
         getrandom::getrandom(&mut bytes)
             .map_err(|err| failed(format!("could not make the engine control secret: {err}")))?;
-        let probe = pick_sealed_port(reserved, || {
-            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        })
-        .map_err(|err| {
+        let probe = pick_sealed_port(reserved, bind).map_err(|err| {
             failed(format!(
                 "could not pick a port for the sealed listener: {err}"
             ))
@@ -188,17 +199,80 @@ impl ManagedEngine {
         let log_path = engine_log_path(namespace_dir);
         // The sealed listener never takes a port another listener of the engine binds.
         let reserved: Vec<u16> = listener_ports_of(spec).into_iter().flatten().collect();
-        let seal_control = SealControl::mint(namespace_dir, worker_manager_ports(spec), &reserved)?;
-        let mut engine = Self::spawn_with_materialized_config(
+        let mut engine = Self::spawn_sealing(
             &executable,
             &config_path,
             &log_path,
             daemon_namespace,
-            Some(seal_control),
+            |taken| {
+                let reserved = [reserved.as_slice(), taken].concat();
+                SealControl::mint(namespace_dir, worker_manager_ports(spec), &reserved)
+            },
         )
         .await?;
         engine._namespace_lock = Some(namespace_lock);
         Ok(engine)
+    }
+
+    /// Spawns the engine with a seal control from `mint`, and spawns it again with a new one
+    /// when another process took the sealed port before the engine bound it, at most
+    /// [`SEALED_PORT_RETRIES`] times. `mint` gets the ports taken so far.
+    async fn spawn_sealing(
+        executable: &Path,
+        config_path: &Path,
+        log_path: &Path,
+        namespace: &str,
+        mut mint: impl FnMut(&[u16]) -> Result<SealControl>,
+    ) -> Result<Self> {
+        let mut taken = Vec::new();
+        loop {
+            let seal_control = mint(&taken)?;
+            let port = seal_control.sealed_listener.port();
+            let engine = Self::spawn_with_materialized_config(
+                executable,
+                config_path,
+                log_path,
+                namespace,
+                Some(seal_control),
+            )
+            .await?;
+            if !engine.sealed_port_taken().await {
+                return Ok(engine);
+            }
+            // One writer at a time on the log.
+            engine.finish_logging().await;
+            taken.push(port);
+            if taken.len() > SEALED_PORT_RETRIES {
+                let _ = std::fs::remove_file(config_path);
+                return Err(ComposeError::EngineSpawnFailed {
+                    message: format!(
+                        "another process took the sealed listener port of the engine before \
+                         it bound it, {} times (ports {taken:?}); start the project again",
+                        taken.len()
+                    ),
+                });
+            }
+        }
+    }
+
+    /// Whether the engine ended because another process took its sealed port. Waits for the
+    /// end of its sealed listener step: its stderr line, its exit, or [`SEALED_LISTENER_WITHIN`];
+    /// past that, the readiness wait of `up` goes on.
+    async fn sealed_port_taken(&self) -> bool {
+        let mut line = self.sealed_line.clone();
+        let told = async {
+            // A closed stderr without the line: the exit says what happened.
+            if line.wait_for(|told| *told).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            status = self.process.wait() => {
+                status.code() == Some(crate::fx::seal::ENGINE_EXIT_SEALED_PORT_IN_USE)
+            }
+            () = told => false,
+            () = tokio::time::sleep(SEALED_LISTENER_WITHIN) => false,
+        }
     }
 
     /// An engine that no compose project owns (`fx::check`'s): its config and
@@ -338,7 +412,7 @@ impl ManagedEngine {
             spawn_managed_engine(command).map_err(|err| ComposeError::EngineSpawnFailed {
                 message: format!("could not start {}: {err}", executable.display()),
             })?;
-        let logs = capture_output(output, log);
+        let (logs, sealed_line) = capture_output(output, log);
         if let Some(line) = bootstrap {
             use tokio::io::AsyncWriteExt;
             let written = async {
@@ -356,6 +430,7 @@ impl ManagedEngine {
         Ok(Self {
             process,
             logs,
+            sealed_line,
             config_path: config_path.to_path_buf(),
             log_path: log_path.to_path_buf(),
             remove_config_on_stop: false,
@@ -757,6 +832,10 @@ fn listener_ports_of(spec: &EngineSpec) -> Vec<std::result::Result<u16, String>>
 
 /// Most probes for the sealed listener's port.
 const SEALED_PORT_PROBES: usize = 16;
+/// How many more times Compose starts the engine when another process took its sealed port.
+const SEALED_PORT_RETRIES: usize = 2;
+/// How long the start waits for the engine's sealed listener step.
+const SEALED_LISTENER_WITHIN: Duration = Duration::from_secs(30);
 
 /// A free loopback address from `bind` that is no port of `reserved`. A probe that gives a
 /// reserved port stays bound until the end, so the next one gets another port.
@@ -901,7 +980,12 @@ impl LogCapture {
 /// One writer owns both child streams, so rotation cannot race stderr against
 /// stdout. Readers keep draining even if disk writes fail, avoiding a full pipe
 /// that would otherwise stall the engine itself.
-fn capture_output(output: ChildOutput, log: RotatingLog) -> LogCapture {
+/// Copies the engine's output to `log`. The receiver turns true when the engine's stderr says
+/// its sealed listener step ended without a port race.
+fn capture_output(
+    output: ChildOutput,
+    log: RotatingLog,
+) -> (LogCapture, tokio::sync::watch::Receiver<bool>) {
     let (chunks_tx, mut chunks_rx) = tokio::sync::mpsc::channel::<(usize, Vec<u8>)>(64);
     for (stream_id, stream) in [
         output
@@ -934,10 +1018,15 @@ fn capture_output(output: ChildOutput, log: RotatingLog) -> LogCapture {
     drop(chunks_tx);
 
     let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+    let (sealed_tx, sealed_rx) = tokio::sync::watch::channel(false);
     tokio::task::spawn_blocking(move || {
         let mut log = Some(log);
         let mut sanitizers = [TerminalSanitizer::default(), TerminalSanitizer::default()];
+        let mut sealed_line = LineStart::new(crate::fx::seal::ENGINE_SEALED_LISTENER_LINE);
         while let Some((stream_id, chunk)) = chunks_rx.blocking_recv() {
+            if stream_id == 1 && sealed_line.feed(&chunk) {
+                sealed_tx.send_replace(true);
+            }
             let chunk = sanitizers[stream_id].sanitize(&chunk);
             if let Some(sink) = log.as_mut()
                 && !chunk.is_empty()
@@ -952,7 +1041,41 @@ fn capture_output(output: ChildOutput, log: RotatingLog) -> LogCapture {
         let _ = done_tx.send(true);
     });
 
-    LogCapture(done_rx)
+    (LogCapture(done_rx), sealed_rx)
+}
+
+/// Finds a line that starts with `prefix`, across reads.
+struct LineStart {
+    prefix: &'static [u8],
+    line: Vec<u8>,
+    /// The current line already differs from `prefix`.
+    other: bool,
+}
+
+impl LineStart {
+    fn new(prefix: &'static str) -> Self {
+        Self {
+            prefix: prefix.as_bytes(),
+            line: Vec::new(),
+            other: false,
+        }
+    }
+
+    /// Whether `chunk` ends a line that starts with the prefix.
+    fn feed(&mut self, chunk: &[u8]) -> bool {
+        let mut found = false;
+        for &byte in chunk {
+            if byte == b'\n' {
+                found |= !self.other && self.line.len() == self.prefix.len();
+                self.line.clear();
+                self.other = false;
+            } else if !self.other && self.line.len() < self.prefix.len() {
+                self.other = self.prefix[self.line.len()] != byte;
+                self.line.push(byte);
+            }
+        }
+        found
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2083,6 +2206,129 @@ port: 60123
         let _status = engine.stop(Duration::from_secs(2)).await;
 
         assert!(!crate::process::is_running(pid));
+    }
+
+    /// A fake engine that writes each bootstrap line to `runs`, exits with `taken_exit` on its
+    /// first `taken` runs, then says its sealed listener accepts and waits to be stopped.
+    #[cfg(unix)]
+    fn racing_engine(dir: &Path, taken: usize, taken_exit: i32) -> PathBuf {
+        let script = dir.join("fake-iii");
+        let runs = dir.join("runs");
+        write_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\nread -r line\nprintf '%s\\n' \"$line\" >> '{runs}'\n\
+                 if [ $(wc -l < '{runs}') -le {taken} ]; then exit {taken_exit}; fi\n\
+                 printf '{line} accepting\\n' >&2\n\
+                 trap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n",
+                runs = runs.display(),
+                line = crate::fx::seal::ENGINE_SEALED_LISTENER_LINE,
+            ),
+        );
+        script
+    }
+
+    /// The sealed ports of the bootstrap lines a fake engine got.
+    #[cfg(unix)]
+    fn sealed_ports(dir: &Path) -> Vec<u16> {
+        std::fs::read_to_string(dir.join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let bootstrap: iii_sandbox_contract::EngineBootstrap =
+                    serde_json::from_str(line).unwrap();
+                bootstrap.fx.sealed_listener.port()
+            })
+            .collect()
+    }
+
+    /// Holds each probed port with a real bound socket, as another process that takes it does.
+    #[cfg(unix)]
+    async fn spawn_racing(
+        dir: &Path,
+        script: &Path,
+        held: &std::sync::Mutex<Vec<std::net::TcpListener>>,
+    ) -> Result<ManagedEngine> {
+        let config = dir.join("config.yaml");
+        std::fs::write(&config, "workers: []\n").unwrap();
+        ManagedEngine::spawn_sealing(script, &config, &dir.join("engine.log"), "test", |taken| {
+            SealControl::mint_with(dir, Ok(Vec::new()), taken, || {
+                let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+                held.lock().unwrap().push(probe.try_clone()?);
+                Ok(probe)
+            })
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sealed_port_taken_before_the_engine_binds_it_is_probed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = racing_engine(
+            dir.path(),
+            2,
+            crate::fx::seal::ENGINE_EXIT_SEALED_PORT_IN_USE,
+        );
+        let held = std::sync::Mutex::new(Vec::new());
+        let engine = spawn_racing(dir.path(), &script, &held).await.unwrap();
+
+        let ports = sealed_ports(dir.path());
+        assert_eq!(ports.len(), 3, "{ports:?}");
+        let probed: Vec<u16> = held
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect();
+        assert_eq!(ports, probed);
+        assert_eq!(
+            engine.seal_control().unwrap().sealed_listener().port(),
+            ports[2]
+        );
+        assert!(matches!(engine.poll(), crate::process::Outcome::Running));
+        engine.stop(Duration::from_secs(5)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sealed_port_taken_three_times_fails_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = racing_engine(
+            dir.path(),
+            3,
+            crate::fx::seal::ENGINE_EXIT_SEALED_PORT_IN_USE,
+        );
+        let held = std::sync::Mutex::new(Vec::new());
+        let Err(err) = spawn_racing(dir.path(), &script, &held).await else {
+            panic!("the start must fail");
+        };
+        assert_eq!(err.code(), "ENGINE_SPAWN_FAILED", "{err}");
+        assert!(err.to_string().contains("sealed listener port"), "{err}");
+        assert_eq!(sealed_ports(dir.path()).len(), 3);
+        assert!(!dir.path().join("config.yaml").exists());
+    }
+
+    /// Only the sealed port code starts the engine again; `up` reports any other exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_that_exits_for_another_reason_is_not_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = racing_engine(dir.path(), 1, 3);
+        let held = std::sync::Mutex::new(Vec::new());
+        let engine = spawn_racing(dir.path(), &script, &held).await.unwrap();
+        assert_eq!(sealed_ports(dir.path()).len(), 1);
+        assert_eq!(engine.wait().await.code(), Some(3));
+    }
+
+    #[test]
+    fn the_sealed_listener_line_is_found_across_reads() {
+        let mut line = LineStart::new("iii-fx-sealed-listener:");
+        assert!(!line.feed(b"log one\niii-fx-sea"));
+        assert!(line.feed(b"led-listener: accepting\n"));
+        assert!(!line.feed(b"xiii-fx-sealed-listener: accepting\n"));
+        assert!(!line.feed(b"iii-fx-sealed\n"));
+        assert!(line.feed(b"iii-fx-sealed-listener: unavailable\r\n"));
     }
 
     /// Every exit Compose sees, during the initial `--up` or after it, marks
