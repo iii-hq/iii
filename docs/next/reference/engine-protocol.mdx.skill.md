@@ -1489,7 +1489,8 @@ are true. A worker tier is a guard on routed iii calls, not an OS sandbox or a s
 A sealed worker is breached when its sandbox refuses a connection outside its seal, or loses refusal
 events. A breach applies to the worker name in its namespace. While a worker is breached, every
 function of every connection of that worker counts as `unknown`, sealed or not. The `grade` of
-`engine::functions::info` and the tier checks read `unknown`.
+`engine::functions::info` and the tier checks read `unknown`. When a breached function sets the
+`unknown` grade of a refused call, the `FX_DENIED` message names that function.
 
 A breach ends when one of these occurs:
 
@@ -1501,7 +1502,8 @@ A breach ends when one of these occurs:
 A restart from the same package, a reconnection, or a configuration change does not end a breach.
 The engine keeps breaches in a table in the Compose project state, so a breach stays after an engine
 restart. If the engine cannot read that table at start, it keeps the file aside as
-`<file>.corrupt-<ms>`. Every worker then counts as breached until an operator clear names it.
+`<file>.corrupt-<ms>`. Every worker then counts as breached until an operator clear names it. If the
+engine cannot keep the file aside, it never writes over it: each later write fails.
 
 | Function                   | Input                     | Output                                       |
 | -------------------------- | ------------------------- | -------------------------------------------- |
