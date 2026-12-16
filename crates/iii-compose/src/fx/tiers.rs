@@ -35,7 +35,7 @@ pub use wire::{
 pub const FUNCTION_ID: &str = "fx::tiers";
 const DESCRIPTION: &str = "Preview Compose worker tiers and their declared outbound calls using only local files. No workers run, and nothing is installed or written. Offline tier decisions are not live authorization.";
 const GRANT_UNION: &str = "Within a worker, grants add per effect; the lowest applicable minimum grade wins. No assigned tiers means no worker-tier restriction.";
-const LIMITATIONS: &str = "Decisions describe only the Compose files and recorded interface facts. They do not establish live ownership, hosted routes, RBAC, learned or dynamic calls, or upstream scopes. Recorded source and immediate-target bounds narrow the entry independently. Bounds at deeper declared hops need exact hop context (copies are not hops); private bounds are unavailable. Marked FunctionRef requests at the target or a deeper declared hop require actual payload data. A local interface without a source fingerprint is used as recorded; packages use matching lock entries and installed receipts, not source fingerprint comparison or rehashing of extracted bytes.";
+const LIMITATIONS: &str = "Decisions describe only the Compose files and recorded interface facts. They do not establish live ownership, hosted routes, RBAC, learned or dynamic calls, or upstream scopes. Recorded source and immediate-target bounds narrow the entry independently. Bounds at deeper declared hops need exact hop context (copies are not hops); private bounds are unavailable. Enforced is earned only at run time, while a live seal holds; `requires-seal` names the fx.sealed containers a call needs and is a requirement, not a live seal. Marked FunctionRef requests at the target or a deeper declared hop require actual payload data. A local interface without a source fingerprint is used as recorded; packages use matching lock entries and installed receipts, not source fingerprint comparison or rehashing of extracted bytes.";
 
 /// Read only local files. `container` filters the report, not the dependency graph.
 pub fn inspect(request: &TiersRequest, place: &Place) -> Result<TiersResult, FxError> {
@@ -176,8 +176,19 @@ fn decide(
             reason: format!("no local graph entry for '{target}'"),
         };
     };
-    match view.evaluate_entry(&scopes) {
-        Ok(()) => {
+    // A second pass reads each `fx.sealed` worker as sealed. A seal only raises
+    // grades, so it can turn only a refusal into a seal requirement.
+    let checked = match view.evaluate_entry(&scopes) {
+        Ok(()) => Ok(None),
+        Err(denial) => match evidence.sealed_snapshot.function(target) {
+            Some(sealed) if sealed.evaluate_entry(&scopes).is_ok() => {
+                Ok(Some(evidence.sealed_workers(target)))
+            }
+            _ => Err(denial),
+        },
+    };
+    match checked {
+        Ok(seal) => {
             if let Some(reason) = bound_problem {
                 Decision::Unknown {
                     reason: reason.clone(),
@@ -190,6 +201,8 @@ fn decide(
                         "'{id}' has a known or unavailable function bound at a deeper hop; the exact hop context cannot be checked offline"
                     ),
                 }
+            } else if let Some(workers) = seal {
+                Decision::RequiresSeal { workers }
             } else {
                 Decision::Allowed
             }

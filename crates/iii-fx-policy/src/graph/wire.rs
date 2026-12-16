@@ -43,6 +43,7 @@ pub fn project_registration(
         owner,
         grade,
         ceiling,
+        sealed: false,
         items,
     }
 }

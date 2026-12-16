@@ -291,7 +291,10 @@ fn effects_md(meta: &Value) -> Option<String> {
         .filter(|grade| grade.is_string())
         .map_or_else(|| file.clone(), |grade| text(Some(grade)));
     let mut md = format!("\n**Effects:** grade `{counts}`");
-    if counts != file {
+    if counts == "enforced" {
+        // Above any file grade: the worker runs under a live seal.
+        md.push_str(&format!(" (file: `{file}`, sealed)"));
+    } else if counts != file {
         // Lower than the file grade, so it is the ceiling of the worker.
         md.push_str(&format!(" (file: `{file}`, ceiling: `{counts}`)"));
     }
@@ -665,6 +668,15 @@ mod tests {
             ),
             "{}",
             rendered(&capped)
+        );
+
+        let sealed = json!({ "effects": effects, "grade": "enforced" });
+        assert!(
+            rendered(&sealed).contains(
+                "**Effects:** grade `enforced` (file: `confirmed`, sealed) · idempotent (stated)\n"
+            ),
+            "{}",
+            rendered(&sealed)
         );
 
         let same = json!({ "effects": effects, "grade": "confirmed" });

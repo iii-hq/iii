@@ -149,6 +149,9 @@ pub struct Registration {
     pub grade: EarnedGrade,
     /// The ceiling of the worker that registers it (`fx.ceiling`).
     pub ceiling: EarnedGrade,
+    /// Whether the registering connection has a live seal now. Only the engine
+    /// sets it, from its own seal evidence; the boundary is not an input.
+    pub sealed: bool,
     pub items: OwnItems,
 }
 
@@ -182,6 +185,8 @@ pub struct FunctionView {
     pub own: OwnItems,
     pub grade: EarnedGrade,
     pub ceiling: EarnedGrade,
+    /// Whether its connection had a live seal. It counts only while `live`.
+    pub sealed: bool,
     /// The local calls the engine learned from this function's routed calls.
     pub learned: BTreeSet<FunctionId>,
     /// Calls to other namespaces, kept as evidence of an unknown target. They
@@ -216,6 +221,12 @@ pub enum SummaryMode {
 }
 
 impl FunctionView {
+    /// The function's own grade now: its entry under its ceiling, and
+    /// `enforced` only while it is live, `confirmed` and sealed.
+    pub fn run_grade(&self) -> EarnedGrade {
+        crate::run_grade(self.grade, self.ceiling, self.sealed && self.live)
+    }
+
     /// Composes `(effective, restriction_guard)` for the called function.
     /// Every resolved reference contributes its full entry in either mode.
     /// The guard also carries the references' entry copies, and in entry mode
@@ -259,6 +270,8 @@ mod tests;
 mod tests_entry;
 #[cfg(test)]
 mod tests_flow;
+#[cfg(test)]
+mod tests_seal;
 mod view;
 mod wire;
 

@@ -63,8 +63,18 @@ pub struct CallDecision {
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum Decision {
     Allowed,
-    Denied { error: Refusal },
-    Unknown { reason: String },
+    /// Allowed only while each listed container runs with a live seal
+    /// (`fx.sealed: true`). Offline this is a requirement, not a live seal.
+    #[serde(rename = "requires-seal")]
+    RequiresSeal {
+        workers: Vec<String>,
+    },
+    Denied {
+        error: Refusal,
+    },
+    Unknown {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

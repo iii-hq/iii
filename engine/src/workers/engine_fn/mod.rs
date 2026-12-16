@@ -305,9 +305,10 @@ pub struct FunctionDetail {
     pub effects: Option<crate::fx::FunctionEffects>,
     /// The grade that counts (iii fx): the grade of `effects`, at most the
     /// ceiling of the worker that hosts the function (`fx.ceiling` of
-    /// `engine::workers::info`). Absent when `effects` is absent.
+    /// `engine::workers::info`), and `enforced` while a `confirmed` function's
+    /// connection has a live seal. Absent when `effects` is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub grade: Option<crate::fx::Grade>,
+    pub grade: Option<crate::fx::enforced::ShownGrade>,
     /// Original validated tier name or inline bound of this public registration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<Value>,
@@ -981,11 +982,17 @@ impl EngineFunctionsWorker {
         };
         let effects = function.effects.as_deref().cloned();
         let grade = effects.as_ref().map(|effects| {
-            let ceiling = match owner {
-                Some(owner) => self.engine.worker_registry.fx_ceiling(owner),
-                None => self.fx_ceiling_of_function(namespace, function_id),
-            };
-            effects.grade.under(ceiling)
+            let host = owner.copied().or_else(|| {
+                self.engine
+                    .function_owners
+                    .get(&(namespace.to_string(), function_id.to_string()))
+                    .map(|entry| entry.0)
+            });
+            let ceiling = host.map_or(iii_fx_policy::EarnedGrade::Confirmed, |host| {
+                self.engine.effective_ceiling(&host)
+            });
+            let sealed = host.is_some_and(|host| self.engine.live_seal(&host).is_some());
+            crate::fx::enforced::shown_grade(effects.grade, ceiling, sealed)
         });
         let (bound_owner_id, bound) = match publication {
             Some((owner, bound)) => (Some(owner.to_string()), Some(bound)),
@@ -1011,19 +1018,6 @@ impl EngineFunctionsWorker {
     /// The ceiling of the worker that hosts `(namespace, function_id)`, read
     /// now: a ceiling that comes after the function applies to it too. A
     /// function of the engine has no ceiling.
-    fn fx_ceiling_of_function(
-        &self,
-        namespace: &str,
-        function_id: &str,
-    ) -> Option<crate::fx::Grade> {
-        let owner = self
-            .engine
-            .function_owners
-            .get(&(namespace.to_string(), function_id.to_string()))?
-            .0;
-        self.engine.worker_registry.fx_ceiling(&owner)
-    }
-
     fn worker_detail_envelope_from_connection(
         &self,
         w: &WorkerConnection,

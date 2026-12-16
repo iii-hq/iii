@@ -13,7 +13,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -30,9 +30,11 @@ use crate::{
     fx::{
         FunctionEffects, WorkerFx,
         context::FxPath,
+        enforced::{breached_now, ceiling_now, sealed_now},
         function_policy::FunctionPolicy,
         graph::{GraphError, Namespace, NamespaceGraph, project_registration},
-        refusal::denial_error,
+        refusal::{denial_error, explain_breach},
+        seal::SealRegistry,
     },
     observer::ObserverRegistry,
     protocol::ErrorBody,
@@ -63,6 +65,13 @@ pub(crate) struct FxGraphs {
     functions: Weak<FunctionsRegistry>,
     // Sticky and raised before a policy-bearing handler can become visible.
     has_policy: AtomicBool,
+    // The engine's seal evidence: the Enforced grade and breach explanations.
+    seals: OnceLock<SealLink>,
+}
+
+struct SealLink {
+    seals: Weak<SealRegistry>,
+    workers: Weak<WorkerConnectionRegistry>,
 }
 
 struct PublishedGraph {
@@ -184,6 +193,72 @@ impl FxGraphs {
             functions: Arc::downgrade(functions),
             ..Self::default()
         }
+    }
+
+    /// Links the engine's seal evidence. The first link wins; until then no
+    /// connection counts as sealed and no worker as breached.
+    pub(super) fn attach_seals(
+        &self,
+        seals: &Arc<SealRegistry>,
+        workers: &Arc<WorkerConnectionRegistry>,
+    ) {
+        let _ = self.seals.set(SealLink {
+            seals: Arc::downgrade(seals),
+            workers: Arc::downgrade(workers),
+        });
+    }
+
+    fn seal_link(&self) -> Option<(Arc<SealRegistry>, Arc<WorkerConnectionRegistry>)> {
+        let link = self.seals.get()?;
+        Some((link.seals.upgrade()?, link.workers.upgrade()?))
+    }
+
+    /// Whether the connection `owner` has a live seal now.
+    fn owner_sealed(&self, owner: &Uuid) -> bool {
+        self.seal_link()
+            .is_some_and(|(seals, _)| sealed_now(&seals, *owner))
+    }
+
+    /// The effective ceiling of the connection `owner` (`Engine::effective_ceiling`).
+    fn owner_ceiling(&self, owner: &Uuid, workers: &WorkerConnectionRegistry) -> EarnedGrade {
+        match self.seal_link() {
+            Some((seals, _)) => ceiling_now(&seals, workers, owner),
+            None => workers
+                .fx_ceiling(owner)
+                .map_or(EarnedGrade::Confirmed, Into::into),
+        }
+    }
+
+    /// Reads the live seal and the effective ceiling of each of `owners` again, under
+    /// the graph shard that a registration commits in: neither answer can be lost to
+    /// a commit at the same time. Returns whether any function changed.
+    pub(super) fn sync_owners(&self, namespace: &str, owners: &[Uuid]) -> bool {
+        let Some((seals, workers)) = self.seal_link() else {
+            return false;
+        };
+        let Some(mut state) = self.namespaces.get_mut(namespace) else {
+            return false;
+        };
+        let mut changed = false;
+        for owner in owners {
+            let key = owner.to_string();
+            changed |= state.graph.set_owner_seal(&key, sealed_now(&seals, *owner));
+            changed |= state
+                .graph
+                .set_owner_ceiling(&key, ceiling_now(&seals, &workers, owner));
+        }
+        changed
+    }
+
+    /// Whether the worker that registered `id` in `snapshot` has a recorded breach.
+    fn breached(&self, snapshot: &Snapshot, id: &FunctionId) -> bool {
+        let Some((seals, workers)) = self.seal_link() else {
+            return false;
+        };
+        snapshot
+            .function(id)
+            .and_then(|view| Uuid::parse_str(&view.owner).ok())
+            .is_some_and(|owner| breached_now(&seals, &workers, &owner))
     }
 
     pub(super) fn enable_policy(&self) {
@@ -336,15 +411,16 @@ impl FxGraphs {
         let changed = match (id, worker) {
             (Some(id), Some((worker, workers))) => {
                 let effects = worker.effects.as_deref();
-                let registration = project_registration(
+                // Read under the shard that `sync_owners` takes: no change of the
+                // seal or the breach is lost between this read and the commit.
+                let mut registration = project_registration(
                     id.clone(),
                     worker.owner.to_string(),
-                    workers
-                        .fx_ceiling(&worker.owner)
-                        .map_or(EarnedGrade::Confirmed, Into::into),
+                    self.owner_ceiling(&worker.owner, workers),
                     effects.map_or(EarnedGrade::Unknown, |data| data.grade.into()),
                     effects.and_then(|data| data.list.as_deref()),
                 );
+                registration.sealed = self.owner_sealed(&worker.owner);
                 match state.graph.register_changed(registration) {
                     Ok((_, changed)) => state.graph.set_hosted(&id, false) || changed,
                     Err(err) => {
@@ -653,8 +729,9 @@ impl FxGraphs {
                     details.insert("missing_text".into(), Value::String(message.into()));
                     details.insert("change".into(), Value::String("Use a function with known effects, or review the scope's Unknown grants.".into()));
                 }
+                return error;
             }
-            error
+            explain_breach(error, &denial, |id| self.breached(&snapshot, id))
         };
         iii_fx_policy::evaluate(path.as_ref(), &effective).map_err(deny)?;
         if !std::ptr::eq(effective.as_ref(), guard.as_ref()) {
@@ -773,6 +850,22 @@ impl Engine {
             })
     }
 
+    /// The body of [`Engine::sync_fx_seal`]: the live seal and the effective ceiling of
+    /// each of `owners` again, then the observers of `namespace`.
+    pub(crate) fn fx_sync_owners(&self, namespace: &str, owners: &[Uuid]) {
+        // A sync comes before any seal is live or any worker is breached at run
+        // time. Linking here is early enough for both.
+        self.fx_graphs
+            .attach_seals(&self.fx_seal, &self.worker_registry);
+        self.fx_graphs.sync_owners(namespace, owners);
+        refresh_namespace(
+            &self.observers,
+            &self.worker_registry,
+            &self.fx_graphs,
+            namespace,
+        );
+    }
+
     pub(crate) fn set_worker_fx(
         &self,
         worker_id: &Uuid,
@@ -784,14 +877,12 @@ impl Engine {
             .already_fixed_namespace(worker_id)
             .unwrap_or_else(|| crate::protocol::DEFAULT_NAMESPACE.to_owned());
         let changed = {
-            if let Some(mut graph) = self.fx_graphs.namespaces.get_mut(&namespace)
-                && let Some(current) = self.worker_registry.fx_ceiling(worker_id)
-            {
+            if let Some(mut graph) = self.fx_graphs.namespaces.get_mut(&namespace) {
                 // Read the current ceiling inside the shard used by register:
                 // neither a publication nor a second setter can revert it.
                 graph
                     .graph
-                    .set_owner_ceiling(&worker_id.to_string(), current.into())
+                    .set_owner_ceiling(&worker_id.to_string(), self.effective_ceiling(worker_id))
             } else {
                 false
             }

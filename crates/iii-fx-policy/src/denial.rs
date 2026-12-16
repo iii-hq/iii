@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! Structured diagnostics for R6 tier policy refusals.
+//! Structured diagnostics for tier policy refusals.
 
 use serde_json::{Map, Value};
 
@@ -114,14 +114,20 @@ fn missing_text(denial: &Denial, origin: &str) -> String {
             required,
             found,
             source,
-        } => format!(
-            "{origin} refuses {function_id}: the chain earns grade {} but tier {} requires {} \
-             for {}.",
-            earned_label(*found),
-            denial.tier,
-            policy_label(*required),
-            source_label(source)
-        ),
+        } => {
+            let mut text = format!(
+                "{origin} refuses {function_id}: the chain earns grade {} but tier {} requires {} \
+                 for {}.",
+                earned_label(*found),
+                denial.tier,
+                policy_label(*required),
+                source_label(source)
+            );
+            if *required == PolicyGrade::Enforced && *found == EarnedGrade::Confirmed {
+                text.push_str(" A function on the chain does not run under a live seal.");
+            }
+            text
+        }
     }
 }
 
@@ -153,19 +159,38 @@ fn remediation(denial: &Denial, origin: &str) -> String {
              unknown in a tier of {origin} only if that trust is intended."
         ),
         Reason::Grade {
+            required, found, ..
+        } if *required == PolicyGrade::Enforced && *found == EarnedGrade::Confirmed => {
+            format!(
+                "Run each worker on the chain of {function_id} with fx.sealed: true. {SEAL_RULE}"
+            )
+        }
+        Reason::Grade {
             required,
             found,
             source,
-        } => format!(
-            "Raise the grade of the chain of {function_id} from {} to {} for {}: declare its \
-             effects in code so the check can read them, and for confirmed add a test that \
-             runs every line of the function. The tier's requirement stays as written.",
-            earned_label(*found),
-            policy_label(*required),
-            source_label(source)
-        ),
+        } => {
+            let mut text = format!(
+                "Raise the grade of the chain of {function_id} from {} to {} for {}: declare its \
+                 effects in code so the check can read them, and for confirmed add a test that \
+                 runs every line of the function.",
+                earned_label(*found),
+                policy_label(*required),
+                source_label(source)
+            );
+            if *required == PolicyGrade::Enforced {
+                text.push_str(" Enforced also needs fx.sealed: true on each worker of the chain.");
+            }
+            text.push_str(" The tier's requirement stays as written.");
+            text
+        }
     }
 }
+
+/// What earns `enforced`, in words a caller can act on. It names no boundary.
+const SEAL_RULE: &str = "A function earns enforced only while it is confirmed, from a trusted \
+     package, under a live seal and with no recorded breach. The tier's requirement stays as \
+     written.";
 
 fn source_label(source: &GradeSource) -> String {
     match source {
@@ -206,6 +231,7 @@ fn earned_label(grade: EarnedGrade) -> &'static str {
         EarnedGrade::SelfDeclared => "self-declared",
         EarnedGrade::Declared => "declared",
         EarnedGrade::Confirmed => "confirmed",
+        EarnedGrade::Enforced => "enforced",
     }
 }
 
@@ -236,5 +262,98 @@ mod tests {
             offline["missing_text"],
             "worker support refuses orders::get: no tier allows the connection orders:DATABASE_URL."
         );
+    }
+
+    fn grade_denial(found: EarnedGrade) -> Denial {
+        Denial {
+            function_id: FunctionId::new("orders::create").unwrap(),
+            origin: Origin::Worker(Name::new("agent").unwrap()),
+            tier: Name::new("enforced").unwrap(),
+            tier_grade: PolicyGrade::Enforced,
+            reason: Reason::Grade {
+                required: PolicyGrade::Enforced,
+                found,
+                source: GradeSource::ChainFloor,
+            },
+        }
+    }
+
+    /// Words that name a sandbox backend or the boundary. A caller acts on the
+    /// seal, never on the backend that applies it.
+    const BACKEND_WORDS: [&str; 7] = [
+        "vm", "jail", "microvm", "kvm", "libkrun", "backend", "boundary",
+    ];
+
+    fn names_no_backend(text: &str) {
+        let lower = text.to_lowercase();
+        for word in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+            assert!(!BACKEND_WORDS.contains(&word), "{word:?} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn missing_seal_refusal_names_no_backend() {
+        let path = ["orders::create".to_owned()];
+        let details = denial_details(
+            &grade_denial(EarnedGrade::Confirmed),
+            EarnedGrade::Confirmed,
+            &path,
+            None,
+        );
+        let message = details["missing_text"].as_str().unwrap();
+        let change = details["change"].as_str().unwrap();
+        assert!(
+            message.contains("does not run under a live seal"),
+            "{message}"
+        );
+        assert!(change.contains("fx.sealed: true"), "{change}");
+        assert!(
+            change.contains("trusted") && change.contains("breach"),
+            "{change}"
+        );
+        assert_eq!(details["grade_found"], "confirmed");
+        assert_eq!(details["grade_required"], "enforced");
+        names_no_backend(message);
+        names_no_backend(change);
+    }
+
+    #[test]
+    fn below_confirmed_refusal_for_enforced_names_grade_and_seal() {
+        let path = ["orders::create".to_owned()];
+        let details = denial_details(
+            &grade_denial(EarnedGrade::Declared),
+            EarnedGrade::Declared,
+            &path,
+            None,
+        );
+        let message = details["missing_text"].as_str().unwrap();
+        let change = details["change"].as_str().unwrap();
+        assert!(!message.contains("live seal"), "{message}");
+        assert!(
+            change.contains("add a test") && change.contains("fx.sealed: true"),
+            "{change}"
+        );
+        names_no_backend(message);
+        names_no_backend(change);
+    }
+
+    #[test]
+    fn an_enforced_chain_is_labelled_enforced() {
+        let denial = Denial {
+            reason: Reason::Grade {
+                required: PolicyGrade::Proven,
+                found: EarnedGrade::Enforced,
+                source: GradeSource::ChainFloor,
+            },
+            ..grade_denial(EarnedGrade::Enforced)
+        };
+        let details = denial_details(
+            &denial,
+            EarnedGrade::Enforced,
+            &["orders::create".to_owned()],
+            None,
+        );
+        assert_eq!(details["grade_found"], "enforced");
+        assert_eq!(details["grade_required"], "proven");
     }
 }
