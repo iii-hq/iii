@@ -232,6 +232,9 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
 - Live evidence is in memory only. A lost control connection or a lease without a page suspends
   it; a continuous page makes it live again, and the connection that sends that page is the control
   connection from then on. An engine restart ends it: the Compose daemon ends with its engine.
+- A page starts at or before the engine's cursor. A page sent again after a lost answer repeats
+  events the engine took: the engine takes only the part after its cursor, so no refusal is
+  recorded twice. A page that starts after the cursor is a gap: the run is invalid.
 - A sealed connection cannot register an HTTP function (the engine would call it from the host)
   or an id of the operator plane (`compose::*`, `sandbox::*`, `<adapter>::adapter::*`,
   `<adapter>::worker::*`). The four control calls are never observed or recorded by

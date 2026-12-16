@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use iii_sandbox_contract::{
     ContentDigest, FX_SEAL_BUSY, FX_SEAL_GAP, FX_SEAL_INVALID, FX_SEAL_UNBOUND, SEAL_LEASE_MS,
-    SealBoundary, SealEventsRequest, SealId, SealReadyRequest, SealRevokeReason, SealRun,
-    SealState, TokenHash,
+    SealBoundary, SealEvent, SealEventsRequest, SealId, SealReadyRequest, SealRevokeReason,
+    SealRun, SealState, TokenHash, WorkerSealEventsResponse,
 };
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -252,22 +252,22 @@ impl Binding {
                 "the page names another run: the run is invalid",
             ));
         }
-        if request.after != self.cursor {
-            self.end(SealState::Invalid, false);
-            return Err(error(
-                FX_SEAL_GAP,
-                "the page does not start at the cursor: the run is invalid",
-            ));
-        }
-        if request.page.validate_cursor(&run, request.after).is_err() {
-            self.end(SealState::Invalid, false);
-            return Err(error(
-                FX_SEAL_INVALID,
-                "the page does not account for its interval: the run is invalid",
-            ));
-        }
-        self.cursor = request.page.next;
-        if request.page.dropped > 0 {
+        let page = match self.unseen(&run, request) {
+            Ok(page) => page,
+            Err(code) => {
+                self.end(SealState::Invalid, false);
+                return Err(error(
+                    code,
+                    if code == FX_SEAL_GAP {
+                        "the page does not start at the cursor: the run is invalid"
+                    } else {
+                        "the page does not account for its interval: the run is invalid"
+                    },
+                ));
+            }
+        };
+        self.cursor = page.next;
+        if page.dropped > 0 {
             self.end(SealState::Invalid, false);
         } else {
             self.state = SealState::Live;
@@ -278,18 +278,53 @@ impl Binding {
         }
         Ok(Outcome {
             cursor: Some(self.cursor),
-            breach: self.breach_of(request),
+            breach: self.breach_of(page),
             ..Outcome::state(self.state)
         })
     }
 
-    fn breach_of(&self, request: &SealEventsRequest) -> Option<PageBreach> {
+    /// The part of a page past the cursor. Compose reads from its own cursor: when it lost the
+    /// answer to a page the engine took, it sends that interval again, and only the rest is new.
+    /// `Err` is the code of a page that does not start at or before the cursor, or does not hold.
+    pub fn unseen(
+        &self,
+        run: &SealRun,
+        request: &SealEventsRequest,
+    ) -> Result<WorkerSealEventsResponse, &'static str> {
         let page = &request.page;
+        if request.after > self.cursor {
+            return Err(FX_SEAL_GAP);
+        }
+        if page.validate_cursor(run, request.after).is_err() || page.next < self.cursor {
+            return Err(FX_SEAL_INVALID);
+        }
+        let events: Vec<SealEvent> = page
+            .events
+            .iter()
+            .filter(|event| event.sequence.get() > self.cursor)
+            .cloned()
+            .collect();
+        let seen_returned = (page.events.len() - events.len()) as u64;
+        let seen_dropped = (self.cursor - request.after)
+            .checked_sub(seen_returned)
+            .ok_or(FX_SEAL_INVALID)?;
+        Ok(WorkerSealEventsResponse {
+            run: page.run.clone(),
+            events,
+            next: page.next,
+            dropped: page
+                .dropped
+                .checked_sub(seen_dropped)
+                .ok_or(FX_SEAL_INVALID)?,
+        })
+    }
+
+    fn breach_of(&self, page: WorkerSealEventsResponse) -> Option<PageBreach> {
         (!page.events.is_empty() || page.dropped > 0).then(|| PageBreach {
             packages: std::iter::once(self.package_pre.clone())
                 .chain(self.package_post.clone())
                 .collect(),
-            events: page.events.clone(),
+            events: page.events,
             dropped: page.dropped,
         })
     }
@@ -312,23 +347,21 @@ impl Binding {
                 ));
             }
         };
-        if request.after != self.cursor {
-            return Err(error(
-                FX_SEAL_GAP,
-                "the final page does not start at the cursor",
-            ));
-        }
-        if request.page.validate_cursor(run, request.after).is_err() {
-            return Err(error(
-                FX_SEAL_INVALID,
-                "the final page does not account for its interval",
-            ));
-        }
+        let page = self.unseen(run, request).map_err(|code| {
+            error(
+                code,
+                if code == FX_SEAL_GAP {
+                    "the final page does not start at the cursor"
+                } else {
+                    "the final page does not account for its interval"
+                },
+            )
+        })?;
         self.final_taken = true;
-        self.cursor = request.page.next;
+        self.cursor = page.next;
         Ok(Outcome {
             cursor: Some(self.cursor),
-            breach: self.breach_of(request),
+            breach: self.breach_of(page),
             ..Outcome::state(self.state)
         })
     }

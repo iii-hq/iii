@@ -306,11 +306,19 @@ async fn an_unreadable_table_fails_closed_until_the_operator_clears() {
     );
 }
 
-/// Makes `dir` read-only for the test: no file in it can be written, renamed or made.
-fn read_only(dir: &Path, on: bool) {
+/// Makes `dir` read-only for the test: no file in it can be written, renamed or made. `false`
+/// when the mode does not hold (as root): the test then has nothing to show.
+fn read_only(dir: &Path, on: bool) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let mode = if on { 0o500 } else { 0o700 };
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    let probe = dir.join(".probe");
+    if on && std::fs::write(&probe, b"").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        read_only(dir, false);
+        return false;
+    }
+    true
 }
 
 #[tokio::test]
@@ -324,7 +332,9 @@ async fn a_failed_write_keeps_the_breach_and_reports_not_persisted() {
         "a readable table"
     );
 
-    read_only(dir.path(), true);
+    if !read_only(dir.path(), true) {
+        return;
+    }
     let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
     assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
     assert!(
@@ -350,7 +360,9 @@ async fn an_unreadable_table_that_cannot_be_kept_aside_is_never_written_over() {
     let dir = tempfile::tempdir().unwrap();
     let table = dir.path().join("fx-breaches.v1.json");
     std::fs::write(&table, b"{ not json").unwrap();
-    read_only(dir.path(), true);
+    if !read_only(dir.path(), true) {
+        return;
+    }
     let engine = engine_at(&table);
     let (mut seal, _connection) = live(&engine, "orders").await;
     let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
@@ -400,4 +412,64 @@ async fn a_page_refused_as_a_gap_still_records_its_refusals() {
     assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_GAP);
     assert!(engine.fx_seal.is_breached("orders", "orders"));
     assert_eq!(engine.effective_ceiling(&connection), EarnedGrade::Unknown);
+}
+
+fn count_of(engine: &Engine) -> u64 {
+    let all = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
+    all.breaches.iter().map(|record| record.count).sum()
+}
+
+#[tokio::test]
+async fn a_page_sent_again_after_a_lost_answer_records_only_its_new_refusals() {
+    let engine = engine();
+    let (mut seal, connection) = live(&engine, "orders").await;
+    let lost = seal.clone();
+    testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap();
+
+    // Compose did not get the answer: it reads again from its own cursor.
+    let mut again = lost.clone();
+    let answer = testing::page(
+        &engine,
+        &mut again,
+        &[("203.0.113.9", 443), ("198.51.100.7", 80)],
+        0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(answer.state, SealState::Live);
+    assert_eq!(answer.cursor, Some(2));
+    assert!(engine.live_seal(&connection).is_some());
+    assert_eq!(count_of(&engine), 2);
+
+    let mut stale = lost;
+    let error = testing::page(&engine, &mut stale, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(
+        error.code,
+        iii_sandbox_contract::FX_SEAL_INVALID,
+        "ends before the cursor"
+    );
+    assert_eq!(count_of(&engine), 2, "nothing past the cursor");
+}
+
+#[tokio::test]
+async fn a_final_page_sent_from_an_earlier_cursor_records_only_its_new_refusals() {
+    let engine = engine();
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    let lost = seal.clone();
+    testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap();
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    assert_eq!(count_of(&engine), 1);
+
+    let mut last = lost;
+    let answer = testing::page(
+        &engine,
+        &mut last,
+        &[("203.0.113.9", 443), ("198.51.100.7", 80)],
+        1,
+        true,
+    )
+    .unwrap();
+    assert_eq!(answer.cursor, Some(3));
+    let all = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
+    assert_eq!((all.breaches[0].count, all.breaches[0].dropped), (2, 1));
 }

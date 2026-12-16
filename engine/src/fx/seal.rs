@@ -344,15 +344,17 @@ impl SealRegistry {
         self.breaches.is_breached(namespace, worker)
     }
 
-    /// The packages of the run of (`namespace`, `worker`): before the start, and after it.
-    fn packages_of(&self, namespace: &str, worker: &str) -> Option<Vec<ContentDigest>> {
+    /// The packages of the run of (`namespace`, `worker`), before the start and after it, and
+    /// its cursor.
+    fn packages_of(&self, namespace: &str, worker: &str) -> Option<(Vec<ContentDigest>, u64)> {
         self.lock()
             .by_worker
             .get(&(namespace.to_owned(), worker.to_owned()))
             .map(|binding| {
-                std::iter::once(binding.package_pre.clone())
+                let packages = std::iter::once(binding.package_pre.clone())
                     .chain(binding.package_post.clone())
-                    .collect()
+                    .collect();
+                (packages, binding.cursor)
             })
     }
 
@@ -788,20 +790,29 @@ impl Engine {
         let outcome = match self.settle(answer) {
             Ok(outcome) => outcome,
             Err(error) => {
-                // A page that does not hold still carries the refusals the adapter saw.
+                // A page that does not hold still carries the refusals the adapter saw; those up
+                // to the cursor are recorded already.
                 let page = &request.page;
                 if matches!(error.code.as_str(), FX_SEAL_GAP | FX_SEAL_INVALID)
-                    && (!page.events.is_empty() || page.dropped > 0)
-                    && let Some(packages) = self
+                    && let Some((packages, cursor)) = self
                         .fx_seal
                         .packages_of(&request.namespace, &request.worker)
                 {
-                    let breach = PageBreach {
-                        packages,
-                        events: page.events.clone(),
-                        dropped: page.dropped,
-                    };
-                    let _ = self.fx_breach_intake(&request.namespace, &request.worker, &breach);
+                    let events: Vec<_> = page
+                        .events
+                        .iter()
+                        .filter(|event| event.sequence.get() > cursor)
+                        .cloned()
+                        .collect();
+                    let dropped = if page.next > cursor { page.dropped } else { 0 };
+                    if !events.is_empty() || dropped > 0 {
+                        let breach = PageBreach {
+                            packages,
+                            events,
+                            dropped,
+                        };
+                        let _ = self.fx_breach_intake(&request.namespace, &request.worker, &breach);
+                    }
                 }
                 return Err(error);
             }
