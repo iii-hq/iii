@@ -586,3 +586,145 @@ async fn info_shows_the_grade_that_the_graph_counts() {
     }
     assert_eq!(info_grade(&engine, "orders::create").await, "enforced");
 }
+
+#[tokio::test]
+async fn an_enforced_tier_routes_to_a_sealed_guest_and_is_refused_after_revoke() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, mut delivered) = testing::connect(&engine, &seal).await;
+    enable_fx_delivery(&orders);
+    register_fx(
+        &engine,
+        &orders,
+        &mut delivered,
+        "orders::create",
+        writes_orders(),
+    )
+    .await;
+    testing::ready(&engine, &seal, SealBoundary::Jail);
+    let (agent, mut replies) = caller_requiring(&engine, "enforced", Uuid::new_v4()).await;
+    let routed = || call("orders::create", Some(NS), Some(("enforced::run", &agent)));
+
+    engine.router_msg(&agent, &routed()).await.unwrap();
+    assert!(matches!(
+        next_protocol_frame(&mut delivered).await,
+        Message::InvokeFunction { function_id, .. } if function_id == "orders::create"
+    ));
+
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    engine.router_msg(&agent, &routed()).await.unwrap();
+    let Message::InvocationResult {
+        error: Some(error),
+        function_id,
+        ..
+    } = next_protocol_frame(&mut replies).await
+    else {
+        panic!("expected a refusal after the revoke");
+    };
+    assert_eq!(function_id, "orders::create");
+    assert_eq!(error.code, "FX_DENIED");
+    let error = serde_json::to_value(&error).unwrap();
+    assert_eq!(error["details"]["grade_found"], "confirmed");
+    assert_names_no_boundary(&error);
+    while let Ok(frame) = delivered.try_recv() {
+        assert!(
+            !matches!(frame.into_message(), Some(Message::InvokeFunction { .. })),
+            "nothing is delivered after the revoke"
+        );
+    }
+}
+
+#[tokio::test]
+async fn observers_under_an_enforced_tier_follow_the_seal() {
+    use crate::observer::events::test_support::{CAPTURE_ONLY, request, worker_with};
+    use crate::observer::events::{ON_WORKERS_CHANGED, register_engine_event_sources};
+    use crate::protocol::ObserverState;
+    const OBSERVER: &str = "sealed-target";
+
+    let engine = sealing_engine().await;
+    register_engine_event_sources(&engine);
+    let (creator, mut replies) = worker_with(&engine, CAPTURE_ONLY);
+    let fx = WorkerFx::parse(&json!({"tiers":[{"name":"strict","grade":"enforced",
+        "effects":{"read":"all","write":"all","delete":"all","io":true,"connects":"all"}}]}))
+    .unwrap();
+    let scope = fx.scope(Some("viewer"), &creator.id.to_string()).unwrap();
+    engine.set_worker_fx(&creator.id, fx, scope);
+    let mut observe = request(OBSERVER, ON_WORKERS_CHANGED, "orders::create", None);
+    observe.target.namespace = Some(NS.to_owned());
+    engine.observers.observe(&engine, &creator, observe).await;
+    assert!(matches!(
+        next_protocol_frame(&mut replies).await,
+        Message::ObserveResult {
+            state: ObserverState::Pending,
+            error: None,
+            ..
+        }
+    ));
+    let state = || engine.observers.get(OBSERVER).unwrap().state();
+
+    // Armed: the target is confirmed, below the tier.
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, mut delivered) = testing::connect(&engine, &seal).await;
+    enable_fx_delivery(&orders);
+    register_fx(
+        &engine,
+        &orders,
+        &mut delivered,
+        "orders::create",
+        writes_orders(),
+    )
+    .await;
+    assert_eq!(state(), ObserverState::Pending);
+    assert!(matches!(
+        next_protocol_frame(&mut replies).await,
+        Message::ObserverStateChanged { state: ObserverState::Pending, reason: Some(reason), .. }
+            if reason.code == "FX_DENIED"
+    ));
+
+    // A live seal raises the target at once, and the observer starts.
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+    assert_eq!(state(), ObserverState::Active);
+
+    // A lost seal lowers it at once: the next fire is refused, and nothing is delivered.
+    testing::revoke(&engine, &seal, SealRevokeReason::Lost);
+    engine
+        .observers
+        .emit(DEFAULT_NAMESPACE, ON_WORKERS_CHANGED, || {
+            Some(json!({"event":"worker_connected", "worker_id":"test"}))
+        });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine
+            .observers
+            .get(OBSERVER)
+            .unwrap()
+            .failure_snapshot()
+            .get("FX_DENIED")
+            != Some(&1)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the fire after the lost seal is refused");
+    assert!(delivered.try_recv().is_err(), "nothing is delivered");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registration_racing_ready_ends_enforced() {
+    for round in 0..24 {
+        let engine = sealing_engine().await;
+        let seal = arm(&engine, "orders", "confirmed");
+        let (orders, _rx) = testing::connect(&engine, &seal).await;
+        let ready = {
+            let (engine, seal) = (engine.clone(), seal.clone());
+            tokio::task::spawn_blocking(move || testing::ready(&engine, &seal, SealBoundary::Vm))
+        };
+        register(&engine, &orders, "orders::create", writes_orders()).await;
+        assert_eq!(ready.await.unwrap().state, SealState::Live);
+        assert_eq!(
+            grade(&engine, "orders::create"),
+            EarnedGrade::Enforced,
+            "round {round}"
+        );
+    }
+}
