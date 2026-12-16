@@ -25,6 +25,8 @@ pub(super) struct Node {
     pub(super) live: bool,
     pub(super) grade: EarnedGrade,
     pub(super) ceiling: EarnedGrade,
+    /// Whether the owner had a live seal. Counts only while `live`.
+    pub(super) sealed: bool,
     pub(super) items: OwnItems,
     /// Local calls the engine learned from this function. Owned by this caller only.
     pub(super) learned: BTreeSet<FunctionId>,
@@ -35,6 +37,11 @@ pub(super) struct Node {
 }
 
 impl Node {
+    /// The grade this node gives a chain now (`run_grade`).
+    pub(super) fn run_grade(&self) -> EarnedGrade {
+        crate::run_grade(self.grade, self.ceiling, self.sealed && self.live)
+    }
+
     /// The functions this node calls: its `call` items and its learned calls.
     pub(super) fn targets(&self) -> BTreeSet<FunctionId> {
         self.items.calls.union(&self.learned).cloned().collect()
@@ -152,6 +159,7 @@ impl NamespaceGraph {
             live: true,
             grade: registration.grade,
             ceiling: registration.ceiling,
+            sealed: registration.sealed,
             items: registration.items,
             learned: BTreeSet::new(),
             foreign: BTreeSet::new(),
@@ -311,6 +319,23 @@ impl NamespaceGraph {
         Ok(true)
     }
 
+    /// Sets whether every live registration of `owner` has a live seal, and
+    /// publishes once. A disconnected registration keeps its mark, which counts
+    /// for nothing while it is not live. Returns whether any mark changed.
+    pub fn set_owner_seal(&mut self, owner: &str, sealed: bool) -> bool {
+        let mut changed = Vec::new();
+        for (id, node) in &mut self.nodes {
+            if node.live && node.owner == owner && node.sealed != sealed {
+                node.sealed = sealed;
+                changed.push(id.clone());
+            }
+        }
+        for id in &changed {
+            self.invalidate(id);
+        }
+        !changed.is_empty()
+    }
+
     /// Adds a local learned edge. `false` when it is already there.
     fn add_learned(&mut self, caller: &FunctionId, callee: FunctionId) -> bool {
         let Some(node) = self.nodes.get_mut(caller) else {
@@ -464,6 +489,7 @@ mod tests {
             owner: "worker".into(),
             grade: EarnedGrade::Declared,
             ceiling: EarnedGrade::Declared,
+            sealed: false,
             items: OwnItems::default(),
         };
         assert_eq!(
@@ -477,6 +503,7 @@ mod tests {
             Ok((Outcome::Replaced, false))
         );
         assert!(!graph.set_owner_ceiling("worker", EarnedGrade::Declared));
+        assert!(!graph.set_owner_seal("worker", false));
         assert!(!graph.set_hosted(&id, false));
         assert!(Arc::ptr_eq(&snapshot, &graph.snapshot()));
     }

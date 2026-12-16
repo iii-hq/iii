@@ -144,3 +144,77 @@ fn unnamed_connection_counts_saturate_across_batches() {
         .build();
     assert_eq!(summary.unnamed_connections(), u32::MAX);
 }
+
+fn write_orders(function: &str) -> CallBuilder {
+    CallBuilder::new(id(function)).effect(
+        Level::Write,
+        EffectName::new("orders:Orders").expect("effect"),
+    )
+}
+
+#[test]
+fn a_chain_of_sealed_confirmed_functions_meets_the_built_in_enforced_tier() {
+    let (call, _) = write_orders("orders::create")
+        .link_sealed(
+            &id("orders::create"),
+            EarnedGrade::Confirmed,
+            EarnedGrade::Confirmed,
+            true,
+        )
+        .link_sealed(
+            &id("pricing::quote"),
+            EarnedGrade::Confirmed,
+            EarnedGrade::Confirmed,
+            true,
+        )
+        .build();
+    assert_eq!(call.effective_grade(), EarnedGrade::Enforced);
+    assert!(evaluate(&support_scope(builtin::enforced()), &call).is_ok());
+}
+
+#[test]
+fn one_unsealed_function_keeps_the_chain_confirmed_and_names_it() {
+    let (call, evidence) = write_orders("orders::create")
+        .link_sealed(
+            &id("orders::create"),
+            EarnedGrade::Confirmed,
+            EarnedGrade::Confirmed,
+            true,
+        )
+        .link_sealed(
+            &id("pricing::quote"),
+            EarnedGrade::Confirmed,
+            EarnedGrade::Confirmed,
+            false,
+        )
+        .build();
+    assert_eq!(call.effective_grade(), EarnedGrade::Confirmed);
+    assert_eq!(evidence.lowest_from, Some(id("pricing::quote")));
+    let denial = evaluate(&support_scope(builtin::enforced()), &call).expect_err("unsealed");
+    assert_eq!(
+        serde_json::to_value(&denial.reason).expect("serializes"),
+        json!({"kind": "grade", "required": "enforced", "found": "confirmed",
+               "source": {"kind": "effect", "level": "write", "name": "orders:Orders"}})
+    );
+}
+
+#[test]
+fn link_without_a_seal_never_gives_enforced() {
+    let (call, _) = write_orders("orders::create")
+        .link(
+            &id("orders::create"),
+            EarnedGrade::Enforced,
+            EarnedGrade::Enforced,
+        )
+        .build();
+    assert_eq!(call.effective_grade(), EarnedGrade::Confirmed);
+    let (capped, _) = write_orders("orders::create")
+        .link_sealed(
+            &id("orders::create"),
+            EarnedGrade::Confirmed,
+            EarnedGrade::SelfDeclared,
+            true,
+        )
+        .build();
+    assert_eq!(capped.effective_grade(), EarnedGrade::SelfDeclared);
+}
