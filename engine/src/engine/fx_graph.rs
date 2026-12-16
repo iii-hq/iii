@@ -280,16 +280,17 @@ impl FxGraphs {
         changed | state.cap_retired(&seals)
     }
 
-    /// Whether the worker that registered `id` in `snapshot` has a recorded breach. The
+    /// The breach of the worker that registered `id` in `snapshot`, if any. The
     /// connection of a retained node has left: its worker is the one kept when it left.
-    fn breached(&self, namespace: &str, snapshot: &Snapshot, id: &FunctionId) -> bool {
-        let Some((seals, workers)) = self.seal_link() else {
-            return false;
-        };
-        let Some(view) = snapshot.function(id) else {
-            return false;
-        };
-        Uuid::parse_str(&view.owner)
+    fn breached(
+        &self,
+        namespace: &str,
+        snapshot: &Snapshot,
+        id: &FunctionId,
+    ) -> Option<crate::fx::refusal::Breached> {
+        let (seals, workers) = self.seal_link()?;
+        let view = snapshot.function(id)?;
+        let (namespace, worker) = Uuid::parse_str(&view.owner)
             .ok()
             .and_then(|owner| workers.fx_worker_of(&owner))
             .or_else(|| {
@@ -298,8 +299,13 @@ impl FxGraphs {
                     .retired
                     .get(&view.owner)
                     .map(|retired| retired.worker.clone())
-            })
-            .is_some_and(|(namespace, worker)| seals.is_breached(&namespace, &worker))
+            })?;
+        let unreadable = seals.breaches.breach_of(&namespace, &worker)?;
+        Some(crate::fx::refusal::Breached {
+            namespace,
+            worker,
+            unreadable,
+        })
     }
 
     pub(super) fn enable_policy(&self) {

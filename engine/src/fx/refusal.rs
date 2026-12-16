@@ -25,38 +25,67 @@ pub(crate) fn denial_error(
     ErrorBody::new("FX_DENIED", message).with_details(details)
 }
 
-/// Says why a function counts as unknown when its worker has a recorded breach (a
-/// connection its seal refused): an unknown function, or a call whose chain grade is
-/// unknown. For a chain, `lowest` (the function that set its grade) is asked first,
-/// then the called function. `breached` answers for one function. Other refusals stay
-/// as they are.
+/// The breach of the worker of a function, as a refusal explains it.
+pub(crate) struct Breached {
+    pub namespace: String,
+    pub worker: String,
+    /// The table was unreadable at start: only the operator ends the breach.
+    pub unreadable: bool,
+}
+
+/// Says why a function counts as unknown when its worker is breached (a connection its
+/// seal refused, or a breach table the engine could not read): an unknown function, or a
+/// call whose chain grade is unknown. For a chain, `lowest` (the function that set its
+/// grade) is asked first, then the called function. `breached` answers for one function.
+/// Other refusals stay as they are.
 pub(crate) fn explain_breach(
     mut error: ErrorBody,
     denial: &Denial,
     lowest: Option<&FunctionId>,
-    breached: impl Fn(&FunctionId) -> bool,
+    breached: impl Fn(&FunctionId) -> Option<Breached>,
 ) -> ErrorBody {
-    let function_id = match &denial.reason {
-        Reason::UnknownFunction { function_id } => Some(function_id).filter(|id| breached(id)),
+    let found = match &denial.reason {
+        Reason::UnknownFunction { function_id } => {
+            breached(function_id).map(|breach| (function_id, breach))
+        }
         Reason::Grade {
             found: EarnedGrade::Unknown,
             ..
         } => lowest
             .into_iter()
             .chain([&denial.function_id])
-            .find(|id| breached(id)),
+            .find_map(|id| breached(id).map(|breach| (id, breach))),
         _ => None,
     };
-    let Some(function_id) = function_id else {
+    let Some((function_id, breach)) = found else {
         return error;
     };
-    let message = format!(
-        "{} {function_id} counts as unknown because its worker has a recorded breach.",
-        error.message
+    let clear = format!(
+        "iii call engine::fx::clear-breach namespace={} worker={}",
+        breach.namespace, breach.worker
     );
-    let recovery = format!(
-        "A start of the worker of {function_id} from a new package, or engine::fx::clear-breach \
-         by the operator, ends the breach. Then its functions take the grades of their entries."
+    let (why, recovery) = if breach.unreadable {
+        (
+            "the breach table could not be read at start (a failed write of the table leaves \
+             it empty), so every worker counts as breached",
+            format!(
+                "Only the operator ends it, one worker at a time: {clear}. Then its functions \
+                 take the grades of their entries."
+            ),
+        )
+    } else {
+        (
+            "its worker has a recorded breach",
+            format!(
+                "A start of the worker of {function_id} from a new package, or \
+                 engine::fx::clear-breach by the operator ({clear}), ends the breach. Then its \
+                 functions take the grades of their entries."
+            ),
+        )
+    };
+    let message = format!(
+        "{} {function_id} counts as unknown because {why}.",
+        error.message
     );
     if let Some(details) = error.details.as_mut() {
         details.insert("missing_text".into(), Value::String(message.clone()));
@@ -101,6 +130,18 @@ mod tests {
 
     fn details_of(error: &ErrorBody) -> &Map<String, Value> {
         error.details.as_deref().expect("details")
+    }
+
+    fn breach_of(hit: bool, unreadable: bool) -> Option<Breached> {
+        hit.then(|| Breached {
+            namespace: "orders".into(),
+            worker: "orders".into(),
+            unreadable,
+        })
+    }
+
+    fn recorded(hit: bool) -> Option<Breached> {
+        breach_of(hit, false)
     }
 
     #[test]
@@ -194,7 +235,7 @@ mod tests {
         let denial = unknown_denial();
         let plain = denial_error(&denial, EarnedGrade::Unknown, &path(), "graph-v1");
         let error = explain_breach(plain.clone(), &denial, None, |id| {
-            id.as_str() == "orders::get"
+            recorded(id.as_str() == "orders::get")
         });
         let details = details_of(&error);
         assert!(
@@ -223,7 +264,7 @@ mod tests {
     fn other_refusals_and_unbreached_functions_are_unchanged() {
         let denial = unknown_denial();
         let plain = denial_error(&denial, EarnedGrade::Unknown, &path(), "graph-v1");
-        let same = explain_breach(plain.clone(), &denial, None, |_| false);
+        let same = explain_breach(plain.clone(), &denial, None, |_| None);
         assert_eq!(same.message, plain.message);
         assert_eq!(same.details, plain.details);
 
@@ -243,7 +284,7 @@ mod tests {
         assert!(matches!(grade.reason, Reason::Grade { .. }));
         let plain = denial_error(&grade, low.effective_grade(), &path(), "graph-v1");
         let explained = explain_breach(plain.clone(), &grade, None, |id| {
-            id.as_str() == "orders::delete"
+            recorded(id.as_str() == "orders::delete")
         });
         assert!(
             explained.message.ends_with(
@@ -252,7 +293,7 @@ mod tests {
             "{}",
             explained.message
         );
-        let same = explain_breach(plain.clone(), &grade, None, |_| false);
+        let same = explain_breach(plain.clone(), &grade, None, |_| None);
         assert_eq!(same.message, plain.message);
     }
 
@@ -262,7 +303,9 @@ mod tests {
         let low = call(&["orders:Orders"], &[], "unknown");
         let grade = evaluate(&scopes, &low).expect_err("no chain earns proven");
         let plain = denial_error(&grade, low.effective_grade(), &path(), "graph-v1");
-        let explained = explain_breach(plain, &grade, None, |id| id.as_str() == "orders::delete");
+        let explained = explain_breach(plain, &grade, None, |id| {
+            recorded(id.as_str() == "orders::delete")
+        });
         let change = details_of(&explained)["change"].as_str().unwrap();
         assert!(change.contains("No chain earns proven"), "{change}");
         assert!(change.contains("engine::fx::clear-breach"), "{change}");
@@ -276,7 +319,7 @@ mod tests {
         let plain = denial_error(&grade, low.effective_grade(), &path(), "graph-v1");
         let callee = FunctionId::new("stock::reserve").unwrap();
         let explained = explain_breach(plain.clone(), &grade, Some(&callee), |id| {
-            id.as_str() == "stock::reserve"
+            recorded(id.as_str() == "stock::reserve")
         });
         assert!(
             explained.message.ends_with(
@@ -289,7 +332,7 @@ mod tests {
         assert!(change.contains("worker of stock::reserve"), "{change}");
         // The called function is still asked when the lowest is not breached.
         let target = explain_breach(plain.clone(), &grade, Some(&callee), |id| {
-            id.as_str() == "orders::delete"
+            recorded(id.as_str() == "orders::delete")
         });
         assert!(
             target.message.ends_with(
@@ -298,5 +341,27 @@ mod tests {
             "{}",
             target.message
         );
+    }
+
+    #[test]
+    fn an_unreadable_table_tells_the_operator_the_exact_clear() {
+        let denial = unknown_denial();
+        let plain = denial_error(&denial, EarnedGrade::Unknown, &path(), "graph-v1");
+        let error = explain_breach(plain, &denial, None, |_| breach_of(true, true));
+        assert!(
+            error.message.ends_with(
+                "orders::get counts as unknown because the breach table could not be read at \
+                 start (a failed write of the table leaves it empty), so every worker counts as \
+                 breached."
+            ),
+            "{}",
+            error.message
+        );
+        let change = details_of(&error)["change"].as_str().unwrap();
+        assert!(
+            change.contains("iii call engine::fx::clear-breach namespace=orders worker=orders"),
+            "{change}"
+        );
+        assert!(!change.contains("new package"), "{change}");
     }
 }

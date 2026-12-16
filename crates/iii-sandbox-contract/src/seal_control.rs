@@ -417,6 +417,10 @@ pub struct FxBreachesResponse {
     /// the operator clears it. The time the engine found it unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable_since_ms: Option<u64>,
+    /// True when a write of the table failed and the engine could not empty the table either:
+    /// a breach since the last write survives only until the engine restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_persisted: bool,
 }
 
 /// `fx-breaches.v1.json`.

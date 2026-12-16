@@ -313,9 +313,9 @@ fn control_fixture() -> Value {
 #[test]
 fn seal_control_fixture_round_trips_and_redacts_in_debug() {
     use iii_sandbox_contract::{
-        ContentDigest, EngineBootstrap, FxBreachEvent, FxBreachTable, FxClearBreachRequest,
-        FxClearBreachResponse, SealArmRequest, SealControlResponse, SealEventsRequest,
-        SealReadyRequest, SealRevokeRequest, SealState, TokenHash,
+        ContentDigest, EngineBootstrap, FxBreachEvent, FxBreachTable, FxBreachesResponse,
+        FxClearBreachRequest, FxClearBreachResponse, SealArmRequest, SealControlResponse,
+        SealEventsRequest, SealReadyRequest, SealRevokeRequest, SealState, TokenHash,
     };
 
     let f = control_fixture();
@@ -349,6 +349,10 @@ fn seal_control_fixture_round_trips_and_redacts_in_debug() {
     let table = round_trip::<FxBreachTable>(&f["table"]);
     assert_eq!(table.version, 1);
     round_trip::<FxClearBreachRequest>(&f["clear_breach"]);
+    assert!(round_trip::<FxBreachesResponse>(&f["breaches_response"]).not_persisted);
+    let mut persisted = f["breaches_response"].clone();
+    remove(&mut persisted, "not_persisted");
+    assert!(!round_trip::<FxBreachesResponse>(&persisted).not_persisted);
     round_trip::<FxClearBreachResponse>(&f["clear_breach_response"]);
     assert_eq!(
         round_trip::<SealControlResponse>(&f["armed"]).state,

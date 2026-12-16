@@ -334,6 +334,87 @@ async fn an_unreadable_table_whose_replacement_is_not_written_fails_closed_at_th
     assert!(read_table(&table).unreadable_since_ms.is_some());
 }
 
+fn failing_empties(engine: &Engine, on: bool) {
+    engine
+        .fx_seal
+        .breaches
+        .fail_empties
+        .store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+const NO_BREACH: &[u8] = br#"{"version":1,"breaches":[],"cleared":[]}"#;
+
+fn not_persisted_listed(engine: &Engine) -> bool {
+    engine
+        .fx_seal
+        .breaches
+        .list(&FxBreachesRequest::default())
+        .not_persisted
+}
+
+#[tokio::test]
+async fn a_failed_write_never_empties_the_unreadable_table_kept_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, b"{not json").unwrap();
+    let engine = engine();
+    failing_writes(&engine, true);
+    engine.fx_seal.breaches.load(&table, now_ms());
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json", "{path:?}");
+    }
+    assert!(
+        !not_persisted_listed(&engine),
+        "the next start fails closed"
+    );
+}
+
+#[tokio::test]
+async fn a_table_that_can_be_neither_written_nor_emptied_lists_the_breach_as_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, NO_BREACH).unwrap();
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    assert!(!not_persisted_listed(&engine));
+    failing_writes(&engine, true);
+    failing_empties(&engine, true);
+
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(
+        error.message.contains("only until the engine restarts"),
+        "{}",
+        error.message
+    );
+    assert!(
+        engine.fx_seal.is_breached("orders", "orders"),
+        "kept in memory"
+    );
+    assert!(not_persisted_listed(&engine));
+    assert_eq!(
+        std::fs::read(&table).unwrap(),
+        NO_BREACH,
+        "the old table stays"
+    );
+
+    failing_writes(&engine, false);
+    failing_empties(&engine, false);
+    assert!(
+        engine
+            .fx_clear_breach("orders".into(), "orders".into(), None)
+            .unwrap()
+    );
+    assert!(
+        !not_persisted_listed(&engine),
+        "a later write rewrites the whole table"
+    );
+}
+
 /// Makes `dir` read-only for the test: no file in it can be written, renamed or made. `false`
 /// when the mode does not hold (as root): the test then has nothing to show.
 #[cfg(unix)]
@@ -382,6 +463,48 @@ async fn a_failed_write_keeps_the_breach_and_reports_not_persisted() {
     assert!(
         engine.fx_seal.is_breached("orders", "orders"),
         "a clear that is not written changes nothing"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_write_empties_the_table_so_the_next_start_breaches_every_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, NO_BREACH).unwrap();
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    if !read_only(dir.path(), true) {
+        return;
+    }
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    let on_disk = std::fs::read(&table).unwrap();
+    read_only(dir.path(), false);
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(
+        error
+            .message
+            .contains("iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>"),
+        "{}",
+        error.message
+    );
+    assert!(on_disk.is_empty(), "emptied in place");
+    assert!(!not_persisted_listed(&engine));
+    assert!(
+        !engine.fx_seal.is_breached("orders", "billing"),
+        "the memory stays as it is"
+    );
+
+    let restarted = engine_at(&table);
+    assert!(restarted.fx_seal.is_breached("orders", "orders"));
+    assert!(restarted.fx_seal.is_breached("orders", "billing"));
+    assert!(
+        restarted
+            .fx_seal
+            .breaches
+            .list(&FxBreachesRequest::default())
+            .unreadable_since_ms
+            .is_some()
     );
 }
 

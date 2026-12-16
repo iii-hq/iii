@@ -1513,16 +1513,25 @@ and the engine starts again.
 
 When the engine cannot write a breach that it records, it keeps the breach in memory, and the
 control call that brought the breach fails with `FX_BREACH_NOT_PERSISTED`. This is also true when
-the engine refuses that page for another reason. A breach kept only in memory is lost when the
-engine restarts.
+the engine refuses that page for another reason. A failed write of the table, a clear included,
+leaves the table empty and so unreadable: the next start counts every worker as breached because
+the table write failed. The operator then clears each worker with
+`iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>`. The `change` of an
+`FX_DENIED` refusal that names a function of such a worker gives this command. The engine empties
+the table in place, so it needs no write access to the folder.
 
-| Function                   | Input                     | Output                                       |
-| -------------------------- | ------------------------- | -------------------------------------------- |
-| `engine::fx::breaches`     | `{ namespace?, worker? }` | `{ breaches, clears, unreadable_since_ms? }` |
-| `engine::fx::clear-breach` | `{ namespace, worker }`   | `{ cleared, reason: "operator" }`            |
+If the host can neither write nor truncate the table, a breach survives only until the engine
+restarts. The engine then logs the error code, and `engine::fx::breaches` returns
+`not_persisted: true` until a later write of the whole table succeeds.
+
+| Function                   | Input                     | Output                                                       |
+| -------------------------- | ------------------------- | ------------------------------------------------------------ |
+| `engine::fx::breaches`     | `{ namespace?, worker? }` | `{ breaches, clears, unreadable_since_ms?, not_persisted? }` |
+| `engine::fx::clear-breach` | `{ namespace, worker }`   | `{ cleared, reason: "operator" }`                            |
 
 `engine::fx::breaches` lists the active breaches and the last clear of each worker. Both filters are
-optional. `unreadable_since_ms` is the time the engine found the table unreadable.
+optional. `unreadable_since_ms` is the time the engine found the table unreadable. `not_persisted`
+is `true` when a write of the table failed and the engine could not empty the table either.
 
 | Breach field     | Meaning                                                               |
 | ---------------- | --------------------------------------------------------------------- |
