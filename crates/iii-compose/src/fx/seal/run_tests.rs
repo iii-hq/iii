@@ -264,8 +264,11 @@ async fn an_adapter_without_worker_seal_refuses_before_any_launch() {
     });
     let refusal = check_adapter(fake.as_ref()).await.unwrap_err();
     assert_eq!(refusal.code, ADAPTER_UNSUPPORTED);
-    let silent = Fake::with(|_, _, _| refused("function_not_found", false));
-    let refusal = check_adapter(silent.as_ref()).await.unwrap_err();
+    assert!(super::super::checks::PERMANENT.contains(&refusal.code));
+    // It answers, but not as an adapter that seals: no retry changes that.
+    let unreadable =
+        Fake::with(|name, _, _| (name == "adapter::info").then(|| Ok(json!({"adapter": 1}))));
+    let refusal = check_adapter(unreadable.as_ref()).await.unwrap_err();
     assert_eq!(refusal.code, ADAPTER_UNSUPPORTED);
     assert_eq!(
         check_adapter(Fake::new().as_ref()).await.unwrap(),
@@ -291,6 +294,18 @@ async fn an_adapter_without_worker_seal_refuses_before_any_launch() {
         (None, None, true, true)
     );
     assert_eq!(fake.names(), ["adapter::info"]);
+}
+
+/// An adapter that does not answer `adapter::info` (absent, down, or restarting) is unavailable:
+/// a later attempt can find it, so the refusal is not permanent.
+#[tokio::test]
+async fn an_adapter_that_does_not_answer_is_unavailable_not_unsupported() {
+    for (code, transient) in [("function_not_found", false), ("timeout", true)] {
+        let silent = Fake::with(move |_, _, _| refused(code, transient));
+        let refusal = check_adapter(silent.as_ref()).await.unwrap_err();
+        assert_eq!(refusal.code, ADAPTER_UNAVAILABLE, "{code}");
+        assert!(!super::super::checks::PERMANENT.contains(&refusal.code));
+    }
 }
 
 #[tokio::test]

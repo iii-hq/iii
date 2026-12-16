@@ -2454,17 +2454,7 @@ mod sealed_tests {
         use crate::fx::seal::run::tests::Fake;
         let fake = Fake::new();
         let (_dir, project) = sealed_project(", restart: always", &fake).await;
-        // The run ends on its own, not with an unconfirmed stop: the restart policy applies.
-        {
-            let inner = project.inner.lock().await;
-            match &inner.children["api"] {
-                crate::lifecycle::Child::Sealed(run) => {
-                    run.stop(iii_sandbox_contract::SealRevokeReason::Stop, Duration::ZERO)
-                        .await
-                }
-                crate::lifecycle::Child::Process(_) => unreachable!(),
-            }
-        }
+        end_sealed_run(&project).await;
         project.reap_unexpected_exits().await;
         let inner = project.inner.lock().await;
         let record = &inner.state.containers["api"];
@@ -2484,6 +2474,52 @@ mod sealed_tests {
                 .is_none_or(|attempt| attempt.due.is_none()),
             "a retry is due"
         );
+    }
+
+    /// iii fx: an adapter that does not answer `adapter::info`, down or restarting after a crash,
+    /// is no permanent refusal: the supervisor tries the start again.
+    #[tokio::test]
+    async fn an_unavailable_adapter_is_retried_by_the_supervisor() {
+        use crate::fx::seal::run::tests::Fake;
+        let fake = Fake::new();
+        let (dir, project) = sealed_project(", restart: always", &fake).await;
+        // Compose manages this engine, and no adapter answers on it.
+        project
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(dir.path()));
+        end_sealed_run(&project).await;
+        project.reap_unexpected_exits().await;
+        let inner = project.inner.lock().await;
+        let record = &inner.state.containers["api"];
+        assert_eq!(record.status, ChildStatus::Restarting, "{record:?}");
+        assert!(
+            record
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(crate::fx::seal::checks::ADAPTER_UNAVAILABLE)),
+            "{record:?}"
+        );
+        assert!(
+            inner
+                .restarts
+                .attempts
+                .get("api")
+                .is_some_and(|attempt| attempt.due.is_some()),
+            "no retry is due"
+        );
+    }
+
+    /// Ends the sealed run of `api` with a confirmed stop, as a run that ends on its own: the
+    /// restart policy applies.
+    async fn end_sealed_run(project: &Project) {
+        let inner = project.inner.lock().await;
+        match &inner.children["api"] {
+            crate::lifecycle::Child::Sealed(run) => {
+                run.stop(iii_sandbox_contract::SealRevokeReason::Stop, Duration::ZERO)
+                    .await
+            }
+            crate::lifecycle::Child::Process(_) => unreachable!(),
+        }
     }
 
     /// iii fx: a file edit restarts a sealed worker; when its stop is not confirmed, the `up`
