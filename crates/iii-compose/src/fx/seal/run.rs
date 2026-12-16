@@ -758,7 +758,8 @@ impl ClientTransport {
     }
 }
 
-fn call_error(error: iii_sdk::Error) -> CallError {
+/// An SDK error as [`ClientTransport`] gives it: no answer is transient; a remote code passes.
+pub fn call_error(error: iii_sdk::Error) -> CallError {
     match error {
         iii_sdk::Error::NotConnected | iii_sdk::Error::Timeout => CallError {
             code: None,

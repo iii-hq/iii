@@ -217,3 +217,221 @@ async fn a_breach_is_listed_survives_a_restart_and_the_operator_clears_it() {
     operator.shutdown_async().await;
     control.shutdown_async().await;
 }
+
+/// Compose's sealed run driver against this engine: arm, `worker::start-sealed`, ready, the
+/// relayed pages, revoke and the final page. Only the adapter is a fake; it binds a real guest
+/// to the sealed listener with the run token of the start.
+mod driver {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU16;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use futures::future::BoxFuture;
+    use iii_compose::fx::seal::run::{
+        CallError, SealTransport, SealedRun, SealedStart, call_error,
+    };
+    use iii_compose::fx::seal::{InterfaceSource, PathBase, Provenance, SealInput, compile};
+    use iii_compose::fx::trust::Ceiling;
+    use iii_compose::process::Outcome;
+    use iii_sandbox_contract::{
+        ContentDigest, ControlSecret, SealRevokeReason, WorkerSource, sealed_engine_destination,
+    };
+    use iii_sdk::IIIClient;
+
+    use super::*;
+    use crate::common::fx_seal::{SECRET, digest};
+
+    const NS: &str = "shop";
+    const WORKER: &str = "api";
+
+    struct Compose {
+        control: IIIClient,
+        sealed_url: String,
+        guest: Mutex<Option<IIIClient>>,
+        stopped: AtomicBool,
+    }
+
+    impl Compose {
+        /// The fake adapter: a refusal at sequence 1 while the guest runs, and one at
+        /// sequence 2 that only the final page after the stop carries.
+        fn adapter_reply(&self, suffix: &str, payload: &Value) -> Value {
+            match suffix {
+                "worker::start-sealed" => {
+                    let token = payload["env"]["III_TOKEN"].as_str().unwrap();
+                    let sdk = guest(&self.sealed_url, WORKER, NS, token);
+                    sdk.register_function(
+                        "api::ping",
+                        RegisterFunction::new_async(|_: Value| async move { Ok(json!("pong")) }),
+                    );
+                    *self.guest.lock().unwrap() = Some(sdk);
+                    json!({
+                        "run": {"vm_id": "vm-1", "instance": 1, "seal_id": payload["seal"]["seal_id"]},
+                        "boundary": "vm",
+                    })
+                }
+                "worker::seal-events" => {
+                    let after = payload["after"].as_u64().unwrap();
+                    let stopped = self.stopped.load(Ordering::SeqCst);
+                    let events: Vec<Value> = if (!stopped && after == 0) || (stopped && after == 1)
+                    {
+                        let host = if stopped {
+                            "198.51.100.7"
+                        } else {
+                            "203.0.113.9"
+                        };
+                        vec![
+                            json!({"sequence": after + 1, "at_ms": 1_700_000_000_000_u64, "host": host, "port": 443}),
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    let next = after + events.len() as u64;
+                    json!({"run": payload["run"], "events": events, "next": next, "dropped": 0})
+                }
+                "worker::status" | "worker::stop" => {
+                    if suffix == "worker::stop" {
+                        self.stopped.store(true, Ordering::SeqCst);
+                    }
+                    let state = if self.stopped.load(Ordering::SeqCst) {
+                        "stopped"
+                    } else {
+                        "running"
+                    };
+                    json!({
+                        "vm_id": payload["vm_id"], "instance": payload["instance"], "state": state,
+                        "exit_code": 0, "signal": null, "started_at_ms": 1, "ended_at_ms": null,
+                    })
+                }
+                other => panic!("the driver called {other}"),
+            }
+        }
+    }
+
+    impl SealTransport for Compose {
+        fn adapter(
+            &self,
+            suffix: &'static str,
+            payload: Value,
+            _: Duration,
+        ) -> BoxFuture<'_, Result<Value, CallError>> {
+            Box::pin(async move { Ok(self.adapter_reply(suffix, &payload)) })
+        }
+
+        fn engine(
+            &self,
+            function: &'static str,
+            payload: Value,
+            _: Duration,
+        ) -> BoxFuture<'_, Result<Value, CallError>> {
+            Box::pin(async move {
+                call(&self.control, function, payload)
+                    .await
+                    .map_err(call_error)
+            })
+        }
+
+        fn follow_logs(&self, _: String, _: String) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                while !self.stopped.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        }
+    }
+
+    fn sealed_start(sealed_port: u16) -> SealedStart {
+        let destination = sealed_engine_destination(NonZeroU16::new(sealed_port).unwrap());
+        let empty = BTreeMap::new();
+        let seal = compile(&SealInput {
+            interface: InterfaceSource::Absent,
+            provenance: Provenance::PathCurrent,
+            ceiling: Ceiling::Confirmed,
+            env: &empty,
+            config: &Value::Null,
+            operator_config: &Value::Null,
+            paths: PathBase {
+                compose_dir: "/srv/app",
+                home: None,
+            },
+            engine: &destination,
+            library: &[],
+            protected: &[],
+        })
+        .unwrap();
+        let token = iii_compose::fx::seal::run::run_token().unwrap();
+        SealedStart {
+            control: ControlSecret::from_bytes(SECRET),
+            namespace: NS.into(),
+            worker: WORKER.into(),
+            auth: "project-token".into(),
+            state_key: "state".into(),
+            source: WorkerSource::Local {
+                host_path: "/srv/app/api".into(),
+                run_override: None,
+            },
+            env: BTreeMap::from([("III_TOKEN".to_string(), token.clone())]),
+            token,
+            engine_url: format!("ws://127.0.0.1:{sealed_port}"),
+            build: None,
+            seal,
+            package: ContentDigest::try_from(digest('1')).unwrap(),
+            fx: Some(json!({"ceiling": "confirmed"})),
+            config_name: Some("shop-api".into()),
+        }
+    }
+
+    async fn breaches(control: &IIIClient) -> Value {
+        call(control, "engine::fx::breaches", json!({"namespace": NS}))
+            .await
+            .unwrap()["breaches"]
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn compose_drives_a_sealed_run_on_the_real_engine() {
+        let engine = SealedEngine::start().await;
+        let compose = Arc::new(Compose {
+            control: trusted(&engine.main, "compose"),
+            sealed_url: engine.sealed_url(),
+            guest: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+        });
+        let run = SealedRun::start(compose.clone(), sealed_start(engine.sealed.port()), || {
+            Ok(ContentDigest::try_from(digest('1')).unwrap())
+        })
+        .await
+        .expect("the engine arms and takes the receipt");
+        let owner = engine.owner_of(NS, "api::ping").await;
+        assert!(engine.engine().live_seal(&owner).is_some(), "live");
+
+        // The first relayed page carries a refusal: a breach, and the run stays live.
+        let mut listed = Value::Null;
+        for _ in 0..100 {
+            listed = breaches(&compose.control).await;
+            if listed[0]["count"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(listed[0]["worker"], WORKER, "{listed}");
+        assert_eq!(listed[0]["count"], 1, "{listed}");
+        assert!(engine.engine().live_seal(&owner).is_some());
+        assert!(engine.engine().fx_breached(&owner));
+
+        // Stop: catch-up page, revoke, stop, then the final page with the last refusal.
+        run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+        assert!(matches!(run.poll(), Outcome::Exited(_)));
+        assert!(run.failure().is_none(), "{:?}", run.failure());
+        assert!(engine.engine().live_seal(&owner).is_none());
+        let listed = breaches(&compose.control).await;
+        assert_eq!(listed[0]["count"], 2, "{listed}");
+        assert_eq!(listed[0]["last"]["host"], "198.51.100.7");
+
+        let sdk = compose.guest.lock().unwrap().take();
+        if let Some(sdk) = sdk {
+            sdk.shutdown_async().await;
+        }
+        compose.control.shutdown_async().await;
+    }
+}
