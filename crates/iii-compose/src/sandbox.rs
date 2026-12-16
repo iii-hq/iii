@@ -1483,20 +1483,51 @@ pub(crate) async fn own_vm_running(ctx: &LifecycleCtx<'_>, key: &str) -> Option<
     matches!(status.state, State::Running).then_some(latest)
 }
 
-/// Stops what [`own_vm_running`] finds, for a start that must boot the VM anew or a `down`, and
-/// says whether it found one. One that does not stop keeps the name, which the start then refuses.
-pub(crate) async fn stop_own_vm(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
+/// What [`stop_own_vm`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VmStop {
+    /// It found none running.
+    None,
+    /// The adapter confirmed the stop.
+    Stopped,
+    /// One ran, and the adapter did not confirm its stop.
+    Unconfirmed,
+}
+
+impl VmStop {
+    /// Whether it found one running.
+    pub(crate) fn found(self) -> bool {
+        self != Self::None
+    }
+}
+
+/// Stops what [`own_vm_running`] finds, for a start that must boot the VM anew or a `down`. One
+/// that does not stop keeps the name, which the start then refuses.
+pub(crate) async fn stop_own_vm(ctx: &LifecycleCtx<'_>, key: &str) -> VmStop {
     let Some(running) = own_vm_running(ctx, key).await else {
-        return false;
+        return VmStop::None;
     };
-    let _ = worker_stop(
+    let reply = worker_stop(
         ctx.engine.client(),
         &running,
         ctx.sandbox_token,
         ctx.file.stop_timeout,
     )
     .await;
-    true
+    if says_ended(&reply) {
+        VmStop::Stopped
+    } else {
+        VmStop::Unconfirmed
+    }
+}
+
+/// Whether a `worker::stop` or `worker::status` reply says that the boot ended: stopped, exited,
+/// or gone from the adapter (S504). No answer, and a boot superseded by another, say nothing.
+fn says_ended(reply: &std::result::Result<WorkerStatus, iii_sdk::Error>) -> bool {
+    match reply {
+        Ok(status) => matches!(status.state, State::Exited | State::Stopped),
+        Err(error) => sandbox_code(error) == Some(SandboxErrorCode::S504),
+    }
 }
 
 /// [`call`] for `destroy_vm`: retry idempotent adapter calls after an engine reconnect,

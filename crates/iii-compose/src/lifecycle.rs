@@ -919,6 +919,7 @@ async fn restart_one_scoped(
             .is_some_and(|container| container.fx.sealed);
         let released = async {
             if retry.is_none() || sealed {
+                // A sealed start checks this stop again, before it goes on.
                 crate::sandbox::stop_own_vm(ctx, key).await;
             } else if crate::sandbox::own_vm_running(ctx, key).await.is_some() {
                 return Ok(());
@@ -1245,7 +1246,7 @@ async fn down_scoped(
         if !children.contains_key(&key) {
             // The VM of a killed `iii call sandbox::start` stays up until its lease ends, and the
             // next `up` would reattach to it.
-            let changed = crate::sandbox::stop_own_vm(ctx, &key).await;
+            let changed = crate::sandbox::stop_own_vm(ctx, &key).await.found();
             if changed {
                 let _ = await_name_release(ctx, &key).await;
                 report::stopped(&key);
@@ -1858,10 +1859,25 @@ async fn sealed_preflight_inner(
     let limits = crate::fx::seal::run::check_adapter(&transport)
         .await
         .map_err(|refusal| sealed_refusal(key, refusal))?;
-    if crate::sandbox::stop_own_vm(ctx, key).await {
-        let _ = await_name_release(ctx, key).await;
+    // Goes on only once the adapter confirms the stop, and the engine lets go of the name.
+    match crate::sandbox::stop_own_vm(ctx, key).await {
+        crate::sandbox::VmStop::None => {}
+        crate::sandbox::VmStop::Stopped => await_name_release(ctx, key).await?,
+        crate::sandbox::VmStop::Unconfirmed => return Err(earlier_run_unconfirmed(key)),
     }
     Ok(limits)
+}
+
+/// iii fx: the adapter did not confirm that an earlier run of container `key` ended.
+fn earlier_run_unconfirmed(key: &str) -> ComposeError {
+    sealed_refusal(
+        key,
+        crate::fx::seal::checks::Refusal::new(
+            crate::fx::seal::checks::STOP_UNCONFIRMED,
+            "the adapter did not confirm that an earlier run of the worker ended; it is not \
+             started again until a start stops it",
+        ),
+    )
 }
 
 fn sealed_refusal(key: &str, refusal: crate::fx::seal::checks::Refusal) -> ComposeError {
@@ -2929,6 +2945,46 @@ containers:
         let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
         assert_eq!(result.status, OpStatus::Failed, "{result:?}");
         assert_eq!(result.primary_error.as_ref().unwrap().code, unconfirmed);
+    }
+
+    /// iii fx: a sealed start stops a run of the worker left from before. When the adapter does
+    /// not confirm that stop, the start goes no further.
+    #[tokio::test]
+    async fn a_sealed_start_does_not_go_on_past_an_earlier_run_that_did_not_stop() {
+        use crate::sandbox::tests::{answered, not_found, refused, status};
+        let mut parts = SealedParts::with_engine(|function, data| match function {
+            "engine::workers::list" => answered(serde_json::json!({
+                "workers": [{ "name": "api", "namespace": "shop" }]
+            })),
+            "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                "contract": {"major": 1, "minor": 8},
+                "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+            })),
+            // The boot probe names live instance 7, which runs.
+            "sandbox-libkrun::worker::status" if data["instance"] == 0 => {
+                refused(iii_sandbox_contract::SandboxErrorCode::S503, 7)
+            }
+            "sandbox-libkrun::worker::status" => {
+                answered(status(iii_sandbox_contract::State::Running, None, None))
+            }
+            // No answer to the stop.
+            _ => not_found(),
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        parts
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                parts.dir.path(),
+            ));
+        let error = sealed_preflight(&parts.ctx(), "api").await.unwrap_err();
+        assert_eq!(
+            error.code(),
+            crate::fx::seal::checks::STOP_UNCONFIRMED,
+            "{error}"
+        );
     }
 
     /// iii fx: a confirmed stop for a reconfiguration, then a start that fails, leaves the
