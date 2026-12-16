@@ -1165,7 +1165,10 @@ The key is a worker's own; the file's `fx` group does not take it.
 engine:
   url: ws://127.0.0.1:49134
 containers:
-  # sandbox-libkrun: the project's sandbox adapter, as compose::add writes it.
+  # The project's sandbox adapter. It must offer worker.seal: see the table below.
+  sandbox-libkrun:
+    worker: package://api.workers.iii.dev/sandbox-libkrun
+    version: "^0.5"
   orders:
     worker: path://./orders
     start_after: [sandbox-libkrun]
@@ -1176,13 +1179,13 @@ containers:
       run: iii call sandbox::start worker=orders
 ```
 
-| Requirement                                                                                                        | Otherwise                      |
-| ------------------------------------------------------------------------------------------------------------------ | ------------------------------ |
-| The worker runs in a VM: `scripts.build` is `iii call sandbox::build`, `scripts.run` is `iii call sandbox::start`. | `FX_SEALED_NEEDS_VM`           |
-| The worker is not the sandbox adapter.                                                                             | `FX_SEALED_ADAPTER`            |
-| `environment` does not set `III_TOKEN`.                                                                            | `FX_SEALED_RESERVED_ENV`       |
-| The file has an `engine:` section, so Compose starts the engine.                                                   | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
-| The adapter has contract 1.8 and the `worker.seal` feature.                                                        | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
+| Requirement                                                                                                                                                                 | Otherwise                      |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| The worker runs in a VM: `scripts.build` is `iii call sandbox::build`, `scripts.run` is `iii call sandbox::start worker=<name>`, with no other argument such as `command=`. | `FX_SEALED_NEEDS_VM`           |
+| The worker is not the sandbox adapter.                                                                                                                                      | `FX_SEALED_ADAPTER`            |
+| `environment` does not set `III_TOKEN`.                                                                                                                                     | `FX_SEALED_RESERVED_ENV`       |
+| The file has an `engine:` section, so Compose starts the engine.                                                                                                            | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
+| The adapter has contract 1.8 and the `worker.seal` feature.                                                                                                                 | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
 
 Both sealed boundaries, VM and jail, need a delegated cgroup v2 parent on the host, with the `cpu`,
 `memory`, and `pids` controllers. Without it, the adapter does not offer `worker.seal`. The adapter
@@ -1196,7 +1199,8 @@ At each start, after the build, `pre_run`, and the compare, Compose makes the se
 
 - **Network.** The addresses of the effects, IPv4 only, at most 4096, and the engine's sealed
   listener. No other address of the engine or of the host's loopback: no port of an
-  `iii-worker-manager` listener of the engine, on any host.
+  `iii-worker-manager` listener of the engine, on any host. A listener with `port: 0` binds a port
+  Compose cannot know, so a sealed start fails with `FX_SEAL_OPERATOR_PLANE`.
 - **Files and folders.** The paths of the effects. A file or a folder is read-only, or writable when
   an effect writes or deletes in it. The adapter's `adapter::info` gives its limits in
   `seal_limits`: a writable folder needs `writable_folders`, and a cap on files or folders applies
@@ -1237,7 +1241,9 @@ These refusals, and the requirements above, are not retried: `restart` does not 
   lease stops a boot that started.
 - A failure after the start: `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, an engine code such as
   `FX_SEAL_BUSY`, or no registration before `startup_timeout`. Compose takes the worker's access
-  away, then stops the run.
+  away, then stops the run. An answer to the sealed start that does not read is `FX_SEAL_RECEIPT`
+  too: Compose stops the run it names, or the adapter's lease stops the boot when it names no run
+  of this seal.
 
 A diagnostic never shows a value of a variable or of the configuration.
 
@@ -1253,8 +1259,12 @@ does not answer in time is sent again at the next poll. The run ends, and `resta
 - The adapter loses the evidence, or a page of it is not correct: `FX_SEAL_LOST`.
 - The engine refuses a page: its code, unchanged, such as `FX_SEAL_GAP`, `FX_SEAL_INVALID`, or
   `FX_BREACH_NOT_PERSISTED`. A code that Compose does not know is `FX_SEAL_CONTROL`.
+- The engine takes a page with lost events, which makes the run invalid: `FX_SEAL_INVALID`.
 
-A stop first takes the worker's access away, then stops it, then sends the last evidence. A stop
+A stop first takes the worker's access away, then stops it, then sends the last evidence. When the
+last evidence does not reach the engine (no answer in time, or a refusal), Compose prints
+`FX_SEAL_LOST` or the engine's code, and the run does not end clean: a worker that exits on its
+own ends with that code, not as a clean exit. A stop
 that the adapter does not confirm leaves the worker `failed` with `FX_SEAL_STOP_UNCONFIRMED`, and
 `restart` does not apply. This is true for the stop of a run and for the stop of a start that fails
 or is interrupted. `compose::down` and `compose::remove` then fail with this code, and the rollback
