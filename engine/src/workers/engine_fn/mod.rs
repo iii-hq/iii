@@ -998,8 +998,9 @@ impl EngineFunctionsWorker {
             let ceiling = host.map_or(iii_fx_policy::EarnedGrade::Confirmed, |host| {
                 self.engine.effective_ceiling(&host)
             });
-            let sealed = host.is_some_and(|host| self.engine.live_seal(&host).is_some());
-            crate::fx::enforced::shown_grade(effects.grade, ceiling, sealed)
+            // No graph node ties this handler to the owner: never `enforced` (the owner
+            // may run a replacement of it).
+            crate::fx::enforced::shown_grade(effects.grade, ceiling, false)
         });
         let (bound_owner_id, bound) = match publication {
             Some((owner, bound)) => (Some(owner.to_string()), Some(bound)),

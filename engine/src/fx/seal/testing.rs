@@ -155,6 +155,26 @@ pub(crate) fn ready(
         .expect("ready")
 }
 
+/// [`ready`] without the lease watcher: after the lease the views still count the seal, as
+/// between the lease end and the watcher's tick.
+pub(crate) fn ready_unwatched(engine: &Engine, seal: &TestSeal, boundary: SealBoundary) {
+    let request: iii_sandbox_contract::SealReadyRequest = serde_json::from_value(json!({
+        "control_token": secret().as_str(),
+        "namespace": seal.namespace,
+        "worker": seal.worker,
+        "package": digest('2'),
+        "receipt": {"run": seal.run, "boundary": boundary},
+    }))
+    .unwrap();
+    let now = tokio::time::Instant::now();
+    let answer = engine
+        .fx_seal
+        .with_binding(&seal.namespace, &seal.worker, now, |binding| {
+            binding.ready(&request, now)
+        });
+    engine.settle(answer).expect("ready");
+}
+
 /// One continuous page at the cursor, with refused connections to `refused` and `dropped`
 /// lost events. `last`: the final page after the end of the run.
 pub(crate) fn page(

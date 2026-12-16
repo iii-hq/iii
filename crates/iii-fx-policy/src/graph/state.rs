@@ -222,14 +222,13 @@ impl NamespaceGraph {
         !changed.is_empty()
     }
 
-    /// Lowers the ceiling of every disconnected registration of `owner` to
-    /// `ceiling`, when it is higher, and publishes once. Callers keep reading a
-    /// retained node, so a breach recorded after its owner left must reach them.
-    /// Returns whether any ceiling changed.
-    pub fn lower_retained_ceiling(&mut self, owner: &str, ceiling: EarnedGrade) -> bool {
+    /// Sets the ceiling of every disconnected registration of `owner`, and publishes
+    /// once. Callers keep reading a retained node: a breach recorded after its owner
+    /// left must reach them, and so must its clear. Returns whether any ceiling changed.
+    pub fn set_retained_ceiling(&mut self, owner: &str, ceiling: EarnedGrade) -> bool {
         let mut changed = Vec::new();
         for (id, node) in &mut self.nodes {
-            if !node.live && node.owner == owner && node.ceiling > ceiling {
+            if !node.live && node.owner == owner && node.ceiling != ceiling {
                 node.ceiling = ceiling;
                 changed.push(id.clone());
             }

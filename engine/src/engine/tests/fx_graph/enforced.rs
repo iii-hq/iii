@@ -728,3 +728,41 @@ async fn a_registration_racing_ready_ends_enforced() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn info_never_shows_enforced_once_the_lease_has_ended() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    testing::ready_unwatched(&engine, &seal, SealBoundary::Vm);
+    assert_eq!(info_grade(&engine, "orders::create").await, "enforced");
+
+    tokio::time::advance(Duration::from_millis(10_001)).await;
+    // No watcher ran: the graph still counts the seal.
+    assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Enforced);
+    assert!(engine.live_seal(&orders.id).is_none());
+    assert_eq!(info_grade(&engine, "orders::create").await, "confirmed");
+}
+
+#[tokio::test]
+async fn info_never_grades_a_handler_by_a_seal_the_graph_does_not_tie_to_it() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+    assert_eq!(info_grade(&engine, "orders::create").await, "enforced");
+
+    // Another handler under the id, as `info` can hold across a replacement: no
+    // publication ties it to the live seal of the owner.
+    let mut other = engine.functions.get(NS, "orders::create").unwrap();
+    other.handler = Arc::new(|_, _, _, _| Box::pin(async { FunctionResult::NoResult }));
+    other.encoded_handler = None;
+    engine
+        .functions
+        .register_function_ns(NS, "orders::create".into(), other);
+    assert_eq!(engine.function_owner(NS, "orders::create"), Some(orders.id));
+    assert!(engine.live_seal(&orders.id).is_some());
+    assert_eq!(info_grade(&engine, "orders::create").await, "confirmed");
+}

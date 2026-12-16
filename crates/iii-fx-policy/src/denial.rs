@@ -124,7 +124,10 @@ fn missing_text(denial: &Denial, origin: &str) -> String {
                 source_label(source)
             );
             if *required == PolicyGrade::Enforced && *found == EarnedGrade::Confirmed {
-                text.push_str(" A function on the chain does not run under a live seal.");
+                text.push_str(
+                    " A function on the chain, or one whose effects it copies, is not enforced \
+                     now: it does not run under a live seal, or its worker has a recorded breach.",
+                );
             }
             text
         }
