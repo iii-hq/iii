@@ -877,7 +877,18 @@ impl Project {
             .owner
             .as_ref()
             .is_some_and(crate::state::Owner::is_alive);
-        let mut left_behind = Vec::new();
+        // (container, process, whether the file now seals it)
+        let mut left_behind: Vec<(String, Supervised, bool)> = Vec::new();
+        // iii fx: a sealed worker runs only behind its seal, never as a host process.
+        let sealed: std::collections::BTreeSet<String> = self
+            .file
+            .read()
+            .await
+            .containers
+            .iter()
+            .filter(|(_, container)| container.fx.sealed)
+            .map(|(key, _)| key.clone())
+            .collect();
         let recorded: Vec<(String, crate::state::ChildRecord)> = inner
             .state
             .containers
@@ -949,7 +960,9 @@ impl Project {
                 }
                 (Reconciliation::Adopt, Some(pid), Some(birth), None) => {
                     match Supervised::adopt(pid, birth) {
-                        Some(child) if !owner_alive => left_behind.push((key.clone(), child)),
+                        Some(child) if !owner_alive || sealed.contains(&key) => {
+                            left_behind.push((key.clone(), child, sealed.contains(&key)));
+                        }
                         Some(child) => {
                             daemon_line(
                                 &self.project_namespace,
@@ -1016,14 +1029,18 @@ impl Project {
 
         if !left_behind.is_empty() {
             let grace = self.file.read().await.stop_timeout;
-            futures::future::join_all(left_behind.iter().map(|(_, child)| child.stop(grace))).await;
-            for (key, child) in &left_behind {
+            futures::future::join_all(left_behind.iter().map(|(_, child, _)| child.stop(grace)))
+                .await;
+            for (key, child, sealed) in &left_behind {
+                let why = if *sealed {
+                    "runs without a seal, and the file now has fx.sealed: true; stopped it, and \
+                     its next start is sealed"
+                } else {
+                    "outlived the compose that started it; stopped it"
+                };
                 daemon_line(
                     &self.project_namespace,
-                    &format!(
-                        "{key} (pid {}) outlived the compose that started it; stopped it",
-                        child.pid
-                    ),
+                    &format!("{key} (pid {}) {why}", child.pid),
                     Tone::Warn,
                 );
                 if let Some(entry) = inner.state.containers.get_mut(key) {
@@ -2275,6 +2292,70 @@ mod reconnect_shutdown_tests {
                 .await,
             None
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod sealed_adoption_tests {
+    use super::*;
+
+    /// iii fx: a process child that survived from before the file said `fx.sealed: true` runs
+    /// without the seal. It is never adopted: it is stopped, and the next start is sealed.
+    #[tokio::test]
+    async fn a_surviving_unsealed_child_is_stopped_once_the_file_seals_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let entry = "stop_timeout: 100ms\ncontainers:\n  worker:\n    worker: path://.\n    scripts: { run: sleep 60 }\n";
+        std::fs::write(&path, entry).unwrap();
+        let namespace = format!("sealed-adoption-{}", uuid::Uuid::new_v4());
+        let open = || async {
+            Project::open(
+                &namespace,
+                "default".into(),
+                ComposeFile::load(&path).unwrap(),
+                Arc::new(EngineClient::connect(
+                    "ws://127.0.0.1:1/ws",
+                    "compose",
+                    "sealed-adoption-test",
+                )),
+                "ws://127.0.0.1:1/ws".into(),
+            )
+            .await
+            .unwrap()
+        };
+
+        let first = open().await;
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("60");
+        let child = crate::process::spawn_supervised(command).unwrap();
+        {
+            let mut inner = first.inner.lock().await;
+            inner.state.containers.insert(
+                "worker".into(),
+                crate::state::ChildRecord::from_supervised(&child, ChildStatus::Ready),
+            );
+            first.store.save(&inner.state).unwrap();
+        }
+
+        std::fs::write(
+            &path,
+            entry.replace(
+                "    worker: path://.\n",
+                "    worker: path://.\n    fx: {sealed: true}\n",
+            ),
+        )
+        .unwrap();
+        let second = open().await;
+        let inner = second.inner.lock().await;
+        assert!(!inner.children.contains_key("worker"), "adopted unsealed");
+        assert_eq!(
+            inner.state.containers["worker"].status,
+            ChildStatus::Stopped
+        );
+        drop(inner);
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the unsealed child still runs");
     }
 }
 
