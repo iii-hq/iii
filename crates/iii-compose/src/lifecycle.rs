@@ -331,6 +331,12 @@ impl Child {
             Self::Sealed(run) => run.failure(),
         }
     }
+
+    /// iii fx: [`Self::seal_failure`] when the adapter did not confirm the stop of the sealed run.
+    pub fn unconfirmed_stop(&self) -> Option<crate::fx::seal::checks::Refusal> {
+        self.seal_failure()
+            .filter(|failure| failure.code == crate::fx::seal::checks::STOP_UNCONFIRMED)
+    }
 }
 
 /// Containers currently supervised by this daemon, keyed by container id.
@@ -1696,46 +1702,77 @@ async fn start_one_until_shutdown(
             .await;
     }
 
-    let readiness = if let Some(signal) = shutdown.as_mut() {
-        tokio::select! {
-            biased;
-            _ = signal.wait() => {
-                stop_attempt(ctx, &child).await;
-                fire_post_run(ctx, &spawn_ctx, container).await;
-                return Err(StartFailure::Interrupted);
-            }
-            readiness = ctx.engine.wait_until_ready(
-                ctx.project_namespace,
-                key,
-                &child,
-                container.startup_timeout,
-                &baseline,
-                ctx.logs.dir(),
-            ) => readiness,
-        }
-    } else {
-        ctx.engine
-            .wait_until_ready(
-                ctx.project_namespace,
-                key,
-                &child,
-                container.startup_timeout,
-                &baseline,
-                ctx.logs.dir(),
-            )
-            .await
-    };
-
-    if let Err(error) = readiness {
-        // The child is ours whether or not it registered; it must not outlive
-        // the failed attempt.
-        stop_attempt(ctx, &child).await;
-        fire_post_run(ctx, &spawn_ctx, container).await;
-        return Err(StartFailure::Failed(error));
-    }
+    await_ready(
+        ctx,
+        &spawn_ctx,
+        key,
+        container,
+        &child,
+        &baseline,
+        shutdown.as_mut(),
+    )
+    .await?;
 
     let record = ChildRecord::from_child(&child, ChildStatus::Ready);
     Ok((record, child))
+}
+
+/// Waits for `child` to register. One that does not, or that `shutdown` interrupts, stops.
+async fn await_ready(
+    ctx: &LifecycleCtx<'_>,
+    spawn_ctx: &SpawnCtx<'_>,
+    key: &str,
+    container: &Container,
+    child: &Child,
+    baseline: &crate::engine::ReadinessBaseline,
+    shutdown: Option<&mut crate::shutdown::ShutdownSignal>,
+) -> std::result::Result<(), StartFailure> {
+    let ready = ctx.engine.wait_until_ready(
+        ctx.project_namespace,
+        key,
+        child,
+        container.startup_timeout,
+        baseline,
+        ctx.logs.dir(),
+    );
+    let failure = match shutdown {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.wait() => StartFailure::Interrupted,
+            readiness = ready => match readiness {
+                Ok(()) => return Ok(()),
+                Err(error) => StartFailure::Failed(error),
+            },
+        },
+        None => match ready.await {
+            Ok(()) => return Ok(()),
+            Err(error) => StartFailure::Failed(error),
+        },
+    };
+    // The child is ours whether or not it registered; it must not outlive
+    // the failed attempt.
+    stop_attempt(ctx, child).await;
+    fire_post_run(ctx, spawn_ctx, container).await;
+    // iii fx: a sealed run whose stop is not confirmed may still run with its grants, so this
+    // start fails for good: no retry starts another beside it.
+    let Some(unconfirmed) = child.unconfirmed_stop() else {
+        return Err(failure);
+    };
+    let why = match &failure {
+        StartFailure::Failed(error) => format!(
+            "{}: {}",
+            error.code(),
+            strip_container_prefix(&error.to_string(), key)
+        ),
+        StartFailure::Interrupted => "the start was interrupted".to_string(),
+    };
+    Err(StartFailure::Failed(sealed_refusal(
+        key,
+        crate::fx::seal::checks::Refusal::new(
+            unconfirmed.code,
+            format!("{why}; {}", unconfirmed.reason),
+        ),
+    )))
 }
 
 /// iii fx: what a sealed start of container `key` needs before its build: the engine Compose
@@ -1971,9 +2008,7 @@ async fn stop_one_for(
     };
     child.stop_for(reason, ctx.file.stop_timeout).await;
     // iii fx: a sealed run whose stop the adapter did not confirm stays failed.
-    let unconfirmed = child
-        .seal_failure()
-        .filter(|failure| failure.code == crate::fx::seal::checks::STOP_UNCONFIRMED);
+    let unconfirmed = child.unconfirmed_stop();
 
     // post_run fires after the exit is confirmed, on every path out. Any step
     // that cannot be rebuilt (a container that vanished from the file, an
@@ -2633,6 +2668,83 @@ containers:
         let child = Child::Sealed(started(&fake).await);
         stop_attempt(&parts.ctx(), &child).await;
         assert_eq!(revoke_reasons(&fake), [serde_json::json!("failed")]);
+    }
+
+    /// iii fx: a sealed start that fails readiness, or that a shutdown interrupts, and whose stop
+    /// the adapter does not confirm, fails with `FX_SEAL_STOP_UNCONFIRMED`: the run may still hold
+    /// its grants, so no retry starts another. A confirmed stop keeps the first failure.
+    #[tokio::test]
+    async fn a_failed_sealed_start_whose_stop_is_not_confirmed_is_not_retried() {
+        use crate::fx::seal::run::tests::{Fake, refused, revoke_reasons, started};
+        let mut parts = SealedParts::new().await;
+        parts
+            .file
+            .containers
+            .get_mut("api")
+            .unwrap()
+            .startup_timeout = Duration::from_millis(50);
+        let ctx = parts.ctx();
+        let container = &ctx.file.containers["api"];
+        let start = StartSpec::Shell("true".into());
+        let env = BTreeMap::new();
+        let spawn_ctx = SpawnCtx {
+            engine_url: &parts.url,
+            namespace: "shop",
+            compose_namespace: "t",
+            compose_file: &parts.file.path,
+            container_key: "api",
+            start: &start,
+            config_name: None,
+            working_dir: parts.dir.path(),
+            user_env: &env,
+        };
+        let unconfirmed = || {
+            Fake::with(|name, _, _| {
+                (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+            })
+        };
+        let attempt = |fake, shutdown: bool| {
+            let spawn_ctx = &spawn_ctx;
+            let ctx = &ctx;
+            async move {
+                let child = Child::Sealed(started(&fake).await);
+                let controller = crate::shutdown::ShutdownController::default();
+                let mut signal = controller.signal();
+                if shutdown {
+                    controller.cancel();
+                }
+                let shutdown = shutdown.then_some(&mut signal);
+                let baseline = Default::default();
+                await_ready(
+                    ctx, spawn_ctx, "api", container, &child, &baseline, shutdown,
+                )
+                .await
+                .unwrap_err()
+            }
+        };
+
+        for shutdown in [false, true] {
+            let fake = unconfirmed();
+            let StartFailure::Failed(error) = attempt(fake.clone(), shutdown).await else {
+                panic!("an unconfirmed stop must fail the start, not interrupt it");
+            };
+            assert_eq!(
+                error.code(),
+                crate::fx::seal::checks::STOP_UNCONFIRMED,
+                "{error}"
+            );
+            assert!(!retries_start_failure(RestartPolicy::Always, &error));
+            assert_eq!(revoke_reasons(&fake), [serde_json::json!("failed")]);
+        }
+
+        let StartFailure::Failed(error) = attempt(Fake::new(), false).await else {
+            panic!("readiness failed");
+        };
+        assert_eq!(error.code(), "STARTUP_TIMEOUT", "{error}");
+        assert!(matches!(
+            attempt(Fake::new(), true).await,
+            StartFailure::Interrupted
+        ));
     }
 
     /// iii fx: a sealed worker on an engine Compose does not manage is refused before any call,
