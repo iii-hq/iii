@@ -1,0 +1,290 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The binding of one sealed run: its state machine, kept in memory only.
+//!
+//! ```text
+//!            arm             ready (receipt of the armed seal_id)
+//!  (none) ───────► Armed ───────────────────────────────► Live ◄────────────┐
+//!                    │                                     │  │              │ continuous page
+//!                    │ revoke, armed deadline              │  │ lease, lost  │
+//!                    ▼                                     │  │ control      │
+//!                 Revoked ◄── revoke(stop|failed|reconf) ──┘  └──► Suspended ┘
+//!                                                          │
+//!              gap, page for another run, events or dropped, revoke(lost) ──► Invalid
+//! ```
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use iii_sandbox_contract::{
+    ContentDigest, FX_SEAL_BUSY, FX_SEAL_GAP, FX_SEAL_INVALID, FX_SEAL_UNBOUND, SEAL_LEASE_MS,
+    SealBoundary, SealEventsRequest, SealId, SealReadyRequest, SealRevokeReason, SealRun,
+    SealState, TokenHash,
+};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use super::SealBond;
+use crate::protocol::ErrorBody;
+
+pub(crate) const LEASE: Duration = Duration::from_millis(SEAL_LEASE_MS);
+
+/// What an `arm` asks for, after its fx is parsed.
+#[derive(Clone)]
+pub(crate) struct Arming {
+    pub bond: Arc<SealBond>,
+    pub token_hash: TokenHash,
+    pub generation: ContentDigest,
+    pub package: ContentDigest,
+}
+
+impl Arming {
+    fn same_start(&self, other: &Binding) -> bool {
+        self.bond.seal_id == other.bond.seal_id
+            && self.token_hash == other.token_hash
+            && self.generation == other.generation
+            && self.package == other.package_pre
+            && self.bond.fx == other.bond.fx
+    }
+}
+
+pub(crate) struct Binding {
+    pub bond: Arc<SealBond>,
+    pub token_hash: TokenHash,
+    pub generation: ContentDigest,
+    pub package_pre: ContentDigest,
+    pub package_post: Option<ContentDigest>,
+    pub state: SealState,
+    pub run: Option<SealRun>,
+    pub boundary: Option<SealBoundary>,
+    pub cursor: u64,
+    pub armed_until: Instant,
+    pub lease_until: Instant,
+    /// The connection that called `arm`, when it was a worker connection.
+    pub control: Option<Uuid>,
+    /// The guest connections bound by the run token.
+    pub connections: HashSet<Uuid>,
+}
+
+/// The answer of a transition, and the connections the caller must close.
+pub(crate) struct Outcome {
+    pub state: SealState,
+    pub cursor: Option<u64>,
+    pub close: Vec<Uuid>,
+    /// Whether the run went into or out of [`SealState::Live`].
+    pub live_changed: bool,
+}
+
+impl Outcome {
+    pub fn state(state: SealState) -> Self {
+        Self {
+            state,
+            cursor: None,
+            close: Vec::new(),
+            live_changed: false,
+        }
+    }
+}
+
+fn error(code: &str, message: &str) -> ErrorBody {
+    ErrorBody::new(code, message)
+}
+
+impl Binding {
+    pub fn armed(arming: Arming, control: Option<Uuid>, deadline: Instant, now: Instant) -> Self {
+        Self {
+            bond: arming.bond,
+            token_hash: arming.token_hash,
+            generation: arming.generation,
+            package_pre: arming.package,
+            package_post: None,
+            state: SealState::Armed,
+            run: None,
+            boundary: None,
+            cursor: 0,
+            armed_until: deadline,
+            lease_until: now,
+            control,
+            connections: HashSet::new(),
+        }
+    }
+
+    /// Whether the token of this binding may still bind a connection.
+    pub fn accepts_token(&self) -> bool {
+        matches!(self.state, SealState::Armed | SealState::Live)
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state,
+            SealState::Armed | SealState::Live | SealState::Suspended
+        )
+    }
+
+    /// Applies the deadlines that passed by `now`. Returns the connections to close when the
+    /// armed deadline revoked the binding.
+    pub fn refresh(&mut self, now: Instant) -> Vec<Uuid> {
+        match self.state {
+            SealState::Armed if now >= self.armed_until => self.end(SealState::Revoked, true),
+            SealState::Live if now >= self.lease_until => {
+                self.state = SealState::Suspended;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn end(&mut self, state: SealState, close: bool) -> Vec<Uuid> {
+        self.state = state;
+        if close {
+            self.connections.drain().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// A repeated `arm` of the same start (a new control connection re-establishes it).
+    pub fn rearm(&mut self, arming: &Arming, control: Option<Uuid>) -> Result<Outcome, ErrorBody> {
+        if !self.is_active() {
+            if arming.bond.seal_id == self.bond.seal_id {
+                return Err(error(
+                    FX_SEAL_INVALID,
+                    "this sealed run has ended: start a new run with a new seal_id",
+                ));
+            }
+            return Ok(Outcome::state(self.state));
+        }
+        if !arming.same_start(self) {
+            return Err(error(
+                FX_SEAL_BUSY,
+                "the worker has another armed or live sealed run: revoke it first",
+            ));
+        }
+        if control.is_some() {
+            self.control = control;
+        }
+        Ok(Outcome::state(self.state))
+    }
+
+    pub fn ready(
+        &mut self,
+        request: &SealReadyRequest,
+        now: Instant,
+    ) -> Result<Outcome, ErrorBody> {
+        let receipt = &request.receipt;
+        if receipt.run.seal_id != self.bond.seal_id || receipt.run.vm_id.trim().is_empty() {
+            return Err(error(
+                FX_SEAL_INVALID,
+                "the receipt does not identify the armed start",
+            ));
+        }
+        match (self.state, &self.run) {
+            (SealState::Armed, None) => {
+                self.run = Some(receipt.run.clone());
+                self.boundary = Some(receipt.boundary);
+                self.package_post = Some(request.package.clone());
+                self.state = SealState::Live;
+                self.cursor = 0;
+                self.lease_until = now + LEASE;
+                Ok(Outcome::state(self.state))
+            }
+            (SealState::Live | SealState::Suspended, Some(run))
+                if *run == receipt.run && self.boundary == Some(receipt.boundary) =>
+            {
+                Ok(Outcome::state(self.state))
+            }
+            (SealState::Live | SealState::Suspended, Some(_)) => {
+                self.end(SealState::Invalid, false);
+                Err(error(
+                    FX_SEAL_INVALID,
+                    "the receipt names another run than the live one: the run is invalid",
+                ))
+            }
+            _ => Err(error(FX_SEAL_UNBOUND, "the sealed run is not armed")),
+        }
+    }
+
+    /// One relayed page. Events or lost events end the live evidence: the breach table that
+    /// records them comes with the breach intake.
+    pub fn events(
+        &mut self,
+        request: &SealEventsRequest,
+        now: Instant,
+    ) -> Result<Outcome, ErrorBody> {
+        let Some(run) = self
+            .run
+            .clone()
+            .filter(|_| matches!(self.state, SealState::Live | SealState::Suspended))
+        else {
+            return Err(error(FX_SEAL_UNBOUND, "the sealed run is not live"));
+        };
+        if request.page.run != run {
+            self.end(SealState::Invalid, false);
+            return Err(error(
+                FX_SEAL_INVALID,
+                "the page names another run: the run is invalid",
+            ));
+        }
+        if request.after != self.cursor {
+            self.end(SealState::Invalid, false);
+            return Err(error(
+                FX_SEAL_GAP,
+                "the page does not start at the cursor: the run is invalid",
+            ));
+        }
+        if request.page.validate_cursor(&run, request.after).is_err() {
+            self.end(SealState::Invalid, false);
+            return Err(error(
+                FX_SEAL_INVALID,
+                "the page does not account for its interval: the run is invalid",
+            ));
+        }
+        self.cursor = request.page.next;
+        if !request.page.events.is_empty() || request.page.dropped > 0 {
+            self.end(SealState::Invalid, false);
+        } else {
+            self.state = SealState::Live;
+            self.lease_until = now + LEASE;
+        }
+        Ok(Outcome {
+            cursor: Some(self.cursor),
+            ..Outcome::state(self.state)
+        })
+    }
+
+    pub fn revoke(
+        &mut self,
+        seal_id: &SealId,
+        reason: SealRevokeReason,
+    ) -> Result<Outcome, ErrorBody> {
+        if *seal_id != self.bond.seal_id {
+            return Err(error(FX_SEAL_UNBOUND, "no sealed run with this seal_id"));
+        }
+        let close = match reason {
+            SealRevokeReason::Lost if self.state != SealState::Revoked => {
+                self.end(SealState::Invalid, false)
+            }
+            SealRevokeReason::Lost => Vec::new(),
+            SealRevokeReason::Stop | SealRevokeReason::Failed | SealRevokeReason::Reconfigure => {
+                self.end(SealState::Revoked, true)
+            }
+        };
+        Ok(Outcome {
+            close,
+            ..Outcome::state(self.state)
+        })
+    }
+
+    /// The control connection closed: live evidence waits for a re-established control.
+    pub fn control_lost(&mut self) {
+        self.control = None;
+        if self.state == SealState::Live {
+            self.state = SealState::Suspended;
+        }
+    }
+}

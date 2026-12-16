@@ -271,14 +271,20 @@ impl WorkerSealEventsResponse {
     /// Check the receipt and account for every sequence in `(after, next]`. Success with
     /// `dropped > 0` describes a consistent but incomplete page, never clean evidence.
     pub fn validate_for(&self, request: &WorkerSealEventsRequest) -> Result<(), String> {
-        if self.run != request.run || self.run.vm_id.trim().is_empty() {
+        self.validate_cursor(&request.run, request.after)
+    }
+
+    /// [`Self::validate_for`] with only the run and the cursor of the request: for a party that
+    /// relays the page and never holds the adapter token.
+    pub fn validate_cursor(&self, run: &SealRun, after: u64) -> Result<(), String> {
+        if self.run != *run || self.run.vm_id.trim().is_empty() {
             return Err("seal events do not identify the requested run".into());
         }
         let span = self
             .next
-            .checked_sub(request.after)
+            .checked_sub(after)
             .ok_or("seal event cursor regressed")?;
-        let mut previous = request.after;
+        let mut previous = after;
         for event in &self.events {
             let sequence = event.sequence.get();
             if sequence <= previous || sequence > self.next {

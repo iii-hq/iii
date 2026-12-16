@@ -976,6 +976,7 @@ async fn a_call_that_a_middleware_intercepts_goes_on_without_a_mock() {
             allow_function_registration: true,
             context: json!({}),
             function_registration_prefix: None,
+            fx_seal: None,
         },
     );
     engine.worker_registry.register_worker(worker.clone());

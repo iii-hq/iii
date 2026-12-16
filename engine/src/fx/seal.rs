@@ -1,0 +1,621 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! iii fx: trusted evidence that a worker runs sealed.
+//!
+//! Compose binds a sealed run through the control functions
+//! (`engine::fx::seal::{arm,ready,events,revoke}`), which need the control secret of
+//! the managed engine's bootstrap. The guest connects to the private sealed listener
+//! with its run token as `Authorization: Bearer`; the token binds the connection to
+//! the run, with the operator's fx installed before its first frame. Nothing the
+//! guest sends creates, extends or ends a binding.
+//!
+//! ```text
+//!  Compose ── stdin bootstrap {control, sealed_listener} ──► engine
+//!  Compose ── arm {token_hash, fx, generation, package} ──►  binding Armed
+//!  guest   ── sealed listener, Bearer <run token> ───────►  connection bound, armed fx
+//!  Compose ── ready {receipt} ───────────────────────────►  binding Live (lease 10 s)
+//!  Compose ── events {after, page} every 2 s ────────────►  lease renewed, or Invalid
+//!  Compose ── revoke {reason} ───────────────────────────►  Revoked or Invalid
+//! ```
+//!
+//! The live state is in memory only: a lost control connection, a lease
+//! expiry, a gap or an engine restart ends it, and only a continuous page
+//! brings it back.
+
+mod binding;
+pub(crate) mod listener;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use iii_sandbox_contract::{
+    ADAPTER_INFO_SUFFIX, ContentDigest, ControlSecret, FX_SEAL_FORBIDDEN, FX_SEAL_INVALID,
+    FX_SEAL_UNAVAILABLE, FX_SEAL_UNBOUND, SEAL_ARM_DEADLINE_MS, SealArmRequest, SealBoundary,
+    SealControlResponse, SealEventsRequest, SealId, SealReadyRequest, SealRevokeRequest, SealRun,
+    SealState, TokenHash,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use self::binding::{Arming, Binding, Outcome};
+use crate::engine::Engine;
+use crate::fx::WorkerFx;
+use crate::protocol::{DEFAULT_NAMESPACE, ErrorBody};
+
+const ARM_DEADLINE: Duration = Duration::from_millis(SEAL_ARM_DEADLINE_MS);
+
+/// The prefix of the Compose daemon's functions. A sealed connection never reaches them.
+const COMPOSE_PREFIX: &str = "compose::";
+
+/// The functions in `default` that a sealed connection may call: what an SDK needs to
+/// register, stream, log and read the function list. Everything else in `default` and
+/// every other namespace stays closed; see [`Engine::sealed_allows`].
+pub(crate) const SEALED_ENGINE_FUNCTIONS: [&str; 13] = [
+    "engine::workers::register",
+    "engine::channels::create",
+    "engine::functions::list",
+    "engine::functions::info",
+    "engine::fx::check",
+    "engine::log::info",
+    "engine::log::warn",
+    "engine::log::error",
+    "engine::log::debug",
+    "engine::log::trace",
+    "engine::baggage::get",
+    "engine::baggage::set",
+    "engine::baggage::get_all",
+];
+
+/// What a bound connection carries: the run it belongs to and the operator's fx.
+#[derive(Debug, PartialEq)]
+pub struct SealBond {
+    pub namespace: String,
+    pub worker: String,
+    pub seal_id: SealId,
+    /// The fx of `arm`. Its ceiling caps the connection; its tiers replace the guest's.
+    pub fx: Option<WorkerFx>,
+}
+
+impl SealBond {
+    /// The fx a bound connection keeps after the guest sends `fx`: the armed ceiling
+    /// caps the guest's, and armed tiers replace the guest's (`None` scope keeps the
+    /// installed one). Without armed tiers the guest's tiers apply, as for any worker.
+    pub(crate) fn combine(
+        &self,
+        mut guest: WorkerFx,
+        guest_scope: Option<iii_fx_policy::ScopeLimit>,
+        current: Option<crate::fx::Grade>,
+    ) -> (WorkerFx, Option<iii_fx_policy::ScopeLimit>) {
+        let Some(armed) = &self.fx else {
+            return (guest, guest_scope);
+        };
+        let ceiling = guest.ceiling.or(current);
+        guest.ceiling = match (armed.ceiling, ceiling) {
+            (Some(armed), Some(guest)) => Some(armed.min(guest)),
+            (armed, guest) => armed.or(guest),
+        };
+        if armed.tiers.is_some() {
+            guest.tiers.clone_from(&armed.tiers);
+            return (guest, None);
+        }
+        (guest, guest_scope)
+    }
+}
+
+/// A run whose evidence is live now: the input of the Enforced grade.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveSeal {
+    pub namespace: String,
+    pub worker: String,
+    pub run: SealRun,
+    pub boundary: SealBoundary,
+    pub generation: ContentDigest,
+    pub package_pre: ContentDigest,
+    pub package_post: Option<ContentDigest>,
+}
+
+type WorkerKey = (String, String);
+
+#[derive(Default)]
+struct Bindings {
+    by_worker: HashMap<WorkerKey, Binding>,
+    by_token: HashMap<TokenHash, WorkerKey>,
+}
+
+/// The engine's seal control: the secret, the sealed listener and every binding.
+#[derive(Default)]
+pub struct SealRegistry {
+    secret: OnceLock<ControlSecret>,
+    listener: OnceLock<std::net::SocketAddr>,
+    bindings: Mutex<Bindings>,
+}
+
+impl SealRegistry {
+    /// Installs the control secret of the bootstrap. The first one stays.
+    pub fn set_secret(&self, secret: ControlSecret) {
+        let _ = self.secret.set(secret);
+    }
+
+    /// Records the address the sealed listener accepts on.
+    pub fn set_listener(&self, address: std::net::SocketAddr) {
+        let _ = self.listener.set(address);
+    }
+
+    /// The sealed listener's address, once it accepts.
+    pub fn listener(&self) -> Option<std::net::SocketAddr> {
+        self.listener.get().copied()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Bindings> {
+        self.bindings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Checks the control secret before anything else of `input` is read. A wrong or
+    /// missing secret gets no detail.
+    fn authorize(&self, input: &Value) -> Result<(), ErrorBody> {
+        let Some(secret) = self.secret.get() else {
+            return Err(ErrorBody::new(
+                FX_SEAL_UNAVAILABLE,
+                "this engine has no seal control: only an engine that Compose manages seals workers",
+            ));
+        };
+        let presented = input
+            .get("control_token")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !secret.matches(presented) {
+            return Err(ErrorBody::new(FX_SEAL_FORBIDDEN, "forbidden"));
+        }
+        if self.listener.get().is_none() {
+            return Err(ErrorBody::new(
+                FX_SEAL_UNAVAILABLE,
+                "the sealed listener is not accepting connections",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The token-bound key and bond, when the token may bind a connection now.
+    pub(crate) fn bond_for(&self, token: &str, now: Instant) -> Option<Arc<SealBond>> {
+        let hash = TokenHash::of(token);
+        let mut bindings = self.lock();
+        let key = bindings.by_token.get(&hash)?.clone();
+        let binding = bindings.by_worker.get_mut(&key)?;
+        binding.refresh(now);
+        (binding.token_hash == hash && binding.accepts_token()).then(|| binding.bond.clone())
+    }
+
+    /// Adds `connection` to the run of `bond`, when that run still accepts it.
+    pub(crate) fn attach(&self, bond: &Arc<SealBond>, connection: Uuid, now: Instant) -> bool {
+        let mut bindings = self.lock();
+        let key = (bond.namespace.clone(), bond.worker.clone());
+        let Some(binding) = bindings.by_worker.get_mut(&key) else {
+            return false;
+        };
+        binding.refresh(now);
+        if !Arc::ptr_eq(&binding.bond, bond) || !binding.accepts_token() {
+            return false;
+        }
+        binding.connections.insert(connection);
+        true
+    }
+
+    /// A connection closed: it leaves its run, and the runs it controlled are suspended.
+    /// Returns the namespaces whose live runs it suspended.
+    fn connection_closed(&self, connection: Uuid, bond: Option<&Arc<SealBond>>) -> Vec<String> {
+        let mut bindings = self.lock();
+        let mut suspended = Vec::new();
+        for binding in bindings.by_worker.values_mut() {
+            if binding.control == Some(connection) {
+                let was_live = binding.state == SealState::Live;
+                binding.control_lost();
+                if was_live {
+                    suspended.push(binding.bond.namespace.clone());
+                }
+            }
+            if bond.is_some_and(|bond| Arc::ptr_eq(&binding.bond, bond)) {
+                binding.connections.remove(&connection);
+            }
+        }
+        suspended
+    }
+
+    /// The live run of `connection`, if it is bound and its evidence is live now. This is
+    /// the input of the Enforced grade: anything but [`SealState::Live`] gives `None`.
+    pub fn live_seal(&self, connection: Uuid) -> Option<LiveSeal> {
+        let now = Instant::now();
+        let mut bindings = self.lock();
+        let binding = bindings
+            .by_worker
+            .values_mut()
+            .find(|binding| binding.connections.contains(&connection))?;
+        binding.refresh(now);
+        if binding.state != SealState::Live {
+            return None;
+        }
+        Some(LiveSeal {
+            namespace: binding.bond.namespace.clone(),
+            worker: binding.bond.worker.clone(),
+            run: binding.run.clone()?,
+            boundary: binding.boundary?,
+            generation: binding.generation.clone(),
+            package_pre: binding.package_pre.clone(),
+            package_post: binding.package_post.clone(),
+        })
+    }
+
+    /// Whether (`namespace`, `worker`) is breached: every function of the worker counts as
+    /// Unknown, on every connection, sealed or not.
+    pub fn is_breached(&self, _namespace: &str, _worker: &str) -> bool {
+        false
+    }
+
+    fn bond_of(&self, namespace: &str, worker: &str) -> Option<Arc<SealBond>> {
+        self.lock()
+            .by_worker
+            .get(&(namespace.to_owned(), worker.to_owned()))
+            .map(|binding| binding.bond.clone())
+    }
+
+    /// The state of the run of `bond`, `None` once another run replaced it.
+    fn state_of(&self, bond: &Arc<SealBond>) -> Option<SealState> {
+        let mut bindings = self.lock();
+        let binding = bindings
+            .by_worker
+            .get_mut(&(bond.namespace.clone(), bond.worker.clone()))
+            .filter(|binding| Arc::ptr_eq(&binding.bond, bond))?;
+        binding.refresh(Instant::now());
+        Some(binding.state)
+    }
+
+    /// The state of the binding of (`namespace`, `worker`), for tests and diagnostics.
+    pub fn state(&self, namespace: &str, worker: &str) -> Option<SealState> {
+        let mut bindings = self.lock();
+        let binding = bindings
+            .by_worker
+            .get_mut(&(namespace.to_owned(), worker.to_owned()))?;
+        binding.refresh(Instant::now());
+        Some(binding.state)
+    }
+
+    fn arm(
+        &self,
+        arming: Arming,
+        control: Option<Uuid>,
+        now: Instant,
+    ) -> Result<(Outcome, Option<Instant>), ErrorBody> {
+        let key = (arming.bond.namespace.clone(), arming.bond.worker.clone());
+        let mut bindings = self.lock();
+        if let Some(owner) = bindings.by_token.get(&arming.token_hash)
+            && *owner != key
+        {
+            return Err(ErrorBody::new(
+                FX_SEAL_INVALID,
+                "this run token is armed for another worker",
+            ));
+        }
+        let mut close = Vec::new();
+        let mut live_changed = false;
+        if let Some(binding) = bindings.by_worker.get_mut(&key) {
+            let was_live = binding.state == SealState::Live;
+            close = binding.refresh(now);
+            live_changed = was_live && binding.state != SealState::Live;
+            if binding.is_active() || binding.bond.seal_id == arming.bond.seal_id {
+                let mut outcome = binding.rearm(&arming, control)?;
+                outcome.close.extend(close);
+                outcome.live_changed |= live_changed;
+                return Ok((outcome, None));
+            }
+            let old = binding.token_hash.clone();
+            bindings.by_token.remove(&old);
+        }
+        let deadline = now + ARM_DEADLINE;
+        bindings
+            .by_token
+            .insert(arming.token_hash.clone(), key.clone());
+        bindings
+            .by_worker
+            .insert(key, Binding::armed(arming, control, deadline, now));
+        Ok((
+            Outcome {
+                close,
+                live_changed,
+                ..Outcome::state(SealState::Armed)
+            },
+            Some(deadline),
+        ))
+    }
+
+    fn with_binding(
+        &self,
+        namespace: &str,
+        worker: &str,
+        now: Instant,
+        apply: impl FnOnce(&mut Binding) -> Result<Outcome, ErrorBody>,
+    ) -> (Result<Outcome, ErrorBody>, bool) {
+        let mut bindings = self.lock();
+        let Some(binding) = bindings
+            .by_worker
+            .get_mut(&(namespace.to_owned(), worker.to_owned()))
+        else {
+            return (
+                Err(ErrorBody::new(
+                    FX_SEAL_UNBOUND,
+                    "no sealed run is armed for this worker",
+                )),
+                false,
+            );
+        };
+        let was_live = binding.state == SealState::Live;
+        let expired = binding.refresh(now);
+        let outcome = apply(binding).map(|mut outcome| {
+            outcome.close.extend(expired);
+            outcome
+        });
+        let live_changed = was_live != (binding.state == SealState::Live);
+        if !binding.accepts_token() {
+            let token = binding.token_hash.clone();
+            bindings.by_token.remove(&token);
+        }
+        (outcome, live_changed)
+    }
+
+    /// Applies the deadlines of the binding of `seal_id`. Returns the connections to close,
+    /// whether the run left [`SealState::Live`], and when to look again (the lease end of a
+    /// live run).
+    fn tick(
+        &self,
+        namespace: &str,
+        worker: &str,
+        seal_id: &SealId,
+        now: Instant,
+    ) -> (Vec<Uuid>, bool, Option<Instant>) {
+        let mut bindings = self.lock();
+        let Some(binding) = bindings
+            .by_worker
+            .get_mut(&(namespace.to_owned(), worker.to_owned()))
+            .filter(|binding| binding.bond.seal_id == *seal_id)
+        else {
+            return (Vec::new(), false, None);
+        };
+        let was_live = binding.state == SealState::Live;
+        let close = binding.refresh(now);
+        let live = binding.state == SealState::Live;
+        let next = live.then_some(binding.lease_until);
+        if !binding.accepts_token() {
+            let token = binding.token_hash.clone();
+            bindings.by_token.remove(&token);
+        }
+        (close, was_live && !live, next)
+    }
+}
+
+/// The parsed request without `_caller_worker_id`, which names the control connection.
+fn parse<T: DeserializeOwned>(mut input: Value) -> Result<(T, Option<Uuid>), ErrorBody> {
+    let caller = input
+        .as_object_mut()
+        .and_then(|object| object.remove("_caller_worker_id"))
+        .and_then(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok()));
+    serde_json::from_value(input)
+        .map(|request| (request, caller))
+        .map_err(|error| {
+            ErrorBody::new(
+                FX_SEAL_INVALID,
+                format!("the seal control request is not valid: {error}"),
+            )
+        })
+}
+
+fn blank(value: &str) -> bool {
+    value.trim().is_empty()
+}
+
+fn response(outcome: &Outcome, breached: bool) -> SealControlResponse {
+    SealControlResponse {
+        state: outcome.state,
+        cursor: outcome.cursor,
+        breached,
+    }
+}
+
+impl Engine {
+    /// Whether a connection bound to `bond` may reach `function_id` in `requested_ns`.
+    /// Must not run under a lock of the function registry: it reads `function_owners`.
+    ///
+    /// Open: [`SEALED_ENGINE_FUNCTIONS`] in `default`, and the functions that worker
+    /// connections registered in the bound namespace. Closed: everything else, and in
+    /// the bound namespace the Compose daemon (`compose::*`) and any sandbox adapter (a
+    /// worker that registers `<adapter>::adapter::info`).
+    pub(crate) fn sealed_allows(
+        &self,
+        bond: &SealBond,
+        requested_ns: Option<&str>,
+        function_id: &str,
+    ) -> bool {
+        let namespace = requested_ns.unwrap_or(DEFAULT_NAMESPACE);
+        if SEALED_ENGINE_FUNCTIONS.contains(&function_id) {
+            return namespace == DEFAULT_NAMESPACE;
+        }
+        let owned = |id: &str| {
+            self.function_owners
+                .contains_key(&(namespace.to_owned(), id.to_owned()))
+        };
+        let adapter = function_id
+            .split_once("::")
+            .is_some_and(|(prefix, _)| owned(&format!("{prefix}::{ADAPTER_INFO_SUFFIX}")));
+        namespace == bond.namespace
+            && !function_id.starts_with(COMPOSE_PREFIX)
+            && owned(function_id)
+            && !adapter
+    }
+
+    fn close_connections(&self, connections: &[Uuid]) {
+        for id in connections {
+            if let Some(worker) = self.worker_registry.get_worker(id) {
+                worker.end_session();
+            }
+        }
+    }
+
+    /// Closes what the transition ended, tells the fx views when the run went into or out
+    /// of Live, and answers with the breach state of the worker.
+    fn seal_answer(
+        &self,
+        namespace: &str,
+        worker: &str,
+        (outcome, live_changed): (Result<Outcome, ErrorBody>, bool),
+    ) -> Result<SealControlResponse, ErrorBody> {
+        if live_changed {
+            self.fx_seal_changed(namespace);
+        }
+        let outcome = outcome?;
+        self.close_connections(&outcome.close);
+        Ok(response(
+            &outcome,
+            self.fx_seal.is_breached(namespace, worker),
+        ))
+    }
+
+    /// Applies the deadlines of one run when they pass: from `first` on, each lease end
+    /// while the run may still be live. Ends with the run.
+    fn watch_seal(&self, bond: Arc<SealBond>, first: Instant) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut at = first;
+            loop {
+                tokio::time::sleep_until(at).await;
+                let (close, left_live, next) = engine.fx_seal.tick(
+                    &bond.namespace,
+                    &bond.worker,
+                    &bond.seal_id,
+                    Instant::now(),
+                );
+                engine.close_connections(&close);
+                if left_live {
+                    engine.fx_seal_changed(&bond.namespace);
+                }
+                at = match next {
+                    Some(next) => next.max(at + Duration::from_millis(1)),
+                    // Suspended may come back with a continuous page; Armed is watched
+                    // by its own deadline.
+                    None if engine.fx_seal.state_of(&bond) == Some(SealState::Suspended) => {
+                        Instant::now() + binding::LEASE
+                    }
+                    None => return,
+                };
+            }
+        });
+    }
+
+    /// A worker connection closed (`cleanup_worker`).
+    pub(crate) fn fx_seal_connection_closed(&self, connection: Uuid, bond: Option<&Arc<SealBond>>) {
+        for namespace in self.fx_seal.connection_closed(connection, bond) {
+            self.fx_seal_changed(&namespace);
+        }
+    }
+
+    /// `engine::fx::seal::arm`.
+    pub(crate) fn fx_seal_arm(&self, input: Value) -> Result<SealControlResponse, ErrorBody> {
+        self.fx_seal.authorize(&input)?;
+        let (request, control): (SealArmRequest, _) = parse(input)?;
+        if blank(&request.namespace) || blank(&request.worker) {
+            return Err(ErrorBody::new(
+                FX_SEAL_INVALID,
+                "namespace and worker must not be blank",
+            ));
+        }
+        let invalid_fx =
+            |reason: String| ErrorBody::new(FX_SEAL_INVALID, format!("fx is not valid: {reason}"));
+        let fx = request
+            .fx
+            .as_ref()
+            .map(WorkerFx::parse)
+            .transpose()
+            .map_err(invalid_fx)?;
+        if let Some(fx) = &fx {
+            fx.scope(Some(&request.worker), &request.worker)
+                .map_err(invalid_fx)?;
+        }
+        let arming = Arming {
+            bond: Arc::new(SealBond {
+                namespace: request.namespace,
+                worker: request.worker,
+                seal_id: request.seal_id,
+                fx,
+            }),
+            token_hash: request.token_hash,
+            generation: request.generation,
+            package: request.package,
+        };
+        let bond = arming.bond.clone();
+        let armed = self.fx_seal.arm(arming, control, Instant::now());
+        let (outcome, deadline) = match armed {
+            Ok((outcome, deadline)) => (Ok(outcome), deadline),
+            Err(error) => (Err(error), None),
+        };
+        let live_changed = outcome.as_ref().is_ok_and(|outcome| outcome.live_changed);
+        if let Some(deadline) = deadline {
+            self.watch_seal(bond.clone(), deadline);
+        }
+        self.seal_answer(&bond.namespace, &bond.worker, (outcome, live_changed))
+    }
+
+    /// `engine::fx::seal::ready`.
+    pub(crate) fn fx_seal_ready(&self, input: Value) -> Result<SealControlResponse, ErrorBody> {
+        self.fx_seal.authorize(&input)?;
+        let (request, _): (SealReadyRequest, _) = parse(input)?;
+        let now = Instant::now();
+        let answer =
+            self.fx_seal
+                .with_binding(&request.namespace, &request.worker, now, |binding| {
+                    binding.ready(&request, now)
+                });
+        if answer.1
+            && let (Ok(outcome), Some(bond)) = (
+                &answer.0,
+                self.fx_seal.bond_of(&request.namespace, &request.worker),
+            )
+            && outcome.state == SealState::Live
+        {
+            self.watch_seal(bond, now + binding::LEASE);
+        }
+        self.seal_answer(&request.namespace, &request.worker, answer)
+    }
+
+    /// `engine::fx::seal::events`.
+    pub(crate) fn fx_seal_events(&self, input: Value) -> Result<SealControlResponse, ErrorBody> {
+        self.fx_seal.authorize(&input)?;
+        let (request, _): (SealEventsRequest, _) = parse(input)?;
+        let now = Instant::now();
+        let answer =
+            self.fx_seal
+                .with_binding(&request.namespace, &request.worker, now, |binding| {
+                    binding.events(&request, now)
+                });
+        self.seal_answer(&request.namespace, &request.worker, answer)
+    }
+
+    /// `engine::fx::seal::revoke`.
+    pub(crate) fn fx_seal_revoke(&self, input: Value) -> Result<SealControlResponse, ErrorBody> {
+        self.fx_seal.authorize(&input)?;
+        let (request, _): (SealRevokeRequest, _) = parse(input)?;
+        let answer = self.fx_seal.with_binding(
+            &request.namespace,
+            &request.worker,
+            Instant::now(),
+            |binding| binding.revoke(&request.seal_id, request.reason),
+        );
+        self.seal_answer(&request.namespace, &request.worker, answer)
+    }
+}

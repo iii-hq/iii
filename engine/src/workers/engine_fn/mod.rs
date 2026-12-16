@@ -1229,14 +1229,17 @@ impl Worker for EngineFunctionsWorker {
     fn register_functions(&self, engine: Arc<Engine>) {
         // A query's ignored payload and caller-specific scopes must not be
         // copied to observers or engine debug logs.
-        engine.observers.set_options(
-            crate::protocol::DEFAULT_NAMESPACE,
-            FX_CHECK,
-            FunctionOptions {
-                observable: false,
-                ..FunctionOptions::default()
-            },
-        );
+        // The seal control carries the control secret: never observed.
+        for id in std::iter::once(FX_CHECK).chain(iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS) {
+            engine.observers.set_options(
+                crate::protocol::DEFAULT_NAMESPACE,
+                id,
+                FunctionOptions {
+                    observable: false,
+                    ..FunctionOptions::default()
+                },
+            );
+        }
         self.register_functions(engine);
     }
 
@@ -1344,6 +1347,62 @@ impl EngineFunctionsWorker {
         session: Option<Arc<Session>>,
     ) -> FunctionResult<FxCheckOutput, ErrorBody> {
         FunctionResult::Success(self.engine.fx_check(input, session.as_deref()))
+    }
+
+    #[function(
+        id = "engine::fx::seal::arm",
+        description = "Compose only, with the engine control secret: arm the binding of a sealed run."
+    )]
+    pub(crate) async fn fx_seal_arm(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_arm(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::seal::ready",
+        description = "Compose only, with the engine control secret: make a sealed run live with the adapter's receipt."
+    )]
+    pub(crate) async fn fx_seal_ready(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_ready(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::seal::events",
+        description = "Compose only, with the engine control secret: relay one page of a sealed run's refused connections."
+    )]
+    pub(crate) async fn fx_seal_events(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_events(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::seal::revoke",
+        description = "Compose only, with the engine control secret: end the binding of a sealed run."
+    )]
+    pub(crate) async fn fx_seal_revoke(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_revoke(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
     }
 
     #[function(
@@ -1724,6 +1783,22 @@ impl EngineFunctionsWorker {
                 crate::protocol::INVALID_NAMESPACE,
                 format!(
                     "declared namespace '{declared}' does not match connection namespace '{expected}'"
+                ),
+            ));
+        }
+        // A connection bound to a sealed run registers only as the run's worker.
+        if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
+            && let Some(bond) = &worker.fx_seal
+            && worker_name.as_deref() != Some(bond.worker.as_str())
+        {
+            tracing::warn!(%worker_id, expected = %bond.worker, "sealed worker name mismatch; closing connection");
+            self.engine.abort_namespace_resolution(&worker);
+            worker.end_session();
+            return FunctionResult::Failure(ErrorBody::new(
+                iii_sandbox_contract::FX_SEAL_UNBOUND,
+                format!(
+                    "a connection of the sealed run of '{}' registers only under that name",
+                    bond.worker
                 ),
             ));
         }

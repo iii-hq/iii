@@ -2309,17 +2309,23 @@ impl ObserverRegistry {
         let Some(deps) = self.deps.get() else {
             return Ok(());
         };
-        let allowed = deps.functions.with_function(&key.0, &key.1, |function| {
-            crate::workers::worker::rbac_config::is_function_allowed_ref(
-                &key.1,
-                &key.0,
-                session.config.rbac.as_ref(),
-                &session.namespaces,
-                &session.allowed_functions,
-                &session.forbidden_functions,
-                function,
-            )
-        });
+        // Before the registry lock: it reads `function_owners`.
+        let sealed = session
+            .fx_seal
+            .as_ref()
+            .is_none_or(|bond| session.engine.sealed_allows(bond, Some(&key.0), &key.1));
+        let allowed = sealed
+            && deps.functions.with_function(&key.0, &key.1, |function| {
+                crate::workers::worker::rbac_config::is_function_allowed_ref(
+                    &key.1,
+                    &key.0,
+                    session.config.rbac.as_ref(),
+                    &session.namespaces,
+                    &session.allowed_functions,
+                    &session.forbidden_functions,
+                    function,
+                )
+            });
         if allowed {
             Ok(())
         } else {

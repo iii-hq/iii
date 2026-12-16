@@ -33,6 +33,8 @@ const DEFAULT_WORKER_MANAGER_HOST: &str = "0.0.0.0";
 
 /// Private marker enabling the managed engine's stdin lifeline.
 const ENGINE_LIFELINE_STDIN_ENV: &str = "III_COMPOSE_ENGINE_LIFELINE_STDIN";
+/// The breach table of a managed engine, in its owner-only state directory.
+const FX_BREACHES_FILE: &str = "fx-breaches.v1.json";
 const DEFAULT_WORKER_MANAGER_PORT: u16 = 49134;
 
 /// The engine process owned by one foreground compose invocation.
@@ -44,6 +46,74 @@ pub struct ManagedEngine {
     remove_config_on_stop: bool,
     _lifeline: EngineLifeline,
     _namespace_lock: Option<NamespaceLock>,
+    seal_control: Option<SealControl>,
+}
+
+/// What Compose holds to seal workers on the engine it manages (iii fx): the control secret
+/// of the engine's bootstrap, the private sealed listener, and the breach table. Only in
+/// memory: the engine got it on its private stdin.
+#[derive(Debug, Clone)]
+pub struct SealControl {
+    secret: iii_sandbox_contract::ControlSecret,
+    sealed_listener: std::net::SocketAddr,
+    breaches: PathBuf,
+}
+
+impl SealControl {
+    /// A fresh secret, a free loopback port for the sealed listener, and the breach table in
+    /// `state_dir`.
+    fn mint(state_dir: &Path) -> Result<Self> {
+        let failed = |message: String| ComposeError::EngineSpawnFailed { message };
+        let mut bytes = [0_u8; 32];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|err| failed(format!("could not make the engine control secret: {err}")))?;
+        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .map_err(|err| {
+                failed(format!(
+                    "could not pick a port for the sealed listener: {err}"
+                ))
+            })?;
+        let breaches = std::path::absolute(state_dir.join(FX_BREACHES_FILE)).map_err(|source| {
+            ComposeError::Io {
+                path: state_dir.to_path_buf(),
+                source,
+            }
+        })?;
+        Ok(Self {
+            secret: iii_sandbox_contract::ControlSecret::from_bytes(bytes),
+            sealed_listener: probe,
+            breaches,
+        })
+    }
+
+    /// The control secret: the `control_token` of every `engine::fx::seal::*` call.
+    pub fn secret(&self) -> &iii_sandbox_contract::ControlSecret {
+        &self.secret
+    }
+
+    /// The private sealed listener. A seal grants this address, never the main listener.
+    pub fn sealed_listener(&self) -> std::net::SocketAddr {
+        self.sealed_listener
+    }
+
+    pub fn breaches(&self) -> &Path {
+        &self.breaches
+    }
+
+    /// The first line of the engine's stdin, newline included.
+    fn bootstrap_line(&self) -> String {
+        let bootstrap = iii_sandbox_contract::EngineBootstrap {
+            fx: iii_sandbox_contract::FxBootstrap {
+                control: self.secret.clone(),
+                sealed_listener: self.sealed_listener,
+                breaches: self.breaches.clone(),
+            },
+        };
+        let mut line = serde_json::to_string(&bootstrap).expect("the bootstrap serializes");
+        line.push('\n');
+        line
+    }
 }
 
 impl ManagedEngine {
@@ -71,11 +141,13 @@ impl ManagedEngine {
                 })??;
         let config_path = materialize_engine_config(spec, namespace_dir, daemon_namespace)?;
         let log_path = engine_log_path(namespace_dir);
+        let seal_control = SealControl::mint(namespace_dir)?;
         let mut engine = Self::spawn_with_materialized_config(
             &executable,
             &config_path,
             &log_path,
             daemon_namespace,
+            Some(seal_control),
         )
         .await?;
         engine._namespace_lock = Some(namespace_lock);
@@ -99,6 +171,7 @@ impl ManagedEngine {
             &log_path,
             namespace,
             Some(isolated),
+            None,
         )
         .await
     }
@@ -108,8 +181,17 @@ impl ManagedEngine {
         config_path: &Path,
         log_path: &Path,
         namespace: &str,
+        seal_control: Option<SealControl>,
     ) -> Result<Self> {
-        Self::spawn_placed(executable, config_path, log_path, namespace, None).await
+        Self::spawn_placed(
+            executable,
+            config_path,
+            log_path,
+            namespace,
+            None,
+            seal_control,
+        )
+        .await
     }
 
     async fn spawn_placed(
@@ -118,6 +200,7 @@ impl ManagedEngine {
         log_path: &Path,
         namespace: &str,
         isolated: Option<&Isolated>,
+        seal_control: Option<SealControl>,
     ) -> Result<Self> {
         // Cancellation before spawn must remove the materialized configuration.
         struct PendingConfig(Option<PathBuf>);
@@ -129,7 +212,16 @@ impl ManagedEngine {
             }
         }
         let mut pending = PendingConfig(Some(config_path.to_path_buf()));
-        match Self::spawn_at(executable, config_path, log_path, namespace, isolated).await {
+        match Self::spawn_at(
+            executable,
+            config_path,
+            log_path,
+            namespace,
+            isolated,
+            seal_control,
+        )
+        .await
+        {
             Ok(mut engine) => {
                 pending.0 = None;
                 engine.remove_config_on_stop = true;
@@ -149,7 +241,7 @@ impl ManagedEngine {
         log_path: &Path,
         namespace: &str,
     ) -> Result<Self> {
-        Self::spawn_at(executable, config_path, log_path, namespace, None).await
+        Self::spawn_at(executable, config_path, log_path, namespace, None, None).await
     }
 
     async fn spawn_at(
@@ -158,6 +250,7 @@ impl ManagedEngine {
         log_path: &Path,
         namespace: &str,
         isolated: Option<&Isolated>,
+        seal_control: Option<SealControl>,
     ) -> Result<Self> {
         let parent = log_path.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent).map_err(|source| ComposeError::Io {
@@ -182,17 +275,32 @@ impl ManagedEngine {
             source,
         })?;
 
-        let mut command = engine_command(executable, config_path, namespace);
+        let mut command =
+            engine_command(executable, config_path, namespace, seal_control.is_some());
         if let Some(isolated) = isolated {
             command
                 .current_dir(&isolated.cwd)
                 .envs(isolated.env.iter().map(|(name, value)| (name, value)));
         }
-        let (process, output, lifeline) =
+        let (process, output, mut lifeline) =
             spawn_managed_engine(command).map_err(|err| ComposeError::EngineSpawnFailed {
                 message: format!("could not start {}: {err}", executable.display()),
             })?;
         let logs = capture_output(output, log);
+        if let Some(control) = &seal_control {
+            use tokio::io::AsyncWriteExt;
+            let line = control.bootstrap_line();
+            let written = async {
+                lifeline._stdin.write_all(line.as_bytes()).await?;
+                lifeline._stdin.flush().await
+            };
+            if let Err(err) = written.await {
+                process.stop(DEFAULT_STOP_GRACE).await;
+                return Err(ComposeError::EngineSpawnFailed {
+                    message: format!("could not hand the managed engine its bootstrap: {err}"),
+                });
+            }
+        }
 
         Ok(Self {
             process,
@@ -202,7 +310,13 @@ impl ManagedEngine {
             remove_config_on_stop: false,
             _lifeline: lifeline,
             _namespace_lock: None,
+            seal_control,
         })
+    }
+
+    /// The seal control of this engine: `None` for an engine no Compose project owns.
+    pub fn seal_control(&self) -> Option<&SealControl> {
+        self.seal_control.as_ref()
     }
 
     pub fn pid(&self) -> u32 {
@@ -304,16 +418,24 @@ struct EngineLifeline {
 /// The command that starts the managed engine. It inherits Compose's environment, except a
 /// registry credential ([`iii_registry::credentials::CREDENTIAL_ENV`]): Compose installs packages
 /// itself, and the engine has no use for the token.
+/// With `bootstrap`, the engine reads an [`iii_sandbox_contract::EngineBootstrap`] line on its
+/// stdin first.
 fn engine_command(
     executable: &Path,
     config_path: &Path,
     namespace: &str,
+    bootstrap: bool,
 ) -> tokio::process::Command {
+    let marker = if bootstrap {
+        iii_sandbox_contract::ENGINE_LIFELINE_BOOTSTRAP
+    } else {
+        "1"
+    };
     let mut command = tokio::process::Command::new(executable);
     command
         .arg("--config")
         .arg(config_path)
-        .env(ENGINE_LIFELINE_STDIN_ENV, "1")
+        .env(ENGINE_LIFELINE_STDIN_ENV, marker)
         .stdin(Stdio::piped());
     for name in iii_registry::credentials::CREDENTIAL_ENV {
         command.env_remove(name);
@@ -1041,6 +1163,7 @@ mod tests {
             Path::new("/usr/bin/iii"),
             Path::new("/tmp/engine-config.yaml"),
             "dev",
+            false,
         );
         let removed: Vec<_> = command
             .as_std()
@@ -1580,13 +1703,14 @@ port: 60123
         write_executable(&script, "#!/bin/sh\nexit 0\n");
         std::fs::create_dir(&log).unwrap();
 
-        let error =
-            match ManagedEngine::spawn_with_materialized_config(&script, &config, &log, "test")
-                .await
-            {
-                Ok(_) => panic!("a directory cannot be opened as the engine log"),
-                Err(error) => error,
-            };
+        let error = match ManagedEngine::spawn_with_materialized_config(
+            &script, &config, &log, "test", None,
+        )
+        .await
+        {
+            Ok(_) => panic!("a directory cannot be opened as the engine log"),
+            Err(error) => error,
+        };
 
         assert_eq!(error.code(), "IO_ERROR");
         assert!(

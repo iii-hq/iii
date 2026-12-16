@@ -33,6 +33,7 @@ mod address;
 mod diagnostic;
 mod interface;
 mod merge;
+pub mod package;
 mod path;
 #[cfg(test)]
 mod tests;

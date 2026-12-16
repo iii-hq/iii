@@ -211,6 +211,7 @@ fn session_exposing_metadata(
         allow_function_registration: true,
         context: json!({}),
         function_registration_prefix: None,
+        fx_seal: None,
     })
 }
 

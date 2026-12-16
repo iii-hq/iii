@@ -412,24 +412,13 @@ fn interface_problem(
         let Some(resolved) = &container.resolved_package else {
             return Some("no matching Compose lock entry for the package".into());
         };
-        let target = registry::artifact_target(resolved, vm_binary::platform(container));
-        let name = resolved.alias_of.as_deref().unwrap_or(&resolved.name);
         let packages = match packages {
             Ok(packages) => packages,
             Err(reason) => return Some(reason.into()),
         };
-        let matches = packages
-            .and_then(|packages| packages.containers.get(key))
-            .is_some_and(|entry| {
-                entry.name == name
-                    && entry.version == resolved.version
-                    && resolved.artifacts.get(target).is_some_and(|artifact| {
-                        entry
-                            .sha256
-                            .strip_prefix("sha256:")
-                            .is_some_and(|digest| digest.eq_ignore_ascii_case(&artifact.sha256))
-                    })
-            });
+        let matches =
+            registry::installed_artifact(packages, key, resolved, vm_binary::platform(container))
+                .is_some();
         return (!matches).then(|| "no installed package receipt matches the locked artifact; cannot establish that its interface belongs to this selection".into());
     }
     let source = interface.get("source")?;
