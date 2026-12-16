@@ -1136,6 +1136,72 @@ fn a_sealed_copy_source_counts_and_an_unsealed_one_does_not() {
     }
 }
 
+/// The copy guard reads the run grade of the copy's source and of a copied call's target only:
+/// what they call or copy in turn needs no seal for this call.
+#[test]
+fn a_copy_source_and_a_copied_call_target_are_not_expanded() {
+    let copied = |from: &str, fact: Value| {
+        let mut fact = fact;
+        fact["from"] = json!({"function": from, "grade": "confirmed"});
+        fact
+    };
+    let compose = format!(
+        "{}  extra: {{worker: path://./extra, fx: {{sealed: true}}}}\n  more: {{worker: path://./more, fx: {{sealed: true}}}}\n",
+        SEALED.replace(
+            "audit: {worker: path://./audit}",
+            "audit: {worker: path://./audit, fx: {sealed: true}}",
+        )
+    );
+    let project = Project::new(&compose);
+    sealed_chain(&project, "confirmed");
+    // `notes::put` copies a write of `audit::log` and a call of `audit::log` to `audit::read`.
+    project.interface(
+        "notes",
+        json!([function(
+            "notes::put",
+            "confirmed",
+            json!([
+                effect("write", "notes:Note"),
+                copied("audit::log", effect("write", "audit:Entry")),
+                copied("audit::log", call("audit::read")),
+            ])
+        )]),
+    );
+    // Neither calls of `audit::log` nor of `audit::read` are on this call's chain.
+    project.interface(
+        "audit",
+        json!([
+            function(
+                "audit::log",
+                "confirmed",
+                json!([effect("write", "audit:Entry"), call("extra::run")])
+            ),
+            function(
+                "audit::read",
+                "confirmed",
+                json!([effect("read", "audit:Entry"), call("more::run")])
+            ),
+        ]),
+    );
+    for worker in ["extra", "more"] {
+        project.interface(
+            worker,
+            json!([function(
+                &format!("{worker}::run"),
+                "confirmed",
+                json!([effect("read", &format!("{worker}:Item"))])
+            )]),
+        );
+    }
+    let decision = agent_decision(&project.inspect(Some("agent"))).clone();
+    assert_eq!(decision["status"], "requires-seal", "{decision}");
+    assert_eq!(
+        decision["workers"],
+        json!(["audit", "notes", "orders"]),
+        "{decision}"
+    );
+}
+
 #[test]
 fn an_untrusted_sealed_package_is_denied() {
     let project = Project::new(
