@@ -170,6 +170,12 @@
     "namespace": "orders",
     "worker": "orders"
   },
+  "breaches_response": {
+    "breaches": [],
+    "clears": [],
+    "unreadable_since_ms": 1690000000000,
+    "not_persisted": true
+  },
   "clear_breach_response": {
     "cleared": true,
     "reason": "operator"

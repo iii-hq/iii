@@ -59,11 +59,15 @@ impl Book {
     }
 
     fn is_breached(&self, namespace: &str, worker: &str) -> bool {
-        self.record_of(namespace, worker).is_some()
-            || (self.table.unreadable_since_ms.is_some()
-                && !self
-                    .exempt
-                    .contains(&(namespace.to_owned(), worker.to_owned())))
+        self.record_of(namespace, worker).is_some() || self.unreadable_for(namespace, worker)
+    }
+
+    /// The table was unreadable at start, and no operator clear names the worker since.
+    fn unreadable_for(&self, namespace: &str, worker: &str) -> bool {
+        self.table.unreadable_since_ms.is_some()
+            && !self
+                .exempt
+                .contains(&(namespace.to_owned(), worker.to_owned()))
     }
 
     fn push_clear(&mut self, clear: FxBreachClear) {
@@ -87,6 +91,20 @@ impl Book {
     }
 }
 
+/// What the table on disk holds, next to the memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Disk {
+    /// The memory as of the last write, or the table read at start.
+    #[default]
+    Current,
+    /// Unreadable: the next start breaches every worker. Never emptied: it can be the
+    /// unreadable table kept aside, by a link.
+    FailsClosed,
+    /// Readable and older than the memory: a breach since the last write survives only
+    /// until the engine restarts.
+    Behind,
+}
+
 /// The breach table of the engine, and where it is written. Without a path (no Compose
 /// bootstrap) it lives in memory only.
 #[derive(Default)]
@@ -95,9 +113,13 @@ pub(crate) struct BreachBook {
     book: Mutex<Book>,
     /// The unreadable table could not be kept aside: it is never written over.
     held: std::sync::atomic::AtomicBool,
+    disk: Mutex<Disk>,
     /// Tests: every write to the table fails.
     #[cfg(test)]
     pub(crate) fail_writes: std::sync::atomic::AtomicBool,
+    /// Tests: emptying the table fails too.
+    #[cfg(test)]
+    pub(crate) fail_empties: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -113,15 +135,24 @@ impl BreachBook {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn disk(&self) -> std::sync::MutexGuard<'_, Disk> {
+        self.disk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Reads the table at `path`, before any listener accepts. Missing: empty. Unreadable
     /// or corrupt: kept aside as `<path>.corrupt-<ms>`, and every worker counts as breached
     /// until the operator clears it. The unreadable file stays at `path` until the new
-    /// table replaces it: a start after a failed write fails closed again.
+    /// table replaces it: a start after a failed write fails closed again. An empty file is
+    /// what a failed write leaves (see [`Self::write`]).
     pub(crate) fn load(&self, path: &Path, now_ms: u64) {
         if self.path.set(path.to_path_buf()).is_err() {
             return;
         }
-        let table = match std::fs::read(path) {
+        let read = std::fs::read(path);
+        let empty = read.as_ref().is_ok_and(Vec::is_empty);
+        let table = match read {
             Ok(bytes) => serde_json::from_slice::<FxBreachTable>(&bytes)
                 .ok()
                 .filter(|table| table.version == TABLE_VERSION),
@@ -144,8 +175,10 @@ impl BreachBook {
                     path = %path.display(),
                     kept_as = %aside.display(),
                     kept = kept.is_ok(),
-                    "The iii fx breach table is unreadable: every worker counts as breached until the operator clears it"
+                    empty,
+                    "The iii fx breach table is unreadable (empty when an earlier write failed): every worker counts as breached until the operator clears it with `iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>`"
                 );
+                *self.disk() = Disk::FailsClosed;
                 book.table = FxBreachTable {
                     version: TABLE_VERSION,
                     unreadable_since_ms: Some(now_ms),
@@ -161,27 +194,90 @@ impl BreachBook {
         }
     }
 
+    /// Writes `table` in place of the one on disk. When that fails, the table on disk is
+    /// older than the memory: it is emptied in place, so the next start finds it unreadable
+    /// and breaches every worker until the operator clears it (C8).
     fn write(&self, table: &FxBreachTable) -> Result<(), String> {
         let Some(path) = self.path.get() else {
             return Ok(());
         };
-        #[cfg(test)]
-        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("the test refuses the write".into());
-        }
         if self.held.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(
                 "the unreadable breach table could not be kept aside, so it is not written over"
                     .into(),
             );
         }
+        let reason = match self.replace(path, table) {
+            Ok(()) => {
+                *self.disk() = Disk::Current;
+                return Ok(());
+            }
+            Err(reason) => reason,
+        };
+        let mut disk = self.disk();
+        if *disk == Disk::FailsClosed {
+            return Err(reason);
+        }
+        match self.empty(path) {
+            Ok(()) => {
+                *disk = Disk::FailsClosed;
+                Err(format!(
+                    "{reason}; the table was emptied, so at the next start every worker counts \
+                     as breached until the operator clears each one with `iii call \
+                     engine::fx::clear-breach namespace=<namespace> worker=<worker>`"
+                ))
+            }
+            Err(error) => {
+                *disk = Disk::Behind;
+                tracing::error!(
+                    path = %path.display(),
+                    code = ?error.raw_os_error(),
+                    kind = %error.kind(),
+                    %error,
+                    "The iii fx breach table could not be written or emptied: a breach since its last write survives only until the engine restarts"
+                );
+                Err(format!(
+                    "{reason}; the table could not be emptied either ({error}), so a breach \
+                     since its last write survives only until the engine restarts"
+                ))
+            }
+        }
+    }
+
+    fn replace(&self, path: &Path, table: &FxBreachTable) -> Result<(), String> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the test refuses the write".into());
+        }
         let bytes = serde_json::to_vec_pretty(table).map_err(|error| error.to_string())?;
         iii_compose::engine_update::record::write_atomically_with_mode(path, &bytes, Some(0o600))
             .map_err(|error| error.to_string())
     }
 
+    /// Truncates the table at `path` in place: no folder write is needed, and a full disk
+    /// gets its space back.
+    fn empty(&self, path: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_empties.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("the test refuses to empty the table"));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(path)?.sync_all()
+    }
+
     pub(crate) fn is_breached(&self, namespace: &str, worker: &str) -> bool {
         self.lock().is_breached(namespace, worker)
+    }
+
+    /// `None` when (`namespace`, `worker`) is not breached; `Some(true)` while only the
+    /// operator ends its breach (the table was unreadable at start).
+    pub(crate) fn breach_of(&self, namespace: &str, worker: &str) -> Option<bool> {
+        let book = self.lock();
+        book.is_breached(namespace, worker)
+            .then(|| book.unreadable_for(namespace, worker))
     }
 
     /// Adds `page` to the breach of (`namespace`, `worker`), in memory first, then in the
@@ -277,8 +373,7 @@ impl BreachBook {
         let Some(index) = book.record_of(namespace, worker) else {
             return Ok(false);
         };
-        let key = (namespace.to_owned(), worker.to_owned());
-        if book.table.unreadable_since_ms.is_some() && !book.exempt.contains(&key) {
+        if book.unreadable_for(namespace, worker) {
             return Ok(false);
         }
         let packages = &book.table.breaches[index].packages;
@@ -330,6 +425,7 @@ impl BreachBook {
             breaches,
             clears,
             unreadable_since_ms: book.table.unreadable_since_ms,
+            not_persisted: *self.disk() == Disk::Behind,
         }
     }
 }
