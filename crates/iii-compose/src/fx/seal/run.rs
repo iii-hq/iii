@@ -39,8 +39,8 @@ use tokio::task::JoinHandle;
 
 use super::CompiledSeal;
 use super::checks::{
-    ADAPTER_UNAVAILABLE, ADAPTER_UNSUPPORTED, CONTROL, LOST, PACKAGE_CHANGED, RECEIPT, Refusal,
-    START_REFUSED, STOP_UNCONFIRMED,
+    ADAPTER_UNAVAILABLE, ADAPTER_UNSUPPORTED, CONTROL, EVIDENCE_UNDELIVERED, LOST, PACKAGE_CHANGED,
+    RECEIPT, Refusal, START_REFUSED, STOP_UNCONFIRMED,
 };
 use crate::process::Outcome;
 
@@ -698,19 +698,28 @@ impl Inner {
     /// The one final page. `Err` when the engine did not take it: the run's last evidence may be
     /// missing there, so the run does not end clean, whether or not the boot stopped.
     async fn final_page(&self, live: &mut Live) -> Result<(), Refusal> {
-        let refusal = match self.relay(live, true).await {
+        let cause = match self.relay(live, true).await {
             Ok(true) => return Ok(()),
-            Ok(false) => Refusal::new(
-                LOST,
-                "the final evidence of the run did not reach the engine: no answer in time",
-            ),
-            Err(refusal) => Refusal::new(
-                refusal.code,
+            Ok(false) => "no answer in time".to_string(),
+            Err(refusal) => format!("{}: {}", refusal.code, refusal.reason),
+        };
+        let refusal = if cause.starts_with(BREACH_NOT_PERSISTED) {
+            // The engine took the page and holds its breach in memory (C9): its code stands.
+            Refusal::new(
+                BREACH_NOT_PERSISTED,
                 format!(
-                    "the final evidence of the run did not reach the engine: {}",
-                    refusal.reason
+                    "the engine took the final evidence of the run but did not persist it: {cause}"
                 ),
-            ),
+            )
+        } else {
+            Refusal::new(
+                EVIDENCE_UNDELIVERED,
+                format!(
+                    "the final evidence of the run did not reach the engine ({cause}), and it may \
+                     hold a breach; the worker is not started again on its own: look at the \
+                     run's log, then start it with compose::restart or compose::up"
+                ),
+            )
         };
         crate::report::daemon_line(
             &format!("{}: {}: {}", self.worker, refusal.code, refusal.reason),
@@ -791,7 +800,20 @@ impl Inner {
                 crate::sandbox::vm_exit(Some(1), None)
             }
         };
-        for failure in [failure, undelivered].into_iter().flatten() {
+        // Undelivered evidence wins: the failure that ended the run can be retried, it cannot.
+        let failure = match (undelivered, failure) {
+            (Some(undelivered), Some(earlier)) if undelivered.code == EVIDENCE_UNDELIVERED => {
+                Some(Refusal::new(
+                    EVIDENCE_UNDELIVERED,
+                    format!(
+                        "{}; the run had ended with {}: {}",
+                        undelivered.reason, earlier.code, earlier.reason
+                    ),
+                ))
+            }
+            (undelivered, earlier) => earlier.or(undelivered),
+        };
+        if let Some(failure) = failure {
             lock(&self.failure).get_or_insert(failure);
         }
         let _ = self.exit.send(Some(status));

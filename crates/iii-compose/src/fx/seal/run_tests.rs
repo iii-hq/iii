@@ -983,29 +983,62 @@ fn final_page_fails(adapter: bool, code: &'static str) -> Arc<Fake> {
     })
 }
 
+/// The failure of a final page the engine did not take: it may hold a breach, so no restart
+/// follows on its own, and the reason tells the operator what to do.
+fn assert_undelivered(failure: &Refusal, cause: &str) {
+    assert_eq!(failure.code, EVIDENCE_UNDELIVERED, "{failure:?}");
+    assert!(
+        super::super::checks::PERMANENT.contains(&failure.code),
+        "{failure:?}"
+    );
+    assert!(failure.reason.contains("final evidence"), "{failure:?}");
+    assert!(failure.reason.contains(cause), "{failure:?}");
+    assert!(failure.reason.contains("compose::restart"), "{failure:?}");
+}
+
 /// After a confirmed stop, a final page that does not reach the engine is a failure of the run,
 /// kept apart from the stop: the stop stays confirmed.
 #[tokio::test]
 async fn a_final_page_the_engine_did_not_take_is_a_failure_not_a_clean_stop() {
-    for (fake, code) in [
-        (final_page_fails(true, ""), LOST),
-        (final_page_fails(false, "not connected"), LOST),
+    for (fake, cause) in [
+        (final_page_fails(true, ""), "no answer"),
+        (final_page_fails(false, "not connected"), "no answer"),
         (final_page_fails(false, "FX_SEAL_GAP"), "FX_SEAL_GAP"),
-        (
-            final_page_fails(false, BREACH_NOT_PERSISTED),
-            BREACH_NOT_PERSISTED,
-        ),
     ] {
         let run = started(&fake).await;
         run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
-        assert!(matches!(run.poll(), Outcome::Exited(_)), "{code}");
-        assert!(!run.stop_unconfirmed(), "{code}");
+        assert!(matches!(run.poll(), Outcome::Exited(_)), "{cause}");
+        assert!(!run.stop_unconfirmed(), "{cause}");
         let failure = run
             .failure()
-            .unwrap_or_else(|| panic!("{code}: no failure"));
-        assert_eq!(failure.code, code, "{failure:?}");
-        assert!(failure.reason.contains("final evidence"), "{failure:?}");
+            .unwrap_or_else(|| panic!("{cause}: no failure"));
+        assert_undelivered(&failure, cause);
     }
+    // The engine took the page and holds its breach in memory: its own code stands.
+    let fake = final_page_fails(false, BREACH_NOT_PERSISTED);
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, BREACH_NOT_PERSISTED, "{failure:?}");
+    assert!(failure.reason.contains("final evidence"), "{failure:?}");
+}
+
+/// Undelivered final evidence wins over the failure that ended the run: that one can be
+/// retried, and this one must not be.
+#[tokio::test(start_paused = true)]
+async fn undelivered_final_evidence_wins_over_an_earlier_failure() {
+    let fake = Fake::with(|name, payload, _| match name {
+        SEAL_EVENTS if is_final(payload) => refused("not connected", true),
+        SEAL_EVENTS => refused(BREACH_NOT_PERSISTED, false),
+        _ => None,
+    });
+    let run = started(&fake).await;
+    until_within(Duration::from_secs(60), || {
+        matches!(run.poll(), Outcome::Exited(_))
+    })
+    .await;
+    let failure = run.failure().expect("a failure");
+    assert_undelivered(&failure, BREACH_NOT_PERSISTED);
 }
 
 /// A final page that runs out of its budget is not delivered either.
@@ -1024,7 +1057,7 @@ async fn a_final_page_that_times_out_is_a_failure() {
     let run = started(&fake).await;
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
     assert!(!run.stop_unconfirmed());
-    assert_eq!(run.failure().map(|failure| failure.code), Some(LOST));
+    assert_undelivered(&run.failure().expect("a failure"), "no answer");
     assert!(
         fake.payloads(SEAL_EVENTS)
             .iter()
@@ -1054,8 +1087,7 @@ async fn a_guest_exit_without_its_final_evidence_is_a_failure() {
     };
     assert!(status.success());
     let failure = run.failure().expect("a failure");
-    assert_eq!(failure.code, LOST, "{failure:?}");
-    assert!(failure.reason.contains("final evidence"), "{failure:?}");
+    assert_undelivered(&failure, "no answer");
 }
 
 /// A page the engine takes but whose lost events make the run invalid ends the run, even when
