@@ -385,6 +385,71 @@ async fn order_is_arm_then_start_sealed_then_ready() {
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
 }
 
+/// At `ready`, one line names the receipt's boundary and the seal's digest, and no value of the
+/// seal: no address, no path. A start that fails before `ready` prints no such line.
+#[tokio::test]
+async fn ready_logs_the_boundary_and_the_seal_digest_only() {
+    for boundary in [SealBoundary::Vm, SealBoundary::Jail] {
+        let fake = Fake::with(move |name, payload, _| {
+            (name == WORKER_START_SEALED).then(|| {
+                Ok(json!({
+                    "run": {"vm_id": "vm-1", "instance": 1, "seal_id": payload["seal"]["seal_id"]},
+                    "boundary": boundary,
+                }))
+            })
+        });
+        let mut start = sealed_start();
+        start
+            .seal
+            .network
+            .push(serde_json::from_value(json!({"host": "203.0.113.7", "port": 6543})).unwrap());
+        start.seal.mounts.push(
+            serde_json::from_value(json!({
+                "host_path": "/srv/app/private", "guest_path": "/srv/app/private",
+                "kind": "directory", "read_only": true,
+            }))
+            .unwrap(),
+        );
+        let digest = start.seal.digest.clone();
+        assert!(ContentDigest::try_from(digest.clone()).is_ok(), "{digest}");
+        let (run, lines) = crate::report::capture_daemon_lines(SealedRun::start(
+            fake.clone(),
+            start,
+            same_package,
+        ))
+        .await;
+        let run = run.unwrap();
+        let name = serde_json::to_value(boundary).unwrap();
+        let name = name.as_str().unwrap();
+        assert_eq!(
+            lines,
+            [format!(
+                "api: sealed run ready: boundary {name}, seal {digest}"
+            )]
+        );
+        for value in ["203.0.113.7", "100.96.0.1", "/srv/app", "project-token"] {
+            assert!(!lines[0].contains(value), "{value} in {lines:?}");
+        }
+        assert_eq!(run.boundary(), boundary);
+        run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    }
+
+    let fake = Fake::with(|name, _, _| {
+        (name == SEAL_READY).then(|| refused("FX_SEAL_BUSY", false).unwrap())
+    });
+    let (run, lines) = crate::report::capture_daemon_lines(SealedRun::start(
+        fake.clone(),
+        sealed_start(),
+        same_package,
+    ))
+    .await;
+    assert!(run.is_err());
+    assert!(
+        lines.iter().all(|line| !line.contains("ready")),
+        "{lines:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_refused_arm_starts_nothing() {
     let fake = Fake::with(|name, _, _| {

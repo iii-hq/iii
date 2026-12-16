@@ -2147,12 +2147,13 @@ impl Project {
             .iter()
             .map(|(key, container)| {
                 let record = inner.state.containers.get(key);
-                let running = inner.children.get(key).is_some_and(|child| {
+                let live = inner.children.get(key).filter(|child| {
                     matches!(
                         child.poll(),
                         crate::process::Outcome::Running | crate::process::Outcome::Unknown
                     )
                 });
+                let running = live.is_some();
                 let state = match (running, record.map(|record| record.status)) {
                     (true, _) => ChildStatus::Ready,
                     (false, Some(status)) => status,
@@ -2167,6 +2168,7 @@ impl Project {
                     owned: inner.children.contains_key(key),
                     log_path: self.logs.path(key),
                     last_error: record.and_then(|record| record.last_error.clone()),
+                    boundary: live.and_then(|child| child.boundary()),
                 }
             })
             .collect();
@@ -2290,6 +2292,10 @@ pub struct ContainerStatus {
     pub log_path: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// iii fx: the boundary of a live sealed run, `vm` or `jail`, as the adapter's receipt
+    /// states. Absent for an unsealed worker, and when no sealed run is live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<iii_sandbox_contract::SealBoundary>,
 }
 
 /// How long ago a `started_at` was, in seconds. Saturating, so a clock that
@@ -2552,6 +2558,35 @@ mod sealed_tests {
                 .is_some_and(|attempt| attempt.due.is_some()),
             "no retry is due"
         );
+    }
+
+    /// iii fx: `compose::status` shows the boundary of a live sealed run, as its receipt states.
+    /// An unsealed worker has none, and a sealed one has none once its run ended.
+    #[tokio::test]
+    async fn status_shows_the_boundary_of_a_live_sealed_run() {
+        use crate::fx::seal::run::tests::Fake;
+        let fake = Fake::new();
+        let (_dir, project) =
+            sealed_project_with("", "  web: {worker: path://./web}\n", &fake).await;
+        let boundaries = |status: Vec<ContainerStatus>| {
+            let json = serde_json::to_value(&status).unwrap();
+            let shown: Vec<Option<serde_json::Value>> = json
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.get("boundary").cloned())
+                .collect();
+            let kept: Vec<_> = status.into_iter().map(|entry| entry.boundary).collect();
+            (kept, shown)
+        };
+        let (kept, shown) = boundaries(project.status().await.unwrap());
+        assert_eq!(kept, [Some(iii_sandbox_contract::SealBoundary::Jail), None]);
+        assert_eq!(shown, [Some(serde_json::json!("jail")), None]);
+
+        end_sealed_run(&project).await;
+        let (kept, shown) = boundaries(project.status().await.unwrap());
+        assert_eq!(kept, [None, None]);
+        assert_eq!(shown, [None, None]);
     }
 
     /// Ends the sealed run of `api` with a confirmed stop, as a run that ends on its own: the

@@ -23,13 +23,13 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use iii_sandbox_contract::{
-    ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, ContentDigest, ControlSecret, SEAL_ARM,
-    SEAL_ARM_DEADLINE_MS, SEAL_EVENTS, SEAL_READY, SEAL_REVOKE, SealArmRequest,
-    SealControlResponse, SealEventsRequest, SealId, SealLimits, SealReadyRequest, SealRevokeReason,
-    SealRevokeRequest, SealRun, State, TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED,
-    WORKER_STATUS, WORKER_STOP, WorkerBuildRef, WorkerSealEventsRequest, WorkerSealEventsResponse,
-    WorkerSource, WorkerStartSealedRequest, WorkerStartSealedResponse, WorkerStatus,
-    WorkerStatusRequest, WorkerStopRequest,
+    ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, BOUNDARY_JAIL, BOUNDARY_VM,
+    ContentDigest, ControlSecret, SEAL_ARM, SEAL_ARM_DEADLINE_MS, SEAL_EVENTS, SEAL_READY,
+    SEAL_REVOKE, SealArmRequest, SealBoundary, SealControlResponse, SealEventsRequest, SealId,
+    SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, State, TokenHash,
+    WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP, WorkerBuildRef,
+    WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerSource, WorkerStartSealedRequest,
+    WorkerStartSealedResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -217,6 +217,14 @@ fn unavailable_reasons(reasons: &[String]) -> Option<String> {
         shown.push(format!("and {more} more"));
     }
     Some(shown.join("; "))
+}
+
+/// The name of `boundary` on the wire: `vm` or `jail`.
+fn boundary_name(boundary: SealBoundary) -> &'static str {
+    match boundary {
+        SealBoundary::Vm => BOUNDARY_VM,
+        SealBoundary::Jail => BOUNDARY_JAIL,
+    }
 }
 
 /// The engine code of `error` as a refusal; one Compose does not name is [`CONTROL`].
@@ -441,6 +449,16 @@ impl SealedRun {
             let refusal = engine_refusal(&error, "the engine did not take the receipt");
             return Err(failed(t, &revoke, boot, refusal).await);
         }
+        // The boundary and the seal's digest only: a value of the seal can be a secret.
+        crate::report::daemon_line(
+            &format!(
+                "{}: sealed run ready: boundary {}, seal {}",
+                start.worker,
+                boundary_name(receipt.boundary),
+                arm.generation.as_str()
+            ),
+            false,
+        );
 
         let (exit, exit_rx) = watch::channel(None);
         let inner = Arc::new(Inner {
@@ -477,6 +495,11 @@ impl SealedRun {
     /// The boot this run is.
     pub fn run(&self) -> &SealRun {
         &self.inner.run
+    }
+
+    /// The boundary the adapter applied, as its receipt states.
+    pub fn boundary(&self) -> SealBoundary {
+        self.inner.ready.receipt.boundary
     }
 
     /// `Exited` once the run ended: stopped, lost, or the guest's own end.

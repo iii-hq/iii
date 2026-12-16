@@ -807,7 +807,8 @@ iii call compose::status --namespace dev file=./worker-compose.yaml
 
 Each worker has its `state`, `version` (the locked version, or `local` for a `path://` worker),
 `requested` selector, `pid`, `owned`, `log_path`, and `last_error` when there is one. `owned` is
-`false` for a worker the daemon knows about but did not start. See
+`false` for a worker the daemon knows about but did not start. A [sealed worker](#a-sealed-worker)
+with a live run also has `boundary`: `vm` or `jail`, as the adapter's receipt states. See
 [What compose::status reports](../understanding-iii/compose#what-composestatus-reports).
 
 ```json
@@ -1239,6 +1240,12 @@ These refusals, and the requirements above, are not retried: `restart` does not 
   away, then stops the run.
 
 A diagnostic never shows a value of a variable or of the configuration.
+
+When the run is ready, Compose prints one line, such as
+`orders: sealed run ready: boundary jail, seal sha256:<hex>`. The boundary is `vm` or `jail`, as the
+adapter's receipt states. The digest is the sha256 of the seal: the same seal gives the same digest.
+The line shows no value of the seal: no address and no path. While the run is live,
+`compose::status` shows the same `boundary`.
 
 While the worker runs, Compose sends the seal's evidence to the engine every 2 seconds. A call that
 does not answer in time is sent again at the next poll. The run ends, and `restart` applies, when:

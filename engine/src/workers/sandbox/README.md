@@ -197,6 +197,9 @@ See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/wo
   `worker::seal-events`, relayed unchanged to `engine::fx::seal::events`, and `worker::status`.
   A stop: a catch-up page, `engine::fx::seal::revoke`, `worker::stop`, then the final page with
   `"final": true`, before any new `arm` of the same worker.
+- **Ready line.** After `ready`, Compose prints one line with the receipt's `boundary` and the
+  seal's digest (`generation`), never a value of the seal: `<worker>: sealed run ready: boundary
+  jail, seal sha256:<hex>`. `compose::status` shows the same `boundary` while the run is live.
 - **Budgets.** `worker::start-sealed` gets 45 seconds, so that `ready` arrives before the arm
   deadline (`SEAL_ARM_DEADLINE_MS`, 60 seconds). Every other call gets 10 seconds. A sealed
   `worker::stop` gets the larger of the grace and 15 seconds, plus 10 seconds. The final page gets

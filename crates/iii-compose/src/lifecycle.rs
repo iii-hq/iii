@@ -316,6 +316,14 @@ impl Child {
         matches!(self, Self::Process(process) if process.is_adopted())
     }
 
+    /// The boundary of a sealed run; `None` for a process.
+    pub fn boundary(&self) -> Option<iii_sandbox_contract::SealBoundary> {
+        match self {
+            Self::Process(_) => None,
+            Self::Sealed(run) => Some(run.boundary()),
+        }
+    }
+
     /// The local process; `None` for a sealed run.
     pub fn pid(&self) -> Option<u32> {
         match self {
