@@ -466,3 +466,68 @@ async fn the_same_tier_and_call_get_the_same_decision_on_vm_and_jail() {
     assert_eq!(vm, jail);
     assert_names_no_boundary(&vm.3);
 }
+
+/// The refusal of `front::order`, which calls `orders::create`, for a caller whose
+/// tier requires `declared`.
+async fn front_order_refusal(engine: &Arc<Engine>) -> Value {
+    let (agent, mut replies) = caller_requiring(engine, "declared", Uuid::new_v4()).await;
+    preview(
+        engine,
+        &agent,
+        "declared::run",
+        "front::order",
+        &mut replies,
+    )
+    .await
+}
+
+async fn register_front(engine: &Engine) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
+    let (front, rx) = connect(engine, NS).await;
+    register(
+        engine,
+        &front,
+        "front::order",
+        effects(json!([{"kind":"call", "function":"orders::create"}])),
+    )
+    .await;
+    (front, rx)
+}
+
+const CREATE_BREACHED: &str =
+    "orders::create counts as unknown because its worker has a recorded breach.";
+
+#[tokio::test]
+async fn a_breached_callee_explains_the_refusal_of_its_caller() {
+    let engine = sealing_engine().await;
+    let _front = register_front(&engine).await;
+    let (orders, _orders_rx) = connect_named(&engine, "orders").await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    testing::breach(&engine, NS, "orders", true);
+
+    let refused = front_order_refusal(&engine).await;
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert_eq!(refused["error"]["details"]["grade_found"], "unknown");
+    assert!(message.ends_with(CREATE_BREACHED), "{refused}");
+    assert_names_no_boundary(&refused);
+}
+
+#[tokio::test]
+async fn a_retained_breached_callee_explains_the_refusal_of_its_caller() {
+    let engine = sealing_engine().await;
+    let _front = register_front(&engine).await;
+    let mut seal = arm(&engine, "orders", "confirmed");
+    let (orders, _orders_rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    engine.cleanup_worker(&orders).await;
+    assert!(!view(&engine, NS, "orders::create").unwrap().live);
+    // The final page after the revoke records a breach of the worker that left.
+    let page = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, true);
+    assert!(page.unwrap().breached);
+
+    let refused = front_order_refusal(&engine).await;
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with(CREATE_BREACHED), "{refused}");
+    assert_names_no_boundary(&refused);
+}

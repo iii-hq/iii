@@ -27,23 +27,29 @@ pub(crate) fn denial_error(
 
 /// Says why a function counts as unknown when its worker has a recorded breach (a
 /// connection its seal refused): an unknown function, or a call whose chain grade is
-/// unknown. `breached` answers for that function. Other refusals stay as they are.
+/// unknown. For a chain, `lowest` (the function that set its grade) is asked first,
+/// then the called function. `breached` answers for one function. Other refusals stay
+/// as they are.
 pub(crate) fn explain_breach(
     mut error: ErrorBody,
     denial: &Denial,
-    breached: impl FnOnce(&FunctionId) -> bool,
+    lowest: Option<&FunctionId>,
+    breached: impl Fn(&FunctionId) -> bool,
 ) -> ErrorBody {
     let function_id = match &denial.reason {
-        Reason::UnknownFunction { function_id } => function_id,
+        Reason::UnknownFunction { function_id } => Some(function_id).filter(|id| breached(id)),
         Reason::Grade {
             found: EarnedGrade::Unknown,
             ..
-        } => &denial.function_id,
-        _ => return error,
+        } => lowest
+            .into_iter()
+            .chain([&denial.function_id])
+            .find(|id| breached(id)),
+        _ => None,
     };
-    if !breached(function_id) {
+    let Some(function_id) = function_id else {
         return error;
-    }
+    };
     let message = format!(
         "{} {function_id} counts as unknown because its worker has a recorded breach.",
         error.message
@@ -182,7 +188,9 @@ mod tests {
     fn a_breached_unknown_function_is_explained_without_naming_a_backend() {
         let denial = unknown_denial();
         let plain = denial_error(&denial, EarnedGrade::Unknown, &path(), "graph-v1");
-        let error = explain_breach(plain.clone(), &denial, |id| id.as_str() == "orders::get");
+        let error = explain_breach(plain.clone(), &denial, None, |id| {
+            id.as_str() == "orders::get"
+        });
         let details = details_of(&error);
         assert!(
             error.message.ends_with(
@@ -210,7 +218,7 @@ mod tests {
     fn other_refusals_and_unbreached_functions_are_unchanged() {
         let denial = unknown_denial();
         let plain = denial_error(&denial, EarnedGrade::Unknown, &path(), "graph-v1");
-        let same = explain_breach(plain.clone(), &denial, |_| false);
+        let same = explain_breach(plain.clone(), &denial, None, |_| false);
         assert_eq!(same.message, plain.message);
         assert_eq!(same.details, plain.details);
 
@@ -218,7 +226,7 @@ mod tests {
         let call = call(&["orders:Orders"], &[], "declared");
         let effect = evaluate(&scopes, &call).expect_err("write is refused");
         let plain = denial_error(&effect, call.effective_grade(), &path(), "graph-v1");
-        let same = explain_breach(plain.clone(), &effect, |_| panic!("not asked"));
+        let same = explain_breach(plain.clone(), &effect, None, |_| panic!("not asked"));
         assert_eq!(same.message, plain.message);
     }
 
@@ -229,7 +237,9 @@ mod tests {
         let grade = evaluate(&scopes, &low).expect_err("an unknown chain is refused");
         assert!(matches!(grade.reason, Reason::Grade { .. }));
         let plain = denial_error(&grade, low.effective_grade(), &path(), "graph-v1");
-        let explained = explain_breach(plain.clone(), &grade, |id| id.as_str() == "orders::delete");
+        let explained = explain_breach(plain.clone(), &grade, None, |id| {
+            id.as_str() == "orders::delete"
+        });
         assert!(
             explained.message.ends_with(
                 "orders::delete counts as unknown because its worker has a recorded breach."
@@ -237,7 +247,39 @@ mod tests {
             "{}",
             explained.message
         );
-        let same = explain_breach(plain.clone(), &grade, |_| false);
+        let same = explain_breach(plain.clone(), &grade, None, |_| false);
         assert_eq!(same.message, plain.message);
+    }
+
+    #[test]
+    fn a_breached_callee_that_lowers_the_chain_is_explained() {
+        let scopes = [support_scope(json!({"write": ["orders"]}), "declared")];
+        let low = call(&["orders:Orders"], &[], "unknown");
+        let grade = evaluate(&scopes, &low).expect_err("an unknown chain is refused");
+        let plain = denial_error(&grade, low.effective_grade(), &path(), "graph-v1");
+        let callee = FunctionId::new("stock::reserve").unwrap();
+        let explained = explain_breach(plain.clone(), &grade, Some(&callee), |id| {
+            id.as_str() == "stock::reserve"
+        });
+        assert!(
+            explained.message.ends_with(
+                "stock::reserve counts as unknown because its worker has a recorded breach."
+            ),
+            "{}",
+            explained.message
+        );
+        let change = details_of(&explained)["change"].as_str().unwrap();
+        assert!(change.contains("worker of stock::reserve"), "{change}");
+        // The called function is still asked when the lowest is not breached.
+        let target = explain_breach(plain.clone(), &grade, Some(&callee), |id| {
+            id.as_str() == "orders::delete"
+        });
+        assert!(
+            target.message.ends_with(
+                "orders::delete counts as unknown because its worker has a recorded breach."
+            ),
+            "{}",
+            target.message
+        );
     }
 }

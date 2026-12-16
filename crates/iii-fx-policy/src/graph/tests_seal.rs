@@ -265,6 +265,58 @@ fn a_copy_counts_at_its_file_grade_and_a_called_from_at_its_live_grade() {
 }
 
 #[test]
+fn the_view_names_the_function_that_sets_each_grade() {
+    let mut graph = graph_of("shop");
+    graph
+        .register(reg("orders::create", "orders", G::Confirmed))
+        .unwrap();
+    graph
+        .register(copy_from(
+            calls(
+                reg("front::order", "front", G::Confirmed),
+                &["orders::create"],
+            ),
+            "audit::log",
+            "audit:Log",
+        ))
+        .unwrap();
+    graph
+        .register(reg("audit::log", "audit", G::Confirmed))
+        .unwrap();
+    graph
+        .register(reg("refs::low", "refs", G::Declared))
+        .unwrap();
+    assert!(graph.set_owner_ceiling("orders", G::Unknown));
+    let front = view(&graph, "front::order");
+    let low = view(&graph, "refs::low");
+    let lowest = |mode, guard, refs: &[&FunctionView]| {
+        front
+            .lowest_from(mode, guard, refs)
+            .map(|id| id.as_str().to_owned())
+    };
+    use SummaryMode::{Entry, Hop};
+    assert_eq!(lowest(Hop, false, &[]).as_deref(), Some("front::order"));
+    // The breached callee sets the entry and the guard, not the caller.
+    assert_eq!(lowest(Entry, false, &[]).as_deref(), Some("orders::create"));
+    assert_eq!(lowest(Entry, true, &[]).as_deref(), Some("orders::create"));
+    // A lower reference sets a joined summary; an equal one does not.
+    assert_eq!(lowest(Hop, false, &[&low]).as_deref(), Some("refs::low"));
+    assert_eq!(
+        lowest(Entry, false, &[&low]).as_deref(),
+        Some("orders::create")
+    );
+    // On a tie the first linked function is kept.
+    assert!(graph.set_owner_ceiling("orders", G::Confirmed));
+    let front = view(&graph, "front::order");
+    assert_eq!(
+        front
+            .lowest_from(Entry, true, &[])
+            .map(|id| id.as_str().to_owned()),
+        Some("front::order".to_owned())
+    );
+}
+
+#[test]
 fn a_registration_carries_its_seal_mark_and_a_change_is_reported() {
     let mut graph = graph_of("shop");
     let unsealed = reg("orders::create", "orders", G::Confirmed);

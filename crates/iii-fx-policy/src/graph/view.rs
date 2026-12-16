@@ -17,7 +17,7 @@ use crate::{CallBuilder, CallSummary, EarnedGrade, FunctionId, Level};
 use sha2::{Digest, Sha256};
 
 use super::state::{NamespaceGraph, Node};
-use super::{Access, CopyItem, Fact, FunctionView, OwnItems, Restriction};
+use super::{Access, CopyItem, Fact, FunctionView, Lowest, OwnItems, Restriction};
 
 /// The members reached from one start, the ids reached that the namespace does
 /// not hold, and the hosted ids reached.
@@ -72,7 +72,7 @@ impl NamespaceGraph {
                 hop = hop.unknown(target.clone());
             }
         }
-        let (hop, _) = hop.build();
+        let (hop, hop_lowest) = hop.build();
 
         let walk = self.closure(id);
         let mut provenance: BTreeMap<_, BTreeSet<FunctionId>> = BTreeMap::new();
@@ -96,8 +96,8 @@ impl NamespaceGraph {
             }
         }
 
-        let (entry, _) = self.fill(CallBuilder::new(id.clone()), &walk, None).build();
-        let (guard, _) = self
+        let (entry, entry_lowest) = self.fill(CallBuilder::new(id.clone()), &walk, None).build();
+        let (guard, guard_lowest) = self
             .fill(CallBuilder::new(id.clone()), &walk, Some(&restrictions))
             .build();
 
@@ -119,6 +119,11 @@ impl NamespaceGraph {
             retained,
             restrictions,
             guard,
+            lowest: Lowest {
+                hop: hop_lowest.lowest_from,
+                entry: entry_lowest.lowest_from,
+                guard: guard_lowest.lowest_from,
+            },
             version: String::new(),
         };
         view.version = version_of(&canonical(&view));
