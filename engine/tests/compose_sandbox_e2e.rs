@@ -303,9 +303,22 @@ impl Project {
         })
     }
 
+    /// Compose registers its mutations only once its foreground startup ends, a moment after
+    /// the last container reads `ready`. A call the engine does not know yet never ran, so it
+    /// is sent again.
     fn compose_call(&self, function: &str, payload: Value, timeout: Duration) -> Value {
-        self.call(Some(NAMESPACE), function, payload, timeout)
-            .unwrap_or_else(|error| panic!("{function} failed: {error}"))
+        let unknown = format!("Function {function} not found in namespace {NAMESPACE}");
+        let deadline = Instant::now() + SHORT;
+        loop {
+            match self.call(Some(NAMESPACE), function, payload.clone(), timeout) {
+                Err(error) if error.contains(&unknown) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                answer => {
+                    return answer.unwrap_or_else(|error| panic!("{function} failed: {error}"));
+                }
+            }
+        }
     }
 
     fn state(&self, key: &str) -> Option<String> {
