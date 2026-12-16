@@ -773,6 +773,17 @@ impl Engine {
             })
     }
 
+    /// A sealed run in `namespace` went into or out of live evidence, or a breach of a
+    /// worker there changed: the fx views of the namespace are read again.
+    pub(crate) fn fx_seal_changed(&self, namespace: &str) {
+        refresh_namespace(
+            &self.observers,
+            &self.worker_registry,
+            &self.fx_graphs,
+            namespace,
+        );
+    }
+
     pub(crate) fn set_worker_fx(
         &self,
         worker_id: &Uuid,

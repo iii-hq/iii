@@ -1,0 +1,152 @@
+{
+  "bootstrap": {
+    "fx": {
+      "control": "5d0ca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "sealed_listener": "127.0.0.1:49200",
+      "breaches": "/project/.iii/compose/orders/fx-breaches.v1.json"
+    }
+  },
+  "run_token": "example-run-token",
+  "arm": {
+    "control_token": "5d0ca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "namespace": "orders",
+    "worker": "orders",
+    "seal_id": "00000000000040008000000000000001",
+    "generation": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "package": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "token_hash": "42dc88e59d9b934957bc065c96b8005d456534596143248e1bd4e881ecc57f2c",
+    "fx": {
+      "ceiling": "self-declared"
+    }
+  },
+  "ready": {
+    "control_token": "5d0ca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "namespace": "orders",
+    "worker": "orders",
+    "package": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "receipt": {
+      "run": {
+        "vm_id": "orders-sandbox",
+        "instance": 3,
+        "seal_id": "00000000000040008000000000000001"
+      },
+      "boundary": "vm"
+    }
+  },
+  "events_clean": {
+    "control_token": "5d0ca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "namespace": "orders",
+    "worker": "orders",
+    "after": 0,
+    "page": {
+      "run": {
+        "vm_id": "orders-sandbox",
+        "instance": 3,
+        "seal_id": "00000000000040008000000000000001"
+      },
+      "events": [],
+      "next": 0,
+      "dropped": 0
+    }
+  },
+  "events_refused": {
+    "control_token": "5d0ca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "namespace": "orders",
+    "worker": "orders",
+    "after": 0,
+    "page": {
+      "run": {
+        "vm_id": "orders-sandbox",
+        "instance": 3,
+        "seal_id": "00000000000040008000000000000001"
+      },
+      "events": [
+        {
+          "sequence": 2,
+          "at_ms": 1700000000000,
+          "host": "203.0.113.9",
+          "port": 443
+        }
+      ],
+      "next": 2,
+      "dropped": 1
+    }
+  },
+  "revoke": {
+    "control_token": "5d0ca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "namespace": "orders",
+    "worker": "orders",
+    "seal_id": "00000000000040008000000000000001",
+    "reason": "stop"
+  },
+  "armed": {
+    "state": "armed",
+    "breached": false
+  },
+  "live": {
+    "state": "live",
+    "cursor": 0,
+    "breached": false
+  },
+  "breach_event": {
+    "namespace": "orders",
+    "worker": "orders",
+    "host": "203.0.113.9",
+    "port": 443
+  },
+  "lost_event": {
+    "namespace": "orders",
+    "worker": "orders",
+    "dropped": 1
+  },
+  "table": {
+    "version": 1,
+    "breaches": [
+      {
+        "namespace": "orders",
+        "worker": "orders",
+        "packages": [
+          "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        ],
+        "count": 1,
+        "dropped": 1,
+        "first": {
+          "at_ms": 1700000000000,
+          "host": "203.0.113.9",
+          "port": 443
+        },
+        "last": {
+          "at_ms": 1700000000000,
+          "host": "203.0.113.9",
+          "port": 443
+        },
+        "recorded_at_ms": 1700000000100
+      }
+    ],
+    "cleared": [
+      {
+        "namespace": "orders",
+        "worker": "billing",
+        "reason": "operator",
+        "by": "iii-cli:call",
+        "at_ms": 1690000000000
+      },
+      {
+        "namespace": "orders",
+        "worker": "mailer",
+        "reason": "new-package",
+        "package": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+        "at_ms": 1695000000000
+      }
+    ]
+  },
+  "clear_breach": {
+    "namespace": "orders",
+    "worker": "orders"
+  },
+  "clear_breach_response": {
+    "cleared": true,
+    "reason": "operator"
+  }
+}

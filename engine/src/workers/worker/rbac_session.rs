@@ -54,6 +54,9 @@ pub struct Session {
     pub allow_function_registration: bool,
     pub context: Value,
     pub function_registration_prefix: Option<String>,
+    /// iii fx: the sealed run of a connection on the sealed listener. Its functions
+    /// are those of [`Engine::sealed_allows`], whatever the grants above say.
+    pub fx_seal: Option<Arc<crate::fx::seal::SealBond>>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -174,6 +177,7 @@ pub async fn handle_session(
         allow_function_registration: auth.allow_function_registration,
         context: auth.context,
         function_registration_prefix: auth.function_registration_prefix,
+        fx_seal: None,
     })
 }
 

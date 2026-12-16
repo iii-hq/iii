@@ -538,6 +538,7 @@ async fn destroy_running_workers(
 pub struct EngineBuilder {
     config: Option<EngineConfig>,
     config_path: Option<String>,
+    fx_bootstrap: Option<iii_sandbox_contract::FxBootstrap>,
     engine: Arc<Engine>,
     registry: Arc<WorkerRegistry>,
     running: Vec<super::reload::RunningWorker>,
@@ -549,6 +550,7 @@ impl EngineBuilder {
         Self {
             config: None,
             config_path: None,
+            fx_bootstrap: None,
             engine: Arc::new(Engine::new()),
             registry: Arc::new(WorkerRegistry::with_inventory()),
             running: Vec::new(),
@@ -594,6 +596,15 @@ impl EngineBuilder {
     /// in-memory configs), file watching is disabled.
     pub fn with_config_path(mut self, path: impl Into<String>) -> Self {
         self.config_path = Some(path.into());
+        self
+    }
+
+    /// The iii fx bootstrap that Compose handed a managed engine: the control secret of
+    /// `engine::fx::seal::*`, the private sealed listener and the breach table. Without it the
+    /// engine seals nothing.
+    pub fn with_fx_bootstrap(mut self, bootstrap: iii_sandbox_contract::FxBootstrap) -> Self {
+        self.engine.fx_seal.set_secret(bootstrap.control.clone());
+        self.fx_bootstrap = Some(bootstrap);
         self
     }
 
@@ -704,6 +715,19 @@ impl EngineBuilder {
         let mut running: Vec<super::reload::RunningWorker> = std::mem::take(&mut self.running);
 
         let (global_shutdown_tx, mut global_shutdown_rx) = tokio::sync::watch::channel(false);
+
+        // Before any worker listener accepts. A sealed listener that cannot start leaves
+        // sealing unavailable: every seal control call answers FX_SEAL_UNAVAILABLE.
+        if let Some(bootstrap) = self.fx_bootstrap.take()
+            && let Err(err) = crate::fx::seal::listener::spawn_sealed_listener(
+                engine.clone(),
+                bootstrap.sealed_listener,
+                global_shutdown_rx.clone(),
+            )
+            .await
+        {
+            tracing::error!(error = %err, "The sealed worker listener did not start: this engine seals no worker");
+        }
 
         // Start background tasks for each worker. The per-worker `shutdown_rx`
         // lets the engine stop ONE worker (used by reload). The `shutdown_tx`

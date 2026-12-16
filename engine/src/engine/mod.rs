@@ -648,6 +648,8 @@ pub struct Engine {
     /// The record of what workers do through the engine, and the mocks that
     /// answer calls: both only while an `iii-calls-record` worker runs.
     pub(crate) calls: Arc<crate::workers::calls_record::CallRecord>,
+    /// iii fx: the seal control and the live bindings of sealed runs.
+    pub fx_seal: Arc<crate::fx::seal::SealRegistry>,
 }
 
 fn invalid_invoke_namespace() -> ErrorBody {
@@ -896,6 +898,7 @@ impl Engine {
             active_scope,
             registration_namespace_grace_ms: Arc::new(std::sync::OnceLock::new()),
             calls: Arc::new(crate::workers::calls_record::CallRecord::default()),
+            fx_seal: Arc::default(),
         }
     }
 
@@ -1530,6 +1533,12 @@ impl Engine {
         requested_ns: Option<&str>,
         function_id: &str,
     ) -> bool {
+        // Before any registry lock: it reads `function_owners`.
+        if let Some(bond) = &session.fx_seal
+            && !self.sealed_allows(bond, requested_ns, function_id)
+        {
+            return false;
+        }
         let namespace = requested_ns.unwrap_or(DEFAULT_NAMESPACE);
         let check = |function: Option<&Function>| {
             crate::workers::worker::rbac_config::is_function_allowed_ref(
@@ -3829,6 +3838,20 @@ impl Engine {
                     );
                     return Ok(());
                 }
+                // A connection never moves into or out of a sealed run.
+                let same_seal = match (&old.fx_seal, &worker.fx_seal) {
+                    (None, None) => true,
+                    (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                    _ => false,
+                };
+                if !same_seal {
+                    tracing::warn!(
+                        worker_id = %worker.id,
+                        previous_worker = %prev,
+                        "Reattach across a sealed run boundary; ignoring"
+                    );
+                    return Ok(());
+                }
                 tracing::info!(
                     new_worker = %worker.id,
                     previous_worker = %prev,
@@ -4188,23 +4211,43 @@ impl Engine {
                 Ok::<_, anyhow::Error>(Arc::<str>::from(ns))
             })
             .transpose()?;
-        let session =
-            match rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers)
-                .await
-            {
-                Ok(session) => session,
-                Err(err) => {
-                    let error_msg = serde_json::json!({
-                        "type": "error",
-                        "error": { "code": err.code, "message": err.message }
-                    });
-                    let _ = ws_tx
-                        .send(WsMessage::Text(error_msg.to_string().into()))
-                        .await;
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    return Ok(());
-                }
-            };
+        // On the sealed listener the run token binds the connection to its sealed run, or
+        // nothing does: there is no auth function and no other session.
+        let sealed = config.fx_sealed.then(|| {
+            crate::fx::seal::listener::bearer(&headers)
+                .and_then(|token| self.fx_seal.bond_for(token, tokio::time::Instant::now()))
+        });
+        let session = match sealed {
+            Some(Some(bond)) => Ok(crate::fx::seal::listener::sealed_session(
+                Arc::new(self.clone()),
+                config,
+                peer,
+                bond,
+            )),
+            Some(None) => Err(ErrorBody::new(
+                iii_sandbox_contract::FX_SEAL_UNBOUND,
+                "this listener accepts only the run token of an armed or live sealed run",
+            )),
+            None => {
+                rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers)
+                    .await
+            }
+        };
+        let session = match session {
+            Ok(session) => session,
+            Err(err) => {
+                let error_msg = serde_json::json!({
+                    "type": "error",
+                    "error": { "code": err.code, "message": err.message }
+                });
+                let _ = ws_tx
+                    .send(WsMessage::Text(error_msg.to_string().into()))
+                    .await;
+                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                return Ok(());
+            }
+        };
+        let bond = session.fx_seal.clone();
 
         // A reattach can retire the previous socket. Check the new declaration
         // before admitting any frames, using this socket's authenticated session.
@@ -4222,6 +4265,33 @@ impl Engine {
         let (tx, mut rx) = mpsc::channel::<Outbound>(64);
         let mut worker = WorkerConnection::with_session(tx.clone(), session);
         worker.handshake_namespace = handshake_namespace;
+        if let Some(bond) = bond {
+            // Before the first frame: the run's namespace and its operator fx hold
+            // from the first registration on.
+            worker
+                .handshake_namespace
+                .get_or_insert_with(|| Arc::from(bond.namespace.as_str()));
+            worker.fx_seal = Some(bond.clone());
+            let bound = self.worker_registry.install_sealed_fx(&mut worker).is_ok()
+                && self
+                    .fx_seal
+                    .attach(&bond, worker.id, tokio::time::Instant::now());
+            if !bound {
+                let error_msg = serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "code": iii_sandbox_contract::FX_SEAL_UNBOUND,
+                        "message": "the sealed run of this run token has ended",
+                    }
+                });
+                let _ = ws_tx
+                    .send(WsMessage::Text(error_msg.to_string().into()))
+                    .await;
+                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                self.fx_seal_connection_closed(worker.id, worker.fx_seal.as_ref());
+                return Ok(());
+            }
+        }
         worker.activity = ws_rx.activity();
         let writer_worker = worker.clone();
         let writer_engine = self.clone();
@@ -4791,6 +4861,7 @@ impl Engine {
         }
 
         worker.fx_bindings.close();
+        self.fx_seal_connection_closed(worker.id, worker.fx_seal.as_ref());
 
         // Before snapshotting anything: a drain can be running concurrently on
         // the `engine::workers::register` task (worker disconnects right after
@@ -6628,6 +6699,7 @@ mod tests {
                 allow_function_registration: true,
                 context: json!({}),
                 function_registration_prefix: None,
+                fx_seal: None,
             }));
             engine.worker_registry.register_worker(worker.clone());
             worker
@@ -6707,6 +6779,7 @@ mod tests {
                 allow_function_registration: true,
                 context: json!({}),
                 function_registration_prefix: None,
+                fx_seal: None,
             }));
             engine.worker_registry.register_worker(worker.clone());
             worker
@@ -6772,6 +6845,7 @@ mod tests {
                 allow_function_registration: true,
                 context: json!({}),
                 function_registration_prefix: None,
+                fx_seal: None,
             }));
             engine.begin_namespace_resolution(&worker);
             worker
@@ -7171,6 +7245,7 @@ mod tests {
             allow_function_registration: true,
             context: serde_json::json!({}),
             function_registration_prefix: Some(prefix.to_string()),
+            fx_seal: None,
         }
     }
 
@@ -11667,6 +11742,7 @@ mod tests {
             allow_function_registration: true,
             context: serde_json::json!({ "tenant": "acme" }),
             function_registration_prefix: None,
+            fx_seal: None,
         }
     }
 

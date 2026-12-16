@@ -305,3 +305,90 @@ fn ordinary_start_keeps_its_unsealed_wire_shape() {
         assert!(properties.get(field).is_none());
     }
 }
+
+fn control_fixture() -> Value {
+    serde_json::from_str(include_str!("fixtures/fx_seal_control.json")).unwrap()
+}
+
+#[test]
+fn seal_control_fixture_round_trips_and_redacts_in_debug() {
+    use iii_sandbox_contract::{
+        ContentDigest, EngineBootstrap, FxBreachEvent, FxBreachTable, FxClearBreachRequest,
+        FxClearBreachResponse, SealArmRequest, SealControlResponse, SealEventsRequest,
+        SealReadyRequest, SealRevokeRequest, SealState, TokenHash,
+    };
+
+    let f = control_fixture();
+    let secret = f["arm"]["control_token"].as_str().unwrap();
+    let bootstrap = round_trip::<EngineBootstrap>(&f["bootstrap"]);
+    bootstrap.fx.validate().unwrap();
+    assert!(bootstrap.fx.control.matches(secret));
+    assert!(!bootstrap.fx.control.matches(&secret.replace('5', "6")));
+    let arm = round_trip::<SealArmRequest>(&f["arm"]);
+    assert_eq!(
+        arm.token_hash,
+        TokenHash::of(f["run_token"].as_str().unwrap())
+    );
+    let ready = round_trip::<SealReadyRequest>(&f["ready"]);
+    assert_eq!(ready.receipt.run.seal_id, arm.seal_id);
+    for key in ["events_clean", "events_refused"] {
+        let events = round_trip::<SealEventsRequest>(&f[key]);
+        events
+            .page
+            .validate_cursor(&ready.receipt.run, events.after)
+            .unwrap();
+    }
+    round_trip::<SealRevokeRequest>(&f["revoke"]);
+    round_trip::<FxBreachEvent>(&f["breach_event"]);
+    let lost = round_trip::<FxBreachEvent>(&f["lost_event"]);
+    assert_eq!((lost.host, lost.port, lost.dropped), (None, None, Some(1)));
+    let table = round_trip::<FxBreachTable>(&f["table"]);
+    assert_eq!(table.version, 1);
+    round_trip::<FxClearBreachRequest>(&f["clear_breach"]);
+    round_trip::<FxClearBreachResponse>(&f["clear_breach_response"]);
+    assert_eq!(
+        round_trip::<SealControlResponse>(&f["armed"]).state,
+        SealState::Armed
+    );
+    assert_eq!(
+        round_trip::<SealControlResponse>(&f["live"]).cursor,
+        Some(0)
+    );
+
+    for debug in [
+        format!("{bootstrap:?}"),
+        format!("{arm:?}"),
+        format!("{ready:?}"),
+    ] {
+        assert!(!debug.contains(secret), "secret in {debug}");
+    }
+
+    let mut wrong = f["arm"].clone();
+    wrong["control_token"] = json!(secret.to_uppercase());
+    assert!(from_value::<SealArmRequest>(wrong).is_err());
+    let mut wrong = f["arm"].clone();
+    wrong["package"] = json!("sha256:abc");
+    assert!(from_value::<SealArmRequest>(wrong).is_err());
+    let mut wrong = f["arm"].clone();
+    wrong["sealed"] = json!(true);
+    assert!(from_value::<SealArmRequest>(wrong).is_err());
+    let mut public = f["bootstrap"].clone();
+    public["fx"]["sealed_listener"] = json!("0.0.0.0:49200");
+    let mut relative = f["bootstrap"].clone();
+    relative["fx"]["breaches"] = json!("fx-breaches.v1.json");
+    assert!(
+        from_value::<EngineBootstrap>(relative)
+            .unwrap()
+            .fx
+            .validate()
+            .is_err()
+    );
+    assert!(
+        from_value::<EngineBootstrap>(public)
+            .unwrap()
+            .fx
+            .validate()
+            .is_err()
+    );
+    assert!(ContentDigest::try_from(format!("sha256:{}", "A".repeat(64))).is_err());
+}

@@ -317,18 +317,26 @@ fn cli_usage_command_path(cli: &Cli) -> String {
     }
 }
 
-fn arm_compose_engine_lifeline() -> anyhow::Result<()> {
+/// Arms the stdin lifeline of an engine that Compose manages. With the bootstrap marker, the
+/// first stdin line is the engine's iii fx bootstrap (control secret, sealed listener, breach
+/// table): read before anything else, never logged.
+fn arm_compose_engine_lifeline() -> anyhow::Result<Option<iii_sandbox_contract::FxBootstrap>> {
     use std::io::Read;
 
     const ENV: &str = "III_COMPOSE_ENGINE_LIFELINE_STDIN";
-    if std::env::var_os(ENV).is_none() {
-        return Ok(());
-    }
+    let Some(marker) = std::env::var_os(ENV) else {
+        return Ok(None);
+    };
     // This runs after the Linux process-title re-exec but before the async
     // runtime or any worker exists. Descendants must not inherit the marker or
     // consume or propagate the engine's private stdin lifeline.
     unsafe { std::env::remove_var(ENV) };
     make_stdin_non_inheritable()?;
+    let bootstrap = if marker == iii_sandbox_contract::ENGINE_LIFELINE_BOOTSTRAP {
+        Some(read_engine_bootstrap()?)
+    } else {
+        None
+    };
 
     std::thread::Builder::new()
         .name("compose-engine-lifeline".to_string())
@@ -347,7 +355,32 @@ fn arm_compose_engine_lifeline() -> anyhow::Result<()> {
             iii_compose::ps::retract_process_markers();
             std::process::exit(code)
         })?;
-    Ok(())
+    Ok(bootstrap)
+}
+
+/// The first stdin line: one `EngineBootstrap`. A missing, long or malformed line stops the
+/// engine; its error never echoes the line.
+fn read_engine_bootstrap() -> anyhow::Result<iii_sandbox_contract::FxBootstrap> {
+    use std::io::{BufRead, Read};
+
+    let limit = iii_sandbox_contract::ENGINE_BOOTSTRAP_MAX_BYTES as u64;
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .take(limit)
+        .read_line(&mut line)
+        .map_err(|_| anyhow::anyhow!("could not read the Compose engine bootstrap"))?;
+    anyhow::ensure!(
+        line.ends_with('\n'),
+        "the Compose engine bootstrap is missing or too long"
+    );
+    let bootstrap: iii_sandbox_contract::EngineBootstrap = serde_json::from_str(line.trim_end())
+        .map_err(|_| anyhow::anyhow!("the Compose engine bootstrap is not valid"))?;
+    bootstrap
+        .fx
+        .validate()
+        .map_err(|reason| anyhow::anyhow!("the Compose engine bootstrap is not valid: {reason}"))?;
+    Ok(bootstrap.fx)
 }
 
 #[cfg(unix)]
@@ -418,7 +451,10 @@ fn config_path_of(cli: &Cli) -> &str {
     cli.config.as_deref().unwrap_or("config.yaml")
 }
 
-async fn run_serve(cli: &Cli) -> anyhow::Result<()> {
+async fn run_serve(
+    cli: &Cli,
+    fx_bootstrap: Option<iii_sandbox_contract::FxBootstrap>,
+) -> anyhow::Result<()> {
     let config_path = config_path_of(cli);
     if !ensure_config_file(config_path)? {
         eprintln!(
@@ -432,11 +468,13 @@ async fn run_serve(cli: &Cli) -> anyhow::Result<()> {
     #[cfg(unix)]
     raise_nofile_limit();
 
-    let engine = EngineBuilder::new()
+    let mut builder = EngineBuilder::new()
         .with_config(config)
-        .with_config_path(config_path)
-        .build()
-        .await?;
+        .with_config_path(config_path);
+    if let Some(bootstrap) = fx_bootstrap {
+        builder = builder.with_fx_bootstrap(bootstrap);
+    }
+    let engine = builder.build().await?;
     engine.serve().await?;
     Ok(())
 }
@@ -538,13 +576,16 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    arm_compose_engine_lifeline()?;
+    let fx_bootstrap = arm_compose_engine_lifeline()?;
 
-    run(cli_args)
+    run(cli_args, fx_bootstrap)
 }
 
 #[tokio::main]
-async fn run(cli_args: Cli) -> anyhow::Result<()> {
+async fn run(
+    cli_args: Cli,
+    fx_bootstrap: Option<iii_sandbox_contract::FxBootstrap>,
+) -> anyhow::Result<()> {
     // Docs generation is offline build tooling: handle it before telemetry
     // and any engine setup so the output stays deterministic.
     if let Some(Commands::GenDocs { out }) = &cli_args.command {
@@ -635,7 +676,7 @@ async fn run(cli_args: Cli) -> anyhow::Result<()> {
             let exit_code = cli::handle_update(target.as_deref()).await;
             std::process::exit(exit_code);
         }
-        None => run_serve(&cli_args).await,
+        None => run_serve(&cli_args, fx_bootstrap).await,
     }
 }
 
