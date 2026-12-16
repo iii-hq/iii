@@ -1193,14 +1193,19 @@ At each start, after the build, `pre_run`, and the compare, Compose makes the se
 `interface.json`, the worker's variables, and its configuration:
 
 - **Network.** The addresses of the effects, IPv4 only, at most 4096, and the engine's sealed
-  listener. No other address of the engine or of the host's loopback.
+  listener. No other address of the engine or of the host's loopback: no port of an
+  `iii-worker-manager` listener of the engine, on any host.
 - **Files and folders.** The paths of the effects. A file or a folder is read-only, or writable when
   an effect writes or deletes in it. The adapter's `adapter::info` gives its limits in
   `seal_limits`: a writable folder needs `writable_folders`, and a cap on files or folders applies
   only when the adapter states one. A current adapter states no fixed cap. An adapter without
   `seal_limits` takes one read-only folder alone, or at most 64 files.
-- **Protected files.** No grant is, holds, or is in the compose file, its lock, an `env_file`, or
-  `.iii`, by path or by link.
+- **Protected files.** No grant is, holds, or is in the compose file, its lock, an `env_file`,
+  `.iii`, the project's state directory when `III_COMPOSE_STATE_DIR` moves it, that state root, or
+  `~/.iii`. Compose compares the path of the grant and the identity of each file and folder on
+  that path. A grant with a symbolic link on its path is refused. A file grant that is a protected
+  file through a hard link, or that has a second hard link, is refused. Compose does not look into
+  a granted folder: a hard link in it to a protected file is not found.
 
 The worker gets its own variables (`environment` and `env_file`) without `III_*` names, and
 `III_COMPOSE_DIR`, `III_CONFIG_NAME`, `III_NAMESPACE`, and `III_TOKEN`. It connects to the engine
@@ -1217,19 +1222,33 @@ with `configuration::get`. The build runs without a seal, as for every VM worker
 | An address of the engine or of the host's loopback                      | `FX_SEAL_OPERATOR_PLANE`                           |
 | A protected file                                                        | `FX_SEAL_PROTECTED`                                |
 | No package identity                                                     | `FX_SEAL_NO_PACKAGE`                               |
-| The adapter refuses the sealed start                                    | `FX_SEAL_START_REFUSED`, with the adapter's S-code |
 
-These refusals, and the requirements above, are not retried: `restart` does not apply. A failure
-after the start (`FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, an engine code such as
-`FX_SEAL_BUSY`) stops the run, and `restart` applies. A diagnostic never shows a value of a variable
-or of the configuration.
+These refusals, and the requirements above, are not retried: `restart` does not apply.
 
-While the worker runs, Compose sends the seal's evidence to the engine every 2 seconds. When the
-evidence stops, the run ends with `FX_SEAL_LOST`, and `restart` applies. A stop first takes the
-worker's access away, then stops it, then sends the last evidence. A stop that the adapter does not
-confirm leaves the worker `failed` with `FX_SEAL_STOP_UNCONFIRMED`, and `restart` does not apply. A
-change to the worker (its entry, a variable, `config_override`, the package, or `interface.json`)
-restarts it with a new seal.
+`restart` applies to the failures that follow, and each attempt is a new sealed start:
+
+- The adapter refuses the sealed start: `FX_SEAL_START_REFUSED`, with the adapter's S-code. No
+  worker code ran.
+- The adapter does not answer the sealed start in time: `FX_SEAL_START_REFUSED`. The adapter's
+  lease stops a boot that started.
+- A failure after the start: `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, an engine code such as
+  `FX_SEAL_BUSY`, or no registration before `startup_timeout`. Compose takes the worker's access
+  away, then stops the run.
+
+A diagnostic never shows a value of a variable or of the configuration.
+
+While the worker runs, Compose sends the seal's evidence to the engine every 2 seconds. A call that
+does not answer in time is sent again at the next poll. The run ends, and `restart` applies, when:
+
+- The adapter loses the evidence, or a page of it is not correct: `FX_SEAL_LOST`.
+- The engine refuses a page: its code, unchanged, such as `FX_SEAL_GAP`, `FX_SEAL_INVALID`, or
+  `FX_BREACH_NOT_PERSISTED`. A code that Compose does not know is `FX_SEAL_CONTROL`.
+
+A stop first takes the worker's access away, then stops it, then sends the last evidence. A stop
+that the adapter does not confirm leaves the worker `failed` with `FX_SEAL_STOP_UNCONFIRMED`, and
+`restart` does not apply. A change to the worker (its entry, a variable, `config_override`, the
+package, or `interface.json`) restarts it with a new seal. When the stop before that restart is not
+confirmed, the new run does not start.
 
 ### Worker fields
 
