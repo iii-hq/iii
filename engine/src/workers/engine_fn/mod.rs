@@ -43,7 +43,7 @@ fn is_unsafe_display_char(c: char) -> bool {
         || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
-fn sanitize_worker_text(raw: String) -> Option<String> {
+pub(crate) fn sanitize_worker_text(raw: String) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|c| !is_unsafe_display_char(*c))

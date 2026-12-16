@@ -270,6 +270,10 @@ impl WorkerConnectionRegistry {
         let mut worker = self.workers.get_mut(worker_id)?;
         let current = worker.fx.as_ref().and_then(|old| old.ceiling);
         // A sealed run's operator fx holds: the guest's fx only lowers it.
+        let armed_tiers = worker
+            .fx_seal
+            .as_ref()
+            .is_some_and(|bond| bond.fx.as_ref().is_some_and(|fx| fx.tiers.is_some()));
         let (mut fx, scope) = match worker.fx_seal.clone() {
             Some(bond) => bond.combine(fx, scope, current),
             None => (fx, scope),
@@ -279,6 +283,10 @@ impl WorkerConnectionRegistry {
         let installed = if let Some(scope) = scope {
             self.has_fx_scope.store(true, Ordering::Release);
             worker.fx_scope.current.store(Some(Arc::new(scope)));
+            Some(worker.fx_scope.clone())
+        } else if armed_tiers {
+            // The armed scope, installed before the first frame, is the limit: the
+            // announcement is admitted under it.
             Some(worker.fx_scope.clone())
         } else {
             if let Some(old) = &worker.fx {

@@ -604,3 +604,139 @@ async fn a_sealed_call_never_reaches_an_http_function() {
     assert!(!engine.sealed_allows(&bond, Some("orders"), "orders::hook"));
     assert!(engine.sealed_allows(&bond, Some("orders"), "orders::total"));
 }
+
+#[tokio::test]
+async fn a_guest_that_announces_tiers_under_armed_tiers_is_admitted_with_the_armed_scope() {
+    use futures::FutureExt;
+    let engine = engine();
+    let armed = json!({"tiers": [{"name": "closed", "grade": "declared", "effects": {}}]});
+    let seal = testing::arm(&engine, "orders", "orders", Some(armed));
+    let (worker, _rx) = testing::connect(&engine, &seal).await;
+    let installed = worker
+        .fx_scope
+        .current
+        .load_full()
+        .expect("the armed scope");
+    let admitted = worker.fx_scope.installed.clone().notified_owned();
+
+    let guest = crate::fx::WorkerFx::parse(&json!({
+        "tiers": [{"name": "open", "grade": "self-declared", "effects": {"read": "all"}}]
+    }))
+    .unwrap();
+    let scope = guest.scope(Some("orders"), &worker.id.to_string()).unwrap();
+    engine.set_worker_fx(&worker.id, guest, scope);
+
+    assert!(admitted.now_or_never().is_some(), "the socket is admitted");
+    let kept = worker.fx_scope.current.load_full().unwrap();
+    assert!(Arc::ptr_eq(&installed, &kept), "the armed scope stays");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_watcher_keeps_watching_a_suspended_run() {
+    let registry = SealRegistry::default();
+    let seal_id = SealId::try_from("b".repeat(32)).unwrap();
+    let bond = Arc::new(SealBond {
+        namespace: "orders".into(),
+        worker: "orders".into(),
+        seal_id: seal_id.clone(),
+        fx: None,
+        config_name: None,
+    });
+    let digest = |byte: char| {
+        ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
+    };
+    let now = tokio::time::Instant::now();
+    let arming = binding::Arming {
+        bond: bond.clone(),
+        token_hash: iii_sandbox_contract::TokenHash::of("token"),
+        generation: digest('3'),
+        package: digest('1'),
+    };
+    registry.arm(arming, None, now).0.unwrap();
+    let ready: iii_sandbox_contract::SealReadyRequest = serde_json::from_value(json!({
+        "control_token": "5d".repeat(32),
+        "namespace": "orders",
+        "worker": "orders",
+        "package": digest('2'),
+        "receipt": {"run": {"vm_id": "vm", "instance": 1, "seal_id": seal_id}, "boundary": "vm"},
+    }))
+    .unwrap();
+    let (outcome, _) = registry.with_binding("orders", "orders", now, |binding| {
+        binding.ready(&ready, now)
+    });
+    assert_eq!(outcome.unwrap().state, SealState::Live);
+
+    tokio::time::advance(Duration::from_millis(10_001)).await;
+    let (_, sync, next) = registry.tick(&bond, tokio::time::Instant::now());
+    assert!(sync.is_some(), "Live -> Suspended");
+    assert!(
+        next.is_some(),
+        "a suspended run can be live again: the watcher looks again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_control_call_after_the_armed_deadline_closes_the_bound_connections() {
+    let engine = engine();
+    let seal_id = SealId::try_from("c".repeat(32)).unwrap();
+    let bond = Arc::new(SealBond {
+        namespace: "orders".into(),
+        worker: "orders".into(),
+        seal_id: seal_id.clone(),
+        fx: None,
+        config_name: None,
+    });
+    let digest = |byte: char| {
+        ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
+    };
+    // Armed without a watcher: the control call below meets the deadline first.
+    let arming = binding::Arming {
+        bond: bond.clone(),
+        token_hash: iii_sandbox_contract::TokenHash::of("token"),
+        generation: digest('3'),
+        package: digest('1'),
+    };
+    let (armed, _) = engine
+        .fx_seal
+        .arm(arming, None, tokio::time::Instant::now());
+    armed.unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let mut worker = crate::worker_connections::WorkerConnection::new(tx);
+    assert!(engine.fx_seal_bind(&mut worker, &bond));
+    engine.worker_registry.register_worker(worker.clone());
+
+    tokio::time::advance(ARM_DEADLINE + Duration::from_millis(1)).await;
+    let error = engine
+        .fx_seal_ready(json!({
+            "control_token": testing::secret().as_str(),
+            "namespace": "orders",
+            "worker": "orders",
+            "package": digest('2'),
+            "receipt": {"run": {"vm_id": "vm", "instance": 1, "seal_id": seal_id}, "boundary": "vm"},
+        }))
+        .unwrap_err();
+    assert_eq!(error.code, FX_SEAL_UNBOUND);
+    tokio::time::timeout(Duration::from_secs(1), worker.evict.notified())
+        .await
+        .expect("the bound connection is closed");
+}
+
+#[tokio::test]
+async fn arm_refuses_a_worker_name_no_guest_can_register() {
+    let engine = engine();
+    for worker in [" orders", "orders ", "ord\u{1b}ers"] {
+        let error = engine
+            .fx_seal_arm(json!({
+                "control_token": testing::secret().as_str(),
+                "namespace": "orders",
+                "worker": worker,
+                "seal_id": Uuid::new_v4().simple().to_string(),
+                "generation": format!("sha256:{}", "3".repeat(64)),
+                "package": format!("sha256:{}", "1".repeat(64)),
+                "token_hash": TokenHash::of(worker),
+            }))
+            .unwrap_err();
+        assert_eq!(error.code, FX_SEAL_INVALID, "{worker:?}");
+    }
+    testing::arm(&engine, "orders", "orders", None);
+}
