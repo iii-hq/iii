@@ -1113,3 +1113,137 @@ async fn a_page_that_makes_the_run_invalid_ends_it() {
     assert_eq!(revoke_reasons(&fake), [json!("lost")]);
     assert_eq!(fake.count(WORKER_STOP), 1);
 }
+
+/// A start that `control` interrupts when `name` is called.
+fn interrupt_at(
+    name: &'static str,
+    control: &crate::shutdown::ShutdownController,
+) -> impl Fn(&str, &Value, usize) -> Option<Result<Value, CallError>> + Send + Sync + 'static {
+    let control = control.clone();
+    move |called, _, _| {
+        if called == name {
+            control.cancel();
+        }
+        None
+    }
+}
+
+async fn start_until(
+    fake: &Arc<Fake>,
+    control: &crate::shutdown::ShutdownController,
+) -> Result<SealedRun, StartError> {
+    SealedRun::start_until(
+        fake.clone(),
+        sealed_start(),
+        same_package,
+        Some(control.signal()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_interrupt_before_the_arm_arms_nothing() {
+    let fake = Fake::new();
+    let control = crate::shutdown::ShutdownController::default();
+    control.cancel();
+    let error = start_until(&fake, &control).await.err().unwrap();
+    assert!(matches!(error, StartError::Interrupted), "{error:?}");
+    assert!(fake.names().is_empty(), "{:?}", fake.names());
+}
+
+#[tokio::test]
+async fn an_interrupt_after_the_arm_revokes_before_the_start() {
+    let control = crate::shutdown::ShutdownController::default();
+    let fake = Fake::with(interrupt_at(SEAL_ARM, &control));
+    let error = start_until(&fake, &control).await.err().unwrap();
+    assert!(matches!(error, StartError::Interrupted), "{error:?}");
+    assert_eq!(fake.names(), [SEAL_ARM, SEAL_REVOKE]);
+}
+
+/// The start call in flight runs to its end; then the seal is revoked and its boot stopped.
+#[tokio::test(start_paused = true)]
+async fn an_interrupt_during_the_start_waits_for_it_then_stops_the_boot() {
+    let control = crate::shutdown::ShutdownController::default();
+    let fake = Fake::timed(interrupt_at(WORKER_START_SEALED, &control), |name, _, _| {
+        if name == WORKER_START_SEALED {
+            Duration::from_secs(5)
+        } else {
+            Duration::ZERO
+        }
+    });
+    let error = start_until(&fake, &control).await.err().unwrap();
+    assert!(matches!(error, StartError::Interrupted), "{error:?}");
+    assert_eq!(
+        fake.names(),
+        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
+    );
+    assert_eq!(fake.payloads(WORKER_STOP)[0]["vm_id"], json!("vm-1"));
+}
+
+#[tokio::test]
+async fn an_interrupted_start_whose_stop_is_not_confirmed_is_unconfirmed() {
+    let control = crate::shutdown::ShutdownController::default();
+    let cancel = interrupt_at(WORKER_START_SEALED, &control);
+    let fake = Fake::with(move |name, payload, seen| match name {
+        WORKER_STOP => refused("S500", false),
+        _ => cancel(name, payload, seen),
+    });
+    let Err(StartError::Refused(refusal)) = start_until(&fake, &control).await else {
+        panic!("an unconfirmed stop");
+    };
+    assert_eq!(refusal.code, STOP_UNCONFIRMED, "{refusal:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_has_no_boundary_once_its_seal_is_revoked() {
+    let run = started(&Fake::new()).await;
+    assert_eq!(run.sealed_boundary(), Some(run.boundary()));
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    assert_eq!(run.sealed_boundary(), None);
+
+    // The guest's own end.
+    let fake = Fake::with(|name, payload, seen| match name {
+        WORKER_STATUS if seen >= 1 => Some(Ok(json!({
+            "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
+            "exit_code": 0, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+        }))),
+        _ => None,
+    });
+    let run = started(&fake).await;
+    until_within(Duration::from_secs(60), || {
+        matches!(run.poll(), Outcome::Exited(_))
+    })
+    .await;
+    assert_eq!(run.sealed_boundary(), None);
+
+    // A revoke the engine did not take leaves the seal, and so its boundary.
+    let fake = Fake::with(|name, _, _| {
+        (name == SEAL_REVOKE).then(|| refused("FX_SEAL_FORBIDDEN", false).unwrap())
+    });
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    assert_eq!(run.sealed_boundary(), Some(run.boundary()));
+}
+
+/// A breach the engine could not persist is never followed by a restart: on a page, taken or
+/// refused, and on the final page.
+#[tokio::test(start_paused = true)]
+async fn a_breach_the_engine_did_not_persist_is_permanent() {
+    assert!(super::super::checks::PERMANENT.contains(&BREACH_NOT_PERSISTED));
+    let fake = Fake::with(|name, _, _| {
+        (name == SEAL_EVENTS).then(|| refused(BREACH_NOT_PERSISTED, false).unwrap())
+    });
+    let run = started(&fake).await;
+    until_within(Duration::from_secs(60), || {
+        matches!(run.poll(), Outcome::Exited(_))
+    })
+    .await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, BREACH_NOT_PERSISTED, "{failure:?}");
+
+    let fake = final_page_fails(false, BREACH_NOT_PERSISTED);
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, BREACH_NOT_PERSISTED, "{failure:?}");
+}

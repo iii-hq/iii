@@ -39,10 +39,11 @@ use tokio::task::JoinHandle;
 
 use super::CompiledSeal;
 use super::checks::{
-    ADAPTER_UNAVAILABLE, ADAPTER_UNSUPPORTED, CONTROL, EVIDENCE_UNDELIVERED, LOST, PACKAGE_CHANGED,
-    RECEIPT, Refusal, START_REFUSED, STOP_UNCONFIRMED,
+    ADAPTER_UNAVAILABLE, ADAPTER_UNSUPPORTED, BREACH_NOT_PERSISTED, CONTROL, EVIDENCE_UNDELIVERED,
+    LOST, PACKAGE_CHANGED, RECEIPT, Refusal, START_REFUSED, STOP_UNCONFIRMED,
 };
 use crate::process::Outcome;
+use crate::shutdown::ShutdownSignal;
 
 /// How often a live run's events are relayed: well inside the engine's lease.
 pub const TICK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2_000 });
@@ -84,7 +85,6 @@ const ENGINE_CODES: [&str; 7] = [
     SEAL_INVALID,
     BREACH_NOT_PERSISTED,
 ];
-const BREACH_NOT_PERSISTED: &str = "FX_BREACH_NOT_PERSISTED";
 const SEAL_INVALID: &str = "FX_SEAL_INVALID";
 
 /// A call that did not succeed.
@@ -312,6 +312,48 @@ fn random_hex<const N: usize>() -> Result<String, Refusal> {
     Ok(hex::encode(bytes))
 }
 
+/// Why a sealed start gave no run.
+#[derive(Debug)]
+pub enum StartError {
+    Refused(Refusal),
+    /// The shutdown signal came first. Nothing stays armed, and a boot that started is stopped.
+    Interrupted,
+}
+
+impl From<Refusal> for StartError {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+/// The run the adapter's answer to `worker::start-sealed` names, when it is `seal_id`'s.
+fn named_run(reply: &Value, seal_id: &SealId) -> Option<SealRun> {
+    reply
+        .get("run")
+        .cloned()
+        .and_then(|run| serde_json::from_value::<SealRun>(run).ok())
+        .filter(|run| &run.seal_id == seal_id)
+}
+
+/// A start interrupted after `arm`: [`failed`], then [`StartError::Interrupted`], unless the
+/// adapter did not confirm the stop of the boot.
+async fn interrupted(
+    transport: &dyn SealTransport,
+    revoke: &SealRevokeRequest,
+    boot: Option<(&str, &SealRun)>,
+) -> StartError {
+    let refusal = Refusal::new(START_REFUSED, "the sealed start was interrupted");
+    let refusal = failed(transport, revoke, boot, refusal).await;
+    if refusal.code == STOP_UNCONFIRMED {
+        return StartError::Refused(refusal);
+    }
+    StartError::Interrupted
+}
+
+fn requested(shutdown: &Option<ShutdownSignal>) -> bool {
+    shutdown.as_ref().is_some_and(ShutdownSignal::requested)
+}
+
 /// One live sealed run. Dropped without [`Self::stop`], it ends its tasks: the adapter's lease
 /// then stops the guest, and the engine drops the binding with the daemon's connection.
 pub struct SealedRun {
@@ -335,6 +377,8 @@ struct Inner {
     /// The engine connection dropped: arm and ready again before the next page.
     reestablish: AtomicBool,
     stop_unconfirmed: AtomicBool,
+    /// The engine took the revoke of the seal: the run has no boundary any more.
+    revoked: AtomicBool,
     /// Why the run ended on its own, when it was not a stop or the guest's exit.
     failure: StdMutex<Option<Refusal>>,
 }
@@ -352,6 +396,25 @@ impl SealedRun {
         start: SealedStart,
         package_now: impl FnOnce() -> Result<ContentDigest, String>,
     ) -> Result<SealedRun, Refusal> {
+        Self::start_until(transport, start, package_now, None)
+            .await
+            .map_err(|error| match error {
+                StartError::Refused(refusal) => refusal,
+                StartError::Interrupted => {
+                    Refusal::new(START_REFUSED, "the sealed start was interrupted")
+                }
+            })
+    }
+
+    /// [`Self::start`] that `shutdown` interrupts: before `arm`, nothing is armed; after it,
+    /// the seal is revoked. A `worker::start-sealed` in flight runs to its end, bounded, and
+    /// the boot it started is stopped.
+    pub(crate) async fn start_until(
+        transport: Arc<dyn SealTransport>,
+        start: SealedStart,
+        package_now: impl FnOnce() -> Result<ContentDigest, String>,
+        shutdown: Option<ShutdownSignal>,
+    ) -> Result<SealedRun, StartError> {
         let seal_id = SealId::try_from(random_hex::<16>()?)
             .map_err(|error| Refusal::new(START_REFUSED, error))?;
         let arm = SealArmRequest {
@@ -391,74 +454,86 @@ impl SealedRun {
             )
         })?;
         let t = transport.as_ref();
+        if requested(&shutdown) {
+            return Err(StartError::Interrupted);
+        }
         engine_call(t, SEAL_ARM, &arm)
             .await
             .map_err(|error| engine_refusal(&error, "the engine did not arm the seal"))?;
 
         // Armed: from here every failure revokes.
+        if requested(&shutdown) {
+            return Err(interrupted(t, &revoke, None).await);
+        }
         let payload = serde_json::to_value(&request).map_err(|error| {
             Refusal::new(
                 START_REFUSED,
                 format!("the sealed start does not encode: {error}"),
             )
         })?;
-        let receipt: WorkerStartSealedResponse =
-            match t.adapter(WORKER_START_SEALED, payload, START_TIMEOUT).await {
-                Ok(reply) => match serde_json::from_value(reply.clone()) {
-                    Ok(receipt) => receipt,
-                    // A success that does not read: the boot may run. Stop the run it names
-                    // when it is this seal's; else the adapter's lease stops it.
-                    Err(error) => {
-                        let run = reply
-                            .get("run")
-                            .cloned()
-                            .and_then(|run| serde_json::from_value::<SealRun>(run).ok())
-                            .filter(|run| run.seal_id == arm.seal_id);
-                        let refusal = Refusal::new(
-                            RECEIPT,
-                            format!(
-                                "the adapter's answer to the sealed start does not read ({error}); \
-                                 the seal is revoked, {}",
-                                if run.is_some() {
-                                    "and the run it names is stopped"
-                                } else {
-                                    "and the adapter's lease stops a boot that did start"
-                                }
-                            ),
-                        );
-                        let boot = run.as_ref().map(|run| (start.auth.as_str(), run));
-                        return Err(failed(t, &revoke, boot, refusal).await);
-                    }
-                },
-                // No answer says nothing of the boot: the adapter's lease stops one that started.
-                Err(error) if error.transient => {
+        let reply = t.adapter(WORKER_START_SEALED, payload, START_TIMEOUT).await;
+        if requested(&shutdown) {
+            let run = reply
+                .as_ref()
+                .ok()
+                .and_then(|reply| named_run(reply, &arm.seal_id));
+            let boot = run.as_ref().map(|run| (start.auth.as_str(), run));
+            return Err(interrupted(t, &revoke, boot).await);
+        }
+        let receipt: WorkerStartSealedResponse = match reply {
+            Ok(reply) => match serde_json::from_value(reply.clone()) {
+                Ok(receipt) => receipt,
+                // A success that does not read: the boot may run. Stop the run it names
+                // when it is this seal's; else the adapter's lease stops it.
+                Err(error) => {
+                    let run = named_run(&reply, &arm.seal_id);
                     let refusal = Refusal::new(
-                        START_REFUSED,
+                        RECEIPT,
                         format!(
-                            "the adapter did not answer the sealed start ({}); the seal is \
+                            "the adapter's answer to the sealed start does not read ({error}); \
+                                 the seal is revoked, {}",
+                            if run.is_some() {
+                                "and the run it names is stopped"
+                            } else {
+                                "and the adapter's lease stops a boot that did start"
+                            }
+                        ),
+                    );
+                    let boot = run.as_ref().map(|run| (start.auth.as_str(), run));
+                    return Err(failed(t, &revoke, boot, refusal).await.into());
+                }
+            },
+            // No answer says nothing of the boot: the adapter's lease stops one that started.
+            Err(error) if error.transient => {
+                let refusal = Refusal::new(
+                    START_REFUSED,
+                    format!(
+                        "the adapter did not answer the sealed start ({}); the seal is \
                              revoked, the adapter's lease stops a boot that did start, and it is \
                              never retried unsealed",
-                            error.message
-                        ),
-                    );
-                    return Err(failed(t, &revoke, None, refusal).await);
-                }
-                Err(error) => {
-                    let code = error.code.as_deref().unwrap_or("no code");
-                    let refusal = Refusal::new(
-                        START_REFUSED,
-                        format!(
-                            "the adapter refused the sealed start ({code}): {}; no worker code \
+                        error.message
+                    ),
+                );
+                return Err(failed(t, &revoke, None, refusal).await.into());
+            }
+            Err(error) => {
+                let code = error.code.as_deref().unwrap_or("no code");
+                let refusal = Refusal::new(
+                    START_REFUSED,
+                    format!(
+                        "the adapter refused the sealed start ({code}): {}; no worker code \
                              ran, and it is never retried unsealed",
-                            error.message
-                        ),
-                    );
-                    return Err(failed(t, &revoke, None, refusal).await);
-                }
-            };
+                        error.message
+                    ),
+                );
+                return Err(failed(t, &revoke, None, refusal).await.into());
+            }
+        };
         let boot = Some((start.auth.as_str(), &receipt.run));
         if let Err(error) = receipt.validate_for(&request) {
-            return Err(failed(t, &revoke, boot, Refusal::new(RECEIPT, error)).await);
+            return Err(failed(t, &revoke, boot, Refusal::new(RECEIPT, error))
+                .await
+                .into());
         }
         let package = match package_now() {
             Ok(package) if package == start.package => package,
@@ -467,7 +542,7 @@ impl SealedRun {
                     PACKAGE_CHANGED,
                     "the package changed while the worker started; start it again",
                 );
-                return Err(failed(t, &revoke, boot, refusal).await);
+                return Err(failed(t, &revoke, boot, refusal).await.into());
             }
         };
         let ready = SealReadyRequest {
@@ -479,7 +554,7 @@ impl SealedRun {
         };
         if let Err(error) = engine_call(t, SEAL_READY, &ready).await {
             let refusal = engine_refusal(&error, "the engine did not take the receipt");
-            return Err(failed(t, &revoke, boot, refusal).await);
+            return Err(failed(t, &revoke, boot, refusal).await.into());
         }
         // The boundary and the seal's digest only: a value of the seal can be a secret.
         crate::report::daemon_line(
@@ -510,6 +585,7 @@ impl SealedRun {
             exit,
             reestablish: AtomicBool::new(false),
             stop_unconfirmed: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
             failure: StdMutex::new(None),
         });
         let supervisor = tokio::spawn(supervise(inner.clone()));
@@ -532,6 +608,11 @@ impl SealedRun {
     /// The boundary the adapter applied, as its receipt states.
     pub fn boundary(&self) -> SealBoundary {
         self.inner.ready.receipt.boundary
+    }
+
+    /// [`Self::boundary`] while the seal holds: `None` once the engine took its revoke.
+    pub fn sealed_boundary(&self) -> Option<SealBoundary> {
+        (!self.inner.revoked.load(Ordering::SeqCst)).then(|| self.boundary())
     }
 
     /// `Exited` once the run ended: stopped, lost, or the guest's own end.
@@ -592,6 +673,14 @@ fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Inner {
+    /// Revokes the seal. Once the engine took it, the run has no boundary.
+    async fn revoke_seal(&self, reason: SealRevokeReason) {
+        let revoked = engine_call(self.transport.as_ref(), SEAL_REVOKE, &self.revoke(reason)).await;
+        if revoked.is_ok() {
+            self.revoked.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn revoke(&self, reason: SealRevokeReason) -> SealRevokeRequest {
         SealRevokeRequest {
             control_token: self.control.clone(),
@@ -768,7 +857,7 @@ impl Inner {
             // The catch-up page: what the guest did up to now reaches the engine first.
             let _ = self.relay(&mut live, false).await;
         }
-        let _ = engine_call(transport, SEAL_REVOKE, &self.revoke(reason)).await;
+        self.revoke_seal(reason).await;
         let stopped = adapter_call::<WorkerStatus>(
             transport,
             WORKER_STOP,
@@ -827,12 +916,7 @@ impl Inner {
         }
         live.ended = true;
         let _ = self.relay(&mut live, false).await;
-        let _ = engine_call(
-            self.transport.as_ref(),
-            SEAL_REVOKE,
-            &self.revoke(SealRevokeReason::Stop),
-        )
-        .await;
+        self.revoke_seal(SealRevokeReason::Stop).await;
         if let Err(undelivered) = self.final_page(&mut live).await {
             lock(&self.failure).get_or_insert(undelivered);
         }

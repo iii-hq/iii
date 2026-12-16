@@ -55,9 +55,11 @@ pub const CONTROL: &str = "FX_SEAL_CONTROL";
 pub const NEEDS_VM: &str = "FX_SEALED_NEEDS_VM";
 /// The engine did not take the final evidence of a run, which may hold a breach.
 pub const EVIDENCE_UNDELIVERED: &str = "FX_SEAL_EVIDENCE_UNDELIVERED";
+/// The engine's code for a breach it holds in memory only: it could not write it to disk.
+pub const BREACH_NOT_PERSISTED: &str = "FX_BREACH_NOT_PERSISTED";
 
 /// The refusals that a retry cannot change: no `restart:` attempt follows them.
-pub const PERMANENT: [&str; 13] = [
+pub const PERMANENT: [&str; 14] = [
     NEEDS_MANAGED_ENGINE,
     ADAPTER_UNSUPPORTED,
     NOT_COMPILED,
@@ -71,6 +73,7 @@ pub const PERMANENT: [&str; 13] = [
     STOP_UNCONFIRMED,
     NEEDS_VM,
     EVIDENCE_UNDELIVERED,
+    BREACH_NOT_PERSISTED,
 ];
 
 /// Why a sealed start does not go on. `code` is one of the constants of this module or an
