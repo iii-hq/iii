@@ -811,9 +811,11 @@ async fn restart_one_inner(
     retry: Option<(u32, u32)>,
     cancel_replacement: bool,
 ) -> Option<OpResult> {
+    // Boxed: the stop and the start of one container make a deep future, and every caller of a
+    // restart (an edit, an update, the supervisor) would hold it in its own frame.
     report::in_project_scope(
         &ctx.file.path,
-        restart_one_scoped(
+        Box::pin(restart_one_scoped(
             ctx,
             children,
             records,
@@ -822,7 +824,7 @@ async fn restart_one_inner(
             shutdown,
             retry,
             cancel_replacement,
-        ),
+        )),
     )
     .await
 }
