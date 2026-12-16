@@ -1092,6 +1092,40 @@ impl Project {
             .unwrap_or_else(|| lifecycle::cancelled_op(operation_id))
     }
 
+    /// [`Self::up`] after `down`. iii fx: a worker whose sealed stop `down` did not confirm may
+    /// still run, so neither it nor what starts after it starts, and the `up` fails.
+    pub(crate) async fn up_after_down(
+        &self,
+        target: Option<&str>,
+        down: &OpResult,
+        operation_id: String,
+    ) -> OpResult {
+        let targets: Vec<String> = {
+            let file = self.file.read().await;
+            let held = lifecycle::held_by_unconfirmed_stops(&file, &down.containers);
+            if held.is_empty() {
+                drop(file);
+                return self.up(target, operation_id).await;
+            }
+            match target {
+                Some(target) => vec![target.to_string()],
+                None => file.containers.keys().cloned().collect(),
+            }
+            .into_iter()
+            .filter(|key| !held.contains(key))
+            .collect()
+        };
+        let mut up = self
+            .up_targets_until_shutdown(&targets, operation_id.clone(), self.shutdown.signal())
+            .await
+            .unwrap_or_else(|| lifecycle::cancelled_op(operation_id));
+        up.status = OpStatus::Failed;
+        if up.primary_error.is_none() {
+            up.primary_error = down.primary_error.clone();
+        }
+        up
+    }
+
     pub(crate) async fn up_until_shutdown(
         &self,
         target: Option<&str>,
@@ -1253,10 +1287,19 @@ impl Project {
         };
         // A VM ends with its adapter, so one being restarted stops them first, and the `up` below
         // boots them on its replacement. This one lock keeps the reaper from seeing them gone.
+        let mut unconfirmed = Vec::new();
         for vm in vms.iter().rev() {
-            lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await;
+            if let Some(error) =
+                lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await
+            {
+                unconfirmed.push((vm.clone(), error));
+            }
         }
-        let mut restarted = Vec::with_capacity(restart.len());
+        let mut restarted = Vec::with_capacity(restart.len() + 1);
+        restarted.extend(lifecycle::unconfirmed_stops_op(
+            format!("{operation_id}-stop-vms"),
+            &unconfirmed,
+        ));
         let mut interrupted = false;
         for key in restart.iter().filter(|key| !vms.contains(key)) {
             let result = lifecycle::restart_one_until_shutdown(
@@ -1276,48 +1319,23 @@ impl Project {
         }
         // iii fx: a sealed worker whose stop the adapter did not confirm may still run. This edit
         // starts no new run of it, nor of what starts after it.
-        let mut held = std::collections::BTreeSet::new();
-        for result in restarted.iter().flat_map(|result| &result.containers) {
-            if result
-                .error
-                .as_ref()
-                .is_some_and(|error| error.code == crate::fx::seal::checks::STOP_UNCONFIRMED)
-            {
-                held.insert(result.container.clone());
-                held.extend(crate::dag::transitive_dependents(&file, &result.container));
-            }
-        }
-        let targets: Vec<&str> = file
-            .containers
-            .keys()
-            .filter(|key| !held.contains(*key))
-            .map(String::as_str)
-            .collect();
+        let held = lifecycle::held_by_unconfirmed_stops(
+            &file,
+            restarted.iter().flat_map(|result| &result.containers),
+        );
         let up_operation_id = format!("{operation_id}-up");
         let up = if interrupted {
             lifecycle::cancelled_op(up_operation_id)
         } else {
-            let result = if held.is_empty() {
-                lifecycle::up_until_shutdown(
-                    &ctx,
-                    children,
-                    &mut state.containers,
-                    None,
-                    up_operation_id.clone(),
-                    shutdown,
-                )
-                .await
-            } else {
-                lifecycle::up_targets_until_shutdown(
-                    &ctx,
-                    children,
-                    &mut state.containers,
-                    &targets,
-                    up_operation_id.clone(),
-                    shutdown,
-                )
-                .await
-            };
+            let result = lifecycle::up_except_until_shutdown(
+                &ctx,
+                children,
+                &mut state.containers,
+                &held,
+                up_operation_id.clone(),
+                shutdown,
+            )
+            .await;
             interrupted = result.is_none();
             result.unwrap_or_else(|| lifecycle::cancelled_op(up_operation_id))
         };
@@ -1373,10 +1391,19 @@ impl Project {
             };
             // Removing an adapter that a VM still needs generates it again: as in
             // `reconcile_file`, its VMs stop first and the `up` below boots them on it.
+            let mut unconfirmed = Vec::new();
             for vm in vms.iter().rev().filter(|vm| !removed.contains(vm)) {
-                lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await;
+                if let Some(error) =
+                    lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await
+                {
+                    unconfirmed.push((vm.clone(), error));
+                }
             }
-            let mut stopped = Vec::with_capacity(removed.len());
+            let mut stopped = Vec::with_capacity(removed.len() + 1);
+            stopped.extend(lifecycle::unconfirmed_stops_op(
+                format!("{operation_id}-stop-vms"),
+                &unconfirmed,
+            ));
             for (index, worker) in removed.iter().enumerate() {
                 stopped.push(
                     lifecycle::remove_one(
@@ -1414,14 +1441,23 @@ impl Project {
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
         };
-        let up = lifecycle::up(
+        // iii fx: as in `reconcile_file`, no new run of a worker whose sealed stop was not
+        // confirmed, nor of what starts after it.
+        let held = lifecycle::held_by_unconfirmed_stops(
+            &file,
+            stopped.iter().flat_map(|result| &result.containers),
+        );
+        let up_operation_id = format!("{operation_id}-up");
+        let up = lifecycle::up_except_until_shutdown(
             &ctx,
             children,
             &mut state.containers,
-            None,
-            format!("{operation_id}-up"),
+            &held,
+            up_operation_id.clone(),
+            self.shutdown.signal(),
         )
-        .await;
+        .await
+        .unwrap_or_else(|| lifecycle::cancelled_op(up_operation_id));
 
         let snapshot = state.clone();
         drop(file);
@@ -2407,6 +2443,15 @@ mod sealed_tests {
         extra: &str,
         fake: &Arc<crate::fx::seal::run::tests::Fake>,
     ) -> (tempfile::TempDir, Arc<Project>) {
+        sealed_project_with(extra, "", fake).await
+    }
+
+    /// [`sealed_project`] with the entries of `more` after `api`, none of them started.
+    async fn sealed_project_with(
+        extra: &str,
+        more: &str,
+        fake: &Arc<crate::fx::seal::run::tests::Fake>,
+    ) -> (tempfile::TempDir, Arc<Project>) {
         use crate::sandbox::tests::{answered, fake_engine_url, not_found};
         let (url, _called) = fake_engine_url(|function, _| match function {
             "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
@@ -2422,7 +2467,7 @@ mod sealed_tests {
         std::fs::write(
             &path,
             format!(
-                "stop_timeout: 100ms\ncontainers:\n  api: {{worker: path://./api, fx: {{sealed: true}}{extra}}}\n"
+                "stop_timeout: 100ms\ncontainers:\n  api: {{worker: path://./api, fx: {{sealed: true}}{extra}}}\n{more}"
             ),
         )
         .unwrap();
@@ -2520,6 +2565,48 @@ mod sealed_tests {
             }
             crate::lifecycle::Child::Process(_) => unreachable!(),
         }
+    }
+
+    /// iii fx: the `up` of a whole-project restart, after a `down` that did not confirm the stop
+    /// of a sealed worker, starts neither it nor what starts after it. The rest starts, and the
+    /// `up` fails.
+    #[tokio::test]
+    async fn an_up_after_an_unconfirmed_down_holds_the_worker_and_its_dependents() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        let fake = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        let (_dir, project) = sealed_project_with(
+            "",
+            "  web: {worker: path://./web, start_after: [api], fx: {sealed: true}}\n  \
+             other: {worker: path://./other, fx: {sealed: true}}\n",
+            &fake,
+        )
+        .await;
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        let down = project.down(None, "down".into()).await;
+        assert_eq!(down.primary_error.as_ref().unwrap().code, unconfirmed);
+
+        let up = project.up_after_down(None, &down, "up".into()).await;
+        let attempted: Vec<&str> = up
+            .containers
+            .iter()
+            .map(|result| result.container.as_str())
+            .collect();
+        assert_eq!(attempted, ["other"], "{up:?}");
+        assert_eq!(up.status, OpStatus::Failed, "{up:?}");
+        assert_eq!(up.primary_error.as_ref().unwrap().code, unconfirmed);
+        let inner = project.inner.lock().await;
+        assert!(!inner.children.contains_key("api"));
+        let record = &inner.state.containers["api"];
+        assert_eq!(record.status, ChildStatus::Failed);
+        assert!(
+            record
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(unconfirmed)),
+            "{record:?}"
+        );
     }
 
     /// iii fx: a file edit restarts a sealed worker; when its stop is not confirmed, the `up`
@@ -2842,6 +2929,32 @@ mod adapter_restart_tests {
             alive(self.dir.path(), worker)
         }
 
+        /// iii fx: `vm` becomes a sealed run whose stop the adapter does not confirm.
+        async fn seal_vm_with_unconfirmed_stop(&self) {
+            use crate::fx::seal::run::tests::{Fake, refused, started};
+            let fake = Fake::with(|name, _, _| {
+                (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+            });
+            let sealed = crate::lifecycle::Child::Sealed(started(&fake).await);
+            let mut inner = self.project.inner.lock().await;
+            let process = inner.children.insert("vm".into(), sealed).unwrap();
+            drop(inner);
+            process.stop(Duration::from_millis(100)).await;
+        }
+
+        /// iii fx: `vm` is failed with an unconfirmed sealed stop, and neither it nor `web`,
+        /// which starts after it, started again.
+        async fn assert_vm_held(&self) {
+            let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+            assert_eq!(self.state_of("vm").await, ChildStatus::Failed);
+            let error = self.last_error_of("vm").await;
+            assert!(error.contains(unconfirmed), "{error}");
+            assert_eq!(self.started(), Vec::<String>::new());
+            let inner = self.project.inner.lock().await;
+            assert!(!inner.children.contains_key("vm"));
+            assert!(!inner.children.contains_key("web"));
+        }
+
         /// The file again, as an edit hands it over.
         fn file(&self) -> ComposeFile {
             ComposeFile::load(self.dir.path().join("worker-compose.yaml")).unwrap()
@@ -3156,6 +3269,82 @@ mod adapter_restart_tests {
         assert_eq!(fixture.spent().await, Vec::<String>::new());
         assert_eq!(fixture.started(), ["vm", "web"], "dependencies first");
         assert_eq!(restarted.len(), 1, "{restarted:?}");
+        fixture.project.shutdown().await;
+    }
+
+    /// iii fx: an edit that restarts the adapter does not start again a VM whose sealed stop was
+    /// not confirmed, nor what starts after it; the edit reports the failure.
+    #[tokio::test]
+    async fn an_adapter_edit_holds_a_vm_whose_sealed_stop_is_not_confirmed() {
+        let fixture = fixture("").await;
+        fixture.seal_vm_with_unconfirmed_stop().await;
+
+        let (restarted, _up, interrupted) = fixture
+            .project
+            .reconcile_file(fixture.file(), &["sb".into()], "add".into())
+            .await;
+
+        assert!(!interrupted);
+        assert!(
+            restarted
+                .iter()
+                .flat_map(|result| &result.containers)
+                .any(|result| {
+                    result.container == "vm"
+                        && result.error.as_ref().is_some_and(|error| {
+                            error.code == crate::fx::seal::checks::STOP_UNCONFIRMED
+                        })
+                }),
+            "{restarted:?}"
+        );
+        fixture.assert_vm_held().await;
+        fixture.project.shutdown().await;
+    }
+
+    /// iii fx: the remove of an adapter its VMs still need does not start again a VM whose
+    /// sealed stop was not confirmed, nor what starts after it; the remove fails.
+    #[tokio::test]
+    async fn an_adapter_remove_holds_a_vm_whose_sealed_stop_is_not_confirmed() {
+        let fixture = fixture("").await;
+        fixture.seal_vm_with_unconfirmed_stop().await;
+
+        let (stopped, _up) = fixture
+            .project
+            .reconcile_removals(fixture.file(), &["sb".into()], "remove".into(), false)
+            .await;
+
+        assert!(
+            stopped
+                .iter()
+                .any(|result| result.status == OpStatus::Failed),
+            "{stopped:?}"
+        );
+        fixture.assert_vm_held().await;
+        fixture.project.shutdown().await;
+    }
+
+    /// iii fx: an adapter that does not come back leaves a VM whose sealed stop was not confirmed
+    /// failed with that code, not with the adapter's absence.
+    #[tokio::test]
+    async fn a_lost_adapter_keeps_an_unconfirmed_sealed_stop_of_its_vm() {
+        let fixture = fixture("").await;
+        fixture.seal_vm_with_unconfirmed_stop().await;
+        fixture.fail_adapter_starts();
+
+        let result = fixture.project.restart_one("sb", "restart".into()).await;
+
+        let vm = result
+            .containers
+            .iter()
+            .find(|result| result.container == "vm")
+            .unwrap();
+        assert_eq!(
+            vm.error.as_ref().unwrap().code,
+            crate::fx::seal::checks::STOP_UNCONFIRMED,
+            "{result:?}"
+        );
+        fixture.assert_vm_held().await;
+        assert!(fixture.last_error_of("web").await.contains("adapter 'sb'"));
         fixture.project.shutdown().await;
     }
 

@@ -2112,14 +2112,85 @@ async fn stop_one_for(
 
 /// Stops `key` for the `up` that follows to start it again. That `up` refuses a name the engine
 /// still holds, and is the one to report it if the wait here runs out.
+///
+/// iii fx: gives the error of a sealed stop the adapter did not confirm. The run may still hold
+/// its grants: that `up` must not start `key` (see [`held_by_unconfirmed_stops`]).
 pub(crate) async fn stop_for_up(
     ctx: &LifecycleCtx<'_>,
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     key: &str,
-) {
-    stop_one(ctx, children, records, key).await;
-    let _ = await_name_release(ctx, key).await;
+) -> Option<ComposeError> {
+    let error = stop_one(ctx, children, records, key).await.into_error(key);
+    if error.is_none() {
+        let _ = await_name_release(ctx, key).await;
+    }
+    error
+}
+
+/// iii fx: the containers of `results` whose sealed stop the adapter did not confirm, and what
+/// starts after each. They may still run, so no `up` starts them.
+pub(crate) fn held_by_unconfirmed_stops<'a>(
+    file: &ComposeFile,
+    results: impl IntoIterator<Item = &'a ContainerResult>,
+) -> std::collections::BTreeSet<String> {
+    let mut held = std::collections::BTreeSet::new();
+    for result in results {
+        if result
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == crate::fx::seal::checks::STOP_UNCONFIRMED)
+        {
+            held.insert(result.container.clone());
+            held.extend(dag::transitive_dependents(file, &result.container));
+        }
+    }
+    held
+}
+
+/// iii fx: the stops that [`stop_for_up`] could not confirm, as one failed operation.
+pub(crate) fn unconfirmed_stops_op(
+    operation_id: String,
+    stops: &[(String, ComposeError)],
+) -> Option<OpResult> {
+    let (_, first) = stops.first()?;
+    Some(OpResult {
+        operation_id,
+        status: OpStatus::Failed,
+        changed: true,
+        containers: stops
+            .iter()
+            .map(|(key, error)| ContainerResult {
+                container: key.clone(),
+                state: ChildStatus::Failed,
+                changed: true,
+                error: Some(OpError::from(error)),
+            })
+            .collect(),
+        primary_error: Some(OpError::from(first)),
+    })
+}
+
+/// [`up_until_shutdown`] of every container but `held`.
+pub(crate) async fn up_except_until_shutdown(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    held: &std::collections::BTreeSet<String>,
+    operation_id: String,
+    shutdown: crate::shutdown::ShutdownSignal,
+) -> Option<OpResult> {
+    if held.is_empty() {
+        return up_until_shutdown(ctx, children, records, None, operation_id, shutdown).await;
+    }
+    let targets: Vec<&str> = ctx
+        .file
+        .containers
+        .keys()
+        .filter(|key| !held.contains(*key))
+        .map(String::as_str)
+        .collect();
+    up_targets_until_shutdown(ctx, children, records, &targets, operation_id, shutdown).await
 }
 
 /// Settles the VMs of an adapter that did not come back from its restart. They
@@ -2135,15 +2206,25 @@ pub(crate) async fn fail_vms_of_lost_adapter(
     vms: &[String],
     result: &mut OpResult,
 ) {
+    let mut unconfirmed = BTreeMap::new();
     for vm in vms.iter().rev() {
-        stop_for_up(ctx, children, records, vm).await;
+        if let Some(error) = stop_for_up(ctx, children, records, vm).await {
+            unconfirmed.insert(vm.clone(), error);
+        }
     }
     for vm in vms {
-        let error = ComposeError::SpawnFailed {
-            container: vm.clone(),
-            message: format!("its sandbox adapter '{adapter}' did not come back"),
+        // iii fx: an unconfirmed sealed stop keeps its record and its code.
+        let error = match unconfirmed.remove(vm) {
+            Some(error) => error,
+            None => {
+                let error = ComposeError::SpawnFailed {
+                    container: vm.clone(),
+                    message: format!("its sandbox adapter '{adapter}' did not come back"),
+                };
+                record_start_failure(ctx, records, vm, &error);
+                error
+            }
         };
-        record_start_failure(ctx, records, vm, &error);
         let error = OpError::from(&error);
         if is_required(ctx.file, vm) {
             result.status = OpStatus::Failed;

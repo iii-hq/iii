@@ -1244,9 +1244,11 @@ A stop first takes the worker's access away, then stops it, then sends the last 
 that the adapter does not confirm leaves the worker `failed` with `FX_SEAL_STOP_UNCONFIRMED`, and
 `restart` does not apply. This is true for the stop of a run and for the stop of a start that fails
 or is interrupted. `compose::down` and `compose::remove` then fail with this code, and the rollback
-of a failed `up` reports the worker `failed` with it. A change to the worker (its entry, a variable,
-`config_override`, the package, or `interface.json`) restarts it with a new seal. When the stop
-before that restart is not confirmed, the new run does not start.
+of a failed `up` reports the worker `failed` with it. A `compose::restart` of the project, and a
+restart or a remove of the sandbox adapter, do not start the worker again, nor the workers that
+start after it. A change to the worker (its entry, a variable, `config_override`, the package, or
+`interface.json`) restarts it with a new seal. When the stop before that restart is not confirmed,
+the new run does not start.
 
 ### Worker fields
 
