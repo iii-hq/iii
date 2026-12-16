@@ -269,7 +269,7 @@
     {"name": "tier grade missing", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}}},
     {"name": "unknown lists a name, not a function id", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "unknown": ["legacy"]}},
     {"name": "unknown list repeats a function", "target": "named_tier", "input": {"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "unknown": ["legacy::sync", "legacy::sync"]}},
-    {"name": "call grade enforced is not an earned grade", "target": "call", "input": {"function_id": "orders::get", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "enforced", "unknown": []}},
+    {"name": "call grade enforced is earned under a live seal but is not a file grade", "target": "call", "input": {"function_id": "orders::get", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "enforced", "unknown": []}},
     {"name": "call grade proven is not an earned grade", "target": "call", "input": {"function_id": "orders::get", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "proven", "unknown": []}},
     {"name": "call without its grade", "target": "call", "input": {"function_id": "orders::get", "read": [], "write": [], "delete": [], "connects": [], "io": false, "unknown": []}},
     {"name": "call function id without ::", "target": "call", "input": {"function_id": "orders", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []}},

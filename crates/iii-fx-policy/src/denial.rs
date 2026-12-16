@@ -158,6 +158,17 @@ fn remediation(denial: &Denial, origin: &str) -> String {
             "Make {unknown} readable to the checker so its effects are known, or list it under \
              unknown in a tier of {origin} only if that trust is intended."
         ),
+        // No grade of the chain meets it: raising the chain cannot help.
+        Reason::Grade {
+            required: PolicyGrade::Proven,
+            source,
+            ..
+        } => format!(
+            "No chain earns proven in this runtime, so tier {} refuses every call that needs \
+             it. Only a tier that requires enforced or lower for {} can admit {function_id}.",
+            denial.tier,
+            source_label(source)
+        ),
         Reason::Grade {
             required, found, ..
         } if *required == PolicyGrade::Enforced && *found == EarnedGrade::Confirmed => {
@@ -355,5 +366,34 @@ mod tests {
         );
         assert_eq!(details["grade_found"], "enforced");
         assert_eq!(details["grade_required"], "proven");
+    }
+
+    #[test]
+    fn a_proven_requirement_says_no_chain_earns_it() {
+        for found in [
+            EarnedGrade::Declared,
+            EarnedGrade::Confirmed,
+            EarnedGrade::Enforced,
+        ] {
+            let denial = Denial {
+                reason: Reason::Grade {
+                    required: PolicyGrade::Proven,
+                    found,
+                    source: GradeSource::ChainFloor,
+                },
+                ..grade_denial(found)
+            };
+            let details = denial_details(&denial, found, &["orders::create".to_owned()], None);
+            let change = details["change"].as_str().unwrap();
+            assert!(
+                change.contains("No chain earns proven") && change.contains("tier enforced"),
+                "{change}"
+            );
+            assert!(
+                !change.contains("add a test") && !change.contains("fx.sealed"),
+                "{change}"
+            );
+            names_no_backend(change);
+        }
     }
 }
