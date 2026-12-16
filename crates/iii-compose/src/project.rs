@@ -718,6 +718,14 @@ impl Project {
             .containers
             .iter()
             .any(|result| result.container == key && result.state == ChildStatus::Ready);
+        // iii fx: a sealed start refused for a reason no retry changes, an unconfirmed stop
+        // among them, gets no next attempt.
+        let permanent = result
+            .containers
+            .iter()
+            .filter(|result| result.container == key)
+            .find_map(|result| result.error.clone())
+            .filter(|error| crate::fx::seal::checks::PERMANENT.contains(&error.code.as_str()));
         inner.restarts.release(key, lease);
         if self.shutdown.signal().requested() {
             let snapshot = inner.state.clone();
@@ -742,7 +750,7 @@ impl Project {
         // last attempt would hold the container in `restarting` for a wait
         // nobody is going to use, and delay the operator's answer by it.
         let next_retry = match inner.restarts.attempts.get_mut(key) {
-            Some(attempt) if attempt.spent < restart_config.max_attempts => {
+            Some(attempt) if permanent.is_none() && attempt.spent < restart_config.max_attempts => {
                 let delay = restart::backoff(&restart_config, attempt.spent);
                 attempt.due = Some(Instant::now() + delay);
                 Some((attempt.spent + 1, delay))
@@ -764,10 +772,14 @@ impl Project {
         drop(inner);
         let _ = self.store.save(&snapshot);
 
-        if next_retry.is_none() {
-            self.report_gave_up(key, restart_config.max_attempts).await;
-            self.cascade_failure(key, Self::exhausted_reason(restart_config.max_attempts))
-                .await;
+        match (next_retry, permanent) {
+            (Some(_), _) => {}
+            (None, Some(error)) => self.cascade_failure(key, error.message).await,
+            (None, None) => {
+                self.report_gave_up(key, restart_config.max_attempts).await;
+                self.cascade_failure(key, Self::exhausted_reason(restart_config.max_attempts))
+                    .await;
+            }
         }
     }
 
@@ -1262,19 +1274,50 @@ impl Project {
             };
             restarted.push(result);
         }
+        // iii fx: a sealed worker whose stop the adapter did not confirm may still run. This edit
+        // starts no new run of it, nor of what starts after it.
+        let mut held = std::collections::BTreeSet::new();
+        for result in restarted.iter().flat_map(|result| &result.containers) {
+            if result
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == crate::fx::seal::checks::STOP_UNCONFIRMED)
+            {
+                held.insert(result.container.clone());
+                held.extend(crate::dag::transitive_dependents(&file, &result.container));
+            }
+        }
+        let targets: Vec<&str> = file
+            .containers
+            .keys()
+            .filter(|key| !held.contains(*key))
+            .map(String::as_str)
+            .collect();
         let up_operation_id = format!("{operation_id}-up");
         let up = if interrupted {
             lifecycle::cancelled_op(up_operation_id)
         } else {
-            let result = lifecycle::up_until_shutdown(
-                &ctx,
-                children,
-                &mut state.containers,
-                None,
-                up_operation_id.clone(),
-                shutdown,
-            )
-            .await;
+            let result = if held.is_empty() {
+                lifecycle::up_until_shutdown(
+                    &ctx,
+                    children,
+                    &mut state.containers,
+                    None,
+                    up_operation_id.clone(),
+                    shutdown,
+                )
+                .await
+            } else {
+                lifecycle::up_targets_until_shutdown(
+                    &ctx,
+                    children,
+                    &mut state.containers,
+                    &targets,
+                    up_operation_id.clone(),
+                    shutdown,
+                )
+                .await
+            };
             interrupted = result.is_none();
             result.unwrap_or_else(|| lifecycle::cancelled_op(up_operation_id))
         };
@@ -2296,7 +2339,7 @@ mod reconnect_shutdown_tests {
 }
 
 #[cfg(all(test, unix))]
-mod sealed_adoption_tests {
+mod sealed_tests {
     use super::*;
 
     /// iii fx: a process child that survived from before the file said `fx.sealed: true` runs
@@ -2356,6 +2399,131 @@ mod sealed_adoption_tests {
         tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .expect("the unsealed child still runs");
+    }
+
+    /// A project of one sealed worker `api` with `extra` in its entry, on a fake engine that
+    /// holds no worker name and that Compose does not manage, with `api` a sealed run of `fake`.
+    async fn sealed_project(
+        extra: &str,
+        fake: &Arc<crate::fx::seal::run::tests::Fake>,
+    ) -> (tempfile::TempDir, Arc<Project>) {
+        use crate::sandbox::tests::{answered, fake_engine_url, not_found};
+        let (url, _called) = fake_engine_url(|function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            _ => not_found(),
+        })
+        .await;
+        let engine = Arc::new(EngineClient::connect(&url, "compose", "sealed"));
+        while !engine.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "stop_timeout: 100ms\ncontainers:\n  api: {{worker: path://./api, fx: {{sealed: true}}{extra}}}\n"
+            ),
+        )
+        .unwrap();
+        let project = Project::open(
+            &format!("sealed-{}", uuid::Uuid::new_v4()),
+            "shop".into(),
+            ComposeFile::load(&path).unwrap(),
+            engine,
+            url,
+        )
+        .await
+        .unwrap();
+        let child =
+            crate::lifecycle::Child::Sealed(crate::fx::seal::run::tests::started(fake).await);
+        let mut inner = project.inner.lock().await;
+        inner.state.containers.insert(
+            "api".into(),
+            crate::state::ChildRecord::from_child(&child, ChildStatus::Ready),
+        );
+        inner.children.insert("api".into(), child);
+        drop(inner);
+        (dir, project)
+    }
+
+    /// iii fx: a supervised restart refused for a reason no retry changes (here, an engine that
+    /// Compose does not manage) is not tried again: the container fails at once.
+    #[tokio::test]
+    async fn a_permanent_sealed_refusal_is_not_retried_by_the_supervisor() {
+        use crate::fx::seal::run::tests::Fake;
+        let fake = Fake::new();
+        let (_dir, project) = sealed_project(", restart: always", &fake).await;
+        // The run ends on its own, not with an unconfirmed stop: the restart policy applies.
+        let run = {
+            let inner = project.inner.lock().await;
+            match &inner.children["api"] {
+                crate::lifecycle::Child::Sealed(run) => {
+                    run.stop(iii_sandbox_contract::SealRevokeReason::Stop, Duration::ZERO)
+                        .await
+                }
+                crate::lifecycle::Child::Process(_) => unreachable!(),
+            }
+        };
+        let () = run;
+        project.reap_unexpected_exits().await;
+        let inner = project.inner.lock().await;
+        let record = &inner.state.containers["api"];
+        assert_eq!(record.status, ChildStatus::Failed, "{record:?}");
+        assert!(
+            record
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(crate::fx::seal::checks::NEEDS_MANAGED_ENGINE)),
+            "{record:?}"
+        );
+        assert!(
+            inner
+                .restarts
+                .attempts
+                .get("api")
+                .is_none_or(|attempt| attempt.due.is_none()),
+            "a retry is due"
+        );
+    }
+
+    /// iii fx: a file edit restarts a sealed worker; when its stop is not confirmed, the `up`
+    /// of the same edit does not start it either.
+    #[tokio::test]
+    async fn an_edit_whose_sealed_stop_is_not_confirmed_never_starts_the_new_run() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        let fake = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        let (_dir, project) = sealed_project("", &fake).await;
+        let file = project.held_file().await;
+        let (restarted, up, _) = project
+            .reconcile_file(file, &["api".to_string()], "edit".into())
+            .await;
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        assert_eq!(
+            restarted[0].containers[0].error.as_ref().unwrap().code,
+            unconfirmed
+        );
+        assert!(
+            up.containers.iter().all(|result| result.container != "api"
+                || result
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.code == unconfirmed)),
+            "{up:?}"
+        );
+        let inner = project.inner.lock().await;
+        assert!(!inner.children.contains_key("api"));
+        let record = &inner.state.containers["api"];
+        assert_eq!(record.status, ChildStatus::Failed);
+        assert!(
+            record
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(unconfirmed)),
+            "{record:?}"
+        );
     }
 }
 
