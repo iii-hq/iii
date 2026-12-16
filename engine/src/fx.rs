@@ -20,6 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub mod context;
+pub(crate) mod enforced;
 pub(crate) mod function_policy;
 pub mod graph;
 pub(crate) mod refusal;

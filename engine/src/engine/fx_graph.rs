@@ -13,7 +13,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -30,9 +30,11 @@ use crate::{
     fx::{
         FunctionEffects, WorkerFx,
         context::FxPath,
+        enforced::owner_sealed_now,
         function_policy::FunctionPolicy,
         graph::{GraphError, Namespace, NamespaceGraph, project_registration},
-        refusal::denial_error,
+        refusal::{denial_error, explain_breach},
+        seal::SealRegistry,
     },
     observer::ObserverRegistry,
     protocol::ErrorBody,
@@ -63,6 +65,13 @@ pub(crate) struct FxGraphs {
     functions: Weak<FunctionsRegistry>,
     // Sticky and raised before a policy-bearing handler can become visible.
     has_policy: AtomicBool,
+    // The engine's seal evidence: the Enforced grade and breach explanations.
+    seals: OnceLock<SealLink>,
+}
+
+struct SealLink {
+    seals: Weak<SealRegistry>,
+    workers: Weak<WorkerConnectionRegistry>,
 }
 
 struct PublishedGraph {
@@ -184,6 +193,51 @@ impl FxGraphs {
             functions: Arc::downgrade(functions),
             ..Self::default()
         }
+    }
+
+    /// Links the engine's seal evidence. The first link wins; until then no
+    /// connection counts as sealed and no worker as breached.
+    pub(super) fn attach_seals(
+        &self,
+        seals: &Arc<SealRegistry>,
+        workers: &Arc<WorkerConnectionRegistry>,
+    ) {
+        let _ = self.seals.set(SealLink {
+            seals: Arc::downgrade(seals),
+            workers: Arc::downgrade(workers),
+        });
+    }
+
+    /// Whether the graph owner (a connection id) has a live seal now.
+    fn owner_sealed(&self, owner: &str) -> bool {
+        self.seals
+            .get()
+            .and_then(|link| link.seals.upgrade())
+            .is_some_and(|seals| owner_sealed_now(&seals, owner))
+    }
+
+    /// Reads the seal of every live registration of `namespace` again, under the
+    /// graph shard, so a registration that commits at the same time keeps the
+    /// later answer. Returns whether any function changed.
+    pub(super) fn sync_seals(&self, namespace: &str) -> bool {
+        self.namespaces
+            .get_mut(namespace)
+            .is_some_and(|mut state| state.graph.set_seals(|owner| self.owner_sealed(owner)))
+    }
+
+    /// Whether the worker that registered `id` in `snapshot` has a recorded breach.
+    fn breached(&self, snapshot: &Snapshot, id: &FunctionId) -> bool {
+        let Some(link) = self.seals.get() else {
+            return false;
+        };
+        let (Some(seals), Some(workers)) = (link.seals.upgrade(), link.workers.upgrade()) else {
+            return false;
+        };
+        snapshot
+            .function(id)
+            .and_then(|view| Uuid::parse_str(&view.owner).ok())
+            .and_then(|owner| workers.get_worker_name(&owner))
+            .is_some_and(|worker| seals.is_breached(snapshot.namespace().as_str(), &worker))
     }
 
     pub(super) fn enable_policy(&self) {
@@ -336,7 +390,7 @@ impl FxGraphs {
         let changed = match (id, worker) {
             (Some(id), Some((worker, workers))) => {
                 let effects = worker.effects.as_deref();
-                let registration = project_registration(
+                let mut registration = project_registration(
                     id.clone(),
                     worker.owner.to_string(),
                     workers
@@ -345,6 +399,9 @@ impl FxGraphs {
                     effects.map_or(EarnedGrade::Unknown, |data| data.grade.into()),
                     effects.and_then(|data| data.list.as_deref()),
                 );
+                // Read under the shard that `sync_seals` takes: no change of the
+                // seal is lost between this read and the commit.
+                registration.sealed = self.owner_sealed(&worker.owner.to_string());
                 match state.graph.register_changed(registration) {
                     Ok((_, changed)) => state.graph.set_hosted(&id, false) || changed,
                     Err(err) => {
@@ -653,8 +710,9 @@ impl FxGraphs {
                     details.insert("missing_text".into(), Value::String(message.into()));
                     details.insert("change".into(), Value::String("Use a function with known effects, or review the scope's Unknown grants.".into()));
                 }
+                return error;
             }
-            error
+            explain_breach(error, &denial, |id| self.breached(&snapshot, id))
         };
         iii_fx_policy::evaluate(path.as_ref(), &effective).map_err(deny)?;
         if !std::ptr::eq(effective.as_ref(), guard.as_ref()) {
@@ -776,6 +834,12 @@ impl Engine {
     /// A sealed run in `namespace` went into or out of live evidence, or a breach of a
     /// worker there changed: the fx views of the namespace are read again.
     pub(crate) fn fx_seal_changed(&self, namespace: &str) {
+        // No connection is live before the first transition into Live, which
+        // comes here: linking now is early enough for the Enforced grade.
+        self.fx_graphs
+            .attach_seals(&self.fx_seal, &self.worker_registry);
+        // The Enforced grade of each function follows the live seal of its owner.
+        self.fx_graphs.sync_seals(namespace);
         refresh_namespace(
             &self.observers,
             &self.worker_registry,

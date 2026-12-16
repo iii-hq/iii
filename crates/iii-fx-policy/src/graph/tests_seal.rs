@@ -241,3 +241,33 @@ fn a_registration_carries_its_seal_mark_and_a_change_is_reported() {
         Ok((Outcome::Replaced, false))
     );
 }
+
+#[test]
+fn set_seals_asks_once_per_owner_and_marks_only_live_registrations() {
+    let mut graph = graph_of("shop");
+    graph.register(reg("a::one", "a", G::Confirmed)).unwrap();
+    graph.register(reg("a::two", "a", G::Confirmed)).unwrap();
+    graph.register(reg("b::run", "b", G::Confirmed)).unwrap();
+    graph
+        .register(reg("gone::run", "gone", G::Confirmed))
+        .unwrap();
+    graph
+        .register(calls(reg("c::run", "c", G::Confirmed), &["gone::run"]))
+        .unwrap();
+    graph.disconnect(&f("gone::run"), "gone").unwrap();
+    let mut asked = Vec::new();
+    assert!(graph.set_seals(|owner| {
+        asked.push(owner.to_owned());
+        owner != "b"
+    }));
+    asked.sort();
+    assert_eq!(asked, ["a", "b", "c"]);
+    assert_eq!(view(&graph, "a::one").run_grade(), G::Enforced);
+    assert_eq!(view(&graph, "a::two").run_grade(), G::Enforced);
+    assert_eq!(view(&graph, "b::run").run_grade(), G::Confirmed);
+    assert!(!view(&graph, "gone::run").sealed);
+    assert!(!graph.set_seals(|owner| owner != "b"), "no change");
+    assert!(graph.set_seals(|_| false));
+    assert_eq!(view(&graph, "a::one").run_grade(), G::Confirmed);
+    assert_matches_rebuild(&graph);
+}

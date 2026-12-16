@@ -336,6 +336,34 @@ impl NamespaceGraph {
         !changed.is_empty()
     }
 
+    /// Sets the seal mark of every live registration from `sealed`, asked once
+    /// per owner, and publishes once. Returns whether any mark changed.
+    pub fn set_seals(&mut self, mut sealed: impl FnMut(&str) -> bool) -> bool {
+        let mut marks: BTreeMap<String, bool> = BTreeMap::new();
+        let mut changed = Vec::new();
+        for (id, node) in &mut self.nodes {
+            if !node.live {
+                continue;
+            }
+            let mark = match marks.get(&node.owner) {
+                Some(mark) => *mark,
+                None => {
+                    let mark = sealed(&node.owner);
+                    marks.insert(node.owner.clone(), mark);
+                    mark
+                }
+            };
+            if node.sealed != mark {
+                node.sealed = mark;
+                changed.push(id.clone());
+            }
+        }
+        for id in &changed {
+            self.invalidate(id);
+        }
+        !changed.is_empty()
+    }
+
     /// Adds a local learned edge. `false` when it is already there.
     fn add_learned(&mut self, caller: &FunctionId, callee: FunctionId) -> bool {
         let Some(node) = self.nodes.get_mut(caller) else {
