@@ -117,6 +117,28 @@ impl WorkerConnectionRegistry {
         self.workers.get(id).and_then(|w| w.value().name.clone())
     }
 
+    /// The (namespace, worker name) whose fx state applies to connection `id`: the bound run
+    /// for a sealed connection, else what it registered with.
+    pub(crate) fn fx_worker_of(&self, id: &Uuid) -> Option<(String, String)> {
+        fx_worker_key(self.workers.get(id)?.value())
+    }
+
+    /// The connections whose fx state is the one of (`namespace`, `worker`), sealed or not.
+    #[cfg_attr(not(test), allow(dead_code))] // breach intake
+    pub(crate) fn fx_owners_of(&self, namespace: &str, worker: &str) -> Vec<Uuid> {
+        let mut owners: Vec<Uuid> = self
+            .workers
+            .iter()
+            .filter(|entry| {
+                fx_worker_key(entry.value())
+                    .is_some_and(|(ns, name)| ns == namespace && name == worker)
+            })
+            .map(|entry| *entry.key())
+            .collect();
+        owners.sort();
+        owners
+    }
+
     /// Effective namespace of a connection: the namespace it registered with,
     /// or [`DEFAULT_NAMESPACE`] when it sent none (or is unknown).
     pub fn get_namespace(&self, id: &Uuid) -> String {
@@ -490,6 +512,14 @@ impl PendingRequests {
     pub(crate) fn deliveries(&self, request: &Uuid) -> &[(Uuid, u64)] {
         self.by_request.get(request).map_or(&[], Vec::as_slice)
     }
+}
+
+fn fx_worker_key(worker: &WorkerConnection) -> Option<(String, String)> {
+    if let Some(bond) = &worker.fx_seal {
+        return Some((bond.namespace.clone(), bond.worker.clone()));
+    }
+    let name = worker.name.clone()?;
+    Some((effective_namespace(&worker.namespace).to_string(), name))
 }
 
 #[derive(Clone)]

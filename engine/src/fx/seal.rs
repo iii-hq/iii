@@ -27,14 +27,17 @@
 //! brings it back.
 
 mod binding;
-pub(crate) mod listener;
+pub mod listener;
+#[cfg(test)]
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use iii_fx_policy::EarnedGrade;
 use iii_sandbox_contract::{
     ADAPTER_INFO_SUFFIX, ContentDigest, ControlSecret, FX_SEAL_FORBIDDEN, FX_SEAL_INVALID,
     FX_SEAL_UNAVAILABLE, FX_SEAL_UNBOUND, SEAL_ARM_DEADLINE_MS, SealArmRequest, SealBoundary,
@@ -75,6 +78,9 @@ pub(crate) const SEALED_ENGINE_FUNCTIONS: [&str; 13] = [
     "engine::baggage::get_all",
 ];
 
+/// The one configuration read a bound connection may make, of its own entry only.
+pub(crate) const CONFIGURATION_GET: &str = "configuration::get";
+
 /// What a bound connection carries: the run it belongs to and the operator's fx.
 #[derive(Debug, PartialEq)]
 pub struct SealBond {
@@ -83,9 +89,28 @@ pub struct SealBond {
     pub seal_id: SealId,
     /// The fx of `arm`. Its ceiling caps the connection; its tiers replace the guest's.
     pub fx: Option<WorkerFx>,
+    /// The one configuration entry the connection may read (`III_CONFIG_NAME`).
+    pub config_name: Option<String>,
 }
 
 impl SealBond {
+    /// Whether calling `function_id` with `data` reads the run's own configuration entry:
+    /// `configuration::get` in `default` with `id` = `III_CONFIG_NAME`. Only a call checks
+    /// this; a trigger or a listing never opens `configuration::get`.
+    pub(crate) fn reads_own_configuration(
+        &self,
+        namespace: Option<&str>,
+        function_id: &str,
+        data: &Value,
+    ) -> bool {
+        function_id == CONFIGURATION_GET
+            && namespace.unwrap_or(DEFAULT_NAMESPACE) == DEFAULT_NAMESPACE
+            && self
+                .config_name
+                .as_deref()
+                .is_some_and(|name| data.get("id").and_then(Value::as_str) == Some(name))
+    }
+
     /// The fx a bound connection keeps after the guest sends `fx`: the armed ceiling
     /// caps the guest's, and armed tiers replace the guest's (`None` scope keeps the
     /// installed one). Without armed tiers the guest's tiers apply, as for any worker.
@@ -125,10 +150,35 @@ pub struct LiveSeal {
 
 type WorkerKey = (String, String);
 
+/// An `arm` answer, and the deadline to watch when it armed a new run.
+type Armed = (Outcome, Option<Instant>);
+
 #[derive(Default)]
 struct Bindings {
     by_worker: HashMap<WorkerKey, Binding>,
     by_token: HashMap<TokenHash, WorkerKey>,
+    /// Breached (namespace, worker). The breach table persists them (breach intake).
+    breached: HashSet<WorkerKey>,
+}
+
+/// A change of live seal or breach state: the connections whose evidence changed.
+#[derive(Debug, Default)]
+pub(crate) struct SealSync {
+    pub namespace: String,
+    pub owners: Vec<Uuid>,
+}
+
+impl SealSync {
+    fn of(binding: &Binding, extra: &[Uuid]) -> Self {
+        let mut owners: Vec<Uuid> = binding.connections.iter().copied().collect();
+        owners.extend_from_slice(extra);
+        owners.sort();
+        owners.dedup();
+        Self {
+            namespace: binding.bond.namespace.clone(),
+            owners,
+        }
+    }
 }
 
 /// The engine's seal control: the secret, the sealed listener and every binding.
@@ -186,7 +236,7 @@ impl SealRegistry {
         Ok(())
     }
 
-    /// The token-bound key and bond, when the token may bind a connection now.
+    /// The bond of the run `token` binds, when that run accepts a connection now.
     pub(crate) fn bond_for(&self, token: &str, now: Instant) -> Option<Arc<SealBond>> {
         let hash = TokenHash::of(token);
         let mut bindings = self.lock();
@@ -196,39 +246,52 @@ impl SealRegistry {
         (binding.token_hash == hash && binding.accepts_token()).then(|| binding.bond.clone())
     }
 
-    /// Adds `connection` to the run of `bond`, when that run still accepts it.
-    pub(crate) fn attach(&self, bond: &Arc<SealBond>, connection: Uuid, now: Instant) -> bool {
+    /// Adds `connection` to the run of `bond`, when that run still accepts it. A
+    /// connection bound while the run is live is a change of its evidence.
+    fn attach(
+        &self,
+        bond: &Arc<SealBond>,
+        connection: Uuid,
+        now: Instant,
+    ) -> Option<Option<SealSync>> {
         let mut bindings = self.lock();
         let key = (bond.namespace.clone(), bond.worker.clone());
-        let Some(binding) = bindings.by_worker.get_mut(&key) else {
-            return false;
-        };
+        let binding = bindings.by_worker.get_mut(&key)?;
         binding.refresh(now);
         if !Arc::ptr_eq(&binding.bond, bond) || !binding.accepts_token() {
-            return false;
+            return None;
         }
         binding.connections.insert(connection);
-        true
+        Some((binding.state == SealState::Live).then(|| SealSync {
+            namespace: bond.namespace.clone(),
+            owners: vec![connection],
+        }))
     }
 
     /// A connection closed: it leaves its run, and the runs it controlled are suspended.
-    /// Returns the namespaces whose live runs it suspended.
-    fn connection_closed(&self, connection: Uuid, bond: Option<&Arc<SealBond>>) -> Vec<String> {
+    fn connection_closed(&self, connection: Uuid, bond: Option<&Arc<SealBond>>) -> Vec<SealSync> {
         let mut bindings = self.lock();
-        let mut suspended = Vec::new();
+        let mut changed = Vec::new();
         for binding in bindings.by_worker.values_mut() {
-            if binding.control == Some(connection) {
-                let was_live = binding.state == SealState::Live;
-                binding.control_lost();
-                if was_live {
-                    suspended.push(binding.bond.namespace.clone());
-                }
-            }
+            let mut left = false;
             if bond.is_some_and(|bond| Arc::ptr_eq(&binding.bond, bond)) {
-                binding.connections.remove(&connection);
+                left = binding.connections.remove(&connection);
+            }
+            let suspended = binding.control == Some(connection) && {
+                let was = binding.state;
+                binding.control_lost();
+                was != binding.state
+            };
+            if suspended {
+                changed.push(SealSync::of(binding, &[connection]));
+            } else if left {
+                changed.push(SealSync {
+                    namespace: binding.bond.namespace.clone(),
+                    owners: vec![connection],
+                });
             }
         }
-        suspended
+        changed
     }
 
     /// The live run of `connection`, if it is bound and its evidence is live now. This is
@@ -257,8 +320,26 @@ impl SealRegistry {
 
     /// Whether (`namespace`, `worker`) is breached: every function of the worker counts as
     /// Unknown, on every connection, sealed or not.
-    pub fn is_breached(&self, _namespace: &str, _worker: &str) -> bool {
-        false
+    pub fn is_breached(&self, namespace: &str, worker: &str) -> bool {
+        self.lock()
+            .breached
+            .contains(&(namespace.to_owned(), worker.to_owned()))
+    }
+
+    /// Marks (`namespace`, `worker`) breached in memory. Returns whether it was not before.
+    #[cfg_attr(not(test), allow(dead_code))] // breach intake
+    pub(crate) fn mark_breached(&self, namespace: &str, worker: &str) -> bool {
+        self.lock()
+            .breached
+            .insert((namespace.to_owned(), worker.to_owned()))
+    }
+
+    /// Ends the breach of (`namespace`, `worker`) in memory. Returns whether there was one.
+    #[cfg_attr(not(test), allow(dead_code))] // breach intake
+    pub(crate) fn unmark_breached(&self, namespace: &str, worker: &str) -> bool {
+        self.lock()
+            .breached
+            .remove(&(namespace.to_owned(), worker.to_owned()))
     }
 
     fn bond_of(&self, namespace: &str, worker: &str) -> Option<Arc<SealBond>> {
@@ -294,28 +375,34 @@ impl SealRegistry {
         arming: Arming,
         control: Option<Uuid>,
         now: Instant,
-    ) -> Result<(Outcome, Option<Instant>), ErrorBody> {
+    ) -> (Result<Armed, ErrorBody>, Option<SealSync>) {
         let key = (arming.bond.namespace.clone(), arming.bond.worker.clone());
         let mut bindings = self.lock();
         if let Some(owner) = bindings.by_token.get(&arming.token_hash)
             && *owner != key
         {
-            return Err(ErrorBody::new(
-                FX_SEAL_INVALID,
-                "this run token is armed for another worker",
-            ));
+            return (
+                Err(ErrorBody::new(
+                    FX_SEAL_INVALID,
+                    "this run token is armed for another worker",
+                )),
+                None,
+            );
         }
         let mut close = Vec::new();
-        let mut live_changed = false;
+        let mut sync = None;
         if let Some(binding) = bindings.by_worker.get_mut(&key) {
-            let was_live = binding.state == SealState::Live;
+            let before = binding.state;
             close = binding.refresh(now);
-            live_changed = was_live && binding.state != SealState::Live;
+            if before != binding.state {
+                sync = Some(SealSync::of(binding, &close));
+            }
             if binding.is_active() || binding.bond.seal_id == arming.bond.seal_id {
-                let mut outcome = binding.rearm(&arming, control)?;
-                outcome.close.extend(close);
-                outcome.live_changed |= live_changed;
-                return Ok((outcome, None));
+                let outcome = binding.rearm(&arming, control).map(|mut outcome| {
+                    outcome.close.extend(close);
+                    (outcome, None)
+                });
+                return (outcome, sync);
             }
             let old = binding.token_hash.clone();
             bindings.by_token.remove(&old);
@@ -327,14 +414,16 @@ impl SealRegistry {
         bindings
             .by_worker
             .insert(key, Binding::armed(arming, control, deadline, now));
-        Ok((
-            Outcome {
-                close,
-                live_changed,
-                ..Outcome::state(SealState::Armed)
-            },
-            Some(deadline),
-        ))
+        (
+            Ok((
+                Outcome {
+                    close,
+                    ..Outcome::state(SealState::Armed)
+                },
+                Some(deadline),
+            )),
+            sync,
+        )
     }
 
     fn with_binding(
@@ -343,7 +432,7 @@ impl SealRegistry {
         worker: &str,
         now: Instant,
         apply: impl FnOnce(&mut Binding) -> Result<Outcome, ErrorBody>,
-    ) -> (Result<Outcome, ErrorBody>, bool) {
+    ) -> (Result<Outcome, ErrorBody>, Option<SealSync>) {
         let mut bindings = self.lock();
         let Some(binding) = bindings
             .by_worker
@@ -354,50 +443,51 @@ impl SealRegistry {
                     FX_SEAL_UNBOUND,
                     "no sealed run is armed for this worker",
                 )),
-                false,
+                None,
             );
         };
-        let was_live = binding.state == SealState::Live;
+        let before = binding.state;
         let expired = binding.refresh(now);
         let outcome = apply(binding).map(|mut outcome| {
-            outcome.close.extend(expired);
+            outcome.close.extend(expired.iter().copied());
             outcome
         });
-        let live_changed = was_live != (binding.state == SealState::Live);
+        let closed: Vec<Uuid> = match &outcome {
+            Ok(outcome) => outcome.close.clone(),
+            Err(_) => expired,
+        };
+        let sync = (before != binding.state).then(|| SealSync::of(binding, &closed));
         if !binding.accepts_token() {
             let token = binding.token_hash.clone();
             bindings.by_token.remove(&token);
         }
-        (outcome, live_changed)
+        (outcome, sync)
     }
 
-    /// Applies the deadlines of the binding of `seal_id`. Returns the connections to close,
-    /// whether the run left [`SealState::Live`], and when to look again (the lease end of a
-    /// live run).
+    /// Applies the deadlines of the run of `bond`. Returns the connections to close, the
+    /// change, and when to look again (the lease end of a live run).
     fn tick(
         &self,
-        namespace: &str,
-        worker: &str,
-        seal_id: &SealId,
+        bond: &Arc<SealBond>,
         now: Instant,
-    ) -> (Vec<Uuid>, bool, Option<Instant>) {
+    ) -> (Vec<Uuid>, Option<SealSync>, Option<Instant>) {
         let mut bindings = self.lock();
         let Some(binding) = bindings
             .by_worker
-            .get_mut(&(namespace.to_owned(), worker.to_owned()))
-            .filter(|binding| binding.bond.seal_id == *seal_id)
+            .get_mut(&(bond.namespace.clone(), bond.worker.clone()))
+            .filter(|binding| Arc::ptr_eq(&binding.bond, bond))
         else {
-            return (Vec::new(), false, None);
+            return (Vec::new(), None, None);
         };
-        let was_live = binding.state == SealState::Live;
+        let before = binding.state;
         let close = binding.refresh(now);
-        let live = binding.state == SealState::Live;
-        let next = live.then_some(binding.lease_until);
+        let sync = (before != binding.state).then(|| SealSync::of(binding, &close));
+        let next = (binding.state == SealState::Live).then_some(binding.lease_until);
         if !binding.accepts_token() {
             let token = binding.token_hash.clone();
             bindings.by_token.remove(&token);
         }
-        (close, was_live && !live, next)
+        (close, sync, next)
     }
 }
 
@@ -419,14 +509,6 @@ fn parse<T: DeserializeOwned>(mut input: Value) -> Result<(T, Option<Uuid>), Err
 
 fn blank(value: &str) -> bool {
     value.trim().is_empty()
-}
-
-fn response(outcome: &Outcome, breached: bool) -> SealControlResponse {
-    SealControlResponse {
-        state: outcome.state,
-        cursor: outcome.cursor,
-        breached,
-    }
 }
 
 impl Engine {
@@ -460,6 +542,50 @@ impl Engine {
             && !adapter
     }
 
+    /// The live seal of connection `owner`: `Some` only while its run is
+    /// [`SealState::Live`].
+    pub fn live_seal(&self, owner: &Uuid) -> Option<LiveSeal> {
+        self.fx_seal.live_seal(*owner)
+    }
+
+    /// The (namespace, worker) a connection counts for: its sealed run's, else the
+    /// name it registered.
+    fn fx_worker_of(&self, owner: &Uuid) -> Option<WorkerKey> {
+        self.worker_registry.fx_worker_of(owner)
+    }
+
+    /// Whether the worker of connection `owner` is breached, sealed or not.
+    pub fn fx_breached(&self, owner: &Uuid) -> bool {
+        self.fx_worker_of(owner)
+            .is_some_and(|(namespace, worker)| self.fx_seal.is_breached(&namespace, &worker))
+    }
+
+    /// The ceiling of connection `owner`: its fx ceiling (the armed one caps a sealed
+    /// run's), `Confirmed` without one, and `Unknown` while its worker is breached.
+    pub fn effective_ceiling(&self, owner: &Uuid) -> EarnedGrade {
+        if self.fx_breached(owner) {
+            return EarnedGrade::Unknown;
+        }
+        self.worker_registry
+            .fx_ceiling(owner)
+            .map_or(EarnedGrade::Confirmed, Into::into)
+    }
+
+    /// Marks (`namespace`, `worker`) breached or clear in memory, and tells the fx views of
+    /// every connection of that worker. The breach table holds the change first.
+    #[cfg_attr(not(test), allow(dead_code))] // breach intake
+    pub(crate) fn fx_set_breached(&self, namespace: &str, worker: &str, breached: bool) {
+        let changed = if breached {
+            self.fx_seal.mark_breached(namespace, worker)
+        } else {
+            self.fx_seal.unmark_breached(namespace, worker)
+        };
+        if changed {
+            let owners = self.worker_registry.fx_owners_of(namespace, worker);
+            self.sync_fx_seal(namespace, &owners);
+        }
+    }
+
     fn close_connections(&self, connections: &[Uuid]) {
         for id in connections {
             if let Some(worker) = self.worker_registry.get_worker(id) {
@@ -468,23 +594,31 @@ impl Engine {
         }
     }
 
-    /// Closes what the transition ended, tells the fx views when the run went into or out
-    /// of Live, and answers with the breach state of the worker.
+    /// After the registry lock: tells the fx views about a change, then closes what it ended.
+    fn apply_sync(&self, sync: Option<SealSync>, close: &[Uuid]) {
+        if let Some(sync) = sync {
+            self.sync_fx_seal(&sync.namespace, &sync.owners);
+        }
+        self.close_connections(close);
+    }
+
     fn seal_answer(
         &self,
         namespace: &str,
         worker: &str,
-        (outcome, live_changed): (Result<Outcome, ErrorBody>, bool),
+        (outcome, sync): (Result<Outcome, ErrorBody>, Option<SealSync>),
     ) -> Result<SealControlResponse, ErrorBody> {
-        if live_changed {
-            self.fx_seal_changed(namespace);
-        }
+        let close = outcome
+            .as_ref()
+            .map(|outcome| outcome.close.clone())
+            .unwrap_or_default();
+        self.apply_sync(sync, &close);
         let outcome = outcome?;
-        self.close_connections(&outcome.close);
-        Ok(response(
-            &outcome,
-            self.fx_seal.is_breached(namespace, worker),
-        ))
+        Ok(SealControlResponse {
+            state: outcome.state,
+            cursor: outcome.cursor,
+            breached: self.fx_seal.is_breached(namespace, worker),
+        })
     }
 
     /// Applies the deadlines of one run when they pass: from `first` on, each lease end
@@ -495,16 +629,8 @@ impl Engine {
             let mut at = first;
             loop {
                 tokio::time::sleep_until(at).await;
-                let (close, left_live, next) = engine.fx_seal.tick(
-                    &bond.namespace,
-                    &bond.worker,
-                    &bond.seal_id,
-                    Instant::now(),
-                );
-                engine.close_connections(&close);
-                if left_live {
-                    engine.fx_seal_changed(&bond.namespace);
-                }
+                let (close, sync, next) = engine.fx_seal.tick(&bond, Instant::now());
+                engine.apply_sync(sync, &close);
                 at = match next {
                     Some(next) => next.max(at + Duration::from_millis(1)),
                     // Suspended may come back with a continuous page; Armed is watched
@@ -518,10 +644,33 @@ impl Engine {
         });
     }
 
+    /// Binds `worker` to the run of `bond` before its first frame: the run's namespace and
+    /// the operator fx hold from its first registration on. `false`: the run has ended.
+    pub(crate) fn fx_seal_bind(
+        &self,
+        worker: &mut crate::worker_connections::WorkerConnection,
+        bond: &Arc<SealBond>,
+    ) -> bool {
+        worker
+            .handshake_namespace
+            .get_or_insert_with(|| Arc::from(bond.namespace.as_str()));
+        worker.fx_seal = Some(bond.clone());
+        if self.worker_registry.install_sealed_fx(worker).is_err() {
+            return false;
+        }
+        match self.fx_seal.attach(bond, worker.id, Instant::now()) {
+            Some(sync) => {
+                self.apply_sync(sync, &[]);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// A worker connection closed (`cleanup_worker`).
     pub(crate) fn fx_seal_connection_closed(&self, connection: Uuid, bond: Option<&Arc<SealBond>>) {
-        for namespace in self.fx_seal.connection_closed(connection, bond) {
-            self.fx_seal_changed(&namespace);
+        for sync in self.fx_seal.connection_closed(connection, bond) {
+            self.sync_fx_seal(&sync.namespace, &sync.owners);
         }
     }
 
@@ -553,22 +702,21 @@ impl Engine {
                 worker: request.worker,
                 seal_id: request.seal_id,
                 fx,
+                config_name: request.config_name,
             }),
             token_hash: request.token_hash,
             generation: request.generation,
             package: request.package,
         };
         let bond = arming.bond.clone();
-        let armed = self.fx_seal.arm(arming, control, Instant::now());
-        let (outcome, deadline) = match armed {
-            Ok((outcome, deadline)) => (Ok(outcome), deadline),
-            Err(error) => (Err(error), None),
-        };
-        let live_changed = outcome.as_ref().is_ok_and(|outcome| outcome.live_changed);
-        if let Some(deadline) = deadline {
-            self.watch_seal(bond.clone(), deadline);
-        }
-        self.seal_answer(&bond.namespace, &bond.worker, (outcome, live_changed))
+        let (armed, sync) = self.fx_seal.arm(arming, control, Instant::now());
+        let outcome = armed.map(|(outcome, deadline)| {
+            if let Some(deadline) = deadline {
+                self.watch_seal(bond.clone(), deadline);
+            }
+            outcome
+        });
+        self.seal_answer(&bond.namespace, &bond.worker, (outcome, sync))
     }
 
     /// `engine::fx::seal::ready`.
@@ -581,12 +729,13 @@ impl Engine {
                 .with_binding(&request.namespace, &request.worker, now, |binding| {
                     binding.ready(&request, now)
                 });
-        if answer.1
-            && let (Ok(outcome), Some(bond)) = (
-                &answer.0,
-                self.fx_seal.bond_of(&request.namespace, &request.worker),
-            )
-            && outcome.state == SealState::Live
+        // Armed -> Live: the lease is watched from now on.
+        if answer.1.is_some()
+            && answer
+                .0
+                .as_ref()
+                .is_ok_and(|outcome| outcome.state == SealState::Live)
+            && let Some(bond) = self.fx_seal.bond_of(&request.namespace, &request.worker)
         {
             self.watch_seal(bond, now + binding::LEASE);
         }
