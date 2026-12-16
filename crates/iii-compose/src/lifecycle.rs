@@ -3319,6 +3319,94 @@ mod findings_package_hook_tests {
         archive.into_inner().unwrap().finish().unwrap()
     }
 
+    /// iii fx: a project without `fx.sealed` runs as before: its up, restart and down make no
+    /// `adapter::info` call and no seal call.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsealed_project_makes_no_adapter_info_or_seal_call() {
+        use crate::sandbox::tests::{answered, fake_engine_url, not_found};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("api")).unwrap();
+        let pid = dir.path().join("pid");
+        let _cleanup = crate::daemon::findings_lifecycle_tests::ProcessCleanup(vec![pid.clone()]);
+        let path = compose_path(
+            dir.path(),
+            &format!(
+                "startup_timeout: 5s\nstop_timeout: 500ms\ncontainers:\n  api:\n    worker: path://./api\n    scripts:\n      run: 'echo $$$$ > {pid}; exec sleep 60'\n",
+                pid = pid.display(),
+            ),
+        );
+        let pid_file = pid.clone();
+        let (url, mut called) = fake_engine_url(move |function, _| match function {
+            "engine::workers::list" => {
+                let alive = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<u32>().ok())
+                    .is_some_and(crate::process::is_running);
+                let workers: Vec<serde_json::Value> = alive
+                    .then(|| serde_json::json!({ "name": "api", "namespace": "shop" }))
+                    .into_iter()
+                    .collect();
+                answered(serde_json::json!({ "workers": workers }))
+            }
+            "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+            "configuration::get" => {
+                serde_json::json!({ "error": { "code": "NOT_FOUND", "message": "none" } })
+            }
+            "configuration::migration-capabilities" => {
+                answered(serde_json::json!({ "source_priority_archive_revision": 1 }))
+            }
+            "configuration::migrate" => answered(serde_json::json!({ "action": "missing" })),
+            _ => not_found(),
+        })
+        .await;
+        let engine = std::sync::Arc::new(crate::engine::EngineClient::connect(&url, "t", "shop"));
+        while !engine.is_connected() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let project = crate::project::Project::open(
+            &format!("unsealed-{}", uuid::Uuid::new_v4()),
+            "shop".into(),
+            ComposeFile::load(&path).unwrap(),
+            engine,
+            url,
+        )
+        .await
+        .unwrap();
+        let up = project.up(None, "up".into()).await;
+        assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
+        let restart = project.restart_one("api", "restart".into()).await;
+        assert_eq!(
+            restart.status,
+            crate::lifecycle::OpStatus::Ok,
+            "{restart:?}"
+        );
+        let down = project.down(None, "down".into()).await;
+        assert_eq!(down.status, crate::lifecycle::OpStatus::Ok, "{down:?}");
+        project.shutdown().await;
+
+        let mut functions = Vec::new();
+        while let Ok((function, _)) = called.try_recv() {
+            functions.push(function);
+        }
+        assert!(
+            functions
+                .iter()
+                .any(|function| function == "engine::workers::list"),
+            "{functions:?}"
+        );
+        for function in &functions {
+            assert!(
+                !function.contains("adapter::info")
+                    && !function.contains("fx::seal")
+                    && !function.contains("start-sealed")
+                    && !function.contains("seal-events"),
+                "{function}"
+            );
+        }
+    }
+
     /// Finding 3: a package's `scripts.run` gets `III_PACKAGE_DIR`; its `post_run`, fired by the stop,
     /// must get it too.
     #[cfg(unix)]

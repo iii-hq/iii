@@ -732,3 +732,59 @@ async fn the_final_page_waits_for_the_adapter_reap() {
     let pages = fake.payloads(SEAL_EVENTS);
     assert_eq!(pages.last().unwrap()["final"], json!(true), "{pages:?}");
 }
+
+/// What a refused or ended run reports, and the daemon logs, never holds the run token or the
+/// seal JSON.
+#[tokio::test]
+async fn refusals_never_hold_the_run_token_or_the_seal_json() {
+    let token = "ab".repeat(32);
+    let receipt = || {
+        Some(Ok(
+            json!({"run": {"vm_id": "vm-1", "instance": 1, "seal_id": "f".repeat(32)}, "boundary": "vm"}),
+        ))
+    };
+    let fakes = [
+        Fake::with(|name, _, _| {
+            (name == WORKER_START_SEALED).then(|| refused("S305", false).unwrap())
+        }),
+        Fake::with(|name, _, _| {
+            (name == WORKER_START_SEALED).then(|| refused("S0", true).unwrap())
+        }),
+        Fake::with(move |name, _, _| {
+            if name == WORKER_START_SEALED {
+                receipt()
+            } else {
+                None
+            }
+        }),
+        Fake::with(|name, _, _| {
+            (name == SEAL_READY).then(|| refused("FX_SEAL_INVALID", false).unwrap())
+        }),
+    ];
+    let mut reasons = Vec::new();
+    for fake in fakes {
+        let refusal = SealedRun::start(fake.clone(), sealed_start(), same_package)
+            .await
+            .err()
+            .unwrap();
+        reasons.push(refusal.reason);
+    }
+    let lost = Fake::with(|name, _, _| {
+        (name == WORKER_SEAL_EVENTS).then(|| refused("S504", false).unwrap())
+    });
+    let run = started(&lost).await;
+    until(|| matches!(run.poll(), Outcome::Exited(_))).await;
+    reasons.push(run.failure().unwrap().reason);
+    for reason in reasons {
+        assert!(!reason.contains(&token), "{reason}");
+        for json in [
+            "host_path",
+            "guest_path",
+            "\"network\"",
+            "\"mounts\"",
+            "/srv/app",
+        ] {
+            assert!(!reason.contains(json), "{reason}");
+        }
+    }
+}
