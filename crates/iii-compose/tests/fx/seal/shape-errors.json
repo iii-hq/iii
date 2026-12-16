@@ -1,0 +1,105 @@
+{
+  "about": "Items that are not iii.fx/1: each one with its index.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:A",
+            "place": "CANARY",
+            "grade": "seen"
+          },
+          {
+            "kind": "get",
+            "name": "w:B",
+            "place": {
+              "host": "b.example",
+              "port": 0
+            },
+            "grade": "seen"
+          },
+          {
+            "kind": "send",
+            "name": "w:C",
+            "grade": "seen"
+          },
+          {
+            "kind": "read",
+            "name": "w:D",
+            "place": {
+              "folder": "/srv/d",
+              "host": "d.example",
+              "port": 1
+            },
+            "grade": "seen"
+          },
+          {
+            "kind": "read",
+            "name": "w:E",
+            "by": "x::g"
+          },
+          {
+            "kind": "read",
+            "name": "w:F",
+            "grade": "seen"
+          },
+          {
+            "kind": "read",
+            "name": "w:G",
+            "place": {
+              "folder": "/srv/g",
+              "colour": "CANARY"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "interface_shape",
+        "function": "w::f",
+        "item": 0
+      },
+      {
+        "code": "interface_shape",
+        "function": "w::f",
+        "item": 1
+      },
+      {
+        "code": "interface_shape",
+        "function": "w::f",
+        "item": 2
+      },
+      {
+        "code": "place_conflict",
+        "function": "w::f",
+        "item": 3,
+        "effect": "w:D"
+      },
+      {
+        "code": "legacy_item",
+        "function": "w::f",
+        "item": 4
+      },
+      {
+        "code": "no_place",
+        "function": "w::f",
+        "item": 5,
+        "effect": "w:F"
+      },
+      {
+        "code": "interface_shape",
+        "function": "w::f",
+        "item": 6
+      }
+    ]
+  }
+}

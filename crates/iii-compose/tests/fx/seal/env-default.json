@@ -1,0 +1,42 @@
+{
+  "about": "An absent env key uses the type's default.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "post",
+            "name": "w:API_URL",
+            "place": {
+              "env": "API_URL",
+              "default": "https://api.default.example"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "api.default.example",
+          "port": 443
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:ef6796d273ccf7fca9a71248487dd47d86d24a304f8cc9db00cf16348c069f0e",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

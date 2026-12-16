@@ -1,0 +1,54 @@
+{
+  "about": "One path as a file and as a folder.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::a",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:X",
+            "place": {
+              "file": "/srv/x"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::b",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:X",
+            "place": {
+              "folder": "/srv/x"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "kind_conflict",
+        "function": "w::a",
+        "item": 0,
+        "effect": "w:X"
+      },
+      {
+        "code": "kind_conflict",
+        "function": "w::b",
+        "item": 0,
+        "effect": "w:X"
+      }
+    ]
+  }
+}

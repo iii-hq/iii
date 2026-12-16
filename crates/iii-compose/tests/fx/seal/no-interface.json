@@ -1,0 +1,58 @@
+{
+  "about": "No interface.json: the engine and each address in the container env.",
+  "interface_state": "absent",
+  "env": {
+    "API": "https://api.example",
+    "CACHE": "redis://cache.internal",
+    "DB": "postgres://u:CANARY-SECRET@db.internal:5432/x",
+    "III_URL": "ws://127.0.0.1:9",
+    "III_HOST_USER_ID": "CANARY:1",
+    "LANG": "C.UTF-8",
+    "PATH": "/usr/bin:/bin",
+    "TOKEN": "CANARY-not-an-address"
+  },
+  "library": [
+    {
+      "host_path": "/home/op/shop/worker-clients",
+      "guest_path": "/worker-clients",
+      "read_only": true
+    }
+  ],
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "api.example",
+          "port": 443
+        },
+        {
+          "host": "db.internal",
+          "port": 5432
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/home/op/shop/worker-clients",
+          "guest_path": "/worker-clients",
+          "kind": "directory",
+          "read_only": true
+        }
+      ],
+      "digest": "sha256:d97024b706d6e08b538dc60bcd335522807fbd0ecd796794c2538b8706a67a0d",
+      "source": "no_interface",
+      "notes": [
+        {
+          "note": "env_addresses",
+          "names": [
+            "API",
+            "DB"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "about": "Untrusted author: a path the operator set in the configuration is granted.",
+  "interface_file": "../state/interface.json",
+  "ceiling": "self-declared",
+  "config": {
+    "adapter": {
+      "config": {
+        "file_path": "data/state"
+      }
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/home/op/shop/data/state",
+          "guest_path": "/home/op/shop/data/state",
+          "kind": "directory",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:822fe99ed14e558b1f8a938a3aeba6cadf911080275a94937d92258e01928bd1",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

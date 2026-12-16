@@ -1,0 +1,112 @@
+{
+  "about": "Trusted author: the same file gets its fixed path and its default.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Fixed",
+            "place": {
+              "file": "/srv/fixed.txt"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::g",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Data",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "config": "data.dir",
+              "default": "data"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::h",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Notes",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "env": "NOTES_DIR"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::i",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "post",
+            "name": "w:Api",
+            "place": {
+              "host": "api.example",
+              "port": 443
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "NOTES_DIR": "/srv/notes"
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "api.example",
+          "port": 443
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/home/op/shop/data",
+          "guest_path": "/home/op/shop/data",
+          "kind": "directory",
+          "read_only": false
+        },
+        {
+          "host_path": "/srv/fixed.txt",
+          "guest_path": "/srv/fixed.txt",
+          "kind": "file",
+          "read_only": true
+        },
+        {
+          "host_path": "/srv/notes",
+          "guest_path": "/srv/notes",
+          "kind": "directory",
+          "read_only": true
+        }
+      ],
+      "digest": "sha256:7433fcee115eccafa43a0d8976cbbcbd0e1ef4b13bbef83c132341256f664ddd",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

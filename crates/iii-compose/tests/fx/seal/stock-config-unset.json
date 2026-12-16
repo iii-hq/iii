@@ -1,0 +1,17 @@
+{
+  "about": "A config key that is not set and has no default.",
+  "interface_file": "../stock/interface.json",
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "key_unset",
+        "function": "stock::refill",
+        "item": 0,
+        "effect": "stock:supplier.url",
+        "key": {
+          "config": "supplier.url"
+        }
+      }
+    ]
+  }
+}

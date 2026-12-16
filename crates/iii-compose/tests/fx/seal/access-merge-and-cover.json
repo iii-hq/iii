@@ -1,0 +1,124 @@
+{
+  "about": "Read and write of one folder merge to writable; files inside it are covered; delete is writable.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::r",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Data",
+            "place": {
+              "folder": "/srv/data"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::w",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Data",
+            "place": {
+              "folder": "/srv/data"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:A",
+            "place": {
+              "file": "/srv/data/a.txt"
+            },
+            "grade": "seen"
+          },
+          {
+            "kind": "write",
+            "name": "w:B",
+            "place": {
+              "file": "/srv/data/b.txt"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::x",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "delete",
+            "name": "w:Old",
+            "place": {
+              "file": "/srv/old.txt"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::y",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Ro",
+            "place": {
+              "file": "/srv/ro.txt"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/srv/data",
+          "guest_path": "/srv/data",
+          "kind": "directory",
+          "read_only": false
+        },
+        {
+          "host_path": "/srv/old.txt",
+          "guest_path": "/srv/old.txt",
+          "kind": "file",
+          "read_only": false
+        },
+        {
+          "host_path": "/srv/ro.txt",
+          "guest_path": "/srv/ro.txt",
+          "kind": "file",
+          "read_only": true
+        }
+      ],
+      "digest": "sha256:f944949ddb8b2e21d4c61325661c06a60eb28190b0c1c9ee2cea7f2e11e0c124",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "about": "A ~/ path with no HOME in the container env is refused.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Notes",
+            "place": {
+              "folder": "~/CANARY"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "path_relative_home",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Notes"
+      }
+    ]
+  }
+}
