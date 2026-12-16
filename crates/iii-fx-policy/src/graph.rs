@@ -109,7 +109,7 @@ pub enum Fact {
 }
 
 /// A `from` item: inherited evidence. It can only add restrictions at entry,
-/// at the grade the file declares for `from`.
+/// at the grade the file declares for `from` (`enforced` only while `from` is).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CopyItem {
     pub from: FunctionId,
@@ -207,8 +207,18 @@ pub struct FunctionView {
     pub restrictions: BTreeSet<Restriction>,
     /// The entry with every copy added. It can only deny: see `evaluate_entry`.
     guard: CallSummary,
+    /// The function that sets the grade of each summary.
+    lowest: Lowest,
     /// `sha256:` of the canonical encoding of this view.
     pub version: String,
+}
+
+/// The function that sets the grade of `hop`, `entry` and `guard` (`GradeEvidence`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Lowest {
+    hop: Option<FunctionId>,
+    entry: Option<FunctionId>,
+    guard: Option<FunctionId>,
 }
 
 /// Selects the called function's base evidence for summary composition.
@@ -252,6 +262,33 @@ impl FunctionView {
             Cow::Owned(effective.joined(references.iter().map(|view| &view.entry))),
             Cow::Owned(guard.joined(references.iter().map(|view| &view.guard))),
         )
+    }
+
+    /// The function that sets the grade of one summary of `summaries_with_refs`:
+    /// the effective one, or the guard when `guard`. On a tie, this view's own.
+    pub fn lowest_from<'a>(
+        &'a self,
+        mode: SummaryMode,
+        guard: bool,
+        references: &[&'a FunctionView],
+    ) -> Option<&'a FunctionId> {
+        let (summary, lowest) = match (mode, guard) {
+            (SummaryMode::Hop, _) => (&self.hop, &self.lowest.hop),
+            (SummaryMode::Entry, false) => (&self.entry, &self.lowest.entry),
+            (SummaryMode::Entry, true) => (&self.guard, &self.lowest.guard),
+        };
+        let mut best = (summary.grade(), lowest.as_ref());
+        for view in references {
+            let (summary, lowest) = if guard {
+                (&view.guard, &view.lowest.guard)
+            } else {
+                (&view.entry, &view.lowest.entry)
+            };
+            if summary.grade() < best.0 {
+                best = (summary.grade(), lowest.as_ref());
+            }
+        }
+        best.1
     }
 
     /// Decides the entry of this function. The first answer is the real entry

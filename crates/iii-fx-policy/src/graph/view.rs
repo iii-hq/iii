@@ -17,7 +17,7 @@ use crate::{CallBuilder, CallSummary, EarnedGrade, FunctionId, Level};
 use sha2::{Digest, Sha256};
 
 use super::state::{NamespaceGraph, Node};
-use super::{Access, CopyItem, Fact, FunctionView, OwnItems, Restriction};
+use super::{Access, CopyItem, Fact, FunctionView, Lowest, OwnItems, Restriction};
 
 /// The members reached from one start, the ids reached that the namespace does
 /// not hold, and the hosted ids reached.
@@ -72,7 +72,7 @@ impl NamespaceGraph {
                 hop = hop.unknown(target.clone());
             }
         }
-        let (hop, _) = hop.build();
+        let (hop, hop_lowest) = hop.build();
 
         let walk = self.closure(id);
         let mut provenance: BTreeMap<_, BTreeSet<FunctionId>> = BTreeMap::new();
@@ -96,8 +96,8 @@ impl NamespaceGraph {
             }
         }
 
-        let (entry, _) = self.fill(CallBuilder::new(id.clone()), &walk, None).build();
-        let (guard, _) = self
+        let (entry, entry_lowest) = self.fill(CallBuilder::new(id.clone()), &walk, None).build();
+        let (guard, guard_lowest) = self
             .fill(CallBuilder::new(id.clone()), &walk, Some(&restrictions))
             .build();
 
@@ -119,6 +119,11 @@ impl NamespaceGraph {
             retained,
             restrictions,
             guard,
+            lowest: Lowest {
+                hop: hop_lowest.lowest_from,
+                entry: entry_lowest.lowest_from,
+                guard: guard_lowest.lowest_from,
+            },
             version: String::new(),
         };
         view.version = version_of(&canonical(&view));
@@ -183,10 +188,11 @@ impl NamespaceGraph {
         builder
     }
 
-    /// One copy as a restriction: its declared grade of `from`, its fact, and a
-    /// placeholder unknown when `from` cannot be proven in this namespace. A file
-    /// grade cannot say `enforced`: a `confirmed` copy counts as `enforced` while
-    /// its `from` is `enforced` now, and never above the live `from`.
+    /// One copy as a restriction: its fact, and a placeholder unknown when `from`
+    /// cannot be proven in this namespace. A copy counts at the grade its file
+    /// declares for `from`; the live grade of `from` counts where `from` runs, on
+    /// the chain. A file grade cannot say `enforced`: a `confirmed` copy counts as
+    /// `enforced` only while its `from` is `enforced` now, never past the live `from`.
     fn restrict(&self, builder: CallBuilder, restriction: &Restriction) -> CallBuilder {
         let copy: &CopyItem = &restriction.copy;
         let from_enforced = self

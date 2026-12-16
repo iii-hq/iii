@@ -30,7 +30,7 @@ use crate::{
     fx::{
         FunctionEffects, WorkerFx,
         context::FxPath,
-        enforced::{breached_now, ceiling_now, sealed_now},
+        enforced::{ceiling_now, sealed_now},
         function_policy::FunctionPolicy,
         graph::{GraphError, Namespace, NamespaceGraph, project_registration},
         refusal::{denial_error, explain_breach},
@@ -268,15 +268,23 @@ impl FxGraphs {
         changed | state.lower_retired(&seals)
     }
 
-    /// Whether the worker that registered `id` in `snapshot` has a recorded breach.
-    fn breached(&self, snapshot: &Snapshot, id: &FunctionId) -> bool {
+    /// Whether the worker that registered `id` in `snapshot` has a recorded breach. The
+    /// connection of a retained node has left: its worker is the one kept when it left.
+    fn breached(&self, namespace: &str, snapshot: &Snapshot, id: &FunctionId) -> bool {
         let Some((seals, workers)) = self.seal_link() else {
             return false;
         };
-        snapshot
-            .function(id)
-            .and_then(|view| Uuid::parse_str(&view.owner).ok())
-            .is_some_and(|owner| breached_now(&seals, &workers, &owner))
+        let Some(view) = snapshot.function(id) else {
+            return false;
+        };
+        Uuid::parse_str(&view.owner)
+            .ok()
+            .and_then(|owner| workers.fx_worker_of(&owner))
+            .or_else(|| {
+                let state = self.namespaces.get(namespace)?;
+                state.retired.get(&view.owner).cloned()
+            })
+            .is_some_and(|(namespace, worker)| seals.is_breached(&namespace, &worker))
     }
 
     pub(super) fn enable_policy(&self) {
@@ -739,7 +747,7 @@ impl FxGraphs {
             SummaryMode::Hop
         };
         let (effective, guard) = view.summaries_with_refs(mode, &references);
-        let deny = |denial: Box<iii_fx_policy::Denial>| {
+        let deny = |denial: Box<iii_fx_policy::Denial>, guarded: bool| {
             let mut error = denial_error(
                 &denial,
                 effective.effective_grade(),
@@ -759,11 +767,14 @@ impl FxGraphs {
                 }
                 return error;
             }
-            explain_breach(error, &denial, |id| self.breached(&snapshot, id))
+            let lowest = view.lowest_from(mode, guarded, &references);
+            explain_breach(error, &denial, lowest, |id| {
+                self.breached(namespace, &snapshot, id)
+            })
         };
-        iii_fx_policy::evaluate(path.as_ref(), &effective).map_err(deny)?;
+        iii_fx_policy::evaluate(path.as_ref(), &effective).map_err(|d| deny(d, false))?;
         if !std::ptr::eq(effective.as_ref(), guard.as_ref()) {
-            iii_fx_policy::evaluate(path.as_ref(), &guard).map_err(deny)?;
+            iii_fx_policy::evaluate(path.as_ref(), &guard).map_err(|d| deny(d, true))?;
         }
         transport.check(function_id, true)?;
         Ok(Some(entered))
@@ -876,6 +887,30 @@ impl Engine {
                     .public_bound(namespace, function_id, handler, *lease)?;
                 Some((lease.0, bound))
             })
+    }
+
+    /// The grade that the graph counts now for the worker function `function_id` with
+    /// `handler`: its run grade, so a null list or an item the check cannot read is
+    /// `unknown` here as for every tier. `None` without a live node of it.
+    pub(crate) fn fx_run_grade(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+    ) -> Option<EarnedGrade> {
+        let Some(RouteEvidence::Worker {
+            owner, snapshot, ..
+        }) = self
+            .fx_graphs
+            .selected_evidence(namespace, function_id, handler, true)
+        else {
+            return None;
+        };
+        let id = FunctionId::new(function_id).ok()?;
+        snapshot
+            .function(&id)
+            .filter(|view| view.live && view.owner == owner.to_string())
+            .map(|view| view.run_grade())
     }
 
     /// The body of [`Engine::sync_fx_seal`]: the live seal and the effective ceiling of

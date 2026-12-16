@@ -224,6 +224,99 @@ fn a_copy_from_a_missing_or_unsealed_function_stays_confirmed() {
 }
 
 #[test]
+fn a_copy_counts_at_its_file_grade_and_a_called_from_at_its_live_grade() {
+    let declared_writer: ScopeLimit = serde_json::from_value(serde_json::json!({
+        "origin": {"worker": "support"},
+        "tiers": [{"name": "writer", "effects": {"write": ["b"]}, "grade": "declared"}]
+    }))
+    .unwrap();
+    let path = [declared_writer];
+    let mut graph = graph_of("shop");
+    graph
+        .register(effect(
+            reg("b::run", "b", G::Confirmed),
+            Access::Write,
+            "b:B",
+        ))
+        .unwrap();
+    // `a` keeps only the copy; `c` also calls `b`, so `b` runs on its chain.
+    graph
+        .register(copy_from(reg("a::run", "a", G::Confirmed), "b::run", "b:B"))
+        .unwrap();
+    graph
+        .register(copy_from(
+            calls(reg("c::run", "c", G::Confirmed), &["b::run"]),
+            "b::run",
+            "b:B",
+        ))
+        .unwrap();
+    for (ceiling, found) in [(G::SelfDeclared, G::SelfDeclared), (G::Unknown, G::Unknown)] {
+        assert!(graph.set_owner_ceiling("b", ceiling));
+        assert!(view(&graph, "a::run").evaluate_entry(&path).is_ok());
+        let denial = view(&graph, "c::run")
+            .evaluate_entry(&path)
+            .expect_err("a capped or breached b lowers the chain that runs it");
+        assert!(
+            matches!(denial.reason, crate::Reason::Grade { found: f, .. } if f == found),
+            "{denial:?}"
+        );
+        assert_matches_rebuild(&graph);
+    }
+}
+
+#[test]
+fn the_view_names_the_function_that_sets_each_grade() {
+    let mut graph = graph_of("shop");
+    graph
+        .register(reg("orders::create", "orders", G::Confirmed))
+        .unwrap();
+    graph
+        .register(copy_from(
+            calls(
+                reg("front::order", "front", G::Confirmed),
+                &["orders::create"],
+            ),
+            "audit::log",
+            "audit:Log",
+        ))
+        .unwrap();
+    graph
+        .register(reg("audit::log", "audit", G::Confirmed))
+        .unwrap();
+    graph
+        .register(reg("refs::low", "refs", G::Declared))
+        .unwrap();
+    assert!(graph.set_owner_ceiling("orders", G::Unknown));
+    let front = view(&graph, "front::order");
+    let low = view(&graph, "refs::low");
+    let lowest = |mode, guard, refs: &[&FunctionView]| {
+        front
+            .lowest_from(mode, guard, refs)
+            .map(|id| id.as_str().to_owned())
+    };
+    use SummaryMode::{Entry, Hop};
+    assert_eq!(lowest(Hop, false, &[]).as_deref(), Some("front::order"));
+    // The breached callee sets the entry and the guard, not the caller.
+    assert_eq!(lowest(Entry, false, &[]).as_deref(), Some("orders::create"));
+    assert_eq!(lowest(Entry, true, &[]).as_deref(), Some("orders::create"));
+    // A lower reference sets a joined summary; an equal one does not.
+    assert_eq!(lowest(Hop, false, &[&low]).as_deref(), Some("refs::low"));
+    assert_eq!(
+        lowest(Entry, false, &[&low]).as_deref(),
+        Some("orders::create")
+    );
+    // On a tie the first linked function is kept.
+    assert!(graph.set_owner_ceiling("orders", G::Confirmed));
+    let front = view(&graph, "front::order");
+    assert_eq!(
+        front
+            .lowest_from(Entry, true, &[])
+            .map(|id| id.as_str().to_owned()),
+        Some("front::order".to_owned())
+    );
+}
+
+#[test]
 fn a_registration_carries_its_seal_mark_and_a_change_is_reported() {
     let mut graph = graph_of("shop");
     let unsealed = reg("orders::create", "orders", G::Confirmed);

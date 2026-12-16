@@ -982,6 +982,13 @@ impl EngineFunctionsWorker {
         };
         let effects = function.effects.as_deref().cloned();
         let grade = effects.as_ref().map(|effects| {
+            // The graph's grade when it holds the function: the one every tier counts.
+            if let Some(grade) = self
+                .engine
+                .fx_run_grade(namespace, function_id, &function.handler)
+            {
+                return grade.into();
+            }
             let host = owner.copied().or_else(|| {
                 self.engine
                     .function_owners
@@ -1921,6 +1928,11 @@ impl EngineFunctionsWorker {
         let fixed_now = uuid::Uuid::parse_str(&worker_id)
             .ok()
             .and_then(|uuid| self.engine.already_fixed_namespace(&uuid));
+        // The worker name can be new, and a breach is recorded by name: read the
+        // ceiling again for the functions this connection registered before it.
+        if let (Some(uuid), Some(fixed)) = (uuid, fixed_now.as_deref()) {
+            self.engine.sync_fx_seal(fixed, &[uuid]);
+        }
         if features_fixed
             && (namespace_was_fixed || fixed_now.is_some())
             && let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)

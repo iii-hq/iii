@@ -466,3 +466,265 @@ async fn the_same_tier_and_call_get_the_same_decision_on_vm_and_jail() {
     assert_eq!(vm, jail);
     assert_names_no_boundary(&vm.3);
 }
+
+/// The refusal of `front::order`, which calls `orders::create`, for a caller whose
+/// tier requires `declared`.
+async fn front_order_refusal(engine: &Arc<Engine>) -> Value {
+    let (agent, mut replies) = caller_requiring(engine, "declared", Uuid::new_v4()).await;
+    preview(
+        engine,
+        &agent,
+        "declared::run",
+        "front::order",
+        &mut replies,
+    )
+    .await
+}
+
+async fn register_front(engine: &Engine) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
+    let (front, rx) = connect(engine, NS).await;
+    register(
+        engine,
+        &front,
+        "front::order",
+        effects(json!([{"kind":"call", "function":"orders::create"}])),
+    )
+    .await;
+    (front, rx)
+}
+
+const CREATE_BREACHED: &str =
+    "orders::create counts as unknown because its worker has a recorded breach.";
+
+#[tokio::test]
+async fn a_breached_callee_explains_the_refusal_of_its_caller() {
+    let engine = sealing_engine().await;
+    let _front = register_front(&engine).await;
+    let (orders, _orders_rx) = connect_named(&engine, "orders").await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    testing::breach(&engine, NS, "orders", true);
+
+    let refused = front_order_refusal(&engine).await;
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert_eq!(refused["error"]["details"]["grade_found"], "unknown");
+    assert!(message.ends_with(CREATE_BREACHED), "{refused}");
+    assert_names_no_boundary(&refused);
+}
+
+#[tokio::test]
+async fn a_retained_breached_callee_explains_the_refusal_of_its_caller() {
+    let engine = sealing_engine().await;
+    let _front = register_front(&engine).await;
+    let mut seal = arm(&engine, "orders", "confirmed");
+    let (orders, _orders_rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    engine.cleanup_worker(&orders).await;
+    assert!(!view(&engine, NS, "orders::create").unwrap().live);
+    // The final page after the revoke records a breach of the worker that left.
+    let page = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, true);
+    assert!(page.unwrap().breached);
+
+    let refused = front_order_refusal(&engine).await;
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with(CREATE_BREACHED), "{refused}");
+    assert_names_no_boundary(&refused);
+}
+
+/// `engine::workers::register` of `worker` as `name` in `NS`, awaited.
+async fn register_worker_as(engine: &Arc<Engine>, worker: &WorkerConnection, name: &str) {
+    let module = EngineFunctionsWorker::new(engine.clone());
+    let input = serde_json::from_value(json!({
+        "_caller_worker_id": worker.id.to_string(), "name": name, "namespace": NS,
+    }))
+    .unwrap();
+    match module.register_worker(input).await {
+        FunctionResult::Success(result) => assert!(result.success, "{name} is refused"),
+        _ => panic!("{name} is refused"),
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_takes_a_breached_worker_name_lowers_what_it_registered() {
+    let engine = sealing_engine().await;
+    testing::breach(&engine, NS, "orders", true);
+    testing::breach(&engine, NS, "billing", true);
+
+    // Functions registered before the connection names its worker.
+    let (plain, _plain_rx) = connect(&engine, NS).await;
+    register(&engine, &plain, "orders::list", writes_orders()).await;
+    assert_eq!(grade(&engine, "orders::list"), EarnedGrade::Confirmed);
+    register_worker_as(&engine, &plain, "orders").await;
+    assert_eq!(grade(&engine, "orders::list"), EarnedGrade::Unknown);
+    assert_eq!(info_grade(&engine, "orders::list").await, "unknown");
+
+    // A connection that registers again under a breached name.
+    let (renamed, _renamed_rx) = connect(&engine, NS).await;
+    register_worker_as(&engine, &renamed, "notes").await;
+    register(&engine, &renamed, "notes::save", writes_orders()).await;
+    assert_eq!(grade(&engine, "notes::save"), EarnedGrade::Confirmed);
+    register_worker_as(&engine, &renamed, "billing").await;
+    assert_eq!(grade(&engine, "notes::save"), EarnedGrade::Unknown);
+}
+
+#[tokio::test]
+async fn info_shows_the_grade_that_the_graph_counts() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    // No list, and an item the check cannot read: the graph counts both as unknown.
+    let no_list = Some(json!({"list": null, "grade": "confirmed"}));
+    register(&engine, &orders, "orders::none", no_list).await;
+    let unreadable = effects(json!([{"kind":"write","name":"orders"}]));
+    register(&engine, &orders, "orders::odd", unreadable).await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+    for name in ["orders::none", "orders::odd"] {
+        assert_eq!(grade(&engine, name), EarnedGrade::Unknown, "{name}");
+        assert_eq!(info_grade(&engine, name).await, "unknown", "{name}");
+    }
+    assert_eq!(info_grade(&engine, "orders::create").await, "enforced");
+}
+
+#[tokio::test]
+async fn an_enforced_tier_routes_to_a_sealed_guest_and_is_refused_after_revoke() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, mut delivered) = testing::connect(&engine, &seal).await;
+    enable_fx_delivery(&orders);
+    register_fx(
+        &engine,
+        &orders,
+        &mut delivered,
+        "orders::create",
+        writes_orders(),
+    )
+    .await;
+    testing::ready(&engine, &seal, SealBoundary::Jail);
+    let (agent, mut replies) = caller_requiring(&engine, "enforced", Uuid::new_v4()).await;
+    let routed = || call("orders::create", Some(NS), Some(("enforced::run", &agent)));
+
+    engine.router_msg(&agent, &routed()).await.unwrap();
+    assert!(matches!(
+        next_protocol_frame(&mut delivered).await,
+        Message::InvokeFunction { function_id, .. } if function_id == "orders::create"
+    ));
+
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    engine.router_msg(&agent, &routed()).await.unwrap();
+    let Message::InvocationResult {
+        error: Some(error),
+        function_id,
+        ..
+    } = next_protocol_frame(&mut replies).await
+    else {
+        panic!("expected a refusal after the revoke");
+    };
+    assert_eq!(function_id, "orders::create");
+    assert_eq!(error.code, "FX_DENIED");
+    let error = serde_json::to_value(&error).unwrap();
+    assert_eq!(error["details"]["grade_found"], "confirmed");
+    assert_names_no_boundary(&error);
+    while let Ok(frame) = delivered.try_recv() {
+        assert!(
+            !matches!(frame.into_message(), Some(Message::InvokeFunction { .. })),
+            "nothing is delivered after the revoke"
+        );
+    }
+}
+
+#[tokio::test]
+async fn observers_under_an_enforced_tier_follow_the_seal() {
+    use crate::observer::events::test_support::{CAPTURE_ONLY, request, worker_with};
+    use crate::observer::events::{ON_WORKERS_CHANGED, register_engine_event_sources};
+    use crate::protocol::ObserverState;
+    const OBSERVER: &str = "sealed-target";
+
+    let engine = sealing_engine().await;
+    register_engine_event_sources(&engine);
+    let (creator, mut replies) = worker_with(&engine, CAPTURE_ONLY);
+    let fx = WorkerFx::parse(&json!({"tiers":[{"name":"strict","grade":"enforced",
+        "effects":{"read":"all","write":"all","delete":"all","io":true,"connects":"all"}}]}))
+    .unwrap();
+    let scope = fx.scope(Some("viewer"), &creator.id.to_string()).unwrap();
+    engine.set_worker_fx(&creator.id, fx, scope);
+    let mut observe = request(OBSERVER, ON_WORKERS_CHANGED, "orders::create", None);
+    observe.target.namespace = Some(NS.to_owned());
+    engine.observers.observe(&engine, &creator, observe).await;
+    assert!(matches!(
+        next_protocol_frame(&mut replies).await,
+        Message::ObserveResult {
+            state: ObserverState::Pending,
+            error: None,
+            ..
+        }
+    ));
+    let state = || engine.observers.get(OBSERVER).unwrap().state();
+
+    // Armed: the target is confirmed, below the tier.
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, mut delivered) = testing::connect(&engine, &seal).await;
+    enable_fx_delivery(&orders);
+    register_fx(
+        &engine,
+        &orders,
+        &mut delivered,
+        "orders::create",
+        writes_orders(),
+    )
+    .await;
+    assert_eq!(state(), ObserverState::Pending);
+    assert!(matches!(
+        next_protocol_frame(&mut replies).await,
+        Message::ObserverStateChanged { state: ObserverState::Pending, reason: Some(reason), .. }
+            if reason.code == "FX_DENIED"
+    ));
+
+    // A live seal raises the target at once, and the observer starts.
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+    assert_eq!(state(), ObserverState::Active);
+
+    // A lost seal lowers it at once: the next fire is refused, and nothing is delivered.
+    testing::revoke(&engine, &seal, SealRevokeReason::Lost);
+    engine
+        .observers
+        .emit(DEFAULT_NAMESPACE, ON_WORKERS_CHANGED, || {
+            Some(json!({"event":"worker_connected", "worker_id":"test"}))
+        });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine
+            .observers
+            .get(OBSERVER)
+            .unwrap()
+            .failure_snapshot()
+            .get("FX_DENIED")
+            != Some(&1)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the fire after the lost seal is refused");
+    assert!(delivered.try_recv().is_err(), "nothing is delivered");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registration_racing_ready_ends_enforced() {
+    for round in 0..24 {
+        let engine = sealing_engine().await;
+        let seal = arm(&engine, "orders", "confirmed");
+        let (orders, _rx) = testing::connect(&engine, &seal).await;
+        let ready = {
+            let (engine, seal) = (engine.clone(), seal.clone());
+            tokio::task::spawn_blocking(move || testing::ready(&engine, &seal, SealBoundary::Vm))
+        };
+        register(&engine, &orders, "orders::create", writes_orders()).await;
+        assert_eq!(ready.await.unwrap().state, SealState::Live);
+        assert_eq!(
+            grade(&engine, "orders::create"),
+            EarnedGrade::Enforced,
+            "round {round}"
+        );
+    }
+}
