@@ -458,3 +458,33 @@ async fn a_read_after_the_lease_never_hides_the_transition_from_the_watcher() {
         vec![connection]
     );
 }
+
+#[tokio::test]
+async fn the_connection_that_relays_a_page_is_the_control_from_then_on() {
+    let engine = engine();
+    let mut seal = testing::arm(&engine, "orders", "orders", None);
+    let (worker, _rx) = testing::connect(&engine, &seal).await;
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+    testing::suspend(&engine, &seal);
+    assert!(engine.live_seal(&worker.id).is_none());
+
+    // Compose reconnected between two calls: its next page comes on a new connection.
+    let reconnected = Uuid::new_v4();
+    let answer = engine
+        .fx_seal_events(json!({
+            "control_token": testing::secret().as_str(),
+            "namespace": seal.namespace,
+            "worker": seal.worker,
+            "after": seal.cursor,
+            "page": {"run": seal.run, "events": [], "next": seal.cursor, "dropped": 0},
+            "_caller_worker_id": reconnected.to_string(),
+        }))
+        .unwrap();
+    assert_eq!(answer.state, SealState::Live);
+    assert!(engine.live_seal(&worker.id).is_some());
+
+    // That connection closes: the evidence waits for control again at once, not at the lease.
+    engine.fx_seal_connection_closed(reconnected, None);
+    assert_eq!(state(&engine, &seal), Some(SealState::Suspended));
+    assert!(engine.live_seal(&worker.id).is_none());
+}

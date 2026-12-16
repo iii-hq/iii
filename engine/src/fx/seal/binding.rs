@@ -232,10 +232,12 @@ impl Binding {
     }
 
     /// One relayed page. Refusals are a breach of the worker and keep the run live; lost
-    /// events are a breach too, and the evidence is incomplete: the run is invalid.
+    /// events are a breach too, and the evidence is incomplete: the run is invalid. The
+    /// connection that sends a page that holds is the control connection from then on.
     pub fn events(
         &mut self,
         request: &SealEventsRequest,
+        control: Option<Uuid>,
         now: Instant,
     ) -> Result<Outcome, ErrorBody> {
         if request.last {
@@ -275,6 +277,9 @@ impl Binding {
         } else {
             self.state = SealState::Live;
             self.lease_until = now + LEASE;
+            if control.is_some() {
+                self.control = control;
+            }
         }
         Ok(Outcome {
             cursor: Some(self.cursor),

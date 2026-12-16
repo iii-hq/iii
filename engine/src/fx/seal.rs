@@ -729,12 +729,12 @@ impl Engine {
     /// `engine::fx::seal::events`.
     pub(crate) fn fx_seal_events(&self, input: Value) -> Result<SealControlResponse, ErrorBody> {
         self.fx_seal.authorize(&input)?;
-        let (request, _): (SealEventsRequest, _) = parse(input)?;
+        let (request, control): (SealEventsRequest, _) = parse(input)?;
         let now = Instant::now();
         let answer =
             self.fx_seal
                 .with_binding(&request.namespace, &request.worker, now, |binding| {
-                    binding.events(&request, now)
+                    binding.events(&request, control, now)
                 });
         let outcome = self.settle(answer)?;
         if let Some(page) = &outcome.breach {

@@ -50,7 +50,7 @@ pub(crate) struct TestSeal {
     pub cursor: u64,
 }
 
-fn secret() -> ControlSecret {
+pub(crate) fn secret() -> ControlSecret {
     ControlSecret::from_bytes(SECRET)
 }
 
