@@ -17,7 +17,8 @@
     "token_hash": "42dc88e59d9b934957bc065c96b8005d456534596143248e1bd4e881ecc57f2c",
     "fx": {
       "ceiling": "self-declared"
-    }
+    },
+    "config_name": "orders-orders"
   },
   "ready": {
     "control_token": "5d0ca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
@@ -71,6 +72,30 @@
       "next": 2,
       "dropped": 1
     }
+  },
+  "events_final": {
+    "control_token": "5d0ca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "namespace": "orders",
+    "worker": "orders",
+    "after": 2,
+    "page": {
+      "run": {
+        "vm_id": "orders-sandbox",
+        "instance": 3,
+        "seal_id": "00000000000040008000000000000001"
+      },
+      "events": [
+        {
+          "sequence": 3,
+          "at_ms": 1700000000500,
+          "host": "203.0.113.9",
+          "port": 443
+        }
+      ],
+      "next": 3,
+      "dropped": 0
+    },
+    "final": true
   },
   "revoke": {
     "control_token": "5d0ca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",

@@ -93,7 +93,7 @@ pub(crate) fn sealed_session(
 }
 
 /// The config of the sealed listener at `address`.
-fn sealed_config(address: SocketAddr) -> WorkerManagerConfig {
+pub(crate) fn sealed_config(address: SocketAddr) -> WorkerManagerConfig {
     WorkerManagerConfig {
         host: address.ip().to_string(),
         port: address.port(),
@@ -122,7 +122,7 @@ pub async fn spawn_sealed_listener(
     );
     let listener = TcpListener::bind(address)
         .await
-        .map_err(|err| crate::workers::traits::bind_address_error(&address.to_string(), err))?;
+        .map_err(|err| crate::workers::traits::bind_address_error(address.to_string(), err))?;
     let local = listener.local_addr()?;
     let config = Arc::new(sealed_config(local));
     let handshake_timeout = Duration::from_millis(config.handshake_timeout_ms);

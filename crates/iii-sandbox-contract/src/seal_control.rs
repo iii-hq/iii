@@ -221,6 +221,10 @@ pub struct SealArmRequest {
     /// connection of the run; its tiers replace the guest's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<Value>,
+    /// The guest's `III_CONFIG_NAME`. The bound connection may read this one configuration
+    /// entry with `configuration::get`, and no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_name: Option<String>,
 }
 
 /// [`SEAL_READY`].
@@ -247,6 +251,11 @@ pub struct SealEventsRequest {
     pub after: u64,
     /// The adapter's answer, unchanged.
     pub page: WorkerSealEventsResponse,
+    /// The one page read after the run was revoked, for the refusals flushed during the stop.
+    /// It records breaches only: it never makes a run live. Accepted once, after a `revoke`,
+    /// at the cursor.
+    #[serde(default, rename = "final", skip_serializing_if = "std::ops::Not::not")]
+    pub last: bool,
 }
 
 /// [`SEAL_REVOKE`].
