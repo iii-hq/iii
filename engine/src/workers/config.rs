@@ -742,6 +742,11 @@ impl EngineBuilder {
         // Before any worker listener accepts. A sealed listener that cannot start leaves
         // sealing unavailable: every seal control call answers FX_SEAL_UNAVAILABLE.
         if let Err(err) = self.start_sealed_listener(global_shutdown_rx.clone()).await {
+            // Another process took the port: Compose starts this engine again on another one.
+            if err.is::<crate::fx::seal::listener::SealedListenerInUse>() {
+                let _ = destroy_running_workers(engine.clone(), &running).await;
+                return Err(err);
+            }
             tracing::error!(error = %err, "The sealed worker listener did not start: this engine seals no worker");
         }
 

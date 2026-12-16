@@ -109,9 +109,42 @@ pub(crate) fn sealed_config(address: SocketAddr) -> WorkerManagerConfig {
     }
 }
 
+/// Another process holds the sealed listener address: a start failure Compose retries on
+/// another port.
+#[derive(Debug)]
+pub struct SealedListenerInUse(pub SocketAddr);
+
+impl std::fmt::Display for SealedListenerInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the sealed listener address {} is already in use",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SealedListenerInUse {}
+
 /// Binds the sealed listener at `address` (loopback) and serves it until `shutdown_rx`
-/// says so. Returns the address it accepts on.
+/// says so. Returns the address it accepts on. Tells Compose on stderr when the step ends,
+/// except on [`SealedListenerInUse`], which ends the engine.
 pub async fn spawn_sealed_listener(
+    engine: Arc<Engine>,
+    address: SocketAddr,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<SocketAddr> {
+    let bound = bind_sealed_listener(engine, address, shutdown_rx).await;
+    let line = iii_compose::fx::seal::ENGINE_SEALED_LISTENER_LINE;
+    match &bound {
+        Ok(_) => eprintln!("{line} accepting"),
+        Err(err) if err.is::<SealedListenerInUse>() => {}
+        Err(_) => eprintln!("{line} unavailable"),
+    }
+    bound
+}
+
+async fn bind_sealed_listener(
     engine: Arc<Engine>,
     address: SocketAddr,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -120,9 +153,18 @@ pub async fn spawn_sealed_listener(
         address.ip().is_loopback(),
         "the sealed listener must be a loopback address"
     );
-    let listener = TcpListener::bind(address)
-        .await
-        .map_err(|err| crate::workers::traits::bind_address_error(address.to_string(), err))?;
+    let listener = match TcpListener::bind(address).await {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            return Err(SealedListenerInUse(address).into());
+        }
+        Err(err) => {
+            return Err(crate::workers::traits::bind_address_error(
+                address.to_string(),
+                err,
+            ));
+        }
+    };
     let local = listener.local_addr()?;
     let config = Arc::new(sealed_config(local));
     let handshake_timeout = Duration::from_millis(config.handshake_timeout_ms);
@@ -151,6 +193,21 @@ mod tests {
     use axum::http::HeaderValue;
 
     use super::*;
+
+    /// A port another process holds is a typed failure, so Compose can try another port.
+    #[tokio::test]
+    async fn a_taken_sealed_port_is_a_typed_failure() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = held.local_addr().unwrap();
+        crate::workers::observability::metrics::ensure_default_meter();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let err = spawn_sealed_listener(Arc::new(Engine::new()), address, rx)
+            .await
+            .unwrap_err();
+        let in_use = err.downcast_ref::<SealedListenerInUse>().expect("typed");
+        assert_eq!(in_use.0, address);
+        drop(held);
+    }
 
     #[test]
     fn bearer_reads_one_token_and_nothing_else() {
