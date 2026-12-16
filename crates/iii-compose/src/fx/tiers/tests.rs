@@ -1059,6 +1059,11 @@ fn an_enforced_tier_reports_requires_seal_for_a_sealed_trusted_confirmed_chain()
     );
     let limitations = result["limitations"].as_str().unwrap();
     assert!(limitations.contains("requires-seal"), "{limitations}");
+    // Offline, a recorded breach is not read; the engine counts that worker as unknown.
+    assert!(
+        limitations.contains("does not read the breach table"),
+        "{limitations}"
+    );
     // Only the tier names the grade: offline, no decision reports it as earned.
     assert!(!agent_decision(&result).to_string().contains("enforced"));
     let schema = schema_for_value::<TiersResult>().unwrap();
