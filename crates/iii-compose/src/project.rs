@@ -2455,7 +2455,7 @@ mod sealed_tests {
         let fake = Fake::new();
         let (_dir, project) = sealed_project(", restart: always", &fake).await;
         // The run ends on its own, not with an unconfirmed stop: the restart policy applies.
-        let run = {
+        {
             let inner = project.inner.lock().await;
             match &inner.children["api"] {
                 crate::lifecycle::Child::Sealed(run) => {
@@ -2464,8 +2464,7 @@ mod sealed_tests {
                 }
                 crate::lifecycle::Child::Process(_) => unreachable!(),
             }
-        };
-        let () = run;
+        }
         project.reap_unexpected_exits().await;
         let inner = project.inner.lock().await;
         let record = &inner.state.containers["api"];
