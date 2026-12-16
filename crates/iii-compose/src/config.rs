@@ -418,6 +418,9 @@ pub struct ContainerFx {
     /// Its `fx.stale`, else the file's.
     pub stale: FxStale,
     tiers: Vec<NamedTier>,
+    /// `fx.sealed`: the worker runs only behind a sealed sandbox boundary, never on the host or
+    /// unsealed (R7). A worker's own key; `false` when absent.
+    pub sealed: bool,
 }
 
 impl ContainerFx {
@@ -996,6 +999,7 @@ fn validate_container(
                     message: format!("containers.{key}.fx.tiers: {reason}"),
                 })?
                 .unwrap_or_default(),
+            sealed: raw.fx.as_ref().and_then(|fx| fx.sealed).unwrap_or(false),
         },
     })
 }
@@ -1453,6 +1457,10 @@ struct RawContainerFx {
     /// `refuse`, or `ignore`. Over the file's `fx.stale`.
     #[serde(default)]
     stale: Option<FxStale>,
+    /// Run this worker only behind a sealed sandbox boundary that enforces the addresses and
+    /// mounts of its own effects. Never on the host, never unsealed.
+    #[serde(default)]
+    sealed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1989,6 +1997,52 @@ containers:
         let file = parse("containers:\n  api: {worker: path://./api, fx: {stale: refuse}}\n");
         assert_eq!(file.fx.stale, FxStale::Warn);
         assert_eq!(file.containers["api"].fx.stale, FxStale::Refuse);
+    }
+
+    /// iii fx: `fx.sealed` is a worker's own key (R7 task 6), `false` when absent.
+    #[test]
+    fn fx_sealed_is_per_container_and_defaults_to_false() {
+        let file = ComposeFile::parse(
+            r#"
+containers:
+  api: {worker: path://./api}
+  web: {worker: path://./web, fx: {sealed: true}}
+  db: {worker: path://./db, fx: {sealed: false, stale: ignore}}
+"#,
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        for (key, sealed) in [("api", false), ("web", true), ("db", false)] {
+            assert_eq!(file.containers[key].fx.sealed, sealed, "{key}");
+        }
+        for text in [
+            "fx: {sealed: true}\ncontainers:\n  api: {worker: path://./api}\n",
+            "containers:\n  api: {worker: path://./api, fx: {sealed: yes please}}\n",
+            "containers:\n  api: {worker: path://./api, fx: {sealed: [true]}}\n",
+        ] {
+            let error = ComposeFile::parse(text, "/srv/app/worker-compose.yaml").unwrap_err();
+            assert_eq!(error.code(), "INVALID_COMPOSE_FILE", "{text}");
+        }
+    }
+
+    /// iii fx: `compose::schema` has `fx.sealed`, a boolean of a worker entry only.
+    #[test]
+    fn worker_compose_schema_has_fx_sealed() {
+        let validator = jsonschema::validator_for(&worker_compose_schema_json()).unwrap();
+        let document = |fx: serde_json::Value, entry: serde_json::Value| serde_json::json!({"fx": fx, "containers": {"api": {"worker": "path://./api", "fx": entry}}});
+        for sealed in [true, false] {
+            let entry = document(serde_json::json!({}), serde_json::json!({"sealed": sealed}));
+            assert!(validator.is_valid(&entry), "{entry}");
+        }
+        for (fx, entry) in [
+            (serde_json::json!({"sealed": true}), serde_json::json!({})),
+            (serde_json::json!({}), serde_json::json!({"sealed": "true"})),
+        ] {
+            assert!(
+                !validator.is_valid(&document(fx.clone(), entry.clone())),
+                "{fx} {entry}"
+            );
+        }
     }
 
     /// iii fx: a key of `fx` that compose does not read, or a value of `fx.stale` other than
