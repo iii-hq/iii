@@ -1960,6 +1960,23 @@ pub(crate) async fn call<T: serde::de::DeserializeOwned>(
         .unwrap_or(Err(iii_sdk::Error::Timeout))
 }
 
+/// [`call`] of any function: `function_id` in `namespace`.
+pub(crate) async fn call_id<T: serde::de::DeserializeOwned>(
+    client: &IIIClient,
+    function_id: String,
+    namespace: &str,
+    request: &impl serde::Serialize,
+    timeout: Duration,
+) -> std::result::Result<T, iii_sdk::Error> {
+    let sent = async {
+        connection(client, true).await;
+        send_id(client, function_id, namespace, request, timeout).await
+    };
+    tokio::time::timeout(timeout, sent)
+        .await
+        .unwrap_or(Err(iii_sdk::Error::Timeout))
+}
+
 /// [`call`] without its wait for the connection: one that is down when this
 /// begins, or drops, ends it at once as `NotConnected`.
 async fn send<T: serde::de::DeserializeOwned>(
@@ -1970,8 +1987,25 @@ async fn send<T: serde::de::DeserializeOwned>(
     request: &impl serde::Serialize,
     timeout: Duration,
 ) -> std::result::Result<T, iii_sdk::Error> {
+    send_id(
+        client,
+        adapter_function_id(adapter, suffix),
+        namespace,
+        request,
+        timeout,
+    )
+    .await
+}
+
+async fn send_id<T: serde::de::DeserializeOwned>(
+    client: &IIIClient,
+    function_id: String,
+    namespace: &str,
+    request: &impl serde::Serialize,
+    timeout: Duration,
+) -> std::result::Result<T, iii_sdk::Error> {
     let request = CallRequest {
-        function_id: adapter_function_id(adapter, suffix),
+        function_id,
         payload: serde_json::to_value(request)?,
         action: None,
         timeout_ms: Some(timeout.as_millis() as u64),

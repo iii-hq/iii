@@ -38,6 +38,7 @@ mod merge;
 pub mod package;
 mod path;
 pub mod protect;
+pub mod run;
 pub mod start;
 #[cfg(test)]
 mod tests;
