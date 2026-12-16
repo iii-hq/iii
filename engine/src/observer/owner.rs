@@ -1672,6 +1672,38 @@ impl ObserverRegistry {
         }
         if registered {
             self.standing_on_registration(namespace, function_id);
+            self.fail_sealed_of_adapter(namespace, function_id);
+        }
+    }
+
+    /// `<prefix>::adapter::info` makes every `<prefix>::*` of `namespace` an adapter's
+    /// function, which a sealed connection never reaches: its observers of one, or with
+    /// one as target, fail.
+    fn fail_sealed_of_adapter(&self, namespace: &str, function_id: &str) {
+        let Some((prefix, rest)) = function_id.split_once("::") else {
+            return;
+        };
+        if rest != iii_sandbox_contract::ADAPTER_INFO_SUFFIX {
+            return;
+        }
+        let of_adapter = |key: &FnKey| {
+            key.0 == namespace && key.1.split_once("::").is_some_and(|(p, _)| p == prefix)
+        };
+        for observer in self.observers() {
+            let sealed = observer
+                .observing()
+                .session
+                .is_some_and(|session| session.fx_seal.is_some());
+            if !sealed {
+                continue;
+            }
+            let denied = [&*observer.function, &*observer.target]
+                .into_iter()
+                .filter(|key| of_adapter(key))
+                .find_map(|key| self.check_session_allows(&observer, key).err());
+            if let Some(error) = denied {
+                self.fail(&observer, error);
+            }
         }
     }
 

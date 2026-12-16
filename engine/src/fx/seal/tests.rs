@@ -740,3 +740,119 @@ async fn arm_refuses_a_worker_name_no_guest_can_register() {
     }
     testing::arm(&engine, "orders", "orders", None);
 }
+
+/// A sealed guest of `orders` that observes `x::foo`, a plain worker's, with its own
+/// `orders::sink`. The observer is `watch`. Keep the sockets alive.
+struct SealedObserver {
+    host: WorkerConnectionHandle,
+    seal: TestSeal,
+    guest: WorkerConnectionHandle,
+    _sockets: Vec<mpsc::Receiver<crate::engine::Outbound>>,
+}
+
+fn observe_request(id: &str, source: &str, target: &str) -> crate::observer::ObserveRequest {
+    let mut request = crate::observer::events::test_support::request(id, source, target, None);
+    request.source.namespace = Some("orders".into());
+    request.target.namespace = Some("orders".into());
+    request
+}
+
+async fn sealed_observer(engine: &Arc<Engine>) -> SealedObserver {
+    use crate::observer::events::test_support;
+    let (host, host_rx) = plain(engine, "orders").await;
+    register(engine, &host, "x::foo").await;
+    let seal = testing::arm(engine, "orders", "orders", None);
+    let (guest, guest_rx) = testing::connect(engine, &seal).await;
+    let features: Vec<String> = test_support::CAPTURE_ONLY
+        .iter()
+        .map(|feature| feature.to_string())
+        .collect();
+    assert!(guest.features.set(&features));
+    register(engine, &guest, "orders::sink").await;
+    let request = observe_request("watch", "x::foo", "orders::sink");
+    test_support::observe_request(engine, &guest, request).await;
+    SealedObserver {
+        host,
+        seal,
+        guest,
+        _sockets: vec![host_rx, guest_rx],
+    }
+}
+
+#[tokio::test]
+async fn a_sealed_observer_stops_when_its_function_becomes_an_adapter_function() {
+    use crate::protocol::ObserverState;
+    let engine = Arc::new(engine());
+    let observed = sealed_observer(&engine).await;
+    register(&engine, &observed.host, "x::adapter::info").await;
+    assert!(
+        !engine.sealed_allows(
+            observed.guest.fx_seal.as_ref().unwrap(),
+            Some("orders"),
+            "x::foo"
+        ),
+        "x is an adapter now"
+    );
+    let state = engine
+        .observers
+        .get("watch")
+        .map(|observer| observer.state());
+    assert!(
+        state
+            .as_ref()
+            .is_none_or(|state| *state != ObserverState::Active),
+        "{state:?}"
+    );
+}
+
+#[tokio::test]
+async fn observers_never_move_into_or_out_of_a_sealed_run() {
+    use crate::observer::events::test_support;
+    let engine = Arc::new(engine());
+    let observed = sealed_observer(&engine).await;
+    let guest = &observed.guest;
+    engine
+        .observers
+        .connection_closed(guest.id, guest.reattach_token);
+    let token = guest.reattach_token.to_string();
+
+    let (plain, _plain_rx) = test_support::worker(&engine);
+    assert!(
+        !engine
+            .observers
+            .reattach(&engine, guest.id, Some(&token), &plain)
+            .await,
+        "out of the run"
+    );
+    let (again, _again_rx) = testing::connect(&engine, &observed.seal).await;
+    assert!(
+        engine
+            .observers
+            .reattach(&engine, guest.id, Some(&token), &again)
+            .await,
+        "the same run"
+    );
+    let observer = engine.observers.get("watch").unwrap();
+    assert_eq!(observer.observing_connection(), again.id);
+
+    // Into a run: a plain observer of the same functions.
+    let (outside, _outside_rx) = test_support::worker(&engine);
+    let request = observe_request("plain", "x::foo", "orders::sink");
+    test_support::observe_request(&engine, &outside, request).await;
+    engine
+        .observers
+        .connection_closed(outside.id, outside.reattach_token);
+    let (inside, _inside_rx) = testing::connect(&engine, &observed.seal).await;
+    assert!(
+        !engine
+            .observers
+            .reattach(
+                &engine,
+                outside.id,
+                Some(&outside.reattach_token.to_string()),
+                &inside
+            )
+            .await,
+        "into the run"
+    );
+}

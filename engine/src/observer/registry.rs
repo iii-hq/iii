@@ -1143,6 +1143,26 @@ impl ObserverRegistry {
         let Some(token) = token else {
             return false;
         };
+        // A connection never moves into or out of a sealed run: the observers stay with
+        // the run of the connection that made them.
+        let seal = new_connection.fx_seal.as_ref();
+        let crosses = self.by_connection.get(&previous).is_some_and(|held| {
+            held.iter().any(|Held(observer)| {
+                let made = observer
+                    .observing()
+                    .session
+                    .and_then(|session| session.fx_seal.clone());
+                match (made.as_ref(), seal) {
+                    (None, None) => false,
+                    (Some(made), Some(seal)) => !Arc::ptr_eq(made, seal),
+                    _ => true,
+                }
+            })
+        });
+        if crosses {
+            tracing::warn!(%previous, %connection, "Reattach across a sealed run boundary; ignoring");
+            return false;
+        }
         let Some((_, departed)) = self
             .departed
             .remove_if(&previous, |_, d| d.token.to_string() == token)
