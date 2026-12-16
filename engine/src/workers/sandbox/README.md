@@ -165,6 +165,39 @@ means the evidence is incomplete: fail closed, even if `events` is empty.
 
 See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, denial, and catch-up with a dropped event.
 
+#### Engine evidence path (iii fx)
+
+The engine trusts only what Compose relays with the engine control secret. Compose gets the secret
+on a managed engine's private stdin (`III_COMPOSE_ENGINE_LIFELINE_STDIN=2`, first line
+`{"fx":{"control","sealed_listener","breaches"}}`); no other engine seals a worker.
+
+```
+Compose ── engine::fx::seal::arm {token_hash, fx, generation, package, config_name} ──► Armed (60 s)
+guest   ── sealed listener, Authorization: Bearer <run token> ─────────────────────► bound connection
+Compose ── adapter worker::start-sealed ─► receipt ─► engine::fx::seal::ready ───────► Live (lease 10 s)
+Compose ── worker::seal-events page ─► engine::fx::seal::events {after, page} ───────► lease renewed;
+           refusals: breach recorded; dropped > 0: breach, run invalid; gap: run invalid
+Compose ── engine::fx::seal::revoke {reason} ──────────────────────────────────────► Revoked or Invalid
+Compose ── one engine::fx::seal::events {"final": true} after revoke ────────────────► breach intake only
+```
+
+- The four `engine::fx::seal::*` functions check `control_token` before they read anything else. A
+  wrong token gets `FX_SEAL_FORBIDDEN` with no detail. Wire types and codes:
+  `crates/iii-sandbox-contract/src/seal_control.rs`.
+- A seal grants only the engine's sealed listener (`ManagedEngine::seal_control().sealed_listener()`),
+  never the main listener. A request there without the run token of an armed or live run gets HTTP
+  401 `FX_SEAL_UNBOUND` before the upgrade.
+- A bound connection registers under the bound worker name, in the bound namespace, with the armed
+  fx installed before its first frame. It reaches the functions that worker connections registered
+  in its namespace (not `compose::*` or the sandbox adapter), the SDK functions in `default`
+  (`engine::workers::register`, `channels::create`, `functions::list`, `functions::info`,
+  `fx::check`, `log::*`, `baggage::*`), and `configuration::get` of its own `config_name` only.
+- Live evidence is in memory only. A lost control connection, a lease without a page, or an engine
+  restart suspends it; a re-arm of the same start and a continuous page resume it.
+- Breaches persist in `fx-breaches.v1.json` (mode 0600) in the project state folder. See
+  `engine::fx::breaches`, `engine::fx::clear-breach` and `engine::on-fx-breach` in the engine
+  protocol reference.
+
 ## Functions
 
 All 16 functions are called with `iii.call({ function_id, payload, timeoutMs })`. Recommended `timeoutMs` is in each table; lifecycle ops have meaningful timeout pressure, filesystem ops generally don't (the daemon is local).

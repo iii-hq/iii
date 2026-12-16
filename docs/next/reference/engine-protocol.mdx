@@ -1477,6 +1477,54 @@ reads it, so the order of `RegisterFunction` and `engine::workers::register` doe
 The engine validates the registration but does not independently verify that a worker's declarations
 are true. A worker tier is a guard on routed iii calls, not an OS sandbox or a seal.
 
+### Breaches
+
+A sealed worker is breached when its sandbox refuses a connection outside its seal, or loses refusal
+events. A breach applies to the worker name in its namespace. While a worker is breached, every
+function of every connection of that worker counts as `unknown`, sealed or not. The `grade` of
+`engine::functions::info` and the tier checks read `unknown`.
+
+A breach ends when one of these occurs:
+
+| Clear         | When                                                                                                       |
+| ------------- | ---------------------------------------------------------------------------------------------------------- |
+| `new-package` | A sealed start of the worker whose package, before the start and after it, is not a package of the breach. |
+| `operator`    | A call of `engine::fx::clear-breach`.                                                                      |
+
+A restart from the same package, a reconnection, or a configuration change does not end a breach.
+The engine keeps breaches in a table in the Compose project state, so a breach stays after an engine
+restart. If the engine cannot read that table at start, it keeps the file aside as
+`<file>.corrupt-<ms>`. Every worker then counts as breached until an operator clear names it.
+
+| Function                   | Input                     | Output                                       |
+| -------------------------- | ------------------------- | -------------------------------------------- |
+| `engine::fx::breaches`     | `{ namespace?, worker? }` | `{ breaches, clears, unreadable_since_ms? }` |
+| `engine::fx::clear-breach` | `{ namespace, worker }`   | `{ cleared, reason: "operator" }`            |
+
+`engine::fx::breaches` lists the active breaches and the last clear of each worker. Both filters are
+optional. `unreadable_since_ms` is the time the engine found the table unreadable.
+
+| Breach field     | Meaning                                                               |
+| ---------------- | --------------------------------------------------------------------- |
+| `namespace`      | The namespace of the worker.                                          |
+| `worker`         | The worker name (the Compose container key).                          |
+| `packages`       | The package identities of the breached starts.                        |
+| `count`          | The refused connections recorded.                                     |
+| `dropped`        | The refusal events that the sandbox lost.                             |
+| `first`, `last`  | `{ at_ms, host, port }` of the first and the last refused connection. |
+| `recorded_at_ms` | The time of the last change.                                          |
+
+| Clear field | Meaning                                                           |
+| ----------- | ----------------------------------------------------------------- |
+| `reason`    | `operator` or `new-package`.                                      |
+| `package`   | The new package identity, for `new-package`.                      |
+| `by`        | The caller, as `<worker name> (<connection id>)`, for `operator`. |
+| `at_ms`     | The time of the clear.                                            |
+
+`engine::fx::clear-breach` returns `cleared: false` when the worker is not breached. A connection of
+a sealed worker gets `FORBIDDEN`. When the engine cannot write the breach table, the call fails with
+`FX_BREACH_NOT_PERSISTED` and the breach stays.
+
 ## Worker tiers
 
 In `worker-compose.yaml`, define custom tiers under the top-level `fx.tiers` map and assign
@@ -1671,6 +1719,7 @@ with `FORBIDDEN`.
 | `engine::on-functions-changed`                              | `{ event: "functions_changed", functions: [{ function_id, namespace, worker_name, description?, metadata?, args_format?, private?, observable?, observer_count }] }`; `args_format`, `private: true`, and `observable: false` appear when the function sets them. Changes within about 100 ms are coalesced into one event. |
 | `engine::on-workers-changed`                                | `{ event, worker_id }`, `event` one of `worker_connected`, `worker_disconnected`, `worker_metadata_updated`.                                                                                                                                                                                                                |
 | `engine::on-observers-changed`                              | `{ observer_id, function_id, target, state, reason? }`: one call per observer state change.                                                                                                                                                                                                                                 |
+| `engine::on-fx-breach`                                      | `{ namespace, worker, host, port }`: one call per connection that the sandbox of a sealed worker refused. `{ namespace, worker, dropped }`: one call when the sandbox lost `dropped` refusal events. See [Breaches](#breaches).                                                                                             |
 | `configuration::on-updated`                                 | A configuration entry was registered, updated, or deleted; filter on `input.id` and `input.event_type`.                                                                                                                                                                                                                     |
 | `observability::on-log`                                     | One log record; filter on `input.severity_number`.                                                                                                                                                                                                                                                                          |
 | `observability::on-span`                                    | `{ trace_ids: [...] }`: the traces that recorded spans in one window of about 300 ms.                                                                                                                                                                                                                                       |
