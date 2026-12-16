@@ -217,8 +217,13 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   in its namespace (not `compose::*` or the sandbox adapter), the SDK functions in `default`
   (`engine::workers::register`, `channels::create`, `functions::list`, `functions::info`,
   `fx::check`, `log::*`, `baggage::*`), and `configuration::get` of its own `config_name` only.
-- Live evidence is in memory only. A lost control connection, a lease without a page, or an engine
-  restart suspends it; a re-arm of the same start and a continuous page resume it.
+- Live evidence is in memory only. A lost control connection or a lease without a page suspends
+  it; a continuous page makes it live again, and the connection that sends that page is the control
+  connection from then on. An engine restart ends it: the Compose daemon ends with its engine.
+- A sealed connection cannot register an HTTP function (the engine would call it from the host)
+  or an id of the operator plane (`compose::*`, `sandbox::*`, `<adapter>::adapter::*`,
+  `<adapter>::worker::*`). The four control calls are never observed or recorded by
+  `iii-calls-record`.
 - Breaches persist in `fx-breaches.v1.json` (mode 0600) in the project state folder. See
   `engine::fx::breaches`, `engine::fx::clear-breach` and `engine::on-fx-breach` in the engine
   protocol reference.

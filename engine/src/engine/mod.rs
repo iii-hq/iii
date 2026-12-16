@@ -1207,6 +1207,8 @@ impl Engine {
         if !self.calls.is_on()
             || function_id.starts_with(calls_record::OWN_PREFIX)
             || fx_check::is_fx_check(effective_namespace(namespace), function_id)
+            // The seal control carries the control secret: never recorded.
+            || iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS.contains(&function_id)
         {
             return false;
         }
@@ -3409,6 +3411,32 @@ impl Engine {
                     return Ok(());
                 }
 
+                // iii fx: a sealed guest registers only plain functions of its own code. An
+                // HTTP function would run from the host, outside the seal, and an id of the
+                // operator plane would answer a call that Compose or the engine makes.
+                if worker.fx_seal.is_some()
+                    && (invocation.is_some() || !crate::fx::seal::sealed_may_register(&reg_id))
+                {
+                    tracing::warn!(
+                        worker_id = %worker.id,
+                        function_id = %reg_id,
+                        "refusing a registration that a sealed worker may not make"
+                    );
+                    self.send_msg(
+                        worker,
+                        Message::RegistrationRejected {
+                            code: crate::protocol::FORBIDDEN.to_string(),
+                            namespace: namespace.clone(),
+                            worker_name: None,
+                            function_id: Some(reg_id.clone()),
+                            publication_id,
+                            owner_worker_id: String::new(),
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+
                 // Options the engine cannot honour refuse this one
                 // registration, before anything is claimed: a 0.25 `observe`
                 // object asking for a delivery other than `auto`, and an
@@ -4348,6 +4376,7 @@ impl Engine {
 
         tracing::debug!(worker_id = %worker.id, peer = %peer, "Assigned worker ID");
         self.worker_registry.register_worker(worker.clone());
+        self.fx_seal_registered(&worker);
         // Must precede the read loop: the connection's namespace arrives later,
         // on `engine::workers::register`, and registrations sent before it must
         // queue rather than land in `DEFAULT_NAMESPACE`.

@@ -93,6 +93,8 @@ impl Book {
 pub(crate) struct BreachBook {
     path: OnceLock<PathBuf>,
     book: Mutex<Book>,
+    /// The unreadable table could not be kept aside: it is never written over.
+    held: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -146,7 +148,9 @@ impl BreachBook {
                     ..FxBreachTable::default()
                 };
                 book.exempt.clear();
-                if let Err(reason) = self.write(&book.table) {
+                if kept.is_err() {
+                    self.held.store(true, std::sync::atomic::Ordering::SeqCst);
+                } else if let Err(reason) = self.write(&book.table) {
                     tracing::error!(%reason, "The iii fx breach table could not be written");
                 }
             }
@@ -157,6 +161,12 @@ impl BreachBook {
         let Some(path) = self.path.get() else {
             return Ok(());
         };
+        if self.held.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(
+                "the unreadable breach table could not be kept aside, so it is not written over"
+                    .into(),
+            );
+        }
         let bytes = serde_json::to_vec_pretty(table).map_err(|error| error.to_string())?;
         iii_compose::engine_update::record::write_atomically_with_mode(path, &bytes, Some(0o600))
             .map_err(|error| error.to_string())
@@ -219,6 +229,10 @@ impl BreachBook {
     /// changes nothing. Returns whether the worker was breached.
     pub(crate) fn clear(&self, clear: FxBreachClear) -> Result<bool, String> {
         let mut book = self.lock();
+        self.clear_locked(&mut book, clear)
+    }
+
+    fn clear_locked(&self, book: &mut Book, clear: FxBreachClear) -> Result<bool, String> {
         if !book.is_breached(&clear.namespace, &clear.worker) {
             return Ok(false);
         }
@@ -250,28 +264,30 @@ impl BreachBook {
         post: &ContentDigest,
         now_ms: u64,
     ) -> Result<bool, String> {
-        {
-            let book = self.lock();
-            let Some(index) = book.record_of(namespace, worker) else {
-                return Ok(false);
-            };
-            let key = (namespace.to_owned(), worker.to_owned());
-            if book.table.unreadable_since_ms.is_some() && !book.exempt.contains(&key) {
-                return Ok(false);
-            }
-            let packages = &book.table.breaches[index].packages;
-            if packages.contains(pre) || packages.contains(post) {
-                return Ok(false);
-            }
+        // One lock: a breach recorded meanwhile is never cleared by a check it did not see.
+        let mut book = self.lock();
+        let Some(index) = book.record_of(namespace, worker) else {
+            return Ok(false);
+        };
+        let key = (namespace.to_owned(), worker.to_owned());
+        if book.table.unreadable_since_ms.is_some() && !book.exempt.contains(&key) {
+            return Ok(false);
         }
-        self.clear(FxBreachClear {
-            namespace: namespace.to_owned(),
-            worker: worker.to_owned(),
-            reason: FxBreachClearReason::NewPackage,
-            package: Some(post.clone()),
-            by: None,
-            at_ms: now_ms,
-        })
+        let packages = &book.table.breaches[index].packages;
+        if packages.contains(pre) || packages.contains(post) {
+            return Ok(false);
+        }
+        self.clear_locked(
+            &mut book,
+            FxBreachClear {
+                namespace: namespace.to_owned(),
+                worker: worker.to_owned(),
+                reason: FxBreachClearReason::NewPackage,
+                package: Some(post.clone()),
+                by: None,
+                at_ms: now_ms,
+            },
+        )
     }
 
     /// The active breaches and the last clear of each worker, filtered.

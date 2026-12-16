@@ -306,26 +306,58 @@ async fn an_unreadable_table_fails_closed_until_the_operator_clears() {
     );
 }
 
+/// Makes `dir` read-only for the test: no file in it can be written, renamed or made.
+fn read_only(dir: &Path, on: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if on { 0o500 } else { 0o700 };
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_write_keeps_the_breach_and_reports_not_persisted() {
     let dir = tempfile::tempdir().unwrap();
-    let blocker = dir.path().join("file");
-    std::fs::write(&blocker, b"").unwrap();
-    let engine = engine_at(&blocker.join("fx-breaches.v1.json"));
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
     let (mut seal, connection) = live(&engine, "orders").await;
+    assert!(
+        !engine.fx_seal.is_breached("orders", "billing"),
+        "a readable table"
+    );
+
+    read_only(dir.path(), true);
     let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
     assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
-    assert!(engine.fx_seal.is_breached("orders", "orders"));
+    assert!(
+        engine.fx_seal.is_breached("orders", "orders"),
+        "kept in memory"
+    );
     assert_eq!(engine.effective_ceiling(&connection), EarnedGrade::Unknown);
+    assert!(!engine.fx_seal.is_breached("orders", "billing"));
 
     let error = engine
         .fx_clear_breach("orders".into(), "orders".into(), None)
         .unwrap_err();
+    read_only(dir.path(), false);
     assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
     assert!(
         engine.fx_seal.is_breached("orders", "orders"),
         "a clear that is not written changes nothing"
     );
+}
+
+#[tokio::test]
+async fn an_unreadable_table_that_cannot_be_kept_aside_is_never_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, b"{ not json").unwrap();
+    read_only(dir.path(), true);
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    read_only(dir.path(), false);
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(engine.fx_seal.is_breached("notes", "notes"), "fails closed");
+    assert_eq!(std::fs::read(&table).unwrap(), b"{ not json");
 }
 
 #[tokio::test]
@@ -357,4 +389,15 @@ async fn a_breach_tells_the_views_of_every_connection_of_the_worker() {
     );
     testing::breach(&engine, "orders", "orders", true);
     assert!(engine.fx_breached(&sealed));
+}
+
+#[tokio::test]
+async fn a_page_refused_as_a_gap_still_records_its_refusals() {
+    let engine = engine();
+    let (mut seal, connection) = live(&engine, "orders").await;
+    seal.cursor = 5;
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_GAP);
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+    assert_eq!(engine.effective_ceiling(&connection), EarnedGrade::Unknown);
 }

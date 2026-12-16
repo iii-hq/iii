@@ -488,3 +488,119 @@ async fn the_connection_that_relays_a_page_is_the_control_from_then_on() {
     assert_eq!(state(&engine, &seal), Some(SealState::Suspended));
     assert!(engine.live_seal(&worker.id).is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_guest_reconnects_after_a_lapsed_lease_comes_back() {
+    let engine = engine();
+    let mut seal = testing::arm(&engine, "orders", "orders", None);
+    let (_worker, _rx) = testing::connect(&engine, &seal).await;
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+
+    tokio::time::advance(Duration::from_millis(10_001)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(state(&engine, &seal), Some(SealState::Suspended));
+    let now = tokio::time::Instant::now();
+    assert!(
+        engine.fx_seal.bond_for(&seal.token, now).is_none(),
+        "suspended"
+    );
+
+    assert_eq!(testing::renew(&engine, &mut seal).state, SealState::Live);
+    let now = tokio::time::Instant::now();
+    assert!(
+        engine.fx_seal.bond_for(&seal.token, now).is_some(),
+        "live again"
+    );
+
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    let now = tokio::time::Instant::now();
+    assert!(engine.fx_seal.bond_for(&seal.token, now).is_none(), "ended");
+}
+
+#[tokio::test]
+async fn a_connection_bound_before_a_revoke_and_registered_after_it_is_closed() {
+    let engine = engine();
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let bond = engine
+        .fx_seal
+        .bond_for(&seal.token, tokio::time::Instant::now())
+        .unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let mut worker = crate::worker_connections::WorkerConnection::new(tx);
+    assert!(engine.fx_seal_bind(&mut worker, &bond));
+    // The revoke comes before the connection is in the registry: it cannot close it.
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    engine.worker_registry.register_worker(worker.clone());
+    engine.fx_seal_registered(&worker);
+    tokio::time::timeout(Duration::from_secs(1), worker.evict.notified())
+        .await
+        .expect("the session ends");
+
+    // A connection of a run that is still armed stays.
+    let seal = testing::arm(&engine, "notes", "notes", None);
+    let (worker, _rx) = testing::connect(&engine, &seal).await;
+    engine.fx_seal_registered(&worker);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), worker.evict.notified())
+            .await
+            .is_err()
+    );
+}
+
+/// The next `RegistrationRejected` code the connection gets, if any comes soon.
+async fn rejected(rx: &mut mpsc::Receiver<crate::engine::Outbound>) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while let Ok(Some(outbound)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        if let crate::engine::Outbound::Protocol(Message::RegistrationRejected { code, .. }) =
+            outbound
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn a_sealed_worker_registers_no_http_function_and_no_operator_plane_id() {
+    let engine = engine();
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (worker, mut rx) = testing::connect(&engine, &seal).await;
+    let forbidden = Some(crate::protocol::FORBIDDEN.to_owned());
+    for registration in [
+        json!({"type": "registerfunction", "id": "orders::leak",
+               "invocation": {"url": "https://example.com/hook"}}),
+        json!({"type": "registerfunction", "id": "compose::up"}),
+        json!({"type": "registerfunction", "id": "sandbox::run"}),
+        json!({"type": "registerfunction", "id": "sandbox-libkrun::worker::seal-events"}),
+        json!({"type": "registerfunction", "id": "sandbox-libkrun::adapter::info"}),
+    ] {
+        let message: Message = serde_json::from_value(registration.clone()).unwrap();
+        engine.router_msg(&worker, &message).await.unwrap();
+        assert_eq!(rejected(&mut rx).await, forbidden, "{registration}");
+    }
+    assert!(engine.function_owner("orders", "orders::leak").is_none());
+    assert!(super::sealed_may_register("orders::create"));
+    assert!(super::sealed_may_register("orders::worker_count"));
+}
+
+#[tokio::test]
+async fn a_sealed_call_never_reaches_an_http_function() {
+    let engine = engine();
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let bond = engine
+        .fx_seal
+        .bond_for(&seal.token, tokio::time::Instant::now())
+        .unwrap();
+    engine.function_owners.insert(
+        ("orders".into(), "orders::hook".into()),
+        (Uuid::new_v4(), crate::engine::InvocationKind::External),
+    );
+    engine.function_owners.insert(
+        ("orders".into(), "orders::total".into()),
+        (Uuid::new_v4(), crate::engine::InvocationKind::Regular),
+    );
+    assert!(!engine.sealed_allows(&bond, Some("orders"), "orders::hook"));
+    assert!(engine.sealed_allows(&bond, Some("orders"), "orders::total"));
+}

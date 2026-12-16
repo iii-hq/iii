@@ -42,10 +42,10 @@ use std::time::Duration;
 
 use iii_fx_policy::EarnedGrade;
 use iii_sandbox_contract::{
-    ADAPTER_INFO_SUFFIX, ContentDigest, ControlSecret, FX_SEAL_FORBIDDEN, FX_SEAL_INVALID,
-    FX_SEAL_UNAVAILABLE, FX_SEAL_UNBOUND, SEAL_ARM_DEADLINE_MS, SealArmRequest, SealBoundary,
-    SealControlResponse, SealEventsRequest, SealId, SealReadyRequest, SealRevokeRequest, SealRun,
-    SealState, TokenHash,
+    ADAPTER_INFO_SUFFIX, ContentDigest, ControlSecret, FX_SEAL_FORBIDDEN, FX_SEAL_GAP,
+    FX_SEAL_INVALID, FX_SEAL_UNAVAILABLE, FX_SEAL_UNBOUND, SEAL_ARM_DEADLINE_MS, SealArmRequest,
+    SealBoundary, SealControlResponse, SealEventsRequest, SealId, SealReadyRequest,
+    SealRevokeRequest, SealRun, SealState, TokenHash,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -53,6 +53,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use self::binding::{Arming, Binding, Outcome};
+use self::breach::PageBreach;
 use crate::engine::Engine;
 use crate::fx::WorkerFx;
 use crate::protocol::{DEFAULT_NAMESPACE, ErrorBody};
@@ -61,6 +62,19 @@ const ARM_DEADLINE: Duration = Duration::from_millis(SEAL_ARM_DEADLINE_MS);
 
 /// The prefix of the Compose daemon's functions. A sealed connection never reaches them.
 const COMPOSE_PREFIX: &str = "compose::";
+
+/// Whether a sealed guest may register `function_id`: not an id of the operator plane
+/// (`compose::*`, `sandbox::*`, or an adapter's `<name>::adapter::*` and `<name>::worker::*`).
+pub(crate) fn sealed_may_register(function_id: &str) -> bool {
+    if function_id.starts_with(COMPOSE_PREFIX)
+        || function_id.starts_with(iii_sandbox_contract::PUBLIC_PREFIX)
+    {
+        return false;
+    }
+    !function_id
+        .split_once("::")
+        .is_some_and(|(_, rest)| rest.starts_with("adapter::") || rest.starts_with("worker::"))
+}
 
 /// The functions in `default` that a sealed connection may call: what an SDK needs to
 /// register, stream, log and read the function list. Everything else in `default` and
@@ -330,6 +344,18 @@ impl SealRegistry {
         self.breaches.is_breached(namespace, worker)
     }
 
+    /// The packages of the run of (`namespace`, `worker`): before the start, and after it.
+    fn packages_of(&self, namespace: &str, worker: &str) -> Option<Vec<ContentDigest>> {
+        self.lock()
+            .by_worker
+            .get(&(namespace.to_owned(), worker.to_owned()))
+            .map(|binding| {
+                std::iter::once(binding.package_pre.clone())
+                    .chain(binding.package_post.clone())
+                    .collect()
+            })
+    }
+
     fn bond_of(&self, namespace: &str, worker: &str) -> Option<Arc<SealBond>> {
         self.lock()
             .by_worker
@@ -443,7 +469,8 @@ impl SealRegistry {
             Err(_) => expired,
         };
         let sync = (before != binding.state).then(|| SealSync::of(binding, &closed));
-        if !binding.accepts_token() {
+        // A suspended run can be live again: its token binds a reconnect then.
+        if !binding.is_active() {
             let token = binding.token_hash.clone();
             bindings.by_token.remove(&token);
         }
@@ -469,7 +496,8 @@ impl SealRegistry {
         let close = binding.refresh(now);
         let sync = (before != binding.state).then(|| SealSync::of(binding, &close));
         let next = (binding.state == SealState::Live).then_some(binding.lease_until);
-        if !binding.accepts_token() {
+        // A suspended run can be live again: its token binds a reconnect then.
+        if !binding.is_active() {
             let token = binding.token_hash.clone();
             bindings.by_token.remove(&token);
         }
@@ -519,12 +547,18 @@ impl Engine {
             self.function_owners
                 .contains_key(&(namespace.to_owned(), id.to_owned()))
         };
+        // Only a function a worker connection runs: never an HTTP function, which the
+        // engine would call from the host.
+        let regular = self
+            .function_owners
+            .get(&(namespace.to_owned(), function_id.to_owned()))
+            .is_some_and(|owner| owner.1 == crate::engine::InvocationKind::Regular);
         let adapter = function_id
             .split_once("::")
             .is_some_and(|(prefix, _)| owned(&format!("{prefix}::{ADAPTER_INFO_SUFFIX}")));
         namespace == bond.namespace
             && !function_id.starts_with(COMPOSE_PREFIX)
-            && owned(function_id)
+            && regular
             && !adapter
     }
 
@@ -622,6 +656,21 @@ impl Engine {
                 };
             }
         });
+    }
+
+    /// After the registration of a bound connection: a run that ended between the bind and
+    /// the registration could not close it, so it closes here.
+    pub(crate) fn fx_seal_registered(&self, worker: &crate::worker_connections::WorkerConnection) {
+        if let Some(bond) = &worker.fx_seal
+            && !self.fx_seal.state_of(bond).is_some_and(|state| {
+                matches!(
+                    state,
+                    SealState::Armed | SealState::Live | SealState::Suspended
+                )
+            })
+        {
+            worker.end_session();
+        }
     }
 
     /// Binds `worker` to the run of `bond` before its first frame: the run's namespace and
@@ -736,7 +785,27 @@ impl Engine {
                 .with_binding(&request.namespace, &request.worker, now, |binding| {
                     binding.events(&request, control, now)
                 });
-        let outcome = self.settle(answer)?;
+        let outcome = match self.settle(answer) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // A page that does not hold still carries the refusals the adapter saw.
+                let page = &request.page;
+                if matches!(error.code.as_str(), FX_SEAL_GAP | FX_SEAL_INVALID)
+                    && (!page.events.is_empty() || page.dropped > 0)
+                    && let Some(packages) = self
+                        .fx_seal
+                        .packages_of(&request.namespace, &request.worker)
+                {
+                    let breach = PageBreach {
+                        packages,
+                        events: page.events.clone(),
+                        dropped: page.dropped,
+                    };
+                    let _ = self.fx_breach_intake(&request.namespace, &request.worker, &breach);
+                }
+                return Err(error);
+            }
+        };
         if let Some(page) = &outcome.breach {
             self.fx_breach_intake(&request.namespace, &request.worker, page)?;
         }
