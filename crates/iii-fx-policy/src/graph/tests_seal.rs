@@ -224,6 +224,47 @@ fn a_copy_from_a_missing_or_unsealed_function_stays_confirmed() {
 }
 
 #[test]
+fn a_copy_counts_at_its_file_grade_and_a_called_from_at_its_live_grade() {
+    let declared_writer: ScopeLimit = serde_json::from_value(serde_json::json!({
+        "origin": {"worker": "support"},
+        "tiers": [{"name": "writer", "effects": {"write": ["b"]}, "grade": "declared"}]
+    }))
+    .unwrap();
+    let path = [declared_writer];
+    let mut graph = graph_of("shop");
+    graph
+        .register(effect(
+            reg("b::run", "b", G::Confirmed),
+            Access::Write,
+            "b:B",
+        ))
+        .unwrap();
+    // `a` keeps only the copy; `c` also calls `b`, so `b` runs on its chain.
+    graph
+        .register(copy_from(reg("a::run", "a", G::Confirmed), "b::run", "b:B"))
+        .unwrap();
+    graph
+        .register(copy_from(
+            calls(reg("c::run", "c", G::Confirmed), &["b::run"]),
+            "b::run",
+            "b:B",
+        ))
+        .unwrap();
+    for (ceiling, found) in [(G::SelfDeclared, G::SelfDeclared), (G::Unknown, G::Unknown)] {
+        assert!(graph.set_owner_ceiling("b", ceiling));
+        assert!(view(&graph, "a::run").evaluate_entry(&path).is_ok());
+        let denial = view(&graph, "c::run")
+            .evaluate_entry(&path)
+            .expect_err("a capped or breached b lowers the chain that runs it");
+        assert!(
+            matches!(denial.reason, crate::Reason::Grade { found: f, .. } if f == found),
+            "{denial:?}"
+        );
+        assert_matches_rebuild(&graph);
+    }
+}
+
+#[test]
 fn a_registration_carries_its_seal_mark_and_a_change_is_reported() {
     let mut graph = graph_of("shop");
     let unsealed = reg("orders::create", "orders", G::Confirmed);

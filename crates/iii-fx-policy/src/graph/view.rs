@@ -183,10 +183,11 @@ impl NamespaceGraph {
         builder
     }
 
-    /// One copy as a restriction: its declared grade of `from`, its fact, and a
-    /// placeholder unknown when `from` cannot be proven in this namespace. A file
-    /// grade cannot say `enforced`: a `confirmed` copy counts as `enforced` while
-    /// its `from` is `enforced` now, and never above the live `from`.
+    /// One copy as a restriction: its fact, and a placeholder unknown when `from`
+    /// cannot be proven in this namespace. A copy counts at the grade its file
+    /// declares for `from`; the live grade of `from` counts where `from` runs, on
+    /// the chain. A file grade cannot say `enforced`: a `confirmed` copy counts as
+    /// `enforced` only while its `from` is `enforced` now, never past the live `from`.
     fn restrict(&self, builder: CallBuilder, restriction: &Restriction) -> CallBuilder {
         let copy: &CopyItem = &restriction.copy;
         let from_enforced = self

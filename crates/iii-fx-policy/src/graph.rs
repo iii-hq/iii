@@ -109,7 +109,7 @@ pub enum Fact {
 }
 
 /// A `from` item: inherited evidence. It can only add restrictions at entry,
-/// at the grade the file declares for `from`.
+/// at the grade the file declares for `from` (`enforced` only while `from` is).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CopyItem {
     pub from: FunctionId,
