@@ -392,3 +392,32 @@ fn seal_control_fixture_round_trips_and_redacts_in_debug() {
     );
     assert!(ContentDigest::try_from(format!("sha256:{}", "A".repeat(64))).is_err());
 }
+
+/// R7 task 6: what a sealed guest keeps of the `III_*` names of its request env, and the address
+/// at which it reaches the host's loopback. Both sides of the wire pin these literals.
+#[test]
+fn sealed_guest_env_and_gateway_constants_are_pinned() {
+    use iii_sandbox_contract::{
+        SEALED_ENGINE_GATEWAY, SEALED_GUEST_ENV, sealed_engine_destination, sealed_engine_url,
+    };
+    assert_eq!(
+        SEALED_GUEST_ENV,
+        [
+            "III_COMPOSE_DIR",
+            "III_CONFIG_NAME",
+            "III_NAMESPACE",
+            "III_TOKEN"
+        ]
+    );
+    assert_eq!(SEALED_ENGINE_GATEWAY, "100.96.0.1");
+    let port = std::num::NonZeroU16::new(49_200).unwrap();
+    let grant = sealed_engine_destination(port);
+    assert_eq!(
+        to_value(&grant).unwrap(),
+        json!({"host": "100.96.0.1", "port": 49200})
+    );
+    assert_eq!(sealed_engine_url(port), "ws://127.0.0.1:49200");
+    for name in SEALED_GUEST_ENV {
+        assert!(!["III_URL", "III_ENGINE_URL", "III_WORKER_NAME", "III_FX"].contains(&name));
+    }
+}

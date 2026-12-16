@@ -172,6 +172,34 @@ impl WorkerStartSealedRequest {
     }
 }
 
+/// The `III_*` names of a sealed start's `env` that reach the guest, sorted. The adapter drops
+/// every other `III_*` name of the request; `III_URL`, `III_ENGINE_URL` and `III_WORKER_NAME`
+/// are its own and cannot be set here. `III_TOKEN` binds the guest's engine connections to the
+/// run; the others are values the worker reads, never an authority.
+pub const SEALED_GUEST_ENV: [&str; 4] = [
+    "III_COMPOSE_DIR",
+    "III_CONFIG_NAME",
+    "III_NAMESPACE",
+    "III_TOKEN",
+];
+
+/// Where a sealed guest reaches the host's loopback, on the VM and the jail alike: the adapter
+/// rewrites a loopback `engine_url` to it. Only an exact `{gateway, port}` grant opens a port.
+pub const SEALED_ENGINE_GATEWAY: &str = "100.96.0.1";
+
+/// The seal grant of an engine listener at host loopback `port`, as the guest dials it.
+pub fn sealed_engine_destination(port: NonZeroU16) -> SealDestination {
+    SealDestination {
+        host: SealHost(SEALED_ENGINE_GATEWAY.to_string()),
+        port,
+    }
+}
+
+/// The `engine_url` of a sealed start for an engine listener at host loopback `port`.
+pub fn sealed_engine_url(port: NonZeroU16) -> String {
+    format!("ws://127.0.0.1:{port}")
+}
+
 /// Identifies one boot; a restart requires a new receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
