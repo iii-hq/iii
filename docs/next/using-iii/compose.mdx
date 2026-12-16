@@ -1156,8 +1156,78 @@ Here `orders` does not start with a stale file, and `notes` starts with a warnin
 - A `package://` worker: the digest of its package is the proof of its files.
 - A `path://` worker with no `interface.json`, or with one that has no `source`.
 
-The engine gets no warning. The worker's `fx` group takes only `stale`: another key fails with
-`INVALID_COMPOSE_FILE`.
+The engine gets no warning. The worker's `fx` group takes only `stale` and `sealed`: another key
+fails with `INVALID_COMPOSE_FILE`.
+
+#### A sealed worker
+
+`fx.sealed: true` runs a worker only behind a seal. The sandbox adapter starts it in a VM or a jail,
+and the adapter selects which. The seal lets the worker reach only what its `interface.json`
+declares. The worker never runs without the seal: when Compose cannot seal it, it does not start.
+The key is a worker's own; the file's `fx` group does not take it.
+
+```yaml
+engine:
+  url: ws://127.0.0.1:49134
+containers:
+  # sandbox-libkrun: the project's sandbox adapter, as compose::add writes it.
+  orders:
+    worker: path://./orders
+    start_after: [sandbox-libkrun]
+    fx:
+      sealed: true
+    scripts:
+      build: iii call sandbox::build worker=orders
+      run: iii call sandbox::start worker=orders
+```
+
+| Requirement                                                                                                        | Otherwise                      |
+| ------------------------------------------------------------------------------------------------------------------ | ------------------------------ |
+| The worker runs in a VM: `scripts.build` is `iii call sandbox::build`, `scripts.run` is `iii call sandbox::start`. | `FX_SEALED_NEEDS_VM`           |
+| The worker is not the sandbox adapter.                                                                             | `FX_SEALED_ADAPTER`            |
+| `environment` does not set `III_TOKEN`.                                                                            | `FX_SEALED_RESERVED_ENV`       |
+| The file has an `engine:` section, so Compose starts the engine.                                                   | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
+| The adapter has contract 1.8 and the `worker.seal` feature.                                                        | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
+
+At each start, after the build, `pre_run`, and the compare, Compose makes the seal from
+`interface.json`, the worker's variables, and its configuration:
+
+- **Network.** The addresses of the effects, IPv4 only, at most 4096, and the engine's sealed
+  listener. No other address of the engine or of the host's loopback.
+- **Files and folders.** The paths of the effects. A folder is read-only: an effect that writes in a
+  folder stops the start. The adapter's `adapter::info` gives the limits in `seal_limits`. An
+  adapter without `seal_limits` takes one read-only folder alone, or at most 64 files.
+- **Protected files.** No grant is, holds, or is in the compose file, its lock, an `env_file`, or
+  `.iii`, by path or by link.
+
+The worker gets its own variables (`environment` and `env_file`) without `III_*` names, and
+`III_COMPOSE_DIR`, `III_CONFIG_NAME`, `III_NAMESPACE`, and `III_TOKEN`. It connects to the engine
+only through the sealed listener, with `III_TOKEN`. It can read only its own configuration entry,
+with `configuration::get`. The build runs without a seal, as for every VM worker.
+
+| Start refused before the worker runs                      | Code                                               |
+| --------------------------------------------------------- | -------------------------------------------------- |
+| `interface.json` does not give a seal                     | `FX_SEAL_NOT_COMPILED`, with each reason           |
+| An effect writes in a folder                              | `FX_SEAL_WRITABLE_FOLDER`                          |
+| More files or folders than the adapter takes              | `FX_SEAL_MOUNT_SET`                                |
+| A path or bundle worker reads the `worker-clients` folder | `FX_SEAL_LIBRARY`                                  |
+| An IPv6 address, or more than 4096 addresses              | `FX_SEAL_NETWORK_LIMIT`                            |
+| An address of the engine or of the host's loopback        | `FX_SEAL_OPERATOR_PLANE`                           |
+| A protected file                                          | `FX_SEAL_PROTECTED`                                |
+| No package identity                                       | `FX_SEAL_NO_PACKAGE`                               |
+| The adapter refuses the sealed start                      | `FX_SEAL_START_REFUSED`, with the adapter's S-code |
+
+These refusals, and the requirements above, are not retried: `restart` does not apply. A failure
+after the start (`FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, an engine code such as
+`FX_SEAL_BUSY`) stops the run, and `restart` applies. A diagnostic never shows a value of a variable
+or of the configuration.
+
+While the worker runs, Compose sends the seal's evidence to the engine every 2 seconds. When the
+evidence stops, the run ends with `FX_SEAL_LOST`, and `restart` applies. A stop first takes the
+worker's access away, then stops it, then sends the last evidence. A stop that the adapter does not
+confirm leaves the worker `failed` with `FX_SEAL_STOP_UNCONFIRMED`, and `restart` does not apply. A
+change to the worker (its entry, a variable, `config_override`, the package, or `interface.json`)
+restarts it with a new seal.
 
 ### Worker fields
 
@@ -1181,7 +1251,7 @@ key that is empty, holds `/` or `\`, starts with `.`, or holds a NUL fails with
 | `restart`         | string         | `no`                 | What happens after a failed start or a run-time exit. `no`, `on-failure`, or `always`.                     |
 | `scripts`         | mapping        | absent               | See below.                                                                                                 |
 | `runtime`         | mapping        | absent               | `base_image`: the image of the worker's VM. See [Binary packages in a VM](../reference/vm-workers#binary-packages).       |
-| `fx`              | mapping        | absent               | `stale`: over the file's `fx.stale`. See [A stale `interface.json`](#a-stale-interfacejson).               |
+| `fx`              | mapping        | absent               | `stale`: over the file's `fx.stale`. See [A stale `interface.json`](#a-stale-interfacejson). `sealed`: see [A sealed worker](#a-sealed-worker). |
 
 A private package has a scoped name, `package://@acme/ade` or
 `package://api.workers.iii.dev/@acme/ade`, and needs a registry token. See
@@ -1686,6 +1756,7 @@ argument, answers `invocation_failed` with a message that starts `handler error:
 | Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                            |
 | Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `IO_ERROR`                                                                                                                                                                                                                                                                                    |
 | VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED` |
+| Sealed workers      | `FX_SEALED_NEEDS_VM`, `FX_SEALED_ADAPTER`, `FX_SEALED_RESERVED_ENV`, `FX_SEAL_NEEDS_MANAGED_ENGINE`, `FX_SEAL_ADAPTER_UNSUPPORTED`, `FX_SEAL_NOT_COMPILED`, `FX_SEAL_WRITABLE_FOLDER`, `FX_SEAL_MOUNT_SET`, `FX_SEAL_LIBRARY`, `FX_SEAL_NETWORK_LIMIT`, `FX_SEAL_OPERATOR_PLANE`, `FX_SEAL_PROTECTED`, `FX_SEAL_NO_PACKAGE`, `FX_SEAL_START_REFUSED`, `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, `FX_SEAL_LOST`, `FX_SEAL_STOP_UNCONFIRMED`, `FX_SEAL_CONTROL`; from the engine, unchanged: `FX_SEAL_UNAVAILABLE`, `FX_SEAL_FORBIDDEN`, `FX_SEAL_UNBOUND`, `FX_SEAL_BUSY`, `FX_SEAL_GAP`, `FX_SEAL_INVALID`, `FX_BREACH_NOT_PERSISTED` |
 | Command line        | `FILE_REQUIRES_UP`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 These are literal diagnostic identifiers emitted by Compose, not worker categories.
