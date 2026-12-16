@@ -2342,12 +2342,22 @@ impl Project {
 
     /// Intentional shutdown: stop every local child, then clear the state.
     /// A daemon that exits on purpose leaves nothing behind to reconcile.
+    ///
+    /// iii fx: but a sealed stop the adapter did not confirm. Its record stays, so the next open
+    /// holds that worker until the adapter says that the run ended.
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         let operation_id = "shutdown".to_string();
         self.down(None, operation_id).await;
         self.post_runs.shutdown().await;
-        let _ = self.store.clear();
+        let mut kept = self.inner.lock().await.state.clone();
+        kept.containers
+            .retain(|_, record| lifecycle::holds_unconfirmed_stop(Some(record)));
+        let _ = if kept.containers.is_empty() {
+            self.store.clear()
+        } else {
+            self.store.save(&kept)
+        };
         self.engine.shutdown().await;
     }
 }
@@ -2583,6 +2593,93 @@ mod sealed_tests {
         assert_eq!(saved.containers["worker"].status, ChildStatus::Ready);
         child.stop(Duration::from_millis(100)).await;
         owner.stop(Duration::from_millis(100)).await;
+    }
+
+    /// iii fx: a shutdown keeps the record of a sealed stop the adapter did not confirm and
+    /// clears the rest. The project opened again still holds that worker: its `up` asks the
+    /// adapter about the exact boot first, and fails while it gets no answer.
+    #[tokio::test]
+    async fn a_shutdown_keeps_an_unconfirmed_sealed_stop_for_the_next_open() {
+        use crate::fx::seal::run::tests::{Fake, refused, started};
+        use crate::sandbox::tests::{answered, fake_engine_url, not_found};
+        let (url, mut called) = fake_engine_url(|function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            _ => not_found(),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "stop_timeout: 100ms\ncontainers:\n  api: {worker: path://./api, fx: {sealed: true}}\n  \
+             web: {worker: path://./web, fx: {sealed: true}}\n",
+        )
+        .unwrap();
+        let namespace = format!("sealed-shutdown-{}", uuid::Uuid::new_v4());
+        let open = || async {
+            let engine = Arc::new(EngineClient::connect(&url, "compose", "sealed"));
+            while !engine.is_connected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Project::open(
+                &namespace,
+                "shop".into(),
+                ComposeFile::load(&path).unwrap(),
+                engine,
+                url.clone(),
+            )
+            .await
+            .unwrap()
+        };
+        let boot = crate::state::VmRecord {
+            adapter: "sandbox-libkrun".into(),
+            namespace: "shop".into(),
+            vm_id: "vm-1".into(),
+            instance: 1,
+        };
+
+        let project = open().await;
+        let unconfirmed_stop = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        {
+            let mut inner = project.inner.lock().await;
+            for (key, fake) in [("api", Fake::new()), ("web", unconfirmed_stop)] {
+                let child = crate::lifecycle::Child::Sealed(started(&fake).await);
+                let mut record = crate::state::ChildRecord::from_child(&child, ChildStatus::Ready);
+                record.sealed_run = Some(boot.clone());
+                inner.state.containers.insert(key.into(), record);
+                inner.children.insert(key.into(), child);
+            }
+        }
+        project.shutdown().await;
+
+        let reopened = open().await;
+        {
+            let inner = reopened.inner.lock().await;
+            assert!(
+                !inner.state.containers.contains_key("api"),
+                "a confirmed stop is kept"
+            );
+            let web = &inner.state.containers["web"];
+            assert_eq!(web.status, ChildStatus::Failed);
+            assert_eq!(web.sealed_run, Some(boot));
+        }
+        while called.try_recv().is_ok() {}
+        let up = reopened.up(Some("web"), "up".into()).await;
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        assert_eq!(up.status, OpStatus::Failed, "{up:?}");
+        assert_eq!(up.primary_error.as_ref().unwrap().code, unconfirmed);
+        let mut asked = Vec::new();
+        while let Ok((function, data)) = called.try_recv() {
+            asked.push((function, data));
+        }
+        assert!(
+            asked.iter().any(|(function, data)| {
+                function == "sandbox-libkrun::worker::stop" && data["vm_id"] == "vm-1"
+            }),
+            "{asked:?}"
+        );
     }
 
     /// A project of one sealed worker `api` with `extra` in its entry, on a fake engine that
@@ -4193,6 +4290,7 @@ mod adapter_restart_tests {
                 status: recorded,
                 started_at: 0,
                 last_error: None,
+                sealed_run: None,
             },
         );
         store.save(&state).unwrap();
@@ -4429,6 +4527,7 @@ mod adapter_restart_tests {
                     status,
                     started_at: 0,
                     last_error: None,
+                    sealed_run: None,
                 },
             );
             assert_eq!(
@@ -4452,6 +4551,7 @@ mod adapter_restart_tests {
                 status: ChildStatus::Failed,
                 started_at: 0,
                 last_error: None,
+                sealed_run: None,
             },
         );
         let down = project.down(Some("own"), "down".into()).await;
