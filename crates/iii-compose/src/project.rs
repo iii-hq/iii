@@ -4193,6 +4193,7 @@ mod adapter_restart_tests {
                 status: recorded,
                 started_at: 0,
                 last_error: None,
+                sealed_run: None,
             },
         );
         store.save(&state).unwrap();
@@ -4429,6 +4430,7 @@ mod adapter_restart_tests {
                     status,
                     started_at: 0,
                     last_error: None,
+                    sealed_run: None,
                 },
             );
             assert_eq!(
@@ -4452,6 +4454,7 @@ mod adapter_restart_tests {
                 status: ChildStatus::Failed,
                 started_at: 0,
                 last_error: None,
+                sealed_run: None,
             },
         );
         let down = project.down(Some("own"), "down".into()).await;

@@ -1529,6 +1529,25 @@ pub(crate) async fn own_vm_ended(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
     }
 }
 
+/// iii fx: stops `boot`, the exact boot of a sealed run at the adapter that ran it, and says
+/// whether the adapter confirms that it ended. An S504 counts for this boot only. When another
+/// boot of its state is live (S503), that one must stop too.
+pub(crate) async fn stop_sealed_boot(ctx: &LifecycleCtx<'_>, boot: &VmRecord) -> bool {
+    if ctx.engine.has_exited() {
+        return false;
+    }
+    let (client, token, grace) = (
+        ctx.engine.client(),
+        ctx.sandbox_token,
+        ctx.file.stop_timeout,
+    );
+    let mut reply = worker_stop(client, boot, token, grace).await;
+    if let Some(live) = superseded_by(&reply, boot) {
+        reply = worker_stop(client, &live, token, grace).await;
+    }
+    says_ended(&reply)
+}
+
 /// Whether a `worker::stop` or `worker::status` reply says that the boot ended: stopped, exited,
 /// or gone from the adapter (S504). No answer, and a boot superseded by another, say nothing.
 fn says_ended(reply: &std::result::Result<WorkerStatus, iii_sdk::Error>) -> bool {
@@ -3423,6 +3442,7 @@ pub(crate) mod tests {
             status: ChildStatus::Failed,
             started_at: 1,
             last_error: Some("container 'vm' was not ready after 60s".into()),
+            sealed_run: None,
         };
         for mut records in [
             BTreeMap::from([("vm".to_string(), failed)]),
