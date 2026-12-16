@@ -26,8 +26,8 @@ use iii_sandbox_contract::{
     ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, BOUNDARY_JAIL, BOUNDARY_VM,
     ContentDigest, ControlSecret, SEAL_ARM, SEAL_ARM_DEADLINE_MS, SEAL_EVENTS, SEAL_READY,
     SEAL_REVOKE, SealArmRequest, SealBoundary, SealControlResponse, SealEventsRequest, SealId,
-    SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, State, TokenHash,
-    WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP, WorkerBuildRef,
+    SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, SealState, State,
+    TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP, WorkerBuildRef,
     WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerSource, WorkerStartSealedRequest,
     WorkerStartSealedResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest,
 };
@@ -81,10 +81,11 @@ const ENGINE_CODES: [&str; 7] = [
     "FX_SEAL_UNBOUND",
     "FX_SEAL_BUSY",
     "FX_SEAL_GAP",
-    "FX_SEAL_INVALID",
+    SEAL_INVALID,
     BREACH_NOT_PERSISTED,
 ];
 const BREACH_NOT_PERSISTED: &str = "FX_BREACH_NOT_PERSISTED";
+const SEAL_INVALID: &str = "FX_SEAL_INVALID";
 
 /// A call that did not succeed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,9 +396,40 @@ impl SealedRun {
             .map_err(|error| engine_refusal(&error, "the engine did not arm the seal"))?;
 
         // Armed: from here every failure revokes.
+        let payload = serde_json::to_value(&request).map_err(|error| {
+            Refusal::new(
+                START_REFUSED,
+                format!("the sealed start does not encode: {error}"),
+            )
+        })?;
         let receipt: WorkerStartSealedResponse =
-            match adapter_call(t, WORKER_START_SEALED, &request, START_TIMEOUT).await {
-                Ok(receipt) => receipt,
+            match t.adapter(WORKER_START_SEALED, payload, START_TIMEOUT).await {
+                Ok(reply) => match serde_json::from_value(reply.clone()) {
+                    Ok(receipt) => receipt,
+                    // A success that does not read: the boot may run. Stop the run it names
+                    // when it is this seal's; else the adapter's lease stops it.
+                    Err(error) => {
+                        let run = reply
+                            .get("run")
+                            .cloned()
+                            .and_then(|run| serde_json::from_value::<SealRun>(run).ok())
+                            .filter(|run| run.seal_id == arm.seal_id);
+                        let refusal = Refusal::new(
+                            RECEIPT,
+                            format!(
+                                "the adapter's answer to the sealed start does not read ({error}); \
+                                 the seal is revoked, {}",
+                                if run.is_some() {
+                                    "and the run it names is stopped"
+                                } else {
+                                    "and the adapter's lease stops a boot that did start"
+                                }
+                            ),
+                        );
+                        let boot = run.as_ref().map(|run| (start.auth.as_str(), run));
+                        return Err(failed(t, &revoke, boot, refusal).await);
+                    }
+                },
                 // No answer says nothing of the boot: the adapter's lease stops one that started.
                 Err(error) if error.transient => {
                     let refusal = Refusal::new(
@@ -571,9 +603,10 @@ impl Inner {
     }
 
     /// Reads the page after `live.cursor` and relays it. `last` is the one final page after the
-    /// revoke (X3): it records breaches only. `Err` is terminal for the run: a page that does not
-    /// hold, or an engine answer that ends the binding.
-    async fn relay(&self, live: &mut Live, last: bool) -> Result<(), Refusal> {
+    /// revoke (X3): it records breaches only. `Ok(true)` when the engine took the page,
+    /// `Ok(false)` when a call did not answer. `Err` is terminal for the run: a page that does
+    /// not hold, or an engine answer that ends the binding.
+    async fn relay(&self, live: &mut Live, last: bool) -> Result<bool, Refusal> {
         let transport = self.transport.as_ref();
         if !last && self.reestablish.load(Ordering::SeqCst) {
             for result in [
@@ -582,7 +615,7 @@ impl Inner {
             ] {
                 match result {
                     Ok(_) => {}
-                    Err(error) if error.transient => return Ok(()),
+                    Err(error) if error.transient => return Ok(false),
                     Err(error) => {
                         return Err(engine_refusal(
                             &error,
@@ -609,7 +642,7 @@ impl Inner {
         let page: WorkerSealEventsResponse =
             match adapter_call(transport, WORKER_SEAL_EVENTS, &request, budget).await {
                 Ok(page) => page,
-                Err(error) if error.transient => return Ok(()),
+                Err(error) if error.transient => return Ok(false),
                 Err(error) => {
                     let code = error.code.as_deref().unwrap_or("no code");
                     return Err(Refusal::new(
@@ -637,11 +670,19 @@ impl Inner {
         match relayed {
             Ok(answer) => {
                 live.cursor = answer.cursor.unwrap_or(next);
-                Ok(())
+                // Lost events: the engine holds the run invalid, so it ends now.
+                if !last && answer.state == SealState::Invalid {
+                    return Err(Refusal::new(
+                        SEAL_INVALID,
+                        "the adapter lost events of the run: the engine holds its evidence \
+                         incomplete",
+                    ));
+                }
+                Ok(true)
             }
             Err(error) if error.transient => {
                 self.reestablish.store(true, Ordering::SeqCst);
-                Ok(())
+                Ok(false)
             }
             Err(error) => {
                 // The engine took this page and moved its cursor before its breach table write
@@ -652,6 +693,30 @@ impl Inner {
                 Err(engine_refusal(&error, "the engine refused a page"))
             }
         }
+    }
+
+    /// The one final page. `Err` when the engine did not take it: the run's last evidence may be
+    /// missing there, so the run does not end clean, whether or not the boot stopped.
+    async fn final_page(&self, live: &mut Live) -> Result<(), Refusal> {
+        let refusal = match self.relay(live, true).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => Refusal::new(
+                LOST,
+                "the final evidence of the run did not reach the engine: no answer in time",
+            ),
+            Err(refusal) => Refusal::new(
+                refusal.code,
+                format!(
+                    "the final evidence of the run did not reach the engine: {}",
+                    refusal.reason
+                ),
+            ),
+        };
+        crate::report::daemon_line(
+            &format!("{}: {}: {}", self.worker, refusal.code, refusal.reason),
+            true,
+        );
+        Err(refusal)
     }
 
     /// The boot's state at the adapter; `None` when it did not answer.
@@ -707,11 +772,12 @@ impl Inner {
             stop_wait(grace),
         )
         .await;
+        let mut undelivered = None;
         let status = match stopped {
             Ok(status) if ended(&status) => {
                 // The final page, after the confirmed reap.
                 if !lost {
-                    let _ = self.relay(&mut live, true).await;
+                    undelivered = self.final_page(&mut live).await.err();
                 }
                 crate::sandbox::vm_exit(status.exit_code, status.signal)
             }
@@ -725,7 +791,7 @@ impl Inner {
                 crate::sandbox::vm_exit(Some(1), None)
             }
         };
-        if let Some(failure) = failure {
+        for failure in [failure, undelivered].into_iter().flatten() {
             lock(&self.failure).get_or_insert(failure);
         }
         let _ = self.exit.send(Some(status));
@@ -745,7 +811,9 @@ impl Inner {
             &self.revoke(SealRevokeReason::Stop),
         )
         .await;
-        let _ = self.relay(&mut live, true).await;
+        if let Err(undelivered) = self.final_page(&mut live).await {
+            lock(&self.failure).get_or_insert(undelivered);
+        }
         let _ = self.exit.send(Some(crate::sandbox::vm_exit(
             status.exit_code,
             status.signal,
@@ -763,7 +831,7 @@ async fn supervise(inner: Arc<Inner>) {
             }
             match inner.relay(&mut live, false).await {
                 Err(refusal) => Err(refusal),
-                Ok(()) => inner.status().await,
+                Ok(_) => inner.status().await,
             }
         };
         match outcome {
