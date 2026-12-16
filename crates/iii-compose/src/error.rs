@@ -223,6 +223,37 @@ pub enum ComposeError {
     )]
     SandboxBinaryWithoutBaseImage { container: String, package: String },
 
+    /// iii fx: `fx.sealed` on a container that does not run in a VM.
+    #[error(
+        "container '{container}': fx.sealed runs a worker only in a sandbox: set scripts.build to \
+         `iii call sandbox::build worker={container}` and scripts.run to \
+         `iii call sandbox::start worker={container}`, or remove fx.sealed"
+    )]
+    FxSealedNeedsVm { container: String },
+
+    /// iii fx: `fx.sealed` on the sandbox adapter container.
+    #[error(
+        "container '{container}' is the sandbox adapter, which runs on the host: remove its \
+         fx.sealed"
+    )]
+    FxSealedAdapter { container: String },
+
+    /// iii fx: a sealed container sets a variable Compose sets for its guest.
+    #[error(
+        "container '{container}': {name} is set by Compose for a sealed worker: remove it from \
+         environment"
+    )]
+    FxSealedReservedEnv { container: String, name: String },
+
+    /// iii fx: a sealed start does not go on, or a sealed run ended. `code` is an `FX_SEAL_*`
+    /// code of Compose or of the engine; `reason` holds no value of the seal.
+    #[error("container '{container}': sealed start: {code}: {reason}")]
+    SealRefused {
+        container: String,
+        code: &'static str,
+        reason: String,
+    },
+
     #[error(
         "container '{container}': scripts.run is iii call sandbox::start, but it is neither a bundle \
          package, a binary package, nor a path:// worker whose iii.worker.yaml sets runtime.base_image"
@@ -903,6 +934,10 @@ impl ComposeError {
             }
             Self::SandboxAdapterTooOld { .. } => "SANDBOX_ADAPTER_TOO_OLD",
             Self::InterfaceStale { .. } => "INTERFACE_STALE",
+            Self::FxSealedNeedsVm { .. } => "FX_SEALED_NEEDS_VM",
+            Self::FxSealedAdapter { .. } => "FX_SEALED_ADAPTER",
+            Self::FxSealedReservedEnv { .. } => "FX_SEALED_RESERVED_ENV",
+            Self::SealRefused { code, .. } => code,
             Self::SandboxRunNotAVmWorker { .. } => "SANDBOX_RUN_NOT_A_VM_WORKER",
             Self::SandboxBuildWithoutRun { .. } => "SANDBOX_BUILD_WITHOUT_RUN",
             Self::SandboxRunWithoutBuild { .. } => "SANDBOX_RUN_WITHOUT_BUILD",

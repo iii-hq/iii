@@ -521,6 +521,7 @@ pub(crate) fn validate_script_rules(file: &ComposeFile) -> Result<()> {
 
 /// The rules of [`validate_scripts`]; `no_vm_here` refuses any container that runs in a VM.
 fn check_scripts(file: &ComposeFile, no_vm_here: bool) -> Result<()> {
+    check_sealed(file)?;
     for (key, container) in &file.containers {
         let scripts = &container.scripts;
         // A binary's scripts run on the host like any other's; one in a VM needs its image.
@@ -573,6 +574,39 @@ fn check_scripts(file: &ComposeFile, no_vm_here: bool) -> Result<()> {
             return Err(ComposeError::SandboxRunWithoutBuild {
                 container: key.clone(),
                 build: build.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The rules of `fx.sealed` (R7 task 6): a sealed worker runs in a VM, the adapter is never one,
+/// and Compose alone sets `III_TOKEN` of the guest.
+fn check_sealed(file: &ComposeFile) -> Result<()> {
+    let sealed: Vec<(&String, &Container)> = file
+        .containers
+        .iter()
+        .filter(|(_, container)| container.fx.sealed)
+        .collect();
+    if sealed.is_empty() {
+        return Ok(());
+    }
+    let adapter = adapter_key(file, adapter_name(file))?;
+    for (key, container) in sealed {
+        if adapter.as_deref() == Some(key.as_str()) {
+            return Err(ComposeError::FxSealedAdapter {
+                container: key.clone(),
+            });
+        }
+        if !runs_in_vm(container) {
+            return Err(ComposeError::FxSealedNeedsVm {
+                container: key.clone(),
+            });
+        }
+        if container.environment.contains_key("III_TOKEN") {
+            return Err(ComposeError::FxSealedReservedEnv {
+                container: key.clone(),
+                name: "III_TOKEN".to_string(),
             });
         }
     }
@@ -1926,6 +1960,23 @@ pub(crate) async fn call<T: serde::de::DeserializeOwned>(
         .unwrap_or(Err(iii_sdk::Error::Timeout))
 }
 
+/// [`call`] of any function: `function_id` in `namespace`.
+pub(crate) async fn call_id<T: serde::de::DeserializeOwned>(
+    client: &IIIClient,
+    function_id: String,
+    namespace: &str,
+    request: &impl serde::Serialize,
+    timeout: Duration,
+) -> std::result::Result<T, iii_sdk::Error> {
+    let sent = async {
+        connection(client, true).await;
+        send_id(client, function_id, namespace, request, timeout).await
+    };
+    tokio::time::timeout(timeout, sent)
+        .await
+        .unwrap_or(Err(iii_sdk::Error::Timeout))
+}
+
 /// [`call`] without its wait for the connection: one that is down when this
 /// begins, or drops, ends it at once as `NotConnected`.
 async fn send<T: serde::de::DeserializeOwned>(
@@ -1936,8 +1987,25 @@ async fn send<T: serde::de::DeserializeOwned>(
     request: &impl serde::Serialize,
     timeout: Duration,
 ) -> std::result::Result<T, iii_sdk::Error> {
+    send_id(
+        client,
+        adapter_function_id(adapter, suffix),
+        namespace,
+        request,
+        timeout,
+    )
+    .await
+}
+
+async fn send_id<T: serde::de::DeserializeOwned>(
+    client: &IIIClient,
+    function_id: String,
+    namespace: &str,
+    request: &impl serde::Serialize,
+    timeout: Duration,
+) -> std::result::Result<T, iii_sdk::Error> {
     let request = CallRequest {
-        function_id: adapter_function_id(adapter, suffix),
+        function_id,
         payload: serde_json::to_value(request)?,
         action: None,
         timeout_ms: Some(timeout.as_millis() as u64),
@@ -3945,6 +4013,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// `fx.sealed` runs only in a VM, never on the adapter itself, and Compose alone sets
+    /// `III_TOKEN` of a sealed guest (R7 task 6).
+    #[test]
+    fn fx_sealed_needs_the_vm_scripts_is_refused_on_the_adapter_and_refuses_a_user_iii_token() {
+        let dir = tempfile::tempdir().unwrap();
+        manifest(dir.path(), "vm", VM_MANIFEST);
+        manifest(dir.path(), "host", "scripts: {start: run}\n");
+        manifest(
+            dir.path(),
+            "sb",
+            "name: sandbox-libkrun\nscripts: {start: run}\n",
+        );
+        let check = |containers: &str| {
+            let file = parse(dir.path(), &format!("containers:\n{containers}"));
+            check_scripts(&file, false).err().map(|error| error.code())
+        };
+        let vm = "start_after: [sb], scripts: {build: iii call sandbox::build worker=vm, run: iii call sandbox::start worker=vm}";
+        let sb = "  sb: {worker: path://./sb}\n";
+        for (containers, code) in [
+            (
+                format!("{sb}  vm: {{worker: path://./vm, fx: {{sealed: true}}, {vm}}}\n"),
+                None,
+            ),
+            (
+                "  host: {worker: path://./host, fx: {sealed: true}}\n".to_string(),
+                Some("FX_SEALED_NEEDS_VM"),
+            ),
+            (
+                "  sb: {worker: path://./sb, fx: {sealed: true}}\n".to_string(),
+                Some("FX_SEALED_ADAPTER"),
+            ),
+            (
+                format!(
+                    "{sb}  vm: {{worker: path://./vm, fx: {{sealed: true}}, environment: {{III_TOKEN: x}}, {vm}}}\n"
+                ),
+                Some("FX_SEALED_RESERVED_ENV"),
+            ),
+            // An unsealed container keeps its own III_TOKEN.
+            (
+                "  host: {worker: path://./host, environment: {III_TOKEN: x}}\n".to_string(),
+                None,
+            ),
+        ] {
+            assert_eq!(check(&containers), code, "{containers}");
+        }
+    }
+
     /// `destroy` answers S509 while the adapter aborts a stopped build of the same state: it is
     /// asked again, and a refusal that outlasts the grace only leaves the state behind.
     #[tokio::test]
@@ -4041,6 +4156,7 @@ pub(crate) mod tests {
                     contract: contract::ContractVersion::CURRENT,
                     features: advertised.clone(),
                     boundaries: None,
+                    seal_limits: None,
                 }),
                 "sandbox-libkrun::worker::destroy" => answered(serde_json::json!({
                     "destroyed": true,
@@ -4265,7 +4381,7 @@ pub(crate) mod tests {
         sleep.arg("60");
         let mut children = crate::lifecycle::Children::from([(
             "api".to_string(),
-            crate::process::spawn_supervised(sleep).unwrap(),
+            crate::process::spawn_supervised(sleep).unwrap().into(),
         )]);
 
         // After the start, `worker-clients` becomes a link out of the folder.

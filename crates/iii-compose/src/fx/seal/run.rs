@@ -1,0 +1,833 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! A sealed run, driven by the Compose daemon (R7 task 6). Arm the engine, start the worker
+//! through `worker::start-sealed`, bind the receipt, relay every event page, and revoke first on
+//! every way out. A failure before the receipt starts no worker code; a failure after it stops
+//! the run. Nothing falls back to `worker::start`.
+//!
+//! ```text
+//!  start: arm ─► start-sealed ─► receipt check ─► package post == pre ─► ready (Live)
+//!  every tick: seal-events ─► engine events ─► worker::status
+//!  stop:  catch-up page ─► revoke ─► worker::stop ─► final page ("final": true)
+//!  lost:  revoke{lost} ─► worker::stop
+//! ```
+
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use iii_sandbox_contract::{
+    ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, ContentDigest, ControlSecret, SEAL_ARM,
+    SEAL_EVENTS, SEAL_READY, SEAL_REVOKE, SealArmRequest, SealControlResponse, SealEventsRequest,
+    SealId, SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, State,
+    TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP, WorkerBuildRef,
+    WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerSource, WorkerStartSealedRequest,
+    WorkerStartSealedResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+
+use super::CompiledSeal;
+use super::checks::{
+    ADAPTER_UNSUPPORTED, CONTROL, LOST, PACKAGE_CHANGED, RECEIPT, Refusal, START_REFUSED,
+    STOP_UNCONFIRMED,
+};
+use crate::process::Outcome;
+
+/// How often a live run's events are relayed: well inside the engine's lease.
+pub const TICK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2_000 });
+/// `worker::start-sealed` boots the guest.
+const START_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Every other call's budget.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Engine control codes a sealed start passes through unchanged.
+const ENGINE_CODES: [&str; 7] = [
+    "FX_SEAL_UNAVAILABLE",
+    "FX_SEAL_FORBIDDEN",
+    "FX_SEAL_UNBOUND",
+    "FX_SEAL_BUSY",
+    "FX_SEAL_GAP",
+    "FX_SEAL_INVALID",
+    BREACH_NOT_PERSISTED,
+];
+const BREACH_NOT_PERSISTED: &str = "FX_BREACH_NOT_PERSISTED";
+
+/// A call that did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallError {
+    /// The remote code: an S-code of the adapter, or an engine code.
+    pub code: Option<String>,
+    pub message: String,
+    /// No answer came: no connection, or a timeout. The next tick asks again.
+    pub transient: bool,
+}
+
+impl CallError {
+    fn is(&self, code: &str) -> bool {
+        self.code.as_deref() == Some(code)
+    }
+}
+
+/// The calls of a sealed run. The daemon's is [`ClientTransport`]; tests record them.
+pub trait SealTransport: Send + Sync + 'static {
+    /// `<adapter>::<suffix>` in the adapter's namespace.
+    fn adapter(
+        &self,
+        suffix: &'static str,
+        payload: Value,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<Value, CallError>>;
+    /// A function of the engine, such as `engine::fx::seal::arm`.
+    fn engine(
+        &self,
+        function: &'static str,
+        payload: Value,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<Value, CallError>>;
+    /// Copies the log of boot `vm_id` to the container's log while it runs. Ends when the stream
+    /// closes.
+    fn follow_logs(&self, auth: String, vm_id: String) -> BoxFuture<'_, ()>;
+}
+
+async fn adapter_call<T: DeserializeOwned>(
+    transport: &dyn SealTransport,
+    suffix: &'static str,
+    request: &impl Serialize,
+    timeout: Duration,
+) -> Result<T, CallError> {
+    let payload = serde_json::to_value(request).map_err(invalid)?;
+    let reply = transport.adapter(suffix, payload, timeout).await?;
+    serde_json::from_value(reply).map_err(invalid)
+}
+
+async fn engine_call(
+    transport: &dyn SealTransport,
+    function: &'static str,
+    request: &impl Serialize,
+) -> Result<SealControlResponse, CallError> {
+    let payload = serde_json::to_value(request).map_err(invalid)?;
+    let reply = transport.engine(function, payload, CALL_TIMEOUT).await?;
+    serde_json::from_value(reply).map_err(invalid)
+}
+
+fn invalid(error: serde_json::Error) -> CallError {
+    CallError {
+        code: None,
+        message: format!("the answer does not read: {error}"),
+        transient: false,
+    }
+}
+
+/// Refuses an adapter that cannot seal: absent, silent, or without `worker.seal`. Gives the
+/// grants one sealed run of it takes.
+pub async fn check_adapter(transport: &dyn SealTransport) -> Result<SealLimits, Refusal> {
+    let info: AdapterInfo = adapter_call(
+        transport,
+        ADAPTER_INFO_SUFFIX,
+        &AdapterInfoRequest {},
+        CALL_TIMEOUT,
+    )
+    .await
+    .map_err(|error| {
+        Refusal::new(
+            ADAPTER_UNSUPPORTED,
+            format!(
+                "the sandbox adapter does not answer adapter::info ({}); start or install it",
+                error.message
+            ),
+        )
+    })?;
+    if info.supports_worker_seal() {
+        return Ok(info.seal_mount_limits());
+    }
+    Err(Refusal::new(
+        ADAPTER_UNSUPPORTED,
+        format!(
+            "sandbox adapter {} {} cannot seal a worker here: a sealed worker needs contract \
+             1.8 with worker.seal, which a Linux host with a VM or jail boundary has",
+            info.adapter, info.adapter_version
+        ),
+    ))
+}
+
+/// The engine code of `error` as a refusal; one Compose does not name is [`CONTROL`].
+fn engine_refusal(error: &CallError, what: &str) -> Refusal {
+    let code = ENGINE_CODES
+        .into_iter()
+        .find(|code| error.is(code))
+        .unwrap_or(CONTROL);
+    Refusal::new(code, format!("{what}: {}", error.message))
+}
+
+/// A sealed start failed after `arm`: stop the boot, if there is one, then revoke.
+async fn failed(
+    transport: &dyn SealTransport,
+    revoke: &SealRevokeRequest,
+    boot: Option<(&str, &SealRun)>,
+    refusal: Refusal,
+) -> Refusal {
+    if let Some((auth, run)) = boot {
+        let _ = adapter_call::<WorkerStatus>(
+            transport,
+            WORKER_STOP,
+            &WorkerStopRequest {
+                auth: auth.to_string(),
+                vm_id: run.vm_id.clone(),
+                instance: run.instance.get(),
+                grace_ms: 0,
+            },
+            CALL_TIMEOUT,
+        )
+        .await;
+    }
+    let _ = engine_call(transport, SEAL_REVOKE, revoke).await;
+    refusal
+}
+
+/// What one sealed start needs beside the seal.
+pub struct SealedStart {
+    pub control: ControlSecret,
+    /// The project namespace.
+    pub namespace: String,
+    /// The container key: the guest's worker name.
+    pub worker: String,
+    /// The project's sandbox token.
+    pub auth: String,
+    pub state_key: String,
+    pub source: WorkerSource,
+    /// [`super::guest_env::guest_env`], with the run token as `III_TOKEN`.
+    pub env: std::collections::BTreeMap<String, String>,
+    /// The run token of `env`.
+    pub token: String,
+    pub engine_url: String,
+    pub build: Option<WorkerBuildRef>,
+    pub seal: CompiledSeal,
+    /// The package identity before the start.
+    pub package: ContentDigest,
+    /// The operator's fx, the value `III_FX` would hold.
+    pub fx: Option<Value>,
+    /// The guest's `III_CONFIG_NAME`: the one entry it may read with `configuration::get`.
+    pub config_name: Option<String>,
+}
+
+/// 32 random bytes as lowercase hex: the run token of a sealed start.
+pub fn run_token() -> Result<String, Refusal> {
+    random_hex::<32>()
+}
+
+fn random_hex<const N: usize>() -> Result<String, Refusal> {
+    let mut bytes = [0_u8; N];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|error| Refusal::new(START_REFUSED, format!("no random bytes: {error}")))?;
+    Ok(hex::encode(bytes))
+}
+
+/// One live sealed run. Dropped without [`Self::stop`], it ends its tasks: the adapter's lease
+/// then stops the guest, and the engine drops the binding with the daemon's connection.
+pub struct SealedRun {
+    inner: Arc<Inner>,
+    exit: watch::Receiver<Option<ExitStatus>>,
+    tasks: StdMutex<Vec<JoinHandle<()>>>,
+}
+
+struct Inner {
+    transport: Arc<dyn SealTransport>,
+    control: ControlSecret,
+    namespace: String,
+    worker: String,
+    auth: String,
+    state_key: String,
+    arm: SealArmRequest,
+    ready: SealReadyRequest,
+    run: SealRun,
+    live: Mutex<Live>,
+    exit: watch::Sender<Option<ExitStatus>>,
+    /// The engine connection dropped: arm and ready again before the next page.
+    reestablish: AtomicBool,
+    stop_unconfirmed: AtomicBool,
+    /// Why the run ended on its own, when it was not a stop or the guest's exit.
+    failure: StdMutex<Option<Refusal>>,
+}
+
+struct Live {
+    cursor: u64,
+    ended: bool,
+}
+
+impl SealedRun {
+    /// Starts a sealed run. `package_now` reads the package identity after the receipt; it must
+    /// equal `start.package`.
+    pub async fn start(
+        transport: Arc<dyn SealTransport>,
+        start: SealedStart,
+        package_now: impl FnOnce() -> Result<ContentDigest, String>,
+    ) -> Result<SealedRun, Refusal> {
+        let seal_id = SealId::try_from(random_hex::<16>()?)
+            .map_err(|error| Refusal::new(START_REFUSED, error))?;
+        let arm = SealArmRequest {
+            control_token: start.control.clone(),
+            namespace: start.namespace.clone(),
+            worker: start.worker.clone(),
+            seal_id: seal_id.clone(),
+            generation: ContentDigest::try_from(start.seal.digest.clone())
+                .map_err(|error| Refusal::new(START_REFUSED, error.to_string()))?,
+            package: start.package.clone(),
+            token_hash: TokenHash::of(&start.token),
+            fx: start.fx.clone(),
+            config_name: start.config_name.clone(),
+        };
+        let revoke = SealRevokeRequest {
+            control_token: start.control.clone(),
+            namespace: start.namespace.clone(),
+            worker: start.worker.clone(),
+            seal_id: seal_id.clone(),
+            reason: SealRevokeReason::Failed,
+        };
+        let request = WorkerStartSealedRequest {
+            auth: start.auth.clone(),
+            state_key: start.state_key.clone(),
+            worker_name: start.worker.clone(),
+            source: start.source,
+            env: start.env,
+            engine_url: start.engine_url,
+            build: start.build,
+            seal: start.seal.into_seal(seal_id),
+        };
+        // Lexical checks first: nothing is armed for a request the adapter must refuse.
+        request.validate().map_err(|error| {
+            Refusal::new(
+                START_REFUSED,
+                format!("the sealed start is invalid: {error}"),
+            )
+        })?;
+        let t = transport.as_ref();
+        engine_call(t, SEAL_ARM, &arm)
+            .await
+            .map_err(|error| engine_refusal(&error, "the engine did not arm the seal"))?;
+
+        // Armed: from here every failure revokes.
+        let receipt: WorkerStartSealedResponse =
+            match adapter_call(t, WORKER_START_SEALED, &request, START_TIMEOUT).await {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    let code = error.code.as_deref().unwrap_or("no code");
+                    let refusal = Refusal::new(
+                        START_REFUSED,
+                        format!(
+                            "the adapter refused the sealed start ({code}): {}; no worker code \
+                             ran, and it is never retried unsealed",
+                            error.message
+                        ),
+                    );
+                    return Err(failed(t, &revoke, None, refusal).await);
+                }
+            };
+        let boot = Some((start.auth.as_str(), &receipt.run));
+        if let Err(error) = receipt.validate_for(&request) {
+            return Err(failed(t, &revoke, boot, Refusal::new(RECEIPT, error)).await);
+        }
+        let package = match package_now() {
+            Ok(package) if package == start.package => package,
+            _ => {
+                let refusal = Refusal::new(
+                    PACKAGE_CHANGED,
+                    "the package changed while the worker started; start it again",
+                );
+                return Err(failed(t, &revoke, boot, refusal).await);
+            }
+        };
+        let ready = SealReadyRequest {
+            control_token: start.control.clone(),
+            namespace: start.namespace.clone(),
+            worker: start.worker.clone(),
+            package,
+            receipt: receipt.clone(),
+        };
+        if let Err(error) = engine_call(t, SEAL_READY, &ready).await {
+            let refusal = engine_refusal(&error, "the engine did not take the receipt");
+            return Err(failed(t, &revoke, boot, refusal).await);
+        }
+
+        let (exit, exit_rx) = watch::channel(None);
+        let inner = Arc::new(Inner {
+            transport: transport.clone(),
+            control: start.control,
+            namespace: start.namespace,
+            worker: start.worker,
+            auth: start.auth,
+            state_key: start.state_key,
+            arm,
+            ready,
+            run: receipt.run,
+            live: Mutex::new(Live {
+                cursor: 0,
+                ended: false,
+            }),
+            exit,
+            reestablish: AtomicBool::new(false),
+            stop_unconfirmed: AtomicBool::new(false),
+            failure: StdMutex::new(None),
+        });
+        let supervisor = tokio::spawn(supervise(inner.clone()));
+        let logs = tokio::spawn({
+            let inner = inner.clone();
+            async move { follow_logs(inner).await }
+        });
+        Ok(SealedRun {
+            inner,
+            exit: exit_rx,
+            tasks: StdMutex::new(vec![supervisor, logs]),
+        })
+    }
+
+    /// The boot this run is.
+    pub fn run(&self) -> &SealRun {
+        &self.inner.run
+    }
+
+    /// `Exited` once the run ended: stopped, lost, or the guest's own end.
+    pub fn poll(&self) -> Outcome {
+        match *self.exit.borrow() {
+            Some(status) => Outcome::Exited(status),
+            None => Outcome::Running,
+        }
+    }
+
+    /// Why the run ended on its own, when it was not the guest's exit.
+    pub fn failure(&self) -> Option<Refusal> {
+        lock(&self.inner.failure).clone()
+    }
+
+    /// Whether the last stop was not confirmed by the adapter.
+    pub fn stop_unconfirmed(&self) -> bool {
+        self.inner.stop_unconfirmed.load(Ordering::SeqCst)
+    }
+
+    /// Stops the run: catch-up page, revoke with `reason`, `worker::stop`, final page.
+    /// Idempotent; a run that already ended is left as it is. Boxed here, so the stop of a
+    /// process child does not hold its frame.
+    pub fn stop(&self, reason: SealRevokeReason, grace: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.inner.end(reason, grace, None).await;
+            self.halt_tasks().await;
+        })
+    }
+
+    async fn halt_tasks(&self) {
+        let tasks = std::mem::take(&mut *lock(&self.tasks));
+        for task in tasks {
+            // The log follower ends with the boot; give it a moment to copy the last lines.
+            let abort = task.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+        }
+    }
+}
+
+impl Drop for SealedRun {
+    fn drop(&mut self) {
+        for task in lock(&self.tasks).drain(..) {
+            task.abort();
+        }
+    }
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Inner {
+    fn revoke(&self, reason: SealRevokeReason) -> SealRevokeRequest {
+        SealRevokeRequest {
+            control_token: self.control.clone(),
+            namespace: self.namespace.clone(),
+            worker: self.worker.clone(),
+            seal_id: self.run.seal_id.clone(),
+            reason,
+        }
+    }
+
+    /// Reads the page after `live.cursor` and relays it. `last` is the one final page after the
+    /// revoke (X3): it records breaches only. `Err` is terminal for the run: a page that does not
+    /// hold, or an engine answer that ends the binding.
+    async fn relay(&self, live: &mut Live, last: bool) -> Result<(), Refusal> {
+        let transport = self.transport.as_ref();
+        if !last && self.reestablish.load(Ordering::SeqCst) {
+            for result in [
+                engine_call(transport, SEAL_ARM, &self.arm).await,
+                engine_call(transport, SEAL_READY, &self.ready).await,
+            ] {
+                match result {
+                    Ok(_) => {}
+                    Err(error) if error.transient => return Ok(()),
+                    Err(error) => {
+                        return Err(engine_refusal(
+                            &error,
+                            "the engine did not take the run back",
+                        ));
+                    }
+                }
+            }
+            self.reestablish.store(false, Ordering::SeqCst);
+        }
+        let after = live.cursor;
+        let request = WorkerSealEventsRequest {
+            auth: self.auth.clone(),
+            state_key: self.state_key.clone(),
+            run: self.run.clone(),
+            after,
+        };
+        let page: WorkerSealEventsResponse =
+            match adapter_call(transport, WORKER_SEAL_EVENTS, &request, CALL_TIMEOUT).await {
+                Ok(page) => page,
+                Err(error) if error.transient => return Ok(()),
+                Err(error) => {
+                    let code = error.code.as_deref().unwrap_or("no code");
+                    return Err(Refusal::new(
+                        LOST,
+                        format!("the adapter lost the run's events ({code})"),
+                    ));
+                }
+            };
+        page.validate_for(&request)
+            .map_err(|error| Refusal::new(LOST, format!("a page does not hold: {error}")))?;
+        let next = page.next;
+        let relayed = engine_call(
+            transport,
+            SEAL_EVENTS,
+            &SealEventsRequest {
+                control_token: self.control.clone(),
+                namespace: self.namespace.clone(),
+                worker: self.worker.clone(),
+                after,
+                page,
+                last,
+            },
+        )
+        .await;
+        match relayed {
+            Ok(answer) => {
+                live.cursor = answer.cursor.unwrap_or(next);
+                Ok(())
+            }
+            Err(error) if error.transient => {
+                self.reestablish.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) => Err(engine_refusal(&error, "the engine refused a page")),
+        }
+    }
+
+    /// The boot's state at the adapter; `None` when it did not answer.
+    async fn status(&self) -> Result<Option<WorkerStatus>, Refusal> {
+        let request = WorkerStatusRequest {
+            auth: self.auth.clone(),
+            vm_id: self.run.vm_id.clone(),
+            instance: self.run.instance.get(),
+        };
+        match adapter_call(
+            self.transport.as_ref(),
+            WORKER_STATUS,
+            &request,
+            CALL_TIMEOUT,
+        )
+        .await
+        {
+            Ok(status) => Ok(Some(status)),
+            Err(error) if error.transient => Ok(None),
+            Err(error) => Err(Refusal::new(
+                LOST,
+                format!(
+                    "the adapter lost the run ({})",
+                    error.code.as_deref().unwrap_or("no code")
+                ),
+            )),
+        }
+    }
+
+    /// Ends the run once. `failure` is why it ended on its own; `None` for a stop.
+    async fn end(&self, reason: SealRevokeReason, grace: Duration, failure: Option<Refusal>) {
+        let mut live = self.live.lock().await;
+        if live.ended {
+            return;
+        }
+        live.ended = true;
+        let transport = self.transport.as_ref();
+        let lost = reason == SealRevokeReason::Lost;
+        if !lost {
+            // The catch-up page: what the guest did up to now reaches the engine first.
+            let _ = self.relay(&mut live, false).await;
+        }
+        let _ = engine_call(transport, SEAL_REVOKE, &self.revoke(reason)).await;
+        let stopped = adapter_call::<WorkerStatus>(
+            transport,
+            WORKER_STOP,
+            &WorkerStopRequest {
+                auth: self.auth.clone(),
+                vm_id: self.run.vm_id.clone(),
+                instance: self.run.instance.get(),
+                grace_ms: grace.as_millis() as u64,
+            },
+            grace + CALL_TIMEOUT,
+        )
+        .await;
+        let status = match stopped {
+            Ok(status) if matches!(status.state, State::Stopped | State::Exited) => {
+                // The final page, after the confirmed reap.
+                if !lost {
+                    let _ = self.relay(&mut live, true).await;
+                }
+                crate::sandbox::vm_exit(status.exit_code, status.signal)
+            }
+            _ => {
+                self.stop_unconfirmed.store(true, Ordering::SeqCst);
+                *lock(&self.failure) = Some(Refusal::new(
+                    STOP_UNCONFIRMED,
+                    "the adapter did not confirm the stop of the sealed run; it is not started \
+                     again until a start stops it",
+                ));
+                crate::sandbox::vm_exit(Some(1), None)
+            }
+        };
+        if let Some(failure) = failure {
+            lock(&self.failure).get_or_insert(failure);
+        }
+        let _ = self.exit.send(Some(status));
+    }
+
+    /// The guest ended on its own: catch-up page, revoke, final page, its status.
+    async fn exited(&self, status: WorkerStatus) {
+        let mut live = self.live.lock().await;
+        if live.ended {
+            return;
+        }
+        live.ended = true;
+        let _ = self.relay(&mut live, false).await;
+        let _ = engine_call(
+            self.transport.as_ref(),
+            SEAL_REVOKE,
+            &self.revoke(SealRevokeReason::Stop),
+        )
+        .await;
+        let _ = self.relay(&mut live, true).await;
+        let _ = self.exit.send(Some(crate::sandbox::vm_exit(
+            status.exit_code,
+            status.signal,
+        )));
+    }
+}
+
+async fn supervise(inner: Arc<Inner>) {
+    loop {
+        tokio::time::sleep(TICK).await;
+        let outcome = {
+            let mut live = inner.live.lock().await;
+            if live.ended {
+                return;
+            }
+            match inner.relay(&mut live, false).await {
+                Err(refusal) => Err(refusal),
+                Ok(()) => inner.status().await,
+            }
+        };
+        match outcome {
+            Ok(Some(status)) if matches!(status.state, State::Stopped | State::Exited) => {
+                inner.exited(status).await;
+                return;
+            }
+            Ok(_) => {}
+            Err(refusal) => {
+                let reason = if refusal.code == BREACH_NOT_PERSISTED {
+                    SealRevokeReason::Failed
+                } else {
+                    SealRevokeReason::Lost
+                };
+                crate::report::daemon_line(
+                    &format!("{}: {}: {}", inner.worker, refusal.code, refusal.reason),
+                    true,
+                );
+                inner.end(reason, Duration::ZERO, Some(refusal)).await;
+                return;
+            }
+        }
+    }
+}
+
+async fn follow_logs(inner: Arc<Inner>) {
+    loop {
+        inner
+            .transport
+            .follow_logs(inner.auth.clone(), inner.run.vm_id.clone())
+            .await;
+        if inner.exit.borrow().is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The daemon's [`SealTransport`]: its engine connection. A call goes out only while connected,
+/// and ends when the connection drops, so a call is never queued for a later connection.
+pub struct ClientTransport {
+    client: iii_sdk::IIIClient,
+    adapter: String,
+    adapter_namespace: String,
+    logs: crate::logs::LogSink,
+    /// The last log record copied: a stream opened again resumes after it.
+    log_cursor: StdMutex<Option<u64>>,
+}
+
+impl ClientTransport {
+    pub(crate) fn new(
+        client: iii_sdk::IIIClient,
+        adapter: String,
+        adapter_namespace: String,
+        logs: crate::logs::LogSink,
+    ) -> Self {
+        Self {
+            client,
+            adapter,
+            adapter_namespace,
+            logs,
+            log_cursor: StdMutex::new(None),
+        }
+    }
+
+    async fn copy_logs(&self, auth: String, vm_id: String) -> Result<(), iii_sdk::Error> {
+        use futures::StreamExt;
+        use iii_sandbox_contract::{LogRecord, LogStream, WORKER_LOGS, WorkerLogsRequest};
+
+        let mut pipe: Value = crate::sandbox::call_id(
+            &self.client,
+            "engine::channels::create".to_string(),
+            "default",
+            &serde_json::json!({ "buffer_size": Value::Null }),
+            CALL_TIMEOUT,
+        )
+        .await?;
+        let mut end = |key: &str| pipe.get_mut(key).map(Value::take).unwrap_or_default();
+        let unread = |error: serde_json::Error| iii_sdk::Error::Serde(error.to_string());
+        let writer: iii_sandbox_contract::StreamChannelRef =
+            serde_json::from_value(end("writer")).map_err(unread)?;
+        let reader: iii_sdk::protocol::StreamChannelRef =
+            serde_json::from_value(end("reader")).map_err(unread)?;
+        let request = WorkerLogsRequest {
+            auth,
+            vm_id,
+            cursor: *lock(&self.log_cursor),
+            follow: true,
+            channel: writer,
+            from_end: false,
+        };
+        crate::sandbox::call::<Value>(
+            &self.client,
+            &self.adapter,
+            &self.adapter_namespace,
+            WORKER_LOGS,
+            &request,
+            CALL_TIMEOUT,
+        )
+        .await?;
+        let stream = iii_sdk::InputStream::from_ref(reader, &self.client)?;
+        let mut records = stream.messages::<LogRecord>();
+        while let Some(Ok(record)) = records.next().await {
+            *lock(&self.log_cursor) = Some(record.cursor);
+            let stream = match record.stream {
+                LogStream::Stdout => crate::logs::LogStream::Stdout,
+                LogStream::Stderr => crate::logs::LogStream::Stderr,
+            };
+            self.logs.write_line(stream, &record.line).await;
+        }
+        Ok(())
+    }
+}
+
+fn call_error(error: iii_sdk::Error) -> CallError {
+    match error {
+        iii_sdk::Error::NotConnected | iii_sdk::Error::Timeout => CallError {
+            code: None,
+            message: error.to_string(),
+            transient: true,
+        },
+        iii_sdk::Error::Remote { code, message, .. } => CallError {
+            code: Some(
+                iii_sandbox_contract::code_of(&message)
+                    .map_or(code, |code| code.as_str().to_string()),
+            ),
+            message,
+            transient: false,
+        },
+        other => CallError {
+            code: None,
+            message: other.to_string(),
+            transient: false,
+        },
+    }
+}
+
+impl SealTransport for ClientTransport {
+    fn adapter(
+        &self,
+        suffix: &'static str,
+        payload: Value,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<Value, CallError>> {
+        Box::pin(async move {
+            crate::sandbox::call(
+                &self.client,
+                &self.adapter,
+                &self.adapter_namespace,
+                suffix,
+                &payload,
+                timeout,
+            )
+            .await
+            .map_err(call_error)
+        })
+    }
+
+    fn engine(
+        &self,
+        function: &'static str,
+        payload: Value,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<Value, CallError>> {
+        Box::pin(async move {
+            crate::sandbox::call_id(
+                &self.client,
+                function.to_string(),
+                "default",
+                &payload,
+                timeout,
+            )
+            .await
+            .map_err(call_error)
+        })
+    }
+
+    fn follow_logs(&self, auth: String, vm_id: String) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = self.copy_logs(auth, vm_id).await;
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "run_tests.rs"]
+mod tests;

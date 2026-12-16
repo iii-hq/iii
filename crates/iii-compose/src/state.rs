@@ -126,7 +126,18 @@ impl ChildRecord {
     }
 
     pub fn from_child(child: &crate::lifecycle::Child, status: ChildStatus) -> Self {
-        Self::from_supervised(child, status)
+        match child {
+            crate::lifecycle::Child::Process(process) => Self::from_supervised(process, status),
+            // A sealed run has no local process; a new daemon never adopts it.
+            crate::lifecycle::Child::Sealed(_) => Self {
+                pid: None,
+                birth: None,
+                vm: None,
+                status,
+                started_at: now_unix(),
+                last_error: None,
+            },
+        }
     }
 }
 

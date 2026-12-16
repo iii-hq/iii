@@ -491,6 +491,20 @@ pub(crate) fn call_defaults(vars: &BTreeMap<String, String>) -> Result<Value, St
     Ok(Value::Object(defaults))
 }
 
+/// What a sealed start (iii fx) boots, from the VM context `vars`: the source, and the image of
+/// the container's last build, when there is one.
+pub(crate) fn sealed_source(
+    vars: &BTreeMap<String, String>,
+) -> Result<(WorkerSource, Option<iii_sandbox_contract::WorkerBuildRef>), String> {
+    let source = worker_source(vars)?;
+    let build_dir = required(vars, BUILD_DIR_ENV)?;
+    let build = built_image(&build_dir).map(|build_id| iii_sandbox_contract::WorkerBuildRef {
+        build_id,
+        build_dir,
+    });
+    Ok((source, build))
+}
+
 /// Turns the VM context `sandbox::layer_own_vm_env` laid in the final environment `env` into
 /// `III_CALL_DEFAULTS`, and removes the variables it replaces. An environment without that context
 /// (any container that does not run in a VM) is left as it is. A context that does not read is

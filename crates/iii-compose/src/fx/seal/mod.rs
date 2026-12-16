@@ -30,11 +30,16 @@
 //! operator set: see [`author_may_place`].
 
 mod address;
+pub mod checks;
 mod diagnostic;
+pub mod guest_env;
 mod interface;
 mod merge;
 pub mod package;
 mod path;
+pub mod protect;
+pub mod run;
+pub mod start;
 #[cfg(test)]
 mod tests;
 

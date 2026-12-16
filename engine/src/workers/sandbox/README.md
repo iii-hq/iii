@@ -154,16 +154,38 @@ For the ready reply, match `seal_id` to the request. Retain all three run fields
 notifications; never use a timestamp. A restart needs a new receipt. The returned `vm` or
 `jail` describes the mechanism the adapter actually used, for diagnostics only.
 
-Subscribe to the trusted adapter's control-plane `worker::on-seal-breach` **before** starting the
-worker; do not accept worker self-reports. A notice is `{run, event}` for a refused connection;
-`event` contains only `sequence`, `at_ms`, `host`, and `port`, not credentials, environment, or URL paths.
-Reconcile notices against the ready receipt. If catch-up is needed, call `worker::seal-events` once
-with that run and `after` (initially `0`, then the last confirmed sequence). Its response is
-`{run, events, next, dropped}`. Check run identity and sequence continuity before advancing to `next`;
-use sequence, not `at_ms`, for ordering. A missing or different run, a cursor gap, or `dropped > 0`
-means the evidence is incomplete: fail closed, even if `events` is empty.
+The evidence is the page of `worker::seal-events`, never a worker self-report. Call it with that
+run and `after` (initially `0`, then the last confirmed sequence). Its response is
+`{run, events, next, dropped}`; an event contains only `sequence`, `at_ms`, `host`, and `port`, not
+credentials, environment, or URL paths. Check run identity and sequence continuity before advancing
+to `next`; use sequence, not `at_ms`, for ordering. A missing or different run, a cursor gap, or
+`dropped > 0` means the evidence is incomplete: fail closed, even if `events` is empty. The notice
+`worker::on-seal-breach` (`{run, event}`) is a hint to read a page sooner; a caller that reads a page
+at a fixed interval needs no subscription. After a confirmed stop (`worker::stop` answers `stopped`
+or `exited`), the adapter answers one more page of the finished run: its final page.
+
+`adapter::info` of a sealing adapter states in `seal_limits` (`{files, folders, mixed}`) how many
+`seal.mounts` one run takes: file grants, read-only folder grants, and whether both go together. An
+adapter that sends no `seal_limits` takes one read-only folder alone, or up to 64 files
+(`SealLimits::FIRST_RELEASE`). A writable folder grant is never valid.
 
 See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, denial, and catch-up with a dropped event.
+
+#### How Compose starts a sealed worker (`fx.sealed`)
+
+- **Guest environment.** `env` holds the container's own variables, without `III_*` names, and the
+  values of `SEALED_GUEST_ENV`: `III_COMPOSE_DIR`, `III_CONFIG_NAME`, `III_NAMESPACE`, and
+  `III_TOKEN`, the run token. The adapter keeps these four `III_*` names, drops every other one,
+  and sets `III_URL`, `III_ENGINE_URL`, and `III_WORKER_NAME` itself.
+- **Engine route.** `engine_url` is `ws://127.0.0.1:<sealed port>`, the engine's private sealed
+  listener. The adapter rewrites a loopback `engine_url` to `SEALED_ENGINE_GATEWAY`
+  (`100.96.0.1`), and `seal.network` grants `{100.96.0.1, <sealed port>}` only. The guest presents
+  `III_TOKEN` as its bearer there.
+- **Order.** `engine::fx::seal::arm`, then `worker::start-sealed` (auth: the project token), then
+  the receipt check and the package identity, then `engine::fx::seal::ready`. Every 2 seconds:
+  `worker::seal-events`, relayed unchanged to `engine::fx::seal::events`, and `worker::status`.
+  A stop: a catch-up page, `engine::fx::seal::revoke`, `worker::stop`, then the final page with
+  `"final": true`, before any new `arm` of the same worker.
 
 #### Engine evidence path (iii fx)
 

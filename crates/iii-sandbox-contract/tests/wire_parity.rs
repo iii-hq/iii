@@ -6,8 +6,8 @@ use iii_sandbox_contract::{
     FEATURE_SCOPED_AUTH, FlowAction, FlowPeer, GrepRequest, ListRequest, ListResponse, LogRecord,
     LogStream, MkdirRequest, NetworkEvent, NetworkEventsRequest, NetworkEventsResponse,
     NetworkMode, NetworkPolicy, NetworkSetRequest, NetworkSetResponse, OPERATIONS, ReadResponse,
-    RouterInfo, RunResponse, SandboxErrorCode, SandboxSummary, SedRequest, State, StopRequest,
-    StreamChannelRef, WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse,
+    RouterInfo, RunResponse, SandboxErrorCode, SandboxSummary, SealLimits, SedRequest, State,
+    StopRequest, StreamChannelRef, WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse,
     WorkerDestroyRequest, WorkerDestroyResponse, WorkerLogsRequest, WorkerLogsResponse,
     WorkerMount, WorkerPrepareRequest, WorkerPrepareResponse, WorkerSource, WorkerStartRequest,
     WorkerStartResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest, WriteContent,
@@ -432,6 +432,34 @@ fn contract_1_8_announces_its_features() {
         info.boundaries.as_deref(),
         Some(&["vm".into(), "jail".into()][..])
     );
+}
+
+/// A sealing adapter states how many grants one sealed run takes. One that states none takes one
+/// read-only folder alone, or up to 64 exact files.
+#[test]
+fn seal_limits_are_advertised_or_the_first_release_ones() {
+    let examples = wire_examples();
+    let info: AdapterInfo = from_value(examples["AdapterInfo"].clone()).unwrap();
+    let limits = info.seal_limits.expect("advertised");
+    assert_eq!(
+        (limits.files, limits.folders, limits.mixed),
+        (1024, 32, true)
+    );
+    assert_eq!(info.seal_mount_limits(), limits);
+    assert_eq!(&to_value(&info).unwrap(), &examples["AdapterInfo"]);
+
+    let old: AdapterInfo = from_value(examples["AdapterInfo@1.7"].clone()).unwrap();
+    assert!(old.seal_limits.is_none());
+    assert_eq!(old.seal_mount_limits(), SealLimits::FIRST_RELEASE);
+    assert_eq!(
+        SealLimits::FIRST_RELEASE,
+        SealLimits {
+            files: 64,
+            folders: 1,
+            mixed: false
+        }
+    );
+    assert!(to_value(&old).unwrap().get("seal_limits").is_none());
 }
 
 /// A 1.7 adapter lists the boundaries it can make on its host, its default first.
@@ -1011,6 +1039,7 @@ fn wire_examples_round_trip() {
             ContractVersion,
             AdapterInfoRequest,
             AdapterInfo,
+            SealLimits,
             RouterInfo,
             WorkerPrepareRequest,
             WorkerPrepareResponse,

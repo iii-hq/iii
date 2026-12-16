@@ -16,7 +16,8 @@
       "worker.mounts",
       "worker.seal"
     ],
-    "boundaries": ["vm", "jail"]
+    "boundaries": ["vm", "jail"],
+    "seal_limits": { "files": 1024, "folders": 32, "mixed": true }
   },
   "AdapterInfo@1.7": {
     "adapter": "sandbox-libkrun",
@@ -40,6 +41,7 @@
       "worker.mounts"
     ]
   },
+  "SealLimits": { "files": 1024, "folders": 32, "mixed": true },
   "RouterInfo": {
     "adapter": "sandbox-libkrun",
     "namespace": "sandbox-libkrun",
