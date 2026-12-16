@@ -19,8 +19,10 @@ pub const MAX_DESTINATIONS: usize = 4096;
 
 /// The engine Compose starts with is not its own: no sealing there.
 pub const NEEDS_MANAGED_ENGINE: &str = "FX_SEAL_NEEDS_MANAGED_ENGINE";
-/// The adapter is absent, does not answer `adapter::info`, or has no `worker.seal`.
+/// The adapter answers `adapter::info` without `worker.seal`.
 pub const ADAPTER_UNSUPPORTED: &str = "FX_SEAL_ADAPTER_UNSUPPORTED";
+/// The adapter does not answer `adapter::info`: absent, down, or restarting. Not permanent.
+pub const ADAPTER_UNAVAILABLE: &str = "FX_SEAL_ADAPTER_UNAVAILABLE";
 /// The seal compiler refused (its diagnostics follow).
 pub const NOT_COMPILED: &str = "FX_SEAL_NOT_COMPILED";
 /// A writable folder, and the adapter grants none.

@@ -97,6 +97,12 @@ impl SealControl {
         })
     }
 
+    /// A seal control with no `iii-worker-manager` listener, for a fake engine.
+    #[cfg(test)]
+    pub(crate) fn for_tests(state_dir: &Path) -> Self {
+        Self::mint(state_dir, Ok(Vec::new())).expect("a seal control")
+    }
+
     /// The control secret: the `control_token` of every `engine::fx::seal::*` call.
     pub fn secret(&self) -> &iii_sandbox_contract::ControlSecret {
         &self.secret

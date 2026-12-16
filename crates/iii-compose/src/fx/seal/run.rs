@@ -39,8 +39,8 @@ use tokio::task::JoinHandle;
 
 use super::CompiledSeal;
 use super::checks::{
-    ADAPTER_UNSUPPORTED, CONTROL, LOST, PACKAGE_CHANGED, RECEIPT, Refusal, START_REFUSED,
-    STOP_UNCONFIRMED,
+    ADAPTER_UNAVAILABLE, ADAPTER_UNSUPPORTED, CONTROL, LOST, PACKAGE_CHANGED, RECEIPT, Refusal,
+    START_REFUSED, STOP_UNCONFIRMED,
 };
 use crate::process::Outcome;
 
@@ -152,23 +152,27 @@ fn invalid(error: serde_json::Error) -> CallError {
     }
 }
 
-/// Refuses an adapter that cannot seal: absent, silent, or without `worker.seal`. Gives the
-/// grants one sealed run of it takes.
+/// Gives the grants one sealed run of the adapter takes. An adapter that does not answer
+/// `adapter::info` (absent, down, or restarting) is [`ADAPTER_UNAVAILABLE`], which a retry can
+/// change; one that answers without `worker.seal` is [`ADAPTER_UNSUPPORTED`].
 pub async fn check_adapter(transport: &dyn SealTransport) -> Result<SealLimits, Refusal> {
-    let info: AdapterInfo = adapter_call(
-        transport,
-        ADAPTER_INFO_SUFFIX,
-        &AdapterInfoRequest {},
-        CALL_TIMEOUT,
-    )
-    .await
-    .map_err(|error| {
+    let payload = serde_json::to_value(AdapterInfoRequest {}).expect("an empty request");
+    let answer = transport
+        .adapter(ADAPTER_INFO_SUFFIX, payload, CALL_TIMEOUT)
+        .await
+        .map_err(|error| {
+            Refusal::new(
+                ADAPTER_UNAVAILABLE,
+                format!(
+                    "the sandbox adapter does not answer adapter::info ({}); start or install it",
+                    error.message
+                ),
+            )
+        })?;
+    let info: AdapterInfo = serde_json::from_value(answer).map_err(|error| {
         Refusal::new(
             ADAPTER_UNSUPPORTED,
-            format!(
-                "the sandbox adapter does not answer adapter::info ({}); start or install it",
-                error.message
-            ),
+            format!("the sandbox adapter's adapter::info does not read: {error}"),
         )
     })?;
     if info.supports_worker_seal() {
