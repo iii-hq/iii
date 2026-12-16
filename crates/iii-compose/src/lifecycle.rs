@@ -589,7 +589,7 @@ async fn up_scoped(
                     if let Some(operation) = crate::operation::active(&operation_id) {
                         operation.emit(Some(key), "failed", error.to_string()).await;
                     }
-                    if is_required(ctx.file, key) {
+                    if fails_operation(ctx.file, key, &error) {
                         if failure.is_none() {
                             failure = Some((key.clone(), error));
                         }
@@ -675,6 +675,12 @@ fn is_required(file: &ComposeFile, key: &str) -> bool {
     file.containers
         .get(key)
         .is_none_or(|container| container.required)
+}
+
+/// [`is_required`] for a failure with `error`. iii fx: an unconfirmed sealed stop fails the
+/// operation for any container, as the run may still hold its grants.
+fn fails_operation(file: &ComposeFile, key: &str, error: &ComposeError) -> bool {
+    is_required(file, key) || error.code() == crate::fx::seal::checks::STOP_UNCONFIRMED
 }
 
 /// Drops a leading `container '<name>': ` from a message that is already being
@@ -982,7 +988,7 @@ async fn restart_one_scoped(
                 record_start_failure(ctx, records, key, &error);
             }
             report::plan_done();
-            let required = is_required(ctx.file, key);
+            let required = fails_operation(ctx.file, key, &error);
             if required {
                 report::summary_failed("restart", error.code(), began.elapsed());
             } else {
@@ -2238,8 +2244,9 @@ pub(crate) async fn fail_vms_of_lost_adapter(
                 error
             }
         };
+        let fails = fails_operation(ctx.file, vm, &error);
         let error = OpError::from(&error);
-        if is_required(ctx.file, vm) {
+        if fails {
             result.status = OpStatus::Failed;
             result.primary_error.get_or_insert_with(|| error.clone());
         }
@@ -2904,6 +2911,24 @@ containers:
         assert_eq!(down_result.status, OpStatus::Ok, "{down_result:?}");
         post_runs.shutdown().await;
         assert_eq!(runs(), 1);
+    }
+
+    /// iii fx: an unconfirmed sealed stop fails the restart even of a `required: false`
+    /// container: the run may still hold its grants.
+    #[tokio::test]
+    async fn an_unconfirmed_sealed_stop_fails_the_restart_of_an_optional_container() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        let mut parts = SealedParts::new().await;
+        parts.file.containers.get_mut("api").unwrap().required = false;
+        let ctx = parts.ctx();
+        let fake = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        let (mut children, mut records) = SealedParts::running(&fake).await;
+        let result = restart_one(&ctx, &mut children, &mut records, "api", "restart".into()).await;
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(result.primary_error.as_ref().unwrap().code, unconfirmed);
     }
 
     /// iii fx: a confirmed stop for a reconfiguration, then a start that fails, leaves the
