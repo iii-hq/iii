@@ -51,9 +51,11 @@ pub const LOST: &str = "FX_SEAL_LOST";
 pub const STOP_UNCONFIRMED: &str = "FX_SEAL_STOP_UNCONFIRMED";
 /// An engine seal control call failed with a code Compose does not name.
 pub const CONTROL: &str = "FX_SEAL_CONTROL";
+/// The worker does not run as a sealed start boots it: the code of the same rule at validation.
+pub const NEEDS_VM: &str = "FX_SEALED_NEEDS_VM";
 
 /// The refusals that a retry cannot change: no `restart:` attempt follows them.
-pub const PERMANENT: [&str; 11] = [
+pub const PERMANENT: [&str; 12] = [
     NEEDS_MANAGED_ENGINE,
     ADAPTER_UNSUPPORTED,
     NOT_COMPILED,
@@ -65,6 +67,7 @@ pub const PERMANENT: [&str; 11] = [
     PROTECTED,
     NO_PACKAGE,
     STOP_UNCONFIRMED,
+    NEEDS_VM,
 ];
 
 /// Why a sealed start does not go on. `code` is one of the constants of this module or an

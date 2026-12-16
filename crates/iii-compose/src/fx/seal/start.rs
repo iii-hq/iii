@@ -15,7 +15,7 @@ use std::path::Path;
 
 use iii_sandbox_contract::{ContentDigest, SealLimits, WorkerMount, sealed_engine_destination};
 
-use super::checks::{self, LIBRARY, NOT_COMPILED, Refusal};
+use super::checks::{self, LIBRARY, NEEDS_VM, NOT_COMPILED, Refusal};
 use super::{CompiledSeal, InterfaceSource, PathBase, Provenance, SealInput, compile, protect};
 use crate::config::{ComposeFile, Container, FxStale, WorkerSource};
 use crate::fx::start::{Compared, compare_bytes};
@@ -54,6 +54,16 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         container,
         ..
     } = *input;
+    if let Some(run) = container.scripts.run.as_deref()
+        && !bare_sandbox_start(key, run)
+    {
+        return Err(Refusal::new(
+            NEEDS_VM,
+            "a sealed worker boots from its VM context alone: its scripts.run must be \
+             `iii call sandbox::start worker=<name>`, with no other argument such as command=, \
+             and no other command",
+        ));
+    }
     // A binary runs no code of the library; a bundle or a path worker that needs the mount
     // cannot have it: the adapter takes one provisioned folder alone (owner decision G3).
     let binary = crate::vm_binary::is_binary(container);
@@ -113,6 +123,19 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
     checks::operator_plane(&seal.network, &engine, input.listener_ports)?;
     protect::check_grants(&seal.mounts, &protected)?;
     Ok(seal)
+}
+
+/// Whether `run` is the bare `sandbox::start` of container `key`: the one form a sealed start
+/// boots as written, with no guest command, no other argument and no other command.
+fn bare_sandbox_start(key: &str, run: &str) -> bool {
+    let words = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let run = words(run);
+    run == words(crate::sandbox::SANDBOX_RUN)
+        || run == words(&crate::sandbox::start_line(key, None))
 }
 
 /// How the interface relates to what the worker runs: a package by its identity, a path
@@ -540,5 +563,37 @@ mod tests {
             ),
             Provenance::PathStale { refuse: false }
         );
+    }
+
+    /// A sealed start boots from the VM context alone: a `scripts.run` with anything beside
+    /// `worker=<key>` is refused before anything is armed, never dropped.
+    #[test]
+    fn a_sealed_run_script_with_more_than_the_worker_is_refused() {
+        let entry = |run: &str| {
+            format!(
+                "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, scripts: {{build: iii call sandbox::build worker=api, run: \"{run}\"}}}}"
+            )
+        };
+        for run in [
+            "iii call sandbox::start worker=api",
+            "iii call sandbox::start",
+            "iii  call sandbox::start   worker=api ",
+        ] {
+            let project = setup(None, &entry(run));
+            seal(&project, &[], &[]).unwrap_or_else(|refused| panic!("{run}: {refused:?}"));
+        }
+        for run in [
+            "iii call sandbox::start worker=api 'command=python main.py'",
+            "iii call sandbox::start worker=api --json '{}'",
+            "iii call sandbox::start worker=api; echo SECRET",
+            "iii call sandbox::start worker=other",
+        ] {
+            let project = setup(None, &entry(run));
+            let refused = seal(&project, &[], &[]).unwrap_err();
+            assert_eq!(refused.code, checks::NEEDS_VM, "{run}");
+            assert!(checks::PERMANENT.contains(&refused.code));
+            assert!(!refused.reason.contains("SECRET"), "{refused:?}");
+            assert!(!refused.reason.contains("python"), "{refused:?}");
+        }
     }
 }
