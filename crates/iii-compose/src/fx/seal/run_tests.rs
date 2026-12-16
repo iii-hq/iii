@@ -234,14 +234,19 @@ async fn an_adapter_without_worker_seal_refuses_before_any_launch() {
             Ok(json!({
                 "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
                 "contract": {"major": 1, "minor": 8}, "features": [FEATURE_WORKER_SEAL],
-                "seal_limits": {"files": 1024, "folders": 32, "mixed": true},
+                "seal_limits": {"files": null, "folders": null, "mixed": true, "writable_folders": true},
             }))
         })
     });
     let limits = check_adapter(caps.as_ref()).await.unwrap();
     assert_eq!(
-        (limits.files, limits.folders, limits.mixed),
-        (1024, 32, true)
+        (
+            limits.files,
+            limits.folders,
+            limits.mixed,
+            limits.writable_folders
+        ),
+        (None, None, true, true)
     );
     assert_eq!(fake.names(), ["adapter::info"]);
 }

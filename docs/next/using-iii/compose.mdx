@@ -1194,9 +1194,11 @@ At each start, after the build, `pre_run`, and the compare, Compose makes the se
 
 - **Network.** The addresses of the effects, IPv4 only, at most 4096, and the engine's sealed
   listener. No other address of the engine or of the host's loopback.
-- **Files and folders.** The paths of the effects. A folder is read-only: an effect that writes in a
-  folder stops the start. The adapter's `adapter::info` gives the limits in `seal_limits`. An
-  adapter without `seal_limits` takes one read-only folder alone, or at most 64 files.
+- **Files and folders.** The paths of the effects. A file or a folder is read-only, or writable when
+  an effect writes or deletes in it. The adapter's `adapter::info` gives its limits in
+  `seal_limits`: a writable folder needs `writable_folders`, and a cap on files or folders applies
+  only when the adapter states one. A current adapter states no fixed cap. An adapter without
+  `seal_limits` takes one read-only folder alone, or at most 64 files.
 - **Protected files.** No grant is, holds, or is in the compose file, its lock, an `env_file`, or
   `.iii`, by path or by link.
 
@@ -1205,17 +1207,17 @@ The worker gets its own variables (`environment` and `env_file`) without `III_*`
 only through the sealed listener, with `III_TOKEN`. It can read only its own configuration entry,
 with `configuration::get`. The build runs without a seal, as for every VM worker.
 
-| Start refused before the worker runs                      | Code                                               |
-| --------------------------------------------------------- | -------------------------------------------------- |
-| `interface.json` does not give a seal                     | `FX_SEAL_NOT_COMPILED`, with each reason           |
-| An effect writes in a folder                              | `FX_SEAL_WRITABLE_FOLDER`                          |
-| More files or folders than the adapter takes              | `FX_SEAL_MOUNT_SET`                                |
-| A path or bundle worker reads the `worker-clients` folder | `FX_SEAL_LIBRARY`                                  |
-| An IPv6 address, or more than 4096 addresses              | `FX_SEAL_NETWORK_LIMIT`                            |
-| An address of the engine or of the host's loopback        | `FX_SEAL_OPERATOR_PLANE`                           |
-| A protected file                                          | `FX_SEAL_PROTECTED`                                |
-| No package identity                                       | `FX_SEAL_NO_PACKAGE`                               |
-| The adapter refuses the sealed start                      | `FX_SEAL_START_REFUSED`, with the adapter's S-code |
+| Start refused before the worker runs                                    | Code                                               |
+| ----------------------------------------------------------------------- | -------------------------------------------------- |
+| `interface.json` does not give a seal                                   | `FX_SEAL_NOT_COMPILED`, with each reason           |
+| An effect writes in a folder, and the adapter grants no writable folder | `FX_SEAL_WRITABLE_FOLDER`                          |
+| More files or folders than the adapter takes                            | `FX_SEAL_MOUNT_SET`                                |
+| A path or bundle worker reads the `worker-clients` folder               | `FX_SEAL_LIBRARY`                                  |
+| An IPv6 address, or more than 4096 addresses                            | `FX_SEAL_NETWORK_LIMIT`                            |
+| An address of the engine or of the host's loopback                      | `FX_SEAL_OPERATOR_PLANE`                           |
+| A protected file                                                        | `FX_SEAL_PROTECTED`                                |
+| No package identity                                                     | `FX_SEAL_NO_PACKAGE`                               |
+| The adapter refuses the sealed start                                    | `FX_SEAL_START_REFUSED`, with the adapter's S-code |
 
 These refusals, and the requirements above, are not retried: `restart` does not apply. A failure
 after the start (`FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, an engine code such as

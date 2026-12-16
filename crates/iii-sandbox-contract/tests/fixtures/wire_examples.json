@@ -17,7 +17,7 @@
       "worker.seal"
     ],
     "boundaries": ["vm", "jail"],
-    "seal_limits": { "files": 1024, "folders": 32, "mixed": true }
+    "seal_limits": { "files": null, "folders": null, "mixed": true, "writable_folders": true }
   },
   "AdapterInfo@1.7": {
     "adapter": "sandbox-libkrun",
@@ -41,7 +41,7 @@
       "worker.mounts"
     ]
   },
-  "SealLimits": { "files": 1024, "folders": 32, "mixed": true },
+  "SealLimits": { "files": null, "folders": null, "mixed": true, "writable_folders": true },
   "RouterInfo": {
     "adapter": "sandbox-libkrun",
     "namespace": "sandbox-libkrun",

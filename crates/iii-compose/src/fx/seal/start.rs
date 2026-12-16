@@ -277,6 +277,19 @@ mod tests {
         );
         let refused = seal(&project, &[("OUT", "data/notes")], &[]).unwrap_err();
         assert_eq!(refused.code, WRITABLE_FOLDER, "{refused:?}");
+        // An adapter that grants writable folders gets the write effect as one writable folder.
+        let open = SealLimits {
+            files: None,
+            folders: None,
+            mixed: true,
+            writable_folders: true,
+        };
+        let mounts = seal_with(&project, &[("OUT", "data/notes")], &[], open)
+            .unwrap()
+            .mounts;
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].kind, SealMountKind::Directory);
+        assert!(!mounts[0].read_only);
 
         let folder_and_file = effects(json!([
             {"kind": "read", "name": "api:notes", "place": {"folder": "/check/n", "env": "NOTES"}},
@@ -291,9 +304,10 @@ mod tests {
         assert_eq!(refused.code, MOUNT_SET);
         // An adapter that states its limits takes a folder and a file together.
         let caps = SealLimits {
-            files: 1024,
-            folders: 32,
+            files: Some(1024),
+            folders: Some(32),
             mixed: true,
+            writable_folders: false,
         };
         assert_eq!(
             seal_with(&project, &values, &[], caps)

@@ -89,24 +89,31 @@ pub struct AdapterInfo {
     pub seal_limits: Option<SealLimits>,
 }
 
-/// The most grants of [`crate::WorkerSeal::mounts`] one sealed run takes. A folder grant is
-/// read-only; a file grant is read-only or writable.
+/// The grants of [`crate::WorkerSeal::mounts`] one sealed run takes. A file grant is read-only or
+/// writable; a folder grant is read-only, or writable when [`Self::writable_folders`] says so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SealLimits {
-    /// Most file grants.
-    pub files: u32,
-    /// Most folder grants.
-    pub folders: u32,
+    /// Most file grants. Absent or `null`: no fixed cap; the host is the limit.
+    #[serde(default)]
+    pub files: Option<u32>,
+    /// Most folder grants. Absent or `null`: no fixed cap; the host is the limit.
+    #[serde(default)]
+    pub folders: Option<u32>,
     /// Whether one run takes folder and file grants together.
     pub mixed: bool,
+    /// Whether a folder grant can be writable. Absent: `false`.
+    #[serde(default)]
+    pub writable_folders: bool,
 }
 
 impl SealLimits {
-    /// What an adapter that states no limits takes: one folder alone, or up to 64 files.
+    /// What an adapter that states no limits takes: one read-only folder alone, or up to 64
+    /// files.
     pub const FIRST_RELEASE: Self = Self {
-        files: 64,
-        folders: 1,
+        files: Some(64),
+        folders: Some(1),
         mixed: false,
+        writable_folders: false,
     };
 }
 

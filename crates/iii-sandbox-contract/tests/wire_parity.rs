@@ -434,7 +434,7 @@ fn contract_1_8_announces_its_features() {
     );
 }
 
-/// A sealing adapter states how many grants one sealed run takes. One that states none takes one
+/// A sealing adapter states which grants one sealed run takes. One that states none takes one
 /// read-only folder alone, or up to 64 exact files.
 #[test]
 fn seal_limits_are_advertised_or_the_first_release_ones() {
@@ -442,9 +442,26 @@ fn seal_limits_are_advertised_or_the_first_release_ones() {
     let info: AdapterInfo = from_value(examples["AdapterInfo"].clone()).unwrap();
     let limits = info.seal_limits.expect("advertised");
     assert_eq!(
-        (limits.files, limits.folders, limits.mixed),
-        (1024, 32, true)
+        (
+            limits.files,
+            limits.folders,
+            limits.mixed,
+            limits.writable_folders
+        ),
+        (None, None, true, true)
     );
+    let alone: SealLimits = from_value(examples["SealLimits"].clone()).unwrap();
+    assert_eq!(alone, limits);
+    assert_eq!(&to_value(alone).unwrap(), &examples["SealLimits"]);
+    // Absent counts: no fixed cap; an absent writable_folders: read-only folders only.
+    let capped: SealLimits =
+        from_value(json!({"files": 1024, "folders": 32, "mixed": true})).unwrap();
+    assert_eq!(
+        (capped.files, capped.folders, capped.writable_folders),
+        (Some(1024), Some(32), false)
+    );
+    let open: SealLimits = from_value(json!({"mixed": false})).unwrap();
+    assert_eq!((open.files, open.folders), (None, None));
     assert_eq!(info.seal_mount_limits(), limits);
     assert_eq!(&to_value(&info).unwrap(), &examples["AdapterInfo"]);
 
@@ -454,9 +471,10 @@ fn seal_limits_are_advertised_or_the_first_release_ones() {
     assert_eq!(
         SealLimits::FIRST_RELEASE,
         SealLimits {
-            files: 64,
-            folders: 1,
-            mixed: false
+            files: Some(64),
+            folders: Some(1),
+            mixed: false,
+            writable_folders: false,
         }
     );
     assert!(to_value(&old).unwrap().get("seal_limits").is_none());

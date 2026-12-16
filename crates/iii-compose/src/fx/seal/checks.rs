@@ -23,7 +23,7 @@ pub const NEEDS_MANAGED_ENGINE: &str = "FX_SEAL_NEEDS_MANAGED_ENGINE";
 pub const ADAPTER_UNSUPPORTED: &str = "FX_SEAL_ADAPTER_UNSUPPORTED";
 /// The seal compiler refused (its diagnostics follow).
 pub const NOT_COMPILED: &str = "FX_SEAL_NOT_COMPILED";
-/// A writable folder: not in the first release.
+/// A writable folder, and the adapter grants none.
 pub const WRITABLE_FOLDER: &str = "FX_SEAL_WRITABLE_FOLDER";
 /// A mount set the adapter does not take.
 pub const MOUNT_SET: &str = "FX_SEAL_MOUNT_SET";
@@ -82,32 +82,38 @@ impl Refusal {
     }
 }
 
-/// The mount sets the adapter takes: up to its [`SealLimits`] of files and folders, mixed only
-/// when it says so. An adapter that states no limits takes one folder alone, or up to 64 files.
-/// A writable folder is never granted (B10).
+/// The mount sets the adapter takes: within the caps of its [`SealLimits`] that it states,
+/// writable folders only when it says so, and folders and files together only when it says so.
+/// An adapter that states no limits takes one read-only folder alone, or up to 64 files.
 pub fn mount_set(mounts: &[SealMount], limits: &SealLimits) -> Result<(), Refusal> {
     let folders = mounts
         .iter()
         .filter(|mount| mount.kind == SealMountKind::Directory);
-    if folders.clone().any(|folder| !folder.read_only) {
+    if !limits.writable_folders && folders.clone().any(|folder| !folder.read_only) {
         return Err(Refusal::new(
             WRITABLE_FOLDER,
-            "an effect writes or deletes in a folder, and a sealed worker gets no writable \
-             folder; run it without fx.sealed",
+            "an effect writes or deletes in a folder, and this sandbox adapter grants no \
+             writable folder to a sealed worker; update the adapter, or run the worker without \
+             fx.sealed",
         ));
     }
     let folders = folders.count();
     let files = mounts.len() - folders;
-    let over = |count: usize, cap: u32| u32::try_from(count).map_or(true, |count| count > cap);
+    let over = |count: usize, cap: Option<u32>| {
+        cap.is_some_and(|cap| u32::try_from(count).map_or(true, |count| count > cap))
+    };
     let mixed = folders > 0 && files > 0 && !limits.mixed;
     if over(folders, limits.folders) || over(files, limits.files) || mixed {
+        let cap = |cap: Option<u32>| {
+            cap.map_or("any number of".to_string(), |cap| format!("up to {cap}"))
+        };
         return Err(Refusal::new(
             MOUNT_SET,
             format!(
                 "the seal has {folders} folder(s) and {files} file(s); the sandbox adapter takes \
-                 up to {} read-only folder(s) and {} file(s){}",
-                limits.folders,
-                limits.files,
+                 {} folder(s) and {} file(s){}",
+                cap(limits.folders),
+                cap(limits.files),
                 if limits.mixed { "" } else { ", not both" }
             ),
         ));
@@ -202,9 +208,17 @@ mod tests {
 
     const OLD: SealLimits = SealLimits::FIRST_RELEASE;
     const CAPS: SealLimits = SealLimits {
-        files: 1024,
-        folders: 32,
+        files: Some(1024),
+        folders: Some(32),
         mixed: true,
+        writable_folders: false,
+    };
+    /// A current adapter: no fixed caps, writable folders.
+    const OPEN: SealLimits = SealLimits {
+        files: None,
+        folders: None,
+        mixed: true,
+        writable_folders: true,
     };
 
     fn many(kind: SealMountKind, read_only: bool, count: usize) -> Vec<SealMount> {
@@ -212,12 +226,42 @@ mod tests {
     }
 
     #[test]
-    fn a_writable_folder_is_refused_with_or_without_limits() {
+    fn a_writable_folder_needs_an_adapter_that_grants_one() {
+        let writable = mount(SealMountKind::Directory, false, 0);
         for limits in [OLD, CAPS] {
-            let error =
-                mount_set(&[mount(SealMountKind::Directory, false, 0)], &limits).unwrap_err();
+            let error = mount_set(std::slice::from_ref(&writable), &limits).unwrap_err();
             assert_eq!(error.code, WRITABLE_FOLDER);
         }
+        mount_set(std::slice::from_ref(&writable), &OPEN).unwrap();
+        let file = mount(SealMountKind::File, false, 1);
+        mount_set(&[writable.clone(), file.clone()], &OPEN).unwrap();
+        // Writable folders do not lift the mixing rule.
+        let unmixed = SealLimits {
+            mixed: false,
+            ..OPEN
+        };
+        let error = mount_set(&[writable, file], &unmixed).unwrap_err();
+        assert_eq!(error.code, MOUNT_SET);
+    }
+
+    #[test]
+    fn without_fixed_caps_any_number_of_grants_is_taken() {
+        let mut set = many(SealMountKind::Directory, false, 500);
+        set.extend(many(SealMountKind::File, true, 5_000));
+        mount_set(&set, &OPEN).unwrap();
+        // One cap stated, the other open.
+        let files_capped = SealLimits {
+            files: Some(10),
+            ..OPEN
+        };
+        mount_set(&set[..500], &files_capped).unwrap();
+        let error = mount_set(&set, &files_capped).unwrap_err();
+        assert_eq!(error.code, MOUNT_SET);
+        assert!(
+            error.reason.contains("any number of folder(s)"),
+            "{error:?}"
+        );
+        assert!(error.reason.contains("up to 10 file(s)"), "{error:?}");
     }
 
     #[test]

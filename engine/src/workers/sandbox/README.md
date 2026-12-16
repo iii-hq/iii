@@ -164,10 +164,13 @@ to `next`; use sequence, not `at_ms`, for ordering. A missing or different run, 
 at a fixed interval needs no subscription. After a confirmed stop (`worker::stop` answers `stopped`
 or `exited`), the adapter answers one more page of the finished run: its final page.
 
-`adapter::info` of a sealing adapter states in `seal_limits` (`{files, folders, mixed}`) how many
-`seal.mounts` one run takes: file grants, read-only folder grants, and whether both go together. An
-adapter that sends no `seal_limits` takes one read-only folder alone, or up to 64 files
-(`SealLimits::FIRST_RELEASE`). A writable folder grant is never valid.
+`adapter::info` of a sealing adapter states in `seal_limits` (`{files, folders, mixed,
+writable_folders}`) which `seal.mounts` one run takes. `files` and `folders` are caps; absent or
+`null` means no fixed cap, and the host is the limit. `mixed` says whether file and folder grants go
+together. `writable_folders` says whether a folder grant can be writable (absent: `false`). A
+current adapter sends `{"files": null, "folders": null, "mixed": true, "writable_folders": true}`.
+An adapter that sends no `seal_limits` takes one read-only folder alone, or up to 64 files
+(`SealLimits::FIRST_RELEASE`).
 
 See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, denial, and catch-up with a dropped event.
 
