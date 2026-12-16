@@ -306,8 +306,37 @@ async fn an_unreadable_table_fails_closed_until_the_operator_clears() {
     );
 }
 
+fn failing_writes(engine: &Engine, on: bool) {
+    engine
+        .fx_seal
+        .breaches
+        .fail_writes
+        .store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn an_unreadable_table_whose_replacement_is_not_written_fails_closed_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, b"{not json").unwrap();
+    let engine = engine();
+    failing_writes(&engine, true);
+    engine.fx_seal.breaches.load(&table, now_ms());
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+    assert_eq!(
+        std::fs::read(&table).unwrap(),
+        b"{not json",
+        "the unreadable table stays in place"
+    );
+
+    let restarted = engine_at(&table);
+    assert!(restarted.fx_seal.is_breached("orders", "orders"));
+    assert!(read_table(&table).unreadable_since_ms.is_some());
+}
+
 /// Makes `dir` read-only for the test: no file in it can be written, renamed or made. `false`
 /// when the mode does not hold (as root): the test then has nothing to show.
+#[cfg(unix)]
 fn read_only(dir: &Path, on: bool) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let mode = if on { 0o500 } else { 0o700 };
@@ -321,6 +350,7 @@ fn read_only(dir: &Path, on: bool) -> bool {
     true
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_failed_write_keeps_the_breach_and_reports_not_persisted() {
     let dir = tempfile::tempdir().unwrap();
@@ -355,6 +385,7 @@ async fn a_failed_write_keeps_the_breach_and_reports_not_persisted() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_unreadable_table_that_cannot_be_kept_aside_is_never_written_over() {
     let dir = tempfile::tempdir().unwrap();

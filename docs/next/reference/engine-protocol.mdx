@@ -1504,10 +1504,12 @@ A breach ends when one of these occurs:
 
 A restart from the same package, a reconnection, or a configuration change does not end a breach.
 The engine keeps breaches in a table in the Compose project state, so a breach stays after an engine
-restart. If the engine cannot read that table at start, it keeps the file aside as
-`<file>.corrupt-<ms>`. Every worker then counts as breached until an operator clear names it. If the
-engine cannot keep the file aside, it never writes over it: each later write fails, a clear
-included, until the file is moved aside and the engine starts again.
+restart. If the engine cannot read that table at start, it keeps a copy of the file as
+`<file>.corrupt-<ms>` and writes a new table in its place. Every worker then counts as breached
+until an operator clear names it. If the new table cannot be written, the unreadable file stays in
+place, so the next start also counts every worker as breached. If the engine cannot keep a copy, it
+never writes over the file: each later write fails, a clear included, until the file is moved aside
+and the engine starts again.
 
 | Function                   | Input                     | Output                                       |
 | -------------------------- | ------------------------- | -------------------------------------------- |
