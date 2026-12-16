@@ -1831,11 +1831,13 @@ async fn start_sealed_inner(
             "the sealed listener has no port",
         ))
     })?;
-    let listener_ports: Vec<u16> = url::Url::parse(ctx.engine_url)
-        .ok()
-        .and_then(|url| url.port_or_known_default())
-        .into_iter()
-        .collect();
+    // Every listener of the engine but the sealed one: each `iii-worker-manager` of its config.
+    let listener_ports = control.operator_ports(ctx.engine_url).map_err(|reason| {
+        refused(Refusal::new(
+            crate::fx::seal::checks::OPERATOR_PLANE,
+            format!("a listener port of the engine does not resolve: {reason}"),
+        ))
+    })?;
     // The guest gets the container's own variables, as a VM does, and never the host's.
     let own_env = crate::vm_call::worker_env(user_env);
     let library = crate::vm_call::mounts(user_env, key)

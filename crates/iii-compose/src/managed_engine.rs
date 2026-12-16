@@ -59,13 +59,19 @@ pub struct SealControl {
     secret: iii_sandbox_contract::ControlSecret,
     sealed_listener: std::net::SocketAddr,
     breaches: PathBuf,
+    /// The port of each `iii-worker-manager` listener of the engine's config; `Err` names one
+    /// that does not resolve.
+    listener_ports: std::result::Result<Vec<u16>, String>,
 }
 
 #[allow(dead_code)] // the sealed start reads it
 impl SealControl {
     /// A fresh secret, a free loopback port for the sealed listener, and the breach table in
-    /// `state_dir`.
-    fn mint(state_dir: &Path) -> Result<Self> {
+    /// `state_dir`. `listener_ports`: [`worker_manager_ports`] of the engine's config.
+    fn mint(
+        state_dir: &Path,
+        listener_ports: std::result::Result<Vec<u16>, String>,
+    ) -> Result<Self> {
         let failed = |message: String| ComposeError::EngineSpawnFailed { message };
         let mut bytes = [0_u8; 32];
         getrandom::getrandom(&mut bytes)
@@ -87,6 +93,7 @@ impl SealControl {
             secret: iii_sandbox_contract::ControlSecret::from_bytes(bytes),
             sealed_listener: probe,
             breaches,
+            listener_ports,
         })
     }
 
@@ -102,6 +109,21 @@ impl SealControl {
 
     pub fn breaches(&self) -> &Path {
         &self.breaches
+    }
+
+    /// The ports no seal grants: each `iii-worker-manager` listener of the engine and the port
+    /// of `engine_url`, never the sealed listener's. `Err` when one does not resolve.
+    pub fn operator_ports(&self, engine_url: &str) -> std::result::Result<Vec<u16>, String> {
+        let mut ports = self.listener_ports.clone()?;
+        ports.extend(
+            url::Url::parse(engine_url)
+                .ok()
+                .and_then(|url| url.port_or_known_default()),
+        );
+        ports.retain(|port| *port != self.sealed_listener.port());
+        ports.sort_unstable();
+        ports.dedup();
+        Ok(ports)
     }
 
     /// The first line of the engine's stdin, newline included.
@@ -144,7 +166,7 @@ impl ManagedEngine {
                 })??;
         let config_path = materialize_engine_config(spec, namespace_dir, daemon_namespace)?;
         let log_path = engine_log_path(namespace_dir);
-        let seal_control = SealControl::mint(namespace_dir)?;
+        let seal_control = SealControl::mint(namespace_dir, worker_manager_ports(spec))?;
         let mut engine = Self::spawn_with_materialized_config(
             &executable,
             &config_path,
@@ -632,17 +654,7 @@ fn effective_listener_endpoint(spec: &EngineSpec) -> Result<EngineEndpoint> {
         }
         None => DEFAULT_WORKER_MANAGER_HOST.to_string(),
     };
-    let port = match field("port") {
-        Some(serde_yaml::Value::Number(port)) => {
-            port.as_u64().and_then(|port| u16::try_from(port).ok())
-        }
-        Some(serde_yaml::Value::String(port)) => expand_engine_env_references(port)?.parse().ok(),
-        Some(_) => None,
-        None => Some(DEFAULT_WORKER_MANAGER_PORT),
-    }
-    .ok_or_else(|| ComposeError::EngineSpawnFailed {
-        message: "iii-worker-manager port must resolve to an integer from 0 to 65535".to_string(),
-    })?;
+    let port = listener_port(mapping)?;
 
     if port != url_endpoint.port {
         return Err(ComposeError::ManagedEngineEndpointMismatch {
@@ -652,6 +664,53 @@ fn effective_listener_endpoint(spec: &EngineSpec) -> Result<EngineEndpoint> {
     }
 
     Ok(EngineEndpoint { worker_host, port })
+}
+
+/// The `port` of one `iii-worker-manager` config, as the engine reads it.
+fn listener_port(mapping: &serde_yaml::Mapping) -> Result<u16> {
+    match mapping.get(serde_yaml::Value::String("port".to_string())) {
+        Some(serde_yaml::Value::Number(port)) => {
+            port.as_u64().and_then(|port| u16::try_from(port).ok())
+        }
+        Some(serde_yaml::Value::String(port)) => expand_engine_env_references(port)?.parse().ok(),
+        Some(_) => None,
+        None => Some(DEFAULT_WORKER_MANAGER_PORT),
+    }
+    .ok_or_else(|| ComposeError::EngineSpawnFailed {
+        message: "iii-worker-manager port must resolve to an integer from 0 to 65535".to_string(),
+    })
+}
+
+/// iii fx: the port of every `iii-worker-manager` listener of the engine config that `spec`
+/// makes, the one inferred from `engine.url` included. No seal grants one.
+fn worker_manager_ports(spec: &EngineSpec) -> std::result::Result<Vec<u16>, String> {
+    let mut ports = Vec::new();
+    if !spec.workers.contains_key("iii-worker-manager") {
+        ports.push(
+            engine_endpoint(&spec.url)
+                .map_err(|error| error.to_string())?
+                .port,
+        );
+    }
+    for (name, config) in &spec.workers {
+        if crate::config::engine_worker_type(name) != "iii-worker-manager" {
+            continue;
+        }
+        let port = config
+            .as_mapping()
+            .ok_or_else(|| ComposeError::EngineSpawnFailed {
+                message: format!("{name} config must be a mapping"),
+            })
+            .and_then(listener_port)
+            .map_err(|error| match error {
+                ComposeError::EngineSpawnFailed { message } => format!("{name}: {message}"),
+                other => format!("{name}: {other}"),
+            })?;
+        ports.push(port);
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
 }
 
 /// Expands the `${NAME:default}` syntax used by the engine config loader.
@@ -1161,11 +1220,51 @@ mod tests {
 
     use super::*;
 
+    /// iii fx: no seal grants a port of an `iii-worker-manager` listener of the managed engine's
+    /// config, nor the port of `engine_url`; the sealed listener is the one engine grant.
+    #[test]
+    fn every_worker_manager_port_is_an_operator_port_but_the_sealed_one() {
+        let spec = engine_spec();
+        assert_eq!(worker_manager_ports(&spec), Ok(vec![50_123, 50_124]));
+        let mut inferred = engine_spec();
+        inferred.workers.remove("iii-worker-manager");
+        assert_eq!(worker_manager_ports(&inferred), Ok(vec![50_123, 50_124]));
+        inferred.workers.remove("iii-worker-manager#rbac");
+        assert_eq!(worker_manager_ports(&inferred), Ok(vec![50_123]));
+        let mut unresolved = engine_spec();
+        unresolved.workers.insert(
+            "iii-worker-manager#admin".into(),
+            serde_yaml::from_str("{port: '${III_TEST_NO_SUCH_PORT_VARIABLE}'}").unwrap(),
+        );
+        assert!(worker_manager_ports(&unresolved).is_err());
+
+        let state = tempfile::tempdir().unwrap();
+        let control = SealControl::mint(state.path(), worker_manager_ports(&spec)).unwrap();
+        assert_eq!(
+            control.operator_ports("ws://127.0.0.1:49134"),
+            Ok(vec![49_134, 50_123, 50_124])
+        );
+        let sealed = control.sealed_listener().port();
+        let with_sealed = SealControl {
+            listener_ports: Ok(vec![sealed, 50_124]),
+            ..control.clone()
+        };
+        assert_eq!(
+            with_sealed.operator_ports("ws://127.0.0.1:50124"),
+            Ok(vec![50_124])
+        );
+        let unresolved = SealControl {
+            listener_ports: worker_manager_ports(&unresolved),
+            ..control
+        };
+        assert!(unresolved.operator_ports("ws://127.0.0.1:49134").is_err());
+    }
+
     #[test]
     fn the_bootstrap_line_is_one_json_line_with_a_fresh_secret() {
         let state = tempfile::tempdir().unwrap();
-        let first = SealControl::mint(state.path()).unwrap();
-        let second = SealControl::mint(state.path()).unwrap();
+        let first = SealControl::mint(state.path(), Ok(Vec::new())).unwrap();
+        let second = SealControl::mint(state.path(), Ok(Vec::new())).unwrap();
         assert_ne!(first.secret().as_str(), second.secret().as_str());
         assert!(first.sealed_listener().ip().is_loopback());
         assert_eq!(first.breaches(), state.path().join(FX_BREACHES_FILE));
