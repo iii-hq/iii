@@ -122,11 +122,6 @@ impl Binding {
         }
     }
 
-    /// Whether the token of this binding may still bind a connection.
-    pub fn accepts_token(&self) -> bool {
-        matches!(self.state, SealState::Armed | SealState::Live)
-    }
-
     /// The state that [`Self::refresh`] would give at `now`, without changing it. Readers
     /// use it; only the transitions (control calls, the watcher, a closed connection)
     /// change the state, and each of them tells the fx views.
