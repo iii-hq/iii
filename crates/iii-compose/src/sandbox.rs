@@ -1494,13 +1494,6 @@ pub(crate) enum VmStop {
     Unconfirmed,
 }
 
-impl VmStop {
-    /// Whether it found one running.
-    pub(crate) fn found(self) -> bool {
-        self != Self::None
-    }
-}
-
 /// Stops what [`own_vm_running`] finds, for a start that must boot the VM anew or a `down`. One
 /// that does not stop keeps the name, which the start then refuses.
 pub(crate) async fn stop_own_vm(ctx: &LifecycleCtx<'_>, key: &str) -> VmStop {
@@ -1518,6 +1511,21 @@ pub(crate) async fn stop_own_vm(ctx: &LifecycleCtx<'_>, key: &str) -> VmStop {
         VmStop::Stopped
     } else {
         VmStop::Unconfirmed
+    }
+}
+
+/// Whether the adapter says that no VM of container `key` runs: it holds no boot of its state, or
+/// the latest one ended. One that does not answer says nothing: `false`.
+pub(crate) async fn own_vm_ended(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
+    if ctx.engine.has_exited() {
+        return false;
+    }
+    let (client, token) = (ctx.engine.client(), ctx.sandbox_token);
+    let probe = boot_probe(ctx, key);
+    let reply = worker_status(client, &probe, token).await;
+    match superseded_by(&reply, &probe) {
+        Some(latest) => says_ended(&worker_status(client, &latest, token).await),
+        None => says_ended(&reply),
     }
 }
 

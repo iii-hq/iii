@@ -523,11 +523,21 @@ async fn up_scoped(
         // Bounded: a wave may hold every container in the file, and each one
         // can be a download, a process, or a VM. An operator's machine should
         // not have to survive all of them at once.
+        // iii fx: an earlier sealed stop the adapter did not confirm is settled first.
+        let unresolved: std::collections::BTreeSet<String> = starting
+            .iter()
+            .filter(|key| holds_unconfirmed_stop(records.get(*key)))
+            .cloned()
+            .collect();
         let mut outcomes = futures::stream::iter(starting.into_iter().map(|key| {
             let shutdown = shutdown.clone();
             let start_operation_id = operation_id.clone();
+            let unresolved = unresolved.contains(&key);
             async move {
                 let began = Instant::now();
+                if unresolved && let Some(error) = settle_unconfirmed_stop(ctx, &key).await {
+                    return (key, began.elapsed(), StartAttempt::Failed(error));
+                }
                 let outcome =
                     start_one_with_retries(ctx, &key, shutdown, Some(&start_operation_id)).await;
                 (key, began.elapsed(), outcome)
@@ -895,13 +905,17 @@ async fn restart_one_scoped(
     )
     .await;
     let stopped = !matches!(stop, Stop::Absent);
-    // iii fx: a sealed run whose stop the adapter did not confirm may still run: it stays failed,
-    // and the new one never starts.
-    let (outcome, took) = if let Stop::Unconfirmed(failure) = stop {
-        (
-            StartAttempt::Failed(sealed_refusal(key, failure)),
-            Duration::ZERO,
-        )
+    // iii fx: a sealed run whose stop the adapter did not confirm, now or before, may still run:
+    // it stays failed, and the new one never starts.
+    let unresolved = match stop {
+        Stop::Unconfirmed(failure) => Some(sealed_refusal(key, failure)),
+        Stop::Absent if holds_unconfirmed_stop(records.get(key)) => {
+            settle_unconfirmed_stop(ctx, key).await
+        }
+        Stop::Absent | Stop::Stopped => None,
+    };
+    let (outcome, took) = if let Some(error) = unresolved {
+        (StartAttempt::Failed(error), Duration::ZERO)
     } else {
         // The child is gone, but the engine learns that from a socket closing and
         // not from us. Starting into that window makes the replacement collide
@@ -1246,7 +1260,38 @@ async fn down_scoped(
         if !children.contains_key(&key) {
             // The VM of a killed `iii call sandbox::start` stays up until its lease ends, and the
             // next `up` would reattach to it.
-            let changed = crate::sandbox::stop_own_vm(ctx, &key).await.found();
+            // iii fx: a sealed stop the adapter did not confirm, now or before, stays failed
+            // until the adapter says that the run ended.
+            let (changed, error) = if holds_unconfirmed_stop(records.get(&key)) {
+                let error = settle_unconfirmed_stop(ctx, &key).await;
+                (error.is_none(), error)
+            } else {
+                let sealed = ctx
+                    .file
+                    .containers
+                    .get(&key)
+                    .is_some_and(|container| container.fx.sealed);
+                match crate::sandbox::stop_own_vm(ctx, &key).await {
+                    crate::sandbox::VmStop::None => (false, None),
+                    crate::sandbox::VmStop::Unconfirmed if sealed => {
+                        (true, Some(earlier_run_unconfirmed(&key)))
+                    }
+                    crate::sandbox::VmStop::Stopped | crate::sandbox::VmStop::Unconfirmed => {
+                        (true, None)
+                    }
+                }
+            };
+            if let Some(error) = error {
+                report_stop_failed(&operation_id, &key, &error).await;
+                record_start_failure(ctx, records, &key, &error);
+                results.push(ContainerResult {
+                    container: key,
+                    state: ChildStatus::Failed,
+                    changed,
+                    error: Some(OpError::from(&error)),
+                });
+                continue;
+            }
             if changed {
                 let _ = await_name_release(ctx, &key).await;
                 report::stopped(&key);
@@ -1866,6 +1911,28 @@ async fn sealed_preflight_inner(
         crate::sandbox::VmStop::Unconfirmed => return Err(earlier_run_unconfirmed(key)),
     }
     Ok(limits)
+}
+
+/// iii fx: whether `record` holds a sealed stop that the adapter did not confirm.
+fn holds_unconfirmed_stop(record: Option<&ChildRecord>) -> bool {
+    record.is_some_and(|record| {
+        record.status == ChildStatus::Failed
+            && record
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(crate::fx::seal::checks::STOP_UNCONFIRMED))
+    })
+}
+
+/// iii fx: settles a sealed stop of container `key` that the adapter did not confirm: stops the
+/// VM, if one still runs. The error while the adapter does not say that the run ended.
+async fn settle_unconfirmed_stop(ctx: &LifecycleCtx<'_>, key: &str) -> Option<ComposeError> {
+    let ended = match crate::sandbox::stop_own_vm(ctx, key).await {
+        crate::sandbox::VmStop::Stopped => true,
+        crate::sandbox::VmStop::Unconfirmed => false,
+        crate::sandbox::VmStop::None => crate::sandbox::own_vm_ended(ctx, key).await,
+    };
+    (!ended).then(|| earlier_run_unconfirmed(key))
 }
 
 /// iii fx: the adapter did not confirm that an earlier run of container `key` ended.
@@ -2985,6 +3052,52 @@ containers:
             crate::fx::seal::checks::STOP_UNCONFIRMED,
             "{error}"
         );
+    }
+
+    /// iii fx: a `down` after one that did not confirm a sealed stop fails the same way while the
+    /// adapter cannot say that the run ended. Once it says so, the `down` succeeds, and the next
+    /// one changes nothing.
+    #[tokio::test]
+    async fn a_second_down_keeps_an_unconfirmed_sealed_stop_until_the_adapter_says_it_ended() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        use crate::sandbox::tests::answered;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gone = std::sync::Arc::new(AtomicBool::new(false));
+        let says_gone = gone.clone();
+        let mut parts = SealedParts::with_engine(move |function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            "sandbox-libkrun::worker::status" if says_gone.load(Ordering::SeqCst) => {
+                crate::sandbox::tests::refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+            }
+            _ => crate::sandbox::tests::not_found(),
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        let ctx = parts.ctx();
+        let fake = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        let (mut children, mut records) = SealedParts::running(&fake).await;
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        let first = down(&ctx, &mut children, &mut records, None, "down-1".into()).await;
+        assert_eq!(first.primary_error.as_ref().unwrap().code, unconfirmed);
+
+        // The adapter does not answer: nothing says that the run ended.
+        let second = down(&ctx, &mut children, &mut records, None, "down-2".into()).await;
+        assert_eq!(second.status, OpStatus::Failed, "{second:?}");
+        assert_eq!(second.primary_error.as_ref().unwrap().code, unconfirmed);
+        assert_eq!(second.containers[0].state, ChildStatus::Failed);
+        assert_eq!(records["api"].status, ChildStatus::Failed);
+
+        // It holds no VM of `api` any more: the run ended.
+        gone.store(true, Ordering::SeqCst);
+        let third = down(&ctx, &mut children, &mut records, None, "down-3".into()).await;
+        assert_eq!(third.status, OpStatus::Ok, "{third:?}");
+        assert_eq!(records["api"].status, ChildStatus::Stopped);
+        let fourth = down(&ctx, &mut children, &mut records, None, "down-4".into()).await;
+        assert_eq!(fourth.status, OpStatus::Ok, "{fourth:?}");
+        assert!(!fourth.changed, "{fourth:?}");
     }
 
     /// iii fx: a confirmed stop for a reconfiguration, then a start that fails, leaves the
