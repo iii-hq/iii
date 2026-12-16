@@ -175,7 +175,7 @@ mod tests {
             "connects": [], "io": false, "grade": "confirmed", "unknown": ["orders::get"],
         }))
         .expect("valid test call");
-        evaluate(&scopes, &call).expect_err("unknown is not admitted")
+        *evaluate(&scopes, &call).expect_err("unknown is not admitted")
     }
 
     #[test]

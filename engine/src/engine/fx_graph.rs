@@ -77,6 +77,9 @@ struct SealLink {
 struct PublishedGraph {
     graph: NamespaceGraph,
     publications: HashMap<String, Publication>,
+    /// The fx worker of each owner that left and still has retained nodes: a breach
+    /// recorded after it left lowers them too (C15).
+    retired: HashMap<String, (String, String)>,
 }
 
 struct Publication {
@@ -165,7 +168,22 @@ impl PublishedGraph {
         Self {
             graph: NamespaceGraph::new(namespace),
             publications: HashMap::new(),
+            retired: HashMap::new(),
         }
+    }
+
+    /// Lowers the retained nodes of each retired owner whose worker is breached now,
+    /// and forgets owners with no node left. Returns whether any function changed.
+    fn lower_retired(&mut self, seals: &SealRegistry) -> bool {
+        let graph = &mut self.graph;
+        self.retired.retain(|owner, _| graph.has_owner(owner));
+        let mut changed = false;
+        for (owner, (namespace, worker)) in &self.retired {
+            if seals.is_breached(namespace, worker) {
+                changed |= graph.lower_retained_ceiling(owner, EarnedGrade::Unknown);
+            }
+        }
+        changed
     }
 
     fn is_empty(&self) -> bool {
@@ -247,7 +265,7 @@ impl FxGraphs {
                 .graph
                 .set_owner_ceiling(&key, ceiling_now(&seals, &workers, owner));
         }
-        changed
+        changed | state.lower_retired(&seals)
     }
 
     /// Whether the worker that registered `id` in `snapshot` has a recorded breach.
@@ -537,10 +555,20 @@ impl FxGraphs {
         };
         // Disconnect keeps the facts of reachable dependencies. Collected
         // nodes supplied no facts to live callers, so it cannot grant access.
+        let link = self.seal_link();
         self.namespaces.remove_if_mut(namespace, |_, graph| {
             match graph.graph.disconnect(&id, &owner.to_string()) {
+                Ok(true) => {
+                    // The connection is still registered while it releases its functions.
+                    if let Some((seals, workers)) = &link
+                        && let Some(key) = workers.fx_worker_of(owner)
+                    {
+                        graph.retired.insert(owner.to_string(), key);
+                        graph.lower_retired(seals);
+                    }
+                }
                 // A claim may be released before its first publication (HTTP validation).
-                Ok(_) | Err(GraphError::UnknownFunction(_)) => (),
+                Ok(false) | Err(GraphError::UnknownFunction(_)) => (),
                 Err(err) => {
                     tracing::warn!(%namespace, %function_id, %err, "fx: could not mark disconnect")
                 }
@@ -711,7 +739,7 @@ impl FxGraphs {
             SummaryMode::Hop
         };
         let (effective, guard) = view.summaries_with_refs(mode, &references);
-        let deny = |denial: iii_fx_policy::Denial| {
+        let deny = |denial: Box<iii_fx_policy::Denial>| {
             let mut error = denial_error(
                 &denial,
                 effective.effective_grade(),

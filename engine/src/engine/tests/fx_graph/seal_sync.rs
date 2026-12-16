@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::fx::seal::testing;
-use iii_sandbox_contract::SealBoundary;
+use iii_sandbox_contract::{SealBoundary, SealRevokeReason};
 use std::time::Duration;
 
 const NS: &str = "shop";
@@ -74,4 +74,45 @@ async fn a_breach_loaded_at_start_holds_from_the_first_registration() {
     engine.worker_registry.register_worker(named);
     register(&engine, &plain, "orders::list", confirmed()).await;
     assert_eq!(grade(&engine, "orders::list"), EarnedGrade::Unknown);
+}
+
+#[tokio::test]
+async fn a_retained_node_of_a_worker_breached_after_it_left_counts_as_unknown() {
+    let engine = sealing_engine();
+    let (front, _frx) = connect(&engine, NS).await;
+    register(
+        &engine,
+        &front,
+        "front::order",
+        effects(json!([{"kind":"call", "function":"orders::create"}])),
+    )
+    .await;
+    let mut seal = testing::arm(&engine, NS, "orders", Some(json!({"ceiling": "confirmed"})));
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders, "orders::create", confirmed()).await;
+    testing::ready(&engine, &seal, SealBoundary::Vm);
+    assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Enforced);
+
+    // Compose revokes, the guest leaves, and its function stays as a retained node.
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    engine.cleanup_worker(&orders).await;
+    let retained = view(&engine, NS, "orders::create").expect("retained for its caller");
+    assert!(!retained.live);
+    assert_eq!(
+        retained.run_grade(),
+        EarnedGrade::Confirmed,
+        "never enforced"
+    );
+
+    // The final page after the revoke records a breach of the worker that left.
+    let page = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, true);
+    assert!(page.unwrap().breached);
+    assert_eq!(grade(&engine, "orders::create"), EarnedGrade::Unknown);
+    assert_eq!(
+        view(&engine, NS, "front::order")
+            .unwrap()
+            .entry
+            .effective_grade(),
+        EarnedGrade::Unknown
+    );
 }

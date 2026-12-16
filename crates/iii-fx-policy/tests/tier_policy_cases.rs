@@ -58,7 +58,7 @@ fn refusal_does_not_depend_on_the_order_of_the_call_lists() {
             }
         }
         let call: CallSummary = serde_json::from_value(call).expect("reversed call parses");
-        let denial: Denial = evaluate(&path_of(case), &call).expect_err("still refused");
+        let denial: Denial = *evaluate(&path_of(case), &call).expect_err("still refused");
         assert_eq!(
             &serde_json::to_value(&denial).expect("serializes"),
             expected

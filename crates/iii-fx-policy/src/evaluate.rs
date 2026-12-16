@@ -84,17 +84,18 @@ pub enum GradeSource {
     ChainFloor,
 }
 
-/// Allows the call, or refuses it with the first refusal in path order.
-pub fn evaluate(path: &[ScopeLimit], call: &CallSummary) -> Result<(), Denial> {
+/// Allows the call, or refuses it with the first refusal in path order. The
+/// denial is boxed: it is large, and the allowed path is the common one.
+pub fn evaluate(path: &[ScopeLimit], call: &CallSummary) -> Result<(), Box<Denial>> {
     for scope in path {
         if let Some((tier, reason)) = check_scope(scope.tiers(), call) {
-            return Err(Denial {
+            return Err(Box::new(Denial {
                 function_id: call.function_id().clone(),
                 origin: scope.origin().clone(),
                 tier: tier.name().clone(),
                 tier_grade: tier.grade(),
                 reason,
-            });
+            }));
         }
     }
     Ok(())

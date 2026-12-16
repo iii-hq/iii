@@ -257,7 +257,7 @@ impl FunctionView {
     /// Decides the entry of this function. The first answer is the real entry
     /// summary; the copies then add restrictions only. The call is allowed only
     /// when both allow it, so no copy can grant, and no grant is merged in.
-    pub fn evaluate_entry(&self, path: &[ScopeLimit]) -> Result<(), Denial> {
+    pub fn evaluate_entry(&self, path: &[ScopeLimit]) -> Result<(), Box<Denial>> {
         crate::evaluate(path, &self.entry)?;
         crate::evaluate(path, &self.guard)
     }
