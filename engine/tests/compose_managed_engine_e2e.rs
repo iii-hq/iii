@@ -506,6 +506,7 @@ fn engine_lifeline_exit_removes_its_markers() {
     assert!(other_worker.exists(), "removed another process's marker");
 }
 
+#[cfg(unix)]
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -514,6 +515,7 @@ fn free_port() -> u16 {
         .port()
 }
 
+#[cfg(unix)]
 fn engine_with_bootstrap(project: &std::path::Path, line: &str) -> (std::process::Child, u16) {
     use std::io::Write;
     let port = free_port();
@@ -541,6 +543,7 @@ fn engine_with_bootstrap(project: &std::path::Path, line: &str) -> (std::process
     (engine, port)
 }
 
+#[cfg(unix)]
 /// The first status line of a plain request to the sealed listener.
 fn sealed_status(port: u16) -> String {
     use std::io::{Read, Write};
@@ -556,6 +559,7 @@ fn sealed_status(port: u16) -> String {
     response.lines().next().unwrap_or_default().to_owned()
 }
 
+#[cfg(unix)]
 #[test]
 #[serial_test::serial(managed_engine_port)]
 fn the_engine_bootstrap_opens_the_sealed_listener() {
@@ -577,6 +581,7 @@ fn the_engine_bootstrap_opens_the_sealed_listener() {
     assert!(status.contains(" 401"), "no run token: {status}");
 }
 
+#[cfg(unix)]
 #[test]
 #[serial_test::serial(managed_engine_port)]
 fn a_bad_bootstrap_line_stops_the_engine() {
