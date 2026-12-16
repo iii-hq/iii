@@ -999,3 +999,180 @@ containers:
         "allowed"
     );
 }
+
+const SEALED: &str = "\
+containers:
+  agent: {worker: path://./agent, fx: {tiers: [enforced]}}
+  orders: {worker: path://./orders, fx: {sealed: true}}
+  notes: {worker: path://./notes, fx: {sealed: true}}
+  audit: {worker: path://./audit}
+";
+
+/// `agent` calls `orders::create`, which calls `notes::put` and copies a fact of `audit::log`.
+fn sealed_chain(project: &Project, orders_grade: &str) {
+    project.interface(
+        "agent",
+        json!([function(
+            "agent::run",
+            "declared",
+            json!([call("orders::create")])
+        )]),
+    );
+    project.interface(
+        "orders",
+        json!([function(
+            "orders::create",
+            orders_grade,
+            json!([effect("write", "orders:Table"), call("notes::put")])
+        )]),
+    );
+    project.interface(
+        "notes",
+        json!([function(
+            "notes::put",
+            "confirmed",
+            json!([effect("write", "notes:Note")])
+        )]),
+    );
+    project.interface(
+        "audit",
+        json!([function(
+            "audit::log",
+            "confirmed",
+            json!([effect("write", "audit:Entry")])
+        )]),
+    );
+}
+
+fn agent_decision(result: &Value) -> &Value {
+    &result["workers"][0]["sources"][0]["calls"][0]
+}
+
+#[test]
+fn an_enforced_tier_reports_requires_seal_for_a_sealed_trusted_confirmed_chain() {
+    let project = Project::new(SEALED);
+    sealed_chain(&project, "confirmed");
+    let result = project.inspect(Some("agent"));
+    assert_eq!(
+        *agent_decision(&result),
+        json!({"function_id":"orders::create", "status":"requires-seal", "workers":["notes", "orders"]})
+    );
+    let limitations = result["limitations"].as_str().unwrap();
+    assert!(limitations.contains("requires-seal"), "{limitations}");
+    // Only the tier names the grade: offline, no decision reports it as earned.
+    assert!(!agent_decision(&result).to_string().contains("enforced"));
+    let schema = schema_for_value::<TiersResult>().unwrap();
+    jsonschema::validator_for(&schema)
+        .unwrap()
+        .validate(&result)
+        .unwrap();
+}
+
+#[test]
+fn an_enforced_tier_is_denied_when_a_chain_worker_has_no_fx_sealed() {
+    let project = Project::new(&SEALED.replace(
+        "notes: {worker: path://./notes, fx: {sealed: true}}",
+        "notes: {worker: path://./notes}",
+    ));
+    sealed_chain(&project, "confirmed");
+    let result = project.inspect(Some("agent"));
+    let decision = agent_decision(&result);
+    assert_eq!(decision["status"], "denied", "{decision}");
+    let details = &decision["error"]["details"];
+    assert_eq!(details["grade_required"], "enforced");
+    assert_eq!(details["grade_found"], "confirmed");
+    let message = decision["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("does not run under a live seal"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_sealed_declared_function_stays_denied() {
+    let project = Project::new(SEALED);
+    sealed_chain(&project, "declared");
+    let decision = agent_decision(&project.inspect(Some("agent"))).clone();
+    assert_eq!(decision["status"], "denied", "{decision}");
+    assert_eq!(decision["error"]["details"]["grade_found"], "declared");
+}
+
+#[test]
+fn a_sealed_copy_source_counts_and_an_unsealed_one_does_not() {
+    let copied = |from: &str| {
+        let mut fact = effect("write", "audit:Entry");
+        fact["from"] = json!({"function": from, "grade": "confirmed"});
+        fact
+    };
+    for (sealed, status) in [(true, "requires-seal"), (false, "denied")] {
+        let compose = if sealed {
+            SEALED.replace(
+                "audit: {worker: path://./audit}",
+                "audit: {worker: path://./audit, fx: {sealed: true}}",
+            )
+        } else {
+            SEALED.to_owned()
+        };
+        let project = Project::new(&compose);
+        sealed_chain(&project, "confirmed");
+        project.interface(
+            "notes",
+            json!([function(
+                "notes::put",
+                "confirmed",
+                json!([effect("write", "notes:Note"), copied("audit::log")])
+            )]),
+        );
+        let decision = agent_decision(&project.inspect(Some("agent"))).clone();
+        assert_eq!(decision["status"], status, "{decision}");
+        if sealed {
+            assert_eq!(decision["workers"], json!(["audit", "notes", "orders"]));
+        }
+    }
+}
+
+#[test]
+fn an_untrusted_sealed_package_is_denied() {
+    let project = Project::new(
+        "\
+containers:
+  agent: {worker: path://./agent, fx: {tiers: [enforced]}}
+  pkg: {worker: package://orders, version: '1.0.0', fx: {sealed: true}}
+",
+    );
+    let digest = "a".repeat(64);
+    let lock = json!({"version":1, "containers":{"pkg":{
+        "worker":"package://orders", "requested":"1.0.0", "resolved":{
+            "name":"orders", "author":"iii-lookalike", "version":"1.0.0", "type":"bundle",
+            "artifacts":{(crate::registry::host_target()):{"url":"https://offline.invalid/orders", "sha256":digest}}
+        }
+    }}});
+    let path = lockfile::lock_path(Path::new("worker-compose.yaml"));
+    project.write(
+        path.to_str().unwrap(),
+        serde_yaml::to_string(&lock).unwrap().as_bytes(),
+    );
+    project.write(".iii/workers/.packages.json", json!({"schema":1, "containers":{"pkg":{"name":"orders", "version":"1.0.0", "sha256":format!("sha256:{digest}")}}}).to_string().as_bytes());
+    project.write(".iii/workers/.lock", b"");
+    project.interface(
+        "agent",
+        json!([function(
+            "agent::run",
+            "declared",
+            json!([call("orders::get")])
+        )]),
+    );
+    project.interface(
+        ".iii/workers/pkg",
+        json!([function(
+            "orders::get",
+            "confirmed",
+            json!([effect("read", "orders:Table")])
+        )]),
+    );
+    let result = project.inspect(None);
+    assert_eq!(result["workers"][1]["ceiling"], "self-declared");
+    let decision = &result["workers"][0]["sources"][0]["calls"][0];
+    assert_eq!(decision["status"], "denied", "{decision}");
+    assert_eq!(decision["error"]["details"]["grade_found"], "self-declared");
+}

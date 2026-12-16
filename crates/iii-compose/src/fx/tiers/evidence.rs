@@ -53,6 +53,9 @@ pub(super) struct EntryEvidence<'a> {
 
 pub(super) struct Evidence {
     pub snapshot: Arc<Snapshot>,
+    /// The same graph as if each `fx.sealed` worker held a live seal. Offline
+    /// this is a requirement, never earned evidence.
+    pub sealed_snapshot: Arc<Snapshot>,
     definitions: BTreeMap<FunctionId, Result<Recorded, String>>,
     calls: BTreeMap<String, Calls>,
 }
@@ -187,8 +190,11 @@ impl Evidence {
             };
             definitions.insert(id, definition);
         }
+        let snapshot = graph.snapshot();
+        graph.set_seals(|owner| compose.containers.get(owner).is_some_and(|c| c.fx.sealed));
         Ok(Self {
-            snapshot: graph.snapshot(),
+            snapshot,
+            sealed_snapshot: graph.snapshot(),
             definitions,
             calls,
         })
@@ -204,6 +210,36 @@ impl Evidence {
 
     pub(super) fn definition(&self, id: &FunctionId) -> Result<&Recorded, String> {
         self.definitions.get(id).ok_or_else(|| format!("no local interface definition for '{id}'; its owner or hosted status cannot be determined offline"))?.as_ref().map_err(Clone::clone)
+    }
+
+    /// The containers on the chain of `start` whose functions earn enforced only
+    /// with their seal, in name order.
+    pub fn sealed_workers(&self, start: &FunctionId) -> Vec<String> {
+        let mut workers = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![start];
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(view) = self.sealed_snapshot.function(id)
+                && view.run_grade() == EarnedGrade::Enforced
+            {
+                workers.insert(view.owner.clone());
+            }
+            let Ok(recorded) = self.definition(id) else {
+                continue;
+            };
+            let items = &recorded.registration.items;
+            pending.extend(&items.calls);
+            for copy in &items.copies {
+                pending.push(&copy.from);
+                if let Fact::Call(target) = &copy.fact {
+                    pending.push(target);
+                }
+            }
+        }
+        workers.into_iter().collect()
     }
 
     // The graph can grant Unknown facts explicitly. First ensure the entry relies
