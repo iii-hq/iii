@@ -50,6 +50,8 @@ pub struct EngineClient {
     namespace: String,
     /// The managed engine has exited: no call over this bus can be answered.
     exited: std::sync::atomic::AtomicBool,
+    /// iii fx: the seal control of the engine this daemon manages; unset for any other engine.
+    seal_control: std::sync::OnceLock<crate::managed_engine::SealControl>,
 }
 
 /// The last few lines a container printed, for an error that would otherwise
@@ -119,6 +121,7 @@ impl EngineClient {
             client: IIIClient::new("ws://127.0.0.1:1/ws"),
             namespace: "status-test".to_string(),
             exited: Default::default(),
+            seal_control: Default::default(),
         }
     }
 
@@ -149,7 +152,18 @@ impl EngineClient {
             client,
             namespace: namespace.to_string(),
             exited: Default::default(),
+            seal_control: Default::default(),
         }
+    }
+
+    /// iii fx: the seal control of the managed engine, set once before any project starts.
+    pub(crate) fn set_seal_control(&self, control: crate::managed_engine::SealControl) {
+        let _ = self.seal_control.set(control);
+    }
+
+    /// iii fx: `None` when Compose does not manage the engine: no sealed start there.
+    pub(crate) fn seal_control(&self) -> Option<&crate::managed_engine::SealControl> {
+        self.seal_control.get()
     }
 
     pub fn client(&self) -> &IIIClient {

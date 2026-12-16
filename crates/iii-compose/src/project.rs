@@ -503,26 +503,36 @@ impl Project {
     }
 
     async fn reap_scoped(&self) {
-        let dead: Vec<(String, ExitStatus)> = {
+        type Dead = (String, ExitStatus, Option<crate::fx::seal::checks::Refusal>);
+        let dead: Vec<Dead> = {
             let inner = self.inner.lock().await;
             inner
                 .children
                 .iter()
                 .filter_map(|(key, child)| match child.poll() {
-                    crate::process::Outcome::Exited(status) => Some((key.clone(), status)),
+                    crate::process::Outcome::Exited(status) => {
+                        Some((key.clone(), status, child.seal_failure()))
+                    }
                     // An adapter that does not answer says nothing about its VM.
                     crate::process::Outcome::Running | crate::process::Outcome::Unknown => None,
                 })
                 .collect()
         };
 
-        for (key, status) in dead {
-            let clean_exit = status.success();
-            let reason = if clean_exit {
+        for (key, status, seal_failure) in dead {
+            let clean_exit = status.success() && seal_failure.is_none();
+            let mut reason = if clean_exit {
                 format!("exited successfully ({status})")
             } else {
                 format!("exited unexpectedly ({status})")
             };
+            // iii fx: why a sealed run ended. One whose stop the adapter did not confirm is never
+            // started again by a restart policy.
+            let mut restartable = true;
+            if let Some(failure) = &seal_failure {
+                reason = format!("ended: {}: {}", failure.code, failure.reason);
+                restartable = failure.code != crate::fx::seal::checks::STOP_UNCONFIRMED;
+            }
             daemon_line(
                 &self.project_namespace,
                 &format!("{key} {reason}"),
@@ -532,10 +542,11 @@ impl Project {
             // A container that asked to be restarted gets the first attempt
             // immediately: its dependents stay up, and the exit only cascades
             // once the budget below is spent.
-            if self
-                .restart_config(&key)
-                .await
-                .wants_restart(status.code().unwrap_or(-1))
+            if restartable
+                && self
+                    .restart_config(&key)
+                    .await
+                    .wants_restart(status.code().unwrap_or(-1))
             {
                 if let Some(lease) = self.claim_restart(&key, RestartCause::UnexpectedExit).await {
                     self.run_restart_attempt(&key, lease, RestartCause::UnexpectedExit)
@@ -945,7 +956,7 @@ impl Project {
                                 &format!("{key} survived (pid {pid}), adopted"),
                                 Tone::Plain,
                             );
-                            inner.children.insert(key.clone(), child);
+                            inner.children.insert(key.clone(), child.into());
                         }
                         // `reconcile` verified the identity a moment ago, so this
                         // means the process exited in between. Record it as gone
@@ -2246,7 +2257,7 @@ mod reconnect_shutdown_tests {
                 "worker".into(),
                 crate::state::ChildRecord::from_supervised(&child, ChildStatus::Ready),
             );
-            inner.children.insert("worker".into(), child);
+            inner.children.insert("worker".into(), child.into());
             project.store.save(&inner.state).unwrap();
         }
         let mut reconnect = Box::pin(project.reconcile_after_reconnect());
@@ -2749,6 +2760,9 @@ mod adapter_restart_tests {
                     .children
                     .iter()
                     .map(|(key, child)| {
+                        let crate::lifecycle::Child::Process(child) = child else {
+                            unreachable!("no sealed run here")
+                        };
                         (key.clone(), (child.pid, child.birth.clone(), child.poll()))
                     })
                     .collect::<BTreeMap<_, _>>(),

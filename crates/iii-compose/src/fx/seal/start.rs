@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 use std::path::Path;
 
-use iii_sandbox_contract::{ContentDigest, WorkerMount, sealed_engine_destination};
+use iii_sandbox_contract::{ContentDigest, SealLimits, WorkerMount, sealed_engine_destination};
 
 use super::checks::{self, LIBRARY, NOT_COMPILED, Refusal};
 use super::{CompiledSeal, InterfaceSource, PathBase, Provenance, SealInput, compile, protect};
@@ -26,8 +26,10 @@ pub struct StartInput<'a> {
     pub file: &'a ComposeFile,
     pub key: &'a str,
     pub container: &'a Container,
-    /// The container's own variables: `env_file`, then `environment`.
+    /// The container's own variables, the ones its guest gets.
     pub user_env: &'a BTreeMap<String, String>,
+    /// The operator's home, for a `~` path.
+    pub home: Option<&'a str>,
     /// The execution configuration Compose injects for this start; `null` for none.
     pub config: &'a serde_json::Value,
     /// The package identity before the start; `Err` when there is none.
@@ -38,6 +40,8 @@ pub struct StartInput<'a> {
     pub listener_ports: &'a [u16],
     /// What the worker would mount of `worker-clients` in a VM.
     pub library: &'a [WorkerMount],
+    /// The grants one sealed run of the adapter takes.
+    pub limits: SealLimits,
 }
 
 /// The checked seal of the start, or why there is none.
@@ -73,11 +77,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         .unwrap_or(Path::new("/"))
         .to_string_lossy()
         .into_owned();
-    let home = input
-        .user_env
-        .get("HOME")
-        .map(String::as_str)
-        .filter(|home| !home.is_empty());
+    let home = input.home.filter(|home| !home.is_empty());
     let operator_config = container
         .config_override
         .as_ref()
@@ -106,7 +106,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         protected: &protected_text,
     })
     .map_err(compile_refusal)?;
-    checks::mount_set(&seal.mounts)?;
+    checks::mount_set(&seal.mounts, &input.limits)?;
     checks::network_limits(&seal.network)?;
     checks::operator_plane(&seal.network, &engine, input.listener_ports)?;
     protect::check_grants(&seal.mounts, &protected)?;
@@ -187,6 +187,15 @@ mod tests {
         env: &[(&str, &str)],
         library: &[WorkerMount],
     ) -> Result<CompiledSeal, Refusal> {
+        seal_with(project, env, library, SealLimits::FIRST_RELEASE)
+    }
+
+    fn seal_with(
+        project: &Project,
+        env: &[(&str, &str)],
+        library: &[WorkerMount],
+        limits: SealLimits,
+    ) -> Result<CompiledSeal, Refusal> {
         let env: BTreeMap<String, String> = env
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -203,11 +212,13 @@ mod tests {
             key: "api",
             container,
             user_env: &env,
+            home: None,
             config: &config,
             package: &Err("no package".into()),
             sealed_port: NonZeroU16::new(50_001).unwrap(),
             listener_ports: &[49_134],
             library,
+            limits,
         })
     }
 
@@ -275,13 +286,22 @@ mod tests {
             Some(folder_and_file),
             "{worker: path://./api, fx: {sealed: true, stale: ignore}}",
         );
-        let refused = seal(
-            &project,
-            &[("NOTES", "data/notes"), ("EXPORT", "data/export.csv")],
-            &[],
-        )
-        .unwrap_err();
+        let values = [("NOTES", "data/notes"), ("EXPORT", "data/export.csv")];
+        let refused = seal(&project, &values, &[]).unwrap_err();
         assert_eq!(refused.code, MOUNT_SET);
+        // An adapter that states its limits takes a folder and a file together.
+        let caps = SealLimits {
+            files: 1024,
+            folders: 32,
+            mixed: true,
+        };
+        assert_eq!(
+            seal_with(&project, &values, &[], caps)
+                .unwrap()
+                .mounts
+                .len(),
+            2
+        );
 
         let main_listener =
             effects(json!([{"kind": "connect", "name": "api:engine", "place": {"env": "ENGINE"}}]));

@@ -83,6 +83,31 @@ pub struct AdapterInfo {
     /// the host can make none. Since contract 1.7; an older adapter sends none, and makes VMs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundaries: Option<Vec<String>>,
+    /// The grants one sealed run takes; sent with [`FEATURE_WORKER_SEAL`]. An adapter that sends
+    /// none takes [`SealLimits::FIRST_RELEASE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_limits: Option<SealLimits>,
+}
+
+/// The most grants of [`crate::WorkerSeal::mounts`] one sealed run takes. A folder grant is
+/// read-only; a file grant is read-only or writable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SealLimits {
+    /// Most file grants.
+    pub files: u32,
+    /// Most folder grants.
+    pub folders: u32,
+    /// Whether one run takes folder and file grants together.
+    pub mixed: bool,
+}
+
+impl SealLimits {
+    /// What an adapter that states no limits takes: one folder alone, or up to 64 files.
+    pub const FIRST_RELEASE: Self = Self {
+        files: 64,
+        folders: 1,
+        mixed: false,
+    };
 }
 
 impl AdapterInfo {
@@ -106,6 +131,11 @@ impl AdapterInfo {
             Some(listed) => listed.iter().any(|offered| offered == boundary),
             None => boundary == BOUNDARY_VM,
         }
+    }
+
+    /// The grants one sealed run of this adapter takes.
+    pub fn seal_mount_limits(&self) -> SealLimits {
+        self.seal_limits.unwrap_or(SealLimits::FIRST_RELEASE)
     }
 
     /// The boundary of a `sandbox::create` without `boundary`; `None` when the host can make none.

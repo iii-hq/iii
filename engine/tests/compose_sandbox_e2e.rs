@@ -1168,6 +1168,7 @@ fn fake_adapter() {
                     contract: ContractVersion::CURRENT,
                     features: features.clone(),
                     boundaries: None,
+                    seal_limits: None,
                 })?)
             },
         ),

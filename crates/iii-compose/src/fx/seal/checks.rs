@@ -10,10 +10,10 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
-use iii_sandbox_contract::{SEALED_ENGINE_GATEWAY, SealDestination, SealMount, SealMountKind};
+use iii_sandbox_contract::{
+    SEALED_ENGINE_GATEWAY, SealDestination, SealLimits, SealMount, SealMountKind,
+};
 
-/// Most exact file grants the adapter takes in one seal.
-pub const MAX_FILES: usize = 64;
 /// Most destinations the adapter's network seal takes.
 pub const MAX_DESTINATIONS: usize = 4096;
 
@@ -50,6 +50,21 @@ pub const STOP_UNCONFIRMED: &str = "FX_SEAL_STOP_UNCONFIRMED";
 /// An engine seal control call failed with a code Compose does not name.
 pub const CONTROL: &str = "FX_SEAL_CONTROL";
 
+/// The refusals that a retry cannot change: no `restart:` attempt follows them.
+pub const PERMANENT: [&str; 11] = [
+    NEEDS_MANAGED_ENGINE,
+    ADAPTER_UNSUPPORTED,
+    NOT_COMPILED,
+    WRITABLE_FOLDER,
+    MOUNT_SET,
+    LIBRARY,
+    NETWORK_LIMIT,
+    OPERATOR_PLANE,
+    PROTECTED,
+    NO_PACKAGE,
+    STOP_UNCONFIRMED,
+];
+
 /// Why a sealed start does not go on. `code` is one of the constants of this module or an
 /// engine control code; `reason` holds no value of the seal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,9 +82,10 @@ impl Refusal {
     }
 }
 
-/// The mount sets the adapter takes: no mount, one read-only folder alone, or up to
-/// [`MAX_FILES`] files. A writable folder is not in the first release.
-pub fn mount_set(mounts: &[SealMount]) -> Result<(), Refusal> {
+/// The mount sets the adapter takes: up to its [`SealLimits`] of files and folders, mixed only
+/// when it says so. An adapter that states no limits takes one folder alone, or up to 64 files.
+/// A writable folder is never granted (B10).
+pub fn mount_set(mounts: &[SealMount], limits: &SealLimits) -> Result<(), Refusal> {
     let folders = mounts
         .iter()
         .filter(|mount| mount.kind == SealMountKind::Directory);
@@ -77,17 +93,22 @@ pub fn mount_set(mounts: &[SealMount]) -> Result<(), Refusal> {
         return Err(Refusal::new(
             WRITABLE_FOLDER,
             "an effect writes or deletes in a folder, and a sealed worker gets no writable \
-             folder in this release; run it without fx.sealed",
+             folder; run it without fx.sealed",
         ));
     }
     let folders = folders.count();
-    if folders > 1 || (folders == 1 && mounts.len() > 1) || mounts.len() > MAX_FILES {
+    let files = mounts.len() - folders;
+    let over = |count: usize, cap: u32| u32::try_from(count).map_or(true, |count| count > cap);
+    let mixed = folders > 0 && files > 0 && !limits.mixed;
+    if over(folders, limits.folders) || over(files, limits.files) || mixed {
         return Err(Refusal::new(
             MOUNT_SET,
             format!(
-                "the seal has {folders} folder(s) and {} file(s); a sealed worker takes one \
-                 read-only folder alone, or up to {MAX_FILES} files",
-                mounts.len() - folders
+                "the seal has {folders} folder(s) and {files} file(s); the sandbox adapter takes \
+                 up to {} read-only folder(s) and {} file(s){}",
+                limits.folders,
+                limits.files,
+                if limits.mixed { "" } else { ", not both" }
             ),
         ));
     }
@@ -179,34 +200,68 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_writable_folder_is_refused() {
-        let error = mount_set(&[mount(SealMountKind::Directory, false, 0)]).unwrap_err();
-        assert_eq!(error.code, WRITABLE_FOLDER);
+    const OLD: SealLimits = SealLimits::FIRST_RELEASE;
+    const CAPS: SealLimits = SealLimits {
+        files: 1024,
+        folders: 32,
+        mixed: true,
+    };
+
+    fn many(kind: SealMountKind, read_only: bool, count: usize) -> Vec<SealMount> {
+        (0..count).map(|n| mount(kind, read_only, n)).collect()
     }
 
     #[test]
-    fn two_folders_or_a_folder_and_files_are_refused() {
+    fn a_writable_folder_is_refused_with_or_without_limits() {
+        for limits in [OLD, CAPS] {
+            let error =
+                mount_set(&[mount(SealMountKind::Directory, false, 0)], &limits).unwrap_err();
+            assert_eq!(error.code, WRITABLE_FOLDER);
+        }
+    }
+
+    #[test]
+    fn without_limits_two_folders_or_a_folder_and_files_are_refused() {
         let folder = mount(SealMountKind::Directory, true, 0);
         let file = mount(SealMountKind::File, false, 1);
         for set in [
             vec![folder.clone(), mount(SealMountKind::Directory, true, 2)],
             vec![folder.clone(), file.clone()],
         ] {
-            assert_eq!(mount_set(&set).unwrap_err().code, MOUNT_SET);
+            assert_eq!(mount_set(&set, &OLD).unwrap_err().code, MOUNT_SET);
         }
-        mount_set(&[]).unwrap();
-        mount_set(&[folder]).unwrap();
-        mount_set(&[file]).unwrap();
+        mount_set(&[], &OLD).unwrap();
+        mount_set(&[folder], &OLD).unwrap();
+        mount_set(&[file], &OLD).unwrap();
     }
 
     #[test]
-    fn more_than_64_files_are_refused() {
-        let files: Vec<_> = (0..=MAX_FILES)
-            .map(|n| mount(SealMountKind::File, true, n))
-            .collect();
-        mount_set(&files[..MAX_FILES]).unwrap();
-        assert_eq!(mount_set(&files).unwrap_err().code, MOUNT_SET);
+    fn without_limits_more_than_64_files_are_refused() {
+        let files = many(SealMountKind::File, true, 65);
+        mount_set(&files[..64], &OLD).unwrap();
+        assert_eq!(mount_set(&files, &OLD).unwrap_err().code, MOUNT_SET);
+    }
+
+    #[test]
+    fn advertised_limits_take_folders_and_files_mixed_up_to_the_caps() {
+        let mut mixed = many(SealMountKind::Directory, true, 32);
+        mixed.extend(many(SealMountKind::File, false, 1024));
+        mount_set(&mixed, &CAPS).unwrap();
+        let mut folders = many(SealMountKind::Directory, true, 33);
+        assert_eq!(mount_set(&folders, &CAPS).unwrap_err().code, MOUNT_SET);
+        folders.truncate(2);
+        mount_set(&folders, &CAPS).unwrap();
+        let files = many(SealMountKind::File, true, 1025);
+        assert_eq!(mount_set(&files, &CAPS).unwrap_err().code, MOUNT_SET);
+        // An adapter that takes more files than 64 but no mixing.
+        let unmixed = SealLimits {
+            mixed: false,
+            ..CAPS
+        };
+        let error = mount_set(&mixed[30..40], &unmixed).unwrap_err();
+        assert_eq!(error.code, MOUNT_SET);
+        assert!(error.reason.contains("not both"), "{error:?}");
+        mount_set(&mixed[40..140], &unmixed).unwrap();
     }
 
     #[test]

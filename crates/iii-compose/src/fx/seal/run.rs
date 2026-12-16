@@ -25,8 +25,8 @@ use futures::future::BoxFuture;
 use iii_sandbox_contract::{
     ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, ContentDigest, ControlSecret, SEAL_ARM,
     SEAL_EVENTS, SEAL_READY, SEAL_REVOKE, SealArmRequest, SealControlResponse, SealEventsRequest,
-    SealId, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, State, TokenHash,
-    WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP, WorkerBuildRef,
+    SealId, SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, State,
+    TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP, WorkerBuildRef,
     WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerSource, WorkerStartSealedRequest,
     WorkerStartSealedResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest,
 };
@@ -128,8 +128,9 @@ fn invalid(error: serde_json::Error) -> CallError {
     }
 }
 
-/// Refuses an adapter that cannot seal: absent, silent, or without `worker.seal`.
-pub async fn check_adapter(transport: &dyn SealTransport) -> Result<(), Refusal> {
+/// Refuses an adapter that cannot seal: absent, silent, or without `worker.seal`. Gives the
+/// grants one sealed run of it takes.
+pub async fn check_adapter(transport: &dyn SealTransport) -> Result<SealLimits, Refusal> {
     let info: AdapterInfo = adapter_call(
         transport,
         ADAPTER_INFO_SUFFIX,
@@ -147,7 +148,7 @@ pub async fn check_adapter(transport: &dyn SealTransport) -> Result<(), Refusal>
         )
     })?;
     if info.supports_worker_seal() {
-        return Ok(());
+        return Ok(info.seal_mount_limits());
     }
     Err(Refusal::new(
         ADAPTER_UNSUPPORTED,
@@ -413,10 +414,13 @@ impl SealedRun {
     }
 
     /// Stops the run: catch-up page, revoke with `reason`, `worker::stop`, final page.
-    /// Idempotent; a run that already ended is left as it is.
-    pub async fn stop(&self, reason: SealRevokeReason, grace: Duration) {
-        self.inner.end(reason, grace, None).await;
-        self.halt_tasks().await;
+    /// Idempotent; a run that already ended is left as it is. Boxed here, so the stop of a
+    /// process child does not hold its frame.
+    pub fn stop(&self, reason: SealRevokeReason, grace: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.inner.end(reason, grace, None).await;
+            self.halt_tasks().await;
+        })
     }
 
     async fn halt_tasks(&self) {

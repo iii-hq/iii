@@ -4156,6 +4156,7 @@ pub(crate) mod tests {
                     contract: contract::ContractVersion::CURRENT,
                     features: advertised.clone(),
                     boundaries: None,
+                    seal_limits: None,
                 }),
                 "sandbox-libkrun::worker::destroy" => answered(serde_json::json!({
                     "destroyed": true,
@@ -4380,7 +4381,7 @@ pub(crate) mod tests {
         sleep.arg("60");
         let mut children = crate::lifecycle::Children::from([(
             "api".to_string(),
-            crate::process::spawn_supervised(sleep).unwrap(),
+            crate::process::spawn_supervised(sleep).unwrap().into(),
         )]);
 
         // After the start, `worker-clients` becomes a link out of the folder.

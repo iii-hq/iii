@@ -273,9 +273,65 @@ impl From<ComposeError> for StartFailure {
     }
 }
 
-/// One supervised container: a local process group. A VM container is one too: the
-/// `iii call sandbox::start` that boots its VM (spec 7.6).
-pub type Child = Supervised;
+/// One supervised container: a local process group (a VM container's is the
+/// `iii call sandbox::start` that boots its VM, spec 7.6), or a sealed run that the daemon
+/// drives itself (iii fx, `fx.sealed`).
+pub enum Child {
+    Process(Supervised),
+    Sealed(crate::fx::seal::run::SealedRun),
+}
+
+impl From<Supervised> for Child {
+    fn from(process: Supervised) -> Self {
+        Self::Process(process)
+    }
+}
+
+impl Child {
+    pub fn poll(&self) -> crate::process::Outcome {
+        match self {
+            Self::Process(process) => process.poll(),
+            Self::Sealed(run) => run.poll(),
+        }
+    }
+
+    /// Stops it; a sealed run is revoked first, as stopped.
+    pub async fn stop(&self, grace: Duration) {
+        self.stop_for(iii_sandbox_contract::SealRevokeReason::Stop, grace)
+            .await;
+    }
+
+    /// [`Self::stop`] with the reason a sealed run is revoked for.
+    pub async fn stop_for(&self, reason: iii_sandbox_contract::SealRevokeReason, grace: Duration) {
+        match self {
+            Self::Process(process) => {
+                process.stop(grace).await;
+            }
+            Self::Sealed(run) => run.stop(reason, grace).await,
+        }
+    }
+
+    /// Whether a previous daemon spawned it. A sealed run is never adopted.
+    pub fn is_adopted(&self) -> bool {
+        matches!(self, Self::Process(process) if process.is_adopted())
+    }
+
+    /// The local process; `None` for a sealed run.
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Process(process) => Some(process.pid),
+            Self::Sealed(_) => None,
+        }
+    }
+
+    /// Why a sealed run ended on its own, or did not stop; `None` for a process.
+    pub fn seal_failure(&self) -> Option<crate::fx::seal::checks::Refusal> {
+        match self {
+            Self::Process(_) => None,
+            Self::Sealed(run) => run.failure(),
+        }
+    }
+}
 
 /// Containers currently supervised by this daemon, keyed by container id.
 pub type Children = BTreeMap<String, Child>;
@@ -806,7 +862,16 @@ async fn restart_one_scoped(
         report::plan_labeled(&[(key.to_string(), 0)], &version_labels(ctx.file, [key]));
     }
     emit(&operation_id, key, "stopping", "stopping").await;
-    let stopped = stop_one(ctx, children, records, key).await;
+    // iii fx: a sealed run is revoked as reconfigured, then stopped, and its final page sent,
+    // before the start below arms its new seal.
+    let stopped = stop_one_for(
+        ctx,
+        children,
+        records,
+        key,
+        iii_sandbox_contract::SealRevokeReason::Reconfigure,
+    )
+    .await;
 
     // The child is gone, but the engine learns that from a socket closing and
     // not from us. Starting into that window makes the replacement collide
@@ -816,9 +881,14 @@ async fn restart_one_scoped(
     //
     // The VM of a dead `iii call sandbox::start` stays up under the name. A supervised
     // retry has no release to wait for, as its command reattaches; a restart
-    // someone asked for, after an edit say, boots that VM anew.
+    // someone asked for, after an edit say, boots that VM anew. A sealed run never reattaches.
+    let sealed = ctx
+        .file
+        .containers
+        .get(key)
+        .is_some_and(|container| container.fx.sealed);
     let released = async {
-        if retry.is_none() {
+        if retry.is_none() || sealed {
             crate::sandbox::stop_own_vm(ctx, key).await;
         } else if crate::sandbox::own_vm_running(ctx, key).await.is_some() {
             return Ok(());
@@ -1269,6 +1339,12 @@ async fn start_one_with_retries(
 /// that exits successfully before registration. Every other startup error is a
 /// failed attempt, including a rejected `pre_run` hook.
 fn retries_start_failure(policy: RestartPolicy, error: &ComposeError) -> bool {
+    // iii fx: a sealed start refused before launch fails the same way on every attempt.
+    if let ComposeError::SealRefused { code, .. } = error
+        && crate::fx::seal::checks::PERMANENT.contains(code)
+    {
+        return false;
+    }
     match policy {
         RestartPolicy::No => false,
         RestartPolicy::Always => true,
@@ -1352,6 +1428,13 @@ async fn start_one_until_shutdown(
         wait_or_interrupt!(crate::sandbox::stop_legacy_vm(ctx, key))?;
         let _ = wait_or_interrupt!(await_name_release(ctx, key));
     }
+    // iii fx: a sealed worker needs the engine Compose manages and an adapter that seals. A run
+    // left from before goes first: a sealed run never reattaches.
+    let seal_limits = if container.fx.sealed {
+        Some(wait_or_interrupt!(sealed_preflight(ctx, key))?)
+    } else {
+        None
+    };
 
     // Readiness is "a worker named `key` is registered in this namespace". If
     // one already is before we spawn, that check would pass on the *stranger*:
@@ -1553,33 +1636,48 @@ async fn start_one_until_shutdown(
     )
     .await?;
 
-    // iii fx: chosen now, as the build or `pre_run` can write `interface.json`.
-    let mut run_env = user_env.clone();
-    if let Some(interface) = interface_env(&ctx.file.path, key, container) {
-        run_env.insert(crate::spawn::INTERFACE_ENV.to_string(), interface);
-    }
-    let plan = spawn_plan(&SpawnCtx {
-        user_env: &run_env,
-        ..spawn_ctx.clone()
-    });
-    let Some(command) = plan.command() else {
-        return Err(ComposeError::SpawnFailed {
-            container: key.to_string(),
-            message: "it has no command to run".to_string(),
+    let child = if let Some(limits) = seal_limits {
+        // iii fx: compiled now, as the build or `pre_run` can write `interface.json`.
+        report::starting(key, "starting sealed");
+        match start_sealed(ctx, key, container, &user_env, &config, limits).await {
+            Ok(run) => Child::Sealed(run),
+            Err(error) => {
+                if container.scripts.pre_run.is_some() {
+                    fire_post_run(ctx, &spawn_ctx, container).await;
+                }
+                return Err(error.into());
+            }
         }
-        .into());
+    } else {
+        // iii fx: chosen now, as the build or `pre_run` can write `interface.json`.
+        let mut run_env = user_env.clone();
+        if let Some(interface) = interface_env(&ctx.file.path, key, container) {
+            run_env.insert(crate::spawn::INTERFACE_ENV.to_string(), interface);
+        }
+        let plan = spawn_plan(&SpawnCtx {
+            user_env: &run_env,
+            ..spawn_ctx.clone()
+        });
+        let Some(command) = plan.command() else {
+            return Err(ComposeError::SpawnFailed {
+                container: key.to_string(),
+                message: "it has no command to run".to_string(),
+            }
+            .into());
+        };
+        if shutdown.as_ref().is_some_and(|signal| signal.requested()) {
+            return Err(StartFailure::Interrupted);
+        }
+        let (child, output) =
+            spawn_supervised_piped(command).map_err(|err| ComposeError::SpawnFailed {
+                container: key.to_string(),
+                message: err.to_string(),
+            })?;
+        // Capture before waiting on readiness: whatever the child prints while starting is
+        // exactly what an operator needs when it does not.
+        ctx.logs.capture(key, output.stdout, output.stderr);
+        Child::Process(child)
     };
-    if shutdown.as_ref().is_some_and(|signal| signal.requested()) {
-        return Err(StartFailure::Interrupted);
-    }
-    let (child, output) =
-        spawn_supervised_piped(command).map_err(|err| ComposeError::SpawnFailed {
-            container: key.to_string(),
-            message: err.to_string(),
-        })?;
-    // Capture before waiting on readiness: whatever the child prints while starting is exactly
-    // what an operator needs when it does not.
-    ctx.logs.capture(key, output.stdout, output.stderr);
     report::starting(key, "waiting for engine registration");
     if let Some(operation) = operation_id.and_then(crate::operation::active) {
         operation
@@ -1629,6 +1727,185 @@ async fn start_one_until_shutdown(
     Ok((record, child))
 }
 
+/// iii fx: what a sealed start of container `key` needs before its build: the engine Compose
+/// manages, and an adapter that seals, with the grants one run of it takes. A run left from an
+/// earlier start stops now. Boxed here, so no start of an unsealed worker holds its frame.
+fn sealed_preflight<'a>(
+    ctx: &'a LifecycleCtx<'_>,
+    key: &'a str,
+) -> futures::future::BoxFuture<'a, Result<iii_sandbox_contract::SealLimits>> {
+    Box::pin(sealed_preflight_inner(ctx, key))
+}
+
+async fn sealed_preflight_inner(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+) -> Result<iii_sandbox_contract::SealLimits> {
+    use crate::fx::seal::checks::{NEEDS_MANAGED_ENGINE, Refusal};
+    if ctx.engine.seal_control().is_none() {
+        return Err(sealed_refusal(
+            key,
+            Refusal::new(
+                NEEDS_MANAGED_ENGINE,
+                "a sealed worker runs only on the engine that Compose starts: add an `engine:` \
+                 section to the compose file",
+            ),
+        ));
+    }
+    let transport = sealed_transport(ctx, key);
+    let limits = crate::fx::seal::run::check_adapter(&transport)
+        .await
+        .map_err(|refusal| sealed_refusal(key, refusal))?;
+    if crate::sandbox::stop_own_vm(ctx, key).await {
+        let _ = await_name_release(ctx, key).await;
+    }
+    Ok(limits)
+}
+
+fn sealed_refusal(key: &str, refusal: crate::fx::seal::checks::Refusal) -> ComposeError {
+    ComposeError::SealRefused {
+        container: key.to_string(),
+        code: refusal.code,
+        reason: refusal.reason,
+    }
+}
+
+/// The calls of a sealed run of container `key`: the daemon's engine connection, the project's
+/// adapter in the project namespace, and the container's log.
+fn sealed_transport(ctx: &LifecycleCtx<'_>, key: &str) -> crate::fx::seal::run::ClientTransport {
+    crate::fx::seal::run::ClientTransport::new(
+        ctx.engine.client().clone(),
+        crate::sandbox::adapter_name(ctx.file).to_string(),
+        ctx.project_namespace.to_string(),
+        ctx.logs.sink(key),
+    )
+}
+
+/// iii fx: the sealed run of container `key` (R7 task 6), after its build, `pre_run` and the
+/// compare: the seal, its checks, then [`SealedRun::start`](crate::fx::seal::run::SealedRun).
+/// A refusal leaves nothing running. Boxed here, so no start of an unsealed worker holds its
+/// frame.
+fn start_sealed<'a>(
+    ctx: &'a LifecycleCtx<'_>,
+    key: &'a str,
+    container: &'a Container,
+    user_env: &'a BTreeMap<String, String>,
+    config: &'a ResolvedConfig,
+    limits: iii_sandbox_contract::SealLimits,
+) -> futures::future::BoxFuture<'a, Result<crate::fx::seal::run::SealedRun>> {
+    Box::pin(start_sealed_inner(
+        ctx, key, container, user_env, config, limits,
+    ))
+}
+
+async fn start_sealed_inner(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    container: &Container,
+    user_env: &BTreeMap<String, String>,
+    config: &ResolvedConfig,
+    limits: iii_sandbox_contract::SealLimits,
+) -> Result<crate::fx::seal::run::SealedRun> {
+    use crate::fx::seal::checks::{NEEDS_MANAGED_ENGINE, NO_PACKAGE, Refusal, START_REFUSED};
+    use crate::fx::seal::{guest_env, package::package_identity, run, start};
+
+    let refused = |refusal| sealed_refusal(key, refusal);
+    let control = ctx.engine.seal_control().ok_or_else(|| {
+        refused(Refusal::new(
+            NEEDS_MANAGED_ENGINE,
+            "the engine has no seal control",
+        ))
+    })?;
+    let port = std::num::NonZeroU16::new(control.sealed_listener().port()).ok_or_else(|| {
+        refused(Refusal::new(
+            START_REFUSED,
+            "the sealed listener has no port",
+        ))
+    })?;
+    let listener_ports: Vec<u16> = url::Url::parse(ctx.engine_url)
+        .ok()
+        .and_then(|url| url.port_or_known_default())
+        .into_iter()
+        .collect();
+    // The guest gets the container's own variables, as a VM does, and never the host's.
+    let own_env = crate::vm_call::worker_env(user_env);
+    let library = crate::vm_call::mounts(user_env, key)
+        .map_err(|reason| refused(Refusal::new(START_REFUSED, reason)))?;
+    let config_value = config
+        .value
+        .as_ref()
+        .and_then(|value| serde_json::to_value(value).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let home = user_env
+        .get("HOME")
+        .cloned()
+        .or_else(|| dirs::home_dir().map(|home| home.to_string_lossy().into_owned()));
+    let package = package_identity(ctx.file, key, container);
+    let seal = start::seal_for_start(&start::StartInput {
+        file: ctx.file,
+        key,
+        container,
+        user_env: &own_env,
+        home: home.as_deref(),
+        config: &config_value,
+        package: &package,
+        sealed_port: port,
+        listener_ports: &listener_ports,
+        library: &library,
+        limits,
+    })
+    .map_err(refused)?;
+    let package = package.map_err(|reason| {
+        refused(Refusal::new(
+            NO_PACKAGE,
+            format!("the worker has no package identity: {reason}"),
+        ))
+    })?;
+    let (source, build) = crate::vm_call::sealed_source(user_env)
+        .map_err(|reason| refused(Refusal::new(START_REFUSED, reason)))?;
+    let token = run::run_token().map_err(refused)?;
+    let compose_file = crate::spawn::canonical_compose_file(&ctx.file.path);
+    let compose_dir = compose_file
+        .parent()
+        .unwrap_or(std::path::Path::new("/"))
+        .to_string_lossy()
+        .into_owned();
+    let env = guest_env::guest_env(
+        &own_env,
+        &guest_env::GuestValues {
+            token: &token,
+            namespace: ctx.project_namespace,
+            config_name: Some(&config.name),
+            compose_dir: &compose_dir,
+        },
+    );
+    let fx = user_env
+        .get(crate::spawn::FX_ENV)
+        .and_then(|value| serde_json::from_str(value).ok());
+    let sealed = run::SealedStart {
+        control: control.secret().clone(),
+        namespace: ctx.project_namespace.to_string(),
+        worker: key.to_string(),
+        auth: ctx.sandbox_token.to_string(),
+        state_key: crate::sandbox::state_key(ctx.state_dir, key),
+        source,
+        env,
+        token,
+        engine_url: iii_sandbox_contract::sealed_engine_url(port),
+        build,
+        seal,
+        package,
+        fx,
+        config_name: Some(config.name.clone()),
+    };
+    let transport = std::sync::Arc::new(sealed_transport(ctx, key));
+    run::SealedRun::start(transport, sealed, || {
+        package_identity(ctx.file, key, container)
+    })
+    .await
+    .map_err(refused)
+}
+
 /// Stops a child whose start did not finish.
 async fn stop_attempt(ctx: &LifecycleCtx<'_>, child: &Child) {
     child.stop(ctx.file.stop_timeout).await;
@@ -1640,10 +1917,32 @@ async fn stop_one(
     records: &mut BTreeMap<String, ChildRecord>,
     key: &str,
 ) -> bool {
+    stop_one_for(
+        ctx,
+        children,
+        records,
+        key,
+        iii_sandbox_contract::SealRevokeReason::Stop,
+    )
+    .await
+}
+
+/// [`stop_one`]; a sealed run is revoked for `reason`.
+async fn stop_one_for(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    reason: iii_sandbox_contract::SealRevokeReason,
+) -> bool {
     let Some(child) = children.remove(key) else {
         return false;
     };
-    child.stop(ctx.file.stop_timeout).await;
+    child.stop_for(reason, ctx.file.stop_timeout).await;
+    // iii fx: a sealed run whose stop the adapter did not confirm stays failed.
+    let unconfirmed = child
+        .seal_failure()
+        .filter(|failure| failure.code == crate::fx::seal::checks::STOP_UNCONFIRMED);
 
     // post_run fires after the exit is confirmed, on every path out. Any step
     // that cannot be rebuilt (a container that vanished from the file, an
@@ -1679,6 +1978,10 @@ async fn stop_one(
 
     if let Some(record) = records.get_mut(key) {
         record.status = ChildStatus::Stopped;
+        if let Some(failure) = unconfirmed {
+            record.status = ChildStatus::Failed;
+            record.last_error = Some(format!("{}: {}", failure.code, failure.reason));
+        }
     }
 
     true
@@ -1900,6 +2203,8 @@ async fn rollback(
 /// The configuration identity is always delivered, even before first registration.
 pub struct ResolvedConfig {
     pub name: String,
+    /// What the start injects: defaults, the active value, then the override. `None` for none.
+    pub value: Option<serde_yaml::Value>,
 }
 
 fn resolve_config_value(
@@ -1965,10 +2270,11 @@ async fn resolve_config(
 
     // GET supplies the current active value, not a forced reload from disk.
     // Omitting an override keeps that value, including after a worker restart.
-    if let Some(value) = execution_value(value) {
-        ctx.engine.set_config(&name, value).await?;
+    let value = execution_value(value);
+    if let Some(value) = &value {
+        ctx.engine.set_config(&name, value.clone()).await?;
     }
-    Ok(ResolvedConfig { name })
+    Ok(ResolvedConfig { name, value })
 }
 
 /// What to inject as the execution value. A null delivers nothing: the active
@@ -2117,6 +2423,47 @@ fn binary_start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// iii fx: a sealed worker on an engine Compose does not manage is refused before any call,
+    /// and the refusal is not retried.
+    #[tokio::test]
+    async fn no_managed_engine_refuses_a_sealed_start_before_any_call() {
+        let (url, mut called) =
+            crate::sandbox::tests::fake_engine_url(|_, _| crate::sandbox::tests::not_found()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = ComposeFile::parse(
+            "containers:\n  api: {worker: path://./api, fx: {sealed: true}}\n",
+            dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let engine = EngineClient::connect(&url, "t", "t");
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: &url,
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let error = sealed_preflight(&ctx, "api").await.unwrap_err();
+        assert_eq!(error.code(), crate::fx::seal::checks::NEEDS_MANAGED_ENGINE);
+        assert!(!retries_start_failure(RestartPolicy::Always, &error));
+        while let Ok((function, _)) = called.try_recv() {
+            assert!(
+                !function.contains("adapter::info") && !function.contains("fx::seal"),
+                "{function}"
+            );
+        }
+    }
 
     /// iii fx: a worker on this machine is handed the `interface.json` of its directory, or an
     /// empty value when there is none; a VM and a worker with no directory here are not.
