@@ -99,7 +99,8 @@ pub struct SealLimits {
     /// Most folder grants. Absent or `null`: no fixed cap; the host is the limit.
     #[serde(default)]
     pub folders: Option<u32>,
-    /// Whether one run takes folder and file grants together.
+    /// Whether one run takes folder and file grants together. Absent: `false`.
+    #[serde(default)]
     pub mixed: bool,
     /// Whether a folder grant can be writable. Absent: `false`.
     #[serde(default)]
