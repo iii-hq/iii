@@ -1704,7 +1704,10 @@ async fn start_one_until_shutdown(
         match start_sealed(ctx, key, container, &user_env, &config, limits).await {
             Ok(run) => Child::Sealed(run),
             Err(error) => {
-                if container.scripts.pre_run.is_some() {
+                // A boot whose stop is not confirmed may still run: post_run waits for its exit.
+                if container.scripts.pre_run.is_some()
+                    && error.code() != crate::fx::seal::checks::STOP_UNCONFIRMED
+                {
                     fire_post_run(ctx, &spawn_ctx, container).await;
                 }
                 return Err(error.into());
@@ -1797,10 +1800,10 @@ async fn await_ready(
     // The child is ours whether or not it registered; it must not outlive
     // the failed attempt.
     stop_attempt(ctx, child).await;
-    fire_post_run(ctx, spawn_ctx, container).await;
     // iii fx: a sealed run whose stop is not confirmed may still run with its grants, so this
-    // start fails for good: no retry starts another beside it.
+    // start fails for good: no retry starts another beside it, and no post_run runs.
     let Some(unconfirmed) = child.unconfirmed_stop() else {
+        fire_post_run(ctx, spawn_ctx, container).await;
         return Err(failure);
     };
     let why = match &failure {
@@ -2072,7 +2075,8 @@ async fn stop_one_for(
     // iii fx: a sealed run whose stop the adapter did not confirm stays failed.
     let unconfirmed = child.unconfirmed_stop();
 
-    // post_run fires after the exit is confirmed, on every path out. Any step
+    // post_run fires after the exit is confirmed, on every path out. iii fx: a sealed stop the
+    // adapter did not confirm is no confirmed exit, so no hook runs. Any step
     // that cannot be rebuilt (a container that vanished from the file, an
     // env_file that is gone) simply means no hook runs — teardown never fails
     // because of its own cleanup hook.
@@ -2082,7 +2086,8 @@ async fn stop_one_for(
     // on an answer only a `path://` container has: a package container's spec
     // comes from what was installed, which teardown cannot resolve offline. So
     // post_run never fired for the containers most likely to need it.
-    if let Some(container) = ctx.file.containers.get(key)
+    if unconfirmed.is_none()
+        && let Some(container) = ctx.file.containers.get(key)
         && let Some(script) = container.scripts.post_run.clone()
         && let Ok(user_env) = container_env(ctx, key, container, false)
     {
@@ -2664,12 +2669,19 @@ mod tests {
 
     impl SealedParts {
         async fn new() -> Self {
-            use crate::sandbox::tests::{answered, fake_engine_url, not_found};
-            let (url, _called) = fake_engine_url(|function, _| match function {
+            use crate::sandbox::tests::{answered, not_found};
+            Self::with_engine(|function, _| match function {
                 "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
                 _ => not_found(),
             })
-            .await;
+            .await
+        }
+
+        /// [`Self::new`] on a fake engine that gives `answer`.
+        async fn with_engine(
+            answer: impl Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+        ) -> Self {
+            let (url, _called) = crate::sandbox::tests::fake_engine_url(answer).await;
             let dir = tempfile::tempdir().unwrap();
             let file = ComposeFile::parse(
                 "stop_timeout: 100ms
@@ -2832,6 +2844,66 @@ containers:
         .await;
         assert!(failed(&results[0]), "{results:?}");
         assert_eq!(records["api"].status, ChildStatus::Failed);
+    }
+
+    /// iii fx: `post_run` runs after a confirmed exit only. A sealed stop the adapter does not
+    /// confirm, in a `down` or after a start that did not get ready, runs none.
+    #[tokio::test]
+    async fn post_run_waits_for_a_confirmed_sealed_stop() {
+        use crate::fx::seal::run::tests::{Fake, refused, started};
+        let mut parts = SealedParts::new().await;
+        std::fs::create_dir_all(parts.dir.path().join("api")).unwrap();
+        parts.file.stop_timeout = Duration::from_secs(5);
+        let api = parts.file.containers.get_mut("api").unwrap();
+        api.scripts.post_run = Some("echo x >> post_run".into());
+        api.startup_timeout = Duration::from_millis(50);
+        let ctx = parts.ctx();
+        let unconfirmed = || {
+            Fake::with(|name, _, _| {
+                (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+            })
+        };
+        let start = StartSpec::Shell("true".into());
+        let env = BTreeMap::new();
+        let spawn_ctx = SpawnCtx {
+            engine_url: &parts.url,
+            namespace: "shop",
+            compose_namespace: "t",
+            compose_file: &parts.file.path,
+            container_key: "api",
+            start: &start,
+            config_name: None,
+            working_dir: &parts.dir.path().join("api"),
+            user_env: &env,
+        };
+
+        let (mut children, mut records) = SealedParts::running(&unconfirmed()).await;
+        let down_result = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(down_result.status, OpStatus::Failed, "{down_result:?}");
+        let child = Child::Sealed(started(&unconfirmed()).await);
+        let container = &ctx.file.containers["api"];
+        let baseline = Default::default();
+        await_ready(&ctx, &spawn_ctx, "api", container, &child, &baseline, None)
+            .await
+            .unwrap_err();
+        parts.post_runs.shutdown().await;
+        let runs = || {
+            std::fs::read_to_string(parts.dir.path().join("api/post_run"))
+                .map_or(0, |text| text.lines().count())
+        };
+        assert_eq!(runs(), 0, "post_run ran before a confirmed exit");
+
+        // A confirmed stop runs it, as before.
+        let post_runs = hooks::PostRunSupervisor::default();
+        let ctx = LifecycleCtx {
+            post_runs: &post_runs,
+            ..parts.ctx()
+        };
+        let (mut children, mut records) = SealedParts::running(&Fake::new()).await;
+        let down_result = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(down_result.status, OpStatus::Ok, "{down_result:?}");
+        post_runs.shutdown().await;
+        assert_eq!(runs(), 1);
     }
 
     /// iii fx: a confirmed stop for a reconfiguration, then a start that fails, leaves the
