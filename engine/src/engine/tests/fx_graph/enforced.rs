@@ -531,3 +531,39 @@ async fn a_retained_breached_callee_explains_the_refusal_of_its_caller() {
     assert!(message.ends_with(CREATE_BREACHED), "{refused}");
     assert_names_no_boundary(&refused);
 }
+
+/// `engine::workers::register` of `worker` as `name` in `NS`, awaited.
+async fn register_worker_as(engine: &Arc<Engine>, worker: &WorkerConnection, name: &str) {
+    let module = EngineFunctionsWorker::new(engine.clone());
+    let input = serde_json::from_value(json!({
+        "_caller_worker_id": worker.id.to_string(), "name": name, "namespace": NS,
+    }))
+    .unwrap();
+    match module.register_worker(input).await {
+        FunctionResult::Success(result) => assert!(result.success, "{name} is refused"),
+        _ => panic!("{name} is refused"),
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_takes_a_breached_worker_name_lowers_what_it_registered() {
+    let engine = sealing_engine().await;
+    testing::breach(&engine, NS, "orders", true);
+    testing::breach(&engine, NS, "billing", true);
+
+    // Functions registered before the connection names its worker.
+    let (plain, _plain_rx) = connect(&engine, NS).await;
+    register(&engine, &plain, "orders::list", writes_orders()).await;
+    assert_eq!(grade(&engine, "orders::list"), EarnedGrade::Confirmed);
+    register_worker_as(&engine, &plain, "orders").await;
+    assert_eq!(grade(&engine, "orders::list"), EarnedGrade::Unknown);
+    assert_eq!(info_grade(&engine, "orders::list").await, "unknown");
+
+    // A connection that registers again under a breached name.
+    let (renamed, _renamed_rx) = connect(&engine, NS).await;
+    register_worker_as(&engine, &renamed, "notes").await;
+    register(&engine, &renamed, "notes::save", writes_orders()).await;
+    assert_eq!(grade(&engine, "notes::save"), EarnedGrade::Confirmed);
+    register_worker_as(&engine, &renamed, "billing").await;
+    assert_eq!(grade(&engine, "notes::save"), EarnedGrade::Unknown);
+}

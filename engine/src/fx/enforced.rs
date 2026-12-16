@@ -89,7 +89,8 @@ pub(crate) fn shown_grade(entry: Grade, ceiling: EarnedGrade, sealed: bool) -> S
 impl Engine {
     /// Called after every change of live seal or breach state of the connections `owners`
     /// in `namespace`: arm, ready, revoke, lease loss, resume, control loss, bind while live,
-    /// unbind, breach and clear. Called outside the seal registry lock.
+    /// unbind, breach and clear, and a new worker name of a connection (a breach is
+    /// recorded by name). Called outside the seal registry lock.
     ///
     /// Reads the live seal and the effective ceiling of each owner again, then the
     /// observers of `namespace`: a lost seal or a breach lowers the grade at once.
