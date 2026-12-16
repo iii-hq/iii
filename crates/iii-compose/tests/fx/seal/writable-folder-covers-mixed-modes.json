@@ -1,0 +1,74 @@
+{
+  "about": "Under a writable folder, a read-only folder and a writable file inside it widen nothing: one writable grant.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::a",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Data",
+            "place": {
+              "folder": "/srv/data"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::b",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Sub",
+            "place": {
+              "folder": "/srv/data/sub"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::c",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:X",
+            "place": {
+              "file": "/srv/data/sub/x"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/srv/data",
+          "guest_path": "/srv/data",
+          "kind": "directory",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:cea3470cfbb63c59382210c01a7140dc4f8c1cd8e6cad7d94f8b37890393a942",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

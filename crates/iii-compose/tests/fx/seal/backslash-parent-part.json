@@ -1,0 +1,33 @@
+{
+  "about": "The contract reads a backslash as a separator when it looks for a parent part.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Up",
+            "place": {
+              "folder": "/srv/CANARY\\..\\etc"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "path_parent",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Up"
+      }
+    ]
+  }
+}

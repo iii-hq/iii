@@ -1,0 +1,14 @@
+{
+  "about": "An unreadable file is never the no-interface seal.",
+  "interface_state": "unreadable",
+  "env": {
+    "API": "https://api.example"
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "interface_unreadable"
+      }
+    ]
+  }
+}

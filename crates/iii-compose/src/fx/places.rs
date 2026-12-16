@@ -139,26 +139,45 @@ pub fn given_by(effect: &Obj) -> Option<(&'static str, &Json)> {
         .find_map(|what| effect.get(what).map(|key| (what, key)))
 }
 
+/// The port of a URL whose value names none, by scheme. The check and the seal
+/// (`fx::seal`) read this one table, so both find the same address.
+pub const SCHEME_PORTS: [(&str, u16); 2] = [("http", 80), ("https", 443)];
+
+/// Why a value gives no address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressProblem {
+    /// No host, or not a URL or `host:port`.
+    NotAnAddress,
+    /// A host with no port, and a scheme that [`SCHEME_PORTS`] does not have.
+    NoPort,
+}
+
 /// The host and the port in the value of an env, or of a key of the
 /// configuration: a URL, or `host:port` (`urllib.parse.urlsplit`). Or None.
 pub fn address_of(value: &Json) -> Option<(String, u16)> {
-    let text = value.as_str()?;
+    address_parts(value.as_str()?).ok()
+}
+
+/// [`address_of`] of a text, with the reason when it gives no address.
+pub fn address_parts(text: &str) -> Result<(String, u16), AddressProblem> {
     let text = if text.contains("//") {
         text.to_string()
     } else {
         format!("//{text}")
     };
-    let (scheme, host, port) = split_url(&text)?;
+    let (scheme, host, port) = split_url(&text).ok_or(AddressProblem::NotAnAddress)?;
+    let host = host
+        .filter(|host| !host.is_empty())
+        .ok_or(AddressProblem::NotAnAddress)?;
     let port = match port {
         Some(port) if port != 0 => port,
-        _ => match scheme.as_str() {
-            "http" => 80,
-            "https" => 443,
-            _ => return None,
-        },
+        _ => SCHEME_PORTS
+            .iter()
+            .find(|(name, _)| *name == scheme)
+            .map(|(_, port)| *port)
+            .ok_or(AddressProblem::NoPort)?,
     };
-    let host = host.filter(|host| !host.is_empty())?;
-    Some((host.to_lowercase(), port))
+    Ok((host.to_lowercase(), port))
 }
 
 /// The scheme, the host name and the port of a URL as `urlsplit` reads them. None
@@ -378,6 +397,24 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn a_value_with_no_address_says_why() {
+        for (text, want) in [
+            ("redis://cache", AddressProblem::NoPort),
+            ("cache.internal", AddressProblem::NoPort),
+            ("https://", AddressProblem::NotAnAddress),
+            ("host:abc", AddressProblem::NotAnAddress),
+            ("http://[::1:8080", AddressProblem::NotAnAddress),
+            ("", AddressProblem::NotAnAddress),
+        ] {
+            assert_eq!(address_parts(text), Err(want), "{text}");
+        }
+        assert_eq!(
+            address_parts("redis://cache:6379"),
+            Ok(("cache".into(), 6379))
+        );
     }
 
     #[test]

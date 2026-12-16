@@ -1,0 +1,307 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The parts of the seal compiler. The cases of `tests/fx/seal` (`tests/fx_seal.rs`) test it
+//! whole.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU16;
+
+use iii_sandbox_contract::{SealDestination, SealHost};
+use serde_json::json;
+
+use super::address::Origin;
+use super::path::{Base, fold, normalize, overlap, reserved};
+use super::*;
+
+fn engine() -> SealDestination {
+    SealDestination {
+        host: SealHost::try_from("100.96.0.1".to_string()).unwrap(),
+        port: NonZeroU16::new(49134).unwrap(),
+    }
+}
+
+fn compile_with(
+    interface: &serde_json::Value,
+    ceiling: Ceiling,
+    env: &BTreeMap<String, String>,
+) -> Result<CompiledSeal, Vec<SealDiagnostic>> {
+    let bytes = serde_json::to_vec(interface).unwrap();
+    let config = json!({});
+    let engine = engine();
+    compile(&SealInput {
+        interface: InterfaceSource::Bytes(&bytes),
+        provenance: Provenance::PathCurrent,
+        ceiling,
+        env,
+        config: &config,
+        operator_config: &config,
+        paths: PathBase {
+            compose_dir: "/home/op/shop",
+            home: Some("/home/op"),
+        },
+        engine: &engine,
+        library: &[],
+        protected: &[],
+    })
+}
+
+fn one_item(item: serde_json::Value) -> serde_json::Value {
+    json!({"worker": "w", "functions": [{"id": "w::f", "effects": [item]}]})
+}
+
+#[test]
+fn only_a_trusted_author_or_an_operator_value_places_a_path() {
+    for (ceiling, origin, may) in [
+        (Ceiling::Confirmed, Origin::Fixed, true),
+        (Ceiling::Confirmed, Origin::Default, true),
+        (Ceiling::Confirmed, Origin::Operator, true),
+        (Ceiling::SelfDeclared, Origin::Fixed, false),
+        (Ceiling::SelfDeclared, Origin::Default, false),
+        (Ceiling::SelfDeclared, Origin::Operator, true),
+    ] {
+        assert_eq!(
+            author_may_place(ceiling, origin),
+            may,
+            "{ceiling:?} {origin:?}"
+        );
+    }
+}
+
+#[test]
+fn a_path_resolves_as_worker_paths_does() {
+    let base = Base::new("/home/op/shop/", Some("/home/op")).unwrap();
+    for (value, want) in [
+        ("/srv/x", "/srv/x"),
+        ("/srv//x/./y/", "/srv/x/y"),
+        ("data", "/home/op/shop/data"),
+        ("./data", "/home/op/shop/data"),
+        (".", "/home/op/shop"),
+        ("~", "/home/op"),
+        ("~/notes", "/home/op/notes"),
+        ("~user/x", "/home/op/shop/~user/x"),
+    ] {
+        assert_eq!(base.resolve(value).as_deref(), Ok(want), "{value}");
+    }
+    assert_eq!(base.resolve(""), Err(DiagnosticCode::ValueEmpty));
+    assert_eq!(base.resolve("a/../b"), Err(DiagnosticCode::PathParent));
+    assert_eq!(base.resolve("a\0b"), Err(DiagnosticCode::PathInvalid));
+    let no_home = Base::new("/p", Some("relative")).unwrap();
+    assert_eq!(
+        no_home.resolve("~/x"),
+        Err(DiagnosticCode::PathRelativeHome)
+    );
+    assert!(Base::new("relative", None).is_none());
+    assert!(Base::new("C:\\shop", None).is_none());
+    assert!(Base::new("/a/../b", None).is_none());
+}
+
+#[test]
+fn reserved_and_overlapping_paths_go_part_by_part() {
+    assert_eq!(reserved("/"), Some("/"));
+    assert_eq!(reserved("/tmp"), Some("/tmp"));
+    assert_eq!(reserved("/usr/local/x"), Some("/usr"));
+    assert_eq!(reserved("/library"), None);
+    assert_eq!(reserved("/tmpfiles/x"), None);
+    assert!(overlap("/a/b", "/a"));
+    assert!(overlap("/a", "/a/b"));
+    assert!(!overlap("/a/bc", "/a/b"));
+    assert_eq!(normalize("/a/b/"), Ok("/a/b".into()));
+    // The contract reads `\` as a separator when it looks for `..`.
+    assert_eq!(normalize("/srv/a\\..\\b"), Err(DiagnosticCode::PathParent));
+    assert_eq!(normalize("/srv/a\\b"), Ok("/srv/a\\b".into()));
+}
+
+#[test]
+fn a_path_to_keep_clear_of_folds_its_parent_parts() {
+    assert_eq!(fold("/p", "/p/../secrets.env"), "/secrets.env");
+    assert_eq!(fold("/p", ".env"), "/p/.env");
+    assert_eq!(fold("/p", "./a/./b/../c"), "/p/a/c");
+    assert_eq!(fold("/p", "/../.."), "/");
+}
+
+#[test]
+fn only_the_override_of_the_compose_file_is_an_operator_value() {
+    let values = |config: serde_json::Value, operator: serde_json::Value| {
+        let env = BTreeMap::new();
+        let values = address::Values::new(&env, &config, &operator);
+        let source = interface::Source::Keyed {
+            key: KeyRef::Config("a.dir".into()),
+            default: Some("fallback".into()),
+        };
+        values.get(&source)
+    };
+    let set = json!({"a": {"dir": "/srv/x"}});
+    assert_eq!(
+        values(set.clone(), set.clone()),
+        Ok(("/srv/x".into(), Origin::Operator))
+    );
+    assert_eq!(
+        values(set.clone(), json!({})),
+        Ok(("/srv/x".into(), Origin::Default))
+    );
+    let other = json!({"a": {"dir": "/srv/y"}});
+    assert_eq!(values(set, other), Ok(("/srv/x".into(), Origin::Default)));
+    assert_eq!(
+        values(json!({}), json!({})),
+        Ok(("fallback".into(), Origin::Default))
+    );
+    assert_eq!(
+        values(json!({"a": {"dir": null}}), json!({})),
+        Ok(("fallback".into(), Origin::Default))
+    );
+    assert_eq!(
+        values(json!({"a": {"dir": {"x": "y"}}}), json!({})),
+        Err(DiagnosticCode::ValueNotText)
+    );
+    assert_eq!(
+        values(json!({"a": {"dir": ["/x"]}}), json!({})),
+        Err(DiagnosticCode::ValueNotText)
+    );
+    for empty in [json!({"a": {"dir": {}}}), json!({"a": {"dir": {"x": {}}}})] {
+        assert_eq!(values(empty, json!({})), Err(DiagnosticCode::ValueNotText));
+    }
+}
+
+#[test]
+fn a_reserved_env_name_is_never_read() {
+    let item = json!({"kind": "get", "name": "w:U", "place": {"env": "III_URL"}});
+    let env = BTreeMap::from([("III_URL".to_string(), "http://engine.example".to_string())]);
+    let problems = compile_with(&one_item(item), Ceiling::Confirmed, &env).unwrap_err();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].code, DiagnosticCode::KeyReserved);
+}
+
+#[test]
+fn the_digest_names_the_configuration() {
+    let item =
+        json!({"kind": "post", "name": "w:A", "place": {"host": "API.example", "port": 443}});
+    let env = BTreeMap::new();
+    let a = compile_with(&one_item(item.clone()), Ceiling::Confirmed, &env).unwrap();
+    let b = compile_with(&one_item(item), Ceiling::Confirmed, &env).unwrap();
+    assert_eq!(a.digest, b.digest);
+    assert!(a.digest.starts_with("sha256:") && a.digest.len() == 7 + 64);
+    assert_eq!(a.network[1].host.as_str(), "api.example");
+    let other =
+        json!({"kind": "post", "name": "w:A", "place": {"host": "api.example", "port": 8443}});
+    let c = compile_with(&one_item(other), Ceiling::Confirmed, &env).unwrap();
+    assert_ne!(a.digest, c.digest);
+}
+
+#[test]
+fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
+    let secret = "CANARY-secret";
+    let interface = json!({"worker": "w", "functions": [{"id": "w::f", "effects": [
+        {"kind": "get", "name": "w:A", "place": {"env": "A"}},
+        {"kind": "get", "name": "w:B", "place": {"env": "B", "default": format!("redis://{secret}")}},
+        {"kind": "read", "name": "w:C", "place": {"folder": format!("/tmp/{secret}")}},
+        {"kind": "read", "name": "w:D", "place": {"folder": format!("../{secret}")}},
+    ]}]});
+    let env = BTreeMap::from([("A".to_string(), format!("http://{secret}:x"))]);
+    let problems = compile_with(&interface, Ceiling::Confirmed, &env).unwrap_err();
+    assert_eq!(problems.len(), 4);
+    for problem in &problems {
+        let shown = format!(
+            "{problem} {problem:?} {}",
+            serde_json::to_string(problem).unwrap()
+        );
+        assert!(!shown.contains("CANARY"), "{shown}");
+    }
+    let syntax = br#"{"functions": "CANARY"#;
+    let config = json!({});
+    let engine = engine();
+    let problems = compile(&SealInput {
+        interface: InterfaceSource::Bytes(syntax),
+        provenance: Provenance::PathCurrent,
+        ceiling: Ceiling::Confirmed,
+        env: &env,
+        config: &config,
+        operator_config: &config,
+        paths: PathBase {
+            compose_dir: "/p",
+            home: None,
+        },
+        engine: &engine,
+        library: &[],
+        protected: &[],
+    })
+    .unwrap_err();
+    assert!(!format!("{} {:?}", problems[0], problems[0]).contains("CANARY"));
+    let item = json!({"kind": "get", "name": "w:A", "place": {"env": "A"}});
+    let env = BTreeMap::from([("A".to_string(), "https://canary-host.example".to_string())]);
+    let seal = compile_with(&one_item(item), Ceiling::Confirmed, &env).unwrap();
+    assert!(!format!("{seal:?}").contains("canary"));
+}
+
+#[test]
+fn every_diagnostic_has_a_one_line_text() {
+    let codes = [
+        DiagnosticCode::InterfaceUnreadable,
+        DiagnosticCode::InterfaceSyntax { line: 1, column: 2 },
+        DiagnosticCode::InterfaceShape,
+        DiagnosticCode::InterfaceUnbound,
+        DiagnosticCode::InterfaceStale,
+        DiagnosticCode::LegacyItem,
+        DiagnosticCode::NoPlace,
+        DiagnosticCode::PlaceConflict,
+        DiagnosticCode::KeyUnset,
+        DiagnosticCode::KeyReserved,
+        DiagnosticCode::ValueEmpty,
+        DiagnosticCode::ValueNotText,
+        DiagnosticCode::NotAnAddress,
+        DiagnosticCode::NoPort,
+        DiagnosticCode::HostNotSealable,
+        DiagnosticCode::PathParent,
+        DiagnosticCode::PathInvalid,
+        DiagnosticCode::PathRelativeHome,
+        DiagnosticCode::UntrustedPath,
+        DiagnosticCode::PathReserved { under: "/tmp" },
+        DiagnosticCode::PathProtected,
+        DiagnosticCode::KindConflict,
+        DiagnosticCode::NestedModeConflict,
+        DiagnosticCode::LibraryOverlap,
+        DiagnosticCode::ComposeDirInvalid,
+    ];
+    for code in codes {
+        let diagnostic = SealDiagnostic {
+            function: Some("w::f".into()),
+            item: Some(0),
+            code,
+            effect: Some("w:A".into()),
+            key: Some(KeyRef::Config("a.b".into())),
+        };
+        let text = diagnostic.to_string();
+        assert!(text.starts_with("w::f item 0 (w:A): "), "{text}");
+        assert!(!text.contains('\n'), "{text}");
+    }
+}
+
+#[test]
+fn a_non_text_configuration_value_is_a_diagnostic() {
+    let item = json!({"kind": "get", "name": "w:A", "place": {"config": "a.port"}});
+    let bytes = serde_json::to_vec(&one_item(item)).unwrap();
+    let config = json!({"a": {"port": 8080}});
+    let env = BTreeMap::new();
+    let engine = engine();
+    let problems = compile(&SealInput {
+        interface: InterfaceSource::Bytes(&bytes),
+        provenance: Provenance::PathCurrent,
+        ceiling: Ceiling::Confirmed,
+        env: &env,
+        config: &config,
+        operator_config: &config,
+        paths: PathBase {
+            compose_dir: "/p",
+            home: None,
+        },
+        engine: &engine,
+        library: &[],
+        protected: &[],
+    })
+    .unwrap_err();
+    assert_eq!(problems[0].code, DiagnosticCode::ValueNotText);
+    assert_eq!(problems[0].key, Some(KeyRef::Config("a.port".into())));
+}

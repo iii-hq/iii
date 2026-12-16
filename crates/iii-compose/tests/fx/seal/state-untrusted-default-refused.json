@@ -1,0 +1,189 @@
+{
+  "about": "Untrusted author: a default path is the author's word, so it is refused.",
+  "interface_file": "../state/interface.json",
+  "ceiling": "self-declared",
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "untrusted_path",
+        "function": "state::barrier",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::barrier",
+        "item": 1,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::claim-namespace",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::claim-namespace",
+        "item": 1,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::claim-namespace",
+        "item": 2,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::compare-and-set",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::compare-and-set",
+        "item": 1,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::delete",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::delete",
+        "item": 1,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::delete",
+        "item": 2,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::get",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::list",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::list_groups",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::list_keys",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::on-config-change",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::on-config-change",
+        "item": 1,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::set",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::set",
+        "item": 1,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::update",
+        "item": 0,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      },
+      {
+        "code": "untrusted_path",
+        "function": "state::update",
+        "item": 1,
+        "effect": "state:Entry",
+        "key": {
+          "config": "adapter.config.file_path"
+        }
+      }
+    ]
+  }
+}

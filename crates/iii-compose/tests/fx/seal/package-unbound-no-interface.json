@@ -1,0 +1,15 @@
+{
+  "about": "An unbound package with no interface.json is refused, not given the seal of a worker with no interface.",
+  "interface_state": "absent",
+  "provenance": "package-unbound",
+  "env": {
+    "API": "https://api.example"
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "interface_unbound"
+      }
+    ]
+  }
+}

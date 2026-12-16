@@ -1,0 +1,64 @@
+{
+  "about": "With no port, http is 80 and https 443.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::a",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:A",
+            "place": {
+              "env": "A"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::b",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:B",
+            "place": {
+              "env": "B"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "A": "http://a.example",
+    "B": "https://b.example/path"
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "a.example",
+          "port": 80
+        },
+        {
+          "host": "b.example",
+          "port": 443
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:a223ba0ba93fc723459b5a2b6c38c446b49c4f209bd26ef6ce3726d4c826c38d",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "about": "An untrusted worker gets the same network grants: same digest as stock-config-dotted-credentials.",
+  "interface_file": "../stock/interface.json",
+  "ceiling": "self-declared",
+  "config": {
+    "supplier": {
+      "url": "https://u:CANARY-SECRET@api.supplier.example/v2?token=CANARY-SECRET"
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "api.supplier.example",
+          "port": 443
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:dfade29acc66d8c1ad663dd4147252facf03c157f13bec994aa01215457d58e3",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}
