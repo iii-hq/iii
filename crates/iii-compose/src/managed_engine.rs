@@ -66,23 +66,26 @@ pub struct SealControl {
 
 #[allow(dead_code)] // the sealed start reads it
 impl SealControl {
-    /// A fresh secret, a free loopback port for the sealed listener, and the breach table in
-    /// `state_dir`. `listener_ports`: [`worker_manager_ports`] of the engine's config.
+    /// A fresh secret, a free loopback port for the sealed listener that is no port of
+    /// `reserved`, and the breach table in `state_dir`. `listener_ports`: [`worker_manager_ports`]
+    /// of the engine's config.
     fn mint(
         state_dir: &Path,
         listener_ports: std::result::Result<Vec<u16>, String>,
+        reserved: &[u16],
     ) -> Result<Self> {
         let failed = |message: String| ComposeError::EngineSpawnFailed { message };
         let mut bytes = [0_u8; 32];
         getrandom::getrandom(&mut bytes)
             .map_err(|err| failed(format!("could not make the engine control secret: {err}")))?;
-        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|listener| listener.local_addr())
-            .map_err(|err| {
-                failed(format!(
-                    "could not pick a port for the sealed listener: {err}"
-                ))
-            })?;
+        let probe = pick_sealed_port(reserved, || {
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        })
+        .map_err(|err| {
+            failed(format!(
+                "could not pick a port for the sealed listener: {err}"
+            ))
+        })?;
         let breaches = std::path::absolute(state_dir.join(FX_BREACHES_FILE)).map_err(|source| {
             ComposeError::Io {
                 path: state_dir.to_path_buf(),
@@ -100,7 +103,7 @@ impl SealControl {
     /// A seal control with no `iii-worker-manager` listener, for a fake engine.
     #[cfg(test)]
     pub(crate) fn for_tests(state_dir: &Path) -> Self {
-        Self::mint(state_dir, Ok(Vec::new())).expect("a seal control")
+        Self::mint(state_dir, Ok(Vec::new()), &[]).expect("a seal control")
     }
 
     /// The control secret: the `control_token` of every `engine::fx::seal::*` call.
@@ -132,8 +135,10 @@ impl SealControl {
         Ok(ports)
     }
 
-    /// The first line of the engine's stdin, newline included.
-    fn bootstrap_line(&self) -> String {
+    /// The first line of the engine's stdin, newline included. `Err` when the engine could not
+    /// read it: a path that does not encode, or a line over the engine's limit.
+    fn bootstrap_line(&self) -> Result<String> {
+        let failed = |message: String| ComposeError::EngineSpawnFailed { message };
         let bootstrap = iii_sandbox_contract::EngineBootstrap {
             fx: iii_sandbox_contract::FxBootstrap {
                 control: self.secret.clone(),
@@ -141,9 +146,18 @@ impl SealControl {
                 breaches: self.breaches.clone(),
             },
         };
-        let mut line = serde_json::to_string(&bootstrap).expect("the bootstrap serializes");
+        let mut line = serde_json::to_string(&bootstrap)
+            .map_err(|err| failed(format!("the engine bootstrap does not encode: {err}")))?;
         line.push('\n');
-        line
+        let max = iii_sandbox_contract::ENGINE_BOOTSTRAP_MAX_BYTES;
+        if line.len() > max {
+            return Err(failed(format!(
+                "the engine bootstrap is {} bytes, over the {max} the engine reads; move the \
+                 project's state to a shorter path, for example with III_COMPOSE_STATE_DIR",
+                line.len()
+            )));
+        }
+        Ok(line)
     }
 }
 
@@ -172,7 +186,9 @@ impl ManagedEngine {
                 })??;
         let config_path = materialize_engine_config(spec, namespace_dir, daemon_namespace)?;
         let log_path = engine_log_path(namespace_dir);
-        let seal_control = SealControl::mint(namespace_dir, worker_manager_ports(spec))?;
+        // The sealed listener never takes a port another listener of the engine binds.
+        let reserved: Vec<u16> = listener_ports_of(spec).into_iter().flatten().collect();
+        let seal_control = SealControl::mint(namespace_dir, worker_manager_ports(spec), &reserved)?;
         let mut engine = Self::spawn_with_materialized_config(
             &executable,
             &config_path,
@@ -306,6 +322,11 @@ impl ManagedEngine {
             source,
         })?;
 
+        // Checked before the spawn: an engine never starts with a bootstrap it cannot read.
+        let bootstrap = seal_control
+            .as_ref()
+            .map(SealControl::bootstrap_line)
+            .transpose()?;
         let mut command =
             engine_command(executable, config_path, namespace, seal_control.is_some());
         if let Some(isolated) = isolated {
@@ -318,9 +339,8 @@ impl ManagedEngine {
                 message: format!("could not start {}: {err}", executable.display()),
             })?;
         let logs = capture_output(output, log);
-        if let Some(control) = &seal_control {
+        if let Some(line) = bootstrap {
             use tokio::io::AsyncWriteExt;
-            let line = control.bootstrap_line();
             let written = async {
                 lifeline._stdin.write_all(line.as_bytes()).await?;
                 lifeline._stdin.flush().await
@@ -690,12 +710,29 @@ fn listener_port(mapping: &serde_yaml::Mapping) -> Result<u16> {
 /// iii fx: the port of every `iii-worker-manager` listener of the engine config that `spec`
 /// makes, the one inferred from `engine.url` included. No seal grants one.
 fn worker_manager_ports(spec: &EngineSpec) -> std::result::Result<Vec<u16>, String> {
+    let mut ports = listener_ports_of(spec)
+        .into_iter()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
+}
+
+/// [`worker_manager_ports`], one by one: `Err` names a listener whose port does not resolve,
+/// or is 0, which binds a port Compose cannot know.
+fn listener_ports_of(spec: &EngineSpec) -> Vec<std::result::Result<u16, String>> {
+    let known = |name: &str, port: u16| match port {
+        0 => Err(format!(
+            "{name}: port 0 binds a port Compose cannot know; give the listener a fixed port"
+        )),
+        port => Ok(port),
+    };
     let mut ports = Vec::new();
     if !spec.workers.contains_key("iii-worker-manager") {
         ports.push(
             engine_endpoint(&spec.url)
-                .map_err(|error| error.to_string())?
-                .port,
+                .map_err(|error| error.to_string())
+                .and_then(|endpoint| known("engine.url", endpoint.port)),
         );
     }
     for (name, config) in &spec.workers {
@@ -711,12 +748,35 @@ fn worker_manager_ports(spec: &EngineSpec) -> std::result::Result<Vec<u16>, Stri
             .map_err(|error| match error {
                 ComposeError::EngineSpawnFailed { message } => format!("{name}: {message}"),
                 other => format!("{name}: {other}"),
-            })?;
+            })
+            .and_then(|port| known(name, port));
         ports.push(port);
     }
-    ports.sort_unstable();
-    ports.dedup();
-    Ok(ports)
+    ports
+}
+
+/// Most probes for the sealed listener's port.
+const SEALED_PORT_PROBES: usize = 16;
+
+/// A free loopback address from `bind` that is no port of `reserved`. A probe that gives a
+/// reserved port stays bound until the end, so the next one gets another port.
+fn pick_sealed_port(
+    reserved: &[u16],
+    mut bind: impl FnMut() -> std::io::Result<std::net::TcpListener>,
+) -> std::io::Result<std::net::SocketAddr> {
+    let mut held = Vec::new();
+    for _ in 0..SEALED_PORT_PROBES {
+        let listener = bind()?;
+        let address = listener.local_addr()?;
+        if !reserved.contains(&address.port()) {
+            return Ok(address);
+        }
+        held.push(listener);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "each free port was a port of a listener of the engine",
+    ))
 }
 
 /// Expands the `${NAME:default}` syntax used by the engine config loader.
@@ -1245,7 +1305,7 @@ mod tests {
         assert!(worker_manager_ports(&unresolved).is_err());
 
         let state = tempfile::tempdir().unwrap();
-        let control = SealControl::mint(state.path(), worker_manager_ports(&spec)).unwrap();
+        let control = SealControl::mint(state.path(), worker_manager_ports(&spec), &[]).unwrap();
         assert_eq!(
             control.operator_ports("ws://127.0.0.1:49134"),
             Ok(vec![49_134, 50_123, 50_124])
@@ -1266,16 +1326,112 @@ mod tests {
         assert!(unresolved.operator_ports("ws://127.0.0.1:49134").is_err());
     }
 
+    /// iii fx: a listener with `port: 0` binds a port Compose cannot know, so no seal can be
+    /// checked against it.
+    #[test]
+    fn a_worker_manager_on_port_zero_does_not_resolve() {
+        let mut spec = engine_spec();
+        spec.workers.insert(
+            "iii-worker-manager#admin".into(),
+            serde_yaml::from_str("{port: 0}").unwrap(),
+        );
+        let error = worker_manager_ports(&spec).unwrap_err();
+        assert!(error.contains("iii-worker-manager#admin"), "{error}");
+    }
+
+    /// The sealed listener's probe never takes a port of a listener of the engine: the engine
+    /// binds the sealed listener first, and its main one would then fail.
+    #[test]
+    fn the_sealed_port_is_never_a_worker_manager_port() {
+        let first = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let taken = first.local_addr().unwrap().port();
+        let mut first = Some(first);
+        let mut probes = 0;
+        let picked = pick_sealed_port(&[taken], || {
+            probes += 1;
+            match first.take() {
+                Some(listener) => Ok(listener),
+                None => std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)),
+            }
+        })
+        .unwrap();
+        assert_ne!(picked.port(), taken);
+        assert!(picked.ip().is_loopback());
+        assert_eq!(probes, 2);
+
+        let reserved = |port| {
+            let state = tempfile::tempdir().unwrap();
+            let control = SealControl::mint(state.path(), Ok(vec![port]), &[port]).unwrap();
+            control.sealed_listener().port()
+        };
+        assert_ne!(reserved(taken), taken);
+    }
+
+    /// A state path the engine cannot read from its bootstrap line fails before the engine
+    /// starts, and never panics.
+    #[test]
+    fn a_bootstrap_line_the_engine_cannot_read_is_refused() {
+        let state = tempfile::tempdir().unwrap();
+        let control = SealControl::mint(state.path(), Ok(Vec::new()), &[]).unwrap();
+        let component = "\u{1}".repeat(150);
+        let deep = (0..5).fold(state.path().to_path_buf(), |path, _| path.join(&component));
+        let long = SealControl {
+            breaches: deep.join(FX_BREACHES_FILE),
+            ..control.clone()
+        };
+        let error = long.bootstrap_line().unwrap_err().to_string();
+        assert!(error.contains("bootstrap"), "{error}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let not_utf8 = SealControl {
+                breaches: state
+                    .path()
+                    .join(std::ffi::OsStr::from_bytes(b"\xff"))
+                    .join(FX_BREACHES_FILE),
+                ..control.clone()
+            };
+            assert!(not_utf8.bootstrap_line().is_err());
+        }
+        control.bootstrap_line().unwrap();
+    }
+
+    /// The bootstrap line is checked before the engine is spawned: with no executable to
+    /// spawn, the error is the bootstrap's, not the spawn's.
+    #[tokio::test]
+    async fn an_unreadable_bootstrap_fails_before_the_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("engine-config.yaml");
+        std::fs::write(&config, "workers: []\n").unwrap();
+        let control = SealControl::mint(dir.path(), Ok(Vec::new()), &[]).unwrap();
+        let control = SealControl {
+            breaches: dir.path().join("x".repeat(5_000)),
+            ..control
+        };
+        let error = ManagedEngine::spawn_with_materialized_config(
+            &dir.path().join("no-such-iii"),
+            &config,
+            &dir.path().join("logs/engine.log"),
+            "dev",
+            Some(control),
+        )
+        .await
+        .err()
+        .expect("a refused start");
+        assert_eq!(error.code(), "ENGINE_SPAWN_FAILED", "{error}");
+        assert!(error.to_string().contains("bootstrap"), "{error}");
+    }
+
     #[test]
     fn the_bootstrap_line_is_one_json_line_with_a_fresh_secret() {
         let state = tempfile::tempdir().unwrap();
-        let first = SealControl::mint(state.path(), Ok(Vec::new())).unwrap();
-        let second = SealControl::mint(state.path(), Ok(Vec::new())).unwrap();
+        let first = SealControl::mint(state.path(), Ok(Vec::new()), &[]).unwrap();
+        let second = SealControl::mint(state.path(), Ok(Vec::new()), &[]).unwrap();
         assert_ne!(first.secret().as_str(), second.secret().as_str());
         assert!(first.sealed_listener().ip().is_loopback());
         assert_eq!(first.breaches(), state.path().join(FX_BREACHES_FILE));
 
-        let line = first.bootstrap_line();
+        let line = first.bootstrap_line().unwrap();
         assert!(line.ends_with('\n'));
         assert_eq!(line.matches('\n').count(), 1);
         assert!(line.len() <= iii_sandbox_contract::ENGINE_BOOTSTRAP_MAX_BYTES);
