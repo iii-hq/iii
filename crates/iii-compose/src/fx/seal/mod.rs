@@ -218,6 +218,7 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                         kind,
                         writable,
                         at,
+                        key: path.key().cloned(),
                     }),
                     Err(code) => problems.push(at.diagnostic(code, path.key())),
                 }

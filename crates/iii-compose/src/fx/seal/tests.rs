@@ -161,6 +161,9 @@ fn only_the_override_of_the_compose_file_is_an_operator_value() {
         values(json!({"a": {"dir": ["/x"]}}), json!({})),
         Err(DiagnosticCode::ValueNotText)
     );
+    for empty in [json!({"a": {"dir": {}}}), json!({"a": {"dir": {"x": {}}}})] {
+        assert_eq!(values(empty, json!({})), Err(DiagnosticCode::ValueNotText));
+    }
 }
 
 #[test]

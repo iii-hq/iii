@@ -66,12 +66,14 @@
       {
         "code": "interface_shape",
         "function": "w::f",
-        "item": 0
+        "item": 0,
+        "effect": "w:A"
       },
       {
         "code": "interface_shape",
         "function": "w::f",
-        "item": 1
+        "item": 1,
+        "effect": "w:B"
       },
       {
         "code": "interface_shape",
@@ -98,7 +100,8 @@
       {
         "code": "interface_shape",
         "function": "w::f",
-        "item": 6
+        "item": 6,
+        "effect": "w:G"
       }
     ]
   }

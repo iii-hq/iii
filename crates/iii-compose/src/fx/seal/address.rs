@@ -7,7 +7,7 @@
 //! The value of a key, and the destination of an address. A key reads the container env or
 //! the execution configuration now; the type's default applies only when the key is absent.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 
 use iii_sandbox_contract::{SealDestination, SealHost};
@@ -33,8 +33,8 @@ pub(super) enum Origin {
 /// of that configuration the operator set.
 pub(super) struct Values<'a> {
     env: &'a BTreeMap<String, String>,
-    config: Vec<(String, Json)>,
-    operator_config: Vec<(String, Json)>,
+    config: Config,
+    operator_config: Config,
 }
 
 impl<'a> Values<'a> {
@@ -45,8 +45,8 @@ impl<'a> Values<'a> {
     ) -> Self {
         Self {
             env,
-            config: places::leaves(&Json::from(config)),
-            operator_config: places::leaves(&Json::from(operator_config)),
+            config: Config::new(config),
+            operator_config: Config::new(operator_config),
         }
     }
 
@@ -71,10 +71,10 @@ impl<'a> Values<'a> {
                 .env
                 .get(name)
                 .map(|value| (value.clone(), Origin::Operator)),
-            KeyRef::Config(dotted) => match text_at(&self.config, dotted)? {
+            KeyRef::Config(dotted) => match self.config.text_at(dotted)? {
                 None => None,
                 Some(value) => {
-                    let set = text_at(&self.operator_config, dotted).ok().flatten();
+                    let set = self.operator_config.text_at(dotted).ok().flatten();
                     let origin = if set.as_ref() == Some(&value) {
                         Origin::Operator
                     } else {
@@ -114,20 +114,48 @@ impl<'a> Values<'a> {
     }
 }
 
-/// The text at a dotted key of the configuration, as the check reads it (the last leaf of that
-/// key; a null is no value). A key that holds an object, a number or a list is not a text.
-fn text_at(leaves: &[(String, Json)], dotted: &str) -> Result<Option<String>, DiagnosticCode> {
-    match leaves.iter().rev().find(|(path, _)| path == dotted) {
-        Some((_, Json::String(value))) => Ok(Some(value.clone())),
-        Some((_, Json::Null)) | None => {
-            let prefix = format!("{dotted}.");
-            if leaves.iter().any(|(path, _)| path.starts_with(&prefix)) {
-                Err(DiagnosticCode::ValueNotText)
-            } else {
-                Ok(None)
-            }
+/// A configuration: its leaves, as the check reads them ([`places::leaves`]), and the dotted
+/// key of each object in it, so a key that holds an object, even an empty one, is not absent.
+struct Config {
+    leaves: Vec<(String, Json)>,
+    objects: BTreeSet<String>,
+}
+
+impl Config {
+    fn new(value: &serde_json::Value) -> Self {
+        let value = Json::from(value);
+        let mut objects = BTreeSet::new();
+        collect_objects(&value, "", &mut objects);
+        Self {
+            leaves: places::leaves(&value),
+            objects,
         }
-        Some(_) => Err(DiagnosticCode::ValueNotText),
+    }
+
+    /// The text at a dotted key (its last leaf; a null is no value). A key that holds an
+    /// object, a number or a list is not a text.
+    fn text_at(&self, dotted: &str) -> Result<Option<String>, DiagnosticCode> {
+        match self.leaves.iter().rev().find(|(path, _)| path == dotted) {
+            Some((_, Json::String(value))) => Ok(Some(value.clone())),
+            Some((_, Json::Null)) | None if self.objects.contains(dotted) => {
+                Err(DiagnosticCode::ValueNotText)
+            }
+            Some((_, Json::Null)) | None => Ok(None),
+            Some(_) => Err(DiagnosticCode::ValueNotText),
+        }
+    }
+}
+
+fn collect_objects(value: &Json, path: &str, out: &mut BTreeSet<String>) {
+    let Some(map) = value.as_obj() else {
+        return;
+    };
+    for (key, value) in map {
+        if let Json::Object(_) = value {
+            let dotted = format!("{path}{key}");
+            collect_objects(value, &format!("{dotted}."), out);
+            out.insert(dotted);
+        }
     }
 }
 

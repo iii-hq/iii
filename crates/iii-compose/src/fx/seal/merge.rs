@@ -10,7 +10,7 @@
 //! ```text
 //! grants ─ by path ─ file and folder? ─► KindConflict (each item of the path)
 //!                  └ read + write ─────► one writable grant
-//!        ─ by parts ─ under a file ──────────────► KindConflict
+//!        ─ by parts ─ under any file grant ──────► KindConflict
 //!                   ├ writable under read-only ──► NestedModeConflict (each writing item)
 //!                   ├ under a folder ────────────► dropped: the folder covers it
 //!                   └ else ──────────────────────► kept ─ overlaps the library? ► LibraryOverlap
@@ -23,7 +23,7 @@ use iii_sandbox_contract::{SealDestination, SealMount, SealMountKind, WorkerMoun
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::diagnostic::{DiagnosticCode, SealDiagnostic};
+use super::diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic};
 use super::interface::At;
 use super::path::{at_or_under, fold, overlap, parts};
 
@@ -36,6 +36,8 @@ pub(super) struct MountWant {
     pub kind: SealMountKind,
     pub writable: bool,
     pub at: At,
+    /// The key that gave the path, if any.
+    pub key: Option<KeyRef>,
 }
 
 struct Grant<'a> {
@@ -71,15 +73,23 @@ pub(super) fn mounts(
     // By parts, a folder comes before every path under it.
     grants.sort_by(|a, b| parts(a.path).cmp(&parts(b.path)));
     let mut kept: Vec<&Grant<'_>> = Vec::new();
-    for grant in &grants {
+    for (index, grant) in grants.iter().enumerate() {
+        // A path under a file contradicts that file, also when a folder above covers both:
+        // checked against every grant, not only the kept ones.
+        let under_file = grants[..index]
+            .iter()
+            .any(|file| file.kind == SealMountKind::File && at_or_under(grant.path, file.path));
+        if under_file {
+            report(problems, grant.wants.iter(), DiagnosticCode::KindConflict);
+            continue;
+        }
+        // The mode is the nearest kept folder's: a writable folder covers a read-only folder
+        // and a writable file inside it alike, so neither is widened.
         let above = kept
             .iter()
             .find(|folder| at_or_under(grant.path, folder.path));
         match above {
             None => kept.push(grant),
-            Some(file) if file.kind == SealMountKind::File => {
-                report(problems, grant.wants.iter(), DiagnosticCode::KindConflict);
-            }
             Some(folder) if grant.writable && !folder.writable => report(
                 problems,
                 grant.wants.iter().filter(|want| want.writable),
@@ -130,7 +140,7 @@ fn report<'a>(
     wants: impl Iterator<Item = &'a MountWant>,
     code: DiagnosticCode,
 ) {
-    problems.extend(wants.map(|want| want.at.diagnostic(code.clone(), None)));
+    problems.extend(wants.map(|want| want.at.diagnostic(code.clone(), want.key.as_ref())));
 }
 
 /// `sha256:<hex>` of the tag and the JSON of `{network, mounts}`, both in their sorted order.

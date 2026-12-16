@@ -131,8 +131,8 @@ pub(super) fn parse(
     Ok(claims)
 }
 
-/// The claim of one item; `None` when it asks for nothing. Sets the effect name of `at` once
-/// the item has one, so a diagnostic about its place names it.
+/// The claim of one item; `None` when it asks for nothing. Sets the effect name of `at` as soon
+/// as the item has one, so every diagnostic about its place names it.
 fn claim(item: &Value, at: &mut At) -> Result<Option<Want>, DiagnosticCode> {
     let item = item.as_object().ok_or(DiagnosticCode::InterfaceShape)?;
     if item.contains_key("by") {
@@ -152,6 +152,7 @@ fn claim(item: &Value, at: &mut At) -> Result<Option<Want>, DiagnosticCode> {
         return Ok(None);
     }
     let name = text(item.get("name")).ok_or(DiagnosticCode::InterfaceShape)?;
+    at.effect = Some(name.to_string());
     let place = match item.get("place") {
         None | Some(Value::Null) => None,
         Some(Value::Object(place)) => Some(place),
@@ -160,7 +161,6 @@ fn claim(item: &Value, at: &mut At) -> Result<Option<Want>, DiagnosticCode> {
     if let Some(place) = place {
         check_place(place)?;
     }
-    at.effect = Some(name.to_string());
     let place = place.ok_or(DiagnosticCode::NoPlace)?;
     want(kind, place)
 }
