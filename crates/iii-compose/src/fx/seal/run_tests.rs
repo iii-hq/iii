@@ -1007,7 +1007,7 @@ pub(crate) fn is_final(payload: &Value) -> bool {
 
 /// The fake of a run whose final page fails: `adapter` with no answer to the page after the
 /// stop, else the engine refusing that page with `code` (transient for "not connected").
-fn final_page_fails(adapter: bool, code: &'static str) -> Arc<Fake> {
+pub(crate) fn final_page_fails(adapter: bool, code: &'static str) -> Arc<Fake> {
     let stopped = Arc::new(AtomicBool::new(false));
     Fake::with(move |name, payload, _| match name {
         WORKER_STOP => {

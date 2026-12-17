@@ -450,10 +450,10 @@ impl Project {
             if shutdown.requested() {
                 return;
             }
-            // iii fx: a sealed stop the `down` did not confirm keeps its error, which holds the
-            // worker until the adapter says that the run ended.
+            // iii fx: an error of the `down` that no retry changes stays, such as a sealed stop
+            // it did not confirm, which holds the worker until the adapter says the run ended.
             if let Some(entry) = inner.state.containers.get_mut(&key)
-                && !lifecycle::holds_unconfirmed_stop(Some(entry))
+                && !lifecycle::holds_permanent_error(Some(entry))
             {
                 entry.status = ChildStatus::Failed;
                 entry.last_error =
@@ -3126,6 +3126,25 @@ mod sealed_tests {
         assert_eq!(record.status, ChildStatus::Failed);
         assert!(
             lifecycle::holds_unconfirmed_stop(Some(record)),
+            "{record:?}"
+        );
+    }
+
+    /// iii fx: a reconnect keeps any error of its stop that no retry changes, such as final
+    /// evidence the engine did not take: the generic reconnect error does not replace it.
+    #[tokio::test]
+    async fn a_reconnect_keeps_the_permanent_error_of_its_sealed_stop() {
+        let fake = crate::fx::seal::run::tests::final_page_fails(false, "FX_SEAL_GAP");
+        let (_dir, project) = sealed_project(", startup_timeout: 50ms", &fake).await;
+        project.reconcile_after_reconnect().await;
+        let inner = project.inner.lock().await;
+        let record = &inner.state.containers["api"];
+        assert_eq!(record.status, ChildStatus::Failed);
+        assert!(
+            record
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(crate::fx::seal::checks::EVIDENCE_UNDELIVERED)),
             "{record:?}"
         );
     }

@@ -2040,6 +2040,19 @@ async fn sealed_preflight_inner(
     Ok(limits)
 }
 
+/// iii fx: whether `record` failed with an error that no retry changes, an unconfirmed sealed
+/// stop included.
+pub(crate) fn holds_permanent_error(record: Option<&ChildRecord>) -> bool {
+    record.is_some_and(|record| {
+        record.status == ChildStatus::Failed
+            && record.last_error.as_deref().is_some_and(|error| {
+                crate::fx::seal::checks::PERMANENT
+                    .iter()
+                    .any(|code| error.contains(code))
+            })
+    })
+}
+
 /// iii fx: whether `record` holds a sealed stop that the adapter did not confirm.
 pub(crate) fn holds_unconfirmed_stop(record: Option<&ChildRecord>) -> bool {
     record.is_some_and(|record| {
