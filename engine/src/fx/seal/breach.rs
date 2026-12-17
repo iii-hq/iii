@@ -32,6 +32,7 @@ use crate::engine::Engine;
 use crate::protocol::{DEFAULT_NAMESPACE, ErrorBody};
 
 const TABLE_VERSION: u32 = 1;
+const CLEAR_BREACH: &str = "engine::fx::clear-breach";
 const CLEARS_KEPT: usize = 64;
 
 /// What one page adds to a breach.
@@ -539,6 +540,26 @@ fn exemptions(table: &FxBreachTable) -> HashSet<WorkerKey> {
         .collect()
 }
 
+/// Who calls `engine::fx::clear-breach`: the calling connection, or for an observer
+/// activation the observing worker, with the session the call runs under.
+pub(crate) struct BreachClearer {
+    pub connection: Uuid,
+    /// (namespace, name) of the worker, for an observing worker whose connection may be gone.
+    pub worker: Option<(String, String)>,
+    pub session: Option<std::sync::Arc<crate::workers::worker::rbac_session::Session>>,
+}
+
+impl BreachClearer {
+    /// A caller known by its connection only, with no session.
+    pub(crate) fn connection(connection: Uuid) -> Self {
+        Self {
+            connection,
+            worker: None,
+            session: None,
+        }
+    }
+}
+
 fn not_persisted(reason: String) -> ErrorBody {
     ErrorBody::new(
         FX_BREACH_NOT_PERSISTED,
@@ -625,27 +646,64 @@ impl Engine {
     }
 
     /// `engine::fx::clear-breach`: the operator ends the breach of (`namespace`, `worker`).
-    /// `caller` is the calling connection, recorded as `by`. A connection bound to a sealed
-    /// run is never the operator.
+    /// `caller` is who asks, recorded as `by`: a clear without one is refused. A sealed
+    /// worker, or the breached worker itself, is never the operator. An RBAC session also
+    /// needs a grant for the function in `namespace`.
     pub(crate) fn fx_clear_breach(
         &self,
         namespace: String,
         worker: String,
-        caller: Option<Uuid>,
+        caller: Option<BreachClearer>,
     ) -> Result<bool, ErrorBody> {
-        let by = match caller.and_then(|id| self.worker_registry.get_worker(&id)) {
-            Some(connection) if connection.fx_seal.is_some() => {
-                return Err(ErrorBody::new(
-                    crate::protocol::FORBIDDEN,
-                    "a sealed worker cannot clear a breach",
-                ));
-            }
-            Some(connection) => Some(match &connection.name {
+        let forbidden = |message: String| ErrorBody::new(crate::protocol::FORBIDDEN, message);
+        let Some(caller) = caller else {
+            return Err(forbidden(
+                "a breach is cleared only by a known caller: the engine records who cleared it"
+                    .into(),
+            ));
+        };
+        let connection = self.worker_registry.get_worker(&caller.connection);
+        let session = caller.session.clone().or_else(|| {
+            connection
+                .as_ref()
+                .and_then(|connection| connection.session.clone())
+        });
+        if connection
+            .as_ref()
+            .is_some_and(|connection| connection.fx_seal.is_some())
+            || session
+                .as_ref()
+                .is_some_and(|session| session.fx_seal.is_some())
+        {
+            return Err(forbidden("a sealed worker cannot clear a breach".into()));
+        }
+        let key = self
+            .worker_registry
+            .fx_worker_of(&caller.connection)
+            .or(caller.worker);
+        if key
+            .as_ref()
+            .is_some_and(|(ns, name)| *ns == namespace && *name == worker)
+        {
+            return Err(forbidden("a worker cannot clear its own breach".into()));
+        }
+        if let Some(session) = &session
+            && session.config.rbac.is_some()
+            && !self.is_function_allowed(session, Some(&namespace), CLEAR_BREACH)
+        {
+            return Err(forbidden(format!(
+                "this session may not clear a breach in namespace {namespace}: it needs a grant \
+                 for {CLEAR_BREACH} in {namespace}"
+            )));
+        }
+        let by = Some(match (&connection, &key) {
+            (Some(connection), _) => match &connection.name {
                 Some(name) => format!("{name} ({})", connection.id),
                 None => connection.id.to_string(),
-            }),
-            None => caller.map(|id| id.to_string()),
-        };
+            },
+            (None, Some((_, name))) => format!("{name} ({})", caller.connection),
+            (None, None) => caller.connection.to_string(),
+        });
         let cleared = self
             .fx_seal
             .breaches

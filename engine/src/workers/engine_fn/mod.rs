@@ -877,6 +877,34 @@ impl EngineFunctionsWorker {
         worker_summaries
     }
 
+    /// Who calls `engine::fx::clear-breach`. Through an observer it is the observing
+    /// worker, whose session the call runs under; else the calling connection, or the
+    /// connection the engine stamped. `None`: no caller is known.
+    fn breach_clearer(
+        &self,
+        stamped: Option<&str>,
+        session: Option<Arc<Session>>,
+    ) -> Option<crate::fx::seal::breach::BreachClearer> {
+        let ctx = crate::observer::InvocationCtx::current();
+        if let Some(activation) = ctx.as_ref().and_then(|ctx| ctx.activation.as_ref()) {
+            let observer = self.engine.observers.get(&activation.observer_id)?;
+            let (connection, name, namespace) = observer.observing_worker();
+            return Some(crate::fx::seal::breach::BreachClearer {
+                connection,
+                worker: name.map(|name| (namespace.to_string(), name.to_string())),
+                session,
+            });
+        }
+        let connection = ctx
+            .and_then(|ctx| ctx.connection_id())
+            .or_else(|| stamped.and_then(|id| uuid::Uuid::parse_str(id).ok()))?;
+        Some(crate::fx::seal::breach::BreachClearer {
+            connection,
+            worker: None,
+            session,
+        })
+    }
+
     // ── Detail builders ─────────────────────────────────────────────────
 
     fn session_allows_function(
@@ -1420,11 +1448,9 @@ impl EngineFunctionsWorker {
     pub async fn fx_clear_breach(
         &self,
         input: FxClearBreachInput,
+        session: Option<Arc<Session>>,
     ) -> FunctionResult<iii_sandbox_contract::FxClearBreachResponse, ErrorBody> {
-        let caller = input
-            .caller_worker_id
-            .as_deref()
-            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        let caller = self.breach_clearer(input.caller_worker_id.as_deref(), session);
         match self
             .engine
             .fx_clear_breach(input.namespace, input.worker, caller)

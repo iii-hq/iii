@@ -1551,22 +1551,33 @@ not read it back.
 | `first`, `last`  | `{ at_ms, host, port }` of the first and the last refused connection. |
 | `recorded_at_ms` | The time of the last change.                                          |
 
-| Clear field | Meaning                                                                                             |
-| ----------- | --------------------------------------------------------------------------------------------------- |
-| `reason`    | `operator` or `new-package`.                                                                        |
-| `package`   | The new package identity, for `new-package`.                                                        |
-| `by`        | For `operator`: `<worker name> (<connection id>)`, else the connection id; absent without a caller. |
-| `at_ms`     | The time of the clear.                                                                              |
+| Clear field | Meaning                                                                                                               |
+| ----------- | --------------------------------------------------------------------------------------------------------------------- |
+| `reason`    | `operator` or `new-package`.                                                                                          |
+| `package`   | The new package identity, for `new-package`.                                                                          |
+| `by`        | For `operator`: `<worker name> (<connection id>)`, else the connection id. Through an observer, the observing worker. |
+| `at_ms`     | The time of the clear.                                                                                                |
 
-`engine::fx::clear-breach` returns `cleared: false` when the worker is not breached. A connection of
-a sealed worker gets `FORBIDDEN`. When the engine cannot write the breach table, the call fails with
-`FX_BREACH_NOT_PERSISTED` and the breach stays.
+`engine::fx::clear-breach` returns `cleared: false` when the worker is not breached. These callers
+get `FORBIDDEN`, and the breach stays:
+
+- A connection of a sealed worker.
+- The breached worker itself: a connection whose worker name and namespace are the `worker` and
+  `namespace` of the request.
+- A call with no caller that the engine can record as `by`.
+- On an RBAC listener, a session without a grant for `engine::fx::clear-breach` in the `namespace`
+  of the request.
+
+When the engine cannot write the breach table, the call fails with `FX_BREACH_NOT_PERSISTED` and the
+breach stays.
 
 Every session that is not sealed and that may call `engine::fx::clear-breach` counts as the
-operator. On a listener without RBAC, every session may call it. On an RBAC listener, a session may
-call it only with a grant from the auth function or a match in `expose_functions`, and
-`forbidden_functions` denies it. The `by` field of an operator clear is the audit record of who
-cleared the breach. See
+operator. A listener without RBAC is the trust domain of the operator: any connection there that is
+not sealed can clear the breach of another worker. On an RBAC listener, a session may call it only
+with a grant from the auth function or a match in `expose_functions`, and `forbidden_functions`
+denies it. The grant must also cover the `namespace` of the request. A call through an observer runs
+as the observing worker, with its session. The `by` field of an operator clear is the audit record
+of who cleared the breach. See
 [Trusted and RBAC listeners](../creating-workers/worker-manager#trusted-and-rbac-listeners).
 
 ## Worker tiers

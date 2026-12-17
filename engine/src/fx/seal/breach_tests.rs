@@ -14,7 +14,7 @@ use iii_sandbox_contract::{
 };
 use serde_json::{Value, json};
 
-use super::breach::now_ms;
+use super::breach::{BreachClearer, now_ms};
 use super::testing::{self, TestSeal};
 use super::*;
 use crate::observer::events::{ON_FX_BREACH, register_engine_event_sources, test_support};
@@ -31,6 +31,11 @@ fn engine_at(table: &Path) -> Engine {
     let engine = engine();
     engine.fx_seal.breaches.load(table, now_ms());
     engine
+}
+
+/// An unsealed operator connection the engine does not know.
+fn operator() -> Option<BreachClearer> {
+    Some(BreachClearer::connection(Uuid::new_v4()))
 }
 
 fn read_table(path: &Path) -> FxBreachTable {
@@ -240,14 +245,22 @@ async fn the_operator_clear_restores_the_ceiling_and_records_who() {
     assert_eq!(engine.effective_ceiling(&connection), EarnedGrade::Unknown);
 
     let error = engine
-        .fx_clear_breach("orders".into(), "orders".into(), Some(connection))
+        .fx_clear_breach(
+            "orders".into(),
+            "orders".into(),
+            Some(BreachClearer::connection(connection)),
+        )
         .unwrap_err();
     assert_eq!(error.code, crate::protocol::FORBIDDEN, "a sealed caller");
 
     let operator = Uuid::new_v4();
     assert!(
         engine
-            .fx_clear_breach("orders".into(), "orders".into(), Some(operator))
+            .fx_clear_breach(
+                "orders".into(),
+                "orders".into(),
+                Some(BreachClearer::connection(operator)),
+            )
             .unwrap()
     );
     assert_eq!(
@@ -256,7 +269,11 @@ async fn the_operator_clear_restores_the_ceiling_and_records_who() {
     );
     assert!(
         !engine
-            .fx_clear_breach("orders".into(), "orders".into(), Some(operator))
+            .fx_clear_breach(
+                "orders".into(),
+                "orders".into(),
+                Some(BreachClearer::connection(operator)),
+            )
             .unwrap(),
         "nothing left to clear"
     );
@@ -287,7 +304,7 @@ async fn an_unreadable_table_fails_closed_until_the_operator_clears() {
 
     assert!(
         engine
-            .fx_clear_breach("orders".into(), "orders".into(), None)
+            .fx_clear_breach("orders".into(), "orders".into(), operator())
             .unwrap()
     );
     assert!(!engine.fx_seal.is_breached("orders", "orders"));
@@ -478,7 +495,7 @@ async fn a_table_that_can_be_neither_written_nor_emptied_lists_the_breach_as_not
 
     failing_empties(&engine, false);
     let error = engine
-        .fx_clear_breach("orders".into(), "orders".into(), None)
+        .fx_clear_breach("orders".into(), "orders".into(), operator())
         .unwrap_err();
     assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
     assert!(std::fs::read(&table).unwrap().is_empty());
@@ -490,7 +507,7 @@ async fn a_table_that_can_be_neither_written_nor_emptied_lists_the_breach_as_not
     failing_writes(&engine, false);
     assert!(
         engine
-            .fx_clear_breach("orders".into(), "orders".into(), None)
+            .fx_clear_breach("orders".into(), "orders".into(), operator())
             .unwrap()
     );
     assert!(
@@ -534,7 +551,7 @@ async fn a_table_that_cannot_be_read_after_a_failed_write_lists_not_persisted() 
     failing_writes(&engine, false);
     assert!(
         engine
-            .fx_clear_breach("orders".into(), "orders".into(), None)
+            .fx_clear_breach("orders".into(), "orders".into(), operator())
             .unwrap()
     );
     assert!(!not_persisted_listed(&engine), "a later write catches up");
@@ -608,7 +625,7 @@ async fn a_failed_write_keeps_the_breach_and_reports_not_persisted() {
     assert!(!engine.fx_seal.is_breached("orders", "billing"));
 
     let error = engine
-        .fx_clear_breach("orders".into(), "orders".into(), None)
+        .fx_clear_breach("orders".into(), "orders".into(), operator())
         .unwrap_err();
     read_only(dir.path(), false);
     assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
@@ -801,4 +818,191 @@ async fn a_final_page_sent_from_an_earlier_cursor_records_only_its_new_refusals(
     assert_eq!(answer.cursor, Some(3));
     let all = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
     assert_eq!((all.breaches[0].count, all.breaches[0].dropped), (2, 1));
+}
+
+/// A breach of (`orders`, `orders`) recorded in memory.
+async fn breached_orders(engine: &Engine) {
+    let (mut seal, _connection) = live(engine, "orders").await;
+    testing::page(engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap();
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+}
+
+/// An unsealed connection named `name` in `namespace`, registered with the engine.
+fn plain_connection(engine: &Engine, namespace: &str, name: &str) -> Uuid {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    std::mem::forget(rx);
+    let mut worker = crate::worker_connections::WorkerConnection::new(tx);
+    worker.name = Some(name.into());
+    worker.namespace = Some(namespace.into());
+    engine.worker_registry.register_worker(worker.clone());
+    worker.id
+}
+
+#[tokio::test]
+async fn a_clear_without_a_caller_is_refused() {
+    let engine = engine();
+    breached_orders(&engine).await;
+    let error = engine
+        .fx_clear_breach("orders".into(), "orders".into(), None)
+        .unwrap_err();
+    assert_eq!(error.code, crate::protocol::FORBIDDEN);
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+
+    // The function, outside any call context and with no caller stamp.
+    let functions = crate::workers::engine_fn::EngineFunctionsWorker::new(Arc::new(engine.clone()));
+    let input = serde_json::from_value(json!({"namespace": "orders", "worker": "orders"})).unwrap();
+    match functions.fx_clear_breach(input, None).await {
+        crate::function::FunctionResult::Failure(error) => {
+            assert_eq!(error.code, crate::protocol::FORBIDDEN)
+        }
+        _ => panic!("a clear without a caller must fail"),
+    }
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+    assert!(
+        engine
+            .fx_seal
+            .breaches
+            .list(&FxBreachesRequest::default())
+            .clears
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_worker_cannot_clear_its_own_breach() {
+    let engine = engine();
+    breached_orders(&engine).await;
+    let own = plain_connection(&engine, "orders", "orders");
+    let error = engine
+        .fx_clear_breach(
+            "orders".into(),
+            "orders".into(),
+            Some(BreachClearer::connection(own)),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, crate::protocol::FORBIDDEN);
+    assert_eq!(error.message, "a worker cannot clear its own breach");
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+
+    // An observing worker whose connection is gone is known by its name.
+    let error = engine
+        .fx_clear_breach(
+            "orders".into(),
+            "orders".into(),
+            Some(BreachClearer {
+                connection: Uuid::new_v4(),
+                worker: Some(("orders".into(), "orders".into())),
+                session: None,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "a worker cannot clear its own breach");
+
+    // The same name in another namespace is another worker.
+    let other = plain_connection(&engine, "billing", "orders");
+    assert!(
+        engine
+            .fx_clear_breach(
+                "orders".into(),
+                "orders".into(),
+                Some(BreachClearer::connection(other)),
+            )
+            .unwrap()
+    );
+    let listed = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
+    assert_eq!(listed.clears[0].by, Some(format!("orders ({other})")));
+}
+
+fn rbac_session(
+    engine: &Engine,
+    grants: Value,
+) -> Arc<crate::workers::worker::rbac_session::Session> {
+    Arc::new(crate::workers::worker::rbac_session::Session {
+        engine: Arc::new(engine.clone()),
+        config: Arc::new(crate::workers::worker::WorkerManagerConfig {
+            rbac: Some(serde_json::from_value(json!({})).unwrap()),
+            ..Default::default()
+        }),
+        ip_address: String::new(),
+        session_id: Uuid::new_v4(),
+        namespaces: serde_json::from_value(grants).unwrap(),
+        allowed_functions: vec!["engine::fx::clear-breach".into()],
+        forbidden_functions: Vec::new(),
+        allow_function_registration: false,
+        context: json!({}),
+        function_registration_prefix: None,
+        fx_seal: None,
+    })
+}
+
+#[tokio::test]
+async fn an_rbac_session_needs_a_grant_in_the_target_namespace_to_clear() {
+    let engine = engine();
+    breached_orders(&engine).await;
+    let caller = plain_connection(&engine, "ops", "ops");
+    let clear = |grants: Value| {
+        engine.fx_clear_breach(
+            "orders".into(),
+            "orders".into(),
+            Some(BreachClearer {
+                connection: caller,
+                worker: None,
+                session: Some(rbac_session(&engine, grants)),
+            }),
+        )
+    };
+    // A grant in `default` (where the function runs) and in another namespace.
+    let error = clear(json!({"billing": ["engine::fx::clear-breach"]})).unwrap_err();
+    assert_eq!(error.code, crate::protocol::FORBIDDEN);
+    assert!(error.message.contains("orders"), "{}", error.message);
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+
+    assert!(clear(json!({"orders": ["engine::fx::*"]})).unwrap());
+    assert!(!engine.fx_seal.is_breached("orders", "orders"));
+}
+
+#[tokio::test]
+async fn an_observer_activation_clears_as_its_observing_worker() {
+    let engine = engine();
+    breached_orders(&engine).await;
+    let shared = Arc::new(engine.clone());
+    register_engine_event_sources(&shared);
+    let _sink = test_support::capture(&shared, "test::cleared");
+    let socket =
+        test_support::observe_input(&shared, "obs-clear", ON_FX_BREACH, "test::cleared", None)
+            .await;
+    std::mem::forget(socket);
+    let observing = engine
+        .observers
+        .get("obs-clear")
+        .unwrap()
+        .observing_worker()
+        .0;
+
+    let functions = crate::workers::engine_fn::EngineFunctionsWorker::new(shared);
+    // A stamp in the activation's payload is not the caller.
+    let forged = Uuid::new_v4();
+    let input = serde_json::from_value(json!({
+        "namespace": "orders", "worker": "orders", "_caller_worker_id": forged.to_string(),
+    }))
+    .unwrap();
+    let ctx = crate::observer::InvocationCtx::activation(
+        crate::protocol::Caller::default(),
+        1,
+        crate::protocol::Activation {
+            observer_id: "obs-clear".into(),
+            activation_id: Some("activation-1".into()),
+        },
+    );
+    let result = crate::observer::InvocationCtx::scope(
+        Arc::new(ctx),
+        functions.fx_clear_breach(input, None),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        crate::function::FunctionResult::Success(ref answer) if answer.cleared
+    ));
+    let listed = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
+    assert_eq!(listed.clears[0].by, Some(observing.to_string()));
 }

@@ -292,7 +292,11 @@ pub(crate) fn breach(engine: &Engine, namespace: &str, worker: &str, breached: b
             .expect("in memory");
     } else {
         engine
-            .fx_clear_breach(namespace.to_owned(), worker.to_owned(), None)
+            .fx_clear_breach(
+                namespace.to_owned(),
+                worker.to_owned(),
+                Some(super::breach::BreachClearer::connection(Uuid::new_v4())),
+            )
             .expect("cleared");
     }
 }
