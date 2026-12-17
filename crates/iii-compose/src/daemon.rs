@@ -117,9 +117,16 @@ async fn report_unchanged(path: &Path, operation_id: &str, workers: &[String], d
     }
 }
 
-struct UpdateOverlayGuard {
+/// Settles the terminal rows one update call opened, however it ends.
+///
+/// It owns rows only once [`UpdateOverlayGuard::begin`] opened them. Until
+/// then it settles nothing, so a call still waiting for the project's
+/// mutation lock cannot touch the rows of another call that runs under the
+/// same operation id.
+pub(crate) struct UpdateOverlayGuard {
     project: PathBuf,
     operation: String,
+    opened: bool,
 }
 
 /// Who prints the cause of a failed update.
@@ -132,13 +139,20 @@ enum Cause {
 }
 
 impl UpdateOverlayGuard {
-    fn new(project: &Path, operation: &str) -> Self {
+    pub(crate) fn new(project: &Path, operation: &str) -> Self {
         Self {
             project: project
                 .canonicalize()
                 .unwrap_or_else(|_| project.to_path_buf()),
             operation: operation.to_string(),
+            opened: false,
         }
+    }
+
+    /// Opens this call's rows, one per worker; from here the guard settles them.
+    fn begin(&mut self, workers: &[String]) {
+        crate::report::update_begin(&self.project, &self.operation, workers);
+        self.opened = true;
     }
 
     /// Reports how the update ended, then drops the guard. A failure settles
@@ -149,6 +163,9 @@ impl UpdateOverlayGuard {
     /// A cancelled staging is no failure: the engine update ends cancelled,
     /// so its rows are left for the drop to cancel too.
     fn settle<T>(self, result: &Result<T>, cause: Cause) {
+        if !self.opened {
+            return;
+        }
         if let Err(error) = result {
             match cause {
                 Cause::Elsewhere if matches!(error, ComposeError::OperationCancelled { .. }) => {}
@@ -167,6 +184,9 @@ impl UpdateOverlayGuard {
 
 impl Drop for UpdateOverlayGuard {
     fn drop(&mut self) {
+        if !self.opened {
+            return;
+        }
         crate::report::update_finish(&self.project, &self.operation);
     }
 }
@@ -1816,10 +1836,16 @@ impl Daemon {
     ) -> Result<MutationOutcome> {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
-        let overlay = UpdateOverlayGuard::new(path, &operation_id);
+        let mut overlay = UpdateOverlayGuard::new(path, &operation_id);
         let result = crate::report::in_project_scope(
             path,
-            self.update_scoped(Some(path), workers, operation_id.clone(), None),
+            self.update_scoped(
+                Some(path),
+                workers,
+                operation_id.clone(),
+                None,
+                &mut overlay,
+            ),
         )
         .await;
         overlay.settle(&result, Cause::Print);
@@ -1837,10 +1863,16 @@ impl Daemon {
         operation_id: String,
     ) -> Result<Option<StagedUpdate>> {
         let mut staged = None;
-        let overlay = UpdateOverlayGuard::new(file, &operation_id);
+        let mut overlay = UpdateOverlayGuard::new(file, &operation_id);
         let result = Box::pin(crate::report::in_project_scope(
             file,
-            self.update_scoped(Some(file), workers, operation_id, Some(&mut staged)),
+            self.update_scoped(
+                Some(file),
+                workers,
+                operation_id,
+                Some(&mut staged),
+                &mut overlay,
+            ),
         ))
         .await;
         // The engine update prints the cause on its own line.
@@ -1855,6 +1887,7 @@ impl Daemon {
         workers: &[String],
         operation_id: String,
         stage: Option<&mut Option<StagedUpdate>>,
+        overlay: &mut UpdateOverlayGuard,
     ) -> Result<MutationOutcome> {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
@@ -1916,7 +1949,7 @@ impl Daemon {
                 std::iter::empty::<&OpResult>(),
             ));
         }
-        crate::report::update_begin(path, &operation_id, &requested_names);
+        overlay.begin(&requested_names);
         let (roots, all_explicit_exact_unchanged) = update_roots(&compose, &asked)?;
 
         if all_explicit_exact_unchanged && !roots.is_empty() {

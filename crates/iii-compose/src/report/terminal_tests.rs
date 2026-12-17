@@ -3428,3 +3428,21 @@ async fn a_cancelled_staged_update_leaves_its_row_cancelled() {
     let state = update_row_state(&path, "cancel-stage", "harness");
     assert!(matches!(state, UpdateState::Cancelled(_)), "{state:?}");
 }
+
+#[test]
+fn an_update_that_never_opened_rows_leaves_another_calls_rows_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker-compose.yaml");
+    std::fs::write(&path, "containers: {}\n").unwrap();
+    update_begin(&path, "shared-operation", &["api".into()]);
+
+    // A second call with the same operation id, dropped while it still
+    // waited for the project's mutation lock.
+    drop(crate::daemon::UpdateOverlayGuard::new(
+        &path,
+        "shared-operation",
+    ));
+
+    let state = update_row_state(&path, "shared-operation", "api");
+    assert!(matches!(state, UpdateState::Active(_)), "{state:?}");
+}
