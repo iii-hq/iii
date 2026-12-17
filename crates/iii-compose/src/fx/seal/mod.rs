@@ -31,6 +31,7 @@
 
 mod address;
 pub mod checks;
+pub mod config_refs;
 mod diagnostic;
 pub mod guest_env;
 mod interface;
