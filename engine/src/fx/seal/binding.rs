@@ -178,7 +178,7 @@ fn unseen_at(
 }
 
 fn breach_of(packages: Vec<ContentDigest>, page: WorkerSealEventsResponse) -> Option<PageBreach> {
-    (!page.events.is_empty() || page.dropped > 0).then(|| PageBreach {
+    (!page.events.is_empty() || page.dropped > 0).then_some(PageBreach {
         packages,
         events: page.events,
         dropped: page.dropped,
