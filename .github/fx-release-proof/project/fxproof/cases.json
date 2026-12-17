@@ -15,6 +15,7 @@
       "name": "read the RO folder, write the RW folder, GET the allowed host",
       "payload": { "label": "check" },
       "mocks": [
+        { "type": "file", "path": "/srv/fxproof/project/data/rw/.keep", "response": { "content": "" } },
         {
           "type": "http",
           "host": "198.19.0.1",

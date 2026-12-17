@@ -557,6 +557,14 @@ class Proof:
     def down(self):
         if self.unit_name is None:
             return
+        # Keep the container logs of this Compose for the artifact: a stop can remove them.
+        snap = LOGS / f"{self.unit_name}-logs"
+        snap.mkdir(exist_ok=True)
+        for path in (PROJECT / ".iii").rglob("*.log*"):
+            try:
+                shutil.copyfile(path, snap / str(path.relative_to(PROJECT / ".iii")).replace("/", "_"))
+            except OSError:
+                pass
         self.host.run([BIN / "iii", "kill", "--compose", str(COMPOSE)], timeout=120)
         self.host.sudo(["systemctl", "stop", self.unit_name], timeout=90)
         deadline = time.monotonic() + 60
@@ -1327,7 +1335,7 @@ class Proof:
 
     def cb2_build_cancel(self, row):
         """compose::down of fxslow while its jail build runs `sleep 1800` in scripts.install. The
-        build starts by compose::build after the initial up (mutations register only then)."""
+        build starts by compose::up of fxslow after the initial up (mutations register only then)."""
         self.up("base")
         COMPOSE.write_text(render("slow"))
         self.current = None
@@ -1340,25 +1348,24 @@ class Proof:
             return [r for r in self.host_processes()
                     if "__jail-build" in r["argv"] or (r["argv"][:1] == ["sleep"] and r["argv"][1:2] == ["1800"])]
 
-        # Without a stream, compose::build answers `accepted` at once and the build goes on.
-        operation = f"fxproof-cb2-{os.getpid()}"
-        accepted = self.iii.ok("compose::build", {"file": str(COMPOSE), "worker": "fxslow", "operation_id": operation},
-                               ns=NS, timeout_ms=60000)
-
-        def snapshot():
-            return self.iii.call("compose::operation", {"operation_id": operation}, ns=NS, timeout_ms=15000)["result"] or {}
-
+        # compose::up with the file loads fxslow into the project and builds it. Without a stream
+        # the call answers when the up ends, so it runs in the background.
+        cmd = [str(BIN / "iii"), "call", "compose::up", "--engine", ENGINE, "--namespace", NS, "--no-follow",
+               "--timeout-ms", "3600000", "--json", json.dumps({"file": str(COMPOSE), "container": "fxslow"})]
+        self.host.log("$ " + " ".join(cmd) + " &")
+        upcall = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.host.env)
         deadline = time.monotonic() + 1200
         running = []
         while time.monotonic() < deadline:
             running = build_procs()
             if leaves() and any(r["argv"][:1] == ["sleep"] for r in running):
                 break
-            state = snapshot()
-            if state.get("status") not in (None, "running"):
-                raise RuntimeError(f"compose::build ended before the long step: {state}")
+            if upcall.poll() is not None:
+                out, err = upcall.communicate()
+                raise RuntimeError(f"compose::up ended before the long step: rc={upcall.returncode} {out[-400:]} {err[-400:]}")
             time.sleep(5)
         else:
+            upcall.kill()
             raise RuntimeError(f"the jail build of fxslow did not reach scripts.install: {running} {leaves()}")
         during = {"leaves": leaves(), "processes": running[:6],
                   "build_lines": [m for m in BUILD_RE.findall(self.logs_text())][-2:]}
@@ -1367,16 +1374,18 @@ class Proof:
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and (build_procs() or leaves()):
             time.sleep(2)
-        deadline = time.monotonic() + 120
-        state = snapshot()
-        while time.monotonic() < deadline and state.get("status") in (None, "running"):
-            time.sleep(3)
-            state = snapshot()
+        try:
+            out, err = upcall.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            upcall.kill()
+            out, err = upcall.communicate()
+        up_result = parse_json(out) or {}
         image = PROJECT / ".iii" / "build" / "fxslow"
         after = {"seconds": round(time.monotonic() - began, 1), "leaves": leaves(), "processes": build_procs()[:6],
                  "image_files": sorted(p.name for p in image.iterdir()) if image.exists() else [],
-                 "build_operation": {"accepted": accepted, "status": state.get("status"),
-                                     "results": state.get("results"), "last_event": state.get("last_event")},
+                 "up_call": {"rc": upcall.returncode, "status": up_result.get("status"),
+                             "error": error_of(err), "out": out[-600:]},
+                 "fxslow": self.iii.container("fxslow"),
                  "adapter": (self.iii.container("sandbox-libkrun") or {}).get("state")}
         fails = []
         if down["rc"] != 0:
@@ -1389,13 +1398,15 @@ class Proof:
             fails.append(f"cgroup leaves survive: {after['leaves']}")
         if {"image.erofs", "image.id"} & set(after["image_files"]):
             fails.append(f"an image was published: {after['image_files']}")
-        if state.get("status") not in ("cancelled", "failed"):
-            fails.append(f"the build operation is {state.get('status')}, expected cancelled or failed")
+        if upcall.returncode == 0 and up_result.get("status") != "failed":
+            fails.append(f"compose::up of fxslow did not fail: {after['up_call']}")
+        if (after["fxslow"] or {}).get("state") == "ready":
+            fails.append("fxslow is ready")
         if after["adapter"] != "ready":
             fails.append(f"the adapter is {after['adapter']}")
         self.down()
         return {"expected": {"processes": "none", "cgroup_leaves": "none", "image": "not published",
-                             "build_operation": "cancelled or failed", "adapter": "ready"},
+                             "up_call": "fails (cancelled)", "adapter": "ready"},
                 "observed": {"during": during, "down": {"rc": down["rc"], "result": down["result"], "code": down["code"]},
                              "after": after},
                 "failures": fails}

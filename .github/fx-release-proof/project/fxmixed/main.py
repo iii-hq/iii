@@ -56,6 +56,10 @@ def tree_digest(root):
 
 
 def write_text(folder, label, text):
+    # Write below the granted folder only: never create the folders above it (in the check VM
+    # they are not there, and creating them is a write with no type).
+    if not os.path.isdir(folder):
+        raise FileNotFoundError(2, "the RW folder is not there", folder)
     target = os.path.join(folder, "runs", label)
     os.makedirs(target, exist_ok=True)
     path = os.path.join(target, "out.txt")

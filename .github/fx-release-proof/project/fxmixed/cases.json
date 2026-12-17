@@ -11,6 +11,7 @@
       "name": "RO folder, RW folder, RO file, RW file",
       "payload": { "label": "check" },
       "mocks": [
+        { "type": "file", "path": "/srv/fxproof/project/data/mixed/rw/.keep", "response": { "content": "" } },
         { "type": "file", "path": "/srv/fxproof/project/data/mixed/ro/top.txt", "response": { "content": "top" } },
         { "type": "file", "path": "/srv/fxproof/project/data/mixed/exact/a.txt", "response": { "content": "a" } },
         { "type": "file", "path": "/srv/fxproof/project/data/mixed/exact/b.txt", "response": { "content": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }

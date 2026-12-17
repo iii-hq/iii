@@ -5,8 +5,12 @@ dest=${1:?usage: collect-logs.sh <dir>}
 work=/srv/fxproof
 mkdir -p "$dest"/{driver,compose,fx-check,host}
 cp -R "$work/logs/." "$dest/driver/" 2>/dev/null
-# Compose: the daemon, the managed engine and each worker (.iii/compose/<namespace>/).
-find "$work/project/.iii/compose" -name '*.log*' -type f -exec cp --parents -t "$dest/compose" {} + 2>/dev/null
+# Compose: the daemon, the managed engine and each worker (.iii/compose/<namespace>/). The
+# artifact upload skips hidden folders such as .iii, so the path becomes the file name.
+while IFS= read -r -d '' f; do
+  rel=${f#"$work/project/."}
+  cp "$f" "$dest/compose/${rel//\//_}" 2>/dev/null
+done < <(find "$work/project/.iii" -name '*.log*' -type f -print0 2>/dev/null)
 # fx::check keeps the logs of a failed check under $TMPDIR/iii-fx-check-<uuid>/logs/.
 for d in /tmp/iii-fx-check-*/logs "${TMPDIR:-/tmp}"/iii-fx-check-*/logs; do
   [[ -d $d ]] && cp -R --parents "$d" "$dest/fx-check/" 2>/dev/null
