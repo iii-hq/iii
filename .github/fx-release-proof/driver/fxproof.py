@@ -535,6 +535,21 @@ class Proof:
         self.wait_state("sandbox-libkrun", {"ready"}, 300)
         for name in wait:
             self.wait_state(name, {"ready", "failed", "stopped"}, timeout)
+        # Compose registers its mutations (compose::restart, ::down, ::build) and fx::check only
+        # once the initial up is complete.
+        self.wait_functions(["compose::down", "fx::check"], timeout)
+
+    def wait_functions(self, function_ids, timeout):
+        deadline = time.monotonic() + timeout
+        found = {}
+        while time.monotonic() < deadline:
+            res = self.iii.call("engine::functions::info", {"function_ids": function_ids, "namespace": NS},
+                                timeout_ms=10000)
+            found = {r.get("function_id"): "error" not in r for r in (res["result"] or {}).get("functions", [])}
+            if all(found.get(f) for f in function_ids):
+                return
+            time.sleep(3)
+        raise RuntimeError(f"Compose did not finish its initial up: {found} {self.unit_tail(10)}")
 
     def ensure(self, phase, overrides=None, wait=(), controllers=True):
         """Bring a phase up unless the live Compose already runs it with the same env."""
@@ -1288,8 +1303,11 @@ class Proof:
                 "failures": fails}
 
     def cb2_build_cancel(self, row):
-        """Compose down of fxslow while its jail build runs `sleep 1800`; the adapter stays up."""
-        self.up("slow")
+        """compose::down of fxslow while its jail build runs `sleep 1800` in scripts.install. The
+        build starts by compose::build after the initial up (mutations register only then)."""
+        self.up("base")
+        COMPOSE.write_text(render("slow"))
+        self.current = None
         cgroup = Path("/sys/fs/cgroup") / "system.slice" / f"{self.unit_name}.service"
 
         def leaves():
@@ -1299,14 +1317,24 @@ class Proof:
             return [r for r in self.host_processes()
                     if "__jail-build" in r["argv"] or (r["argv"][:1] == ["sleep"] and r["argv"][1:2] == ["1800"])]
 
+        operation = f"fxproof-cb2-{os.getpid()}"
+        cmd = [str(BIN / "iii"), "call", "compose::build", "--engine", ENGINE, "--namespace", NS, "--no-follow",
+               "--timeout-ms", "3600000", "--json",
+               json.dumps({"file": str(COMPOSE), "worker": "fxslow", "operation_id": operation})]
+        self.host.log("$ " + " ".join(cmd) + " &")
+        build = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.host.env)
         deadline = time.monotonic() + 1200
         running = []
         while time.monotonic() < deadline:
             running = build_procs()
             if leaves() and any(r["argv"][:1] == ["sleep"] for r in running):
                 break
+            if build.poll() is not None and not running:
+                out, err = build.communicate()
+                raise RuntimeError(f"compose::build ended before the long step: rc={build.returncode} {err[-600:]}")
             time.sleep(5)
         else:
+            build.kill()
             raise RuntimeError(f"the jail build of fxslow did not reach scripts.install: {running} {leaves()}")
         during = {"leaves": leaves(), "processes": running[:6],
                   "build_lines": [m for m in BUILD_RE.findall(self.logs_text())][-2:]}
@@ -1315,10 +1343,16 @@ class Proof:
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and (build_procs() or leaves()):
             time.sleep(2)
+        try:
+            out, err = build.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            build.kill()
+            out, err = build.communicate()
         image = PROJECT / ".iii" / "build" / "fxslow"
         after = {"seconds": round(time.monotonic() - began, 1), "leaves": leaves(), "processes": build_procs()[:6],
                  "image_files": sorted(p.name for p in image.iterdir()) if image.exists() else [],
-                 "fxslow": self.iii.container("fxslow"), "adapter": (self.iii.container("sandbox-libkrun") or {}).get("state")}
+                 "build_call": {"rc": build.returncode, "error": error_of(err), "out": out[-400:]},
+                 "adapter": (self.iii.container("sandbox-libkrun") or {}).get("state")}
         fails = []
         if down["rc"] != 0:
             fails.append(f"compose::down: {down['code']} {down['text'][-300:]}")
@@ -1330,11 +1364,13 @@ class Proof:
             fails.append(f"cgroup leaves survive: {after['leaves']}")
         if {"image.erofs", "image.id"} & set(after["image_files"]):
             fails.append(f"an image was published: {after['image_files']}")
+        if build.returncode == 0:
+            fails.append("compose::build reported success")
         if after["adapter"] != "ready":
             fails.append(f"the adapter is {after['adapter']}")
         self.down()
         return {"expected": {"processes": "none", "cgroup_leaves": "none", "image": "not published",
-                             "adapter": "ready"},
+                             "build_call": "fails (cancelled)", "adapter": "ready"},
                 "observed": {"during": during, "down": {"rc": down["rc"], "result": down["result"], "code": down["code"]},
                              "after": after},
                 "failures": fails}
