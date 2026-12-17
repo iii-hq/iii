@@ -1972,6 +1972,7 @@ dependencies = [
  "hex",
  "hmac",
  "iii-sdk",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
