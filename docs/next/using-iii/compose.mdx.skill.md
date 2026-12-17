@@ -274,19 +274,23 @@ containers:
 
 A worker is not required by default: its failure is listed in `not_required_failures`, and the
 operation still returns `status: ok` with no top-level `error`. A required failure fails the
-operation and rolls back the partial start in reverse dependency order. `compose::up` and a
-`compose::restart` of the project then answer `status: failed`, and `error` carries the code of the
-worker that failed, such as `STARTUP_TIMEOUT` or `FX_SEAL_CONFIG_SHARED`. A `compose::restart` of
-one required worker answers `status: failed` with the code of that worker, and leaves it `failed`.
-From `iii call` with progress, the call exits with `1` and prints that code, as
-[Progress from `iii call`](#progress-from-iii-call) says. See
-[Saying it in the file](../understanding-iii/compose#saying-it-in-the-file).
+operation and rolls back the partial start in reverse dependency order. The failure carries the code
+of the worker that failed, such as `STARTUP_TIMEOUT` or `FX_SEAL_CONFIG_SHARED`:
 
-`PROJECT_DID_NOT_START` is the error of the first start of `iii compose --up` only. When a required
-worker fails there, the command stops Compose, its workers, and the engine it started, and exits
-with `1` and `PROJECT_DID_NOT_START`. The progress above that error names the worker and its own
-code. The start of a new binary in an engine update is the exception: the update decides, as
-[Rollback](#rollback) says.
+- Without a stream (an SDK, the ADE, or `iii call --no-follow`), `compose::up` and a
+  `compose::restart` of the project answer `status: failed` with that code in `error`, and
+  `iii call --no-follow` exits with `0`. A `compose::restart` of one required worker answers the
+  same, rolls nothing back, and leaves the worker `failed`.
+- From `iii call` with progress, the call exits with `1` and prints that code, as
+  [Progress from `iii call`](#progress-from-iii-call) says.
+
+See [Saying it in the file](../understanding-iii/compose#saying-it-in-the-file).
+
+`PROJECT_DID_NOT_START` is only the error of `iii compose --up`, for the project it starts with
+Compose. When a required worker fails there, the command stops Compose, its workers, and the engine
+it started, and exits with `1` and `PROJECT_DID_NOT_START`. The progress above that error names the
+worker and its own code. The start of a new binary in an engine update is the exception: the update
+decides, as [Rollback](#rollback) says.
 
 #### Retrying a worker that fails
 
@@ -496,8 +500,8 @@ running worker. To start every worker from the edited file, check the file, then
 project:
 
 ```bash
-# Check the edited file. The restart stops the project before it reads the file, so a file
-# that does not load leaves the project stopped.
+# Check the edited file. The restart refuses a file that is not YAML before it stops anything,
+# but a file that parses and does not load leaves the project stopped.
 iii call compose::validate
 
 # Stop the project, read the file again, and start the project from it.
@@ -506,8 +510,9 @@ iii call compose::restart
 
 - A new start of Compose, such as `iii compose --up`, also reads the file.
 - `compose::up`, also after `compose::down`, and a `compose::restart` of one worker start from the
-  file Compose holds. A worker restarted alone keeps the values of that file. Each start reads its
-  `env_file` again.
+  declarations Compose holds. They read the file on disk only to check it and to resolve its
+  packages, and they fail when it does not load. A worker restarted alone keeps the values Compose
+  holds. Each start reads its `env_file` again.
 - When `compose::add` or `compose::remove` changes the file, Compose then holds the file as it is
   on disk, with that change. The call starts, restarts, or stops the workers its change touches,
   then starts every declared worker that is not running, from that file. An edit of a running worker
@@ -1243,8 +1248,8 @@ At each start, after the build, `pre_run`, and the compare, Compose makes the se
   an effect writes or deletes in it. Compose merges the grants by path: a path that is read and
   written is one writable grant, and a grant inside a granted folder is not sent, as the folder
   covers it. So a read-only folder or file inside a writable folder is writable in the run, and the
-  adapter gets no grant inside another. A writable grant inside a read-only folder, one path
-  granted as a file and as a folder, and a path inside a file grant are refused with
+  adapter gets no grant inside another. A writable grant inside a read-only folder that Compose
+  sends, one path granted as a file and as a folder, and a path inside a file grant are refused with
   `FX_SEAL_NOT_COMPILED`. The adapter's `adapter::info` gives its limits in
   `seal_limits`: a writable folder needs `writable_folders`, and a cap on files or folders applies
   only when the adapter states one. A current adapter states no fixed cap. An adapter without
@@ -1419,7 +1424,7 @@ adapter, do not start the worker again, nor the workers that start after it. A c
 seal. When the stop before that restart is not confirmed, the new run does not start. An edit
 restarts a worker before the workers that start after it, and it does not start those again while a
 stop of the worker is unconfirmed, from this edit or from before. An edit of the file by hand
-reaches the worker only at a start after Compose read the file again: see
+reaches the worker only at a start after Compose holds the edited file: see
 [Applying an edit of the compose file](#applying-an-edit-of-the-compose-file).
 
 An unconfirmed stop fails the operation, whatever `required` says. The stop stays unconfirmed until
