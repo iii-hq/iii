@@ -1107,7 +1107,8 @@ pub(crate) async fn apply_adapter_change(
 
 /// What only the adapter container gets, over its own environment: the worker
 /// token, the host directories a guest may mount from (the compose file's, the
-/// package cache, and each `vm_dirs`), and `III_DISABLE_TRACE_PAYLOADS` so iii-sdk records
+/// package cache, and each `vm_dirs`), the one of them that holds the project, which sealed
+/// mounts must be inside, and `III_DISABLE_TRACE_PAYLOADS` so iii-sdk records
 /// no handler input (`auth`, the guest `env`, `channel.access_key`) as the
 /// `iii.invocation.input` span event.
 pub(crate) fn adapter_env(
@@ -1138,15 +1139,22 @@ pub(crate) fn adapter_env(
             joinable
         })
         .collect();
+    // iii fx: unset when the compose directory is no host root.
+    let project_root = (!compose_dir.as_os_str().is_empty() && roots.contains(&compose_dir))
+        .then(|| compose_dir.to_string_lossy().into_owned());
     let roots = std::env::join_paths(roots).unwrap_or_default();
-    BTreeMap::from([
+    let mut env = BTreeMap::from([
         ("III_SANDBOX_WORKER_TOKEN".to_string(), token.to_string()),
         (
             "III_SANDBOX_HOST_ROOTS".to_string(),
             roots.to_string_lossy().into_owned(),
         ),
         ("III_DISABLE_TRACE_PAYLOADS".to_string(), "1".to_string()),
-    ])
+    ]);
+    if let Some(root) = project_root {
+        env.insert("III_SANDBOX_PROJECT_ROOT".to_string(), root);
+    }
+    env
 }
 
 /// Lays [`adapter_env`] over `user_env` when `key` is this project's adapter
@@ -3058,6 +3066,7 @@ pub(crate) mod tests {
                 PathBuf::from("/home/u/.iii/compose/packages")
             ]
         );
+        assert_eq!(env["III_SANDBOX_PROJECT_ROOT"], "/srv/app");
     }
 
     // ':' separates PATH entries on Unix only.
@@ -3074,6 +3083,7 @@ pub(crate) mod tests {
             std::env::split_paths(&env["III_SANDBOX_HOST_ROOTS"]).collect::<Vec<_>>(),
             vec![PathBuf::from("/home/u/.iii/compose/packages")]
         );
+        assert!(!env.contains_key("III_SANDBOX_PROJECT_ROOT"));
         assert_eq!(env["III_SANDBOX_WORKER_TOKEN"], "t0k");
     }
 
@@ -3100,6 +3110,7 @@ pub(crate) mod tests {
         let other = layer("app");
         assert!(!other.contains_key("III_SANDBOX_WORKER_TOKEN"));
         assert!(!other.contains_key("III_SANDBOX_HOST_ROOTS"));
+        assert!(!other.contains_key("III_SANDBOX_PROJECT_ROOT"));
         assert_eq!(other["III_DISABLE_TRACE_PAYLOADS"], "0");
     }
 

@@ -1214,6 +1214,14 @@ At each start, after the build, `pre_run`, and the compare, Compose makes the se
   file through a hard link, or that has a second hard link, is refused. Compose does not look into
   a granted folder: a hard link in it to a protected file is not found.
 
+Compose gives the sandbox adapter container two variables that bound what a VM may mount.
+`III_SANDBOX_HOST_ROOTS` lists the host directories a VM may mount from: the compose file's
+directory, the package cache, and the directory of each `path://` VM worker.
+`III_SANDBOX_PROJECT_ROOT` is the host root that holds the project; sealed mounts must be inside it.
+An adapter that does not know it needs exactly one host root for sealed mounts. Compose leaves
+`III_SANDBOX_PROJECT_ROOT` unset when the compose file's directory is not a host root, because its
+path holds a path separator. Neither variable can be declared in the compose file.
+
 The worker gets its own variables (`environment` and `env_file`) without `III_*` names, and
 `III_COMPOSE_DIR`, `III_CONFIG_NAME`, `III_NAMESPACE`, and `III_TOKEN`. It connects to the engine
 only through the sealed listener, with `III_TOKEN`. It can read only its own configuration entry,
