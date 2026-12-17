@@ -101,7 +101,9 @@ SEAL_V2 = {"FXPROOF_LABEL": "v2"}
 C9_ENV = dict(SEAL_V2, FXPROOF_ALLOW_URL="http://localhost:18081/allow")
 C13_VARIANTS = {
     "a_outside_host_roots": ({"FXPROOF_RO_DIR": str(OUTSIDE)}, ["FX_SEAL_START_REFUSED"], ["S501"]),
-    "b_rw_holds_compose_state": ({"FXPROOF_RW_DIR": str(PROJECT)}, ["FX_SEAL_PROTECTED"], []),
+    # Compose refuses it in the compiler (a path at, under or above a protected project path:
+    # FX_SEAL_NOT_COMPILED) or after it (an alias by inode: FX_SEAL_PROTECTED).
+    "b_rw_holds_compose_state": ({"FXPROOF_RW_DIR": str(PROJECT)}, ["FX_SEAL_PROTECTED", "FX_SEAL_NOT_COMPILED"], []),
     "c_exfat_root": ({"FXPROOF_RO_DIR": str(EXFAT)}, ["FX_SEAL_START_REFUSED"], ["S305", "S501"]),
     "d_rw_holds_ro_grant": ({"FXPROOF_RW_DIR": str(DATA)}, ["FX_SEAL_START_REFUSED", "FX_SEAL_NOT_COMPILED"],
                             ["S305", "S501"]),
@@ -1312,6 +1314,9 @@ class Proof:
             before = self.listeners.counts()
             self.seal(dict(SEAL_V2, **env))
             status, found, f = self.refusal("fxproof", codes, scodes)
+            if (name == "b_rw_holds_compose_state" and "FX_SEAL_PROTECTED" not in found
+                    and "protected project path" not in (status.get("last_error") or "")):
+                f.append("refused, but not for a protected path")
             if self.listeners.counts() != before:
                 f.append("a listener saw a connection")
             out[name] = {"env": env, "codes": found, "last_error": status.get("last_error"), "failures": f}
