@@ -1541,7 +1541,8 @@ after a later failed write empties the table and syncs its folder.
 `engine::fx::breaches` lists the active breaches and the last clear of each worker. Both filters are
 optional. `unreadable_since_ms` is the time the engine found the table unreadable. `not_persisted`
 is `true` when a write of the table failed and the engine could not empty the table either, or could
-not read it back.
+not read it back, and when the engine does not write over an unreadable table that it could not keep
+aside.
 
 | Breach field     | Meaning                                                               |
 | ---------------- | --------------------------------------------------------------------- |
