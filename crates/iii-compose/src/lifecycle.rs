@@ -320,7 +320,7 @@ impl Child {
     pub fn boundary(&self) -> Option<iii_sandbox_contract::SealBoundary> {
         match self {
             Self::Process(_) => None,
-            Self::Sealed(run) => Some(run.boundary()),
+            Self::Sealed(run) => run.sealed_boundary(),
         }
     }
 
@@ -961,7 +961,7 @@ async fn restart_one_scoped(
     // iii fx: a sealed run whose stop the adapter did not confirm, now or before, may still run:
     // it stays failed, and the new one never starts.
     let unresolved = match stop {
-        Stop::Unconfirmed(failure) => Some(sealed_refusal(key, failure)),
+        Stop::Unconfirmed(failure) | Stop::Failed(failure) => Some(sealed_refusal(key, failure)),
         Stop::Absent if holds_unconfirmed_stop(records.get(key)) => {
             let boot = records
                 .get(key)
@@ -1815,16 +1815,29 @@ async fn start_one_until_shutdown(
     let child = if let Some(limits) = seal_limits {
         // iii fx: compiled now, as the build or `pre_run` can write `interface.json`.
         report::starting(key, "starting sealed");
-        match start_sealed(ctx, key, container, &user_env, &config, limits).await {
+        match start_sealed(
+            ctx,
+            key,
+            container,
+            &user_env,
+            &config,
+            limits,
+            shutdown.clone(),
+        )
+        .await
+        {
             Ok(run) => Child::Sealed(run),
             Err(error) => {
                 // A boot whose stop is not confirmed may still run: post_run waits for its exit.
-                if container.scripts.pre_run.is_some()
-                    && error.code() != crate::fx::seal::checks::STOP_UNCONFIRMED
-                {
+                let unconfirmed = matches!(
+                    &error,
+                    StartFailure::Failed(error)
+                        if error.code() == crate::fx::seal::checks::STOP_UNCONFIRMED
+                );
+                if container.scripts.pre_run.is_some() && !unconfirmed {
                     fire_post_run(ctx, &spawn_ctx, container).await;
                 }
-                return Err(error.into());
+                return Err(error);
             }
         }
     } else {
@@ -2047,9 +2060,13 @@ fn start_sealed<'a>(
     user_env: &'a BTreeMap<String, String>,
     config: &'a ResolvedConfig,
     limits: iii_sandbox_contract::SealLimits,
-) -> futures::future::BoxFuture<'a, Result<crate::fx::seal::run::SealedRun>> {
+    shutdown: Option<crate::shutdown::ShutdownSignal>,
+) -> futures::future::BoxFuture<
+    'a,
+    std::result::Result<crate::fx::seal::run::SealedRun, StartFailure>,
+> {
     Box::pin(start_sealed_inner(
-        ctx, key, container, user_env, config, limits,
+        ctx, key, container, user_env, config, limits, shutdown,
     ))
 }
 
@@ -2060,7 +2077,8 @@ async fn start_sealed_inner(
     user_env: &BTreeMap<String, String>,
     config: &ResolvedConfig,
     limits: iii_sandbox_contract::SealLimits,
-) -> Result<crate::fx::seal::run::SealedRun> {
+    shutdown: Option<crate::shutdown::ShutdownSignal>,
+) -> std::result::Result<crate::fx::seal::run::SealedRun, StartFailure> {
     use crate::fx::seal::checks::{NEEDS_MANAGED_ENGINE, NO_PACKAGE, Refusal, START_REFUSED};
     use crate::fx::seal::{guest_env, package::package_identity, run, start};
 
@@ -2157,11 +2175,17 @@ async fn start_sealed_inner(
         config_name: Some(config.name.clone()),
     };
     let transport = std::sync::Arc::new(sealed_transport(ctx, key));
-    run::SealedRun::start(transport, sealed, || {
-        package_identity(ctx.file, key, container)
-    })
+    run::SealedRun::start_until(
+        transport,
+        sealed,
+        || package_identity(ctx.file, key, container),
+        shutdown,
+    )
     .await
-    .map_err(refused)
+    .map_err(|error| match error {
+        run::StartError::Interrupted => StartFailure::Interrupted,
+        run::StartError::Refused(refusal) => StartFailure::Failed(refused(refusal)),
+    })
 }
 
 /// Stops a child whose start did not finish; a sealed run is revoked as failed.
@@ -2197,13 +2221,18 @@ enum Stop {
     Stopped,
     /// iii fx: the adapter did not confirm the stop of the sealed run; the record is failed.
     Unconfirmed(crate::fx::seal::checks::Refusal),
+    /// iii fx: the stop is confirmed, but the run failed, for example with its final evidence
+    /// undelivered; the record is failed.
+    Failed(crate::fx::seal::checks::Refusal),
 }
 
 impl Stop {
-    /// iii fx: the error an operation reports for container `key`: an unconfirmed stop only.
+    /// iii fx: the error an operation reports for container `key`: a sealed run that failed.
     fn into_error(self, key: &str) -> Option<ComposeError> {
         match self {
-            Self::Unconfirmed(failure) => Some(sealed_refusal(key, failure)),
+            Self::Unconfirmed(failure) | Self::Failed(failure) => {
+                Some(sealed_refusal(key, failure))
+            }
             Self::Absent | Self::Stopped => None,
         }
     }
@@ -2231,8 +2260,9 @@ async fn stop_one_for(
         return Stop::Absent;
     };
     child.stop_for(reason, ctx.file.stop_timeout).await;
-    // iii fx: a sealed run whose stop the adapter did not confirm stays failed.
+    // iii fx: a sealed run whose stop the adapter did not confirm, or that failed, stays failed.
     let unconfirmed = child.unconfirmed_stop();
+    let failed = child.seal_failure().filter(|_| unconfirmed.is_none());
 
     // post_run fires after the exit is confirmed, on every path out. iii fx: a sealed stop the
     // adapter did not confirm is no confirmed exit, so no hook runs. Any step
@@ -2270,19 +2300,25 @@ async fn stop_one_for(
 
     if let Some(record) = records.get_mut(key) {
         record.status = ChildStatus::Stopped;
-        match &unconfirmed {
+        match (&unconfirmed, &failed) {
             // iii fx: it keeps the boot of the run, which a later check asks about.
-            Some(failure) => {
+            (Some(failure), _) => {
                 record.status = ChildStatus::Failed;
                 record.last_error = Some(format!("{}: {}", failure.code, failure.reason));
             }
-            None => record.sealed_run = None,
+            (None, Some(failure)) => {
+                record.status = ChildStatus::Failed;
+                record.last_error = Some(format!("{}: {}", failure.code, failure.reason));
+                record.sealed_run = None;
+            }
+            (None, None) => record.sealed_run = None,
         }
     }
 
-    match unconfirmed {
-        Some(failure) => Stop::Unconfirmed(failure),
-        None => Stop::Stopped,
+    match (unconfirmed, failed) {
+        (Some(failure), _) => Stop::Unconfirmed(failure),
+        (None, Some(failure)) => Stop::Failed(failure),
+        (None, None) => Stop::Stopped,
     }
 }
 

@@ -531,7 +531,7 @@ impl Project {
             let mut restartable = true;
             if let Some(failure) = &seal_failure {
                 reason = format!("ended: {}: {}", failure.code, failure.reason);
-                restartable = failure.code != crate::fx::seal::checks::STOP_UNCONFIRMED;
+                restartable = !crate::fx::seal::checks::PERMANENT.contains(&failure.code);
             }
             daemon_line(
                 &self.project_namespace,
