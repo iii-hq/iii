@@ -1965,6 +1965,8 @@ impl ObserverRegistry {
                 body: project_owned(observer, &mut event, &activation_id),
             },
         };
+        // One read: a `Reattach` between two would pair one connection with another's session.
+        let observing = observer.observing();
         let ctx = InvocationCtx::activation(
             Caller {
                 worker_name: Some(ENGINE_CALLER_NAME.to_string()),
@@ -1978,7 +1980,7 @@ impl ObserverRegistry {
                 activation_id: Some(activation_id),
             },
         )
-        .with_observing(observer.observing_worker());
+        .with_observing(observing.worker());
         let ctx = match fx_path {
             Some(path) => ctx.with_fx_path(path, target_namespace),
             None => ctx,
@@ -1998,7 +2000,7 @@ impl ObserverRegistry {
             dispatch,
             traceparent,
             baggage,
-            observer.observing_session(),
+            observing.session,
             observer.metadata.clone().map(Arc::new),
             ctx,
             &mut delivery,
@@ -2587,6 +2589,8 @@ impl ObserverRegistry {
                 ],
             );
         }
+        // One read for the context, the session and the routing connection.
+        let observing = observer.observing();
         let ctx = InvocationCtx::observer_call(
             worker.id,
             deps.workers.clone(),
@@ -2597,7 +2601,7 @@ impl ObserverRegistry {
                 activation_id: Some(Uuid::new_v4().to_string()),
             },
         )
-        .with_observing(observer.observing_worker());
+        .with_observing(observing.worker());
         let ctx = match fx_path {
             Some(path) => ctx.with_fx_path(path, target_namespace),
             None => ctx,
@@ -2612,7 +2616,6 @@ impl ObserverRegistry {
         // checks the observing connection. The host chose the payload and
         // the observing worker chose the target, so the host's authority
         // never reaches the target (decisions 49, 57).
-        let observing = observer.observing();
         let mut delivery = ObserverDelivery::default();
         let invocation = invocations.handle_observer_call(
             invocation_id,

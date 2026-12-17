@@ -492,6 +492,17 @@ pub(crate) struct Observing {
     pub answered: bool,
 }
 
+impl Observing {
+    /// The observing worker: its connection, name and namespace.
+    pub(crate) fn worker(&self) -> super::context::ObservingWorker {
+        super::context::ObservingWorker {
+            connection: self.connection,
+            name: self.worker_name.clone(),
+            namespace: self.namespace.clone(),
+        }
+    }
+}
+
 /// Disposed observers remembered at most (see `Tombstone`).
 pub(crate) const MAX_TOMBSTONES: usize = 10_000;
 
@@ -1084,24 +1095,6 @@ impl Observer {
     /// [`Self::observing`].
     pub(crate) fn observing_connection(&self) -> Uuid {
         self.status.read().observing.connection
-    }
-
-    /// The observing worker: its connection, name and namespace.
-    pub(crate) fn observing_worker(&self) -> super::context::ObservingWorker {
-        let status = self.status.read();
-        super::context::ObservingWorker {
-            connection: status.observing.connection,
-            name: status.observing.worker_name.clone(),
-            namespace: status.observing.namespace.clone(),
-        }
-    }
-
-    /// The observing connection's session, read without copying the rest of
-    /// [`Self::observing`]: what each activation runs with.
-    pub(crate) fn observing_session(
-        &self,
-    ) -> Option<Arc<crate::workers::worker::rbac_session::Session>> {
-        self.status.read().observing.session.clone()
     }
 
     /// Its counters, to count with: made the first time.
