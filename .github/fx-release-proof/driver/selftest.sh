@@ -4,7 +4,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 project=$here/../project
 
-bash -n "$here/build.sh" "$here/collect-logs.sh" "$here/selftest.sh"
+# bash -n parses its first file only: one call per script.
+for script in build.sh collect-logs.sh selftest.sh; do
+  bash -n "$here/$script"
+done
 # Parse every Python file without writing __pycache__.
 python3 -I -c 'import ast, sys
 for path in sys.argv[1:]:

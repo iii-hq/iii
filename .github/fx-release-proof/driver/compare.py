@@ -10,8 +10,11 @@ that is not a claim (aarch64-jail) is compared too, but its problems are notes o
 """
 
 import argparse
+import importlib.util
 import json
+import re
 import sys
+from pathlib import Path
 
 SCHEMA = "fxproof-report/1"
 CLAIMED = ("x86_64-vm", "x86_64-jail")
@@ -25,25 +28,42 @@ SAME = [
 ]
 
 
+def required(lane):
+    """The cases the driver plans on `lane` (its CASES table, loaded by path: `python3 -I` puts no
+    script folder on sys.path)."""
+    spec = importlib.util.spec_from_file_location("fxproof", Path(__file__).with_name("fxproof.py"))
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    return [cid for cid, _, _, lanes, _ in driver.CASES if not lanes or lane in lanes]
+
+
 def load(paths):
-    lanes = {}
+    """The reports by lane, and the files that are no report: an unreadable file of a lane that is
+    not a claim must not hide the claimed lanes."""
+    lanes, unreadable = {}, {}
     for path in paths:
-        with open(path) as handle:
-            report = json.load(handle)
-        if report.get("schema") != SCHEMA:
-            raise SystemExit(f"{path}: not an fxproof report")
-        lanes[report["lane"]] = report
-    return lanes
+        match = re.search(r"report-([a-z0-9_-]+)\.json$", str(path))
+        try:
+            with open(path) as handle:
+                report = json.load(handle)
+            if report.get("schema") != SCHEMA:
+                raise ValueError("not an fxproof report")
+            lanes[report["lane"]] = report
+        except (OSError, ValueError) as error:
+            unreadable[match.group(1) if match else str(path)] = f"{type(error).__name__}: {error}"[:300]
+    return lanes, unreadable
 
 
-def compare(lanes):
+def compare(lanes, unreadable=None):
     out = {"claimed": list(CLAIMED), "lanes": {}, "same": {}, "problems": [], "notes": []}
 
     def flag(lane, text):
         (out["problems"] if lane in CLAIMED else out["notes"]).append(f"{lane}: {text}")
 
+    for lane, error in sorted((unreadable or {}).items()):
+        flag(lane, f"unreadable report: {error}")
     for lane in CLAIMED:
-        if lane not in lanes:
+        if lane not in lanes and lane not in (unreadable or {}):
             out["problems"].append(f"{lane}: no report")
     sealed = {}
     for name, report in sorted(lanes.items()):
@@ -68,6 +88,10 @@ def compare(lanes):
         planned = report.get("planned") or []
         if not planned:
             flag(name, "the report has no planned case list")
+        want = required(name)
+        if planned and planned != want:
+            flag(name, f"planned cases {planned}, the driver plans {want}")
+        planned = want
         missing = [cid for cid in planned if cid not in cases]
         if missing:
             flag(name, f"cases missing from the report {missing}")
@@ -77,6 +101,10 @@ def compare(lanes):
         gated = [cid for cid in planned if cases.get(cid) == "gated"]
         if gated:
             flag(name, f"planned cases gated by a missing input {gated}")
+        other = {cid: cases[cid] for cid in planned
+                 if cases.get(cid) not in (None, "pass", "fail", "skip", "known-gap", "gated")}
+        if other:
+            flag(name, f"cases with no pass {other}")
         if not report.get("finished_at"):
             flag(name, "the run did not finish")
         for line in (report.get("adapter_log") or {}).get("failures") or []:
@@ -145,7 +173,7 @@ def main(argv=None):
     parser.add_argument("--out", required=True)
     parser.add_argument("--summary")
     args = parser.parse_args(argv)
-    out = compare(load(args.reports))
+    out = compare(*load(args.reports))
     with open(args.out, "w") as handle:
         json.dump(out, handle, indent=2, sort_keys=True)
     text = markdown(out)

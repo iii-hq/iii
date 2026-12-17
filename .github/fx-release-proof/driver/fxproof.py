@@ -554,7 +554,10 @@ class Proof:
         self.report["summary"] = {s: sum(1 for c in cases if c["status"] == s)
                                   for s in ("pass", "fail", "gated", "known-gap", "skip")}
         if not self.args.dry_run:
-            Path(self.args.report).write_text(json.dumps(self.report, indent=2, sort_keys=True))
+            path = Path(self.args.report)
+            part = path.with_name(path.name + ".part")
+            part.write_text(json.dumps(self.report, indent=2, sort_keys=True))
+            os.replace(part, path)
 
     # ---- platform control (test-only; disposable runner)
 
@@ -790,7 +793,10 @@ class Proof:
         return seen, evidence, (line[2] if line else None)
 
     def breaches(self, worker="fxproof"):
-        return self.iii.call("engine::fx::breaches", {"namespace": NS, "worker": worker})["result"] or {}
+        res = self.iii.call("engine::fx::breaches", {"namespace": NS, "worker": worker})
+        if res["rc"] or not isinstance((res["result"] or {}).get("breaches"), list):
+            raise RuntimeError(f"engine::fx::breaches gave no listing: {res['text'][-300:]}")
+        return res["result"]
 
     def breach_file(self):
         path = Path(self.iii.status().get("state_dir") or STATE_DIR) / "fx-breaches.v1.json"
@@ -1419,9 +1425,14 @@ class Proof:
         time.sleep(3)
         after = self.listeners.counts()
         plain = self.breaches("fxplain")
-        grades = self.iii.grades(["fxplain::probe", "fxplain::whoami"])
+        ids = ["fxplain::probe", "fxplain::whoami"]
+        info = self.iii.call("engine::functions::info", {"function_ids": ids, "namespace": NS})
+        rows = {r.get("function_id"): r for r in (info["result"] or {}).get("functions", [])}
+        grades = {f: (rows.get(f) or {}).get("grade") for f in ids}
         who = self.iii.ok("fxplain::whoami", ns=NS)
         fails = []
+        if info["rc"] or any(f not in rows or "error" in rows[f] for f in ids):
+            fails.append(f"engine::functions::info did not list {ids}: {info['text'][-300:]}")
         if not who.get("kernel") or who.get("kernel") == platform.release():
             fails.append(f"fxplain runs on kernel {who.get('kernel')}, the host's is {platform.release()}: not a VM")
         if not res.get("ok") or after["deny"] != before["deny"] + 1:
@@ -1506,23 +1517,28 @@ class Proof:
         # Ready means the worker connected. state registers its functions only after its
         # configuration calls (state/src/main.rs), so wait for them.
         self.wait_functions(["state::set", "state::get"], 120, "state registered no functions in 120 s")
+        def stored():
+            return {str(p.relative_to(DATA / "state")): p.stat().st_mtime_ns
+                    for p in (DATA / "state").rglob("*") if p.is_file()}
+        before = stored()
         put = self.iii.call("state::set", {"scope": "fxproof", "key": "k", "value": 1}, ns=NS)
         got = self.iii.call("state::get", {"scope": "fxproof", "key": "k"}, ns=NS)
         grades = self.iii.grades(["state::set", "state::get"])
         # The file store flushes on its save_interval_ms cadence (default 5000 ms), not on a write.
+        # A file that is new or changed after the set, so a file from the start does not count.
         deadline = time.monotonic() + 30
         while True:
-            files = sorted(str(p.relative_to(DATA / "state")) for p in (DATA / "state").rglob("*") if p.is_file())
+            files = sorted(name for name, mtime in stored().items() if before.get(name) != mtime)
             if files or time.monotonic() > deadline:
                 break
             time.sleep(1)
         fails = []
         if put["rc"] or got["rc"]:
             fails.append(f"state calls failed: {put['code']} {got['code']}")
-        elif got["result"] != 1:
+        elif got["result"] != 1 or isinstance(got["result"], bool):
             fails.append(f"state::get returned {got['result']}, expected 1")
         if not files:
-            fails.append("state wrote no file in its RW folder")
+            fails.append(f"state wrote no file in its RW folder after the set (before: {sorted(before)})")
         # A sealed run counts a function `confirmed` in the package's interface.json as enforced.
         shipped = sorted((HOME / ".iii" / "compose" / "packages").glob(
             f"state-{self.args.state_version}-{self.lane['arch']}-*/interface.json"))
@@ -1537,7 +1553,7 @@ class Proof:
                 fails.append(f"grades {grades}, expected {want} from the package {package}")
         return {"expected": {"calls": "ok", "get": 1, "grades": "the package's, confirmed counts enforced"},
                 "observed": {"set": put["result"], "get": got["result"], "grades": grades,
-                             "package_grades": package, "files": files[:20]},
+                             "package_grades": package, "files": files[:20], "files_before": sorted(before)[:20]},
                 "failures": fails}
 
     def c16_config_references(self, row):
@@ -1601,6 +1617,10 @@ class Proof:
         if not (image / "image.id").exists():
             raise RuntimeError(f"the first build of fxslow published no image: {self.iii.container('fxslow')}")
         published = (image / "image.id").read_text()
+        erofs = image / "image.erofs"
+        if not erofs.is_file():
+            raise RuntimeError(f"the first build of fxslow left no image.erofs: {sorted(p.name for p in image.iterdir())}")
+        published_sha = sha256_file(erofs)
         manifest = PROJECT / "fxslow" / "iii.worker.yaml"
         text = manifest.read_text()
         line = re.search(r'^  install: ".*"$', text, re.M)
@@ -1652,6 +1672,7 @@ class Proof:
             time.sleep(3)
             state = snapshot()
         image_id = (image / "image.id").read_text() if (image / "image.id").exists() else None
+        image_sha = sha256_file(erofs) if erofs.is_file() else None
         after = {"seconds": round(time.monotonic() - began, 1), "leaves": leaves(), "processes": build_procs()[:6],
                  "image_files": sorted(p.name for p in image.iterdir()) if image.exists() else [],
                  "build_operation": {"accepted": accepted, "status": state.get("status"),
@@ -1668,8 +1689,9 @@ class Proof:
         if after["leaves"]:
             fails.append(f"cgroup leaves survive: {after['leaves']}")
         # The first build published an image; the stopped build must leave it as it was.
-        if image_id != published or any(".partial" in name for name in after["image_files"]):
-            fails.append(f"the image changed: {published!r} then {image_id!r}, files {after['image_files']}")
+        if image_id != published or image_sha != published_sha or any(".partial" in n for n in after["image_files"]):
+            fails.append(f"the image changed: {published!r} then {image_id!r}, image.erofs {published_sha} "
+                         f"then {image_sha}, files {after['image_files']}")
         if state.get("status") != "cancelled":
             fails.append(f"the compose::build operation is {state.get('status')}, expected cancelled")
         if (after["fxslow"] or {}).get("state") == "ready":

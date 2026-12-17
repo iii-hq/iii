@@ -13,7 +13,7 @@ FINGERPRINT = {"compose_fxproof_block": "a" * 64, "interface": "b" * 64, "main":
 
 
 def report(lane, boundary, **over):
-    ids = ("S0", "S1", "S2", "C2", "C3", "C4", "C5", "C7", "C10")
+    ids = compare.required(lane)
     cases = [{"id": cid, "status": "pass"} for cid in ids]
     base = {
         "schema": "fxproof-report/1", "lane": lane, "expected_boundary": boundary,
@@ -68,6 +68,40 @@ class CompareTest(unittest.TestCase):
         vm = set_case(report("x86_64-vm", "vm"), "C10", "gated")
         out = compare.compare(self.lanes(vm, report("x86_64-jail", "jail")))
         self.assertTrue(any("gated by a missing input ['C10']" in p for p in out["problems"]))
+
+    def test_a_case_with_another_status_fails(self):
+        jail = set_case(report("x86_64-jail", "jail"), "C15", "running")
+        out = compare.compare(self.lanes(report("x86_64-vm", "vm"), jail))
+        self.assertTrue(any("cases with no pass {'C15': 'running'}" in p for p in out["problems"]))
+
+    def test_a_plan_without_a_driver_case_fails(self):
+        jail = report("x86_64-jail", "jail")
+        jail["planned"] = [c for c in jail["planned"] if c != "C15"]
+        jail["cases"] = [c for c in jail["cases"] if c["id"] != "C15"]
+        out = compare.compare(self.lanes(report("x86_64-vm", "vm"), jail))
+        self.assertTrue(any("the driver plans" in p for p in out["problems"]))
+        self.assertTrue(any("cases missing from the report ['C15']" in p for p in out["problems"]))
+
+    def test_unreadable_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for rep in (report("x86_64-vm", "vm"), report("x86_64-jail", "jail")):
+                path = os.path.join(tmp, f"report-{rep['lane']}.json")
+                with open(path, "w") as handle:
+                    json.dump(rep, handle)
+                paths.append(path)
+            cut = os.path.join(tmp, "report-aarch64-jail.json")
+            with open(cut, "w") as handle:
+                handle.write('{"schema": "fxproof-rep')
+            lanes, unreadable = compare.load(paths + [cut])
+            out = compare.compare(lanes, unreadable)
+            self.assertEqual(out["problems"], [])
+            self.assertTrue(any(n.startswith("aarch64-jail: unreadable report") for n in out["notes"]))
+            with open(paths[1], "w") as handle:
+                handle.write("")
+            out = compare.compare(*compare.load(paths + [cut]))
+            self.assertTrue(any(p.startswith("x86_64-jail: unreadable report") for p in out["problems"]))
+            self.assertNotIn("x86_64-jail: no report", out["problems"])
 
     def test_truncated_report_fails(self):
         jail = report("x86_64-jail", "jail")
