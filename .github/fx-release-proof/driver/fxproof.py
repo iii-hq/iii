@@ -624,13 +624,21 @@ class Proof:
         self.ensure("seal", overrides, wait=["fxproof", "fxcaller"], controllers=controllers)
 
     def ready_lines(self, name):
-        return sum(1 for m in READY_RE.findall(self.logs_text()) if m[0] == name)
+        # The ready line is a daemon line: it is in the unit logs.
+        text = "\n".join(p.read_text(errors="replace") for p in sorted(LOGS.glob("fxproof-compose-*.log")))
+        return sum(1 for m in READY_RE.findall(text) if m[0] == name)
 
     def logs_text(self):
         """Compose output: the unit logs of this run and the project's log files."""
         parts = []
+        def mtime(path):
+            try:
+                return path.stat().st_mtime
+            except OSError:  # a log rotated away
+                return 0
+
         paths = list(LOGS.glob("fxproof-compose-*.log")) + list((PROJECT / ".iii").rglob("*.log*"))
-        for path in sorted(paths, key=lambda p: p.stat().st_mtime):
+        for path in sorted(paths, key=mtime):
             try:
                 parts.append(path.read_text(errors="replace"))
             except OSError:
@@ -910,10 +918,12 @@ class Proof:
         want = {"fxproof::allowed": "confirmed", "fxproof::whoami": "confirmed"}
         if out["fxproof"]["grades"] != want:
             fails.append(f"fxproof grades {out['fxproof']['grades']}")
-        interface = (PROJECT / "fxproof" / "interface.json").read_text()
-        missing = [f for f in FXPROOF_FUNCTIONS if f'"{f}"' not in interface]
-        if missing:
-            fails.append(f"interface.json has no {missing}")
+        rows = json.loads((PROJECT / "fxproof" / "interface.json").read_text()).get("functions") or []
+        in_file = {r.get("id"): r.get("grade") for r in rows}
+        file_want = dict(want, **{f: "declared" for f in set(FXPROOF_FUNCTIONS) - set(CONFIRMED)})
+        out["fxproof"]["interface_grades"] = in_file
+        if in_file != file_want:
+            fails.append(f"interface.json grades {in_file}, expected {file_want}")
         if out["fxmixed"]["grades"].get("fxmixed::run") != "confirmed":
             fails.append(f"fxmixed grades {out['fxmixed']['grades']}")
         if self.lane["kvm"]:
@@ -1365,6 +1375,7 @@ class Proof:
         # Without a stream, compose::build answers `accepted` at once; compose::operation reads
         # the end of the operation.
         operation = f"fxproof-cb2-{os.getpid()}"
+        builds_before = len(BUILD_RE.findall(self.logs_text()))
         accepted = self.iii.ok("compose::build", {"file": str(COMPOSE), "worker": "fxslow", "operation_id": operation},
                                ns=NS, timeout_ms=60000)
 
@@ -1375,7 +1386,8 @@ class Proof:
         running = []
         while time.monotonic() < deadline:
             running = build_procs()
-            if leaves() and any(r["argv"][:1] == ["sleep"] for r in running):
+            # The long step in the jail: `sleep` in a user namespace of its own.
+            if leaves() and any(r["argv"][:1] == ["sleep"] and not r["userns_init"] for r in running):
                 break
             state = snapshot()
             if state.get("status") not in (None, "running"):
@@ -1384,7 +1396,7 @@ class Proof:
         else:
             raise RuntimeError(f"the jail build of fxslow did not reach scripts.install: {running} {leaves()}")
         during = {"leaves": leaves(), "processes": running[:6],
-                  "build_lines": [m for m in BUILD_RE.findall(self.logs_text())][-2:]}
+                  "build_lines": BUILD_RE.findall(self.logs_text())[builds_before:]}
         began = time.monotonic()
         down = self.iii.call("compose::down", {"file": str(COMPOSE), "container": "fxslow"}, ns=NS, timeout_ms=300000)
         deadline = time.monotonic() + 60
@@ -1405,8 +1417,8 @@ class Proof:
         fails = []
         if down["rc"] != 0:
             fails.append(f"compose::down: {down['code']} {down['text'][-300:]}")
-        if not during["build_lines"] or during["build_lines"][-1][0] != "jail":
-            fails.append(f"build lines {during['build_lines']}, expected a jail build")
+        if not during["build_lines"] or any(kind != "jail" for kind, _ in during["build_lines"]):
+            fails.append(f"build lines of compose::build {during['build_lines']}, expected a jail build")
         if after["processes"]:
             fails.append(f"build processes survive: {after['processes']}")
         if after["leaves"]:
@@ -1414,15 +1426,15 @@ class Proof:
         # The first build published an image; the stopped build must leave it as it was.
         if image_id != published or any(".partial" in name for name in after["image_files"]):
             fails.append(f"the image changed: {published!r} then {image_id!r}, files {after['image_files']}")
-        if state.get("status") not in ("cancelled", "failed"):
-            fails.append(f"the compose::build operation is {state.get('status')}, expected cancelled or failed")
+        if state.get("status") != "cancelled":
+            fails.append(f"the compose::build operation is {state.get('status')}, expected cancelled")
         if (after["fxslow"] or {}).get("state") == "ready":
             fails.append("fxslow is ready")
         if after["adapter"] != "ready":
             fails.append(f"the adapter is {after['adapter']}")
         self.down()
         return {"expected": {"processes": "none", "cgroup_leaves": "none", "image": "the first build's, unchanged",
-                             "build_operation": "cancelled or failed", "adapter": "ready"},
+                             "build_operation": "cancelled", "adapter": "ready"},
                 "observed": {"during": during, "down": {"rc": down["rc"], "result": down["result"], "code": down["code"]},
                              "after": after},
                 "failures": fails}
