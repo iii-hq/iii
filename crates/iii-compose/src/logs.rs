@@ -204,48 +204,54 @@ fn muted_from(value: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// The [`MUTE_STDOUT_ENV`] value naming `containers`. `%`, `,` and spaces
-/// inside a name are escaped as `%25`, `%2C` and `%20`, so a name holding a
-/// comma or surrounding spaces survives the list's splitting and trimming;
-/// plain names are written as-is.
+/// The [`MUTE_STDOUT_ENV`] value naming `containers`. `%`, `,` and every
+/// whitespace character (as `str::trim` sees it, so non-breaking spaces too)
+/// inside a name are percent-encoded as their UTF-8 bytes (`%25`, `%2C`,
+/// `%20`, `%C2%A0`, ...), so a name holding a comma or surrounding whitespace
+/// survives the list's splitting and trimming; plain names are written as-is.
 pub fn encode_mute_list<S: AsRef<str>>(containers: &[S]) -> String {
     containers
         .iter()
         .map(|name| {
-            name.as_ref()
-                .replace('%', "%25")
-                .replace(',', "%2C")
-                .replace(' ', "%20")
+            let mut out = String::new();
+            for c in name.as_ref().chars() {
+                if c == '%' || c == ',' || c.is_whitespace() {
+                    let mut buf = [0u8; 4];
+                    for byte in c.encode_utf8(&mut buf).bytes() {
+                        out.push_str(&format!("%{byte:02X}"));
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
         })
         .collect::<Vec<_>>()
         .join(",")
 }
 
+/// Decodes `%HH` escapes; a `%` not followed by two hex digits is literal,
+/// and a decoded sequence that is not UTF-8 is kept as written.
 fn decode_mute_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut rest = name;
-    while let Some(index) = rest.find('%') {
-        out.push_str(&rest[..index]);
-        let escape = &rest[index..];
-        if let Some(after) = escape
-            .strip_prefix("%2C")
-            .or_else(|| escape.strip_prefix("%2c"))
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(Some(hi)), Some(Some(lo))) = (
+                bytes.get(i + 1).map(|b| hex(*b)),
+                bytes.get(i + 2).map(|b| hex(*b)),
+            )
         {
-            out.push(',');
-            rest = after;
-        } else if let Some(after) = escape.strip_prefix("%25") {
-            out.push('%');
-            rest = after;
-        } else if let Some(after) = escape.strip_prefix("%20") {
-            out.push(' ');
-            rest = after;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
         } else {
-            out.push('%');
-            rest = &escape[1..];
+            out.push(bytes[i]);
+            i += 1;
         }
     }
-    out.push_str(rest);
-    out
+    String::from_utf8(out).unwrap_or_else(|_| name.to_string())
 }
 
 /// Decides, per logical stdout line, whether it carries [`STDOUT_TAG`]. A line
@@ -1323,6 +1329,13 @@ mod stdout_tag_tests {
         assert_eq!(spaced, "%20ade%20,web");
         assert_eq!(muted_from(Some(&spaced)), vec![" ade ", "web"]);
         assert_eq!(muted_from(Some("ade, web")), vec!["ade", "web"]);
+        let nbsp = encode_mute_list(&["\u{00A0}ade\u{00A0}", "tab\tbed"]);
+        assert_eq!(nbsp, "%C2%A0ade%C2%A0,tab%09bed");
+        assert_eq!(
+            muted_from(Some(&nbsp)),
+            vec!["\u{00A0}ade\u{00A0}", "tab\tbed"]
+        );
+        assert_eq!(muted_from(Some("100%")), vec!["100%"]);
     }
 
     #[test]

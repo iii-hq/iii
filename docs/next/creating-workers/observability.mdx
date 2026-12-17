@@ -255,6 +255,15 @@ iii call engine::logs::list | grep -C 10 "processing link"
   the print function of the language.
 </Note>
 
+Under `iii compose --up`, a stdout line that starts with `[stdout]` is also shown on the terminal
+that runs Compose, as `[namespace/worker] message`. Use it for the few lines a person starting the
+project should see, such as a URL. See
+[Worker lines on the terminal](../using-iii/compose#worker-lines-on-the-terminal).
+
+```typescript
+console.log('[stdout] Dashboard: http://localhost:3000')
+```
+
 ## Traces
 
 A trace captures the spans of a call as it moves across workers, the headline view for debugging a

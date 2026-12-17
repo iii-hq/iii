@@ -431,6 +431,9 @@ async fn run_tour(dir: &Path) -> i32 {
             iii_compose::logs::MUTE_STDOUT_ENV,
             iii_compose::logs::encode_mute_list(&ade_containers(&dir.join("worker-compose.yaml"))),
         )
+        // The tour prints the console URL to this terminal once startup
+        // settles; the panel must not be redrawn over it afterwards.
+        .env(iii_compose::report::STATIC_AFTER_STARTUP_ENV, "1")
         .current_dir(dir)
         .status()
         .await
