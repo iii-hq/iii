@@ -450,7 +450,11 @@ impl Project {
             if shutdown.requested() {
                 return;
             }
-            if let Some(entry) = inner.state.containers.get_mut(&key) {
+            // iii fx: a sealed stop the `down` did not confirm keeps its error, which holds the
+            // worker until the adapter says that the run ended.
+            if let Some(entry) = inner.state.containers.get_mut(&key)
+                && !lifecycle::holds_unconfirmed_stop(Some(entry))
+            {
                 entry.status = ChildStatus::Failed;
                 entry.last_error =
                     Some("did not register again after the engine reconnect".to_string());
@@ -1335,8 +1339,25 @@ impl Project {
             &file,
             restarted.iter().flat_map(|result| &result.containers),
         );
+        // A hold from an earlier operation too. One of a key this edit restarts is not: that
+        // restart settles it first, as a dependency restarts before its dependents.
+        for (key, record) in &state.containers {
+            if lifecycle::holds_unconfirmed_stop(Some(record)) && !restart.contains(key) {
+                held.insert(key.clone());
+                held.extend(crate::dag::transitive_dependents(&file, key));
+            }
+        }
+        // Dependencies first: a dependent's restart waits until its dependency's stop is known.
+        let rank: BTreeMap<String, usize> = crate::dag::topo_order(&file)
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(rank, key)| (key, rank))
+            .collect();
+        let mut keys: Vec<&String> = restart.iter().filter(|key| !vms.contains(key)).collect();
+        keys.sort_by_key(|key| rank.get(*key).copied().unwrap_or(usize::MAX));
         let mut interrupted = false;
-        for key in restart.iter().filter(|key| !vms.contains(key)) {
+        for key in keys {
             let restart_operation_id = format!("{operation_id}-restart-{key}");
             let result = if held.contains(key) {
                 Some(
@@ -2978,6 +2999,116 @@ mod sealed_tests {
                 .is_some_and(|error| error.contains(unconfirmed)),
             "{record:?}"
         );
+    }
+
+    /// iii fx: a sealed worker that does not register again after a reconnect is stopped. When
+    /// the adapter does not confirm that stop, its record keeps `FX_SEAL_STOP_UNCONFIRMED`, so
+    /// the next start settles it first.
+    #[tokio::test]
+    async fn a_reconnect_that_cannot_stop_a_sealed_run_keeps_its_unconfirmed_stop() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        let fake = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        let (_dir, project) = sealed_project(", startup_timeout: 50ms", &fake).await;
+        project.reconcile_after_reconnect().await;
+        let inner = project.inner.lock().await;
+        assert!(!inner.children.contains_key("api"));
+        let record = &inner.state.containers["api"];
+        assert_eq!(record.status, ChildStatus::Failed);
+        assert!(
+            lifecycle::holds_unconfirmed_stop(Some(record)),
+            "{record:?}"
+        );
+    }
+
+    /// `web`, which starts after the sealed worker `api`, as a live sealed run of `fake`.
+    async fn add_running_web(project: &Project, fake: &Arc<crate::fx::seal::run::tests::Fake>) {
+        let child =
+            crate::lifecycle::Child::Sealed(crate::fx::seal::run::tests::started(fake).await);
+        let mut inner = project.inner.lock().await;
+        inner.state.containers.insert(
+            "web".into(),
+            crate::state::ChildRecord::from_child(&child, ChildStatus::Ready),
+        );
+        inner.children.insert("web".into(), child);
+    }
+
+    const WEB_AFTER_API: &str =
+        "  web: {worker: path://./web, start_after: [api], fx: {sealed: true}}\n";
+
+    /// Whether `web` was stopped and held, not restarted: a restart of it would fail here, on
+    /// an engine Compose does not manage.
+    fn web_held(restarted: &[OpResult]) -> bool {
+        let web: Vec<_> = restarted
+            .iter()
+            .flat_map(|result| &result.containers)
+            .filter(|result| result.container == "web")
+            .collect();
+        !web.is_empty()
+            && web
+                .iter()
+                .all(|result| result.state == ChildStatus::Stopped && result.error.is_none())
+    }
+
+    /// iii fx: an edit restarts a dependency before what starts after it, whatever the order of
+    /// its list: a sealed dependency whose stop is not confirmed holds its dependent.
+    #[tokio::test]
+    async fn an_edit_holds_a_dependent_listed_before_its_unconfirmed_sealed_dependency() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        let fake = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        let (_dir, project) = sealed_project_with("", WEB_AFTER_API, &fake).await;
+        let web = Fake::new();
+        add_running_web(&project, &web).await;
+        let file = project.held_file().await;
+        let (restarted, up, _) = project
+            .reconcile_file(file, &["web".to_string(), "api".to_string()], "edit".into())
+            .await;
+        let order: Vec<&str> = restarted
+            .iter()
+            .flat_map(|result| &result.containers)
+            .map(|result| result.container.as_str())
+            .collect();
+        assert_eq!(order, ["api", "web"], "{restarted:?}");
+        assert!(web_held(&restarted), "{restarted:?}");
+        assert!(
+            up.containers.iter().all(|result| result.container != "web"),
+            "{up:?}"
+        );
+        assert_eq!(web.count(iii_sandbox_contract::WORKER_STOP), 1);
+        assert!(!project.inner.lock().await.children.contains_key("web"));
+    }
+
+    /// iii fx: a sealed stop not confirmed by an earlier operation holds what starts after it in
+    /// an edit too.
+    #[tokio::test]
+    async fn an_edit_holds_a_dependent_of_an_earlier_unconfirmed_sealed_stop() {
+        use crate::fx::seal::run::tests::Fake;
+        let (_dir, project) = sealed_project_with("", WEB_AFTER_API, &Fake::new()).await;
+        {
+            let mut inner = project.inner.lock().await;
+            inner.children.remove("api");
+            let record = inner.state.containers.get_mut("api").unwrap();
+            record.status = ChildStatus::Failed;
+            record.last_error = Some(format!(
+                "{}: the adapter did not confirm the stop",
+                crate::fx::seal::checks::STOP_UNCONFIRMED
+            ));
+        }
+        let web = Fake::new();
+        add_running_web(&project, &web).await;
+        let file = project.held_file().await;
+        let (restarted, up, _) = project
+            .reconcile_file(file, &["web".to_string()], "edit".into())
+            .await;
+        assert!(web_held(&restarted), "{restarted:?}");
+        assert!(
+            up.containers.iter().all(|result| result.container != "web"),
+            "{up:?}"
+        );
+        assert!(!project.inner.lock().await.children.contains_key("web"));
     }
 }
 
