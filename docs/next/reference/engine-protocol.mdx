@@ -1522,16 +1522,16 @@ unreadable file kept aside. The operator then clears each worker with
 `iii call engine::fx::clear-breach --json '{"namespace":"<namespace>","worker":"<worker>"}'`. The
 payload is JSON, so a worker name such as `123` stays a string. The `change` of an `FX_DENIED`
 refusal that names a function of such a worker gives this command. The engine empties the table file
-in place. When the file exists, this needs no write access to the folder. When the file does not
-exist, the engine must create it empty, and that needs write access to the folder. The engine then
-syncs the folder, so the new file survives a crash.
+in place, then syncs the folder, so the emptied file survives a crash. When the file exists, this
+needs no write access to the folder. When the file does not exist, the engine must create it empty,
+and that needs write access to the folder.
 
 If the host can neither write nor truncate the table, a breach survives only until the engine
 restarts. This is also true when the engine cannot read the table back after a failed write (the
-engine never empties a table it cannot read), and when it creates the empty table but cannot sync
-the folder. The engine then logs the error code, and `engine::fx::breaches` returns
+engine never empties a table it cannot read), and when it cannot sync the folder of the emptied
+table. The engine then logs the error code, and `engine::fx::breaches` returns
 `not_persisted: true`. It returns `false` again after a later write of the whole table succeeds, or
-after a later failed write empties the table.
+after a later failed write empties the table and syncs its folder.
 
 | Function                   | Input                     | Output                                                       |
 | -------------------------- | ------------------------- | ------------------------------------------------------------ |
@@ -1571,7 +1571,8 @@ get `FORBIDDEN`, and the breach stays:
   of the request.
 
 When the engine cannot write the breach table, the call fails with `FX_BREACH_NOT_PERSISTED` and the
-breach stays.
+breach stays in memory. When the write failed after the cleared table was in place, and the engine
+could not then empty that table, the next start of the engine loads the cleared table.
 
 Every session that is not sealed and that may call `engine::fx::clear-breach` counts as the
 operator. A listener without RBAC is the trust domain of the operator: any connection there that is

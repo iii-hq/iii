@@ -80,7 +80,8 @@ pub struct FxClearBreachInput {
     pub namespace: String,
     /// The worker name (the Compose container key).
     pub worker: String,
-    /// Injected by the engine: the calling connection, recorded as `by`.
+    /// Injected by the engine and taken only so the strict decode accepts it: the caller
+    /// recorded as `by` is the connection of the call context.
     #[serde(rename = "_caller_worker_id", default, skip_serializing)]
     #[schemars(skip)]
     pub caller_worker_id: Option<String>,
@@ -878,11 +879,11 @@ impl EngineFunctionsWorker {
     }
 
     /// Who calls `engine::fx::clear-breach`. Through an observer it is the observing
-    /// worker, whose session the call runs under; else the calling connection, or the
-    /// connection the engine stamped. `None`: no caller is known.
+    /// worker, whose session the call runs under; else the calling connection. A stamp in the
+    /// payload is never the caller: outside a call context it is the sender's word. `None`: no
+    /// caller is known.
     fn breach_clearer(
         &self,
-        stamped: Option<&str>,
         session: Option<Arc<Session>>,
     ) -> Option<crate::fx::seal::breach::BreachClearer> {
         let ctx = crate::observer::InvocationCtx::current();
@@ -895,9 +896,7 @@ impl EngineFunctionsWorker {
                 session,
             });
         }
-        let connection = ctx
-            .and_then(|ctx| ctx.connection_id())
-            .or_else(|| stamped.and_then(|id| uuid::Uuid::parse_str(id).ok()))?;
+        let connection = ctx.and_then(|ctx| ctx.connection_id())?;
         Some(crate::fx::seal::breach::BreachClearer {
             connection,
             worker: None,
@@ -1450,7 +1449,7 @@ impl EngineFunctionsWorker {
         input: FxClearBreachInput,
         session: Option<Arc<Session>>,
     ) -> FunctionResult<iii_sandbox_contract::FxClearBreachResponse, ErrorBody> {
-        let caller = self.breach_clearer(input.caller_worker_id.as_deref(), session);
+        let caller = self.breach_clearer(session);
         match self
             .engine
             .fx_clear_breach(input.namespace, input.worker, caller)

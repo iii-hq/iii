@@ -582,6 +582,40 @@ async fn a_table_made_by_the_fallback_whose_folder_sync_fails_lists_not_persiste
         not_persisted_listed(&engine),
         "the new file may not survive a crash"
     );
+
+    // A later failed write finds the empty file, whose name is still not synced.
+    let error = engine
+        .fx_clear_breach("orders".into(), "orders".into(), operator())
+        .unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(
+        not_persisted_listed(&engine),
+        "a later failed write does not make the new file durable"
+    );
+}
+
+/// A table replaced before its write failed (its folder sync, say) is emptied in place, and
+/// that is durable only with its folder synced: a crash can bring the older table back.
+#[tokio::test]
+async fn a_table_emptied_after_a_late_write_failure_needs_its_folder_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, NO_BREACH).unwrap();
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    failing_after_writes(&engine, true);
+    engine
+        .fx_seal
+        .breaches
+        .fail_folder_syncs
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(
+        not_persisted_listed(&engine),
+        "the emptied table may not survive a crash"
+    );
 }
 
 /// Makes `dir` read-only for the test: no file in it can be written, renamed or made. `false`
@@ -856,6 +890,20 @@ async fn a_clear_without_a_caller_is_refused() {
             assert_eq!(error.code, crate::protocol::FORBIDDEN)
         }
         _ => panic!("a clear without a caller must fail"),
+    }
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+
+    // Outside a call context, a stamp in the payload is the sender's word, not a caller.
+    let operator = plain_connection(&engine, "ops", "operator");
+    let input = serde_json::from_value(json!({
+        "namespace": "orders", "worker": "orders", "_caller_worker_id": operator.to_string(),
+    }))
+    .unwrap();
+    match functions.fx_clear_breach(input, None).await {
+        crate::function::FunctionResult::Failure(error) => {
+            assert_eq!(error.code, crate::protocol::FORBIDDEN)
+        }
+        _ => panic!("a stamp outside a call context is no caller"),
     }
     assert!(engine.fx_seal.is_breached("orders", "orders"));
     assert!(

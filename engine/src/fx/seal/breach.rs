@@ -207,14 +207,11 @@ impl BreachBook {
             Err(reason) => reason,
         };
         // A file that does not read as a table fails closed already. It can be the unreadable
-        // table kept aside by a link, which emptying would empty too.
+        // table kept aside by a link, which emptying would empty too. Whether its name is
+        // durable is as `behind` already says.
         match self.on_disk(path) {
             OnDisk::Table => {}
-            OnDisk::NotATable => {
-                self.behind
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                return Err(reason);
-            }
+            OnDisk::NotATable => return Err(reason),
             OnDisk::Unread(error) => {
                 self.behind.store(true, std::sync::atomic::Ordering::SeqCst);
                 tracing::error!(
@@ -277,8 +274,8 @@ impl BreachBook {
     }
 
     /// Truncates the table at `path` in place: no folder write is needed, and a full disk
-    /// gets its space back. A missing table is made empty, then its folder is synced, so the
-    /// new name survives a crash.
+    /// gets its space back. A missing table is made empty. Either way its folder is synced:
+    /// the name may be new, or come from a rename whose folder sync failed.
     fn empty(&self, path: &Path) -> std::io::Result<()> {
         #[cfg(test)]
         if self.fail_empties.load(std::sync::atomic::Ordering::SeqCst) {
@@ -289,11 +286,10 @@ impl BreachBook {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         match options.open(path) {
-            Ok(file) => return file.sync_all(),
+            Ok(file) => file.sync_all()?,
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-            Err(_) => {}
+            Err(_) => options.create(true).open(path)?.sync_all()?,
         }
-        options.create(true).open(path)?.sync_all()?;
         self.sync_folder(path)
     }
 
@@ -307,6 +303,8 @@ impl BreachBook {
         }
         #[cfg(unix)]
         {
+            // The folder of the file itself: the table may be a link.
+            let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             let folder = path
                 .parent()
                 .filter(|folder| !folder.as_os_str().is_empty())
