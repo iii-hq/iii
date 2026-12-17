@@ -492,6 +492,50 @@ struct UpdateEdit {
     resolved_graphs: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// The dependencies each planned package brings from the registry, read
+/// before the plan is merged into the compose file and their origin is lost.
+fn registry_edges(plan: &crate::dependencies::Plan) -> BTreeMap<String, crate::dag::RegistryEdges> {
+    plan.containers
+        .iter()
+        .filter(|container| !container.start_after.is_empty())
+        .filter_map(|container| {
+            let crate::edit::Source::Package { reference, version } = &container.source else {
+                return None;
+            };
+            let version = plan
+                .selected_versions
+                .get(&container.key)
+                .or(version.as_ref());
+            let package = match version {
+                Some(version) => format!("{reference}@{version}"),
+                None => reference.clone(),
+            };
+            Some((
+                container.key.clone(),
+                crate::dag::RegistryEdges {
+                    package,
+                    start_after: container.start_after.clone(),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// A cycle an update creates names the compose file or the package each of
+/// its edges came from.
+fn explain_update_cycle(
+    error: ComposeError,
+    declared: &crate::ComposeFile,
+    path: &Path,
+    registry: &BTreeMap<String, crate::dag::RegistryEdges>,
+) -> ComposeError {
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    crate::dag::explain_cycle(error, declared, &file, registry)
+}
+
 /// Applies an update plan to the compose text without touching the disk.
 ///
 /// Each root's graph is read from the plan, which declares every dependency
@@ -1741,6 +1785,11 @@ impl Daemon {
     ) -> Result<MutationOutcome> {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
+        // Rows still running when this guard drops are settled as cancelled.
+        // It drops after the failure below, so a failed update reads as
+        // failed, once, instead of printing a cancelled tree and then a
+        // failed one.
+        let _overlay = UpdateOverlayGuard::new(path, &operation_id);
         let result = crate::report::in_project_scope(
             path,
             self.update_scoped(Some(path), workers, operation_id.clone(), None),
@@ -1763,6 +1812,7 @@ impl Daemon {
         operation_id: String,
     ) -> Result<Option<StagedUpdate>> {
         let mut staged = None;
+        let _overlay = UpdateOverlayGuard::new(file, &operation_id);
         Box::pin(crate::report::in_project_scope(
             file,
             self.update_scoped(Some(file), workers, operation_id, Some(&mut staged)),
@@ -1839,7 +1889,6 @@ impl Daemon {
             ));
         }
         crate::report::update_begin(path, &operation_id, &requested_names);
-        let _overlay = UpdateOverlayGuard::new(path, &operation_id);
         let (roots, all_explicit_exact_unchanged) = update_roots(&compose, &asked)?;
 
         if all_explicit_exact_unchanged && !roots.is_empty() {
@@ -1929,6 +1978,7 @@ impl Daemon {
             .iter()
             .map(|container| container.key.clone())
             .collect::<BTreeSet<_>>();
+        let registry_edges = registry_edges(&plan);
         let UpdateEdit {
             mut edited,
             yaml_changed,
@@ -1956,7 +2006,8 @@ impl Daemon {
             }
         }
 
-        let mut current = crate::ComposeFile::parse(&edited, path)?;
+        let mut current = crate::ComposeFile::parse(&edited, path)
+            .map_err(|error| explain_update_cycle(error, &compose, path, &registry_edges))?;
         let package_cache = crate::state::StateStore::package_cache()?;
         let mut force = selected_versions.keys().cloned().collect();
         let mut prepared = self
@@ -3791,6 +3842,7 @@ pub(crate) fn expand_graph(
     if order.len() != declarable.len() {
         return Err(ComposeError::DependencyCycle {
             path: "unresolved registry dependencies".to_string(),
+            edges: Vec::new(),
         });
     }
 
@@ -4822,6 +4874,62 @@ containers:
         assert!(!edit.yaml_changed);
         assert_eq!(edit.edited, text);
         assert!(!runtime_topology_changed(&compose, &edited));
+    }
+
+    #[tokio::test]
+    async fn update_cycle_names_the_origin_of_each_edge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker-compose.yaml");
+        let text = concat!(
+            "containers:\n",
+            "  ade:\n    worker: package://ade\n    version: latest\n",
+            "    start_after: [harness]\n",
+            "  harness:\n    worker: package://harness\n    version: latest\n",
+        );
+        let compose = crate::ComposeFile::parse(text, &path).unwrap();
+        let graphs = BTreeMap::new();
+        let asked = workers_to_update(
+            &compose,
+            &["harness".to_string()],
+            &BTreeSet::new(),
+            &graphs,
+        )
+        .unwrap();
+        let (roots, _) = update_roots(&compose, &asked).unwrap();
+        let plan = crate::dependencies::plan_with(
+            &compose,
+            &roots,
+            &crate::dependencies::Policy::Update {
+                generated: BTreeSet::new(),
+            },
+            |_, _, _, _| async move {
+                Ok(crate::registry::Graph {
+                    selections: BTreeMap::new(),
+                    root: None,
+                    nodes: vec![
+                        registry_node("harness", "1.11.6"),
+                        registry_node("ade", "1.16.0"),
+                    ],
+                    edges: vec![("harness".to_string(), "ade".to_string())],
+                })
+            },
+            |key, _, _, _| async move { Ok(registry_node(&key, "1.16.0")) },
+        )
+        .await
+        .unwrap();
+        let registry = registry_edges(&plan);
+        let edit = apply_update_plan(text, &compose, &graphs, &roots, plan).unwrap();
+
+        let error = crate::ComposeFile::parse(&edit.edited, &path)
+            .map_err(|error| explain_update_cycle(error, &compose, &path, &registry))
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "dependency cycle: ade -> harness -> ade (ade -> harness: start_after in \
+             worker-compose.yaml; harness -> ade: required by harness@1.11.6). To break it, \
+             remove harness from ade's start_after in worker-compose.yaml"
+        );
     }
 
     #[test]

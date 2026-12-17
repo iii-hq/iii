@@ -454,6 +454,7 @@ fn retarget(
         if dependency == key {
             return Err(ComposeError::DependencyCycle {
                 path: format!("{original_key} -> {key}"),
+                edges: Vec::new(),
             });
         }
     }
@@ -861,6 +862,7 @@ fn plan_resolved(
         }) else {
             return Err(ComposeError::DependencyCycle {
                 path: order.join(" -> "),
+                edges: Vec::new(),
             });
         };
         let key = order.remove(index);

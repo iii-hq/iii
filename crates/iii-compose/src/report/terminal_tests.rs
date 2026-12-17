@@ -2213,6 +2213,24 @@ fn shared_update_failure_prints_its_cause_once() {
 }
 
 #[test]
+fn update_settled_after_its_failure_prints_the_rows_once_as_failed() {
+    let owner = update_owner(FOREGROUND_PROJECT);
+    let mut console = update_console(&owner, &[("ade", resolving()), ("harness", resolving())]);
+    let mut output = console.render(None);
+
+    let cause = console
+        .fail_update_operation(&owner, "dependency cycle: ade -> harness -> ade")
+        .unwrap();
+    output.push_str(&console.line(&cause, None));
+    // The update's guard settles what is left once the failure is reported.
+    assert!(console.cancel_unfinished_update(&owner));
+    output.push_str(&console.render(None));
+
+    assert!(!output.contains("did not complete"), "{output}");
+    assert_eq!(output.matches("Update failed").count(), 3, "{output}");
+}
+
+#[test]
 fn shared_update_failure_leaves_a_short_status_on_each_row() {
     let owner = update_owner(FOREGROUND_PROJECT);
     let mut console = update_console(&owner, &[("state", resolving()), ("queue", resolving())]);

@@ -1199,16 +1199,9 @@ pub(crate) fn update_finish(project: &Path, operation: &str) {
         project: canonical_project(project),
         operation: operation.to_string(),
     };
-    if let Some(rows) = state.updates.get_mut(&owner) {
-        for row in rows.values_mut() {
-            if matches!(row.state, UpdateState::Active(_)) {
-                row.finished = Some(row.began.elapsed());
-                row.state =
-                    UpdateState::Cancelled("Update did not complete (failed or cancelled)".into());
-            }
-        }
+    if state.cancel_unfinished_update(&owner) {
+        redraw(&mut state);
     }
-    redraw(&mut state);
 }
 
 fn set(key: &str, to: RowState) -> bool {
@@ -1242,6 +1235,25 @@ fn set(key: &str, to: RowState) -> bool {
 }
 
 impl Console {
+    /// Settles the rows an update left running as cancelled. False when the
+    /// update has no rows: it never began, because there was nothing to do.
+    ///
+    /// Runs after a failure is reported, which has already settled every row,
+    /// so a failed update never shows a cancelled row first.
+    fn cancel_unfinished_update(&mut self, owner: &UpdateOwner) -> bool {
+        let Some(rows) = self.updates.get_mut(owner) else {
+            return false;
+        };
+        for row in rows.values_mut() {
+            if matches!(row.state, UpdateState::Active(_)) {
+                row.finished = Some(row.began.elapsed());
+                row.state =
+                    UpdateState::Cancelled("Update did not complete (failed or cancelled)".into());
+            }
+        }
+        true
+    }
+
     /// Settles the unfinished rows of an update that failed as a whole.
     ///
     /// A failure shared by several rows (a rejected plan, for example) is

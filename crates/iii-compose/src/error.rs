@@ -121,8 +121,13 @@ pub enum ComposeError {
     )]
     StopTakesNoContainer { container: String },
 
-    #[error("dependency cycle: {path}")]
-    DependencyCycle { path: String },
+    #[error("dependency cycle: {path}{}", crate::dag::describe_cycle_edges(edges))]
+    DependencyCycle {
+        path: String,
+        /// Where each edge came from, when it is known: a cycle created by
+        /// merging registry dependencies into the compose file.
+        edges: Vec<crate::dag::CycleEdge>,
+    },
 
     #[error(
         "container '{container}': unsupported worker source '{source_uri}'. v1 supports \
