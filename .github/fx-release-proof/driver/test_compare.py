@@ -63,6 +63,12 @@ class CompareTest(unittest.TestCase):
         out = compare.compare(self.lanes(vm, report("x86_64-jail", "jail")))
         self.assertTrue(any("cases with no result ['C5']" in p for p in out["problems"]))
 
+    def test_gated_planned_case_on_a_claimed_lane_fails(self):
+        # Only a missing input gates a planned case (C15 with no state_version).
+        vm = set_case(report("x86_64-vm", "vm"), "C10", "gated")
+        out = compare.compare(self.lanes(vm, report("x86_64-jail", "jail")))
+        self.assertTrue(any("gated by a missing input ['C10']" in p for p in out["problems"]))
+
     def test_truncated_report_fails(self):
         jail = report("x86_64-jail", "jail")
         jail["cases"] = [c for c in jail["cases"] if c["id"] not in ("C7", "C10")]

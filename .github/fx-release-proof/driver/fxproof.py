@@ -122,13 +122,14 @@ C13_VARIANTS = {
     # Compose refuses it in the compiler (a path at, under or above a protected project path:
     # FX_SEAL_NOT_COMPILED) or after it (an alias by inode: FX_SEAL_PROTECTED).
     "b_rw_holds_compose_state": ({"FXPROOF_RW_DIR": str(PROJECT)}, ["FX_SEAL_PROTECTED", "FX_SEAL_NOT_COMPILED"], []),
-    "c_exfat_root": ({"FXPROOF_RO_DIR": str(EXFAT)}, ["FX_SEAL_START_REFUSED"], ["S305", "S501"]),
+    "c_exfat_root": ({"FXPROOF_RO_DIR": str(EXFAT)}, ["FX_SEAL_START_REFUSED"], ["S305"]),
     # RO folder data holds the RW grant data/rw: NestedModeConflict in the seal compiler.
     "d_rw_under_ro_grant": ({"FXPROOF_RO_DIR": str(DATA)}, ["FX_SEAL_NOT_COMPILED"], []),
 }
 # The reason a compiler refusal must give (FX_SEAL_PROTECTED, the check after it, has its own text).
 C13_REASON = {
     "b_rw_holds_compose_state": "protected project path",
+    "c_exfat_root": "filesystem exfat is not supported",
     "d_rw_under_ro_grant": "a writable grant is inside a read-only folder grant",
 }
 # Accepted on purpose, so not a refusal case.
@@ -161,7 +162,7 @@ CASES = [
     ("C15", "real registry worker: state, sealed", "c15_state", None, ["C2"]),
     ("C16", "configuration references: only the operator's ${VAR} expands in a sealed run", "c16_config_references",
      None, ["C4"]),
-    ("CB2", "jail build cancelled by compose::down: no process, no cgroup leaf, no image", "cb2_build_cancel", JAIL_LANES, ["C2"]),
+    ("CB2", "jail build cancelled by compose::down: no process, no cgroup leaf, the image unchanged", "cb2_build_cancel", JAIL_LANES, ["C2"]),
 ]
 
 # --------------------------------------------------------------------------------------------
@@ -657,6 +658,8 @@ class Proof:
         while time.monotonic() < deadline and self.port_open(ENGINE_PORT):
             time.sleep(1)
         self.current = None
+        if self.port_open(ENGINE_PORT):
+            raise RuntimeError(f"the engine port {ENGINE_PORT} is still open 60 s after the stop")
 
     @staticmethod
     def port_open(port):
@@ -1092,7 +1095,8 @@ class Proof:
         # The jail runs the workload with no supplementary group; gid 0 is the namespace's own.
         if self.lane["seal"] == "jail" and set(who.get("groups") or []) - {0}:
             fails.append(f"the jailed workload holds groups {who.get('groups')}")
-        if self.lane["service"] == "gidmap" and not any((self.report["service"]["adapter_groups"] or [""])):
+        held = {g for line in self.report["service"]["adapter_groups"] or [] for g in str(line).split()}
+        if self.lane["service"] == "gidmap" and not held - {str(os.getgid())}:
             fails.append("the adapter holds no supplementary group: the drop is not tested")
         # How the boundary started Python: recorded only, never a failure.
         start = self.iii.call("fxproof::start_info", {}, ns=NS)
@@ -1227,9 +1231,9 @@ class Proof:
         seen = {k: ("ok" if v.get("ok") else errno.errorcode.get(v.get("errno"), str(v.get("errno"))))
                 for k, v in res.items() if not k.startswith("list:")}
         fails = [f"{k}: {seen.get(k)}, expected {w}" for k, w in want.items() if seen.get(k) != w]
-        listed = (res.get("list:fxproof_root") or {}).get("value") or []
-        if "outside" in listed:
-            fails.append("the guest lists /srv/fxproof/outside")
+        listed = (res.get("list:fxproof_root") or {}).get("value")
+        if listed != ["project"]:
+            fails.append(f"the guest lists {listed} in /srv/fxproof, expected only ['project']")
         for path in (RO / "new.txt", OUTSIDE / "new.txt", RW / "evil-link", RW / "evil-fifo"):
             if os.path.lexists(path):
                 fails.append(f"host object {path} was created")
@@ -1256,7 +1260,11 @@ class Proof:
         self.seal()
         before = self.listeners.counts()
         watcher, notices = self.observe_breach()
-        res = self.iii.ok("fxproof::denied_net", {"host": LISTEN_IP, "port": DENY_PORT}, ns=NS)
+        try:
+            res = self.iii.ok("fxproof::denied_net", {"host": LISTEN_IP, "port": DENY_PORT}, ns=NS)
+        except Exception:
+            watcher.kill()
+            raise
         try:
             out = watcher.stdout.read() if watcher.wait(timeout=120) is not None else ""
         except subprocess.TimeoutExpired:
@@ -1369,9 +1377,15 @@ class Proof:
 
     def c11_new_package(self, row):
         self.seal(SEAL_V2)
-        self.iii.ok("fxproof::denied_net", {"host": LISTEN_IP, "port": DENY_PORT}, ns=NS)
+        before = (self.breaches().get("breaches") or [], self.listeners.counts())
+        denied = self.iii.ok("fxproof::denied_net", {"host": LISTEN_IP, "port": DENY_PORT}, ns=NS)
         time.sleep(5)
         breached, fails = self.still_breached("second breach")
+        # A new breach: none was active, and the denied address saw nothing.
+        if before[0]:
+            fails.append(f"a breach was active before the second one: {before[0]}")
+        if denied.get("ok") or self.listeners.counts()["deny"] != before[1]["deny"]:
+            fails.append(f"the denied address was reached: {denied}")
         main = PROJECT / "fxproof" / "main.py"
         text = main.read_text()
         if "PROOF_REVISION = 1 " not in text:
@@ -1392,7 +1406,8 @@ class Proof:
         if any(grades.get(f) != "enforced" for f in CONFIRMED):
             fails.append(f"grades: {grades}")
         return {"expected": {"clear": "new-package", "grades": {f: "enforced" for f in CONFIRMED}},
-                "observed": {"breached": breached, "check_grades": {f["id"]: f["grade"] for f in check.get("functions", [])},
+                "observed": {"breached": breached, "denied": denied,
+                             "check_grades": {f["id"]: f["grade"] for f in check.get("functions", [])},
                              "revision": who.get("revision"), "listing": listing, "grades": grades},
                 "failures": fails}
 
@@ -1405,7 +1420,10 @@ class Proof:
         after = self.listeners.counts()
         plain = self.breaches("fxplain")
         grades = self.iii.grades(["fxplain::probe", "fxplain::whoami"])
+        who = self.iii.ok("fxplain::whoami", ns=NS)
         fails = []
+        if not who.get("kernel") or who.get("kernel") == platform.release():
+            fails.append(f"fxplain runs on kernel {who.get('kernel')}, the host's is {platform.release()}: not a VM")
         if not res.get("ok") or after["deny"] != before["deny"] + 1:
             fails.append(f"the unsealed worker did not reach the address: {res}")
         if plain.get("breaches"):
@@ -1413,14 +1431,18 @@ class Proof:
         if any(g == "enforced" for g in grades.values()):
             fails.append(f"an unsealed function counts enforced: {grades}")
         return {"expected": {"connects": True, "breach": False, "grade": "not enforced"},
-                "observed": {"probe": res, "listeners": [before, after], "breaches": plain, "grades": grades},
+                "observed": {"probe": res, "listeners": [before, after], "breaches": plain, "grades": grades,
+                             "kernel": who.get("kernel"), "host_kernel": platform.release()},
                 "failures": fails}
 
     def c13_refused_mounts(self, row):
         out, fails = {}, []
         for name, (env, codes, scodes) in C13_VARIANTS.items():
-            if name == "c_exfat_root" and not (self.report.get("fixtures", {}).get("exfat") or {}).get("made"):
-                out[name] = {"status": "skip", "reason": "no exFAT mount on this runner"}
+            exfat = self.report.get("fixtures", {}).get("exfat") or {}
+            if name == "c_exfat_root" and not (exfat.get("made") and exfat.get("fstype") == "exfat"):
+                out[name] = {"status": "skip", "reason": f"no exFAT mount on this runner: {exfat}"}
+                if self.lane["claim"]:
+                    fails.append(f"{name}: no exFAT mount on a claimed lane: {exfat}")
                 continue
             before = self.listeners.counts()
             self.seal(dict(SEAL_V2, **env))
@@ -1467,8 +1489,8 @@ class Proof:
         if value("ro").get("sha256") != host["ro"]["sha256"]:
             fails.append(f"mixed RO folder differs from the host: {res.get('ro')}")
         for key in ("write:a", "truncate:b", "append:b", "read:sibling", "create:ro"):
-            if (bad.get(key) or {}).get("ok"):
-                fails.append(f"{key} was allowed")
+            if (bad.get(key) or {}).get("ok") is not False:
+                fails.append(f"{key}: {bad.get(key)}, expected a refusal")
         if sha256_file(MIXED / "exact" / "sibling.txt") != self.report["fixtures"]["mixed_exact"]["sibling.txt"]:
             fails.append("sibling.txt changed on the host")
         if grades.get("fxmixed::run") != "enforced":
@@ -1490,17 +1512,32 @@ class Proof:
         # The file store flushes on its save_interval_ms cadence (default 5000 ms), not on a write.
         deadline = time.monotonic() + 30
         while True:
-            files = sorted(str(p.relative_to(DATA / "state")) for p in (DATA / "state").rglob("*"))
+            files = sorted(str(p.relative_to(DATA / "state")) for p in (DATA / "state").rglob("*") if p.is_file())
             if files or time.monotonic() > deadline:
                 break
             time.sleep(1)
         fails = []
         if put["rc"] or got["rc"]:
             fails.append(f"state calls failed: {put['code']} {got['code']}")
+        elif got["result"] != 1:
+            fails.append(f"state::get returned {got['result']}, expected 1")
         if not files:
-            fails.append("state wrote nothing in its RW folder")
-        return {"expected": {"calls": "ok", "grades": "enforced where the package says confirmed"},
-                "observed": {"set": put["result"], "get": got["result"], "grades": grades, "files": files[:20]},
+            fails.append("state wrote no file in its RW folder")
+        # A sealed run counts a function `confirmed` in the package's interface.json as enforced.
+        shipped = sorted((HOME / ".iii" / "compose" / "packages").glob(
+            f"state-{self.args.state_version}-{self.lane['arch']}-*/interface.json"))
+        package = {}
+        if len(shipped) != 1:
+            fails.append(f"expected one installed interface.json of state {self.args.state_version}: {shipped}")
+        else:
+            rows = json.loads(shipped[0].read_text()).get("functions") or []
+            package = {r.get("id"): r.get("grade") for r in rows if r.get("id") in grades}
+            want = {f: {"confirmed": "enforced"}.get(g, g) for f, g in package.items()}
+            if grades != want:
+                fails.append(f"grades {grades}, expected {want} from the package {package}")
+        return {"expected": {"calls": "ok", "get": 1, "grades": "the package's, confirmed counts enforced"},
+                "observed": {"set": put["result"], "get": got["result"], "grades": grades,
+                             "package_grades": package, "files": files[:20]},
                 "failures": fails}
 
     def c16_config_references(self, row):
@@ -1511,7 +1548,9 @@ class Proof:
         if state.get("state") != "ready":
             raise RuntimeError(f"fxrefs is {state.get('state')}: {state.get('last_error')}")
         self.wait_functions(["fxproof::config"], 120, "fxrefs registered no functions in 120 s")
-        values = {OPERATOR_VALUE, os.environ.get("HOME"), pwd.getpwuid(os.getuid()).pw_dir, "/root"} - {None, ""}
+        # The engine's HOME is the driver's HOME (Host.env); the others in case that changes.
+        values = {OPERATOR_VALUE, str(HOME), os.environ.get("HOME"), pwd.getpwuid(os.getuid()).pw_dir,
+                  "/root"} - {None, ""}
         leaks = lambda text: sorted(v for v in values if v in (text or ""))  # noqa: E731
         out, fails = {}, []
         # 1. The operator's reference expands in the sealed get.

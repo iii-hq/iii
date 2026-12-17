@@ -63,7 +63,8 @@ def compare(lanes):
         if failed:
             flag(name, f"failed {failed}")
         # A lane stopped by the job timeout still uploads its report: each planned case must be
-        # there with a result (pass or gated), and the run must have finished.
+        # there with a result, and the run must have finished. A gate by lane is not planned, so a
+        # planned case that is gated lacks an input (C15 with no state_version): not a proof.
         planned = report.get("planned") or []
         if not planned:
             flag(name, "the report has no planned case list")
@@ -73,6 +74,9 @@ def compare(lanes):
         unsettled = [cid for cid in planned if cases.get(cid) in ("skip", "known-gap")]
         if unsettled:
             flag(name, f"cases with no result {unsettled}")
+        gated = [cid for cid in planned if cases.get(cid) == "gated"]
+        if gated:
+            flag(name, f"planned cases gated by a missing input {gated}")
         if not report.get("finished_at"):
             flag(name, "the run did not finish")
         for line in (report.get("adapter_log") or {}).get("failures") or []:

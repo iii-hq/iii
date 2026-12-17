@@ -24,7 +24,7 @@ on:
         required: true
         default: feat/effects
       state_version:
-        description: fx-enabled `state` release for case C15 (empty = gated)
+        description: fx-enabled `state` release for case C15 (empty = C15 gated, and the comparison fails)
         required: false
         default: ""
   push:
@@ -40,10 +40,10 @@ concurrency:
 
 env:
   PROOF_DIR: .github/fx-release-proof
-  # The refs of a push run, and its `state` version for C15 (empty = gated).
+  # The refs of a push run, and its `state` version for C15 (empty: C15 gated, the comparison fails).
   PUSH_III_REF: feat/effects
   PUSH_WORKERS_REF: feat/effects
-  PUSH_STATE_VERSION: ""
+  PUSH_STATE_VERSION: "0.23.6-fx.2"
 
 jobs:
   # Offline checks of the driver before any build minute is spent.

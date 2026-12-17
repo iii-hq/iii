@@ -361,7 +361,7 @@ The workflow posts a sticky PR comment and publishes the `license-agreement` com
 
 **Triggers:** manual dispatch (`iii_ref`, `workers_ref`, `state_version`), push to a branch named `fx-release-proof/**`
 
-Builds iii and iii-hq/workers at the two refs and runs the release proof of sealed workers (iii fx) on GitHub-hosted runners. A push run has no inputs: it takes `PUSH_III_REF` and `PUSH_WORKERS_REF` from the workflow `env` of the pushed branch. `workflow_dispatch` is offered only once the file is on the default branch.
+Builds iii and iii-hq/workers at the two refs and runs the release proof of sealed workers (iii fx) on GitHub-hosted runners. A push run has no inputs: it takes `PUSH_III_REF`, `PUSH_WORKERS_REF` and `PUSH_STATE_VERSION` from the workflow `env` of the pushed branch. Without a `state` version, C15 is gated and the comparison fails: a release proof needs it. `workflow_dispatch` is offered only once the file is on the default branch.
 
 | Job | What it does |
 |-----|--------------|
