@@ -300,6 +300,73 @@ async fn a_sealed_guest_never_reads_the_engine_environment() {
     control.shutdown_async().await;
 }
 
+/// A sealed guest's read of its own entry expands only the references that the operator
+/// writes in `config_override` (the arm's `config_references`), whatever writes the entry
+/// after the start. A caller on the main listener still reads the value expanded.
+#[tokio::test]
+async fn a_sealed_guest_expands_only_the_operators_references() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let start = Start::new("orders", "orders");
+    start
+        .arm_with(
+            &control,
+            None,
+            Some(json!([{"path": ["token"], "value": "Bearer ${HOME}"}])),
+        )
+        .await
+        .unwrap();
+    let sdk = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
+    let set = |value: Value| {
+        let control = &control;
+        async move {
+            call(
+                control,
+                "configuration::set",
+                json!({"id": "orders-orders", "value": value, "flush": false}),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let get = || call(&sdk, "configuration::get", json!({"id": "orders-orders"}));
+
+    // Compose's injection: the operator's reference expands.
+    set(json!({"token": "Bearer ${HOME}"})).await;
+    assert_eq!(
+        get().await.unwrap()["value"],
+        json!({"token": format!("Bearer {home}")})
+    );
+
+    // A write after the start, by another container's start or any caller of the main
+    // listener: refused, by path and name only.
+    set(json!({"token": "Bearer ${HOME}", "extra": "${HOME}"})).await;
+    let read = get().await;
+    assert!(!format!("{read:?}").contains(&home), "{read:?}");
+    match &read {
+        Err(iii_sdk::Error::Remote { code, message, .. }) => {
+            assert_eq!(code, "FORBIDDEN");
+            assert!(message.contains("fx seal"), "{message}");
+            assert!(message.contains("extra references ${HOME}"), "{message}");
+        }
+        other => panic!("expected FORBIDDEN, got {other:?}"),
+    }
+    let unsealed = call(
+        &control,
+        "configuration::get",
+        json!({"id": "orders-orders"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unsealed["value"]["extra"], json!(home));
+
+    start.revoke(&control, "stop").await.unwrap();
+    sdk.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
 #[tokio::test]
 async fn a_breach_is_listed_survives_a_restart_and_the_operator_clears_it() {
     let engine = SealedEngine::start().await;
@@ -524,6 +591,7 @@ mod driver {
             package: ContentDigest::try_from(digest('1')).unwrap(),
             fx: Some(json!({"ceiling": "confirmed"})),
             config_name: Some("shop-api".into()),
+            config_references: Vec::new(),
         }
     }
 

@@ -46,6 +46,8 @@ pub(crate) struct TestSeal {
     pub run: SealRun,
     pub fx: Option<Value>,
     pub config_name: Option<String>,
+    /// The operator's `config_override` references of `arm`.
+    pub config_references: Vec<iii_sandbox_contract::ConfigReference>,
     /// The `after` of the next page.
     pub cursor: u64,
     /// The digest character of the package before the start.
@@ -87,6 +89,7 @@ pub(crate) fn arm_unwatched(engine: &Engine, namespace: &str, worker: &str) -> T
             seal_id: seal.seal_id.clone(),
             fx: None,
             config_name: seal.config_name.clone(),
+            config_references: seal.config_references.clone(),
         }),
         token_hash: TokenHash::of(&seal.token),
         generation: ContentDigest::try_from(digest('3')).unwrap(),
@@ -115,6 +118,7 @@ pub(crate) fn new_seal(namespace: &str, worker: &str, fx: Option<Value>) -> Test
         },
         fx,
         config_name: Some(format!("{namespace}-{worker}")),
+        config_references: Vec::new(),
         cursor: 0,
         package: '1',
     }
@@ -152,6 +156,9 @@ pub(crate) fn rearm(engine: &Engine, seal: &TestSeal) -> Result<SealControlRespo
     }
     if let Some(name) = &seal.config_name {
         request["config_name"] = json!(name);
+    }
+    if !seal.config_references.is_empty() {
+        request["config_references"] = json!(seal.config_references);
     }
     engine.fx_seal_arm(request)
 }

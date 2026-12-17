@@ -221,6 +221,16 @@ impl Start {
         control: &IIIClient,
         fx: Option<Value>,
     ) -> Result<Value, iii_sdk::Error> {
+        self.arm_with(control, fx, None).await
+    }
+
+    /// [`Self::arm`] with the operator's `config_references`.
+    pub async fn arm_with(
+        &self,
+        control: &IIIClient,
+        fx: Option<Value>,
+        config_references: Option<Value>,
+    ) -> Result<Value, iii_sdk::Error> {
         let mut request = json!({
             "control_token": Self::secret(),
             "namespace": self.namespace,
@@ -233,6 +243,9 @@ impl Start {
         });
         if let Some(fx) = fx {
             request["fx"] = fx;
+        }
+        if let Some(references) = config_references {
+            request["config_references"] = references;
         }
         call(control, "engine::fx::seal::arm", request).await
     }

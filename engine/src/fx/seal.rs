@@ -118,6 +118,9 @@ pub struct SealBond {
     pub fx: Option<WorkerFx>,
     /// The one configuration entry the connection may reach (`III_CONFIG_NAME`).
     pub config_name: Option<String>,
+    /// The references of the operator's `config_override`: the only ones a read of the entry
+    /// by the connection expands. Empty: none expands.
+    pub config_references: Vec<iii_sandbox_contract::ConfigReference>,
 }
 
 impl SealBond {
@@ -749,6 +752,42 @@ impl Engine {
         }
     }
 
+    /// The refusal of a `configuration::get` (not `raw`) whose caller, the engine-injected
+    /// `_caller_worker_id`, is a sealed connection, when `value` holds a `${VAR}` reference
+    /// that its operator does not write in `config_override` (the bond's
+    /// `config_references`): the read would fill it from the engine's environment. Shows the
+    /// path and the variable names, never a value. `None` for any other caller.
+    pub(crate) fn sealed_reference_refusal(
+        &self,
+        caller_worker_id: Option<&str>,
+        value: &Value,
+    ) -> Option<ErrorBody> {
+        let caller = caller_worker_id.and_then(|id| Uuid::parse_str(id).ok())?;
+        let bond = self.worker_registry.get_worker(&caller)?.fx_seal?;
+        let unlisted =
+            iii_sandbox_contract::first_unlisted_reference(value, &bond.config_references)?;
+        self.log_sealed_refusal(
+            &bond,
+            caller,
+            Some(DEFAULT_NAMESPACE),
+            "configuration::get",
+            "configuration reference",
+        );
+        let path = if unlisted.path.is_empty() {
+            "the whole value".to_owned()
+        } else {
+            iii_sandbox_contract::shown_config_path(&unlisted.path)
+        };
+        Some(ErrorBody::new(
+            "FORBIDDEN",
+            format!(
+                "the fx seal of this sealed run expands only the references of config_override, \
+                 and {path} references {}",
+                iii_sandbox_contract::shown_config_names(&unlisted.names)
+            ),
+        ))
+    }
+
     /// The connection that registered `function_id` in `namespace`: the owner the fx
     /// queries take.
     pub fn function_owner(&self, namespace: &str, function_id: &str) -> Option<Uuid> {
@@ -919,6 +958,22 @@ impl Engine {
             fx.scope(Some(&request.worker), &request.worker)
                 .map_err(invalid_fx)?;
         }
+        let config_references = request.config_references.unwrap_or_default();
+        if config_references.len() > iii_sandbox_contract::MAX_CONFIG_REFERENCES
+            || config_references
+                .iter()
+                .any(|reference| reference.path.len() > iii_sandbox_contract::MAX_CONFIG_PATH)
+        {
+            return Err(ErrorBody::new(
+                FX_SEAL_INVALID,
+                format!(
+                    "config_references holds at most {} references, each at a path of at most {} \
+                     steps",
+                    iii_sandbox_contract::MAX_CONFIG_REFERENCES,
+                    iii_sandbox_contract::MAX_CONFIG_PATH
+                ),
+            ));
+        }
         let arming = Arming {
             bond: Arc::new(SealBond {
                 namespace: request.namespace,
@@ -926,6 +981,7 @@ impl Engine {
                 seal_id: request.seal_id,
                 fx,
                 config_name: request.config_name,
+                config_references,
             }),
             token_hash: request.token_hash,
             generation: request.generation,
