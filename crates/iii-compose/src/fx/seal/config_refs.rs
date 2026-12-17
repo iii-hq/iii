@@ -116,10 +116,10 @@ fn it(unlisted: &UnlistedReference) -> &'static str {
 
 fn remedy(unlisted: &UnlistedReference) -> String {
     let it = it(unlisted);
-    let lone = unlisted.names.len() == 1
-        && unlisted.value.trim().starts_with("${")
-        && unlisted.value.trim().ends_with('}')
-        && unlisted.value.matches("${").count() == 1;
+    // Only a bare `${NAME}` may be written back from its name: a fallback or any other text
+    // would change what the engine fills, and the check needs the same string.
+    let lone =
+        matches!(unlisted.names.as_slice(), [name] if unlisted.value == format!("${{{name}}}"));
     match unlisted.path.as_slice() {
         [] => format!("to pass {it}, write the same value as config_override"),
         [ConfigPathStep::Key(_)] if lone => format!(
@@ -277,6 +277,23 @@ mod tests {
             "the package default url references ${T}; to pass it, write the same string at url \
              in config_override"
         );
+    }
+
+    #[test]
+    fn a_reference_with_a_fallback_or_spaces_is_written_as_the_same_string() {
+        for value in ["'${T:local}'", "' ${T}'"] {
+            let reason = refused(
+                &format!("url: {value}"),
+                Some(&format!("url: {value}")),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                reason,
+                "the package default url references ${T}; to pass it, write the same string at \
+                 url in config_override"
+            );
+        }
     }
 
     #[test]

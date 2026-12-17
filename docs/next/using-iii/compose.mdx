@@ -1277,8 +1277,10 @@ escapes it.
   ```
 
   For a stored reference, the reason also says how to drop it: set the entry without it with
-  `configuration::set`. An engine restart drops only a value that is not saved, such as the value
-  that an earlier start injected.
+  `configuration::set`. A saved set needs the schema that the worker registers after each engine
+  start, and is refused with `SCHEMA_UNAVAILABLE` before that. A set with `flush: false` needs no
+  schema, and holds until the engine stops or the saved entry changes. An engine restart drops only
+  a value that is not saved, such as the value that an earlier start injected.
 
 - During the run, the engine refuses the worker's `configuration::get` of the entry with `FORBIDDEN`
   when the value holds another reference, for example one that a `configuration::set` wrote after
@@ -1307,10 +1309,10 @@ Compose starts it again on a different port, at most two more times. Then the st
 
 These refusals, and the requirements above, are not retried: `restart` does not apply.
 
-A refused start follows `required`, as any failed start does. When the worker is not required,
-`compose::up` and `compose::restart` answer `status: ok`, the call exits with `0`, and
-`not_required_failures` names the worker. The code stays in the worker's `last_error`. Set
-`required: true` to make a refusal fail the call.
+A refusal in this table follows `required`. When the worker is not required, `compose::up` and
+`compose::restart` answer `status: ok`, the call exits with `0`, and `not_required_failures` names
+the worker. The code stays in the worker's `last_error`. Set `required: true` to make a refusal fail
+the call. An unconfirmed stop (below) fails the call whatever `required` says.
 
 `restart` applies to the failures that follow, and each attempt is a new sealed start:
 
