@@ -703,10 +703,11 @@ fn is_required(file: &ComposeFile, key: &str) -> bool {
         .is_none_or(|container| container.required)
 }
 
-/// [`is_required`] for a failure with `error`. iii fx: an unconfirmed sealed stop fails the
-/// operation for any container, as the run may still hold its grants.
+/// [`is_required`] for a failure with `error`. iii fx: an unconfirmed sealed stop, or a sealed
+/// start the adapter did not answer, fails the operation for any container, as the run may
+/// still hold its grants.
 fn fails_operation(file: &ComposeFile, key: &str, error: &ComposeError) -> bool {
-    is_required(file, key) || error.code() == crate::fx::seal::checks::STOP_UNCONFIRMED
+    is_required(file, key) || leaves_a_boot(&error.to_string())
 }
 
 /// Drops a leading `container '<name>': ` from a message that is already being
@@ -755,13 +756,14 @@ pub(crate) fn record_of(ctx: &LifecycleCtx<'_>, child: &Child, status: ChildStat
 
 /// The record of a supervisor attempt that failed: the supervisor retries, or marks the
 /// container Failed only after its dependents are down. iii fx: a sealed stop the attempt did
-/// not confirm is a hold at once, so a shutdown that skips that cascade keeps it.
+/// not confirm, or a boot of it that may still run, is a hold at once, so a shutdown that skips
+/// that cascade keeps it.
 fn record_supervised_failure(
     records: &mut BTreeMap<String, ChildRecord>,
     key: &str,
     error: &ComposeError,
 ) {
-    if error.code() == crate::fx::seal::checks::STOP_UNCONFIRMED {
+    if leaves_a_boot(&error.to_string()) {
         record_unconfirmed(records, key, error);
     } else if let Some(record) = records.get_mut(key) {
         record.last_error = Some(error.to_string());
@@ -2203,6 +2205,32 @@ impl From<ComposeError> for SealedStartFailure {
     }
 }
 
+/// iii fx: `error` of a sealed start that the adapter did not answer: the boot may still run.
+/// The code stays, so the start is retried when its code allows; a record that keeps the error
+/// holds the boot as it holds an unconfirmed stop, until a later operation settles it.
+fn boot_may_still_run(error: ComposeError) -> ComposeError {
+    match error {
+        ComposeError::SealRefused {
+            container,
+            code,
+            reason,
+        } if !leaves_a_boot(&reason) => ComposeError::SealRefused {
+            container,
+            code,
+            reason: format!(
+                "{reason}; {}: the boot may still run",
+                crate::fx::seal::checks::STOP_UNCONFIRMED
+            ),
+        },
+        error => error,
+    }
+}
+
+/// iii fx: whether `text`, an error or its record, names a sealed boot that may still run.
+fn leaves_a_boot(text: &str) -> bool {
+    text.contains(crate::fx::seal::checks::STOP_UNCONFIRMED)
+}
+
 /// iii fx: `post_run` after a failed sealed start, when its `pre_run` ran and no boot of it may
 /// still run: an unknown boot, or one whose stop is not confirmed, runs none. The start is
 /// retried only when its code allows, and the retry's preflight waits for the earlier run.
@@ -2222,7 +2250,12 @@ async fn after_failed_sealed_start(
     if container.scripts.pre_run.is_some() && !unconfirmed && !boot_unknown {
         fire_post_run(ctx, spawn_ctx, container).await;
     }
-    *failure
+    match *failure {
+        StartFailure::Failed(error) if boot_unknown => {
+            StartFailure::Failed(boot_may_still_run(error))
+        }
+        failure => failure,
+    }
 }
 
 /// iii fx: the sealed run of container `key` (R7 task 6), after its build, `pre_run` and the
@@ -3740,6 +3773,32 @@ containers:
         record_supervised_failure(&mut records, "api", &failed(START_REFUSED));
         assert_eq!(records["api"].status, ChildStatus::Restarting);
         assert!(records["api"].last_error.is_some());
+
+        // A start the adapter did not answer keeps its code and holds its boot.
+        let mut records = BTreeMap::from([("api".to_string(), record(ChildStatus::Restarting))]);
+        record_supervised_failure(
+            &mut records,
+            "api",
+            &boot_may_still_run(failed(START_REFUSED)),
+        );
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+    }
+
+    /// iii fx: a boot that may still run fails the operation for any container, as an
+    /// unconfirmed stop does; its error keeps the start's code.
+    #[test]
+    fn a_boot_that_may_still_run_fails_the_operation_for_any_container() {
+        use crate::fx::seal::checks::{Refusal, START_REFUSED};
+        let file = ComposeFile::parse(
+            "containers:\n  api: {worker: path://./api, required: false, fx: {sealed: true}}\n",
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        let refused = sealed_refusal("api", Refusal::new(START_REFUSED, "no answer"));
+        assert!(!fails_operation(&file, "api", &refused));
+        let held = boot_may_still_run(refused);
+        assert_eq!(held.code(), START_REFUSED);
+        assert!(fails_operation(&file, "api", &held), "{held}");
     }
 
     /// iii fx: a sealed start that gets no answer from the adapter may have booted. It runs no
@@ -3818,6 +3877,10 @@ containers:
         };
         assert_eq!(error.code(), START_REFUSED, "{error}");
         assert!(retries_start_failure(RestartPolicy::OnFailure, &error));
+        // When no retry follows, its record holds the boot.
+        let mut records = BTreeMap::new();
+        record_start_failure(&ctx, &mut records, "api", &error);
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
         // The retry waits, retried again, and says why.
         let waiting = sealed_preflight(&ctx, "api").await.unwrap_err();
         assert_eq!(waiting.code(), START_REFUSED, "{waiting}");
@@ -3832,8 +3895,15 @@ containers:
         ended.store(true, Ordering::SeqCst);
         sealed_preflight(&ctx, "api").await.unwrap();
 
-        // A refusal that says no boot started runs `post_run`, once.
-        after_failed_sealed_start(&ctx, &spawn_ctx, container, failure(false)).await;
+        // A refusal that says no boot started runs `post_run`, once, and holds nothing.
+        let StartFailure::Failed(error) =
+            after_failed_sealed_start(&ctx, &spawn_ctx, container, failure(false)).await
+        else {
+            panic!("not a failure");
+        };
+        let mut records = BTreeMap::new();
+        record_start_failure(&ctx, &mut records, "api", &error);
+        assert!(!holds_unconfirmed_stop(records.get("api")), "{records:?}");
         parts.post_runs.shutdown().await;
         let runs = std::fs::read_to_string(working_dir.join("post_run"))
             .map_or(0, |text| text.lines().count());

@@ -795,7 +795,18 @@ impl Project {
 
         // After the cascade, so `down` marking everything Stopped does not
         // erase why this one went.
-        self.mark(key, ChildStatus::Failed, Some(reason)).await;
+        let mut inner = self.inner.lock().await;
+        if let Some(entry) = inner.state.containers.get_mut(key) {
+            // iii fx: the error of a sealed stop that the cascade's `down` left (a stop the
+            // adapter did not confirm, or a run whose final evidence was not delivered) stays.
+            if !lifecycle::holds_permanent_error(Some(entry)) {
+                entry.last_error = Some(reason);
+            }
+            entry.status = ChildStatus::Failed;
+        }
+        let snapshot = inner.state.clone();
+        drop(inner);
+        let _ = self.store.save(&snapshot);
     }
 
     /// Records a successful exit that its policy does not restart as stopped.
@@ -3215,6 +3226,32 @@ mod sealed_tests {
         );
         assert_eq!(web.count(iii_sandbox_contract::WORKER_STOP), 1);
         assert!(!project.inner.lock().await.children.contains_key("web"));
+    }
+
+    /// iii fx: a supervisor that gives up after a sealed start the adapter did not answer keeps
+    /// the hold of that boot: the cascade's `down` cannot confirm its end, and the reason it
+    /// gives up does not take the hold's place.
+    #[tokio::test]
+    async fn a_supervisor_that_gives_up_keeps_the_hold_of_its_last_sealed_attempt() {
+        use crate::fx::seal::run::tests::Fake;
+        let (_dir, project) = sealed_project_with("", "", &Fake::new()).await;
+        {
+            let mut inner = project.inner.lock().await;
+            inner.children.remove("api");
+            let record = inner.state.containers.get_mut("api").unwrap();
+            record.status = ChildStatus::Failed;
+            record.last_error = Some(format!(
+                "{}: no answer; {}: the boot may still run",
+                crate::fx::seal::checks::START_REFUSED,
+                crate::fx::seal::checks::STOP_UNCONFIRMED
+            ));
+        }
+        project
+            .cascade_failure("api", Project::exhausted_reason(1))
+            .await;
+        let inner = project.inner.lock().await;
+        let record = inner.state.containers.get("api");
+        assert!(lifecycle::holds_unconfirmed_stop(record), "{record:?}");
     }
 
     /// iii fx: a sealed stop not confirmed by an earlier operation holds what starts after it in
