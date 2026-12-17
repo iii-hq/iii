@@ -105,8 +105,19 @@ C13_VARIANTS = {
     # FX_SEAL_NOT_COMPILED) or after it (an alias by inode: FX_SEAL_PROTECTED).
     "b_rw_holds_compose_state": ({"FXPROOF_RW_DIR": str(PROJECT)}, ["FX_SEAL_PROTECTED", "FX_SEAL_NOT_COMPILED"], []),
     "c_exfat_root": ({"FXPROOF_RO_DIR": str(EXFAT)}, ["FX_SEAL_START_REFUSED"], ["S305", "S501"]),
-    "d_rw_holds_ro_grant": ({"FXPROOF_RW_DIR": str(DATA)}, ["FX_SEAL_START_REFUSED", "FX_SEAL_NOT_COMPILED"],
-                            ["S305", "S501"]),
+    # RO folder data holds the RW grant data/rw: NestedModeConflict in the seal compiler.
+    "d_rw_under_ro_grant": ({"FXPROOF_RO_DIR": str(DATA)}, ["FX_SEAL_NOT_COMPILED"], []),
+}
+# The reason a compiler refusal must give (FX_SEAL_PROTECTED, the check after it, has its own text).
+C13_REASON = {
+    "b_rw_holds_compose_state": "protected project path",
+    "d_rw_under_ro_grant": "a writable grant is inside a read-only folder grant",
+}
+# Accepted on purpose, so not a refusal case.
+C13_NOTES = {
+    "rw_folder_over_ro_grant": "accepted: Compose drops a grant under a folder that covers it "
+                               "(crates/iii-compose/src/fx/seal/merge.rs); only a writable grant "
+                               "under a read-only folder is refused (variant d)",
 }
 
 # (id, title, method, lanes or None for all, cases that must pass first)
@@ -127,7 +138,7 @@ CASES = [
     ("C10", "operator clear", "c10_clear", None, ["C7"]),
     ("C11", "breach again, then a new package clears it", "c11_new_package", None, ["C4"]),
     ("C12", "no-seal regression: an unsealed VM worker", "c12_no_seal", ["x86_64-vm"], ["C2"]),
-    ("C13", "refused mounts: outside roots, protected, exFAT, writable folder over a grant", "c13_refused_mounts", None, ["C4"]),
+    ("C13", "refused mounts: outside roots, protected, exFAT, writable grant under a read-only folder", "c13_refused_mounts", None, ["C4"]),
     ("C14", "mixed run: RO folder + RW folder + exact RO file + exact RW file", "c14_mixed", None, ["C3"]),
     ("C15", "real registry worker: state, sealed", "c15_state", None, ["C2"]),
     ("CB2", "jail build cancelled by compose::down: no process, no cgroup leaf, no image", "cb2_build_cancel", JAIL_LANES, ["C2"]),
@@ -1314,14 +1325,15 @@ class Proof:
             before = self.listeners.counts()
             self.seal(dict(SEAL_V2, **env))
             status, found, f = self.refusal("fxproof", codes, scodes)
-            if (name == "b_rw_holds_compose_state" and "FX_SEAL_PROTECTED" not in found
-                    and "protected project path" not in (status.get("last_error") or "")):
-                f.append("refused, but not for a protected path")
+            reason = C13_REASON.get(name)
+            if reason and "FX_SEAL_PROTECTED" not in found and reason not in (status.get("last_error") or ""):
+                f.append(f"refused, but not with the reason: {reason}")
             if self.listeners.counts() != before:
                 f.append("a listener saw a connection")
             out[name] = {"env": env, "codes": found, "last_error": status.get("last_error"), "failures": f}
             fails += [f"{name}: {x}" for x in f]
-        return {"expected": {k: {"codes": v[1], "adapter": v[2]} for k, v in C13_VARIANTS.items()},
+        return {"expected": {k: {"codes": v[1], "adapter": v[2], "reason": C13_REASON.get(k)}
+                             for k, v in C13_VARIANTS.items()}, "notes": C13_NOTES,
                 "observed": out, "failures": fails}
 
     def c14_mixed(self, row):
