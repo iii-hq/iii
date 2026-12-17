@@ -933,11 +933,17 @@ impl Inner {
             }
             _ => {
                 self.stop_unconfirmed.store(true, Ordering::SeqCst);
-                *lock(&self.failure) = Some(Refusal::new(
-                    STOP_UNCONFIRMED,
-                    "the adapter did not confirm the stop of the sealed run; it is not started \
-                     again until a start stops it",
-                ));
+                let reason = "the adapter did not confirm the stop of the sealed run; it is not \
+                              started again until a start stops it";
+                // The hold is the code; an earlier failure stays in its reason.
+                let reason = match failure.take() {
+                    Some(earlier) => format!(
+                        "{reason}; the run had failed with {}: {}",
+                        earlier.code, earlier.reason
+                    ),
+                    None => reason.to_string(),
+                };
+                *lock(&self.failure) = Some(Refusal::new(STOP_UNCONFIRMED, reason));
                 crate::sandbox::vm_exit(Some(1), None)
             }
         };

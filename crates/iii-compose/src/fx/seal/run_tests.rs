@@ -1060,6 +1060,23 @@ async fn a_final_page_the_engine_did_not_take_is_a_failure_not_a_clean_stop() {
     assert!(failure.reason.contains("final evidence"), "{failure:?}");
 }
 
+/// A stop that is not confirmed holds the worker, and keeps the earlier failure that no retry
+/// changes (a breach the engine did not persist) in its reason, so the record still names it.
+#[tokio::test]
+async fn an_unconfirmed_stop_keeps_the_earlier_permanent_failure_in_its_reason() {
+    let fake = Fake::with(|name, payload, _| match name {
+        SEAL_EVENTS if !is_final(payload) => refused(BREACH_NOT_PERSISTED, false),
+        WORKER_STOP => refused("S500", false),
+        _ => None,
+    });
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    assert!(run.stop_unconfirmed());
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, STOP_UNCONFIRMED, "{failure:?}");
+    assert!(failure.reason.contains(BREACH_NOT_PERSISTED), "{failure:?}");
+}
+
 /// Undelivered final evidence wins over the failure that ended the run: that one can be
 /// retried, and this one must not be.
 #[tokio::test(start_paused = true)]
