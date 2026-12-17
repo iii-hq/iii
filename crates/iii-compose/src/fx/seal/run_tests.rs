@@ -588,6 +588,8 @@ fn the_start_budget_and_ready_end_before_the_arm_deadline() {
     assert!(START_TIMEOUT + CALL_TIMEOUT < deadline);
 }
 
+/// A package change stops the run before the engine binds it. The adapter's events of the boot
+/// hold no refusal: the start keeps its code and is retried.
 #[tokio::test]
 async fn a_package_change_during_start_stops_the_run() {
     let fake = Fake::new();
@@ -598,11 +600,116 @@ async fn a_package_change_during_start_stops_the_run() {
     .err()
     .unwrap();
     assert_eq!(refusal.code, PACKAGE_CHANGED);
+    assert!(!super::super::checks::PERMANENT.contains(&refusal.code));
     assert_eq!(
         fake.names(),
-        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
+        [
+            SEAL_ARM,
+            WORKER_START_SEALED,
+            SEAL_REVOKE,
+            WORKER_STOP,
+            WORKER_SEAL_EVENTS
+        ]
     );
+    assert_eq!(fake.payloads(WORKER_SEAL_EVENTS)[0]["after"], 0);
     assert_eq!(fake.count(SEAL_READY), 0);
+}
+
+/// The events of a boot the engine never bound: two seen, one dropped.
+fn refusals_before_bind(payload: &Value) -> Option<Result<Value, CallError>> {
+    Some(Ok(json!({
+        "run": payload["run"],
+        "events": [
+            {"sequence": 1, "at_ms": 5, "host": "203.0.113.9", "port": 443},
+            {"sequence": 2, "at_ms": 6, "host": "198.51.100.7", "port": 5432},
+        ],
+        "next": 3,
+        "dropped": 1,
+    })))
+}
+
+/// A refusal of a boot the engine never bound has no breach to go to: the start fails for good
+/// with EVIDENCE_UNDELIVERED, and its reason keeps the count, the first refusal and the code
+/// the start had.
+#[tokio::test]
+async fn a_refusal_before_the_run_was_bound_is_evidence_undelivered() {
+    let fake = Fake::with(|name, payload, _| {
+        (name == WORKER_SEAL_EVENTS)
+            .then(|| refusals_before_bind(payload))
+            .flatten()
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), || {
+        Ok(ContentDigest::try_from(OTHER.to_string()).unwrap())
+    })
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refusal.code, EVIDENCE_UNDELIVERED, "{refusal:?}");
+    assert!(super::super::checks::PERMANENT.contains(&refusal.code));
+    for part in [
+        "3 refusals before the run was bound",
+        "203.0.113.9:443",
+        PACKAGE_CHANGED,
+    ] {
+        assert!(refusal.reason.contains(part), "{part} in {refusal:?}");
+    }
+    assert_eq!(
+        fake.count(SEAL_EVENTS),
+        0,
+        "the engine has no run for a page"
+    );
+}
+
+/// `ready` without an answer: the engine may hold the run. After the confirmed stop the final
+/// page goes to the engine; taken, the start keeps the ready error.
+#[tokio::test]
+async fn a_ready_without_an_answer_sends_the_final_page_after_the_stop() {
+    let fake = Fake::with(|name, _, _| (name == SEAL_READY).then(|| refused("S0", true).unwrap()));
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), same_package)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code, CONTROL, "{refusal:?}");
+    assert_eq!(
+        fake.names(),
+        [
+            SEAL_ARM,
+            WORKER_START_SEALED,
+            SEAL_READY,
+            SEAL_REVOKE,
+            WORKER_STOP,
+            WORKER_SEAL_EVENTS,
+            SEAL_EVENTS
+        ]
+    );
+    let page = &fake.payloads(SEAL_EVENTS)[0];
+    assert_eq!(
+        (page["after"].clone(), page["final"].clone()),
+        (json!(0), json!(true))
+    );
+}
+
+/// A final page the engine does not take, after a `ready` that failed: EVIDENCE_UNDELIVERED with
+/// the ready error as its cause, or FX_BREACH_NOT_PERSISTED as at the end of a run.
+#[tokio::test]
+async fn a_final_page_not_taken_after_a_failed_ready_is_a_failure_for_good() {
+    for (answer, code) in [
+        ("FX_SEAL_UNBOUND", EVIDENCE_UNDELIVERED),
+        ("FX_BREACH_NOT_PERSISTED", BREACH_NOT_PERSISTED),
+    ] {
+        let fake = Fake::with(move |name, _, _| match name {
+            SEAL_READY => refused("FX_SEAL_INVALID", false),
+            SEAL_EVENTS => refused(answer, false),
+            _ => None,
+        });
+        let refusal = SealedRun::start(fake.clone(), sealed_start(), same_package)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refusal.code, code, "{refusal:?}");
+        assert!(refusal.reason.contains("FX_SEAL_INVALID"), "{refusal:?}");
+        assert!(super::super::checks::PERMANENT.contains(&refusal.code));
+    }
 }
 
 #[tokio::test]
@@ -973,7 +1080,13 @@ async fn an_unreadable_receipt_is_not_a_refused_start() {
     );
     assert_eq!(
         named.names(),
-        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
+        [
+            SEAL_ARM,
+            WORKER_START_SEALED,
+            SEAL_REVOKE,
+            WORKER_STOP,
+            WORKER_SEAL_EVENTS
+        ]
     );
     assert_eq!(named.payloads(WORKER_STOP)[0]["vm_id"], json!("vm-1"));
 
@@ -1229,7 +1342,13 @@ async fn an_interrupt_during_the_start_waits_for_it_then_stops_the_boot() {
     assert!(matches!(error, StartError::Interrupted), "{error:?}");
     assert_eq!(
         fake.names(),
-        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
+        [
+            SEAL_ARM,
+            WORKER_START_SEALED,
+            SEAL_REVOKE,
+            WORKER_STOP,
+            WORKER_SEAL_EVENTS
+        ]
     );
     assert_eq!(fake.payloads(WORKER_STOP)[0]["vm_id"], json!("vm-1"));
 }

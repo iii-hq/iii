@@ -246,41 +246,178 @@ fn engine_refusal(error: &CallError, what: &str) -> Refusal {
     Refusal::new(code, format!("{what}: {}", error.message))
 }
 
+/// The boot of a sealed start that failed: the run the adapter named, and whether `ready` went
+/// to the engine, which may then hold the run.
+#[derive(Clone, Copy)]
+struct Boot<'a> {
+    auth: &'a str,
+    state_key: &'a str,
+    run: &'a SealRun,
+    ready_sent: bool,
+}
+
 /// A sealed start failed after `arm`: revoke first, then stop the boot, if there is one. A stop
 /// the adapter does not confirm is [`STOP_UNCONFIRMED`], so no restart starts the worker again.
+/// After a confirmed stop, the boot's evidence: the final page when the engine may hold the run,
+/// else a check that the boot saw no refusal.
 async fn failed(
     transport: &dyn SealTransport,
     revoke: &SealRevokeRequest,
-    boot: Option<(&str, &SealRun)>,
+    boot: Option<Boot<'_>>,
     refusal: Refusal,
 ) -> Refusal {
     let _ = engine_call(transport, SEAL_REVOKE, revoke).await;
-    let Some((auth, run)) = boot else {
+    let Some(boot) = boot else {
         return refusal;
     };
     let stopped = adapter_call::<WorkerStatus>(
         transport,
         WORKER_STOP,
         &WorkerStopRequest {
-            auth: auth.to_string(),
-            vm_id: run.vm_id.clone(),
-            instance: run.instance.get(),
+            auth: boot.auth.to_string(),
+            vm_id: boot.run.vm_id.clone(),
+            instance: boot.run.instance.get(),
             grace_ms: 0,
         },
         stop_wait(Duration::ZERO),
     )
     .await;
-    if matches!(&stopped, Ok(status) if ended(status)) {
-        return refusal;
+    if !matches!(&stopped, Ok(status) if ended(status)) {
+        return Refusal::new(
+            STOP_UNCONFIRMED,
+            format!(
+                "{}: {}; the adapter did not confirm the stop of the sealed run, so it is not \
+                 started again until a start stops it",
+                refusal.code, refusal.reason
+            ),
+        );
     }
+    let request = WorkerSealEventsRequest {
+        auth: boot.auth.to_string(),
+        state_key: boot.state_key.to_string(),
+        run: boot.run.clone(),
+        after: 0,
+    };
+    let page = fetch_events(transport, &request, FINAL_PAGE_TIMEOUT).await;
+    if !boot.ready_sent {
+        // The engine never bound the run: no page goes there, so a refusal is never a breach.
+        return match page {
+            Ok(Some(page)) => refused_before_bind(&revoke.worker, &page, refusal),
+            _ => refusal,
+        };
+    }
+    let cause = match page {
+        Ok(Some(page)) => {
+            let last = SealEventsRequest {
+                control_token: revoke.control_token.clone(),
+                namespace: revoke.namespace.clone(),
+                worker: revoke.worker.clone(),
+                after: 0,
+                page,
+                last: true,
+            };
+            match engine_call(transport, SEAL_EVENTS, &last).await {
+                Ok(_) => return refusal,
+                Err(error) if error.transient => "no answer in time".to_string(),
+                Err(error) => {
+                    let refused = engine_refusal(&error, "the engine refused a page");
+                    format!("{}: {}", refused.code, refused.reason)
+                }
+            }
+        }
+        Ok(None) => "no answer in time".to_string(),
+        Err(lost) => format!("{}: {}", lost.code, lost.reason),
+    };
+    let undelivered = undelivered(&revoke.worker, cause);
     Refusal::new(
-        STOP_UNCONFIRMED,
+        undelivered.code,
         format!(
-            "{}: {}; the adapter did not confirm the stop of the sealed run, so it is not started \
-             again until a start stops it",
-            refusal.code, refusal.reason
+            "{}; the start had failed with {}: {}",
+            undelivered.reason, refusal.code, refusal.reason
         ),
     )
+}
+
+/// `refusal` of a start whose boot the engine never bound, once the adapter gave the boot's
+/// events: refusals there reach no breach, so the start fails for good with
+/// [`EVIDENCE_UNDELIVERED`], and the record keeps what the start had.
+fn refused_before_bind(worker: &str, page: &WorkerSealEventsResponse, refusal: Refusal) -> Refusal {
+    let count = page.events.len() as u64 + page.dropped;
+    if count == 0 {
+        return refusal;
+    }
+    let first = page.events.first().map_or_else(
+        || "lost by the adapter".to_string(),
+        |event| format!("{}:{}", event.host.as_str(), event.port),
+    );
+    let refused = Refusal::new(
+        EVIDENCE_UNDELIVERED,
+        format!(
+            "{count} {} before the run was bound (first: {first}), which the engine never \
+             records as a breach; the start had failed with {}: {}; the worker is not started \
+             again on its own: look at the run's log, then start it with compose::restart or \
+             compose::up",
+            if count == 1 { "refusal" } else { "refusals" },
+            refusal.code,
+            refusal.reason
+        ),
+    );
+    crate::report::daemon_line(
+        &format!("{worker}: {}: {}", refused.code, refused.reason),
+        true,
+    );
+    refused
+}
+
+/// Reads the run's events after `request.after`. `Ok(None)` when the adapter did not answer; `Err`
+/// when it lost them, or the page does not hold.
+async fn fetch_events(
+    transport: &dyn SealTransport,
+    request: &WorkerSealEventsRequest,
+    budget: Duration,
+) -> Result<Option<WorkerSealEventsResponse>, Refusal> {
+    let page: WorkerSealEventsResponse =
+        match adapter_call(transport, WORKER_SEAL_EVENTS, request, budget).await {
+            Ok(page) => page,
+            Err(error) if error.transient => return Ok(None),
+            Err(error) => {
+                let code = error.code.as_deref().unwrap_or("no code");
+                return Err(Refusal::new(
+                    LOST,
+                    format!("the adapter lost the run's events ({code})"),
+                ));
+            }
+        };
+    page.validate_for(request)
+        .map_err(|error| Refusal::new(LOST, format!("a page does not hold: {error}")))?;
+    Ok(Some(page))
+}
+
+/// Why the final page of `worker`'s run did not count, from `cause`: the engine took it but did
+/// not persist its breach (C9), or it never reached the engine.
+fn undelivered(worker: &str, cause: String) -> Refusal {
+    let refusal = if cause.starts_with(BREACH_NOT_PERSISTED) {
+        Refusal::new(
+            BREACH_NOT_PERSISTED,
+            format!(
+                "the engine took the final evidence of the run but did not persist it: {cause}"
+            ),
+        )
+    } else {
+        Refusal::new(
+            EVIDENCE_UNDELIVERED,
+            format!(
+                "the final evidence of the run did not reach the engine ({cause}), and it may \
+                 hold a breach; the worker is not started again on its own: look at the run's \
+                 log, then start it with compose::restart or compose::up"
+            ),
+        )
+    };
+    crate::report::daemon_line(
+        &format!("{worker}: {}: {}", refusal.code, refusal.reason),
+        true,
+    );
+    refusal
 }
 
 /// What one sealed start needs beside the seal.
@@ -349,15 +486,16 @@ fn named_run(reply: &Value, seal_id: &SealId) -> Option<SealRun> {
 }
 
 /// A start interrupted after `arm`: [`failed`], then [`StartError::Interrupted`], unless the
-/// adapter did not confirm the stop of the boot.
+/// adapter did not confirm the stop of the boot, or the boot saw refusals.
 async fn interrupted(
     transport: &dyn SealTransport,
     revoke: &SealRevokeRequest,
-    boot: Option<(&str, &SealRun)>,
+    boot: Option<Boot<'_>>,
 ) -> StartError {
     let refusal = Refusal::new(START_REFUSED, "the sealed start was interrupted");
     let refusal = failed(transport, revoke, boot, refusal).await;
-    if refusal.code == STOP_UNCONFIRMED {
+    // A stop not confirmed, or refusals of the boot that reach no breach, stay on record.
+    if PERMANENT.contains(&refusal.code) {
         return StartError::Refused(refusal);
     }
     StartError::Interrupted
@@ -498,7 +636,13 @@ impl SealedRun {
                 .ok()
                 .and_then(|reply| named_run(reply, &arm.seal_id));
             if let Some(run) = &run {
-                return Err(interrupted(t, &revoke, Some((start.auth.as_str(), run))).await);
+                let boot = Boot {
+                    auth: &start.auth,
+                    state_key: &start.state_key,
+                    run,
+                    ready_sent: false,
+                };
+                return Err(interrupted(t, &revoke, Some(boot)).await);
             }
             // A refusal says that no boot started. No answer, or one that does not name the
             // run, says nothing: the stop of a boot that may run stays unconfirmed.
@@ -532,9 +676,15 @@ impl SealedRun {
                         ),
                     );
                     return Err(match run {
-                        Some(run) => failed(t, &revoke, Some((start.auth.as_str(), &run)), refusal)
-                            .await
-                            .into(),
+                        Some(run) => {
+                            let boot = Boot {
+                                auth: &start.auth,
+                                state_key: &start.state_key,
+                                run: &run,
+                                ready_sent: false,
+                            };
+                            failed(t, &revoke, Some(boot), refusal).await.into()
+                        }
                         None => StartError::BootUnknown(failed(t, &revoke, None, refusal).await),
                     });
                 }
@@ -574,7 +724,12 @@ impl SealedRun {
                 failed(t, &revoke, None, Refusal::new(RECEIPT, error)).await,
             ));
         }
-        let boot = Some((start.auth.as_str(), &receipt.run));
+        let boot = Boot {
+            auth: &start.auth,
+            state_key: &start.state_key,
+            run: &receipt.run,
+            ready_sent: false,
+        };
         let package = match package_now() {
             Ok(package) if package == start.package => package,
             _ => {
@@ -582,7 +737,7 @@ impl SealedRun {
                     PACKAGE_CHANGED,
                     "the package changed while the worker started; start it again",
                 );
-                return Err(failed(t, &revoke, boot, refusal).await.into());
+                return Err(failed(t, &revoke, Some(boot), refusal).await.into());
             }
         };
         let ready = SealReadyRequest {
@@ -594,7 +749,11 @@ impl SealedRun {
         };
         if let Err(error) = engine_call(t, SEAL_READY, &ready).await {
             let refusal = engine_refusal(&error, "the engine did not take the receipt");
-            return Err(failed(t, &revoke, boot, refusal).await.into());
+            let boot = Boot {
+                ready_sent: true,
+                ..boot
+            };
+            return Err(failed(t, &revoke, Some(boot), refusal).await.into());
         }
         // The boundary and the seal's digest only: a value of the seal can be a secret.
         crate::report::daemon_line(
@@ -769,20 +928,9 @@ impl Inner {
         } else {
             CALL_TIMEOUT
         };
-        let page: WorkerSealEventsResponse =
-            match adapter_call(transport, WORKER_SEAL_EVENTS, &request, budget).await {
-                Ok(page) => page,
-                Err(error) if error.transient => return Ok(false),
-                Err(error) => {
-                    let code = error.code.as_deref().unwrap_or("no code");
-                    return Err(Refusal::new(
-                        LOST,
-                        format!("the adapter lost the run's events ({code})"),
-                    ));
-                }
-            };
-        page.validate_for(&request)
-            .map_err(|error| Refusal::new(LOST, format!("a page does not hold: {error}")))?;
+        let Some(page) = fetch_events(transport, &request, budget).await? else {
+            return Ok(false);
+        };
         let next = page.next;
         let relayed = engine_call(
             transport,
@@ -844,29 +992,7 @@ impl Inner {
             Ok(false) => "no answer in time".to_string(),
             Err(refusal) => format!("{}: {}", refusal.code, refusal.reason),
         };
-        let refusal = if cause.starts_with(BREACH_NOT_PERSISTED) {
-            // The engine took the page and holds its breach in memory (C9): its code stands.
-            Refusal::new(
-                BREACH_NOT_PERSISTED,
-                format!(
-                    "the engine took the final evidence of the run but did not persist it: {cause}"
-                ),
-            )
-        } else {
-            Refusal::new(
-                EVIDENCE_UNDELIVERED,
-                format!(
-                    "the final evidence of the run did not reach the engine ({cause}), and it may \
-                     hold a breach; the worker is not started again on its own: look at the \
-                     run's log, then start it with compose::restart or compose::up"
-                ),
-            )
-        };
-        crate::report::daemon_line(
-            &format!("{}: {}: {}", self.worker, refusal.code, refusal.reason),
-            true,
-        );
-        Err(refusal)
+        Err(undelivered(&self.worker, cause))
     }
 
     /// The boot's state at the adapter; `None` when it did not answer.
