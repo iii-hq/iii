@@ -649,7 +649,8 @@ class Proof:
 
     def host_processes(self):
         """Processes of the runner uid: argv, /dev/kvm holder, user namespace, uid_map (sudo:
-        the VMM is not dumpable)."""
+        the VMM is not dumpable). The real uid comes from `status`: /proc/<pid> of a process
+        that is not dumpable is owned by root."""
         script = (
             "import json,os\n"
             "uid=int(os.environ['FXUID']);init=os.readlink('/proc/1/ns/user');rows=[]\n"
@@ -657,7 +658,8 @@ class Proof:
             " if not p.isdigit(): continue\n"
             " d='/proc/'+p\n"
             " try:\n"
-            "  if os.stat(d).st_uid!=uid: continue\n"
+            "  ids=[l.split() for l in open(d+'/status') if l.startswith('Uid:')]\n"
+            "  if not ids or int(ids[0][1])!=uid: continue\n"
             "  fds=[]\n"
             "  for f in os.listdir(d+'/fd'):\n"
             "   try: fds.append(os.readlink(d+'/fd/'+f))\n"
