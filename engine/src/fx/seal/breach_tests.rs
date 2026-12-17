@@ -883,6 +883,46 @@ async fn a_refused_page_of_a_worker_whose_breach_is_in_memory_only_answers_not_p
     );
 }
 
+/// While the breach of a worker is in memory only, a new start of it is refused with
+/// FX_BREACH_NOT_PERSISTED, and a start of another worker is not. The arm writes the table
+/// again first: the first write that goes through lets the worker start, with its breach.
+#[tokio::test]
+async fn a_worker_whose_breach_is_in_memory_only_is_not_armed_until_a_write_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, NO_BREACH).unwrap();
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    failing_writes(&engine, true);
+    failing_empties(&engine, true);
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    testing::revoke(&engine, &seal, SealRevokeReason::Failed);
+
+    let next = testing::new_seal("orders", "orders", None);
+    let error = testing::rearm(&engine, &next).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED, "{}", error.message);
+    assert!(
+        not_persisted_listed(&engine),
+        "the refused arm wrote nothing"
+    );
+    testing::arm(&engine, "orders", "billing", None);
+
+    failing_writes(&engine, false);
+    failing_empties(&engine, false);
+    let answer = testing::rearm(&engine, &next).expect("armed after a write");
+    assert_eq!(answer.state, SealState::Armed);
+    assert!(!not_persisted_listed(&engine));
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+    assert!(
+        read_table(&table)
+            .breaches
+            .iter()
+            .any(|record| record.worker == "orders"),
+        "the breach is on disk"
+    );
+}
+
 fn count_of(engine: &Engine) -> u64 {
     let all = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
     all.breaches.iter().map(|record| record.count).sum()
@@ -1113,7 +1153,8 @@ async fn an_observer_activation_clears_as_its_observing_worker() {
         .observers
         .get("obs-clear")
         .unwrap()
-        .observing_worker();
+        .observing()
+        .worker();
 
     let functions = crate::workers::engine_fn::EngineFunctionsWorker::new(shared);
     // A stamp in the activation's payload is not the caller.

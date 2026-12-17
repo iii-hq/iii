@@ -798,6 +798,11 @@ impl Engine {
             generation: request.generation,
             package: request.package,
         };
+        if let Some(not_persisted) =
+            self.fx_breach_unwritten_start(&arming.bond.namespace, &arming.bond.worker)
+        {
+            return Err(not_persisted);
+        }
         let bond = arming.bond.clone();
         let (armed, sync) = self.fx_seal.arm(arming, control, Instant::now());
         let outcome = armed.map(|(outcome, deadline)| {

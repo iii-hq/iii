@@ -425,6 +425,22 @@ impl BreachBook {
             .cloned()
     }
 
+    /// Why a new start of (`namespace`, `worker`) must wait: its breach is in memory only. The
+    /// table is written again first, so the first write that goes through lets it start.
+    pub(crate) fn unwritten_after_a_write(&self, namespace: &str, worker: &str) -> Option<String> {
+        let mut book = self.lock();
+        book.record_of(namespace, worker)?;
+        let key = (namespace.to_owned(), worker.to_owned());
+        book.unwritten.get(&key)?;
+        let written = self.write(&book.table);
+        self.forget_written(&mut book);
+        let reason = book.unwritten.get_mut(&key)?;
+        if let Err(now) = written {
+            *reason = now;
+        }
+        Some(reason.clone())
+    }
+
     /// Ends the breach of (`namespace`, `worker`). The table is written first: a failed write
     /// changes nothing. Returns whether the worker was breached.
     pub(crate) fn clear(&self, clear: FxBreachClear) -> Result<bool, String> {
@@ -639,6 +655,26 @@ impl Engine {
             .breaches
             .unwritten(namespace, worker)
             .map(not_persisted)
+    }
+
+    /// FX_BREACH_NOT_PERSISTED for a new start of (`namespace`, `worker`) while its breach is
+    /// in memory only and the table still cannot be written.
+    pub(crate) fn fx_breach_unwritten_start(
+        &self,
+        namespace: &str,
+        worker: &str,
+    ) -> Option<ErrorBody> {
+        let reason = self
+            .fx_seal
+            .breaches
+            .unwritten_after_a_write(namespace, worker)?;
+        Some(ErrorBody::new(
+            FX_BREACH_NOT_PERSISTED,
+            format!(
+                "the breach of this worker is kept in memory, but the breach table could not be \
+                 written ({reason}): no sealed start of it until a write works"
+            ),
+        ))
     }
 
     /// Records `page` against (`namespace`, `worker`): table, views, then one
