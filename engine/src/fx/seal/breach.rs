@@ -91,20 +91,6 @@ impl Book {
     }
 }
 
-/// What the table on disk holds, next to the memory.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Disk {
-    /// The memory as of the last write, or the table read at start.
-    #[default]
-    Current,
-    /// Unreadable: the next start breaches every worker. Never emptied: it can be the
-    /// unreadable table kept aside, by a link.
-    FailsClosed,
-    /// Readable and older than the memory: a breach since the last write survives only
-    /// until the engine restarts.
-    Behind,
-}
-
 /// The breach table of the engine, and where it is written. Without a path (no Compose
 /// bootstrap) it lives in memory only.
 #[derive(Default)]
@@ -113,10 +99,17 @@ pub(crate) struct BreachBook {
     book: Mutex<Book>,
     /// The unreadable table could not be kept aside: it is never written over.
     held: std::sync::atomic::AtomicBool,
-    disk: Mutex<Disk>,
+    /// Where the unreadable table read at start was kept aside.
+    aside: OnceLock<PathBuf>,
+    /// A write failed and the table could not be emptied either: it is readable and older
+    /// than the memory, so a breach since its last write survives only until a restart.
+    behind: std::sync::atomic::AtomicBool,
     /// Tests: every write to the table fails.
     #[cfg(test)]
     pub(crate) fail_writes: std::sync::atomic::AtomicBool,
+    /// Tests: a write replaces the table, then fails (a folder sync that fails).
+    #[cfg(test)]
+    pub(crate) fail_after_writes: std::sync::atomic::AtomicBool,
     /// Tests: emptying the table fails too.
     #[cfg(test)]
     pub(crate) fail_empties: std::sync::atomic::AtomicBool,
@@ -131,12 +124,6 @@ pub(crate) fn now_ms() -> u64 {
 impl BreachBook {
     fn lock(&self) -> std::sync::MutexGuard<'_, Book> {
         self.book
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn disk(&self) -> std::sync::MutexGuard<'_, Disk> {
-        self.disk
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -178,7 +165,9 @@ impl BreachBook {
                     empty,
                     "The iii fx breach table is unreadable (empty when an earlier write failed): every worker counts as breached until the operator clears it with `iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>`"
                 );
-                *self.disk() = Disk::FailsClosed;
+                if kept.is_ok() {
+                    let _ = self.aside.set(aside);
+                }
                 book.table = FxBreachTable {
                     version: TABLE_VERSION,
                     unreadable_since_ms: Some(now_ms),
@@ -209,18 +198,21 @@ impl BreachBook {
         }
         let reason = match self.replace(path, table) {
             Ok(()) => {
-                *self.disk() = Disk::Current;
+                self.behind
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 return Ok(());
             }
             Err(reason) => reason,
         };
-        let mut disk = self.disk();
-        if *disk == Disk::FailsClosed {
+        // Until a write replaces it, the file at `path` can be the unreadable table kept
+        // aside by a link: it fails closed already, and emptying it would empty the aside.
+        if self.aside.get().is_some_and(|aside| same_file(path, aside)) {
             return Err(reason);
         }
         match self.empty(path) {
             Ok(()) => {
-                *disk = Disk::FailsClosed;
+                self.behind
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 Err(format!(
                     "{reason}; the table was emptied, so at the next start every worker counts \
                      as breached until the operator clears each one with `iii call \
@@ -228,7 +220,7 @@ impl BreachBook {
                 ))
             }
             Err(error) => {
-                *disk = Disk::Behind;
+                self.behind.store(true, std::sync::atomic::Ordering::SeqCst);
                 tracing::error!(
                     path = %path.display(),
                     code = ?error.raw_os_error(),
@@ -251,7 +243,15 @@ impl BreachBook {
         }
         let bytes = serde_json::to_vec_pretty(table).map_err(|error| error.to_string())?;
         iii_compose::engine_update::record::write_atomically_with_mode(path, &bytes, Some(0o600))
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        if self
+            .fail_after_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("the test fails the write after the table is replaced".into());
+        }
+        Ok(())
     }
 
     /// Truncates the table at `path` in place: no folder write is needed, and a full disk
@@ -425,7 +425,7 @@ impl BreachBook {
             breaches,
             clears,
             unreadable_since_ms: book.table.unreadable_since_ms,
-            not_persisted: *self.disk() == Disk::Behind,
+            not_persisted: self.behind.load(std::sync::atomic::Ordering::SeqCst),
         }
     }
 }
@@ -438,6 +438,23 @@ fn keep_aside(path: &Path, aside: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::copy(path, aside).map(drop)
+}
+
+/// Whether `path` and `aside` name one file: the unreadable table kept aside by a link.
+#[cfg(unix)]
+fn same_file(path: &Path, aside: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(path), std::fs::metadata(aside)) {
+        (Ok(path), Ok(aside)) => path.dev() == aside.dev() && path.ino() == aside.ino(),
+        _ => false,
+    }
+}
+
+/// Without a portable file identity, the same bytes count as one file: the file at
+/// `path` then holds the unreadable table, and it fails closed as it is.
+#[cfg(not(unix))]
+fn same_file(path: &Path, aside: &Path) -> bool {
+    matches!((std::fs::read(path), std::fs::read(aside)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn exemptions(table: &FxBreachTable) -> HashSet<WorkerKey> {
