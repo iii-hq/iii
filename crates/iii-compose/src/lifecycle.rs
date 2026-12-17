@@ -753,6 +753,21 @@ pub(crate) fn record_of(ctx: &LifecycleCtx<'_>, child: &Child, status: ChildStat
     record
 }
 
+/// The record of a supervisor attempt that failed: the supervisor retries, or marks the
+/// container Failed only after its dependents are down. iii fx: a sealed stop the attempt did
+/// not confirm is a hold at once, so a shutdown that skips that cascade keeps it.
+fn record_supervised_failure(
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    error: &ComposeError,
+) {
+    if error.code() == crate::fx::seal::checks::STOP_UNCONFIRMED {
+        record_unconfirmed(records, key, error);
+    } else if let Some(record) = records.get_mut(key) {
+        record.last_error = Some(error.to_string());
+    }
+}
+
 /// A start that never registered leaves no child, so only its record keeps
 /// `compose::status` from reading the failure as a stop.
 fn record_start_failure(
@@ -1058,11 +1073,7 @@ async fn restart_one_scoped(
             );
             emit(&operation_id, key, "failed", &error.to_string()).await;
             if retry.is_some() {
-                // A supervisor attempt: it retries, or marks the container
-                // Failed only after its dependents are down.
-                if let Some(record) = records.get_mut(key) {
-                    record.last_error = Some(error.to_string());
-                }
+                record_supervised_failure(records, key, &error);
             } else if held {
                 record_unconfirmed(records, key, &error);
             } else {
@@ -3702,6 +3713,33 @@ containers:
             crate::fx::seal::checks::STOP_UNCONFIRMED,
             "{error}"
         );
+    }
+
+    /// iii fx: a supervised attempt that ends with an unconfirmed sealed stop records the hold
+    /// itself, so a shutdown that skips the supervisor's cascade does not lose it. Any other
+    /// failure only notes its error: the supervisor decides the state.
+    #[test]
+    fn a_supervised_attempt_with_an_unconfirmed_stop_records_the_hold() {
+        use crate::fx::seal::checks::{Refusal, START_REFUSED, STOP_UNCONFIRMED};
+        let record = |status| ChildRecord {
+            pid: None,
+            birth: None,
+            vm: None,
+            status,
+            started_at: 0,
+            last_error: None,
+            sealed_run: None,
+        };
+        let failed = |code| sealed_refusal("api", Refusal::new(code, "the attempt failed"));
+
+        let mut records = BTreeMap::from([("api".to_string(), record(ChildStatus::Stopped))]);
+        record_supervised_failure(&mut records, "api", &failed(STOP_UNCONFIRMED));
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+
+        let mut records = BTreeMap::from([("api".to_string(), record(ChildStatus::Restarting))]);
+        record_supervised_failure(&mut records, "api", &failed(START_REFUSED));
+        assert_eq!(records["api"].status, ChildStatus::Restarting);
+        assert!(records["api"].last_error.is_some());
     }
 
     /// iii fx: a sealed start that gets no answer from the adapter may have booted. It runs no
