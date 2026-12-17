@@ -1189,7 +1189,8 @@ async fn remove_one_scoped(
     // Held to the end of the remove: a start or rebuild of it that takes the slot gives up.
     let _stopping = crate::build_step::stop(&ctx.file.path, key).await;
     // iii fx: the record of a sealed run that may still run stays, also for a key the file no
-    // longer declares: no new run of the key starts until a down, up or remove settles it.
+    // longer declares: no new run of the key starts until it settles. A key no longer declared
+    // settles only once it is declared again.
     let unconfirmed = error
         .as_ref()
         .is_some_and(|error| error.code() == crate::fx::seal::checks::STOP_UNCONFIRMED);
@@ -2540,7 +2541,7 @@ pub(crate) fn held_by_unconfirmed_stops<'a>(
 
 /// iii fx: stops `key`, which starts after a sealed run whose stop the adapter did not confirm
 /// (see [`held_by_unconfirmed_stops`]), for an operation that would restart it. Its replacement
-/// does not start.
+/// does not start. With no child here, an unconfirmed stop of its own is settled, as `down` does.
 pub(crate) async fn stop_held(
     ctx: &LifecycleCtx<'_>,
     children: &mut Children,
@@ -2548,9 +2549,27 @@ pub(crate) async fn stop_held(
     key: &str,
     operation_id: String,
 ) -> OpResult {
-    let stop = stop_one(ctx, children, records, key).await;
-    let changed = !matches!(stop, Stop::Absent);
-    let error = stop.into_error(key);
+    let (changed, error) = match stop_one(ctx, children, records, key).await {
+        Stop::Absent if holds_unconfirmed_stop(records.get(key)) => {
+            let boot = records
+                .get(key)
+                .and_then(|record| record.sealed_run.clone());
+            let stop = settle_unconfirmed_stop(ctx, key, boot.as_ref()).await;
+            let changed = !matches!(stop, Stop::Unconfirmed(_));
+            let error = stop.into_error(key);
+            if let Some(error) = &error {
+                record_unconfirmed(records, key, error);
+                // A settled stop leaves no boot to ask about.
+                if error.code() != crate::fx::seal::checks::STOP_UNCONFIRMED
+                    && let Some(record) = records.get_mut(key)
+                {
+                    record.sealed_run = None;
+                }
+            }
+            (changed, error)
+        }
+        stop => (!matches!(stop, Stop::Absent), stop.into_error(key)),
+    };
     match &error {
         Some(error) => report_stop_failed(&operation_id, key, error).await,
         None => {

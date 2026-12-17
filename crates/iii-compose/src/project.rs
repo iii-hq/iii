@@ -1306,10 +1306,12 @@ impl Project {
         let empty_env_diagnostics = crate::config::EmptyEnvDiagnostics::default();
         let mut inner = self.inner.lock().await;
         inner.restarts.operator_took_control(None);
-        {
+        let declared: std::collections::BTreeSet<String> = {
             let mut current = self.file.write().await;
+            let declared = current.containers.keys().cloned().collect();
             *current = file;
-        }
+            declared
+        };
         let vms = self.vms_hosted_by_any(&inner, restart).await;
         let Inner {
             children, state, ..
@@ -1361,10 +1363,13 @@ impl Project {
             restarted.iter().flat_map(|result| &result.containers),
         );
         // A hold from an earlier operation too. One of a key this edit restarts is not: that
-        // restart settles it first, as a dependency restarts before its dependents.
+        // restart settles it first, as a dependency restarts before its dependents. Nor one of a
+        // key this edit adds: the `up` below settles it first.
         for (key, record) in &state.containers {
             if lifecycle::holds_unconfirmed_stop(Some(record)) && !restart.contains(key) {
-                held.insert(key.clone());
+                if declared.contains(key) {
+                    held.insert(key.clone());
+                }
                 held.extend(crate::dag::transitive_dependents(&file, key));
             }
         }
@@ -2835,9 +2840,13 @@ mod sealed_tests {
             .save(&state)
             .unwrap();
         let engine = Arc::new(EngineClient::connect(&url, "compose", "sealed"));
-        while !engine.is_connected() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !engine.is_connected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the fake engine connects");
         let project = Project::open(&namespace, "shop".into(), file, engine, url)
             .await
             .unwrap();
@@ -3236,6 +3245,71 @@ mod sealed_tests {
             "{up:?}"
         );
         assert!(!project.inner.lock().await.children.contains_key("web"));
+    }
+
+    /// A fake adapter that never confirms a stop.
+    fn refusing_stops() -> Arc<crate::fx::seal::run::tests::Fake> {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        })
+    }
+
+    fn stop_unconfirmed(result: &crate::lifecycle::ContainerResult) -> bool {
+        result.state == ChildStatus::Failed
+            && result
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == crate::fx::seal::checks::STOP_UNCONFIRMED)
+    }
+
+    /// iii fx: a held worker whose own sealed stop is not confirmed either is settled, as `down`
+    /// does, and is not reported stopped.
+    #[tokio::test]
+    async fn an_edit_settles_the_own_unconfirmed_stop_of_a_held_worker() {
+        let (_dir, project) = sealed_project_with("", WEB_AFTER_API, &refusing_stops()).await;
+        add_running_web(&project, &refusing_stops()).await;
+        let down = project.down(None, "down".into()).await;
+        assert_eq!(down.status, crate::lifecycle::OpStatus::Failed, "{down:?}");
+        let file = project.held_file().await;
+        let (restarted, _, _) = project
+            .reconcile_file(file, &["web".to_string()], "edit".into())
+            .await;
+        let web: Vec<_> = restarted
+            .iter()
+            .flat_map(|result| &result.containers)
+            .filter(|result| result.container == "web")
+            .collect();
+        assert!(
+            !web.is_empty() && web.iter().all(|result| stop_unconfirmed(result)),
+            "{restarted:?}"
+        );
+        let inner = project.inner.lock().await;
+        assert!(lifecycle::holds_unconfirmed_stop(
+            inner.state.containers.get("web")
+        ));
+    }
+
+    /// iii fx: a worker declared again while its record holds an unconfirmed sealed stop is
+    /// settled by the edit's `up`, which reports it, and is not skipped without a word.
+    #[tokio::test]
+    async fn an_edit_that_declares_a_held_worker_again_settles_its_stop() {
+        let (_dir, project) = sealed_project(", startup_timeout: 50ms", &refusing_stops()).await;
+        let down = project.down(None, "down".into()).await;
+        assert_eq!(down.status, crate::lifecycle::OpStatus::Failed, "{down:?}");
+        let file = project.held_file().await;
+        project.file.write().await.containers.remove("api");
+        let (_, up, _) = project.reconcile_file(file, &[], "add".into()).await;
+        assert!(
+            up.containers
+                .iter()
+                .any(|result| result.container == "api" && stop_unconfirmed(result)),
+            "{up:?}"
+        );
+        let inner = project.inner.lock().await;
+        assert!(lifecycle::holds_unconfirmed_stop(
+            inner.state.containers.get("api")
+        ));
     }
 }
 
