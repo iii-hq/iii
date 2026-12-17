@@ -1590,22 +1590,23 @@ impl Engine {
         function_id: &str,
         data: &Value,
     ) -> Result<(), ErrorBody> {
-        if session
-            .fx_seal
-            .as_ref()
-            .is_some_and(|bond| bond.calls_own_configuration(namespace, function_id, data))
-            || self.is_function_allowed(session, namespace, function_id)
+        if session.fx_seal.as_ref().is_some_and(|bond| {
+            self.sealed_calls_own_configuration(bond, namespace, function_id, data)
+        }) || self.is_function_allowed(session, namespace, function_id)
         {
             return Ok(());
         }
         // A sealed session reaches only what its seal opens: no RBAC grant changes that.
         if session.fx_seal.is_some() {
+            let refused = if crate::fx::seal::SealBond::seeds_placeholder(function_id, data) {
+                "the fx seal of this sealed run does not open a ${VAR} reference in \
+                 initial_value"
+            } else {
+                "the fx seal of this sealed run does not open it"
+            };
             return Err(ErrorBody::new(
                 crate::protocol::FORBIDDEN,
-                format!(
-                    "function '{function_id}' not allowed (the fx seal of this sealed run \
-                     does not open it)"
-                ),
+                format!("function '{function_id}' not allowed ({refused})"),
             ));
         }
         let remediation = if session.forbidden_functions.iter().any(|f| f == function_id) {

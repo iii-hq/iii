@@ -255,6 +255,45 @@ async fn a_sealed_guest_boots_on_its_own_configuration_entry() {
     control.shutdown_async().await;
 }
 
+/// A sealed guest cannot read the engine's environment through its own entry: it may not
+/// seed a `${VAR}` reference that a read would fill.
+#[tokio::test]
+async fn a_sealed_guest_never_reads_the_engine_environment() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let start = Start::new("orders", "orders");
+    start.arm(&control, None).await.unwrap();
+    let sdk = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    let home = std::env::var("HOME").expect("HOME is set");
+
+    let seeded = call(
+        &sdk,
+        "configuration::ensure",
+        json!({
+            "id": "orders-orders",
+            "name": "orders",
+            "description": "",
+            "schema": {},
+            "initial_value": {"x": "${HOME}"},
+        }),
+    )
+    .await;
+    match &seeded {
+        Err(iii_sdk::Error::Remote { code, message, .. }) => {
+            assert_eq!(code, "FORBIDDEN");
+            assert!(message.contains("${VAR}"), "{message}");
+            assert!(!message.contains(&home), "{message}");
+        }
+        other => panic!("expected FORBIDDEN, got {other:?}"),
+    }
+    let read = call(&sdk, "configuration::get", json!({"id": "orders-orders"})).await;
+    assert!(!format!("{read:?}").contains(&home), "{read:?}");
+
+    start.revoke(&control, "stop").await.unwrap();
+    sdk.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
 #[tokio::test]
 async fn a_breach_is_listed_survives_a_restart_and_the_operator_clears_it() {
     let engine = SealedEngine::start().await;

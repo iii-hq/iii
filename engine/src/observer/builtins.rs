@@ -159,7 +159,7 @@ impl ObserverRegistry {
 
     fn visible(engine: &Engine, session: Option<&Arc<Session>>, observer: &Observer) -> bool {
         session.is_none_or(|session| {
-            engine.may_observe(session, &observer.function.0, &observer.function.1)
+            engine.is_function_allowed(session, Some(&observer.function.0), &observer.function.1)
         })
     }
 

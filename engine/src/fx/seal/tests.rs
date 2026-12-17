@@ -465,6 +465,67 @@ async fn a_sealed_call_ensures_only_its_own_configuration_entry() {
     assert_ne!(own, forbidden, "the own entry is ensured");
 }
 
+/// A sealed guest never seeds a `${VAR}` reference: a read of its entry would fill it from
+/// the engine's environment. The refusal names the reference as written, never its value.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sealed_call_never_seeds_an_environment_reference() {
+    let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let (_guard, logs) = crate::deprecation::test_support::capture();
+    let engine = engine();
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (worker, mut rx) = testing::connect(&engine, &seal).await;
+    let home = std::env::var("HOME").expect("HOME is set");
+    for initial_value in [
+        json!("${HOME}"),
+        json!({"nested": ["a", {"path": "x-${HOME:/tmp}-y"}]}),
+    ] {
+        let refusal = call_refusal(
+            &engine,
+            &worker,
+            &mut rx,
+            "configuration::ensure",
+            json!({"id": "orders-orders", "name": "orders", "description": "", "schema": {},
+                   "initial_value": initial_value}),
+        )
+        .await
+        .expect("refused");
+        assert_eq!(refusal.code, crate::protocol::FORBIDDEN, "{initial_value}");
+        assert!(refusal.message.contains("${VAR}"), "{}", refusal.message);
+        assert!(!refusal.message.contains(&home), "{}", refusal.message);
+    }
+    let logged = refusals(&logs);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("configuration::ensure"), "{logged:?}");
+    assert!(!logs.contents().contains(&home), "{}", logs.contents());
+}
+
+/// The own-entry calls reach the configuration functions the engine hosts, never a worker's
+/// functions of those names.
+#[tokio::test]
+async fn a_sealed_call_never_reaches_a_worker_configuration_function() {
+    let engine = engine();
+    let (host, _host_rx) = plain(&engine, "default").await;
+    register(&engine, &host, "configuration::get").await;
+    register(&engine, &host, "configuration::ensure").await;
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (worker, mut rx) = testing::connect(&engine, &seal).await;
+    for function in ["configuration::get", "configuration::ensure"] {
+        let refused = call_error(
+            &engine,
+            &worker,
+            &mut rx,
+            function,
+            json!({"id": "orders-orders"}),
+        )
+        .await;
+        assert_eq!(
+            refused,
+            Some(crate::protocol::FORBIDDEN.to_owned()),
+            "{function}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_sealed_call_lists_the_connected_workers() {
     let engine = engine();
@@ -1180,6 +1241,23 @@ async fn a_sealed_worker_observes_no_other_source() {
             None | Some(ObserverState::Error | ObserverState::Disposed)
         )
     };
+    // A run without an entry of its own observes no configuration events.
+    let mut unnamed = testing::new_seal("orders", "unnamed", None);
+    unnamed.config_name = None;
+    testing::rearm(&engine, &unnamed).expect("arm");
+    let (nameless, nameless_rx) = testing::connect(&engine, &unnamed).await;
+    assert!(nameless.features.set(&features));
+    register(&engine, &nameless, "orders::nameless-sink").await;
+    let mut request = test_support::request(
+        "nameless",
+        CONFIGURATION_ON_UPDATED,
+        "orders::nameless-sink",
+        None,
+    );
+    request.target.namespace = Some("orders".into());
+    engine.observers.observe(&engine, &nameless, request).await;
+    assert!(refused("nameless"));
+
     for (id, namespace, source) in [
         ("workers", None, ON_WORKERS_CHANGED),
         ("elsewhere", Some("orders"), CONFIGURATION_ON_UPDATED),
@@ -1191,5 +1269,5 @@ async fn a_sealed_worker_observes_no_other_source() {
         engine.observers.observe(&engine, &guest, request).await;
         assert!(refused(id), "{id}");
     }
-    drop((guest_rx, host_rx));
+    drop((guest_rx, host_rx, nameless_rx));
 }

@@ -558,7 +558,12 @@ impl ObserverRegistry {
             if let Some(bond) = &session.fx_seal
                 && engine.sealed_observes_own_configuration(bond, &function_namespace, &function_id)
             {
-                filters = bond.own_configuration_filters(filters);
+                filters = Some(bond.own_configuration_filters(filters).ok_or_else(|| {
+                    reject(
+                        observe_codes::FORBIDDEN,
+                        "this sealed run has no configuration entry of its own",
+                    )
+                })?);
             }
         }
 

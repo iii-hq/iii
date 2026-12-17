@@ -105,7 +105,8 @@ pub(crate) const SEALED_ENGINE_FUNCTIONS: [&str; 14] = [
 
 /// The configuration calls a bound connection may make, of its own entry only: read it,
 /// and seed its default.
-const OWN_CONFIGURATION_CALLS: [&str; 2] = ["configuration::get", "configuration::ensure"];
+const OWN_CONFIGURATION_CALLS: [&str; 2] = ["configuration::get", CONFIGURATION_ENSURE];
+const CONFIGURATION_ENSURE: &str = "configuration::ensure";
 
 /// What a bound connection carries: the run it belongs to and the operator's fx.
 #[derive(Debug, PartialEq)]
@@ -135,6 +136,16 @@ impl SealBond {
                 .config_name
                 .as_deref()
                 .is_some_and(|name| data.get("id").and_then(Value::as_str) == Some(name))
+    }
+
+    /// Whether `data` is a `configuration::ensure` whose `initial_value` holds a `${VAR}`
+    /// reference. A sealed guest never seeds one: a read of its entry would fill it from
+    /// the engine's environment.
+    pub(crate) fn seeds_placeholder(function_id: &str, data: &Value) -> bool {
+        function_id == CONFIGURATION_ENSURE
+            && data
+                .get("initial_value")
+                .is_some_and(crate::workers::configuration::store::holds_placeholder)
     }
 
     /// Whether `function_id` in `namespace` is `configuration::on-updated`, which an
@@ -647,6 +658,24 @@ impl Engine {
             && !adapter
     }
 
+    /// Whether a connection bound to `bond` may call `function_id` with `data` as a call of
+    /// its own configuration entry ([`SealBond::calls_own_configuration`]), to the function
+    /// the engine hosts, never a worker's function of that name, and with no `${VAR}` seed
+    /// ([`SealBond::seeds_placeholder`]).
+    pub(crate) fn sealed_calls_own_configuration(
+        &self,
+        bond: &SealBond,
+        namespace: Option<&str>,
+        function_id: &str,
+        data: &Value,
+    ) -> bool {
+        bond.calls_own_configuration(namespace, function_id, data)
+            && !SealBond::seeds_placeholder(function_id, data)
+            && !self
+                .function_owners
+                .contains_key(&(DEFAULT_NAMESPACE.to_owned(), function_id.to_owned()))
+    }
+
     /// Whether a connection bound to `bond` may observe `function_id` in `namespace` as
     /// the one source opened for its own entry: `configuration::on-updated` as the engine
     /// hosts it, never a worker's function of that name. The observer's filters are then
@@ -678,8 +707,8 @@ impl Engine {
 
     /// Logs at warn that the seal of `bond` refused `function_id` to the connection
     /// `connection` (`what`: a call, an observer): once per connection and function in
-    /// each [`denials::WINDOW`], so a refused sealed boot shows and a retry loop does not
-    /// flood the log.
+    /// each [`denials::WINDOW`], for a few functions per connection, so a refused sealed
+    /// boot shows and a guest cannot flood the log.
     pub(crate) fn log_sealed_refusal(
         &self,
         bond: &SealBond,
@@ -688,20 +717,28 @@ impl Engine {
         function_id: &str,
         what: &'static str,
     ) {
-        if self
+        match self
             .fx_seal
             .denials
-            .first_in_window(connection, function_id, Instant::now())
+            .note(connection, function_id, Instant::now())
         {
-            tracing::warn!(
+            denials::Refusal::Log => tracing::warn!(
                 worker = %bond.worker,
                 namespace = %bond.namespace,
                 %connection,
-                function_id,
-                function_namespace = namespace.unwrap_or(DEFAULT_NAMESPACE),
+                function_id = denials::shown(function_id),
+                function_namespace = denials::shown(namespace.unwrap_or(DEFAULT_NAMESPACE)),
                 refused = what,
                 "the fx seal refused a function to a sealed worker"
-            );
+            ),
+            denials::Refusal::Suppress => tracing::warn!(
+                worker = %bond.worker,
+                namespace = %bond.namespace,
+                %connection,
+                "the fx seal refuses more functions to this sealed connection; the rest are \
+                 not logged for a minute"
+            ),
+            denials::Refusal::Quiet => {}
         }
     }
 
