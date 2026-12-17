@@ -1,9 +1,9 @@
-# Case CB2: a build that the driver cancels while scripts.install runs (a jail build shows the
-# sleep on the host kernel). It never ends on its own within the case.
+# Case CB2: Compose starts fxslow with this install. The driver then sets scripts.install to
+# `sleep 1800`, starts compose::build of fxslow, and stops that build with compose::down.
 name: fxslow
 language: python
 runtime:
   base_image: docker.io/iiidev/python:latest
 scripts:
-  install: "sleep 1800"
+  install: "pip install --no-cache-dir --force-reinstall -r requirements.txt"
   start: "python -B main.py"

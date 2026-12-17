@@ -82,6 +82,7 @@ PHASES = {
     "seal": ["sandbox-libkrun", "fxproof", "fxcaller"],
     "plain": ["sandbox-libkrun", "fxplain"],
     "mixed": ["sandbox-libkrun", "fxmixed"],
+    "slow": ["sandbox-libkrun", "fxslow"],
     "state": ["sandbox-libkrun", "state"],
 }
 
@@ -905,10 +906,14 @@ class Proof:
                 fails.append(f"{worker}: check errors {res['errors']}")
             if res.get("boundary") != self.lane["seal"]:
                 fails.append(f"{worker}: check boundary {res.get('boundary')}, expected {self.lane['seal']}")
-        want = {"fxproof::allowed": "confirmed", "fxproof::whoami": "confirmed", "fxproof::denied_net": "declared",
-                "fxproof::denied_mount": "declared", "fxproof::denied_ops": "declared"}
+        # fx::check lists the functions with a case; interface.json has every function.
+        want = {"fxproof::allowed": "confirmed", "fxproof::whoami": "confirmed"}
         if out["fxproof"]["grades"] != want:
             fails.append(f"fxproof grades {out['fxproof']['grades']}")
+        interface = (PROJECT / "fxproof" / "interface.json").read_text()
+        missing = [f for f in FXPROOF_FUNCTIONS if f'"{f}"' not in interface]
+        if missing:
+            fails.append(f"interface.json has no {missing}")
         if out["fxmixed"]["grades"].get("fxmixed::run") != "confirmed":
             fails.append(f"fxmixed grades {out['fxmixed']['grades']}")
         if self.lane["kvm"]:
@@ -1333,10 +1338,18 @@ class Proof:
                 "failures": fails}
 
     def cb2_build_cancel(self, row):
-        """compose::down of fxslow while its jail build runs `sleep 1800` in scripts.install. The
-        build starts by compose::add of fxslow after the initial up (mutations register only then)."""
-        self.up("base")
-        self.current = None  # compose::add edits the file
+        """compose::down of fxslow while compose::build of it runs `sleep 1800` in scripts.install
+        (the documented way: compose::cancel or compose::down stops a compose::build)."""
+        self.up("slow", wait=["fxslow"])
+        self.ready("fxslow")
+        image = PROJECT / ".iii" / "build" / "fxslow"
+        published = (image / "image.id").read_text() if (image / "image.id").exists() else None
+        manifest = PROJECT / "fxslow" / "iii.worker.yaml"
+        text = manifest.read_text()
+        line = re.search(r'^  install: ".*"$', text, re.M)
+        if not line:
+            raise RuntimeError("fxslow/iii.worker.yaml has no install line")
+        manifest.write_text(text.replace(line.group(0), '  install: "sleep 1800"'))
         cgroup = Path("/sys/fs/cgroup") / "system.slice" / f"{self.unit_name}.service"
 
         def leaves():
@@ -1346,11 +1359,11 @@ class Proof:
             return [r for r in self.host_processes()
                     if "__jail-build" in r["argv"] or (r["argv"][:1] == ["sleep"] and r["argv"][1:2] == ["1800"])]
 
-        # compose::add puts fxslow in the file and starts it (its build first). Without a stream
-        # it answers `accepted` at once; compose::operation reads the end of the operation.
-        accepted = self.iii.ok("compose::add", {"file": str(COMPOSE), "workers": [
-            {"worker": "path://./fxslow", "start_after": ["sandbox-libkrun"]}]}, ns=NS, timeout_ms=60000)
-        operation = accepted.get("operation_id")
+        # Without a stream, compose::build answers `accepted` at once; compose::operation reads
+        # the end of the operation.
+        operation = f"fxproof-cb2-{os.getpid()}"
+        accepted = self.iii.ok("compose::build", {"file": str(COMPOSE), "worker": "fxslow", "operation_id": operation},
+                               ns=NS, timeout_ms=60000)
 
         def snapshot():
             return self.iii.call("compose::operation", {"operation_id": operation}, ns=NS, timeout_ms=15000)["result"] or {}
@@ -1363,7 +1376,7 @@ class Proof:
                 break
             state = snapshot()
             if state.get("status") not in (None, "running"):
-                raise RuntimeError(f"compose::add ended before the long step: {state}")
+                raise RuntimeError(f"compose::build ended before the long step: {state}")
             time.sleep(5)
         else:
             raise RuntimeError(f"the jail build of fxslow did not reach scripts.install: {running} {leaves()}")
@@ -1379,11 +1392,11 @@ class Proof:
         while time.monotonic() < deadline and state.get("status") in (None, "running"):
             time.sleep(3)
             state = snapshot()
-        image = PROJECT / ".iii" / "build" / "fxslow"
+        image_id = (image / "image.id").read_text() if (image / "image.id").exists() else None
         after = {"seconds": round(time.monotonic() - began, 1), "leaves": leaves(), "processes": build_procs()[:6],
                  "image_files": sorted(p.name for p in image.iterdir()) if image.exists() else [],
-                 "add_operation": {"accepted": accepted, "status": state.get("status"),
-                                   "last_event": state.get("last_event")},
+                 "build_operation": {"accepted": accepted, "status": state.get("status"),
+                                     "results": state.get("results"), "last_event": state.get("last_event")},
                  "fxslow": self.iii.container("fxslow"),
                  "adapter": (self.iii.container("sandbox-libkrun") or {}).get("state")}
         fails = []
@@ -1395,17 +1408,18 @@ class Proof:
             fails.append(f"build processes survive: {after['processes']}")
         if after["leaves"]:
             fails.append(f"cgroup leaves survive: {after['leaves']}")
-        if {"image.erofs", "image.id"} & set(after["image_files"]):
-            fails.append(f"an image was published: {after['image_files']}")
+        # The first build published an image; the stopped build must leave it as it was.
+        if image_id != published or any(".partial" in name for name in after["image_files"]):
+            fails.append(f"the image changed: {published!r} then {image_id!r}, files {after['image_files']}")
         if state.get("status") not in ("cancelled", "failed"):
-            fails.append(f"the compose::add operation is {state.get('status')}, expected cancelled or failed")
+            fails.append(f"the compose::build operation is {state.get('status')}, expected cancelled or failed")
         if (after["fxslow"] or {}).get("state") == "ready":
             fails.append("fxslow is ready")
         if after["adapter"] != "ready":
             fails.append(f"the adapter is {after['adapter']}")
         self.down()
-        return {"expected": {"processes": "none", "cgroup_leaves": "none", "image": "not published",
-                             "add_operation": "cancelled or failed", "adapter": "ready"},
+        return {"expected": {"processes": "none", "cgroup_leaves": "none", "image": "the first build's, unchanged",
+                             "build_operation": "cancelled or failed", "adapter": "ready"},
                 "observed": {"during": during, "down": {"rc": down["rc"], "result": down["result"], "code": down["code"]},
                              "after": after},
                 "failures": fails}
@@ -1440,7 +1454,7 @@ def dry_run(args):
     compose file the cases render."""
     rendered = {}
     variants = [("base", {}), ("seal", {}), ("seal", SEAL_V2), ("seal", C9_ENV), ("plain", {}),
-                ("mixed", {})] + [("seal", dict(SEAL_V2, **v[0])) for v in C13_VARIANTS.values()]
+                ("mixed", {}), ("slow", {})] + [("seal", dict(SEAL_V2, **v[0])) for v in C13_VARIANTS.values()]
     for phase, overrides in variants:
         text = render(phase, overrides)
         for name in PHASES[phase]:

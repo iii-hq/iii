@@ -54,7 +54,7 @@ class RenderTest(unittest.TestCase):
         self.assertIn(fxproof.LISTEN_IP, fxproof.render("seal"))
 
     def test_owner_ports_never_render(self):
-        for phase in ("base", "seal", "plain", "mixed"):
+        for phase in ("base", "seal", "plain", "mixed", "slow"):
             text = fxproof.render(phase)
             for port in fxproof.OWNER_PORTS:
                 self.assertNotIn(f":{port}", text)
