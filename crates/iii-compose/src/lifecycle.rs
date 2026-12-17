@@ -1943,13 +1943,7 @@ async fn await_ready(
     // The child is ours whether or not it registered; it must not outlive
     // the failed attempt.
     stop_attempt(ctx, child).await;
-    // iii fx: a sealed run whose stop is not confirmed may still run with its grants, so this
-    // start fails for good: no retry starts another beside it, and no post_run runs.
-    let Some(unconfirmed) = child.unconfirmed_stop() else {
-        fire_post_run(ctx, spawn_ctx, container).await;
-        return Err(failure);
-    };
-    let why = match &failure {
+    let why = || match &failure {
         StartFailure::Failed(error) => format!(
             "{}: {}",
             error.code(),
@@ -1957,11 +1951,31 @@ async fn await_ready(
         ),
         StartFailure::Interrupted => "the start was interrupted".to_string(),
     };
+    // iii fx: a sealed run whose stop is not confirmed may still run with its grants, so this
+    // start fails for good: no retry starts another beside it, and no post_run runs.
+    let Some(unconfirmed) = child.unconfirmed_stop() else {
+        fire_post_run(ctx, spawn_ctx, container).await;
+        // iii fx: a confirmed stop whose run failed for a reason no retry changes, such as its
+        // final evidence undelivered, fails for good too.
+        if let Some(failed) = child
+            .seal_failure()
+            .filter(|failed| crate::fx::seal::checks::PERMANENT.contains(&failed.code))
+        {
+            return Err(StartFailure::Failed(sealed_refusal(
+                key,
+                crate::fx::seal::checks::Refusal::new(
+                    failed.code,
+                    format!("{}; {}", why(), failed.reason),
+                ),
+            )));
+        }
+        return Err(failure);
+    };
     Err(StartFailure::Failed(sealed_refusal(
         key,
         crate::fx::seal::checks::Refusal::new(
             unconfirmed.code,
-            format!("{why}; {}", unconfirmed.reason),
+            format!("{}; {}", why(), unconfirmed.reason),
         ),
     )))
 }
@@ -3880,7 +3894,71 @@ containers:
     /// its grants, so no retry starts another. A confirmed stop keeps the first failure.
     #[tokio::test]
     async fn a_failed_sealed_start_whose_stop_is_not_confirmed_is_not_retried() {
-        use crate::fx::seal::run::tests::{Fake, refused, revoke_reasons, started};
+        use crate::fx::seal::run::tests::{Fake, refused, revoke_reasons};
+        let unconfirmed = || {
+            Fake::with(|name, _, _| {
+                (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+            })
+        };
+        for shutdown in [false, true] {
+            let fake = unconfirmed();
+            let StartFailure::Failed(error) = failed_sealed_start(fake.clone(), shutdown).await
+            else {
+                panic!("an unconfirmed stop must fail the start, not interrupt it");
+            };
+            assert_eq!(
+                error.code(),
+                crate::fx::seal::checks::STOP_UNCONFIRMED,
+                "{error}"
+            );
+            assert!(!retries_start_failure(RestartPolicy::Always, &error));
+            assert_eq!(revoke_reasons(&fake), [serde_json::json!("failed")]);
+        }
+
+        let StartFailure::Failed(error) = failed_sealed_start(Fake::new(), false).await else {
+            panic!("readiness failed");
+        };
+        assert_eq!(error.code(), "STARTUP_TIMEOUT", "{error}");
+        assert!(matches!(
+            failed_sealed_start(Fake::new(), true).await,
+            StartFailure::Interrupted
+        ));
+    }
+
+    /// iii fx: a sealed start that fails readiness, or that a shutdown interrupts, whose stop is
+    /// confirmed but whose final evidence the engine did not take, fails with
+    /// `FX_SEAL_EVIDENCE_UNDELIVERED`, which no retry starts past. The first cause stays.
+    #[tokio::test]
+    async fn a_failed_sealed_start_whose_final_evidence_is_undelivered_is_not_retried() {
+        use crate::fx::seal::run::tests::{Fake, is_final, refused};
+        let undelivered = || {
+            Fake::with(|name, payload, _| {
+                (name == iii_sandbox_contract::SEAL_EVENTS && is_final(payload))
+                    .then(|| refused("FX_SEAL_GAP", false).unwrap())
+            })
+        };
+        for (shutdown, cause) in [(false, "STARTUP_TIMEOUT"), (true, "interrupted")] {
+            let StartFailure::Failed(error) = failed_sealed_start(undelivered(), shutdown).await
+            else {
+                panic!("undelivered final evidence must fail the start, not interrupt it");
+            };
+            assert_eq!(
+                error.code(),
+                crate::fx::seal::checks::EVIDENCE_UNDELIVERED,
+                "{error}"
+            );
+            assert!(error.to_string().contains(cause), "{error}");
+            assert!(error.to_string().contains("final evidence"), "{error}");
+            assert!(!retries_start_failure(RestartPolicy::Always, &error));
+        }
+    }
+
+    /// The failure of `await_ready` for a sealed run of `fake` that does not register within
+    /// 50ms, or that a shutdown interrupts.
+    async fn failed_sealed_start(
+        fake: std::sync::Arc<crate::fx::seal::run::tests::Fake>,
+        shutdown: bool,
+    ) -> StartFailure {
         let mut parts = SealedParts::new().await;
         parts
             .file
@@ -3903,53 +3981,19 @@ containers:
             working_dir: parts.dir.path(),
             user_env: &env,
         };
-        let unconfirmed = || {
-            Fake::with(|name, _, _| {
-                (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
-            })
-        };
-        let attempt = |fake, shutdown: bool| {
-            let spawn_ctx = &spawn_ctx;
-            let ctx = &ctx;
-            async move {
-                let child = Child::Sealed(started(&fake).await);
-                let controller = crate::shutdown::ShutdownController::default();
-                let mut signal = controller.signal();
-                if shutdown {
-                    controller.cancel();
-                }
-                let shutdown = shutdown.then_some(&mut signal);
-                let baseline = Default::default();
-                await_ready(
-                    ctx, spawn_ctx, "api", container, &child, &baseline, shutdown,
-                )
-                .await
-                .unwrap_err()
-            }
-        };
-
-        for shutdown in [false, true] {
-            let fake = unconfirmed();
-            let StartFailure::Failed(error) = attempt(fake.clone(), shutdown).await else {
-                panic!("an unconfirmed stop must fail the start, not interrupt it");
-            };
-            assert_eq!(
-                error.code(),
-                crate::fx::seal::checks::STOP_UNCONFIRMED,
-                "{error}"
-            );
-            assert!(!retries_start_failure(RestartPolicy::Always, &error));
-            assert_eq!(revoke_reasons(&fake), [serde_json::json!("failed")]);
+        let child = Child::Sealed(crate::fx::seal::run::tests::started(&fake).await);
+        let controller = crate::shutdown::ShutdownController::default();
+        let mut signal = controller.signal();
+        if shutdown {
+            controller.cancel();
         }
-
-        let StartFailure::Failed(error) = attempt(Fake::new(), false).await else {
-            panic!("readiness failed");
-        };
-        assert_eq!(error.code(), "STARTUP_TIMEOUT", "{error}");
-        assert!(matches!(
-            attempt(Fake::new(), true).await,
-            StartFailure::Interrupted
-        ));
+        let shutdown = shutdown.then_some(&mut signal);
+        let baseline = Default::default();
+        await_ready(
+            &ctx, &spawn_ctx, "api", container, &child, &baseline, shutdown,
+        )
+        .await
+        .unwrap_err()
     }
 
     /// iii fx: a sealed worker on an engine Compose does not manage is refused before any call,
