@@ -23,7 +23,8 @@ from pathlib import Path
 
 
 def start_facts():
-    # How the boundary started Python (try-16: no __main__.__file__ in the sealed start).
+    # How the boundary started Python. Kept for the record: try-16's NameError on __file__ was
+    # CPython, which deletes __main__.__file__ when the script body returns.
     facts = {}
     for name, get in (("argv", lambda: list(sys.argv)), ("orig_argv", lambda: list(sys.orig_argv)),
                       ("main_spec", lambda: repr(__main__.__spec__)), ("main_vars", lambda: sorted(vars(__main__)))):
@@ -144,7 +145,8 @@ def whoami(payload):
 def thread(payload):
     # A static musl program that starts and joins one thread: musl's pthread_create clones with
     # CLONE_DETACHED, which the boundary's syscall filter must allow. No case: graded declared.
-    # The sealed start has no __main__.__file__; the code object still names this file.
+    # CPython deletes __main__.__file__ when the script body returns, before the handlers run;
+    # the code object still names this file.
     try:
         done = subprocess.run([str(Path(thread.__code__.co_filename).with_name("fxthread"))],
                               capture_output=True, timeout=30)
