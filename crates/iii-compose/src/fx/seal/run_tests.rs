@@ -964,7 +964,7 @@ async fn an_unreadable_receipt_is_not_a_refused_start() {
     }
 }
 
-fn is_final(payload: &Value) -> bool {
+pub(crate) fn is_final(payload: &Value) -> bool {
     payload.get("final") == Some(&json!(true))
 }
 
@@ -1246,4 +1246,42 @@ async fn a_breach_the_engine_did_not_persist_is_permanent() {
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
     let failure = run.failure().expect("a failure");
     assert_eq!(failure.code, BREACH_NOT_PERSISTED, "{failure:?}");
+}
+
+/// The catch-up page after the guest's own exit is refused by the engine: the exit is a failure.
+#[tokio::test(start_paused = true)]
+async fn a_catch_up_page_the_engine_cannot_persist_fails_the_exit() {
+    let exited = Arc::new(AtomicBool::new(false));
+    let fake = Fake::with(move |name, payload, seen| match name {
+        WORKER_STATUS if seen >= 1 => {
+            exited.store(true, Ordering::SeqCst);
+            Some(Ok(json!({
+                "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
+                "exit_code": 0, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+            })))
+        }
+        SEAL_EVENTS if !is_final(payload) && exited.load(Ordering::SeqCst) => {
+            refused(BREACH_NOT_PERSISTED, false)
+        }
+        _ => None,
+    });
+    let run = started(&fake).await;
+    until_within(Duration::from_secs(60), || {
+        matches!(run.poll(), Outcome::Exited(_))
+    })
+    .await;
+    assert_eq!(run.failure().expect("a failure").code, BREACH_NOT_PERSISTED);
+}
+
+/// The catch-up page before a stop is refused by the engine: the stop reports it.
+#[tokio::test]
+async fn a_catch_up_page_the_engine_cannot_persist_fails_the_stop() {
+    let fake = Fake::with(|name, payload, _| {
+        (name == SEAL_EVENTS && !is_final(payload))
+            .then(|| refused(BREACH_NOT_PERSISTED, false).unwrap())
+    });
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::from_secs(3))
+        .await;
+    assert_eq!(run.failure().expect("a failure").code, BREACH_NOT_PERSISTED);
 }

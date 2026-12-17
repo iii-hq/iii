@@ -961,14 +961,14 @@ async fn restart_one_scoped(
     // iii fx: a sealed run whose stop the adapter did not confirm, now or before, may still run:
     // it stays failed, and the new one never starts.
     let unresolved = match stop {
-        Stop::Unconfirmed(failure) | Stop::Failed(failure) => Some(sealed_refusal(key, failure)),
+        Stop::Unconfirmed(failure) => Some(sealed_refusal(key, failure)),
         Stop::Absent if holds_unconfirmed_stop(records.get(key)) => {
             let boot = records
                 .get(key)
                 .and_then(|record| record.sealed_run.clone());
             settle_unconfirmed_stop(ctx, key, boot.as_ref()).await
         }
-        Stop::Absent | Stop::Stopped => None,
+        Stop::Absent | Stop::Stopped | Stop::Failed(_) => None,
     };
     let held = unresolved.is_some();
     let (outcome, took) = if let Some(error) = unresolved {
@@ -2227,13 +2227,15 @@ enum Stop {
 }
 
 impl Stop {
-    /// iii fx: the error an operation reports for container `key`: a sealed run that failed.
+    /// iii fx: the error an operation reports for container `key`: an unconfirmed stop, or a
+    /// run that failed for a reason no retry changes (such as undelivered evidence).
     fn into_error(self, key: &str) -> Option<ComposeError> {
         match self {
-            Self::Unconfirmed(failure) | Self::Failed(failure) => {
+            Self::Unconfirmed(failure) => Some(sealed_refusal(key, failure)),
+            Self::Failed(failure) if crate::fx::seal::checks::PERMANENT.contains(&failure.code) => {
                 Some(sealed_refusal(key, failure))
             }
-            Self::Absent | Self::Stopped => None,
+            Self::Absent | Self::Stopped | Self::Failed(_) => None,
         }
     }
 }
@@ -2333,11 +2335,12 @@ pub(crate) async fn stop_for_up(
     records: &mut BTreeMap<String, ChildRecord>,
     key: &str,
 ) -> Option<ComposeError> {
-    let error = stop_one(ctx, children, records, key).await.into_error(key);
-    if error.is_none() {
-        let _ = await_name_release(ctx, key).await;
+    // A confirmed stop of a run that failed is still a stop: the `up` may start `key` again.
+    if let Stop::Unconfirmed(failure) = stop_one(ctx, children, records, key).await {
+        return Some(sealed_refusal(key, failure));
     }
-    error
+    let _ = await_name_release(ctx, key).await;
+    None
 }
 
 /// iii fx: the containers of `results` whose sealed stop the adapter did not confirm, and what
@@ -3093,6 +3096,57 @@ containers:
         .await;
         assert!(failed(&results[0]), "{results:?}");
         assert_eq!(records["api"].status, ChildStatus::Failed);
+    }
+
+    /// iii fx: a confirmed stop of a run that failed reports the failure only when no retry
+    /// changes it, and a restart starts the new run either way.
+    #[tokio::test]
+    async fn a_failed_sealed_run_fails_its_down_only_when_permanent_and_never_holds_a_restart() {
+        use crate::fx::seal::checks::BREACH_NOT_PERSISTED;
+        use crate::fx::seal::run::tests::{Fake, is_final, refused};
+        let parts = SealedParts::new().await;
+        let ctx = parts.ctx();
+        let catch_up_fails = |code: &'static str| {
+            Fake::with(move |name, payload, _| {
+                (name == iii_sandbox_contract::SEAL_EVENTS && !is_final(payload))
+                    .then(|| refused(code, false).unwrap())
+            })
+        };
+
+        let (mut children, mut records) =
+            SealedParts::running(&catch_up_fails(BREACH_NOT_PERSISTED)).await;
+        let result = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(
+            result.primary_error.as_ref().unwrap().code,
+            BREACH_NOT_PERSISTED
+        );
+
+        let (mut children, mut records) =
+            SealedParts::running(&catch_up_fails("FX_SEAL_GAP")).await;
+        let result = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_ne!(result.status, OpStatus::Failed, "{result:?}");
+
+        let (mut children, mut records) =
+            SealedParts::running(&catch_up_fails(BREACH_NOT_PERSISTED)).await;
+        let result = restart_one_scoped(
+            &ctx,
+            &mut children,
+            &mut records,
+            "api",
+            "restart".into(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        // The new start ran: its own refusal is reported, not the old run's failure.
+        let code = result.containers[0]
+            .error
+            .as_ref()
+            .map(|error| error.code.clone());
+        assert_ne!(code.as_deref(), Some(BREACH_NOT_PERSISTED), "{result:?}");
     }
 
     /// iii fx: `post_run` runs after a confirmed exit only. A sealed stop the adapter does not

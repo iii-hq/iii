@@ -853,9 +853,11 @@ impl Inner {
         live.ended = true;
         let transport = self.transport.as_ref();
         let lost = reason == SealRevokeReason::Lost;
-        if !lost {
-            // The catch-up page: what the guest did up to now reaches the engine first.
-            let _ = self.relay(&mut live, false).await;
+        // The catch-up page: what the guest did up to now reaches the engine first. A refusal
+        // of it (a breach not persisted, lost events) is the run's failure.
+        let mut failure = failure;
+        if !lost && let Err(refusal) = self.relay(&mut live, false).await {
+            failure.get_or_insert(refusal);
         }
         self.revoke_seal(reason).await;
         let stopped = adapter_call::<WorkerStatus>(
@@ -889,20 +891,7 @@ impl Inner {
                 crate::sandbox::vm_exit(Some(1), None)
             }
         };
-        // Undelivered evidence wins: the failure that ended the run can be retried, it cannot.
-        let failure = match (undelivered, failure) {
-            (Some(undelivered), Some(earlier)) if undelivered.code == EVIDENCE_UNDELIVERED => {
-                Some(Refusal::new(
-                    EVIDENCE_UNDELIVERED,
-                    format!(
-                        "{}; the run had ended with {}: {}",
-                        undelivered.reason, earlier.code, earlier.reason
-                    ),
-                ))
-            }
-            (undelivered, earlier) => earlier.or(undelivered),
-        };
-        if let Some(failure) = failure {
+        if let Some(failure) = with_undelivered(undelivered, failure) {
             lock(&self.failure).get_or_insert(failure);
         }
         let _ = self.exit.send(Some(status));
@@ -915,15 +904,33 @@ impl Inner {
             return;
         }
         live.ended = true;
-        let _ = self.relay(&mut live, false).await;
+        let catch_up = self.relay(&mut live, false).await.err();
         self.revoke_seal(SealRevokeReason::Stop).await;
-        if let Err(undelivered) = self.final_page(&mut live).await {
-            lock(&self.failure).get_or_insert(undelivered);
+        let undelivered = self.final_page(&mut live).await.err();
+        if let Some(failure) = with_undelivered(undelivered, catch_up) {
+            lock(&self.failure).get_or_insert(failure);
         }
         let _ = self.exit.send(Some(crate::sandbox::vm_exit(
             status.exit_code,
             status.signal,
         )));
+    }
+}
+
+/// The failure of a run that ended: undelivered final evidence wins, as the failure that ended
+/// the run can be retried and it cannot.
+fn with_undelivered(undelivered: Option<Refusal>, earlier: Option<Refusal>) -> Option<Refusal> {
+    match (undelivered, earlier) {
+        (Some(undelivered), Some(earlier)) if undelivered.code == EVIDENCE_UNDELIVERED => {
+            Some(Refusal::new(
+                EVIDENCE_UNDELIVERED,
+                format!(
+                    "{}; the run had ended with {}: {}",
+                    undelivered.reason, earlier.code, earlier.reason
+                ),
+            ))
+        }
+        (undelivered, earlier) => earlier.or(undelivered),
     }
 }
 
