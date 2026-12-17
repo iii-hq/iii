@@ -819,6 +819,49 @@ async fn a_sealed_observer_stops_when_its_function_becomes_an_adapter_function()
     );
 }
 
+/// An adapter that registers after the creation checks and before the publish is scanned
+/// before the observer can be seen: the check after the publish fails it.
+#[tokio::test]
+async fn a_sealed_observer_published_after_the_adapter_scan_fails() {
+    use crate::observer::events::test_support;
+    use crate::protocol::ObserverState;
+    let engine = Arc::new(engine());
+    let (host, host_rx) = plain(&engine, "orders").await;
+    register(&engine, &host, "x::foo").await;
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (guest, guest_rx) = testing::connect(&engine, &seal).await;
+    let features: Vec<String> = test_support::CAPTURE_ONLY
+        .iter()
+        .map(|feature| feature.to_string())
+        .collect();
+    assert!(guest.features.set(&features));
+    register(&engine, &guest, "orders::sink").await;
+    let adapter = {
+        let (engine, host) = (engine.clone(), host.clone());
+        Box::pin(async move { register(&engine, &host, "x::adapter::info").await })
+    };
+    *engine.observers.before_publish.lock().unwrap() = Some(adapter);
+
+    let request = observe_request("watch", "x::foo", "orders::sink");
+    engine.observers.observe(&engine, &guest, request).await;
+    assert!(
+        engine.observers.before_publish.lock().unwrap().is_none(),
+        "the adapter registered in between"
+    );
+    let state = engine
+        .observers
+        .get("watch")
+        .map(|observer| observer.state());
+    assert!(
+        matches!(
+            state,
+            None | Some(ObserverState::Error | ObserverState::Disposed)
+        ),
+        "{state:?}"
+    );
+    drop((host_rx, guest_rx));
+}
+
 #[tokio::test]
 async fn observers_never_move_into_or_out_of_a_sealed_run() {
     use crate::observer::events::test_support;

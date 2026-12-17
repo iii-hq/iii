@@ -651,6 +651,12 @@ impl ObserverRegistry {
             function: self.function_key(function),
         }));
 
+        #[cfg(test)]
+        let hook = self.before_publish.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook.await;
+        }
         let inserted = self.publish(&observer, worker.id, warnings, replacing.as_ref());
         if !inserted {
             // The suspended observer's connection came back meanwhile, or
@@ -672,6 +678,19 @@ impl ObserverRegistry {
             flags.function_available = function_available;
             flags.target_available = target_available;
         });
+        // A sealed observer: an adapter that registered between the checks above and the
+        // publish was scanned before this observer could be found. Check it again.
+        if worker
+            .session
+            .as_ref()
+            .is_some_and(|session| session.fx_seal.is_some())
+            && let Some(error) = [&*observer.function, &*observer.target]
+                .into_iter()
+                .find_map(|key| self.check_session_allows(&observer, key).err())
+        {
+            self.fail(&observer, error);
+            return Ok(());
+        }
         self.arm_expiry(&observer);
         // The connection went away while this `observe` was being handled:
         // its teardown may already have suspended its other observers, so
